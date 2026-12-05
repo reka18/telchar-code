@@ -790,3 +790,33 @@ fn the_daily_list_names_each_session_and_how_to_open_it_once_a_day() {
     assert!(daily(&x.db, &x.b, exp - 1, &file, "2026-12-06").is_some());
     assert_eq!(daily_text(&[]), None);
 }
+
+/// Stress: flagging a long session list opens only the buckets about to
+/// go; hundreds of fresh ones and sessions without one stay quick, and the
+/// one due is still flagged.
+#[test]
+fn flagging_many_sessions_opens_only_buckets_about_to_go() {
+    let x = bucket();
+    for i in 0..150 {
+        let id = format!("ses_{i:04}");
+        session(&x.db, &id, None, "S");
+        if i % 2 == 0 {
+            made(&x, &id, &id);
+        }
+    }
+    let due = "ses_0000";
+    let used = x.b.last_used(due).unwrap() - KEEP_MS + WARN_MS / 2;
+    std::fs::write(
+        x.b.dir(due).unwrap().join("bucket.json"),
+        format!("{{\"last_used\": {used}}}\n"),
+    )
+    .unwrap();
+    let now = telchar_core::store::now();
+    let start = std::time::Instant::now();
+    let flagged: Vec<String> = (0..150)
+        .map(|i| format!("ses_{i:04}"))
+        .filter(|id| flag_for(&x.db, &x.b, id, now).is_some())
+        .collect();
+    assert_eq!(flagged, [due]);
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}

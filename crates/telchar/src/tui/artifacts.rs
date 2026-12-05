@@ -573,6 +573,11 @@ pub fn flag_for(
     now: i64,
 ) -> Option<String> {
     let owner = telchar_core::session_bucket::owner_of(Some(db), id);
+    // Only a bucket whose clock is that close is opened: a list of many
+    // sessions stays quick.
+    buckets
+        .expires_at(&owner)
+        .filter(|e| e - now <= telchar_core::artifact::WARN_MS)?;
     let s = telchar_core::artifact::summary(db, buckets, &owner)?;
     if !s.flagged(now) {
         return None;
