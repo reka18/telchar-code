@@ -1062,3 +1062,40 @@ fn a_file_replaced_since_its_check_is_not_opened() {
     std::fs::write(&p, "# a longer report").unwrap();
     assert!(open(&f).is_err());
 }
+
+/// Review (PR #194): a subagent's files are its root session's. A file
+/// shared into the root session opens through the subagent, as the
+/// gateway checks it (`scope` and `Guards::new` for the bucket's owner);
+/// another session's still doesn't.
+#[test]
+fn a_subagent_opens_its_root_sessions_shared_files() {
+    let w = world();
+    let db = crate::store::Store::open(&w.base.join("s.db")).unwrap();
+    let now = crate::store::now();
+    for (id, parent) in [("ses_a", None), ("ses_sub", Some("ses_a")), ("ses_b", None)] {
+        db.create(&crate::store::Info {
+            id: id.into(),
+            directory: w.folder.display().to_string(),
+            title: None,
+            agent: "build".into(),
+            model: "m/x".into(),
+            parent_id: parent.map(str::to_string),
+            created: now,
+            updated: now,
+            usage: Default::default(),
+        })
+        .unwrap();
+    }
+    let sc = scope(Some(&db), "ses_sub", Some(&w.folder), &w.buckets);
+    let owner = crate::session_bucket::owner_of(Some(&db), "ses_sub");
+    assert_eq!(owner, "ses_a");
+    let guards = Guards::new(&owner, &w.buckets, std::slice::from_ref(&w.data));
+    let mine = w.buckets.shared_dir("ses_a").unwrap().join("shared.pdf");
+    assert!(
+        check(&mine, &sc, &guards).is_ok(),
+        "{:?}",
+        check(&mine, &sc, &guards)
+    );
+    let theirs = w.buckets.shared_dir("ses_b").unwrap().join("shared.pdf");
+    assert!(check(&theirs, &sc, &guards).is_err());
+}

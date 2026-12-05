@@ -1380,7 +1380,8 @@ async fn open_file(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
             .filter_map(|p| p.parent().map(Path::to_path_buf))
             .collect();
         data.extend(c.snapshots.parent().map(Path::to_path_buf));
-        let guards = sf::Guards::new(&sid, &c.buckets, &data);
+        let owner = crate::session_bucket::owner_of(db.as_ref(), &sid);
+        let guards = sf::Guards::new(&owner, &c.buckets, &data);
         sf::check(&p, &scope, &guards)
     })
     .await;

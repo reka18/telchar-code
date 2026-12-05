@@ -384,7 +384,11 @@ pub fn scope(
         ..Default::default()
     };
     sc.folder_real = sc.folder.as_deref().and_then(|f| f.canonicalize().ok());
-    sc.shared_real = buckets.shared_dir(id).and_then(|d| d.canonicalize().ok());
+    // A subagent's files are its root session's (D105).
+    let owner = crate::session_bucket::owner_of(db, id);
+    sc.shared_real = buckets
+        .shared_dir(&owner)
+        .and_then(|d| d.canonicalize().ok());
     let Some(db) = db else {
         return sc;
     };
@@ -466,7 +470,10 @@ impl Guards {
     /// protected paths ([`crate::host::protected_paths`]), Telchar's data,
     /// config and state folders (and the old name's), the remote-access
     /// folder, tailbus's store, the folders in `data` (the gateway's own)
-    /// and the buckets in `buckets`, but `own`'s shared folder.
+    /// and the buckets in `buckets`, but `own`'s shared folder. `own` is
+    /// the bucket's owner: a subagent's root session ([`owner_of`]).
+    ///
+    /// [`owner_of`]: crate::session_bucket::owner_of
     pub fn new(own: &str, buckets: &crate::session_bucket::Buckets, data: &[PathBuf]) -> Guards {
         let mut entries = crate::host::protected_paths();
         let mut tree = |p: &Path| {

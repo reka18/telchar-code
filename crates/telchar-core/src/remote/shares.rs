@@ -36,6 +36,9 @@ pub const CHUNK: usize = 1024 * 1024;
 pub const MAX_SIZE: u64 = super::session_files::MAX_OPEN;
 /// The most characters a cleaned name keeps.
 pub const MAX_NAME: usize = 128;
+/// The longest a shared file's name may be in bytes (UTF-8): 255, the
+/// most a file name may take on the file systems Telchar runs on.
+pub const MAX_NAME_BYTES: usize = 255;
 /// The most shared files one message may name.
 pub const MAX_PER_MESSAGE: usize = 10;
 
@@ -159,8 +162,9 @@ fn unsupported() -> Response {
 
 /// A shared file's name for people and the shared folder: no control or
 /// text-direction characters, no `/` or `\`, no leading dot, at most
-/// [`MAX_NAME`] characters (the stem is cut, the extension kept). `None`
-/// when no allowed extension is left.
+/// [`MAX_NAME`] characters and [`MAX_NAME_BYTES`] bytes of UTF-8, what
+/// file systems allow (the stem is cut on a character boundary, the
+/// extension kept). `None` when no allowed extension is left.
 pub fn clean_name(given: &str) -> Option<String> {
     let n: String = given
         .chars()
@@ -181,8 +185,19 @@ pub fn clean_name(given: &str) -> Option<String> {
         return None;
     }
     let room = MAX_NAME.saturating_sub(ext.chars().count() + 1);
-    let stem: String = stem.chars().take(room).collect();
-    Some(format!("{}.{ext}", stem.trim_end()))
+    let room_bytes = MAX_NAME_BYTES.saturating_sub(ext.len() + 1);
+    let mut cut = String::new();
+    for c in stem.chars().take(room) {
+        if cut.len() + c.len_utf8() > room_bytes {
+            break;
+        }
+        cut.push(c);
+    }
+    let cut = cut.trim_end();
+    if cut.is_empty() {
+        return None;
+    }
+    Some(format!("{cut}.{ext}"))
 }
 
 /// The lower-case extension of a cleaned name.
@@ -315,8 +330,9 @@ pub enum Put {
     Again(Value),
     /// Refused, and nothing written: an error answer.
     Refused(Response),
-    /// The whole file failed its checks and the upload was deleted:
-    /// `422 checksum` or `415 unsupported_type`.
+    /// The whole file failed its checks, or couldn't be put in the shared
+    /// folder, and the upload was deleted: `422 checksum`,
+    /// `415 unsupported_type` or `500 internal`.
     Failed(Response),
 }
 
@@ -729,11 +745,14 @@ impl Shares {
                 "the file isn't the type its name says; start again",
             ));
         }
+        // The file can't be put in place: the upload is deleted, so a
+        // retry doesn't hash it again and again; the phone starts over.
         let internal = || {
-            Put::Refused(Response::error(
+            self.forget(&r.id);
+            Put::Failed(Response::error(
                 500,
                 "internal",
-                "the machine couldn't put the file in the session's shared folder",
+                "the machine couldn't put the file in the session's shared folder; the upload was deleted, start again",
             ))
         };
         let Ok(shared) = buckets.make_shared(bucket) else {

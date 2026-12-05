@@ -835,3 +835,62 @@ async fn a_100_mib_file_over_a_cut_and_throttled_link_completes_without_starting
         bytes.len()
     );
 }
+
+/// Review (PR #194): a name is held to 255 bytes, what file systems
+/// allow, as well as 128 characters: 90 CJK characters are 270 bytes. The
+/// stem is cut on a character boundary and the extension kept, and the
+/// file lands in the shared folder under that name.
+#[test]
+fn a_long_name_in_cjk_is_cut_to_255_bytes() {
+    let given = format!("{}.pdf", "報".repeat(90));
+    let n = clean_name(&given).unwrap();
+    assert!(n.len() <= MAX_NAME_BYTES, "{} bytes", n.len());
+    assert!(n.chars().count() <= MAX_NAME);
+    assert_eq!(n, format!("{}.pdf", "報".repeat(83)));
+    // Mixed widths never split a character.
+    for k in 0..8 {
+        let g = format!("{}{}.markdown", "a".repeat(k), "😀".repeat(80));
+        let n = clean_name(&g).unwrap();
+        assert!(n.len() <= MAX_NAME_BYTES && n.ends_with(".markdown"), "{n}");
+    }
+    let t = t();
+    let bytes = pdf(300);
+    let id = t.start(&given, &bytes);
+    let v = finished(t.send(&id, &bytes, 1000));
+    assert_eq!(v["name"].as_str().unwrap(), n_of(&given));
+    let shared = t.buckets.shared_dir(SES).unwrap();
+    assert!(shared.join(n_of(&given)).is_file());
+}
+
+fn n_of(given: &str) -> String {
+    clean_name(given).unwrap()
+}
+
+/// Review (PR #194): when the whole file can't be put in the shared
+/// folder, the upload is deleted with a reason, so the phone starts over
+/// rather than retrying a last piece that's hashed again every time.
+#[test]
+fn a_file_that_cant_be_put_in_place_deletes_the_upload() {
+    let t = t();
+    // Something not a folder where the session's bucket goes.
+    std::fs::create_dir_all(t.buckets.root()).unwrap();
+    std::fs::write(t.buckets.root().join(SES), "in the way").unwrap();
+    let bytes = pdf(300);
+    let id = t.start("a.pdf", &bytes);
+    let r = match t.send(&id, &bytes, 1000) {
+        Put::Failed(r) => r,
+        other => panic!("{:?}", matches!(other, Put::Refused(_))),
+    };
+    assert_eq!(code(&r), (500, "internal"));
+    assert!(r.body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("start again"));
+    assert!(t.shares.record(DEV, SES, &id).is_none());
+    assert!(
+        std::fs::read_dir(&t.dir).unwrap().next().is_none(),
+        "nothing left"
+    );
+    // A retry of the last piece is refused without hashing anything.
+    assert!(matches!(t.put(&id, 0, &bytes), Put::Refused(_)));
+}
