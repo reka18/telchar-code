@@ -1,9 +1,9 @@
 # Artifacts and the session's bucket (D106)
 
-Status: built, as stage 1: everything here but Telchar's own UI (the
+Status: built in full: stage 1 (the tool, the bucket, the store, the
+records, the events and the routes), then stage 2 (Telchar's own UI: the
 transcript's cards, `/artifacts`, `/shared` showing the bucket, the start
-screen's daily list and the session picker's flag), which comes later.
-Approved 2026-12-05. It builds on [D105](session-files.md) (opening a session's files, sharing
+screen's daily list and the session lists' flag). Approved 2026-12-05. It builds on [D105](session-files.md) (opening a session's files, sharing
 files into a session).
 
 ## Why
@@ -298,6 +298,50 @@ not only inside the session.
   - Other types open in the Mac's (or Linux's) viewer from a file.
   - `/artifacts save ID [PATH]` copies one into the project.
 - **`/shared`** (D105) shows the bucket's `shared` items.
+- **As built (stage 2):**
+  - **Cards.** A card reads `◆ TITLE  TYPE · vN · SIZE · ID` (the version
+    only for a tool artifact), then when it goes; a `file` item says it
+    never expires. The id is on the card so `/artifacts save ID` can name
+    it. One card an item, where it was made last: a new version (or a new
+    write to a file item) moves it there, as a transcript rebuilt from
+    history shows it, since a record carries only its latest `seq` and
+    `call`. A `removed` item keeps its card, marked gone (the record stays
+    readable in history), and the one-time note goes with it.
+  - **Rebuilt from history,** cards come from the bucket's whole history,
+    gone items included: after the call that made each (`call`), else
+    after the message that named it (`seq`, a shared file), else at the
+    end. A subagent's items are at the end of its root session's
+    transcript (their calls are in the subagent's own history); a
+    subagent's session shows only its own.
+  - **`/artifacts`** opens a picker of the live items (each row with its
+    facts and "kept until"); `/artifacts list` writes the same list in the
+    transcript, and `/artifacts open ID` opens one directly. The viewer
+    reads at most 4 MiB of an item and says when it left the rest out.
+  - **HTML, SVG and Mermaid** open with the system's opener (`open`,
+    `xdg-open`), so in the browser for HTML and SVG; a tool artifact is
+    copied for that into an owner-only folder under Telchar's `tmp/`,
+    named for its type. A Mermaid file opens in whatever the system has
+    for it: no diagram is drawn in the terminal.
+  - **`/artifacts save ID [PATH]`** saves the latest version into the
+    project: `PATH` from the session's folder (`~/` from home), checked
+    to be inside the project with stage 1's `save_target`. A file in the
+    way asks Keep or Replace, as `/shared save` does ("never overwrites a
+    file without asking"); Replace writes the copy beside it and renames
+    it over it, replacing a link there rather than following it, never a
+    folder. The phone's route still never replaces (409 `exists`). The
+    phone's protected and secret path checks aren't applied: the person
+    at the terminal chose the path.
+  - **`/shared`** lists the bucket's `shared` items, each with its id and
+    "kept until"; `/shared save` takes a name (as in D105) or an id,
+    keeps D105's destinations, and records the copy on the item, so it no
+    longer counts as unsaved.
+  - **Session lists:** `/sessions` and the open menu add the flag (`3
+    artifacts expire on 4 January`) to a flagged session's row.
+  - **The daily list** shows on the start screen (a new session, nothing
+    in the transcript yet), at most once a local day: the day is noted in
+    `artifacts-warned` in the data folder only when it lists a session.
+    Archived sessions aren't listed. Each row is the session's title, the
+    flag and `telchar -s ID`.
 
 ## Low data mode
 

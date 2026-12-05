@@ -236,12 +236,14 @@ may use it, and every agent with tools has it. On the Claude Code route it
 comes through Telchar's MCP server. When it's offered, the system prompt
 says when to use it.
 
-**The session's bucket** holds what the phone shows from a session: the
-artifacts, the renderable files its tools wrote (Markdown, CSV, TSV, XLSX,
-PDF, Mermaid, SVG, HTML, JSON, text and images) and the files shared from
-the phone ([remote access](remote.md#artifacts)). Artifacts and shared
-files are kept until 30 days after the session was last used; a file the
-session wrote is yours and never deleted. `telchar session list` flags a
+**The session's bucket** holds what the terminal and the phone show from
+a session: the artifacts, the renderable files its tools wrote (Markdown,
+CSV, TSV, XLSX, PDF, Mermaid, SVG, HTML, JSON, text and images) and the
+files shared from the phone ([in the terminal](interactive-ui.md#artifacts),
+[remote access](remote.md#artifacts)). Artifacts and shared files are kept
+until 30 days after the session was last used; a file the session wrote is
+yours and never deleted. `/artifacts save ID` in the terminal copies one
+into the project. `telchar session list` and the UI's session lists flag a
 session whose unsaved artifacts expire within 7 days.
 
 ## `webfetch`

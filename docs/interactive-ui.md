@@ -23,6 +23,9 @@ See [CLI](cli.md#telchar) for every flag.
   command shows the last lines it printed (marked `│`) until its result
   replaces them. Images and files a tool returned, and images a model
   generates (Gemini image models), are listed by type and size (`▣`).
+  Each item of the session's [artifacts](#artifacts) is a card where it
+  was made (`◆ Release notes  markdown · v3 · 18.2 KB · a_q3x9abcd`), with
+  when it goes under it.
   A `subagent` call's row follows its subagent
   (`│ General Subagent — <description>`): while it runs, its latest three
   tool calls and a status line (`running · shell · 4 tool calls`); once it
@@ -542,7 +545,8 @@ and `opencode` is used.
 | `/compact` | Summarize older history now. See [compaction](configuration.md#compaction). |
 | `/login` | [Sign in](#signing-in-to-providers) to a provider, or sign out. |
 | `/context-import [STORE:SESSION] [--mode summary\|last\|full] [--turns N]` | Bring another session's conversation into this one, from [Claude Code or Telchar](sessions.md#importing-context): pick the store, the session and the mode, after a preview. Summary is the default: its estimated cost is shown and confirmed before anything is sent ("Don't send" is selected, so Enter alone sends nothing), Esc stops it, and its usage counts in this session. Reading Claude Code's folder asks first. |
-| `/shared [save NAME [PATH]]` | The files a phone [shared with this session](remote.md#what-a-phone-can-and-cant-do-yet), each with its size, and the date they're kept until unless the session is used again ([D105](decisions/d105.md)). `save` copies one out: to `artifacts/NAME` in the project, or to `PATH` (from the session's folder; into it when it's a folder or ends in `/`). A file already there is replaced only if you choose "Replace it" ("Keep it" is selected, so Enter alone keeps it). Saving counts as using the session. |
+| `/artifacts [list \| open ID \| save ID [PATH]]` | The session's [artifacts](#artifacts): a picker of them, each with its type, version, size, id and when it goes; Enter opens one. `list` writes the list in the transcript. `save` copies one into the project, as `artifacts/NAME` or to `PATH` (from the session's folder; into it when it's a folder or ends in `/`), never outside the project; a file already there is replaced only if you choose "Replace it" ("Keep it" is selected). A saved copy never expires. ([D106](decisions/d106.md)) |
+| `/shared [save NAME [PATH]]` | The files a phone [shared with this session](remote.md#what-a-phone-can-and-cant-do-yet), each with its size, its id and the day it's kept until ([D105](decisions/d105.md), [D106](decisions/d106.md)). `save` copies one out (by its name or its id): to `artifacts/NAME` in the project, or to `PATH` (from the session's folder; into it when it's a folder or ends in `/`). A file already there is replaced only if you choose "Replace it" ("Keep it" is selected, so Enter alone keeps it). The copy is recorded on the item, so it no longer counts as unsaved. Saving counts as using the session. |
 | `/export` (**Ctrl+X x**) | [Export the session](#exporting-a-session) as Markdown or JSON: copy it or save it to a file. |
 | `/clear` | Clear the screen. The session is kept. |
 | `/thinking` | Show or hide reasoning. |
@@ -569,6 +573,41 @@ like any other.
 Commands that change the session wait until the current turn is finished.
 Press **Esc** first to interrupt it. `/new` and `/sessions` do not wait
 while tabs are on: the running turn goes on in its tab.
+
+## Artifacts
+
+<a id="artifacts"></a>Each session has one list of what it produced
+([D106](decisions/d106.md)): what the agent made with the
+[`artifact` tool](tools.md#artifact) (documents, code, diagrams, tables
+and pages, every version kept), the renderable files its tools wrote, and
+the files a phone [shared](remote.md#what-a-phone-can-and-cant-do-yet).
+
+- **Cards.** Each item is a card in the transcript where it was made:
+  its title, then its type, version (an artifact's), size and id, then
+  when it goes: `kept until 4 January (30 days after this session was last
+  used)`. A file the session wrote is yours and `never expires`. A new
+  version moves the card to where it was made; an item that went (the
+  session's artifacts expired, a written file was deleted) keeps its card,
+  marked `gone`. The session's first item adds a note, once: "Artifacts
+  are kept until 30 days after you last use this session. Save one to keep
+  it for good: /artifacts save."
+- **Opening one.** `/artifacts` lists them; Enter (or `/artifacts open
+  ID`) opens one. Markdown is rendered, CSV and TSV are shown as a table,
+  code and JSON are highlighted, text is shown as it is: **↑/↓**,
+  **PgUp/PgDn**, **Home/End** scroll, **Esc** (or **q**) closes. HTML, SVG
+  and Mermaid are shown as source, and **o** opens them in the browser (the
+  system's viewer) from a file, never served. PDFs, spreadsheets and
+  images open in the system's viewer. Opening one counts as using the
+  session.
+- **Keeping one.** Artifacts and shared files are kept until 30 days
+  after you last use the session (any prompt, opening it, opening or
+  saving an item). `/artifacts save ID [PATH]` copies one into the
+  project, where it never expires.
+- **Warned ahead.** `/sessions`, the [open menu](#projects-worktrees-and-other-folders)
+  and `telchar session list` flag a session whose unsaved items expire
+  within 7 days (`3 artifacts expire on 4 January`). Once a day, the start
+  screen lists those sessions, each with the command that opens it
+  (`telchar -s ses_…`).
 
 ## Exporting a session
 
