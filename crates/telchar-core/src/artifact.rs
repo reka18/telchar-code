@@ -1447,6 +1447,33 @@ pub fn list_changes(store: &Store, buckets: &Buckets, owner: &str) -> (Vec<Recor
         .unwrap_or_default()
 }
 
+/// Every item session `owner`'s bucket ever held, gone ones included
+/// (marked so), oldest first (by `created`): what a transcript shows as
+/// cards when it's rebuilt from history. Checks the bucket first, so an
+/// item gone since is marked so (its `removed` waits, as for [`list`]).
+pub fn history(store: &Store, buckets: &Buckets, owner: &str) -> Vec<Record> {
+    if !crate::session_bucket::valid_id(owner) {
+        return vec![];
+    }
+    list_changes(store, buckets, owner);
+    store
+        .with_conn(|conn| {
+            ensure(conn)?;
+            let mut out = Vec::new();
+            for r in rows(conn, owner)? {
+                let versions = if r.source == Source::Tool {
+                    versions_of(conn, owner, &r.id)?
+                } else {
+                    vec![]
+                };
+                out.push(record_of(buckets, owner, &r, &versions));
+            }
+            out.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
+            Ok(out)
+        })
+        .unwrap_or_default()
+}
+
 /// The items of session `owner`'s bucket that went without the stream
 /// being told (an expired bucket, a file deleted from outside, noticed by
 /// a list or by the gateway while nobody was watching), each once: their
@@ -1601,6 +1628,23 @@ pub fn summary(store: &Store, buckets: &Buckets, owner: &str) -> Option<Summary>
         expires_at: buckets.expires_at(owner),
         unsaved: items.iter().filter(|r| r.unsaved()).count(),
     })
+}
+
+/// The sessions whose buckets in `buckets` have unsaved items that go
+/// within [`WARN_MS`] of `now`, soonest first: each owner and its
+/// [`Summary`]. Only buckets whose clock is that close are opened.
+pub fn expiring(store: &Store, buckets: &Buckets, now: i64) -> Vec<(String, Summary)> {
+    let mut out: Vec<(String, Summary)> = buckets
+        .ids()
+        .into_iter()
+        .filter(|id| buckets.expires_at(id).is_some_and(|e| e - now <= WARN_MS))
+        .filter_map(|id| {
+            let s = summary(store, buckets, &id)?;
+            s.flagged(now).then_some((id, s))
+        })
+        .collect();
+    out.sort_by(|a, b| (a.1.expires_at, &a.0).cmp(&(b.1.expires_at, &b.0)));
+    out
 }
 
 /// Why a save didn't happen.
@@ -1766,6 +1810,39 @@ pub fn save(
     folder: &Path,
     dest: &Path,
 ) -> Result<Saved, SaveError> {
+    save_as(store, buckets, owner, aid, version, folder, dest, false)
+}
+
+/// [`save`], over the file at `dest` when there is one: the person said
+/// to replace it (the terminal asks first; the phone's route never does).
+/// The copy is written beside it under a name of its own and renamed over
+/// it, so `dest` is the old file or the whole copy, never half of one, and
+/// a link at `dest` is replaced, never followed. A folder there isn't
+/// replaced ([`SaveError::Exists`]).
+#[allow(clippy::too_many_arguments)]
+pub fn replace(
+    store: &Store,
+    buckets: &Buckets,
+    owner: &str,
+    aid: &str,
+    version: Option<u32>,
+    folder: &Path,
+    dest: &Path,
+) -> Result<Saved, SaveError> {
+    save_as(store, buckets, owner, aid, version, folder, dest, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_as(
+    store: &Store,
+    buckets: &Buckets,
+    owner: &str,
+    aid: &str,
+    version: Option<u32>,
+    folder: &Path,
+    dest: &Path,
+    over: bool,
+) -> Result<Saved, SaveError> {
     let io = |e: std::io::Error| SaveError::Io(e.to_string());
     let (rec, src) =
         content_path(store, buckets, owner, aid, version).ok_or(SaveError::NotFound)?;
@@ -1777,6 +1854,19 @@ pub fn save(
         return Err(SaveError::NotFound);
     }
     make_parents(folder, dest)?;
+    if over && std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_dir()) {
+        return Err(SaveError::Exists(dest.to_path_buf()));
+    }
+    // Replacing: the copy is written beside it first, then renamed over it.
+    let written = if over {
+        let name = dest.file_name().ok_or(SaveError::Outside)?;
+        let mut tmp = std::ffi::OsString::from(".");
+        tmp.push(name);
+        tmp.push(format!(".telchar-save-{}", new_id(Source::Tool)));
+        dest.with_file_name(tmp)
+    } else {
+        dest.to_path_buf()
+    };
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -1784,7 +1874,7 @@ pub fn save(
         use std::os::unix::fs::OpenOptionsExt;
         o.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut to = match o.open(dest) {
+    let mut to = match o.open(&written) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(SaveError::Exists(dest.to_path_buf()))
@@ -1799,8 +1889,33 @@ pub fn save(
     let r = std::io::copy(&mut from, &mut to).and_then(|_| to.sync_all());
     if let Err(e) = r {
         drop(to);
-        let _ = std::fs::remove_file(dest);
+        let _ = std::fs::remove_file(&written);
         return Err(io(e));
+    }
+    drop(to);
+    if over {
+        // The parent is checked again: still the real folder inside.
+        let parent_ok = dest
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|p| Some(p.as_path()) == dest.parent());
+        let r = if parent_ok {
+            std::fs::rename(&written, dest)
+        } else {
+            Err(std::io::Error::other("its folder changed"))
+        };
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&written);
+            return Err(
+                if std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_dir()) {
+                    SaveError::Exists(dest.to_path_buf())
+                } else if parent_ok {
+                    io(e)
+                } else {
+                    SaveError::Outside
+                },
+            );
+        }
     }
     let saved = Saved {
         path: dest.display().to_string(),

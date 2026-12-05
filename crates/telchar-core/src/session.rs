@@ -2588,6 +2588,17 @@ impl Session {
         }
     }
 
+    /// Every item the bucket ever held, gone ones marked so, oldest first
+    /// (D106): the cards of a transcript rebuilt from history.
+    pub fn artifact_history(&self) -> Vec<crate::artifact::Record> {
+        match self.bucket() {
+            Some((st, owner)) => {
+                crate::artifact::history(st, &crate::session_bucket::Buckets::here(), owner)
+            }
+            None => vec![],
+        }
+    }
+
     /// The bucket's items that went without the stream being told, each
     /// once (D106): checked now, so a file deleted since is among them.
     /// The turn's end tells its sink; a frontend may call this when it

@@ -290,6 +290,21 @@ impl Buckets {
         gone
     }
 
+    /// The sessions that have a bucket here (a real folder with a valid
+    /// clock), by id.
+    pub fn ids(&self) -> Vec<String> {
+        let Ok(rd) = std::fs::read_dir(&self.root) else {
+            return vec![];
+        };
+        let mut out: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|id| valid_id(id) && self.is_bucket(id))
+            .collect();
+        out.sort();
+        out
+    }
+
     /// [`Buckets::sweep_at`] now.
     pub fn sweep(&self) -> Vec<String> {
         self.sweep_at(now_ms())

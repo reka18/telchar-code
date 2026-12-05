@@ -1324,3 +1324,172 @@ fn a_save_never_makes_its_folders_through_a_link() {
     );
     assert!(!elsewhere.exists());
 }
+
+/// Stage 2 (D106): the whole history a transcript rebuilds its cards from,
+/// gone items included and marked, oldest first; another session's never.
+#[test]
+fn the_history_keeps_gone_items_marked_oldest_first() {
+    let e = env();
+    assert!(history(&e.store, &e.b, "ses_a").is_empty());
+    assert!(history(&e.store, &e.b, "../x").is_empty(), "no such owner");
+    let a = made(&e, "ses_a", &ask("markdown", "First", "1"));
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let p = e.project.join("w.md");
+    std::fs::write(&p, "w").unwrap();
+    let f = note(&e, &p).unwrap().record().clone();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let b = made(&e, "ses_a", &ask("text", "Third", "3"));
+    made(&e, "ses_b", &ask("text", "Elsewhere", "x"));
+    let h = history(&e.store, &e.b, "ses_a");
+    assert_eq!(
+        h.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        [a.id.as_str(), f.id.as_str(), b.id.as_str()]
+    );
+    assert!(h[0].first && !h[1].first && !h[2].first);
+    // The file deleted: still in the history, gone; not in the list.
+    std::fs::remove_file(&p).unwrap();
+    let h = history(&e.store, &e.b, "ses_a");
+    assert_eq!(h.len(), 3);
+    assert!(h[1].gone, "{:?}", h[1]);
+    assert!(!h[0].gone && !h[2].gone);
+    assert_eq!(list(&e.store, &e.b, "ses_a").len(), 2);
+    // Its removed still waits for whoever tells the stream.
+    let told = take_removed(&e.store, &e.b, "ses_a");
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].record().id, f.id);
+    // The bucket expired: everything but the file item is gone too.
+    let exp = e.b.expires_at("ses_a").unwrap();
+    e.b.sweep_at(exp);
+    assert!(history(&e.store, &e.b, "ses_a").iter().all(|r| r.gone));
+}
+
+/// The start screen's list: only buckets with unsaved items within 7
+/// days, soonest first; saved and file-only buckets never.
+#[test]
+fn expiring_lists_only_unsaved_buckets_within_seven_days() {
+    let e = env();
+    let now = crate::store::now();
+    assert!(expiring(&e.store, &e.b, now).is_empty());
+    made(&e, "ses_a", &ask("text", "A", "1"));
+    made(&e, "ses_b", &ask("text", "B", "2"));
+    let c = made(&e, "ses_c", &ask("text", "C", "3"));
+    // A file-only session: no bucket clock, never listed.
+    let p = e.project.join("f.md");
+    std::fs::write(&p, "f").unwrap();
+    note_file(&e.store, &e.b, "ses_d", "ses_d", &p, None, "c").unwrap();
+    // ses_b used later than ses_a: it goes later.
+    e.b.touch_at("ses_b", e.b.last_used("ses_a").unwrap() + 1000);
+    let dest = save_target(&e.project, Some("c.txt"), &c.name).unwrap();
+    save(&e.store, &e.b, "ses_c", &c.id, None, &e.project, &dest).unwrap();
+    assert!(expiring(&e.store, &e.b, now).is_empty(), "fresh");
+    let a_exp = e.b.expires_at("ses_a").unwrap();
+    let soon = expiring(&e.store, &e.b, a_exp - WARN_MS);
+    assert_eq!(
+        soon.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["ses_a"]
+    );
+    let later = expiring(&e.store, &e.b, a_exp);
+    assert_eq!(
+        later.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["ses_a", "ses_b"],
+        "soonest first; the saved one and the file-only one never"
+    );
+    assert_eq!(later[0].1.unsaved, 1);
+    assert_eq!(e.b.ids(), ["ses_a", "ses_b", "ses_c"]);
+}
+
+/// The terminal's Replace: the copy replaces the file whole, a link there
+/// is replaced and never followed, a folder there is never replaced, and
+/// the save is recorded at the path asked for.
+#[test]
+fn replace_swaps_the_file_whole_and_never_follows_a_link() {
+    let e = env();
+    let r = made(&e, "ses_a", &ask("markdown", "Notes", "new"));
+    let dest = save_target(&e.project, None, &r.name).unwrap();
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, "old").unwrap();
+    assert!(matches!(
+        save(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dest),
+        Err(SaveError::Exists(_))
+    ));
+    let s = replace(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dest).unwrap();
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+    assert_eq!(s.path, dest.display().to_string());
+    let left: Vec<_> = std::fs::read_dir(dest.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(left.len(), 1, "no temporary copy left: {left:?}");
+    // Replacing where nothing is: an ordinary save.
+    let fresh = e.project.join("fresh.md");
+    replace(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &fresh).unwrap();
+    assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "new");
+    // A folder in the way stays.
+    let dir = e.project.join("adir");
+    std::fs::create_dir_all(dir.join("inside")).unwrap();
+    assert!(matches!(
+        replace(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dir),
+        Err(SaveError::Exists(_))
+    ));
+    assert!(dir.join("inside").is_dir());
+    #[cfg(unix)]
+    {
+        let outside = e.t.path().canonicalize().unwrap().join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        let link = e.project.join("link.md");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        replace(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &link).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert!(!std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "new");
+    }
+    let (rec, _) = get(&e.store, &e.b, "ses_a", &r.id).unwrap();
+    assert!(rec
+        .saved
+        .iter()
+        .any(|s| s.path == dest.display().to_string()));
+    // Gone or unknown: nothing written.
+    let nowhere = e.project.join("nowhere.md");
+    assert_eq!(
+        replace(
+            &e.store,
+            &e.b,
+            "ses_a",
+            "a_00000000",
+            None,
+            &e.project,
+            &nowhere
+        )
+        .unwrap_err(),
+        SaveError::NotFound
+    );
+    assert!(!nowhere.exists());
+}
+
+/// Bounded property: replacing again and again leaves exactly the latest
+/// copy and no temporary files, whatever the content.
+#[test]
+fn replacing_repeatedly_leaves_only_the_latest_copy() {
+    let e = env();
+    let r = made(&e, "ses_a", &ask("text", "T", "v0"));
+    let dest = save_target(&e.project, Some("out/t.txt"), &r.name).unwrap();
+    for i in 1..=25u32 {
+        let content = "x".repeat((i as usize * 37) % 500);
+        version_of_text(&e, &r.id, &content);
+        replace(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), content, "{i}");
+    }
+    assert_eq!(
+        std::fs::read_dir(dest.parent().unwrap()).unwrap().count(),
+        1
+    );
+    let (rec, _) = get(&e.store, &e.b, "ses_a", &r.id).unwrap();
+    assert_eq!(rec.saved.len(), 25);
+}
+
+fn version_of_text(e: &Env, id: &str, content: &str) {
+    let a =
+        Ask::parse(&json!({"id": id, "type": "text", "title": "T", "content": content})).unwrap();
+    make(&e.store, &e.b, "ses_a", "ses_a", &a, None, "c").unwrap();
+}
