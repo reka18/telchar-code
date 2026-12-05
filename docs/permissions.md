@@ -437,9 +437,17 @@ session's.
   command naming one is refused before it runs (whatever the command),
   the sandbox lets no command read the sessions folder but its own
   shared folder, and on Claude Code's own tools Telchar's hook refuses
-  them (below). On Claude Code a shell command naming even the session's
-  own shared folder is refused: its Read tool reads the files instead.
-  Like the host's files, this is checked before any rule.
+  them (below). A glob that could match another session's files (`cat
+  ~/.local/share/telchar/sess*/*/shared/*`) is refused like a path that
+  names them, and a search over the sessions folder skips them
+  (Telchar's grep and glob) or is refused (Claude Code's `Grep`, `Glob`
+  and `LS` from the data folder or the sessions folder). On Claude Code
+  a shell command naming even the session's own shared folder is
+  refused: its Read tool reads the files instead. Like the host's files,
+  this is checked before any rule.
+- **What isn't caught** on Claude Code's own tools: a `Grep` or `Glob`
+  from above the data folder (your home folder, say), which Telchar
+  can't tell from any other search there.
 
 Uploads still arriving from a phone (`remote-shares` in the data folder)
 are kept like the photos waiting for their message: reading or changing

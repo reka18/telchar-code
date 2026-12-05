@@ -324,3 +324,70 @@ fn random_paths_never_open_another_sessions_bucket() {
     }
     assert!(rec.actions().is_empty());
 }
+
+/// Review (PR #194): globs and searches from a parent folder reached
+/// another session's bucket. A shell glob that could match inside the
+/// buckets' folder but outside the own bucket is refused, `cd` followed;
+/// grep and glob from a parent folder skip other sessions' buckets and
+/// still find the own shared files.
+#[tokio::test(flavor = "multi_thread")]
+async fn globs_and_searches_from_a_parent_never_reach_another_sessions_bucket() {
+    let w = world();
+    let env = permissive(&w, "ses_a");
+    let ctx = env.ctx();
+    let data = w.root.parent().unwrap().to_path_buf();
+    let sess = s(&data.join("sess"));
+    for cmd in [
+        format!("cat {sess}*/ses_b/shared/*"),
+        format!("cat {}/*/shared/*", s(&w.root)),
+        format!("cat {}/ses_?/shared/report.pdf", s(&w.root)),
+        format!("cat {}/ses_[ab]/shared/report.pdf", s(&w.root)),
+        format!("cd {} && cat */*/shared/*", s(&data)),
+        format!("cd {} && cat */shared/*", s(&w.root)),
+        format!("cd {} && cd sessions && cat ses_*/shared/*", s(&data)),
+        format!("cat {}/ses_a/*", s(&w.root)),
+    ] {
+        let r = Tool::Shell.run(&ctx, &json!({"command": cmd})).await;
+        let e = r.err().unwrap_or_default();
+        assert!(e.contains("another Telchar session"), "{cmd}: {e}");
+    }
+    // The own shared folder, by a glob.
+    let (env2, _) = asking(&w, "ses_a");
+    let own = format!("cat {}/ses_a/shared/*", s(&w.root));
+    let r = Tool::Shell.run(&env2.ctx(), &json!({"command": own})).await;
+    if let Err(e) = &r {
+        assert!(!e.contains("another Telchar session"), "{e}");
+    }
+    let r = Tool::Shell
+        .run(
+            &env2.ctx(),
+            &json!({"command": format!("cd {} && cat *.pdf", s(&w.root.join("ses_a/shared")))}),
+        )
+        .await;
+    if let Err(e) = &r {
+        assert!(!e.contains("another Telchar session"), "{e}");
+    }
+
+    // Telchar's grep and glob from the data folder: only the own files.
+    let out = Tool::Grep
+        .run(&ctx, &json!({"pattern": "PDF", "path": s(&data)}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("ses_a/shared/report.pdf"), "{out}");
+    assert!(!out.contains("ses_b"), "{out}");
+    let out = Tool::Glob
+        .run(&ctx, &json!({"pattern": "**/*", "path": s(&data)}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("ses_a/shared/report.pdf"), "{out}");
+    assert!(!out.contains("ses_b"), "{out}");
+    assert!(!out.contains("bucket.json"), "{out}");
+    let out = Tool::Glob
+        .run(&ctx, &json!({"pattern": "*/shared/*", "path": s(&w.root)}))
+        .await
+        .map(|o| o.content)
+        .unwrap_or_else(|e| e);
+    assert!(!out.contains("ses_b"), "{out}");
+}

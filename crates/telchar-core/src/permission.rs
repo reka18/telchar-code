@@ -668,6 +668,14 @@ impl Gate {
         self.private = Arc::new(lock);
     }
 
+    /// The private folders' guard (D105), for a search to skip other
+    /// sessions' buckets while it walks ([`Guard::prunes`]).
+    ///
+    /// [`Guard::prunes`]: telchar_ai::claude_agent::guard::Guard::prunes
+    pub fn private_walk(&self) -> &telchar_ai::claude_agent::guard::Guard {
+        self.private_guard()
+    }
+
     fn private_guard(&self) -> &telchar_ai::claude_agent::guard::Guard {
         self.private.get_or_init(|| {
             telchar_ai::claude_agent::guard::Guard::new(
@@ -703,9 +711,17 @@ impl Gate {
     }
 
     /// The refusal when shell command `command`, run in `cwd`, names
-    /// another session's bucket (D105): best effort, as for the protected
-    /// paths (`cd` followed, quotes read through); the sandbox is the floor
-    /// under it. The session's own shared folder may be named.
+    /// another session's bucket (D105), or has a glob that could match a
+    /// file in one: best effort, as for the protected paths (`cd`
+    /// followed, quotes read through); the sandbox is the floor under it.
+    /// The session's own shared folder may be named.
+    ///
+    /// What the D105 checks don't catch: a command reaching a bucket in a
+    /// way its text doesn't show (the sandbox still stops it here), and,
+    /// through the D96 hook for Claude Code's own tools, a `Grep` or
+    /// `Glob` from above Telchar's data folder (the home folder, say),
+    /// which can't be told from any other search there. Telchar's own grep
+    /// and glob skip other sessions' buckets wherever they search from.
     pub fn shell_private_refusal(&self, command: &str, cwd: &std::path::Path) -> Option<String> {
         self.private_guard().check_command(command, cwd)
     }
