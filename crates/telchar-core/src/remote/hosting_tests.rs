@@ -105,6 +105,8 @@ fn world(answer: Answer, comes_up: bool, hosting: bool) -> W {
             })
         },
         start_wait: Duration::from_millis(400),
+        buckets: crate::session_bucket::Buckets::new(tmp.path().join("sessions")),
+        stall: crate::remote::session_files::STALL,
         uploads: Arc::new(
             Uploads::open(&tmp.path().join(uploads::DIR), Default::default()).unwrap(),
         ),

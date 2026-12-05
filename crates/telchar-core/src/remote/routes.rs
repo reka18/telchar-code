@@ -27,7 +27,7 @@ use super::tap::{Answer, Command, Photo};
 use super::uploads::{self, Ticket, Uploads};
 use crate::permission::Reply as PermissionReply;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -51,6 +51,7 @@ pub const FEATURES: &[&str] = &[
     "tool_output",
     "snapshot_limit",
     "compression",
+    "session_files",
 ];
 
 /// The most photos one message may carry.
@@ -110,6 +111,11 @@ pub struct Ctx {
     pub grant: super::hosting::GrantFn,
     /// How long a started or reopened session may take to come up.
     pub start_wait: std::time::Duration,
+    /// The sessions' buckets (D105): their shared folders and last-used
+    /// clocks.
+    pub buckets: crate::session_bucket::Buckets,
+    /// How long a file's transfer may send nothing before it's reset.
+    pub stall: std::time::Duration,
 }
 
 /// The machine's home relay (`None` until it has one) and every direct
@@ -140,6 +146,11 @@ pub enum Reply {
     Frames(mpsc::Receiver<Item>),
     /// One tool call's output, compressed whole (D64).
     Encoded(super::frames::Encoded),
+    /// One of a session's files (D105), or its head alone.
+    File(super::session_files::Sending),
+    /// A response's bytes as they are: an error's head without its body,
+    /// answering a `HEAD`.
+    Raw(Vec<u8>),
 }
 
 fn not_found() -> Reply {
@@ -227,6 +238,9 @@ pub async fn route_with(ctx: Arc<Ctx>, req: &Request, ticket: Option<Ticket>) ->
             }
             let id = id.to_string();
             match (get, rest) {
+                (_, ["files", "open"]) if get || req.method == "HEAD" => {
+                    open_file(ctx, &id, req).await
+                }
                 (true, []) => show(ctx, &id, req).await,
                 (true, ["messages"]) => messages(ctx, &id, req).await,
                 (true, ["media", r @ ..]) => media(ctx, &id, r).await,
@@ -1226,6 +1240,134 @@ async fn media(ctx: Arc<Ctx>, id: &str, r: &[&str]) -> Reply {
     }
 }
 
+/// `HEAD` or `GET /v1/sessions/{id}/files/open?path=PATH` (D105): one of
+/// the session's files, checked by [`super::session_files`], after the
+/// device's grant is checked again.
+async fn open_file(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
+    use super::session_files as sf;
+    let head = req.method == "HEAD";
+    // A `HEAD` gets an error's head alone.
+    let fail = |r: Response| {
+        if head {
+            Reply::Raw(r.head_bytes())
+        } else {
+            Reply::Json(r)
+        }
+    };
+    let path = match sf::decode_path(&req.query) {
+        Ok(p) => p,
+        Err(m) => return fail(bad(m)),
+    };
+    let confirmed = match sf::confirmed(req) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let low = match super::low::wants_low(req) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    let Some(grants) = (ctx.recheck)() else {
+        return fail(not_found_response());
+    };
+    if !has_grant(&grants, id) {
+        return fail(not_found_response());
+    }
+    let held_dir = ctx
+        .owners
+        .held(id)
+        .and_then(|h| h.info["directory"].as_str().map(PathBuf::from));
+    let (c, sid, p) = (ctx.clone(), id.to_string(), path.clone());
+    let checked = blocking(move || {
+        let db = sessions(&c);
+        let stored = db.as_ref().and_then(|d| d.get(&sid).ok().flatten());
+        let folder = held_dir.or_else(|| stored.as_ref().map(|i| PathBuf::from(&i.directory)));
+        // No such session at all.
+        if folder.is_none() && stored.is_none() {
+            return Err(sf::Refused::NotFound);
+        }
+        let scope = sf::scope(db.as_ref(), &sid, folder.as_deref(), &c.buckets);
+        let mut data: Vec<PathBuf> = c
+            .sessions_db
+            .iter()
+            .filter_map(|p| p.parent().map(Path::to_path_buf))
+            .collect();
+        data.extend(c.snapshots.parent().map(Path::to_path_buf));
+        let guards = sf::Guards::new(&sid, &c.buckets, &data);
+        sf::check(&p, &scope, &guards)
+    })
+    .await;
+    let shown = path.display().to_string();
+    let found = match checked {
+        Some(Ok(f)) => f,
+        Some(Err(r)) => {
+            if matches!(r, sf::Refused::Secret(_) | sf::Refused::Protected(_)) {
+                (ctx.audit)("file_refused", Some(id), Some(&shown));
+            }
+            return fail(r.response());
+        }
+        None => {
+            return fail(Response::error(
+                500,
+                "internal",
+                "the machine couldn't check the file",
+            ))
+        }
+    };
+    let (status, headers, body) = match sf::plan(&found, req, head, confirmed, low) {
+        sf::Plan::Error(r) => return fail(r),
+        sf::Plan::Send {
+            status,
+            headers,
+            body,
+        } => (status, headers, body),
+    };
+    // A place to send from, held until the last byte goes.
+    let place = match body {
+        Some(_) => match ctx.places.take().await {
+            Some(p) => Some(p),
+            None => {
+                return fail(Response::error(
+                    503,
+                    "unavailable",
+                    "the gateway is stopping",
+                ))
+            }
+        },
+        None => None,
+    };
+    let body = match body {
+        Some((start, len)) => {
+            let f = found.clone();
+            match blocking(move || sf::open(&f)).await {
+                Some(Ok(file)) => Some((file, start, len)),
+                // Replaced or changed since it was checked: as if missing.
+                _ => return fail(sf::Refused::NotFound.response()),
+            }
+        }
+        None => None,
+    };
+    (ctx.audit)(
+        if head { "file_checked" } else { "file_opened" },
+        Some(id),
+        Some(&shown),
+    );
+    // Opening a file is a use of the session (D105, D106).
+    if !head {
+        let (b, sid) = (ctx.buckets.clone(), id.to_string());
+        let _ = blocking(move || b.touch(&sid)).await;
+    }
+    Reply::File(sf::Sending {
+        head: sf::head_text(status, &headers),
+        body,
+        stall: ctx.stall,
+        _place: place,
+    })
+}
+
+fn not_found_response() -> Response {
+    Response::error(404, "not_found", "no such session or route")
+}
+
 /// `GET /v1/sessions/{id}/events`, resuming after `Last-Event-ID` (S5).
 async fn events(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
     let low = match super::low::wants_low(req) {
@@ -1279,6 +1421,8 @@ mod tests {
             hosting: None,
             grant: Arc::new(|_| false),
             start_wait: std::time::Duration::from_secs(1),
+            buckets: crate::session_bucket::Buckets::new(tmp.path().join("sessions")),
+            stall: super::super::session_files::STALL,
             uploads: Arc::new(
                 Uploads::open(&tmp.path().join(uploads::DIR), Default::default()).unwrap(),
             ),
@@ -1350,6 +1494,8 @@ mod tests {
                 hosting: None,
                 grant: Arc::new(|_| false),
                 start_wait: base.start_wait,
+                buckets: base.buckets.clone(),
+                stall: base.stall,
                 uploads: base.uploads.clone(),
                 places: base.places.clone(),
                 node_id: base.node_id.clone(),

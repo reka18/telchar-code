@@ -137,6 +137,12 @@ pub struct Options {
     pub host_dir: Option<PathBuf>,
     /// How long a session a phone started or reopened may take to come up.
     pub start_wait: Duration,
+    /// The sessions' buckets (D105): `sessions` beside the session store
+    /// when `None`.
+    pub buckets: Option<PathBuf>,
+    /// How long a file's transfer may send nothing before it's reset
+    /// ([`super::session_files::STALL`]).
+    pub stall: Duration,
 }
 
 /// How long a pairing dialog waits for the home relay at most (D85): short,
@@ -187,6 +193,17 @@ impl Options {
             guard: Default::default(),
             host_dir: crate::host::dir().ok(),
             start_wait: Duration::from_secs(20),
+            buckets: None,
+            stall: super::session_files::STALL,
+        }
+    }
+
+    /// The sessions' buckets this gateway serves.
+    pub fn buckets(&self) -> crate::session_bucket::Buckets {
+        match (&self.buckets, &self.sessions_db) {
+            (Some(b), _) => crate::session_bucket::Buckets::new(b),
+            (None, Some(db)) => crate::session_bucket::Buckets::beside(db),
+            (None, None) => crate::session_bucket::Buckets::here(),
         }
     }
 }
@@ -1792,6 +1809,16 @@ async fn remote_conn(state: &Shared, endpoint: &Endpoint, conn: Connection) {
                     let _ = send.write_all(e.head().as_bytes()).await;
                     let _ = send.write_all(&e.body).await;
                 }
+                Reply::File(f) => {
+                    // Stalled, or cut short: reset, so the device never
+                    // takes a cut body for a whole one.
+                    if super::session_files::pump(&mut send, f).await.is_err() {
+                        let _ = send.reset(0u32.into());
+                    }
+                }
+                Reply::Raw(bytes) => {
+                    let _ = send.write_all(&bytes).await;
+                }
             }
             let _ = send.finish();
             // The answer is never reset: the device has all of it before
@@ -1998,6 +2025,8 @@ async fn route(
                 })
             },
             start_wait: st.opts.start_wait,
+            buckets: st.opts.buckets(),
+            stall: st.opts.stall,
         })
     };
     super::routes::route_with(ctx, &req, ticket).await

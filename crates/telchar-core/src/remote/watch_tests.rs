@@ -74,6 +74,10 @@ impl W {
         Store::open(&self.db).unwrap()
     }
 
+    pub(super) fn sessions_db(&self) -> PathBuf {
+        self.sessions.clone()
+    }
+
     pub(super) fn sessions(&self) -> crate::store::Store {
         crate::store::Store::open(&self.sessions).unwrap()
     }
@@ -229,7 +233,8 @@ async fn the_machine_and_the_granted_sessions() {
             "detail_low",
             "tool_output",
             "snapshot_limit",
-            "compression"
+            "compression",
+            "session_files"
         ])
     );
     let l = get(&c, "/v1/sessions").await;
