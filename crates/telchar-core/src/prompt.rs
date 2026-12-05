@@ -45,12 +45,20 @@ pub fn attachments(tools: &[&str]) -> Option<&'static str> {
         .then(|| ATTACHMENTS.trim_end())
 }
 
+/// Guidance on the `artifact` tool (D106), only when it's offered.
+pub fn artifacts(tools: &[&str]) -> Option<&'static str> {
+    tools
+        .contains(&crate::artifact::TOOL)
+        .then_some(crate::artifact::PROMPT)
+}
+
 /// Everything every agent gets after its prompt for `tools`:
-/// [`shell_guidance`], then [`attachments`].
+/// [`shell_guidance`], [`attachments`], then [`artifacts`].
 pub fn guidance(tools: &[&str]) -> Option<String> {
     let parts: Vec<String> = [
         shell_guidance(tools),
         attachments(tools).map(str::to_string),
+        artifacts(tools).map(str::to_string),
     ]
     .into_iter()
     .flatten()
@@ -268,6 +276,41 @@ mod tests {
         assert!(!all.contains("${TOOL_GUIDANCE}"));
         let none = render(SYSTEM, &["read"]);
         assert!(!none.contains("edit tool") && !none.contains("${TOOL_GUIDANCE}"));
+    }
+
+    /// The artifact tool's section (D106) only when the tool is offered,
+    /// with every point the design names, for any prompt.
+    #[test]
+    fn the_artifacts_section_comes_only_with_the_tool() {
+        for tools in [
+            &["artifact"][..],
+            &["read", "artifact"],
+            &["shell", "artifact"],
+        ] {
+            for p in [
+                base("gpt-5", tools),
+                base("claude-x", tools),
+                own("Mine", tools),
+            ] {
+                assert_eq!(p.matches("# Artifacts").count(), 1, "{tools:?}");
+                for must in [
+                    "substantial, standalone content",
+                    "Keep short answers, small snippets and explanations in the reply",
+                    "(same id) rather than making a new one",
+                    "by its title",
+                ] {
+                    assert!(p.contains(must), "{tools:?}: {must}");
+                }
+            }
+        }
+        for tools in [&[][..], &["read", "shell", "write"]] {
+            assert!(!base("gpt-5", tools).contains("# Artifacts"), "{tools:?}");
+            assert!(!own("Mine", tools).contains("# Artifacts"));
+        }
+        assert_eq!(
+            own("Mine", &["artifact"]),
+            format!("Mine\n\n{}", crate::artifact::PROMPT)
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::time::Duration;
 use telchar_ai::{Message, Part, Role};
 
 /// A session in the store whose folder is `folder`.
-fn session_in(w: &W, id: &str, folder: &Path) {
+pub(super) fn session_in(w: &W, id: &str, folder: &Path) {
     let now = crate::store::now();
     w.sessions()
         .create(&crate::store::Info {
@@ -72,14 +72,18 @@ fn open_path(id: &str, p: &str) -> String {
     format!("/v1/sessions/{id}/files/open?path={q}")
 }
 
-async fn fetch(c: &iroh::endpoint::Connection, path: &str, headers: &[(&str, &str)]) -> Raw {
+pub(super) async fn fetch(
+    c: &iroh::endpoint::Connection,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Raw {
     tokio::time::timeout(WAIT, phone::fetch_with(c, path, headers))
         .await
         .unwrap()
         .unwrap()
 }
 
-async fn head(c: &iroh::endpoint::Connection, path: &str) -> Raw {
+pub(super) async fn head(c: &iroh::endpoint::Connection, path: &str) -> Raw {
     let (mut send, recv) = c.open_bi().await.unwrap();
     send.write_all(&super::http::request_bytes("HEAD", path, &[], b""))
         .await
@@ -91,11 +95,11 @@ async fn head(c: &iroh::endpoint::Connection, path: &str) -> Raw {
         .unwrap()
 }
 
-fn json_of(r: &Raw) -> serde_json::Value {
+pub(super) fn json_of(r: &Raw) -> serde_json::Value {
     serde_json::from_slice(&r.body).unwrap_or_default()
 }
 
-fn code(r: &Raw) -> (u16, String) {
+pub(super) fn code(r: &Raw) -> (u16, String) {
     (
         r.status,
         json_of(r)["error"]["code"]
@@ -105,14 +109,14 @@ fn code(r: &Raw) -> (u16, String) {
     )
 }
 
-struct Folders {
+pub(super) struct Folders {
     _tmp: tempfile::TempDir,
-    a: PathBuf,
-    b: PathBuf,
-    outside: PathBuf,
+    pub(super) a: PathBuf,
+    pub(super) b: PathBuf,
+    pub(super) outside: PathBuf,
 }
 
-fn folders() -> Folders {
+pub(super) fn folders() -> Folders {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let (a, b, outside) = (base.join("a"), base.join("b"), base.join("outside"));

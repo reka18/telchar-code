@@ -503,10 +503,34 @@ impl Guards {
         if let Some(d) = buckets.shared_dir(own) {
             entries.push(format!("!{}/*", d.display()));
         }
+        // Its own artifacts' versions (D106), sent by the artifacts route.
+        if let Some(d) = buckets.artifacts_dir(own) {
+            entries.push(format!("!{}/*", d.display()));
+        }
         Guards {
             secrets: crate::permission::secret_guards(),
             protected: telchar_ai::claude_agent::guard::Guard::new(&entries, dirs::home_dir()),
         }
+    }
+
+    /// Why `path` (as written, and resolved when given) may not be
+    /// written or sent: a secret file (403 `secret`) or one of Telchar's
+    /// own (403 `protected`). `None` when neither.
+    pub fn refuses(&self, written: &Path, real: Option<&Path>) -> Option<Refused> {
+        let mut names = vec![written.display().to_string()];
+        names.extend(real.map(|r| r.display().to_string()));
+        if crate::permission::guarded("read", &names, &self.secrets)
+            || crate::permission::guarded("edit", &names, &self.secrets)
+        {
+            return Some(Refused::Secret(format!(
+                "{} is a secret file (see the secret-file guards in docs/permissions.md)",
+                written.display()
+            )));
+        }
+        std::iter::once(written)
+            .chain(real)
+            .find_map(|p| self.protected.protects(p))
+            .map(Refused::Protected)
     }
 
     /// From the given secret guards and protected entries (tests).

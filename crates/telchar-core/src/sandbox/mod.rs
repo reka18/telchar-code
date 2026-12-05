@@ -639,16 +639,19 @@ fn own_protected(tmp_root: &Path) -> Vec<String> {
     out
 }
 
-/// Let `policy`'s commands read session `owner`'s shared folder (D105),
-/// inside the buckets' folder the policy protects: readable, never
-/// writable.
+/// Let `policy`'s commands read session `owner`'s shared folder (D105)
+/// and its artifacts folder (D106), inside the buckets' folder the policy
+/// protects: readable, never writable.
 pub fn open_bucket(policy: &mut Policy, owner: &str) {
-    let Some(d) = crate::session_bucket::Buckets::here().shared_dir(owner) else {
-        return;
-    };
-    let d = canonical(&d).display().to_string();
-    if !policy.readable.contains(&d) {
-        policy.readable.push(d);
+    let b = crate::session_bucket::Buckets::here();
+    for d in [b.shared_dir(owner), b.artifacts_dir(owner)]
+        .into_iter()
+        .flatten()
+    {
+        let d = canonical(&d).display().to_string();
+        if !policy.readable.contains(&d) {
+            policy.readable.push(d);
+        }
     }
 }
 

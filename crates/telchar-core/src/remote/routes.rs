@@ -53,6 +53,7 @@ pub const FEATURES: &[&str] = &[
     "compression",
     "session_files",
     "share_upload",
+    "artifacts",
 ];
 
 /// The most photos one message may carry.
@@ -164,7 +165,7 @@ pub enum Reply {
     Raw(Vec<u8>),
 }
 
-fn not_found() -> Reply {
+pub(super) fn not_found() -> Reply {
     Reply::Json(Response::error(
         404,
         "not_found",
@@ -185,12 +186,14 @@ fn granted(grants: &[Grant]) -> Granted {
 
 /// The session store, read-only use; `None` when it doesn't exist (the
 /// gateway never makes one).
-fn sessions(ctx: &Ctx) -> Option<crate::store::Store> {
+pub(super) fn sessions(ctx: &Ctx) -> Option<crate::store::Store> {
     let p = ctx.sessions_db.as_ref().filter(|p| p.exists())?;
     crate::store::Store::open(p).ok()
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(super) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     tokio::task::spawn_blocking(f).await.ok()
 }
 
@@ -251,6 +254,14 @@ pub async fn route_with(ctx: Arc<Ctx>, req: &Request, ticket: Option<Ticket>) ->
             match (get, rest) {
                 (_, ["files", "open"]) if get || req.method == "HEAD" => {
                     open_file(ctx, &id, req).await
+                }
+                (_, ["artifacts", aid, "content"]) if get || req.method == "HEAD" => {
+                    super::artifacts::content(ctx, &id, aid, req).await
+                }
+                (true, ["artifacts"]) => super::artifacts::list(ctx, &id).await,
+                (true, ["artifacts", aid]) => super::artifacts::show(ctx, &id, aid).await,
+                (false, ["artifacts", aid, "save"]) if req.method == "POST" => {
+                    super::artifacts::save(ctx, &id, aid, req).await
                 }
                 (true, []) => show(ctx, &id, req).await,
                 (true, ["messages"]) => messages(ctx, &id, req).await,
@@ -325,7 +336,7 @@ enum Drive {
     },
 }
 
-fn bad(m: &str) -> Response {
+pub(super) fn bad(m: &str) -> Response {
     Response::error(400, "bad_request", m)
 }
 
@@ -958,6 +969,29 @@ async fn list(ctx: Arc<Ctx>) -> Response {
         let id = v["id"].as_str().unwrap_or("").to_string();
         v["read_seq"] = marks.get(&id).map_or(Value::Null, |n| json!(n));
     }
+    // Each session's bucket, when it has items (D106), so the app can flag
+    // one that expires soon.
+    let (c, ids): (_, Vec<String>) = (
+        ctx.clone(),
+        out.iter()
+            .map(|v| v["id"].as_str().unwrap_or("").to_string())
+            .collect(),
+    );
+    let buckets = blocking(move || {
+        let Some(db) = sessions(&c) else {
+            return vec![None; ids.len()];
+        };
+        ids.iter()
+            .map(|id| super::artifacts::bucket_of(&c.owners, &db, &c.buckets, id))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    for (v, b) in out.iter_mut().zip(buckets) {
+        if let Some(b) = b {
+            v["bucket"] = b;
+        }
+    }
     Response::ok(Value::Array(out))
 }
 
@@ -992,15 +1026,20 @@ async fn show(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
         };
         let upto = snap["history_seq"].as_i64().unwrap_or(0);
         let (c, sid) = (ctx.clone(), id.to_string());
-        let ((messages, seqs, more), changed) = blocking(move || {
-            let (m, s, changed) = sessions(&c).map_or((vec![], vec![], 0), |db| {
+        let ((messages, seqs, more), changed, artifacts) = blocking(move || {
+            let (m, s, changed, a) = sessions(&c).map_or((vec![], vec![], 0, json!([])), |db| {
                 let (m, s) = super::light::stored(&db, &sid, upto, meta);
-                (m, s, db.history_changed_seq(&sid, upto).unwrap_or(0))
+                (
+                    m,
+                    s,
+                    db.history_changed_seq(&sid, upto).unwrap_or(0),
+                    super::artifacts::records_of(&c.owners, &db, &c.buckets, &sid),
+                )
             });
-            (newest(m, s, limit, low), changed)
+            (newest(m, s, limit, low), changed, a)
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|| (Default::default(), 0, json!([])));
         let info = &snap["info"];
         let mut v = item(id, info, snap["busy"].as_bool().unwrap_or(h.busy), &h.kind);
         v["effort"] = info["effort"].clone();
@@ -1019,6 +1058,8 @@ async fn show(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
         if limit.is_some() {
             v["more"] = json!(more);
         }
+        // The session's bucket (D106).
+        v["artifacts"] = artifacts;
         return Reply::Json(Response::ok(v));
     }
     let (c, sid) = (ctx.clone(), id.to_string());
@@ -1028,11 +1069,18 @@ async fn show(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
         let last = db.last_seq(&sid).unwrap_or(0);
         let changed = db.history_changed_seq(&sid, i64::MAX).unwrap_or(0);
         let (m, s) = super::light::stored(&db, &sid, i64::MAX, meta);
-        Some((info.clone(), newest(m, s, limit, low), last, changed))
+        let artifacts = super::artifacts::records_of(&c.owners, &db, &c.buckets, &sid);
+        Some((
+            info.clone(),
+            newest(m, s, limit, low),
+            last,
+            changed,
+            artifacts,
+        ))
     })
     .await
     .flatten();
-    let Some((info, (messages, seqs, more), last, changed)) = found else {
+    let Some((info, (messages, seqs, more), last, changed, artifacts)) = found else {
         return not_found();
     };
     let mut v = item(id, &stored_info(&info), false, "closed");
@@ -1047,6 +1095,8 @@ async fn show(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
         v["more"] = json!(more);
     }
     v["usage"] = json!(info.usage);
+    // The session's bucket (D106).
+    v["artifacts"] = artifacts;
     Reply::Json(Response::ok(v))
 }
 
@@ -1374,12 +1424,7 @@ async fn open_file(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
             return Err(sf::Refused::NotFound);
         }
         let scope = sf::scope(db.as_ref(), &sid, folder.as_deref(), &c.buckets);
-        let mut data: Vec<PathBuf> = c
-            .sessions_db
-            .iter()
-            .filter_map(|p| p.parent().map(Path::to_path_buf))
-            .collect();
-        data.extend(c.snapshots.parent().map(Path::to_path_buf));
+        let data = data_dirs(&c);
         let owner = crate::session_bucket::owner_of(db.as_ref(), &sid);
         let guards = sf::Guards::new(&owner, &c.buckets, &data);
         sf::check(&p, &scope, &guards)
@@ -1402,7 +1447,78 @@ async fn open_file(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
             ))
         }
     };
-    let (status, headers, body) = match sf::plan(&found, req, head, confirmed, low) {
+    send_found(
+        ctx,
+        id,
+        req,
+        found,
+        Sent {
+            confirmed,
+            low,
+            shown,
+            audit: ("file_checked", "file_opened"),
+            mime: None,
+        },
+    )
+    .await
+}
+
+/// The gateway's own data folders, protected from devices: the session
+/// store's and the snapshots' parents.
+pub(super) fn data_dirs(c: &Ctx) -> Vec<PathBuf> {
+    let mut data: Vec<PathBuf> = c
+        .sessions_db
+        .iter()
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .collect();
+    data.extend(c.snapshots.parent().map(Path::to_path_buf));
+    data
+}
+
+/// The folder session `id` works in: where the process holding it has
+/// it, else the store's. `None` when there's no such session.
+pub(super) fn session_folder(
+    held: Option<PathBuf>,
+    db: Option<&crate::store::Store>,
+    id: &str,
+) -> Option<PathBuf> {
+    let stored = db.and_then(|d| d.get(id).ok().flatten());
+    held.or_else(|| stored.map(|i| PathBuf::from(i.directory)))
+}
+
+/// How [`send_found`] sends a file.
+pub(super) struct Sent {
+    pub confirmed: bool,
+    pub low: bool,
+    /// What the audit log names.
+    pub shown: String,
+    /// The audit actions for a `HEAD` and a `GET`.
+    pub audit: (&'static str, &'static str),
+    /// The type to send in place of the one from the name (D106), sandboxed
+    /// when it's HTML or SVG.
+    pub mime: Option<String>,
+}
+
+/// Send `found` (checked) for `req` with D105's rules ([`super::session_files::plan`]):
+/// held under one of the gateway's places, opened only as checked, audited,
+/// and a `GET` is a use of session `id`.
+pub(super) async fn send_found(
+    ctx: Arc<Ctx>,
+    id: &str,
+    req: &Request,
+    found: super::session_files::Found,
+    sent: Sent,
+) -> Reply {
+    use super::session_files as sf;
+    let head = req.method == "HEAD";
+    let fail = |r: Response| {
+        if head {
+            Reply::Raw(r.head_bytes())
+        } else {
+            Reply::Json(r)
+        }
+    };
+    let (status, mut headers, body) = match sf::plan(&found, req, head, sent.confirmed, sent.low) {
         sf::Plan::Error(r) => return fail(r),
         sf::Plan::Send {
             status,
@@ -1410,6 +1526,23 @@ async fn open_file(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
             body,
         } => (status, headers, body),
     };
+    if let Some(mime) = &sent.mime {
+        let mut typed = false;
+        for (k, v) in headers.iter_mut() {
+            if k == "content-type" {
+                *v = mime.clone();
+                typed = true;
+            }
+        }
+        // HTML and SVG are drawn in a sandbox (D106).
+        if typed && crate::artifact::sandboxed(mime) {
+            headers.push((
+                "content-security-policy".to_string(),
+                crate::artifact::SANDBOX_CSP.to_string(),
+            ));
+        }
+    }
+    let shown = sent.shown;
     // A place to send from, held until the last byte goes.
     let place = match body {
         Some(_) => match ctx.places.take().await {
@@ -1436,7 +1569,7 @@ async fn open_file(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
         None => None,
     };
     (ctx.audit)(
-        if head { "file_checked" } else { "file_opened" },
+        if head { sent.audit.0 } else { sent.audit.1 },
         Some(id),
         Some(&shown),
     );
@@ -1454,7 +1587,7 @@ async fn open_file(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
 
 /// The user used session `id` from the phone (D105, D106): its bucket's
 /// clock (its root session's, for a subagent's) moves on.
-async fn touch_session(ctx: &Arc<Ctx>, id: &str) {
+pub(super) async fn touch_session(ctx: &Arc<Ctx>, id: &str) {
     let (c, sid) = (ctx.clone(), id.to_string());
     let _ = blocking(move || {
         let db = sessions(&c);
@@ -1464,14 +1597,14 @@ async fn touch_session(ctx: &Arc<Ctx>, id: &str) {
     .await;
 }
 
-fn not_found_response() -> Response {
+pub(super) fn not_found_response() -> Response {
     Response::error(404, "not_found", "no such session or route")
 }
 
 /// A device's request about session `id`'s shared files (D105), its
 /// grant checked again; `None` when it's gone or the session doesn't
 /// exist (404). The session's bucket: its own, or its root session's.
-async fn share_session(ctx: &Arc<Ctx>, id: &str) -> Option<String> {
+pub(super) async fn share_session(ctx: &Arc<Ctx>, id: &str) -> Option<String> {
     let grants = (ctx.recheck)()?;
     if !has_grant(&grants, id) {
         return None;

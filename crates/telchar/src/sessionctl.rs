@@ -164,6 +164,46 @@ pub(crate) fn line(depth: usize, s: &Info, when: &str, all: bool) -> String {
     out
 }
 
+/// Session `s`'s bucket (D106), when it has items: its own, or for a
+/// subagent's session its root session's.
+pub(crate) fn bucket(
+    db: &Store,
+    buckets: &telchar_core::session_bucket::Buckets,
+    s: &Info,
+) -> Option<telchar_core::artifact::Summary> {
+    let owner = telchar_core::session_bucket::owner_of(Some(db), &s.id);
+    telchar_core::artifact::summary(db, buckets, &owner)
+}
+
+/// `s` as `session list --json` shows it: its fields, and `bucket` when
+/// it has one (D106).
+pub(crate) fn with_bucket(
+    s: &Info,
+    bucket: Option<&telchar_core::artifact::Summary>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut v = serde_json::to_value(s)?;
+    if let Some(b) = bucket {
+        v["bucket"] = b.json();
+    }
+    Ok(v)
+}
+
+/// What a `session list` line adds for a bucket whose unsaved items
+/// expire within 7 days at `now` (D106): `  · 3 artifacts expire on 4
+/// January`, in yellow on a terminal (`colour`). `None` when it isn't
+/// flagged.
+pub(crate) fn flag(b: &telchar_core::artifact::Summary, now: i64, colour: bool) -> Option<String> {
+    if !b.flagged(now) {
+        return None;
+    }
+    let text = b.flag_text()?;
+    Some(if colour {
+        format!("  \x1b[33m· {text}\x1b[0m")
+    } else {
+        format!("  · {text}")
+    })
+}
+
 #[cfg(test)]
 #[path = "sessionctl_tests.rs"]
 mod tests;

@@ -97,6 +97,10 @@ pub trait Sink: Send {
     fn compaction_end(&mut self, _outcome: Result<&str, &str>) {}
     fn compacted(&mut self, _before: u64, _after: u64) {}
     fn todos(&mut self, _todos: &[Todo]) {}
+    /// An item of the session's bucket was created, updated or removed
+    /// (D106): sent right after the `tool_end` of the call that did it, so
+    /// a transcript puts its card at that call.
+    fn artifact(&mut self, _change: &crate::artifact::Change) {}
     /// Something worth telling the user that is not part of the answer.
     fn notice(&mut self, _message: &str) {}
     /// Instruction files a step's reads brought in (see [`crate::nearby`]),
@@ -171,6 +175,9 @@ impl Sink for ChildSink<'_> {
     }
     fn tool_change(&mut self, id: &str, path: &Path, before: Option<&str>) {
         self.parent.tool_change(id, path, before);
+    }
+    fn artifact(&mut self, change: &crate::artifact::Change) {
+        self.parent.artifact(change);
     }
     fn tool_progress(&mut self, id: &str, metadata: &serde_json::Value) {
         self.parent.tool_progress(id, metadata);
@@ -763,7 +770,12 @@ impl Session {
             Vec::new()
         };
         tools.retain(|t| !t.is_bus());
-        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        let mut names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        // The artifact tool's section (D106), when it's offered: every
+        // session has a bucket, so it hangs on the tools, store and rules.
+        if crate::artifact::offered(!tools.is_empty(), store.is_some(), true, &agent.permissions) {
+            names.push(crate::artifact::TOOL);
+        }
         let tmp = paths::tmp_dir();
         let _ = std::fs::create_dir_all(&tmp);
         let env_block = prompt::env_block(&prompt::Environment {
@@ -2496,6 +2508,15 @@ impl Session {
             .chain(execute)
             .chain(automation)
             .chain(media)
+            .chain(self.artifact_offered().then(|| {
+                let (description, parameters) = crate::artifact::spec();
+                telchar_ai::ToolSpec {
+                    name: crate::artifact::TOOL.into(),
+                    description,
+                    parameters,
+                    freeform: None,
+                }
+            }))
             .map(|t| self.supported_freeform(t))
             .collect()
     }
@@ -2537,6 +2558,121 @@ impl Session {
     pub fn touch_bucket(&self) {
         if let Some(owner) = self.gate.bucket_owner() {
             crate::session_bucket::touch(owner);
+        }
+    }
+
+    /// Whether the `artifact` tool is offered (D106): the agent has tools,
+    /// the session a store (the bucket's index) and a bucket, and no rule
+    /// denies it.
+    pub fn artifact_offered(&self) -> bool {
+        crate::artifact::offered(
+            !self.tools.is_empty(),
+            self.store.is_some(),
+            self.gate.bucket_owner().is_some(),
+            &self.agent.permissions,
+        )
+    }
+
+    /// Session `owner`'s bucket and this session's store, for the bucket.
+    fn bucket(&self) -> Option<(&crate::store::Store, &str)> {
+        Some((self.store.as_ref()?, self.gate.bucket_owner()?))
+    }
+
+    /// The bucket's items now (D106), newest first.
+    pub fn artifacts(&self) -> Vec<crate::artifact::Record> {
+        match self.bucket() {
+            Some((st, owner)) => {
+                crate::artifact::list(st, &crate::session_bucket::Buckets::here(), owner)
+            }
+            None => vec![],
+        }
+    }
+
+    /// The bucket's items that went without the stream being told, each
+    /// once (D106): checked now, so a file deleted since is among them.
+    /// The turn's end tells its sink; a frontend may call this when it
+    /// opens the session.
+    pub fn removed_artifacts(&self) -> Vec<crate::artifact::Change> {
+        match self.bucket() {
+            Some((st, owner)) => {
+                crate::artifact::take_removed(st, &crate::session_bucket::Buckets::here(), owner)
+            }
+            None => vec![],
+        }
+    }
+
+    /// Run the `artifact` tool's call `call` (D106): the answer, whether
+    /// it failed, and what it made.
+    fn run_artifact(
+        &mut self,
+        call: &str,
+        input: &serde_json::Value,
+    ) -> (String, bool, Option<crate::artifact::Change>) {
+        if let Err(e) = self.allowed(crate::artifact::TOOL, "*", "Make an artifact".into()) {
+            return (e, true, None);
+        }
+        let ask = match crate::artifact::Ask::parse(&tool::repair(input)) {
+            Ok(a) => a,
+            Err(e) => return (e, true, None),
+        };
+        // The message holding the call is stored before the call runs: the
+        // card goes there. A session not stored yet is stored now.
+        if !self.stored && self.store.is_some() {
+            return (
+                "the artifact couldn't be kept: the session isn't stored".into(),
+                true,
+                None,
+            );
+        }
+        let seq = self.seqs.last().copied().flatten();
+        let Some((st, owner)) = self.bucket() else {
+            return (
+                "artifacts aren't available in this session".into(),
+                true,
+                None,
+            );
+        };
+        let buckets = crate::session_bucket::Buckets::here();
+        match crate::artifact::make(st, &buckets, owner, &self.id, &ask, seq, call) {
+            Ok(change) => (
+                crate::artifact::answer(change.record()),
+                false,
+                Some(change),
+            ),
+            Err(e) => (e, true, None),
+        }
+    }
+
+    /// The files call `call` wrote, in the message last stored: the
+    /// renderable ones are the bucket's items (D106).
+    fn note_files(&self, paths: &[PathBuf], call: &str) -> Vec<crate::artifact::Change> {
+        let Some((st, owner)) = self.bucket() else {
+            return vec![];
+        };
+        if paths.is_empty() {
+            return vec![];
+        }
+        let seq = self.seqs.last().copied().flatten();
+        let buckets = crate::session_bucket::Buckets::here();
+        paths
+            .iter()
+            .filter_map(|p| crate::artifact::note_file(st, &buckets, owner, &self.id, p, seq, call))
+            .collect()
+    }
+
+    /// The shared files a prompt (stored as message `seq`) names (D105):
+    /// their items are placed there (D106).
+    fn name_shared(&self, text: &str, seq: i64) -> Vec<crate::artifact::Change> {
+        match self.bucket() {
+            Some((st, owner)) => crate::artifact::name_shared(
+                st,
+                &crate::session_bucket::Buckets::here(),
+                owner,
+                &self.id,
+                text,
+                seq,
+            ),
+            None => vec![],
         }
     }
 
@@ -2615,6 +2751,12 @@ impl Session {
         let _idle = (self.model.provider.protocol == telchar_ai::Protocol::ClaudeAgent)
             .then(|| ClaudeIdle(self.id.clone()));
         let r = self.turn_inner(origin, text, attached, sink).await;
+        // Items that went during the turn (a file the shell deleted) or
+        // before it while nobody was watching (an expired bucket): their
+        // `removed`, once each (D106).
+        for c in self.removed_artifacts() {
+            sink.artifact(&c);
+        }
         stop.finished = true;
         r
     }
@@ -2756,6 +2898,12 @@ impl Session {
         user.parts.extend(attached);
         let as_typed = as_typed.filter(|t| *t != crate::store::stored_text(&user));
         self.push(user)?;
+        // Shared files the prompt names (D105) are placed here (D106).
+        if let Some(Some(seq)) = self.seqs.last().copied() {
+            for c in self.name_shared(text, seq) {
+                sink.artifact(&c);
+            }
+        }
         if let (Some(metadata), Some(Some(seq))) = (prompt_metadata, self.seqs.last().copied()) {
             self.record(&Record::Metadata {
                 seq,
@@ -2969,10 +3117,28 @@ impl Session {
             // A paused Anthropic turn isn't silence: the provider resumes
             // it from the assistant message, which must stay last.
             let no_reply = runner::no_reply(&parts) && reason.raw.as_deref() != Some("pause_turn");
+            // The renderable files Claude Code's own tools wrote (D96) are
+            // the bucket's (D106), once the message holding them is stored.
+            let hosted: Vec<(String, Vec<PathBuf>)> = parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Hosted(h) if h.result.as_ref().is_some_and(|r| !r.is_error) => Some((
+                        h.id.clone(),
+                        crate::artifact::written_by(&h.name, &h.input, &self.cwd),
+                    )),
+                    _ => None,
+                })
+                .filter(|(_, p)| !p.is_empty())
+                .collect();
             self.push(Message {
                 role: Role::Assistant,
                 parts,
             })?;
+            for (call, paths) in hosted {
+                for c in self.note_files(&paths, &call) {
+                    sink.artifact(&c);
+                }
+            }
             if truncated > runner::OUTPUT_LIMIT_CONTINUATIONS {
                 if !calls.is_empty() {
                     self.push(Message {
@@ -3128,6 +3294,9 @@ impl Session {
                 self.turn.declined.store(false, Ordering::SeqCst);
                 // What the call reports it is about to change, once allowed.
                 let mut before: Vec<tool::Before> = Vec::new();
+                // What it did to the session's bucket (D106), sent after
+                // its result.
+                let mut changes: Vec<crate::artifact::Change> = Vec::new();
                 // Changes already settled per inner call (`execute`'s).
                 let mut settled: Vec<tool::Before> = Vec::new();
                 let mut media = Vec::new();
@@ -3165,6 +3334,11 @@ impl Session {
                     }
                     _ if name == crate::automation::TOOL && self.store.is_some() => {
                         self.run_automation(&input).await
+                    }
+                    _ if name == crate::artifact::TOOL && self.artifact_offered() => {
+                        let (content, is_error, change) = self.run_artifact(&id, &input);
+                        changes.extend(change);
+                        (content, is_error)
                     }
                     _ if name == tool::image_generate::NAME && self.media_tools[0] => {
                         self.run_media_generate(&name, &input).await
@@ -3292,6 +3466,20 @@ impl Session {
                     before.clear();
                 }
                 before.extend(settled);
+                // The renderable files it wrote are the bucket's (D106): a
+                // failed call wrote nothing, but a patch that failed midway
+                // wrote what it reports.
+                let mut wrote = if is_error {
+                    vec![]
+                } else {
+                    crate::artifact::written_by(&name, &input, &self.cwd)
+                };
+                for b in &before {
+                    if !wrote.contains(&b.path) {
+                        wrote.push(b.path.clone());
+                    }
+                }
+                changes.extend(self.note_files(&wrote, &id));
                 for b in before {
                     sink.tool_change(&id, &b.path, b.text.as_deref());
                     if self.store.is_none() {
@@ -3305,6 +3493,9 @@ impl Session {
                     sink.tool_media(&id, &media);
                 }
                 sink.tool_end(&id, &name, &content, is_error);
+                for c in &changes {
+                    sink.artifact(c);
+                }
                 plugins.event(
                     &self.loaded.config,
                     &crate::plugin::Event::ToolEnd {

@@ -1959,6 +1959,16 @@ mod link {
                     .collect();
             }
             "control" => control(h, tx, req, session, v),
+            // Artifact events the gateway noticed (D106): only those.
+            "artifacts" => {
+                if let Some(m) = h.mirror(session) {
+                    for e in v["events"].as_array().into_iter().flatten() {
+                        if e["type"] == "artifact" && e["artifact"].is_object() {
+                            m.push(e.clone());
+                        }
+                    }
+                }
+            }
             "synced" => {
                 if let Some(t) = v["req"]
                     .as_u64()

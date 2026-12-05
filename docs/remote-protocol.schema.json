@@ -71,7 +71,8 @@
                 "low_data",
                 "offset",
                 "incomplete",
-                "checksum"
+                "checksum",
+                "exists"
               ]
             },
             "message": {
@@ -79,7 +80,7 @@
               "type": "string"
             }
           },
-          "description": "Some codes add fields: confirm_needed has name, size and warning; too_large on a file has size; offset has offset."
+          "description": "Some codes add fields: confirm_needed has name, size and warning; too_large on a file has size; offset has offset. exists (a save) has path."
         }
       }
     },
@@ -326,7 +327,7 @@
           "const": 1
         },
         "features": {
-          "description": "What this machine supports; a client hides what isn't listed. \"watch\": the read routes and event streams (a feature, not a grant: every grant may use every feature listed); \"control\": abort, prompt answers and config; \"session_reply\": sending messages and slash commands; \"attachments\": photos with a message. \"undo\", \"diff\", \"jobs\", \"read_state\": undo and redo, a session's changes, its commands, and the device's read state. \"media_meta\": ?media=meta on the snapshot and messages routes, and GET /v1/sessions/{id}/media/{ref}. \"detail_low\": ?detail=low on the event streams, the snapshot and the messages route; \"tool_output\": GET /v1/sessions/{id}/tools/{call_id}/output; \"snapshot_limit\": ?limit=N on the snapshot. \"compression\": event streams as frames with each event compressed on its own (Accept: application/x-telchar-events-1), and Accept-Encoding on the two output routes. \"session_files\": HEAD and GET /v1/sessions/{id}/files/open, opening the session's files (D105); \"share_upload\": POST /v1/sessions/{id}/uploads and its pieces, sharing a file into the session's shared folder, and \"shared\" on a message (D105). Later ones include terminal and push.",
+          "description": "What this machine supports; a client hides what isn't listed. \"watch\": the read routes and event streams (a feature, not a grant: every grant may use every feature listed); \"control\": abort, prompt answers and config; \"session_reply\": sending messages and slash commands; \"attachments\": photos with a message. \"undo\", \"diff\", \"jobs\", \"read_state\": undo and redo, a session's changes, its commands, and the device's read state. \"media_meta\": ?media=meta on the snapshot and messages routes, and GET /v1/sessions/{id}/media/{ref}. \"detail_low\": ?detail=low on the event streams, the snapshot and the messages route; \"tool_output\": GET /v1/sessions/{id}/tools/{call_id}/output; \"snapshot_limit\": ?limit=N on the snapshot. \"compression\": event streams as frames with each event compressed on its own (Accept: application/x-telchar-events-1), and Accept-Encoding on the two output routes. \"session_files\": HEAD and GET /v1/sessions/{id}/files/open, opening the session's files (D105); \"share_upload\": POST /v1/sessions/{id}/uploads and its pieces, sharing a file into the session's shared folder, and \"shared\" on a message (D105). \"artifacts\": the session's bucket, GET /v1/sessions/{id}/artifacts and its routes, the artifact event, the snapshot's artifacts and bucket in session lists (D106). Later ones include terminal and push.",
           "type": "array",
           "items": {
             "type": "string"
@@ -408,6 +409,9 @@
             "integer",
             "null"
           ]
+        },
+        "bucket": {
+          "$ref": "#/$defs/bucket"
         }
       }
     },
@@ -511,6 +515,13 @@
         "more": {
           "description": "Only with ?limit=N: whether messages older than the ones here were left out. Page them with the messages route's before.",
           "type": "boolean"
+        },
+        "artifacts": {
+          "description": "The session's bucket (D106), newest first, as GET /v1/sessions/{id}/artifacts has it.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/artifact"
+          }
         }
       }
     },
@@ -1779,6 +1790,288 @@
         "session_granted": {
           "description": "Only on GET /v1/events, without an SSE id or seq (D81): the device was just granted the envelope's session (/mobile typed in it on the machine). Load it (GET /v1/sessions/{id}); this stream carries its events from now on.",
           "type": "object"
+        },
+        "artifact": {
+          "description": "An item of the session's bucket was created, updated (a new version, a write to a file) or removed (D106). It comes right after the tool call's tool_end: put the card at its call.",
+          "type": "object",
+          "required": [
+            "action",
+            "artifact"
+          ],
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "created",
+                "updated",
+                "removed"
+              ]
+            },
+            "artifact": {
+              "$ref": "#/$defs/artifact"
+            }
+          }
+        }
+      }
+    },
+    "artifact": {
+      "description": "An item of a session's bucket (D106), as the artifacts routes, the snapshot's artifacts and the artifact event send it. Content is never in it: fetch it from GET /v1/sessions/{id}/artifacts/{aid}/content.",
+      "type": "object",
+      "required": [
+        "id",
+        "source",
+        "type",
+        "mime",
+        "language",
+        "title",
+        "name",
+        "size",
+        "version",
+        "versions",
+        "path",
+        "created",
+        "updated",
+        "seq",
+        "call",
+        "session",
+        "expires_at",
+        "first",
+        "saved",
+        "gone"
+      ],
+      "properties": {
+        "id": {
+          "description": "a_ (a tool artifact), f_ (a file the session wrote) or s_ (a file shared from the phone), then eight lower-case letters or digits.",
+          "type": "string",
+          "pattern": "^[afs]_[a-z0-9]{8}$"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "tool",
+            "file",
+            "shared"
+          ]
+        },
+        "type": {
+          "description": "A tool artifact's type; a file's from its name (images are image).",
+          "type": "string",
+          "examples": [
+            "markdown",
+            "code",
+            "mermaid",
+            "svg",
+            "html",
+            "csv",
+            "tsv",
+            "json",
+            "text",
+            "xlsx",
+            "pdf",
+            "image"
+          ]
+        },
+        "mime": {
+          "description": "The content's media type, as the content route sends it.",
+          "type": "string"
+        },
+        "language": {
+          "description": "For type code: its language.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "name": {
+          "description": "A file name for saving it.",
+          "type": "string"
+        },
+        "size": {
+          "description": "The latest version's size in bytes (a file's as it is now).",
+          "type": "integer"
+        },
+        "version": {
+          "description": "The latest version; always 1 for a file or a shared file.",
+          "type": "integer"
+        },
+        "versions": {
+          "type": "integer"
+        },
+        "path": {
+          "description": "The file's absolute path, for file and shared items; null for a tool artifact.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created": {
+          "description": "ms since the epoch.",
+          "type": "integer"
+        },
+        "updated": {
+          "description": "ms since the epoch: its latest version, or a file's latest write.",
+          "type": "integer"
+        },
+        "seq": {
+          "description": "The record seq of the history message that made it (a file's latest write; for a shared file the message that named it, null until one does), in session's history.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "call": {
+          "description": "The tool call that made it, in that message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session": {
+          "description": "The session whose history seq and call are in: this session, or one of its subagents.",
+          "type": "string"
+        },
+        "expires_at": {
+          "description": "When the session's bucket goes unless the session is used again, in ms; the same for every item. null for a file item (its file is the user's and never goes) or with no bucket.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "first": {
+          "description": "The session's first item: show the one-time note about expiry.",
+          "type": "boolean"
+        },
+        "saved": {
+          "description": "The copies saved out of the bucket, which never expire.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "version",
+              "at"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "version": {
+                "type": "integer"
+              },
+              "at": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "gone": {
+          "description": "Its content is gone (the bucket expired, or the file was deleted). Gone items aren't listed; their records stay readable.",
+          "type": "boolean"
+        }
+      }
+    },
+    "artifacts": {
+      "description": "200 to GET /v1/sessions/{id}/artifacts: the session's bucket, newest first.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/artifact"
+      }
+    },
+    "artifactRecord": {
+      "description": "200 to GET /v1/sessions/{id}/artifacts/{aid}: the record, with history for a tool artifact.",
+      "allOf": [
+        {
+          "$ref": "#/$defs/artifact"
+        }
+      ],
+      "type": "object",
+      "properties": {
+        "history": {
+          "description": "Only for a tool artifact: its versions, oldest first.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "version",
+              "size",
+              "created"
+            ],
+            "properties": {
+              "version": {
+                "type": "integer"
+              },
+              "size": {
+                "type": "integer"
+              },
+              "created": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      }
+    },
+    "artifactSaveRequest": {
+      "description": "POST /v1/sessions/{id}/artifacts/{aid}/save: both optional.",
+      "type": "object",
+      "properties": {
+        "version": {
+          "description": "A tool artifact's version; the latest when left out.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "path": {
+          "description": "Where in the session's folder (relative to it, or absolute inside it); artifacts/NAME when left out. Never over an existing file.",
+          "type": "string"
+        }
+      }
+    },
+    "artifactSaved": {
+      "description": "200 to POST /v1/sessions/{id}/artifacts/{aid}/save.",
+      "type": "object",
+      "required": [
+        "path",
+        "version",
+        "at"
+      ],
+      "properties": {
+        "path": {
+          "description": "The copy's absolute path.",
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "at": {
+          "type": "integer"
+        }
+      }
+    },
+    "bucket": {
+      "description": "A session's bucket in a session list (D106), on a session that has items.",
+      "type": "object",
+      "required": [
+        "items",
+        "expires_at",
+        "unsaved"
+      ],
+      "properties": {
+        "items": {
+          "type": "integer"
+        },
+        "expires_at": {
+          "description": "When it goes unless the session is used again (ms); null with no bucket (only file items).",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "unsaved": {
+          "description": "Tool artifacts and shared files with no saved copy: what would go. Flag the session when it's over 0 and expires_at is within 7 days.",
+          "type": "integer"
         }
       }
     }

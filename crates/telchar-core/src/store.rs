@@ -1128,8 +1128,9 @@ impl Store {
     }
 
     /// Delete a session and, recursively, its child sessions, with each
-    /// one's bucket beside the database (its shared files, D105; see
-    /// [`crate::session_bucket`]).
+    /// one's bucket beside the database (its shared files, D105, and its
+    /// artifacts, D106; see [`crate::session_bucket`]) and the bucket's
+    /// index ([`crate::artifact`]).
     pub fn delete(&self, id: &str) -> Result<bool> {
         // The lock is released before recursing; std's Mutex is not reentrant.
         let children: Vec<String> = {
@@ -1149,6 +1150,8 @@ impl Store {
         conn.execute_batch(CONTEXT_TABLE)?;
         conn.execute("DELETE FROM session_context WHERE session_id = ?1", [id])?;
         crate::blob::release(&conn, id, None)?;
+        // Its bucket's index (D106): the bucket itself goes below.
+        crate::artifact::forget(&conn, id)?;
         let gone = conn.execute("DELETE FROM session WHERE id = ?1", [id])? > 0;
         drop(conn);
         // The bucket goes after the rows, best effort: a bucket that can't

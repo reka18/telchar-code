@@ -2265,7 +2265,21 @@ async fn the_prompt_estimate_counts_every_offered_tool() {
         parameters,
         freeform: None,
     };
-    let extra = serde_json::to_string(&spec).unwrap().len() as u64 / 4;
+    // A stored session is also offered the artifact tool and its prompt
+    // section (D106).
+    let (description, parameters) = telchar_core::artifact::spec();
+    let artifact = telchar_ai::ToolSpec {
+        name: telchar_core::artifact::TOOL.into(),
+        description,
+        parameters,
+        freeform: None,
+    };
+    let extra = serde_json::to_string(&spec).unwrap().len() as u64 / 4
+        + serde_json::to_string(&artifact).unwrap().len() as u64 / 4;
+    let section = telchar_core::artifact::PROMPT.len() as u64 / 4;
     let diff = stored.s.estimate_prompt() - plain.s.estimate_prompt();
-    assert!(diff.abs_diff(extra) <= 1, "{diff} vs {extra}");
+    assert!(
+        diff.abs_diff(extra + section) <= 3,
+        "{diff} vs {extra} (+{section} for the prompt section)"
+    );
 }

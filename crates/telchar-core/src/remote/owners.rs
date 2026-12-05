@@ -471,6 +471,22 @@ impl Owners {
         v
     }
 
+    /// Give the owner holding `session` artifact events the gateway
+    /// noticed (D106: an item gone, found by a phone's request), for its
+    /// stream. False when no process holds it.
+    pub fn push_artifacts(&self, session: &str, events: &[Value]) -> bool {
+        let g = self.inner.lock().unwrap();
+        let Some(h) = g.held.get(session) else {
+            return false;
+        };
+        g.owners.get(&h.owner).is_some_and(|o| {
+            o.tx.send(line(
+                json!({"op": "artifacts", "session": session, "events": events}),
+            ))
+            .is_ok()
+        })
+    }
+
     /// Ask the owner holding `session` for a snapshot.
     pub async fn snapshot(&self, session: &str) -> Result<Value, String> {
         let (tx, rx) = oneshot::channel();

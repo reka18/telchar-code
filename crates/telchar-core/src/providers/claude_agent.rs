@@ -413,6 +413,8 @@ mod own_tools_tests {
             "github_create_issue",
             "tailbus_msg_send",
             crate::tool::bus::SEND,
+            // Claude Code has no artifacts of its own (D106).
+            crate::artifact::TOOL,
         ] {
             assert!(kept_with_own_tools(t), "{t}");
         }

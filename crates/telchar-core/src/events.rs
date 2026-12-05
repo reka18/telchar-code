@@ -142,6 +142,11 @@ impl<F: FnMut(Value) + Send> Sink for JsonEvents<F> {
     fn todos(&mut self, todos: &[Todo]) {
         self.send(json!({"type": "todos", "todos": todos}));
     }
+    fn artifact(&mut self, change: &crate::artifact::Change) {
+        let mut ev = change.event();
+        ev["type"] = json!("artifact");
+        self.send(ev);
+    }
     fn notice(&mut self, message: &str) {
         self.send(json!({"type": "notice", "message": message}));
     }
@@ -245,6 +250,10 @@ impl<A: Sink, B: Sink> Sink for Tee<A, B> {
         self.first.todos(todos);
         self.second.todos(todos);
     }
+    fn artifact(&mut self, change: &crate::artifact::Change) {
+        self.first.artifact(change);
+        self.second.artifact(change);
+    }
     fn notice(&mut self, m: &str) {
         self.first.notice(m);
         self.second.notice(m);
@@ -332,6 +341,9 @@ impl Sink for Borrowed<'_> {
     fn todos(&mut self, todos: &[Todo]) {
         self.0.todos(todos);
     }
+    fn artifact(&mut self, change: &crate::artifact::Change) {
+        self.0.artifact(change);
+    }
     fn notice(&mut self, m: &str) {
         self.0.notice(m);
     }
@@ -379,6 +391,58 @@ mod tests {
         assert_eq!(v[2]["session"], "ses_child");
         assert!(v[4].get("session").is_none());
         assert_eq!(v[4]["error"], json!(false), "a JSON boolean");
+    }
+
+    /// The bucket's events (D106): `{"type": "artifact", "action",
+    /// "artifact"}`, through a tee and a borrowed sink alike.
+    #[test]
+    fn an_artifact_event_carries_its_action_and_record() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let o = out.clone();
+        let mut s = JsonEvents::new(SharedChildren::default(), move |v| {
+            o.lock().unwrap().push(v)
+        });
+        let rec = crate::artifact::Record {
+            id: "a_q3x9abcd".into(),
+            source: "tool".into(),
+            kind: "markdown".into(),
+            mime: "text/markdown; charset=utf-8".into(),
+            language: None,
+            title: "Notes".into(),
+            name: "notes.md".into(),
+            size: 3,
+            version: 1,
+            versions: 1,
+            path: None,
+            created: 1,
+            updated: 1,
+            seq: Some(4),
+            call: Some("c1".into()),
+            session: "ses_a".into(),
+            expires_at: Some(2),
+            first: true,
+            saved: vec![],
+            gone: false,
+        };
+        let mut other = JsonEvents::new(SharedChildren::default(), |_| {});
+        let mut t = Tee {
+            first: Borrowed(&mut s),
+            second: Borrowed(&mut other),
+        };
+        for c in [
+            crate::artifact::Change::Created(rec.clone()),
+            crate::artifact::Change::Updated(rec.clone()),
+            crate::artifact::Change::Removed(rec.clone()),
+        ] {
+            t.artifact(&c);
+        }
+        let v = out.lock().unwrap();
+        assert_eq!(v.len(), 3);
+        for (ev, action) in v.iter().zip(["created", "updated", "removed"]) {
+            assert_eq!(ev["type"], "artifact");
+            assert_eq!(ev["action"], action);
+            assert_eq!(ev["artifact"], rec.json());
+        }
     }
 
     /// Every method reaches both sides of a tee (each is forwarded, so

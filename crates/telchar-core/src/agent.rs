@@ -174,6 +174,9 @@ pub fn read_only_rules() -> Vec<Rule> {
         "skill",
         "external_directory",
         "tailbus_receive",
+        // An artifact writes nothing in the project, only into the
+        // session's bucket (D106): a reviewer may leave its report as one.
+        crate::artifact::TOOL,
     ] {
         rules.push(Rule::new(action, "*", Effect::Allow));
     }
@@ -249,6 +252,8 @@ fn builtin(id: &str) -> Option<Agent> {
                 Rule::new("read", "*.env.example", Effect::Allow),
                 Rule::new("subagent", "*", Effect::Deny),
                 Rule::new("external_directory", "*", Effect::Allow),
+                // Every agent with tools may leave an artifact (D106).
+                Rule::new(crate::artifact::TOOL, "*", Effect::Allow),
             ]);
             // OpenCode allows every shell command here and relies on the
             // prompt; Telchar allows read-only ones (writes through
@@ -269,6 +274,8 @@ fn builtin(id: &str) -> Option<Agent> {
                 Rule::new("grep", "*", Effect::Allow),
                 Rule::new("glob", "*", Effect::Allow),
                 Rule::new("external_directory", "*", Effect::Deny),
+                // Its report may be an artifact (D106).
+                Rule::new(crate::artifact::TOOL, "*", Effect::Allow),
             ]);
             read_only_shell(&mut a.permissions, REVIEW_SHELL);
         }
@@ -864,6 +871,25 @@ mod tests {
             assert_eq!(evaluate("shell", res, &ex.permissions), want, "{res}");
         }
         assert_eq!(evaluate("edit", "a.rs", &ex.permissions), Effect::Deny);
+    }
+
+    #[test]
+    fn every_builtin_agent_may_make_an_artifact() {
+        // D106: offered to every agent with tools; a deny still hides it.
+        let c = Config::default();
+        for id in BUILTIN {
+            let a = resolve(&c, id).unwrap();
+            assert_ne!(
+                crate::permission::evaluate(crate::artifact::TOOL, "*", &a.permissions),
+                Effect::Deny,
+                "{id}"
+            );
+        }
+        let c = cfg(
+            json!({"agents": {"build": {"permissions": [{"action": "artifact", "resource": "*", "effect": "deny"}]}}}),
+        );
+        let a = resolve(&c, "build").unwrap();
+        assert!(!crate::artifact::offered(true, true, true, &a.permissions));
     }
 
     #[test]

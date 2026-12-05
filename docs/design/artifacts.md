@@ -1,7 +1,9 @@
 # Artifacts and the session's bucket (D106)
 
-Status: proposed, 2026-12-05. Waiting for the maintainer's approval. It
-builds on [D105](session-files.md) (opening a session's files, sharing
+Status: built, as stage 1: everything here but Telchar's own UI (the
+transcript's cards, `/artifacts`, `/shared` showing the bucket, the start
+screen's daily list and the session picker's flag), which comes later.
+Approved 2026-12-05. It builds on [D105](session-files.md) (opening a session's files, sharing
 files into a session).
 
 ## Why
@@ -155,6 +157,15 @@ data: {"action": "created" | "updated" | "removed", "artifact": {…record…}}
   a write to a file item.
 - `removed` when the bucket expires or a file item's file is deleted. The
   record stays readable in history, marked gone.
+  - **As built (stage 1):** every item goes through one path that marks
+    it gone and notes whether the stream was told. A file Telchar's write
+    tools deleted is told right after the call. The session checks its
+    bucket at the end of each turn and tells its sink what went (a file
+    the shell deleted, a file swapped for a link). The gateway, noticing
+    an item gone while answering a phone, tells the stream of the session
+    if a process holds it. What went while nobody held the session (an
+    expired bucket, say) is told when it's next open: at its next phone
+    request or the end of its next turn. Each `removed` comes once.
 - It comes right after the tool call's result, so a client puts the card
   at `call`.
 - A full snapshot carries the bucket (`artifacts`), and low-detail streams
@@ -176,6 +187,11 @@ All under `/v1/sessions/{id}`, for a device with a grant on the session:
     `nosniff`.
   - A `file` item whose file is now secret, protected or gone gets D105's
     refusals.
+  - **As built (stage 1):** a `file` item is indexed at its folder's real
+    path, and opened (served or saved) only while it's still a regular
+    file there, never a link and never through one (`O_NOFOLLOW`, the
+    same file checked after opening, the real path checked again). A file
+    swapped for a link, or under a folder swapped for a link, is gone.
 
 D105's `GET /files` list is replaced by `/artifacts`; `/files/open` stays.
 The feature flag is `artifacts`.

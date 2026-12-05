@@ -5,6 +5,7 @@ pub mod agent;
 pub mod agent_service;
 pub mod agents;
 pub mod approvals;
+pub mod artifact;
 pub mod attachment;
 pub mod auth;
 pub mod automation;

@@ -168,6 +168,14 @@ again (see [media limits](configuration.md#media-limits));
 `telchar session migrate-media [ID]` does the same for sessions whose
 records still hold their media inline.
 
+`session list` flags a session whose unsaved
+[artifacts](tools.md#artifact) or shared files expire within 7 days, as
+`· 3 artifacts expire on 4 January` after its line
+([D106](decisions/d106.md)); `--json` gives each session with items a
+`bucket: {items, expires_at, unsaved}`. Deleting a session deletes its
+bucket: its artifacts and shared files, never a file it wrote in the
+project.
+
 ## Importing context
 
 `/context-import` in the UI, and `telchar context` on the command line,

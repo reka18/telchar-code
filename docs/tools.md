@@ -20,6 +20,7 @@ its rules don't deny outright (`telchar debug agents` lists them).
 | `skill` | Load a skill's instructions. | skills exist ([skills](skills-and-commands.md#skills)) |
 | `question` | Ask you multiple-choice or free-form questions. | someone can answer (not with `--auto` or without a terminal) |
 | `lsp` | Definitions, references, hover, symbols, implementations and call hierarchy. | `lsp` is on ([language servers](language-servers-and-formatters.md#the-lsp-tool)) |
+| `artifact` | Make a document, code, a diagram, a table or a page the user can open, save and see on the phone, kept in the session's bucket. See [below](#artifact). | the session is stored and `artifact` is not denied |
 | `automation` | Schedule, list, pause, resume or remove automations. | the session is stored and `automation` is not denied ([automations](automations.md)) |
 | `execute` | Run a Code Mode program over MCP tools. | MCP tools are in Code Mode ([MCP](mcp.md#code-mode)) |
 | `<server>_<tool>` | An MCP tool, as a direct call. | `codemode` is off for that server |
@@ -206,6 +207,42 @@ A patch looks like this:
 - When a file the patch reads is not plainly readable (a `read` rule asks
   or denies, as for `.env`), the `edit` request comes before the files are
   read, so a patch that does not match cannot reveal their contents.
+
+## `artifact`
+
+For substantial, standalone content the user is likely to keep, reuse or
+look at outside the conversation ([D106](decisions/d106.md)): a report, a
+document, a diagram, a data table, a page. Short answers and small snippets
+stay in the reply.
+
+```json
+{"type": "markdown", "title": "Release notes", "content": "# 1.0\n…"}
+```
+
+- **`type`:** `markdown`, `code` (with `language`), `mermaid`, `svg`,
+  `html`, `csv`, `tsv`, `json` or `text`.
+- **`title`:** what the user sees, at most 200 characters.
+- **`content`:** the whole content, at most 2 MiB.
+- **`id`:** an existing artifact's id makes a new version of it (the same
+  type); every version is kept, up to 100. Left out, a new artifact.
+- **`name`:** a file name for saving it; by default one made from the
+  title and type.
+
+The answer is short, `{"id", "version", "bytes"}`, so the content isn't in
+the history twice. A session keeps at most 200 artifacts.
+
+It writes nothing in the project, so a [read-only run](permissions.md#read-only-runs)
+may use it, and every agent with tools has it. On the Claude Code route it
+comes through Telchar's MCP server. When it's offered, the system prompt
+says when to use it.
+
+**The session's bucket** holds what the phone shows from a session: the
+artifacts, the renderable files its tools wrote (Markdown, CSV, TSV, XLSX,
+PDF, Mermaid, SVG, HTML, JSON, text and images) and the files shared from
+the phone ([remote access](remote.md#artifacts)). Artifacts and shared
+files are kept until 30 days after the session was last used; a file the
+session wrote is yours and never deleted. `telchar session list` flags a
+session whose unsaved artifacts expire within 7 days.
 
 ## `webfetch`
 

@@ -391,3 +391,80 @@ async fn globs_and_searches_from_a_parent_never_reach_another_sessions_bucket() 
         .unwrap_or_else(|e| e);
     assert!(!out.contains("ses_b"), "{out}");
 }
+
+/// A session's artifacts' versions (D106) as its shared files are: its own
+/// agent reads them without asking and never writes them; another
+/// session's agent is refused them by every tool and the shell, whatever
+/// the rules allow.
+#[tokio::test(flavor = "multi_thread")]
+async fn artifacts_are_read_by_their_own_session_only_and_never_written() {
+    let w = world();
+    for id in ["ses_a", "ses_b"] {
+        let d = w.root.join(id).join("artifacts/a_00000001");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("1"), format!("# report of {id}")).unwrap();
+    }
+    let mine = w.root.join("ses_a/artifacts/a_00000001/1");
+    let theirs = w.root.join("ses_b/artifacts/a_00000001/1");
+    let (env, rec) = asking(&w, "ses_a");
+    let ctx = env.ctx();
+    let out = Tool::Read
+        .run(&ctx, &json!({"path": s(&mine)}))
+        .await
+        .unwrap();
+    assert!(out.content.contains("report of ses_a"), "{}", out.content);
+    assert!(
+        rec.actions().is_empty(),
+        "nothing asked: {:?}",
+        rec.requests()
+    );
+    let env = permissive(&w, "ses_a");
+    let ctx = env.ctx();
+    for (tool, input) in [
+        (Tool::Read, json!({"path": s(&theirs)})),
+        (
+            Tool::Glob,
+            json!({"pattern": "*", "path": s(&w.root.join("ses_b/artifacts"))}),
+        ),
+        (
+            Tool::Grep,
+            json!({"pattern": "report", "path": s(&w.root.join("ses_b/artifacts"))}),
+        ),
+        (Tool::Write, json!({"path": s(&mine), "content": "changed"})),
+        (
+            Tool::Edit,
+            json!({"path": s(&mine), "oldString": "report", "newString": "pwned"}),
+        ),
+        (Tool::Write, json!({"path": s(&theirs), "content": "pwned"})),
+    ] {
+        let name = tool.name();
+        assert!(tool.run(&ctx, &input).await.is_err(), "{name} {input}");
+    }
+    let r = Tool::Shell
+        .run(&ctx, &json!({"command": format!("cat {}", s(&theirs))}))
+        .await;
+    assert!(
+        r.as_ref()
+            .err()
+            .is_some_and(|e| e.contains("another Telchar session"))
+            || r.as_ref()
+                .is_ok_and(|o| !o.content.contains("report of ses_b")),
+        "{r:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "# report of ses_a");
+    assert_eq!(
+        std::fs::read_to_string(&theirs).unwrap(),
+        "# report of ses_b"
+    );
+    // A glob from the own bucket's parent finds the own artifact and skips
+    // the other session's.
+    let out = Tool::Grep
+        .run(
+            &ctx,
+            &json!({"pattern": "report of", "path": s(&w.root.join("ses_a"))}),
+        )
+        .await;
+    if let Ok(o) = out {
+        assert!(!o.content.contains("ses_b"), "{}", o.content);
+    }
+}

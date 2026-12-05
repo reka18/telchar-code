@@ -74,6 +74,8 @@ pub fn narrow(config: &crate::config::Config, allowed: &[Tool]) -> Narrowed {
             crate::mcp::READ_RESOURCE.to_string(),
             crate::automation::TOOL.to_string(),
             crate::automation::WATCH_EVENT.to_string(),
+            // Not a `Tool`, so never named in a list: narrowed away (D106).
+            crate::artifact::TOOL.to_string(),
         ])
         .chain(
             crate::plugin::active()
@@ -147,6 +149,7 @@ mod tests {
         assert!(denied("github_create_issue"), "MCP tools are denied");
         assert!(denied(crate::mcp::READ_RESOURCE));
         assert!(denied(crate::automation::TOOL));
+        assert!(denied(crate::artifact::TOOL));
         // Plugin tools (the `telchar` tool) are registered by the binary;
         // e2e/run_bridge.rs checks they are hidden.
     }

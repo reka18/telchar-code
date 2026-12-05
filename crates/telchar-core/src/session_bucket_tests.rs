@@ -331,7 +331,12 @@ fn the_entries_name_the_folder_and_the_own_shared_folder() {
     assert_eq!(private_entries(b.root(), None), [format!("?{r}/*")]);
     assert_eq!(
         private_entries(b.root(), Some("ses_a")),
-        [format!("?{r}/*"), format!("?!{r}/ses_a/shared/*")]
+        [
+            format!("?{r}/*"),
+            format!("?!{r}/ses_a/shared/*"),
+            // Its own artifacts too (D106).
+            format!("?!{r}/ses_a/artifacts/*"),
+        ]
     );
     // An id that isn't one opens nothing.
     assert_eq!(
