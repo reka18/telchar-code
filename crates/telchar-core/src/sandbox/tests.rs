@@ -2708,7 +2708,14 @@ struct TwoBuckets {
 
 impl TwoBuckets {
     fn new() -> TwoBuckets {
-        let b = crate::session_bucket::Buckets::here();
+        // Where the policy looks for them: the test data folder, never
+        // beside a real database ($TELCHAR_DB is ignored in tests).
+        let b = crate::session_bucket::Buckets::new(crate::session_bucket::root());
+        assert!(
+            b.root().starts_with(crate::paths::data_dir()),
+            "{}",
+            b.root().display()
+        );
         let tag = crate::paths::random_token(6);
         let (own, other) = (format!("ses_sbxa{tag}"), format!("ses_sbxb{tag}"));
         for id in [&own, &other] {

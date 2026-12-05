@@ -1,7 +1,10 @@
 # Tests never touch the developer's real config, data, state or cache
 # (#106): every process cargo runs here, test binaries included, gets XDG
 # folders under target/. A test that needs its own sets them itself.
+# TELCHAR_DB is emptied (read as unset) so the session database, and the
+# session buckets beside it (D105), are in those folders too.
 [env]
+TELCHAR_DB = { value = "", force = true }
 XDG_CONFIG_HOME = { value = "target/test-xdg/config", relative = true, force = true }
 XDG_DATA_HOME = { value = "target/test-xdg/data", relative = true, force = true }
 XDG_STATE_HOME = { value = "target/test-xdg/state", relative = true, force = true }

@@ -78,18 +78,79 @@ fn the_clock_moves_on_never_back_and_only_with_a_bucket() {
     assert_eq!(b.last_used("ses_a"), Some(t0 + 5 * DAY));
 }
 
+/// Review (PR #194): a folder without a valid clock isn't a bucket. Its
+/// age never counts: the sweep and a session's deletion leave it alone,
+/// a touch doesn't make it one, and a broken clock isn't rewritten.
 #[test]
-fn a_missing_or_broken_clock_falls_back_to_the_folder() {
+fn a_folder_without_a_valid_clock_is_never_deleted() {
     let (_t, b) = buckets();
-    let d = b.make("ses_a").unwrap();
-    std::fs::write(d.join(CLOCK), "not json").unwrap();
-    let t = b.last_used("ses_a").unwrap();
-    assert!((t - now_ms()).abs() < DAY);
-    std::fs::remove_file(d.join(CLOCK)).unwrap();
-    assert!(b.last_used("ses_a").is_some());
-    // A touch writes a good one again.
-    assert!(b.touch_at("ses_a", now_ms() + DAY));
-    assert!(read_clock(&d.join(CLOCK)).is_some());
+    std::fs::create_dir_all(b.root()).unwrap();
+    // A folder Telchar didn't make, named like a session, and one not.
+    let foreign = b.root().join("ses_foreign");
+    std::fs::create_dir_all(foreign.join("work")).unwrap();
+    std::fs::write(foreign.join("work/notes.md"), "mine").unwrap();
+    let other = b.root().join("photos");
+    std::fs::create_dir_all(&other).unwrap();
+    // A bucket whose clock broke, and one whose clock went missing.
+    let broken = b.make("ses_broken").unwrap();
+    std::fs::write(broken.join(CLOCK), "not json").unwrap();
+    let missing = b.make("ses_missing").unwrap();
+    std::fs::remove_file(missing.join(CLOCK)).unwrap();
+    for id in ["ses_foreign", "ses_broken", "ses_missing", "photos"] {
+        assert_eq!(b.last_used(id), None, "{id}");
+        assert_eq!(b.expires_at(id), None, "{id}");
+        assert!(!b.is_bucket(id), "{id}");
+        assert!(!b.touch_at(id, now_ms() + DAY), "{id}: not made a bucket");
+    }
+    assert_eq!(
+        std::fs::read_to_string(broken.join(CLOCK)).unwrap(),
+        "not json"
+    );
+    assert!(b.sweep_at(now_ms() + 100 * 365 * DAY).is_empty());
+    for id in ["ses_foreign", "ses_broken", "ses_missing", "photos"] {
+        assert!(!b.delete(id).unwrap(), "{id}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(foreign.join("work/notes.md")).unwrap(),
+        "mine"
+    );
+    assert!(other.exists() && broken.exists() && missing.exists());
+}
+
+/// Review (PR #194): the buckets' folder sits beside whatever database
+/// `$TELCHAR_DB` names. A folder already beside a database placed
+/// elsewhere is never swept, nor deleted with a session of its name.
+#[test]
+fn folders_beside_a_database_placed_elsewhere_survive() {
+    let t = tempfile::tempdir().unwrap();
+    let db = t.path().join("elsewhere/my.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let theirs = t.path().join("elsewhere/sessions/ses_x");
+    std::fs::create_dir_all(&theirs).unwrap();
+    std::fs::write(theirs.join("data.csv"), "a,b").unwrap();
+    let b = Buckets::beside(&db);
+    assert_eq!(b.root(), t.path().join("elsewhere/sessions"));
+    assert!(b.sweep_at(i64::MAX / 2).is_empty());
+    let store = crate::store::Store::open(&db).unwrap();
+    let now = crate::store::now();
+    store
+        .create(&crate::store::Info {
+            id: "ses_x".into(),
+            directory: "/w".into(),
+            title: None,
+            agent: "build".into(),
+            model: "m/x".into(),
+            parent_id: None,
+            created: now,
+            updated: now,
+            usage: Default::default(),
+        })
+        .unwrap();
+    assert!(store.delete("ses_x").unwrap());
+    assert_eq!(
+        std::fs::read_to_string(theirs.join("data.csv")).unwrap(),
+        "a,b"
+    );
 }
 
 #[test]
@@ -142,9 +203,11 @@ fn a_link_in_the_buckets_folder_is_never_followed() {
     assert!(!b.touch("ses_link"));
     assert!(b.sweep_at(now_ms()).is_empty());
     assert!(b.make("ses_link").is_err(), "a link isn't a bucket");
-    // Deleting the session removes the link, not what it points to.
-    assert!(b.delete("ses_link").unwrap());
+    // Deleting the session leaves the link and what it points to alone:
+    // a link is never a bucket.
+    assert!(!b.delete("ses_link").unwrap());
     assert!(elsewhere.join("shared/keep.pdf").exists());
+    assert!(std::fs::symlink_metadata(b.root().join("ses_link")).is_ok());
 }
 
 #[test]
@@ -287,4 +350,43 @@ fn the_buckets_sit_beside_the_session_database() {
         root(),
         crate::store::default_path().parent().unwrap().join(DIR)
     );
+}
+
+/// Review (PR #194): a bucket that can't be deleted never keeps the
+/// session's rows, or its parent's, behind: deleting is best effort, after
+/// the rows are gone.
+#[cfg(unix)]
+#[test]
+fn a_bucket_that_cant_be_deleted_doesnt_stop_the_sessions_deletion() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let db = t.path().join("s.db");
+    let store = crate::store::Store::open(&db).unwrap();
+    let now = crate::store::now();
+    for (id, parent) in [("ses_p", None), ("ses_c", Some("ses_p"))] {
+        store
+            .create(&crate::store::Info {
+                id: id.into(),
+                directory: "/w".into(),
+                title: None,
+                agent: "build".into(),
+                model: "m/x".into(),
+                parent_id: parent.map(str::to_string),
+                created: now,
+                updated: now,
+                usage: Default::default(),
+            })
+            .unwrap();
+    }
+    let b = Buckets::beside(&db);
+    let stuck = b.make_shared("ses_c").unwrap();
+    std::fs::write(stuck.join("f.pdf"), "%PDF-").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mine = b.make_shared("ses_p").unwrap();
+    let r = store.delete("ses_p");
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(r.unwrap(), "deleted");
+    assert!(store.get("ses_p").unwrap().is_none());
+    assert!(store.get("ses_c").unwrap().is_none());
+    assert!(!mine.exists(), "the parent's bucket went");
 }

@@ -1151,8 +1151,12 @@ impl Store {
         crate::blob::release(&conn, id, None)?;
         let gone = conn.execute("DELETE FROM session WHERE id = ?1", [id])? > 0;
         drop(conn);
+        // The bucket goes after the rows, best effort: a bucket that can't
+        // be deleted now is swept when its clock runs out, and never keeps
+        // a parent's row behind (there's no log to note it in that every
+        // frontend shows, so it isn't reported).
         if let Some(db) = self.path() {
-            crate::session_bucket::Buckets::beside(&db).delete(id)?;
+            let _ = crate::session_bucket::Buckets::beside(&db).delete(id);
         }
         Ok(gone)
     }

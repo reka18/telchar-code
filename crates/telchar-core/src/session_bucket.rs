@@ -14,6 +14,11 @@
 //!   saving one out of it. An automation's own turns never touch it. The
 //!   clock is only kept while the bucket exists: a session without one has
 //!   nothing to expire, and making the bucket starts the clock.
+//! - **Only a folder holding a valid clock is a bucket** for anything that
+//!   deletes or expires: a folder in `sessions/` without `bucket.json`, or
+//!   with one that doesn't read as a clock, is left alone (its folder's
+//!   age never counts), since `sessions/` sits beside whatever database
+//!   `$TELCHAR_DB` names and may hold folders Telchar didn't make.
 //! - **Housekeeping** ([`housekeeping`]) deletes every bucket whose clock
 //!   ran out, when a Telchar process starts and once a day after. Deleting
 //!   a session deletes its bucket ([`crate::store::Store::delete`]).
@@ -44,8 +49,14 @@ pub const KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 pub const CHECK_EVERY: Duration = Duration::from_secs(24 * 3600);
 
 /// The buckets' folder for this process: `sessions` beside the session
-/// database (`<data>/sessions`, or beside `$TELCHAR_DB`).
+/// database (`<data>/sessions`, or beside `$TELCHAR_DB`). In this crate's
+/// own tests it's always in the (test) data folder, whatever
+/// `$TELCHAR_DB` says, so no test makes or deletes buckets beside a real
+/// database.
 pub fn root() -> PathBuf {
+    #[cfg(test)]
+    let db = crate::paths::data_dir().join("telchar.db");
+    #[cfg(not(test))]
     let db = crate::store::default_path();
     db.parent()
         .map(|p| p.join(DIR))
@@ -143,11 +154,18 @@ impl Buckets {
         self.dir(id).is_some_and(|d| real_dir(&d))
     }
 
-    /// When session `id` was last used, if it has a bucket: its clock,
-    /// else (a clock gone missing) the folder's modification time.
+    /// When session `id` was last used: its bucket's clock. `None` when
+    /// there's no bucket, or its folder holds no valid clock (it isn't
+    /// treated as a bucket then).
     pub fn last_used(&self, id: &str) -> Option<i64> {
         let d = self.dir(id).filter(|d| real_dir(d))?;
-        read_clock(&d.join(CLOCK)).or_else(|| mtime_ms(&d))
+        read_clock(&d.join(CLOCK))
+    }
+
+    /// Whether session `id`'s folder is a bucket: a real folder holding a
+    /// valid clock.
+    pub fn is_bucket(&self, id: &str) -> bool {
+        self.last_used(id).is_some()
     }
 
     /// When session `id`'s bucket goes if the session isn't used again.
@@ -161,16 +179,17 @@ impl Buckets {
         self.touch_at(id, now_ms())
     }
 
-    /// [`Buckets::touch`] at time `at`. A clock never goes back.
+    /// [`Buckets::touch`] at time `at`. A clock never goes back, and only
+    /// a valid one moves: a folder without one isn't made a bucket here.
     pub fn touch_at(&self, id: &str, at: i64) -> bool {
         let Some(d) = self.dir(id).filter(|d| real_dir(d)) else {
             return false;
         };
         let clock = d.join(CLOCK);
-        if read_clock(&clock).is_some_and(|t| t >= at) {
-            return false;
+        match read_clock(&clock) {
+            Some(t) if t < at => write_clock(&clock, at),
+            _ => false,
         }
-        write_private(&clock, format!("{{\"last_used\": {at}}}\n").as_bytes()).is_ok()
     }
 
     /// Session `id`'s bucket, made (owner-only) when it isn't there yet,
@@ -180,10 +199,12 @@ impl Buckets {
             .dir(id)
             .ok_or_else(|| std::io::Error::other(format!("not a session id: {id:?}")))?;
         private_dir(&self.root)?;
-        let fresh = !d.exists();
         private_dir(&d)?;
-        if fresh || read_clock(&d.join(CLOCK)).is_none() {
-            self.touch(id);
+        // A clock where there's none; a broken one is left as it is (the
+        // folder then never expires).
+        let clock = d.join(CLOCK);
+        if std::fs::symlink_metadata(&clock).is_err() {
+            write_clock(&clock, now_ms());
         }
         Ok(d)
     }
@@ -195,15 +216,18 @@ impl Buckets {
         Ok(d)
     }
 
-    /// Delete session `id`'s bucket. True when there was one.
+    /// Delete session `id`'s bucket. True when there was one. A folder
+    /// that isn't a bucket (no valid clock), or a link in its place, is
+    /// left alone.
     pub fn delete(&self, id: &str) -> std::io::Result<bool> {
         let Some(d) = self.dir(id) else {
             return Ok(false);
         };
-        match std::fs::symlink_metadata(&d) {
-            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&d).map(|_| true),
-            // A link (never made by Telchar) is removed, never followed.
-            Ok(_) => std::fs::remove_file(&d).map(|_| true),
+        if !self.is_bucket(id) {
+            return Ok(false);
+        }
+        match std::fs::remove_dir_all(&d) {
+            Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
@@ -428,10 +452,9 @@ fn real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
 
-fn mtime_ms(p: &Path) -> Option<i64> {
-    let m = std::fs::symlink_metadata(p).ok()?;
-    let t = m.modified().ok()?;
-    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64)
+/// Write a clock reading `at` to `clock`.
+fn write_clock(clock: &Path, at: i64) -> bool {
+    write_private(clock, format!("{{\"last_used\": {at}}}\n").as_bytes()).is_ok()
 }
 
 fn read_clock(p: &Path) -> Option<i64> {
