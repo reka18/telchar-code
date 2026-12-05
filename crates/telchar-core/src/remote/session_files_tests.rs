@@ -1055,7 +1055,10 @@ fn a_file_replaced_since_its_check_is_not_opened() {
     let p = w.folder.join("report.md");
     let f = w.check(&p, &[]).unwrap();
     assert!(open(&f).is_ok());
-    std::fs::remove_file(&p).unwrap();
+    // Move the old file aside rather than deleting it: a deleted file's
+    // inode can be handed straight to the new one on Linux filesystems,
+    // which would make the replacement look like the checked file.
+    std::fs::rename(&p, w.folder.join("report.old")).unwrap();
     std::fs::write(&p, "# report").unwrap();
     #[cfg(unix)]
     assert!(open(&f).is_err(), "another inode");
