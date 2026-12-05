@@ -319,6 +319,31 @@ no watch-only grant. In a session that's open somewhere, the phone can:
   isn't open. Secret files such as `.env` are named but never shown.
 - **See the session's running commands,** read a background command's
   output, stop one, or move the running turn's commands to the background.
+- **Open the session's files** ([D105](decisions/d105.md)): files in the
+  session's folder, in its shared folder, and files its tools read, wrote
+  or edited, or that were attached with `-f`. The app shows Markdown,
+  PDFs, spreadsheets, images and text. Anything else on the Mac looks
+  missing to the phone. Secret files such as `.env` and Telchar's own
+  files are refused even when the session named them, links included. A
+  file over 10 MiB asks first, stating its exact size; one over 100 MiB
+  never opens. A download cut short resumes where it stopped, and the app
+  downloads nothing in low data mode.
+- **Share a document or an image with the session:** a PDF, a spreadsheet
+  (`.xlsx`, `.csv`, `.tsv`), Markdown, text, JSON, or a PNG, JPEG, GIF,
+  WebP or HEIC image, up to 100 MiB (over 10 MiB the app asks first). It's
+  sent in pieces, so a lost signal, a phone asleep or a restarted gateway
+  never makes it start again; a partial upload waits a day for the rest.
+  The machine checks the whole file, then puts it in the session's
+  shared folder, `sessions/<id>/shared/` in the data folder (only readable
+  by you), never over a file already there. A message can name it, and
+  the agent is told where it is: the session's agent reads its own shared
+  folder without asking, but can't change it (it copies a file into the
+  project to edit it), and no other session's agent can read it at all.
+  The shared files are kept until 30 days after you last used the
+  session (a prompt, opening it, opening or sharing a file), and go with
+  the session when it's deleted; automations' turns don't count as use.
+  In the terminal, `/shared` lists them with that date, and `/shared save
+  NAME [PATH]` copies one out.
 
 Each phone's read state (which sessions it has read up to where) is kept
 in `remote.db`, so it survives reinstalling the app.

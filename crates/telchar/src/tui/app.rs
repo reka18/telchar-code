@@ -200,6 +200,8 @@ pub enum Pick {
     ContextConfirm,
     /// `/web-search`: which search the model uses.
     WebSearch,
+    /// `/shared save`: whether to replace the file in the way.
+    SharedOverwrite,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -858,6 +860,10 @@ pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
         "pick the model's web search: provider, auto, exa, duckduckgo, …, off",
     ),
     ("compact", "summarize older history now"),
+    (
+        "shared",
+        "files shared from the phone, and when they go; save NAME [PATH] copies one out",
+    ),
     (
         "bus",
         "this session on the local bus: name, share, pause, other sessions",

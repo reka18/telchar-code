@@ -388,6 +388,9 @@ pub fn settings_path() -> PathBuf {
 /// written `!<path>/*`) and their login services (a file name pattern).
 /// An agent's own Telchar runs with the agent's `HOME`, so the user's own
 /// folders, which `telchar __agent` passes on, are protected too.
+///
+/// And the sessions' buckets (D105, [`crate::session_bucket`]): the folder
+/// that holds each session's shared files.
 pub fn protected_paths() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |s: String| {
@@ -427,6 +430,12 @@ pub fn protected_paths() -> Vec<String> {
         push(t.display().to_string());
     }
     for p in crate::agents::protected_paths() {
+        push(p);
+    }
+    // The sessions' buckets (D105): the files shared from the phone. Each
+    // session's agent may read its own shared folder (see
+    // [`crate::session_bucket`]), but no agent changes any of them.
+    for p in crate::session_bucket::protected_entries(&crate::session_bucket::root()) {
         push(p);
     }
     out

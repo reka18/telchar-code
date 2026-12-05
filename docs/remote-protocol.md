@@ -73,13 +73,17 @@ then both sides finish the stream. The connection is the authentication:
 - a request with an `Origin` header is refused (400 `bad_request`);
 - a body needs a `Content-Length` (no transfer encodings) and may be at
   most 64 KiB (413 `too_large`), except a photo's upload, which may be 5
-  MiB ([Sending photos](#sending-photos)); the head may be at most 16 KiB;
+  MiB ([Sending photos](#sending-photos)), and a piece of a shared file,
+  which may be 1 MiB ([Sharing a file](#sharing-a-file)); the head may be
+  at most 16 KiB;
 - a request must arrive within 10 seconds of the stream opening (30 on
-  `telchar/remote/1`, and 120 for a photo's upload).
+  `telchar/remote/1`, and 120 for a photo's upload or a shared file's
+  piece).
 
 Responses are `application/json` with a `Content-Length`, except an event
-stream ([Events](#events)) and a media item's bytes ([Light
-loading](#light-loading)). Two answers may come with a `Content-Encoding`
+stream ([Events](#events)), a media item's bytes ([Light
+loading](#light-loading)) and a session's file ([A session's
+files](#a-sessions-files)). Two answers may come with a `Content-Encoding`
 when the request asked for one ([Compression](#compression)); a request
 never has one.
 
@@ -117,9 +121,17 @@ Every error body is:
 | `pairing_refused` | 403 | The terminal refused the pairing, or didn't answer in time. |
 | `code_expired` | 410 | The pairing code is wrong, already used, or expired. |
 | `too_large` | 413 | The request is too large, or a photo is over its size or dimensions, or a media item is over the most the machine sends (20 MiB). |
-| `unsupported_type` | 415 | A photo that isn't a JPEG or PNG, or that doesn't decode as one. |
+| `unsupported_type` | 415 | A photo that isn't a JPEG or PNG, or that doesn't decode as one; a shared file that isn't a document or image, or isn't the type its name says. |
 | `rate_limited` | 429 | Too many bad claims from this device key. |
-| `too_many_uploads` | 429 | The device has as many photos waiting, or uploading, as it may. |
+| `too_many_uploads` | 429 | The device has as many photos waiting, or uploading, as it may; or as many shared files in progress (or the machine has). |
+| `secret` | 403 | A session's file that a secret-file guard covers ([A session's files](#a-sessions-files)). |
+| `protected` | 403 | A session's file that's one of Telchar's own, or another session's shared file. |
+| `not_a_file` | 404 | A session's path that's a folder, a socket or a device. |
+| `confirm_needed` | 409 | A file over 10 MiB to download or share: the error has `name`, `size` and a `warning` to show; ask again with `confirmed`. |
+| `low_data` | 409 | A file's download asked for with `detail=low`. |
+| `offset` | 409 | A shared file's piece that doesn't start where the upload stands: the error's `offset` says where it does. |
+| `incomplete` | 409 | A message names a shared file that hasn't finished uploading. |
+| `checksum` | 422 | A shared file whose SHA-256 isn't the one given at the start. The upload is deleted. |
 | `no_snapshots` | 409 | An undo or redo in a project whose file snapshots are off. |
 | `unsupported` | 409 | The process holding the session can't do this (an editor's session can't be undone from a device). |
 | `busy` | 409 | A turn is running in the session (or still stopping). |
@@ -336,7 +348,8 @@ a grant on the session may use all of them: every grant is control.
 ```json
 {"id": "<node id>", "name": "my-mac", "version": "0.8.0", "protocol": 1,
  "features": ["watch", "control", "session_reply", "attachments", "undo", "diff", "jobs", "read_state",
-              "media_meta", "detail_low", "tool_output", "snapshot_limit", "compression"],
+              "media_meta", "detail_low", "tool_output", "snapshot_limit", "compression",
+              "session_files", "share_upload"],
  "relay": "https://relay.example.com/",
  "addrs": ["192.168.1.20:61823", "100.64.0.7:61823"]}
 ```
@@ -375,6 +388,8 @@ listed:
 | `tool_output` | A tool call's whole output, in pages ([A tool's output](#a-tools-output)). |
 | `snapshot_limit` | `?limit=N` on the snapshot ([Sessions](#sessions)). |
 | `compression` | Event streams as frames with each event compressed on its own, and coded answers on the two output routes ([Compression](#compression)). |
+| `session_files` | Opening the session's files: its folder's, its shared folder's and those its tools named ([A session's files](#a-sessions-files)). |
+| `share_upload` | Sharing a document or image from the phone into the session, in resumable pieces, and `shared` on a message ([Sharing a file](#sharing-a-file)). |
 | `sessions_host` | Starting, reopening and stopping background sessions ([Background sessions](#background-sessions)). Listed only while the host can start them. |
 
 With `sessions_host`, the machine also says what a phone may start
@@ -1004,9 +1019,10 @@ POST /v1/sessions/{id}/messages
 
 | Field | |
 |---|---|
-| `text` | Required, not blank, at most 64 KiB (the body limit), unless `attachments` has a photo: then it may be left out, empty or blank, and goes as `""`. |
+| `text` | Required, not blank, at most 64 KiB (the body limit), unless `attachments` has a photo or `shared` a file: then it may be left out, empty or blank, and goes as `""`. |
 | `client_id` | Optional, 1 to 64 of `A-Z a-z 0-9 - _ .`: echoed in the turn's `user_message`, so the app can match its own prompt. |
 | `attachments` | Optional: up to 3 photos uploaded first, as `[{"id": "att_…"}]` ([Sending photos](#sending-photos)). |
+| `shared` | Optional: up to 10 finished shared files, as `[{"id": "upl_…"}]` ([Sharing a file](#sharing-a-file)). The agent is told each one's name, size and path in the session's shared folder; the `user_message` shows the text as typed. Not with a slash command (400). |
 
 The answer comes at once, before the model is asked anything:
 
@@ -1014,7 +1030,8 @@ The answer comes at once, before the model is asked anything:
 |---|---|
 | 202 | `{"turn": "trn_9c0e5f7a1b2c3d4e_7"}`: the turn started. Its events follow on the session's stream, starting with `turn_start` (`origin: {"kind": "device", "name": "<the device's name>"}`) and `user_message` (the text exactly as sent). |
 | 400 `bad_request` | No text and no photos, a blank text without photos, a `text` that isn't a string, a bad `client_id`, or `attachments` that aren't a list of up to 3 different ids, or sent with a command that takes no images. |
-| 404 `not_found` | An attachment id that isn't this device's upload in this session (or it expired, or was sent already). |
+| 404 `not_found` | An attachment id that isn't this device's upload in this session (or it expired, or was sent already), or a shared id that isn't this device's finished upload in this session (or its file is gone). |
+| 409 `incomplete` | A shared file that hasn't finished uploading. |
 | 409 `busy` | A turn is running, or the last one is still stopping, or a photo is going with another message right now. Nothing is queued: send it again when `session_status {busy: false}` comes. |
 | 409 `closed` | No process holds the session. |
 
@@ -1377,6 +1394,180 @@ Nothing is queued: a message sent while a turn runs is 409 `busy`.
 These stay at the machine: shell commands outside a turn, forking,
 deleting or archiving a session, its environment, and editing saved
 permission rules. There are no routes for them.
+
+## A session's files
+
+With `session_files` in `features` ([D105](decisions/d105.md)), a phone
+opens the files a session works with: Markdown, PDFs, spreadsheets,
+images and the rest, to view them in the app.
+
+```
+HEAD /v1/sessions/{id}/files/open?path=PATH
+GET  /v1/sessions/{id}/files/open?path=PATH[&confirmed=1][&detail=low]
+```
+
+`path` is percent-encoded (`+` is a plus), absolute or relative to the
+session's folder, at most 4 KiB, with no NUL. Missing, empty or badly
+encoded is 400 `bad_request`. `confirmed` is `1` or `true` (`0`,
+`false` or left out: not confirmed); anything else is 400.
+
+**What may be opened.** The path's real location (every link followed)
+must be in the session's scope:
+
+- under the session's folder;
+- under the session's shared folder ([The shared folder](#the-shared-folder));
+- a file the session's tools named: a successful `read`, `write`,
+  `edit` or `patch` (a hunk's `move_path` too), Claude Code's own `Read`,
+  `Write`, `Edit` or `NotebookEdit`, or a file attached with `-f`. Its
+  subagents' calls count; calls an undo hid don't.
+
+Anything else is 404 `not_found`, the same answer as a missing file, so
+a phone can't tell what exists outside the scope. In scope, in this
+order:
+
+| Status | |
+|---|---|
+| 403 `secret` | A file a secret-file guard covers (`.env`, keys and the rest), through a link too. |
+| 403 `protected` | One of Telchar's own files (its data, config and state folders, the remote-access folder, the protected paths), or another session's shared file. The session's own shared folder isn't. |
+| 404 `not_a_file` | A folder, a socket, a FIFO or a device. |
+| 413 `too_large` | Over 100 MiB (104,857,600 bytes): never opened, even confirmed. The error's `size` is the file's. |
+| 409 `low_data` | A `GET` with `detail=low`: the app doesn't download in low data mode. A `HEAD` still answers. |
+| 304 | `if-none-match` matches the file's `etag`. |
+| 409 `confirm_needed` | A `GET` of a file over 10 MiB (10,485,760 bytes) without `confirmed`. The error has `name`, `size` and `warning`, such as "report.pdf is 48,211,340 bytes (48.2 MB). Downloading it uses that much data, which may count against a mobile data plan, and can take a while on a slow connection. Download it?". The app shows it with Download and Cancel, and asks again with `confirmed=1` only if the user chooses Download. Exactly 10 MiB needs no confirming; a range of a big file does. |
+| 200, 206 | The file. |
+
+**The answer.** The bytes, with:
+
+- `content-type` from the name alone, never the bytes: `.md` and
+  `.markdown` `text/markdown`, `.csv` `text/csv`, `.tsv`
+  `text/tab-separated-values`, `.xlsx`
+  `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`,
+  `.pdf` `application/pdf`, `.mmd` and `.mermaid` `text/vnd.mermaid`,
+  `.json` `application/json`, `.txt` and `.log` `text/plain`, `.html` and
+  `.htm` `text/plain` (a page is shown as text, never run), `.png`,
+  `.jpg`/`.jpeg`, `.gif` and `.webp` their image types, anything else
+  `application/octet-stream`. A `text/` type has `; charset=utf-8`;
+- `x-content-type-options: nosniff`, `cache-control: private`,
+  `accept-ranges: bytes`, `last-modified`;
+- `etag`, which changes when the file does;
+- `content-disposition: inline; filename="…"`, the name's unsafe and
+  non-ASCII characters as `_`, plus `filename*=UTF-8''…` when it has any.
+
+`HEAD` has `GET`'s head and no body, refusals included (their head
+alone).
+
+**Ranges.** One `range: bytes=N-M`, `bytes=N-` or `bytes=-N` is 206 with
+`content-range: bytes N-M/SIZE`; a range past the end is 416 with
+`content-range: bytes */SIZE`. Several ranges get the whole file (200).
+`if-range` with an `etag` that isn't the file's (or a date) gets the whole
+file. A download cut short resumes with a range from where it stopped.
+
+**Limits.** At most four files and media items are sent at once, all
+devices together; more wait their turn. A transfer that sends nothing for
+60 seconds (the phone stopped reading) is reset, so a cut body is never
+taken for a whole one; one that keeps moving has no time limit. Each
+open, each `HEAD` and each refusal of a secret or protected file is in
+the audit log (`file_opened`, `file_checked`, `file_refused`) with the
+path. Opening a file is a use of the session ([The shared
+folder](#the-shared-folder)).
+
+### Sharing a file
+
+With `share_upload` in `features`, a phone shares a document or an image
+with a session, in pieces, so a dropped connection never makes it start
+again.
+
+```
+POST /v1/sessions/{id}/uploads
+{"name": "report.pdf", "size": 48211340, "sha256": "…64 hex digits…", "confirmed": true}
+```
+
+| Status | |
+|---|---|
+| 201 | `{"id": "upl_…", "name": "report.pdf", "size": 48211340, "offset": 0, "chunk": 1048576, "expires_in": 86400}`: `name` as cleaned, `chunk` the most one piece may be. |
+| 400 `bad_request` | A body without `name`, `size` or a 64-hex-digit `sha256`, a `confirmed` that isn't a boolean, or a size of 0. |
+| 404 `not_found` | No grant on the session, or no such session. |
+| 409 `confirm_needed` | Over 10 MiB without `"confirmed": true`: the error's `name`, `size` and `warning` ("… Sending it uses that much data … Send it?"). Its pieces, and resuming it, never ask again. |
+| 413 `too_large` | Over 100 MiB; the error's `size` is the one given. |
+| 415 `unsupported_type` | Not one of `.pdf`, `.xlsx`, `.csv`, `.tsv`, `.md`, `.markdown`, `.txt`, `.json`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.heic`. |
+| 429 `too_many_uploads` | The device has 3 uploads in progress (or 500 MiB of them), or the machine 2 GiB from all devices. |
+
+**The name** is cleaned: control and text-direction characters, `/` and
+`\` are removed, leading dots too, and it's cut to 128 characters, the
+extension kept.
+
+**The pieces**, each its own request, one after another:
+
+```
+PUT /v1/sessions/{id}/uploads/{uid}?offset=N
+Content-Length: <up to 1048576>
+
+<the file's bytes from N on>
+```
+
+| Status | |
+|---|---|
+| 200 | `{"id", "offset", "complete": false, "expires_in"}`, or for the last piece the finished upload (below). |
+| 400 `bad_request` | No `offset`, or a piece past the size given. |
+| 404 `not_found` | Not this device's upload in this session (or it expired). |
+| 409 `offset` | The piece doesn't start where the upload stands: nothing is written, and the error's `offset` says where it does. A piece sent twice does no harm. |
+| 409 `busy` | Another piece of this upload is being written; ask where it stands. |
+| 413 `too_large` | Over 1 MiB, refused from its `Content-Length`. |
+| 415 `unsupported_type` | The whole file isn't the type its name says. The upload is deleted. |
+| 422 `checksum` | The whole file's SHA-256 isn't the one given. The upload is deleted. |
+
+A piece cut short writes nothing. **After any break**, the phone asks where
+it stands and carries on from there:
+
+```
+GET /v1/sessions/{id}/uploads/{uid}
+{"id": "upl_…", "name": "report.pdf", "size": 48211340, "offset": 31457280, "complete": false, "expires_in": 85012}
+```
+
+A partial upload is kept on disk in Telchar's data folder, owner-only,
+through a dropped connection, a phone asleep and a gateway restart, for 24
+hours after its last piece; then it's deleted, as it is when its device is
+revoked. `DELETE /v1/sessions/{id}/uploads/{uid}` throws one away sooner:
+200 `{"deleted": true}` (a finished upload's file stays in the shared
+folder).
+
+**When the last piece arrives** the machine checks the SHA-256, then the
+type (`%PDF-` for a PDF; a zip whose first entry is a spreadsheet's for
+`.xlsx`; UTF-8 for the text types; the signature of each image type,
+HEIC by its brands), and links the file into the session's shared folder
+as its name, never over a file there (`report (1).pdf`, `report (2).pdf`
+and so on). The answer, also to a `GET` or a piece sent again after it:
+
+```json
+{"id": "upl_…", "name": "report.pdf", "complete": true,
+ "path": "/Users/you/.local/share/telchar/sessions/ses_…/shared/report.pdf",
+ "bytes": 48211340, "expires_at": 1767312000000}
+```
+
+A finished upload's record stays for 24 hours, for a message to name it
+(`shared` in [Sending a message](#sending-a-message)). Each step is in
+the audit log: `share_started`, `share_finished`, `share_failed`,
+`share_deleted`.
+
+### The shared folder
+
+Each session has a bucket in Telchar's data folder, `sessions/<id>/`
+(a subagent's session uses its root session's), owner-only, made when the
+first file arrives. Shared files are in its `shared/` folder.
+
+- **Kept until 30 days after the session was last used**
+  ([D106](decisions/d106.md)): a prompt (at the terminal, from the phone,
+  or from a foreground session on the bus), opening the session (at the
+  terminal, or its snapshot on the phone), opening a file, sharing a file,
+  and saving one with `/shared save`. An automation's turns don't count.
+  `expires_at` says when, in milliseconds. Telchar's housekeeping checks
+  when it starts and once a day. Deleting the session deletes its bucket.
+- **That session's agent** reads its shared folder without a prompt, but
+  can't write there. Other sessions' agents can't read or write it, by any
+  route: Telchar's tools, shell commands, the sandbox, and Claude Code's
+  own tools.
+- **On the Mac**, `/shared` lists the files and `/shared save NAME [PATH]`
+  copies one out.
 
 ## Background sessions
 

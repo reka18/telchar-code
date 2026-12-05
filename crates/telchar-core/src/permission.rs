@@ -617,6 +617,14 @@ pub struct Gate {
     /// before every rule. Made from [`crate::host::protected_paths`] at
     /// the first check that needs it.
     protected: Arc<std::sync::OnceLock<telchar_ai::claude_agent::guard::Guard>>,
+    /// The session whose bucket this gate's agent may read (D105): its
+    /// own shared folder is read without asking, and every other
+    /// session's bucket is refused ([`crate::session_bucket`]). `None`:
+    /// no session's.
+    bucket: Option<String>,
+    /// The sessions' buckets as private entries, made at the first check
+    /// that needs them.
+    private: Arc<std::sync::OnceLock<telchar_ai::claude_agent::guard::Guard>>,
 }
 
 impl Gate {
@@ -630,7 +638,92 @@ impl Gate {
             granted: None,
             origin: Arc::default(),
             protected: Arc::default(),
+            bucket: None,
+            private: Arc::default(),
         }
+    }
+
+    /// Let this gate's agent read session `owner`'s shared folder without
+    /// asking (its own session's, or its root session's for a subagent),
+    /// and no other session's bucket (D105).
+    pub fn set_bucket(&mut self, owner: &str) {
+        self.bucket = Some(owner.to_string());
+        self.private = Arc::default();
+    }
+
+    /// The session whose shared folder this gate's agent may read.
+    pub fn bucket_owner(&self) -> Option<&str> {
+        self.bucket.as_deref()
+    }
+
+    /// Judge reads against `entries` (in
+    /// [`crate::session_bucket::private_entries`] form) instead of this
+    /// process's buckets (tests).
+    pub fn set_private(&mut self, entries: &[String]) {
+        let lock = std::sync::OnceLock::new();
+        let _ = lock.set(telchar_ai::claude_agent::guard::Guard::new(
+            entries,
+            dirs::home_dir(),
+        ));
+        self.private = Arc::new(lock);
+    }
+
+    fn private_guard(&self) -> &telchar_ai::claude_agent::guard::Guard {
+        self.private.get_or_init(|| {
+            telchar_ai::claude_agent::guard::Guard::new(
+                &crate::session_bucket::private_entries(
+                    &crate::session_bucket::root(),
+                    self.bucket.as_deref(),
+                ),
+                dirs::home_dir(),
+            )
+        })
+    }
+
+    /// The refusal when the request names another session's bucket (or
+    /// the buckets' folder, or this session's bucket outside its shared
+    /// folder), for any action but a shell command (whose text the shell
+    /// check judges): D105. No rule, approval or answer lifts it. Only
+    /// absolute resources are judged, as for the protected paths.
+    fn private_refusal(&self, action: &str, resources: &[String]) -> Option<Denied> {
+        if action == "shell" {
+            return None;
+        }
+        let guard = self.private_guard();
+        resources.iter().find_map(|r| {
+            let p = r.strip_suffix("/*").unwrap_or(r);
+            let p = std::path::Path::new(p);
+            if !p.is_absolute() {
+                return None;
+            }
+            guard
+                .reads_private(p)
+                .map(|message| Denied::Policy { message })
+        })
+    }
+
+    /// The refusal when shell command `command`, run in `cwd`, names
+    /// another session's bucket (D105): best effort, as for the protected
+    /// paths (`cd` followed, quotes read through); the sandbox is the floor
+    /// under it. The session's own shared folder may be named.
+    pub fn shell_private_refusal(&self, command: &str, cwd: &std::path::Path) -> Option<String> {
+        self.private_guard().check_command(command, cwd)
+    }
+
+    /// Whether the request only reads this gate's own shared folder (D105):
+    /// a `read`, or reaching outside the project to read, with every
+    /// resource in it under each of its names. Allowed without asking.
+    fn own_shared_read(&self, action: &str, resources: &[String], access: Option<Access>) -> bool {
+        let reads =
+            action == "read" || (action == "external_directory" && access != Some(Access::Write));
+        if !reads || resources.is_empty() || self.bucket.is_none() {
+            return false;
+        }
+        let guard = self.private_guard();
+        resources.iter().all(|r| {
+            let p = r.strip_suffix("/*").unwrap_or(r);
+            guard.in_readable(std::path::Path::new(p))
+        })
     }
 
     /// Judge changes against `entries` (in [`crate::host::protected_paths`]
@@ -843,6 +936,9 @@ impl Gate {
         if self.protected_refusal(action, resources, None).is_some() {
             return false;
         }
+        if self.private_refusal(action, resources).is_some() {
+            return false;
+        }
         if self.read_only_refusal(action, resources).is_some() {
             return false;
         }
@@ -858,6 +954,9 @@ impl Gate {
         {
             return false;
         }
+        if self.own_shared_read(action, resources, None) && !self.guarded(action, resources) {
+            return true;
+        }
         let saved = self.saved.lock().unwrap();
         evaluate_all_layers(
             action,
@@ -871,6 +970,9 @@ impl Gate {
     /// such as `webfetch` redirect targets (OpenCode's `assertNotDenied`).
     pub fn assert_not_denied(&self, action: &str, resources: &[String]) -> Result<(), Denied> {
         if let Some(d) = self.protected_refusal(action, resources, None) {
+            return Err(d);
+        }
+        if let Some(d) = self.private_refusal(action, resources) {
             return Err(d);
         }
         if let Some(d) = self.read_only_refusal(action, resources) {
@@ -896,6 +998,9 @@ impl Gate {
         if let Some(d) = self.protected_refusal(&req.action, &req.resources, req.access) {
             return Err(d);
         }
+        if let Some(d) = self.private_refusal(&req.action, &req.resources) {
+            return Err(d);
+        }
         if let Some(d) = self.read_only_refusal(&req.action, &req.resources) {
             return Err(d);
         }
@@ -909,6 +1014,12 @@ impl Gate {
                     resource: r.clone(),
                 });
             }
+        }
+        // The session's own shared folder (D105): read without asking.
+        if self.own_shared_read(&req.action, &req.resources, req.access)
+            && !self.guarded(&req.action, &req.resources)
+        {
+            return Ok(());
         }
         // Only a person may approve it: no rule, approval or grant does.
         if person_only(&req.action, &req.resources) {
@@ -1466,11 +1577,13 @@ pub fn secret_guards_for(
             rules.push(ask(&format!("{d}/{f}*")));
             rules.push(Rule::new("edit", &format!("{d}/{f}*"), Effect::Ask).into_guard());
         }
-        // The photos phones uploaded, waiting for their message.
-        let up = crate::remote::UPLOADS_DIR;
-        for p in [format!("{d}/{up}"), format!("{d}/{up}/*")] {
-            rules.push(ask(&p));
-            rules.push(Rule::new("edit", &p, Effect::Ask).into_guard());
+        // The photos phones uploaded, waiting for their message, and the
+        // files they're sharing, still arriving (D105).
+        for up in [crate::remote::UPLOADS_DIR, crate::remote::SHARES_DIR] {
+            for p in [format!("{d}/{up}"), format!("{d}/{up}/*")] {
+                rules.push(ask(&p));
+                rules.push(Rule::new("edit", &p, Effect::Ask).into_guard());
+            }
         }
     }
     // `telchar remote …` (but `id` and `status`) and the gateway itself

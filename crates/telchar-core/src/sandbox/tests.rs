@@ -2695,3 +2695,100 @@ async fn a_terminal_made_in_the_sandbox_is_still_marked() {
     let out = sandboxed(&ctx, &cmd).await.unwrap();
     assert!(out.contains("PROBE sandboxed=true tty=true"), "{out}");
 }
+
+// ---------- the sessions' buckets (D105) ----------
+
+/// Two sessions' buckets in this process's buckets' folder (the test XDG
+/// folder), with unique ids, deleted when dropped.
+struct TwoBuckets {
+    b: crate::session_bucket::Buckets,
+    own: String,
+    other: String,
+}
+
+impl TwoBuckets {
+    fn new() -> TwoBuckets {
+        let b = crate::session_bucket::Buckets::here();
+        let tag = crate::paths::random_token(6);
+        let (own, other) = (format!("ses_sbxa{tag}"), format!("ses_sbxb{tag}"));
+        for id in [&own, &other] {
+            let d = b.make_shared(id).unwrap();
+            std::fs::write(d.join("notes.txt"), format!("notes of {id}")).unwrap();
+        }
+        TwoBuckets { b, own, other }
+    }
+
+    fn file(&self, id: &str) -> PathBuf {
+        self.b.shared_dir(id).unwrap().join("notes.txt")
+    }
+}
+
+impl Drop for TwoBuckets {
+    fn drop(&mut self) {
+        let _ = self.b.delete(&self.own);
+        let _ = self.b.delete(&self.other);
+    }
+}
+
+#[test]
+fn the_policy_protects_every_bucket_and_opens_the_own_shared_folder() {
+    let t = TwoBuckets::new();
+    let mut p = policy(&Inputs {
+        project: None,
+        session_id: "buckets",
+        settings: &Settings::default(),
+        grants: &[],
+        rules: &[],
+        env: None,
+        gpg_homes: &[],
+    })
+    .unwrap();
+    let own = canonical(&t.file(&t.own));
+    let other = canonical(&t.file(&t.other));
+    assert!(
+        p.refuses_read(&own) && p.refuses_read(&other),
+        "{:?}",
+        p.protected
+    );
+    open_bucket(&mut p, &t.own);
+    assert!(!p.refuses_read(&own), "{:?}", p.readable);
+    assert!(!p.refuses_read(&canonical(&t.b.shared_dir(&t.own).unwrap())));
+    assert!(p.refuses_read(&other));
+    assert!(p.refuses_read(&canonical(&t.b.dir(&t.own).unwrap().join("bucket.json"))));
+    assert!(!p.writes(&own), "never writable");
+    assert!(!p.writes(&t.b.shared_dir(&t.own).unwrap().join("new.txt")));
+    // An id that isn't one opens nothing.
+    let before = p.readable.clone();
+    open_bucket(&mut p, "../x");
+    assert_eq!(p.readable, before);
+}
+
+/// Through the `shell` tool, with paths the command analysis can't see
+/// (read from a file at run time): the session's commands read its own
+/// shared files, never another session's, and write neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_read_only_their_own_sessions_shared_files() {
+    let t = TwoBuckets::new();
+    let (mut env, _) = allow_all();
+    env.gate.set_bucket(&t.own);
+    std::fs::write(env.root().join("own"), t.file(&t.own).display().to_string()).unwrap();
+    std::fs::write(
+        env.root().join("other"),
+        t.file(&t.other).display().to_string(),
+    )
+    .unwrap();
+    let ctx = env.ctx();
+    if let Some(o) = sandboxed(&ctx, "cat \"$(cat own)\"").await {
+        assert!(o.contains(&format!("notes of {}", t.own)), "{o}");
+    }
+    if let Some(o) = sandboxed(&ctx, "cat \"$(cat other)\"").await {
+        assert!(!o.contains("notes of"), "{o}");
+    }
+    if let Some(o) = sandboxed(&ctx, "echo pwned > \"$(cat own)\"").await {
+        assert!(!o.is_empty());
+    }
+    assert_eq!(
+        std::fs::read_to_string(t.file(&t.own)).unwrap(),
+        format!("notes of {}", t.own)
+    );
+}

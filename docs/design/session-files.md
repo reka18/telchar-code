@@ -1,6 +1,7 @@
 # Opening a session's files from the phone (D105)
 
-Status: proposed, 2026-12-05. Waiting for the maintainer's approval.
+Status: built, as stage 1: everything here but the list of named files
+(`GET /v1/sessions/{id}/files`), which comes later. Approved 2026-12-05.
 
 ## Why
 

@@ -32,6 +32,7 @@ mod editor;
 pub(crate) mod effort;
 mod leave;
 mod select;
+mod shared_host;
 mod tailbus_host;
 
 /// The model spec `--effort LEVEL` runs `base` at, from its variants.
@@ -261,6 +262,8 @@ struct Runner {
     tailbus_cancels: Option<std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>>,
     /// The `/context-import` in progress.
     context_flow: context_host::Flow,
+    /// A `/shared save` waiting to be told whether it may replace a file.
+    shared_pending: Option<shared_host::Pending>,
     /// The session, title, agent and model the bus last heard about.
     bus_seen: Option<(String, Option<String>, String, String)>,
     /// Remote access: phones follow this UI's sessions through the hub.
@@ -347,6 +350,8 @@ impl Runner {
 
     /// Install a session and refresh the header (and transcript when continuing).
     fn install(&mut self, mut s: Session, replay: bool) {
+        // Opening a session is a use of it (D105, D106).
+        s.touch_bucket();
         self.bus_follow(&mut s);
         if s.id != self.session_id && !self.session_id.is_empty() {
             // This tab moved to another session: the phones see the old
@@ -474,6 +479,8 @@ impl Runner {
             self.app.error("no session");
             return;
         };
+        // A prompt is a use of the session (D105, D106).
+        s.touch_bucket();
         self.app.entries.push(Entry::User(shown.clone()));
         self.app.start_turn();
         let tap = self.remote_start(Origin::terminal(), Some(&shown));
@@ -504,6 +511,8 @@ impl Runner {
             self.app.error("no session");
             return;
         };
+        // A prompt is a use of the session (D105, D106).
+        s.touch_bucket();
         // The prompt as typed, not as expanded for the model (S7, S25).
         let tap = self.remote_start(Origin::terminal(), Some(&shown));
         s.set_typed(&shown);
@@ -824,6 +833,7 @@ impl Runner {
             "editor" => self.edit = true,
             "mouse" => self.mouse_command(args)?,
             "web-search" => self.web_search_command(args),
+            "shared" => self.shared_command(args),
             "diff" => {
                 let dir = self
                     .session
@@ -1521,6 +1531,7 @@ impl Runner {
             Pick::Provider if self.idle_or_say() => self.choose_provider(&id)?,
             Pick::Effort if self.idle_or_say() => self.set_effort(&id),
             Pick::WebSearch => self.set_web_search(&id),
+            Pick::SharedOverwrite => self.shared_overwrite_picked(&id),
             // A provider without listed models: let the user type the model.
             Pick::Model if id.ends_with('/') => self.app.input.set(format!("/model {id}")),
             Pick::Model if self.idle_or_say() => {
@@ -2938,6 +2949,8 @@ fn suspend(terminal: &mut ratatui::DefaultTerminal, cursor: settings::Cursor) {
 fn suspend(_: &mut ratatui::DefaultTerminal, _: settings::Cursor) {}
 
 pub async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
+    // Expired session buckets go, now and once a day (D105, D106).
+    telchar_core::session_bucket::housekeeping(telchar_core::session_bucket::Buckets::here());
     let launch = cwd.clone();
     let (mut cwd, mut opts) = (cwd, opts);
     loop {
@@ -3110,6 +3123,7 @@ async fn run_in(
         tailbus_running: None,
         tailbus_cancels: None,
         context_flow: Default::default(),
+        shared_pending: None,
         bus_seen: None,
         outside: outside::Outside::new(tui.terminal_title, tui.attention.clone(), &|k| {
             std::env::var(k).ok()
@@ -3408,6 +3422,7 @@ const BUILTINS: &[(&str, bool)] = &[
     ("redo", false),
     ("compact", false),
     ("export", false),
+    ("shared", true),
     ("context-import", true),
     ("login", false),
     ("agent", true),

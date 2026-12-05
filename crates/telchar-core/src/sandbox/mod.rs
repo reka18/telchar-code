@@ -607,9 +607,14 @@ fn own_protected(tmp_root: &Path) -> Vec<String> {
             format!("{}/remote-key*", d.display()),
             format!("{}/remote.db*", d.display()),
             format!("{}/{}", d.display(), crate::remote::UPLOADS_DIR),
+            format!("{}/{}", d.display(), crate::remote::SHARES_DIR),
             format!("{}/remote", d.display()),
         ]);
     }
+    // The sessions' buckets (D105): no command reads another session's
+    // shared files. A session's own shared folder is opened again for its
+    // commands ([`open_bucket`]).
+    out.push(crate::session_bucket::root().display().to_string());
     // A daemon of the old name still running: its runtime folders. On Linux only
     // its state folder's: protecting entries of the runtime or temp folder
     // would split them into one Landlock rule each (the secret-file guards
@@ -632,6 +637,19 @@ fn own_protected(tmp_root: &Path) -> Vec<String> {
         out.push("/Library/Keychains".into());
     }
     out
+}
+
+/// Let `policy`'s commands read session `owner`'s shared folder (D105),
+/// inside the buckets' folder the policy protects: readable, never
+/// writable.
+pub fn open_bucket(policy: &mut Policy, owner: &str) {
+    let Some(d) = crate::session_bucket::Buckets::here().shared_dir(owner) else {
+        return;
+    };
+    let d = canonical(&d).display().to_string();
+    if !policy.readable.contains(&d) {
+        policy.readable.push(d);
+    }
 }
 
 /// The protected paths and their readable carve-outs: the `read` secret

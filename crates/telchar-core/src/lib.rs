@@ -63,6 +63,7 @@ pub mod runner;
 pub mod sandbox;
 pub mod selection;
 pub mod session;
+pub mod session_bucket;
 pub mod shell_select;
 pub mod sign_work;
 pub mod skill;

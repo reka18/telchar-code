@@ -66,6 +66,8 @@ pub(super) struct Owner {
     pub(super) held: Mutex<Option<tokio::sync::oneshot::Sender<std::time::Instant>>>,
     /// The photos each message brought, in order.
     pub(super) photos: Mutex<Vec<Vec<super::tap::Photo>>>,
+    /// The shared files each message named, in order (D105).
+    pub(super) shared: Mutex<Vec<Vec<super::tap::SharedFile>>>,
     /// Refuse the next message with this, as an owner would.
     pub(super) refuse: Mutex<Option<Refusal>>,
     /// The undos (true) and redos asked, in order.
@@ -138,6 +140,7 @@ impl Controller for Owner {
                     text,
                     client_id,
                     attachments,
+                    shared,
                 },
                 Some(tap),
             ) => {
@@ -153,6 +156,7 @@ impl Controller for Owner {
                         &attachments,
                     );
                     self.photos.lock().unwrap().push(attachments);
+                    self.shared.lock().unwrap().push(shared);
                     if let Some(tx) = self.turns.lock().unwrap().as_ref() {
                         let _ = tx.send((session.to_string(), text, device.clone()));
                     }

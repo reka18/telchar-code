@@ -210,6 +210,16 @@ impl Response {
         }
     }
 
+    /// [`Response::bytes`] without the body, answering a `HEAD`: the same
+    /// head, its `content-length` the body's.
+    pub fn head_bytes(&self) -> Vec<u8> {
+        let mut b = self.bytes();
+        if let Some(end) = find(&b, b"\r\n\r\n") {
+            b.truncate(end + 4);
+        }
+        b
+    }
+
     pub fn bytes(&self) -> Vec<u8> {
         let body = serde_json::to_vec(&self.body).unwrap_or_default();
         let mut out = format!(
@@ -248,6 +258,7 @@ fn reason(status: u16) -> &'static str {
         410 => "Gone",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",

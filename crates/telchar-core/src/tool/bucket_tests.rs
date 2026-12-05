@@ -1,0 +1,326 @@
+//! The sessions' shared folders (D105) through Telchar's own tools: a
+//! session's agent reads its own shared files without being asked and
+//! can't write there; another session's agent is refused them by every
+//! tool (read, glob, grep, write, edit, patch and the shell), even with
+//! rules allowing everything and every ask approved. Everything is in temp
+//! folders standing in for the buckets' folder.
+
+use super::testing::{Env, Recorder};
+use super::*;
+use crate::permission::{Access, Effect, Fixed, Reply, Rule};
+use serde_json::json;
+use std::sync::Arc;
+
+struct World {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+fn world() -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("data/sessions");
+    for id in ["ses_a", "ses_b"] {
+        let d = root.join(id).join("shared");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("report.pdf"), format!("%PDF- of {id}")).unwrap();
+        std::fs::write(root.join(id).join("bucket.json"), "{\"last_used\": 1}").unwrap();
+    }
+    World { _dir: dir, root }
+}
+
+/// `gate` as session `own`'s, with the world's buckets.
+fn as_session(gate: &mut crate::permission::Gate, w: &World, own: &str) {
+    gate.set_bucket(own);
+    gate.set_protected(&crate::session_bucket::protected_entries(&w.root));
+    gate.set_private(&crate::session_bucket::private_entries(&w.root, Some(own)));
+}
+
+/// Rules allowing everything, every ask approved "always".
+fn permissive(w: &World, own: &str) -> Env {
+    let rules = vec![
+        Rule::new("*", "*", Effect::Allow),
+        Rule::new("external_directory", "*", Effect::Allow),
+        Rule::new("read", &format!("{}/*", w.root.display()), Effect::Allow),
+    ];
+    let mut env = Env::recording(rules).0;
+    env.gate = crate::permission::Gate::new(
+        env.gate.configured().to_vec(),
+        Arc::new(Fixed(Reply::Always)),
+    );
+    as_session(&mut env.gate, w, own);
+    env
+}
+
+/// The usual rules: reaching outside the project asks.
+fn asking(w: &World, own: &str) -> (Env, Arc<Recorder>) {
+    let (mut env, rec) = Env::recording(crate::permission::base_rules());
+    as_session(&mut env.gate, w, own);
+    (env, rec)
+}
+
+fn s(p: &Path) -> String {
+    p.display().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_sessions_shared_files_are_refused_to_every_tool_even_when_allowed() {
+    let w = world();
+    let env = permissive(&w, "ses_a");
+    let ctx = env.ctx();
+    let theirs = w.root.join("ses_b/shared/report.pdf");
+    for (tool, input) in [
+        (Tool::Read, json!({"path": s(&theirs)})),
+        (Tool::Read, json!({"path": s(&w.root.join("ses_b/shared"))})),
+        (Tool::Read, json!({"path": s(&w.root)})),
+        // The own bucket outside its shared folder.
+        (
+            Tool::Read,
+            json!({"path": s(&w.root.join("ses_a/bucket.json"))}),
+        ),
+        (
+            Tool::Glob,
+            json!({"pattern": "*", "path": s(&w.root.join("ses_b/shared"))}),
+        ),
+        (
+            Tool::Grep,
+            json!({"pattern": "PDF", "path": s(&w.root.join("ses_b"))}),
+        ),
+        (Tool::Write, json!({"path": s(&theirs), "content": "pwned"})),
+        (
+            Tool::Edit,
+            json!({"path": s(&theirs), "oldString": "PDF", "newString": "pwned"}),
+        ),
+        (
+            Tool::Patch,
+            json!({"patchText": format!("*** Begin Patch\n*** Delete File: {}\n*** End Patch", s(&theirs))}),
+        ),
+    ] {
+        let name = tool.name();
+        let e = tool.run(&ctx, &input).await.err();
+        assert!(e.is_some(), "{name} {input}");
+    }
+    let e = Tool::Read
+        .run(&ctx, &json!({"path": s(&theirs)}))
+        .await
+        .unwrap_err();
+    assert!(e.contains("another Telchar session"), "{e}");
+    assert_eq!(
+        std::fs::read_to_string(&theirs).unwrap(),
+        "%PDF- of ses_b",
+        "untouched"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_own_shared_folder_is_read_without_asking_and_never_written() {
+    let w = world();
+    let (env, rec) = asking(&w, "ses_a");
+    let ctx = env.ctx();
+    let mine = w.root.join("ses_a/shared/report.pdf");
+    let notes = w.root.join("ses_a/shared/notes.txt");
+    std::fs::write(&notes, "the notes").unwrap();
+    let out = Tool::Read
+        .run(&ctx, &json!({"path": s(&notes)}))
+        .await
+        .unwrap();
+    assert!(out.content.contains("the notes"), "{}", out.content);
+    Tool::Read
+        .run(&ctx, &json!({"path": s(&mine)}))
+        .await
+        .unwrap();
+    let out = Tool::Glob
+        .run(
+            &ctx,
+            &json!({"pattern": "*.pdf", "path": s(&w.root.join("ses_a/shared"))}),
+        )
+        .await
+        .unwrap();
+    assert!(out.content.contains("report.pdf"), "{}", out.content);
+    assert!(
+        rec.actions().is_empty(),
+        "nothing asked: {:?}",
+        rec.requests()
+    );
+    // Writing there stays refused, whatever is approved.
+    let env = permissive(&w, "ses_a");
+    let ctx = env.ctx();
+    for (tool, input) in [
+        (Tool::Write, json!({"path": s(&mine), "content": "changed"})),
+        (
+            Tool::Write,
+            json!({"path": s(&w.root.join("ses_a/shared/new.txt")), "content": "x"}),
+        ),
+        (
+            Tool::Edit,
+            json!({"path": s(&mine), "oldString": "PDF", "newString": "changed"}),
+        ),
+    ] {
+        let e = tool.run(&ctx, &input).await.unwrap_err();
+        assert!(e.contains("protected"), "{e}");
+    }
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "%PDF- of ses_a");
+    assert!(!w.root.join("ses_a/shared/new.txt").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_symlink_never_reaches_another_sessions_files() {
+    let w = world();
+    let env = permissive(&w, "ses_a");
+    // In the project.
+    std::os::unix::fs::symlink(w.root.join("ses_b/shared"), env.root().join("b")).unwrap();
+    let e = Tool::Read
+        .run(&env.ctx(), &json!({"path": "b/report.pdf"}))
+        .await
+        .unwrap_err();
+    assert!(e.contains("another Telchar session"), "{e}");
+    // In the own shared folder, leading out of it.
+    let sneaky = w.root.join("ses_a/shared/sneaky.pdf");
+    std::os::unix::fs::symlink(w.root.join("ses_b/shared/report.pdf"), &sneaky).unwrap();
+    let e = Tool::Read
+        .run(&env.ctx(), &json!({"path": s(&sneaky)}))
+        .await
+        .unwrap_err();
+    assert!(e.contains("another Telchar session"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_commands_reading_another_sessions_files_are_refused() {
+    let w = world();
+    let env = permissive(&w, "ses_a");
+    let ctx = env.ctx();
+    let theirs = s(&w.root.join("ses_b/shared/report.pdf"));
+    for cmd in [
+        format!("cat {theirs}"),
+        format!("cp {theirs} ./x.pdf"),
+        format!("ls {}", s(&w.root)),
+        format!("head -c 3 {}", s(&w.root.join("ses_a/bucket.json"))),
+    ] {
+        let r = Tool::Shell.run(&ctx, &json!({"command": cmd})).await;
+        let e = r.err().unwrap_or_default();
+        assert!(e.contains("another Telchar session"), "{cmd}: {e}");
+    }
+    assert!(!env.root().join("x.pdf").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_commands_read_the_own_shared_folder_and_never_write_it() {
+    let w = world();
+    let (env, rec) = asking(&w, "ses_a");
+    let mine = s(&w.root.join("ses_a/shared/report.pdf"));
+    let ok = Tool::Shell
+        .run(&env.ctx(), &json!({"command": format!("cat {mine}")}))
+        .await;
+    if let Ok(out) = &ok {
+        assert!(out.content.contains("%PDF- of ses_a"), "{}", out.content);
+    }
+    assert!(
+        !rec.actions().iter().any(|a| a == "external_directory"),
+        "reading it asks nothing: {:?}",
+        rec.requests()
+    );
+    let env = permissive(&w, "ses_a");
+    for cmd in [
+        format!("echo x > {mine}"),
+        format!("cp /etc/hosts {}", s(&w.root.join("ses_a/shared/hosts"))),
+        format!("rm {mine}"),
+    ] {
+        let r = Tool::Shell.run(&env.ctx(), &json!({"command": cmd})).await;
+        assert!(r.is_err(), "{cmd}: {:?}", r.map(|o| o.content));
+    }
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "%PDF- of ses_a");
+}
+
+#[test]
+fn the_gate_judges_each_name_a_request_gives() {
+    let w = world();
+    let env = permissive(&w, "ses_a");
+    let req = |action: &str, res: &str, access| crate::permission::Request {
+        action: action.into(),
+        resources: vec![res.into()],
+        save: vec![],
+        title: "x".into(),
+        access,
+    };
+    let own = s(&w.root.join("ses_a/shared"));
+    let theirs = s(&w.root.join("ses_b/shared"));
+    env.gate
+        .assert(&req(
+            "external_directory",
+            &format!("{own}/*"),
+            Some(Access::Read),
+        ))
+        .unwrap();
+    assert!(env
+        .gate
+        .assert(&req(
+            "external_directory",
+            &format!("{own}/*"),
+            Some(Access::Write)
+        ))
+        .is_err());
+    for action in ["read", "edit", "external_directory", "list", "lsp"] {
+        assert!(
+            env.gate
+                .assert(&req(action, &format!("{theirs}/*"), None))
+                .is_err(),
+            "{action}"
+        );
+        assert!(!env.gate.allows(action, &[format!("{theirs}/report.pdf")]));
+        assert!(env
+            .gate
+            .assert_not_denied(action, &[format!("{theirs}/report.pdf")])
+            .is_err());
+    }
+    // A shell command's text is the shell check's business.
+    env.gate
+        .assert(&req("shell", &format!("cat {theirs}/report.pdf"), None))
+        .unwrap();
+    // A gate of no session reads no session's bucket.
+    let mut none = crate::permission::Gate::new(
+        vec![Rule::new("*", "*", Effect::Allow)],
+        Arc::new(Fixed(Reply::Always)),
+    );
+    none.set_private(&crate::session_bucket::private_entries(&w.root, None));
+    assert!(none
+        .assert(&req("read", &format!("{own}/report.pdf"), None))
+        .is_err());
+}
+
+// Bounded property test: random paths built from the world's pieces are
+// never readable by session `ses_a` when they land in another session's
+// bucket, and always readable (without asking) in its own shared folder.
+#[test]
+fn random_paths_never_open_another_sessions_bucket() {
+    use rand::{Rng, SeedableRng};
+    let w = world();
+    let (env, rec) = asking(&w, "ses_a");
+    let mut rng = rand::rngs::StdRng::seed_from_u64(1050);
+    let pieces = [
+        "..",
+        ".",
+        "ses_a",
+        "ses_b",
+        "shared",
+        "report.pdf",
+        "bucket.json",
+        "x",
+    ];
+    for _ in 0..2000 {
+        let mut p = w.root.clone();
+        for _ in 0..rng.gen_range(0..6) {
+            p.push(pieces[rng.gen_range(0..pieces.len())]);
+        }
+        let landed = telchar_ai::claude_agent::guard::real(&normalize(&p));
+        let r = env.gate.allows("read", &[s(&p)]);
+        if landed.starts_with(w.root.join("ses_b"))
+            || (landed.starts_with(&w.root) && !landed.starts_with(w.root.join("ses_a/shared")))
+        {
+            assert!(!r, "{}", p.display());
+        }
+        if landed.starts_with(w.root.join("ses_a/shared")) && normalize(&p).starts_with(&w.root) {
+            assert!(r, "{}", p.display());
+        }
+    }
+    assert!(rec.actions().is_empty());
+}

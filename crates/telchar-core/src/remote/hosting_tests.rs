@@ -105,8 +105,17 @@ fn world(answer: Answer, comes_up: bool, hosting: bool) -> W {
             })
         },
         start_wait: Duration::from_millis(400),
+        buckets: crate::session_bucket::Buckets::new(tmp.path().join("sessions")),
+        stall: crate::remote::session_files::STALL,
         uploads: Arc::new(
             Uploads::open(&tmp.path().join(uploads::DIR), Default::default()).unwrap(),
+        ),
+        shares: Arc::new(
+            crate::remote::shares::Shares::open(
+                &tmp.path().join(crate::remote::shares::DIR),
+                Default::default(),
+            )
+            .unwrap(),
         ),
         places: Default::default(),
         node_id: "n".into(),

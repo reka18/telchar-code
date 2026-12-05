@@ -1486,7 +1486,13 @@ impl Agent {
                 text,
                 client_id,
                 attachments,
+                shared,
             } => {
+                if !shared.is_empty() && text.trim_start().starts_with('/') {
+                    return Err(Refusal::bad(
+                        "shared files go with a prompt, not a slash command",
+                    ));
+                }
                 // Photos go only where a prompt does, fitted as the
                 // editor's images are.
                 let media =
@@ -1521,6 +1527,8 @@ impl Agent {
                     &attachments,
                 );
                 s.set_typed(&text);
+                // A phone's prompt is a use of the session (D105, D106).
+                s.touch_bucket();
                 // The editor shows the prompt, and whose it is.
                 let mid = unique("msg");
                 self.conn.update(
@@ -1544,7 +1552,8 @@ impl Agent {
                         );
                     }
                 }
-                let task = tokio::spawn(self.clone().device_turn(slot.clone(), s, text, media));
+                let prompt = remote::with_shared(&text, &shared);
+                let task = tokio::spawn(self.clone().device_turn(slot.clone(), s, prompt, media));
                 *slot.task.lock().unwrap() = Some(task);
                 drop(g);
                 Ok(json!({ "turn": turn }))
@@ -2847,6 +2856,8 @@ impl Agent {
         let tap = slot.tap_slot.get();
         tap.turn_start(&Origin::terminal(), Some(&content.text));
         s.set_typed(&content.text);
+        // The editor's prompt is a use of the session (D105, D106).
+        s.touch_bucket();
         let task = tokio::spawn(async move {
             let mut sink = AcpSink::new(me.conn.clone(), &sid, &slot2, compaction, child_updates);
             let mut phones = tap.sink();
@@ -3455,6 +3466,8 @@ where
 }
 
 pub async fn run() -> Result<()> {
+    // Expired session buckets go, now and once a day (D105, D106).
+    telchar_core::session_bucket::housekeeping(telchar_core::session_bucket::Buckets::here());
     let load: Loader = Arc::new(|cwd: &Path| config::load(cwd));
     if let Ok(cwd) = std::env::current_dir() {
         if let Ok(l) = config::load(&cwd) {
@@ -4158,6 +4171,7 @@ mod tests {
             text: text.into(),
             client_id: None,
             attachments: vec![photo.clone()],
+            shared: vec![],
         };
         let r = hub.run_control(&sid, &phone, msg("/compact")).await;
         assert_eq!(r.unwrap_err().status, 400);
@@ -4243,6 +4257,7 @@ mod tests {
                     text: String::new(),
                     client_id: None,
                     attachments: vec![photo.clone()],
+                    shared: vec![],
                 },
             )
             .await
@@ -4319,6 +4334,7 @@ mod tests {
                     text: "run it".into(),
                     client_id: Some("c1".into()),
                     attachments: vec![],
+                    shared: vec![],
                 },
             )
             .await
@@ -4335,6 +4351,7 @@ mod tests {
                     text: "again".into(),
                     client_id: None,
                     attachments: vec![],
+                    shared: vec![],
                 },
             )
             .await;
@@ -4388,6 +4405,7 @@ mod tests {
                 text: "run it".into(),
                 client_id: None,
                 attachments: vec![],
+                shared: vec![],
             },
         )
         .await
