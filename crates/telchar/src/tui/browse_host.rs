@@ -36,6 +36,7 @@ fn row(info: telchar_core::store::Info) -> SessionRow {
         dir,
         updated: info.updated,
         parent: info.parent_id,
+        flag: None,
     }
 }
 
@@ -67,6 +68,14 @@ pub fn recent(db: &Store, include: &[String]) -> Result<Vec<SessionRow>, String>
         if let Ok(Some(info)) = db.get(id) {
             out.push(row(info));
         }
+    }
+    // Buckets whose unsaved items expire within 7 days are flagged (D106).
+    let (buckets, now) = (
+        telchar_core::session_bucket::Buckets::here(),
+        telchar_core::store::now(),
+    );
+    for r in &mut out {
+        r.flag = super::artifacts::flag_for(db, &buckets, &r.id, now);
     }
     Ok(out)
 }

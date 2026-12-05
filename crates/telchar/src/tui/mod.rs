@@ -12,6 +12,8 @@
 //! prompt sent first reports the finished command itself.
 
 mod app;
+mod artifacts;
+mod artifacts_host;
 pub(crate) mod attach;
 mod attention;
 #[cfg(test)]
@@ -262,6 +264,9 @@ struct Runner {
     tailbus_cancels: Option<std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>>,
     /// The `/context-import` in progress.
     context_flow: context_host::Flow,
+    /// An `/artifacts save` waiting to be told whether it may replace a
+    /// file (D106).
+    artifact_pending: Option<artifacts_host::Pending>,
     /// A `/shared save` waiting to be told whether it may replace a file.
     shared_pending: Option<shared_host::Pending>,
     /// The session, title, agent and model the bus last heard about.
@@ -380,7 +385,16 @@ impl Runner {
         self.app.usage = s.usage;
         self.app.spend = s.spend();
         if replay {
-            self.app.set_entries(app::replay(&s.messages));
+            // The cards of the session's bucket where each item was made
+            // (D106).
+            let owner = s.bucket_owner().unwrap_or(&s.id).to_string();
+            self.app.set_entries(app::replay_with_artifacts(
+                &s.messages,
+                s.seqs(),
+                &s.artifact_history(),
+                &s.id,
+                &owner,
+            ));
         }
         self.learn_mentions();
         self.session_id = s.id.clone();
@@ -834,6 +848,7 @@ impl Runner {
             "mouse" => self.mouse_command(args)?,
             "web-search" => self.web_search_command(args),
             "shared" => self.shared_command(args),
+            "artifacts" => self.artifacts_command(args),
             "diff" => {
                 let dir = self
                     .session
@@ -885,17 +900,34 @@ impl Runner {
                 self.app.notice("new session");
             }
             "sessions" if self.tabs.on() || self.idle_or_say() => {
-                let list = open_store()
-                    .map(|db| folder_sessions(&db, &self.cwd))
+                let db = open_store();
+                let list = db
+                    .as_ref()
+                    .map(|db| folder_sessions(db, &self.cwd))
                     .transpose()?
                     .unwrap_or_default();
+                // A bucket whose unsaved items expire within 7 days is
+                // flagged (D106).
+                let (buckets, now) = (telchar_core::session_bucket::Buckets::here(), store::now());
                 let items = list
                     .into_iter()
-                    .map(|i| PickItem {
-                        current: i.id == self.session_id,
-                        label: i.title.clone().unwrap_or_else(|| "(untitled)".into()),
-                        detail: format!("{} · {}{}", ago(i.updated), i.id, self.tab_note(&i.id)),
-                        id: i.id,
+                    .map(|i| {
+                        let flag = db
+                            .as_ref()
+                            .and_then(|db| artifacts::flag_for(db, &buckets, &i.id, now))
+                            .map(|f| format!(" · {f}"))
+                            .unwrap_or_default();
+                        PickItem {
+                            current: i.id == self.session_id,
+                            label: i.title.clone().unwrap_or_else(|| "(untitled)".into()),
+                            detail: format!(
+                                "{} · {}{}{flag}",
+                                ago(i.updated),
+                                i.id,
+                                self.tab_note(&i.id)
+                            ),
+                            id: i.id,
+                        }
                     })
                     .collect();
                 self.app.modal = Some(Modal::Picker(Picker::new(Pick::Session, "Sessions", items)));
@@ -1532,6 +1564,8 @@ impl Runner {
             Pick::Effort if self.idle_or_say() => self.set_effort(&id),
             Pick::WebSearch => self.set_web_search(&id),
             Pick::SharedOverwrite => self.shared_overwrite_picked(&id),
+            Pick::Artifact => self.artifact_open(&id),
+            Pick::ArtifactOverwrite => self.artifact_overwrite_picked(&id),
             // A provider without listed models: let the user type the model.
             Pick::Model if id.ends_with('/') => self.app.input.set(format!("/model {id}")),
             Pick::Model if self.idle_or_say() => {
@@ -2377,6 +2411,10 @@ impl Runner {
                         self.jobs.cancel(&id);
                         Ok(())
                     }
+                    Some(Action::OpenFile(path)) => {
+                        artifacts_host::open_in_viewer(&path);
+                        Ok(())
+                    }
                     Some(Action::OpenUrl(url)) => {
                         // Only http(s) links open (see `open_browser`).
                         telchar_core::mcp::oauth::open_browser(&url);
@@ -3124,6 +3162,7 @@ async fn run_in(
         tailbus_cancels: None,
         context_flow: Default::default(),
         shared_pending: None,
+        artifact_pending: None,
         bus_seen: None,
         outside: outside::Outside::new(tui.terminal_title, tui.attention.clone(), &|k| {
             std::env::var(k).ok()
@@ -3202,6 +3241,25 @@ async fn run_in(
             env!("CARGO_PKG_VERSION"),
             r.cwd.display()
         ));
+        // Once a day, the sessions whose unsaved artifacts expire within
+        // 7 days, with the command that opens each (D106).
+        let tx = tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let Some(db) = open_store() else {
+                return;
+            };
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let buckets = telchar_core::session_bucket::Buckets::here();
+            if let Some(text) = artifacts::daily(
+                &db,
+                &buckets,
+                store::now(),
+                &artifacts::daily_file(),
+                &today,
+            ) {
+                let _ = tx.send(Ev::Notice(text));
+            }
+        });
     }
     for f in mcp_failures {
         r.app.notice(f);
@@ -3423,6 +3481,7 @@ const BUILTINS: &[(&str, bool)] = &[
     ("compact", false),
     ("export", false),
     ("shared", true),
+    ("artifacts", true),
     ("context-import", true),
     ("login", false),
     ("agent", true),

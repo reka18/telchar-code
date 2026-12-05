@@ -105,6 +105,9 @@ pub enum Ev {
     /// Text the running subagent wrote.
     ChildText(String),
     Todos(Vec<Todo>),
+    /// An item of the session's bucket was created, updated or removed
+    /// (D106), right after the call that did it.
+    Artifact(Box<telchar_core::artifact::Change>),
     Notice(String),
     Compacted(u64, u64),
     StepEnd(Usage),
@@ -270,6 +273,9 @@ impl Sink for ChanSink {
     }
     fn notice(&mut self, message: &str) {
         let _ = self.tx.send(Ev::Notice(message.to_string()));
+    }
+    fn artifact(&mut self, change: &telchar_core::artifact::Change) {
+        let _ = self.tx.send(Ev::Artifact(Box::new(change.clone())));
     }
     fn child_start(&mut self, child: &telchar_core::session::ChildSession) {
         let _ = self.tx.send(Ev::ChildStart {

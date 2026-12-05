@@ -44,6 +44,9 @@ pub struct SessionRow {
     /// Last activity (ms).
     pub updated: i64,
     pub parent: Option<String>,
+    /// Its bucket's unsaved items expire within 7 days (D106): `3
+    /// artifacts expire on 4 January`.
+    pub flag: Option<String>,
 }
 
 /// What the dialog opens.
@@ -624,7 +627,10 @@ impl Browser {
                     section: "Sessions",
                     search: format!("{title} {} {}", s.id, s.dir.display()),
                     title,
-                    footer: format!("{label} · {}", time_ago(s.updated, now)),
+                    footer: match &s.flag {
+                        Some(f) => format!("{label} · {} · {f}", time_ago(s.updated, now)),
+                        None => format!("{label} · {}", time_ago(s.updated, now)),
+                    },
                     gutter,
                     target: Target::Session {
                         id: s.id.clone(),

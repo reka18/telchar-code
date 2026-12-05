@@ -503,6 +503,40 @@ pub fn diff_lines(d: &Diff, max: usize, width: usize, hint: &str) -> Vec<Line<'s
 }
 
 /// A returned or generated file, listed by its label.
+/// An item's card in the transcript (D106): its title, then its type,
+/// version, size and id, then when it goes; under the session's first
+/// item, the one-time note on how long artifacts are kept.
+fn artifact_lines(r: &telchar_core::artifact::Record, w: usize) -> Vec<Line<'static>> {
+    use super::artifacts;
+    let p = theme::current();
+    let title = artifacts::title(r);
+    let facts = artifacts::facts(r);
+    let name = cut(&format!("  ◆ {title}"), w);
+    let used = name.width();
+    let mut head = vec![Span::styled(
+        name,
+        fg(if r.gone { p.muted } else { p.info }).add_modifier(Modifier::BOLD),
+    )];
+    if used + 2 < w {
+        head.push(Span::styled(cut(&format!("  {facts}"), w - used), dim()));
+    }
+    let mut out = vec![Line::from(head)];
+    let kept = artifacts::kept_text(r);
+    out.extend(styled(
+        wrap(&kept, w.saturating_sub(4).max(1)),
+        "    ",
+        if r.gone { fg(p.warning) } else { dim() },
+    ));
+    if r.first && !r.gone {
+        out.extend(styled(
+            wrap(artifacts::NOTE, w.saturating_sub(4).max(1)),
+            "    ",
+            fg(p.warning),
+        ));
+    }
+    out
+}
+
 fn media_line(label: &str, w: usize) -> Line<'static> {
     Line::from(Span::styled(
         format!("  ▣ {}", cut(&escape_controls(label), w.saturating_sub(4))),
@@ -1542,6 +1576,7 @@ fn entry_lines(app: &App, e: &Entry, w: usize, out: &mut Vec<Line<'static>>) {
         Entry::Notice(t) => out.extend(styled(wrap(t, w), "", fg(p.warning))),
         Entry::Rename(s) => out.extend(rename_lines(s, w)),
         Entry::Media(label) => out.push(media_line(label, w)),
+        Entry::Artifact(r) => out.extend(artifact_lines(r, w)),
         Entry::Instructions(paths) => {
             for p in paths {
                 let shown = p.strip_prefix(&app.cwd).unwrap_or(p).display().to_string();
@@ -2642,6 +2677,13 @@ fn draw_modal(f: &mut Frame, area: Rect, m: &Modal, app: &App) {
                 _ => p.primary,
             };
             (v.title(), lines, color)
+        }
+        Modal::Artifact(v) => {
+            let width = MODAL_WIDTH
+                .min(area.width.saturating_sub(2))
+                .saturating_sub(2);
+            let lines = v.lines(width as usize, room);
+            (display_safe(&v.title()), lines, p.primary)
         }
         Modal::ShellOutput(v) => {
             let width = MODAL_WIDTH

@@ -35,6 +35,9 @@ pub enum Entry {
     Instructions(Vec<std::path::PathBuf>),
     /// The summary of the upgrade from 0.8, drawn in sections (D104).
     Rename(telchar_core::legacy::Summary),
+    /// An item of the session's bucket, where it was made (D106): its
+    /// card.
+    Artifact(Box<telchar_core::artifact::Record>),
 }
 
 /// A turn's footer, as OpenCode's: `Build · model · 12.3s · 45.2 tok/s`.
@@ -202,6 +205,10 @@ pub enum Pick {
     WebSearch,
     /// `/shared save`: whether to replace the file in the way.
     SharedOverwrite,
+    /// `/artifacts`: the item to open (D106).
+    Artifact,
+    /// `/artifacts save`: whether to replace the file in the way.
+    ArtifactOverwrite,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -339,6 +346,8 @@ pub enum Modal {
     Export(Box<super::export_view::ExportView>),
     /// Which port a local server is on.
     Port(Box<super::port_view::PortView>),
+    /// An item of the session's bucket (D106).
+    Artifact(Box<super::artifacts::ArtifactView>),
 }
 
 /// Where a question form's answer goes.
@@ -410,6 +419,8 @@ pub enum Action {
     Export(super::export_view::Outcome),
     /// The port dialog's answer.
     Port(super::port_view::Outcome),
+    /// Open this file in the browser (an HTML, SVG or Mermaid item, D106).
+    OpenFile(std::path::PathBuf),
 }
 
 #[derive(Default)]
@@ -861,6 +872,10 @@ pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ),
     ("compact", "summarize older history now"),
     (
+        "artifacts",
+        "this session's artifacts and when they go; open one, or save ID [PATH] into the project",
+    ),
+    (
         "shared",
         "files shared from the phone, and when they go; save NAME [PATH] copies one out",
     ),
@@ -1120,6 +1135,32 @@ impl App {
         to.diff_prefs = self.diff_prefs;
         to.diff_source = self.diff_source;
         to.cwd = self.cwd.clone();
+    }
+
+    /// An item of the session's bucket changed (D106). A new item or a
+    /// new version is a card here, after the call that made it, and an
+    /// earlier card of it goes: one card an item, where it was made last,
+    /// as a transcript rebuilt from history shows it. A removed item's
+    /// card stays, marked gone.
+    pub fn artifact(&mut self, change: telchar_core::artifact::Change) {
+        use telchar_core::artifact::Change;
+        match change {
+            Change::Created(r) | Change::Updated(r) => {
+                self.entries
+                    .retain(|e| !matches!(e, Entry::Artifact(x) if x.id == r.id));
+                self.entries.push(Entry::Artifact(Box::new(r)));
+            }
+            Change::Removed(mut r) => {
+                r.gone = true;
+                for e in &mut self.entries {
+                    if let Entry::Artifact(x) = e {
+                        if x.id == r.id {
+                            **x = r.clone();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn notice(&mut self, s: impl Into<String>) {
@@ -1509,6 +1550,7 @@ impl App {
                 }
             }
             Ev::Media(label) => self.entries.push(Entry::Media(label)),
+            Ev::Artifact(change) => self.artifact(*change),
             Ev::Instructions(paths) => self.entries.push(Entry::Instructions(paths)),
             Ev::ChildStart { id, title, agent } => {
                 if self.children.is_empty() {
@@ -1748,6 +1790,7 @@ impl App {
                 | Modal::Panel(_)
                 | Modal::ShellOutput(_)
                 | Modal::Swap(_)
+                | Modal::Artifact(_)
                 | Modal::Mcp(_),
             ) => {}
             // A paste types into the file name being asked for.
@@ -3145,6 +3188,24 @@ impl App {
                     _ => {}
                 }
             }
+            // An item of the session's bucket (D106): scrolled with the
+            // arrows and pages, `o` opens HTML, SVG and Mermaid from a file.
+            Modal::Artifact(v) => match (k.code, typed) {
+                (KeyCode::Up, _) => v.scroll(-1),
+                (KeyCode::Down, _) => v.scroll(1),
+                (KeyCode::PageUp, _) => v.scroll(-(v.shape.get().1.max(1) as isize)),
+                (KeyCode::PageDown, _) | (_, Some(' ')) => {
+                    v.scroll(v.shape.get().1.max(1) as isize)
+                }
+                (KeyCode::Home, _) => v.top = 0,
+                (KeyCode::End, _) => v.end(),
+                (_, Some('o')) if v.file.is_some() => {
+                    v.status = Some("Opened in the browser.".into());
+                    return v.file.clone().map(Action::OpenFile);
+                }
+                (KeyCode::Esc | KeyCode::Enter, _) | (_, Some('q')) => self.modal = None,
+                _ => {}
+            },
             // The swap goes on when its view closes.
             Modal::Swap(_) => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Enter) {
@@ -4179,8 +4240,31 @@ mod tests {
 pub const IMPORT_TOOL: &str = "context-import";
 
 pub fn replay(messages: &[telchar_ai::Message]) -> Vec<Entry> {
+    replay_ends(messages).0
+}
+
+/// [`replay`] with the cards of the session's bucket (D106) where each
+/// item was made: `seqs` are the messages' store numbers, `records` the
+/// bucket's history, `shown` the session shown and `owner` the bucket's.
+pub fn replay_with_artifacts(
+    messages: &[telchar_ai::Message],
+    seqs: &[Option<i64>],
+    records: &[telchar_core::artifact::Record],
+    shown: &str,
+    owner: &str,
+) -> Vec<Entry> {
+    let (mut out, ends) = replay_ends(messages);
+    let mine: Vec<&telchar_core::artifact::Record> =
+        super::artifacts::shown_in(records, shown, owner).collect();
+    super::artifacts::place(&mut out, &ends, seqs, &mine, shown);
+    out
+}
+
+/// [`replay`], and where each message's entries end.
+fn replay_ends(messages: &[telchar_ai::Message]) -> (Vec<Entry>, Vec<usize>) {
     use telchar_ai::{Part, Role};
     let mut out: Vec<Entry> = Vec::new();
+    let mut ends: Vec<usize> = Vec::with_capacity(messages.len());
     for m in messages {
         for p in &m.parts {
             match (&m.role, p) {
@@ -4281,8 +4365,9 @@ pub fn replay(messages: &[telchar_ai::Message]) -> Vec<Entry> {
                 _ => {}
             }
         }
+        ends.push(out.len());
     }
-    out
+    (out, ends)
 }
 
 #[cfg(test)]
