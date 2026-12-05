@@ -482,3 +482,75 @@ async fn transfers_share_four_places_and_a_stalled_one_is_reset() {
     assert!(got[end + 4..] == big[..], "whole");
     w.stop().await;
 }
+
+/// Each use from the phone moves the session's bucket clock on: opening
+/// the session (its snapshot), opening a file, a prompt and sharing. A
+/// `HEAD`, a list of sessions and asking where an upload stands don't.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_use_from_the_phone_moves_the_clock() {
+    use super::control_tests::{post, Owner};
+    let w = W::start(instant()).await;
+    let f = folders();
+    session_in(&w, "ses_a", &f.a);
+    std::fs::write(f.a.join("n.md"), "# n\n").unwrap();
+    let buckets = crate::session_bucket::Buckets::beside(&w.sessions_db());
+    buckets.make_shared("ses_a").unwrap();
+    let clock = buckets
+        .dir("ses_a")
+        .unwrap()
+        .join(crate::session_bucket::CLOCK);
+    let reset = || std::fs::write(&clock, "{\"last_used\": 1000}\n").unwrap();
+    let moved = || buckets.last_used("ses_a").unwrap() > 1000;
+    let (_p, c) = w.phone(&["ses_a"]).await;
+
+    reset();
+    assert_eq!(head(&c, &open_path("ses_a", "n.md")).await.status, 200);
+    get(&c, "/v1/sessions").await;
+    assert!(!moved(), "a HEAD or the list isn't a use");
+    assert_eq!(
+        fetch(&c, &open_path("ses_a", "n.md"), &[]).await.status,
+        200
+    );
+    assert!(moved(), "opening a file");
+    // Held by a process from here on (whose folder is another).
+    let tap = w.tap("ses_a").await;
+    let (owner, mut turns) = Owner::new(&[&tap]);
+    w.hub.set_controller(owner.clone());
+    reset();
+    get(&c, "/v1/sessions/ses_a").await;
+    assert!(moved(), "opening the session");
+    reset();
+    let r = post(&c, "/v1/sessions/ses_a/messages", json!({"text": "hi"})).await;
+    assert_eq!(r.status, 202);
+    turns.recv().await.unwrap();
+    assert!(moved(), "a prompt");
+    owner.finish("ses_a");
+    reset();
+    let body = b"# shared\n";
+    use sha2::Digest;
+    let r = post(
+        &c,
+        "/v1/sessions/ses_a/uploads",
+        json!({"name": "s.md", "size": body.len(), "sha256": super::shares::hex(&sha2::Sha256::digest(body))}),
+    )
+    .await;
+    let uid = r.body["id"].as_str().unwrap().to_string();
+    get(&c, &format!("/v1/sessions/ses_a/uploads/{uid}")).await;
+    assert!(!moved(), "asking where an upload stands isn't a use");
+    let r = tokio::time::timeout(
+        WAIT,
+        phone::request(
+            &c,
+            "PUT",
+            &format!("/v1/sessions/ses_a/uploads/{uid}?offset=0"),
+            &[],
+            body,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(r.body["complete"], true);
+    assert!(moved(), "sharing a file");
+    w.stop().await;
+}

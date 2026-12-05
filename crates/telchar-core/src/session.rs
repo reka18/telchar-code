@@ -2525,6 +2525,12 @@ impl Session {
         self.typed = Some(text.to_string());
     }
 
+    /// The session whose bucket this one's agent reads (D105): its own, or
+    /// for a subagent's its root session's.
+    pub fn bucket_owner(&self) -> Option<&str> {
+        self.gate.bucket_owner()
+    }
+
     /// The user used this session (D105, D106): its bucket's clock moves
     /// on, when it has a bucket. Frontends call it for a person's prompt
     /// and for opening the session; an automation's turns never do.
