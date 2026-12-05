@@ -347,6 +347,8 @@ impl Runner {
 
     /// Install a session and refresh the header (and transcript when continuing).
     fn install(&mut self, mut s: Session, replay: bool) {
+        // Opening a session is a use of it (D105, D106).
+        s.touch_bucket();
         self.bus_follow(&mut s);
         if s.id != self.session_id && !self.session_id.is_empty() {
             // This tab moved to another session: the phones see the old
@@ -474,6 +476,8 @@ impl Runner {
             self.app.error("no session");
             return;
         };
+        // A prompt is a use of the session (D105, D106).
+        s.touch_bucket();
         self.app.entries.push(Entry::User(shown.clone()));
         self.app.start_turn();
         let tap = self.remote_start(Origin::terminal(), Some(&shown));
@@ -504,6 +508,8 @@ impl Runner {
             self.app.error("no session");
             return;
         };
+        // A prompt is a use of the session (D105, D106).
+        s.touch_bucket();
         // The prompt as typed, not as expanded for the model (S7, S25).
         let tap = self.remote_start(Origin::terminal(), Some(&shown));
         s.set_typed(&shown);
@@ -2938,6 +2944,8 @@ fn suspend(terminal: &mut ratatui::DefaultTerminal, cursor: settings::Cursor) {
 fn suspend(_: &mut ratatui::DefaultTerminal, _: settings::Cursor) {}
 
 pub async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
+    // Expired session buckets go, now and once a day (D105, D106).
+    telchar_core::session_bucket::housekeeping(telchar_core::session_bucket::Buckets::here());
     let launch = cwd.clone();
     let (mut cwd, mut opts) = (cwd, opts);
     loop {

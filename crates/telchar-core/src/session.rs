@@ -2525,6 +2525,15 @@ impl Session {
         self.typed = Some(text.to_string());
     }
 
+    /// The user used this session (D105, D106): its bucket's clock moves
+    /// on, when it has a bucket. Frontends call it for a person's prompt
+    /// and for opening the session; an automation's turns never do.
+    pub fn touch_bucket(&self) {
+        if let Some(owner) = self.gate.bucket_owner() {
+            crate::session_bucket::touch(owner);
+        }
+    }
+
     /// One user turn: runs steps until the model answers without tool calls.
     ///
     /// Boxed with an explicit `Send` bound: a subagent's turn runs inside its

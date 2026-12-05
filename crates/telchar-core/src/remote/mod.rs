@@ -83,6 +83,8 @@ pub mod routes;
 #[cfg(feature = "remote")]
 pub mod session_files;
 #[cfg(feature = "remote")]
+pub mod shares;
+#[cfg(feature = "remote")]
 pub mod store;
 #[cfg(feature = "remote")]
 pub mod uploads;
@@ -111,6 +113,8 @@ mod photo_tests;
 mod photos2_tests;
 #[cfg(all(test, feature = "remote"))]
 mod remote_tests;
+#[cfg(all(test, unix, feature = "remote"))]
+mod share_tests;
 #[cfg(all(test, unix, feature = "remote"))]
 mod watch_tests;
 

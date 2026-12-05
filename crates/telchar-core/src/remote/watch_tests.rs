@@ -27,6 +27,7 @@ pub(super) struct W {
     pub(super) ready: Ready,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
     pub(super) hub: Hub,
+    opts: Options,
 }
 
 pub(super) fn instant() -> Limits {
@@ -55,6 +56,7 @@ impl W {
         o.machine = "test-mac".into();
         tweak(&mut o);
         let (dir, db, sessions) = (o.dir.clone(), o.db.clone(), o.sessions_db.clone().unwrap());
+        let opts = o.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(gateway::serve(o, Some(tx)));
         let ready = tokio::time::timeout(WAIT, rx).await.unwrap().unwrap();
@@ -67,7 +69,34 @@ impl W {
             ready,
             task,
             hub,
+            opts,
         }
+    }
+
+    /// Stop the gateway and start it again on the same files: its key,
+    /// its store, the session store and its folders. Phones connect again.
+    pub(super) async fn restart(&mut self) {
+        let _ = self.ready.stop.send(true);
+        let task = std::mem::replace(&mut self.task, tokio::spawn(async { Ok(()) }));
+        tokio::time::timeout(WAIT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.task = tokio::spawn(gateway::serve(self.opts.clone(), Some(tx)));
+        self.ready = tokio::time::timeout(WAIT, rx).await.unwrap().unwrap();
+    }
+
+    /// Connect phone `p` (already paired) to the gateway.
+    pub(super) async fn connect(&self, p: &Phone) -> iroh::endpoint::Connection {
+        tokio::time::timeout(
+            WAIT,
+            p.connect(&self.ready.node_id, &self.ready.addrs, REMOTE_ALPN),
+        )
+        .await
+        .unwrap()
+        .unwrap()
     }
 
     pub(super) fn store(&self) -> Store {
@@ -234,7 +263,8 @@ async fn the_machine_and_the_granted_sessions() {
             "tool_output",
             "snapshot_limit",
             "compression",
-            "session_files"
+            "session_files",
+            "share_upload"
         ])
     );
     let l = get(&c, "/v1/sessions").await;

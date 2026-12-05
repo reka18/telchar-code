@@ -54,6 +54,10 @@ pub enum Command {
         text: String,
         client_id: Option<String>,
         attachments: Vec<Photo>,
+        /// Files the device shared that the message names (D105): the
+        /// model's prompt is [`with_shared`] of the text, so the agent is
+        /// told where each is.
+        shared: Vec<SharedFile>,
     },
     /// Stop the running turn: `{"aborted": bool}`.
     Abort,
@@ -203,6 +207,70 @@ impl Photo {
             data: s("data")?,
         })
     }
+}
+
+/// A file a device shared with the session (D105), in its shared folder,
+/// that a message names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedFile {
+    pub id: String,
+    pub name: String,
+    /// Where it is: in the session's shared folder.
+    pub path: String,
+    pub bytes: u64,
+}
+
+impl SharedFile {
+    pub fn json(&self) -> Value {
+        json!({"id": self.id, "name": self.name, "path": self.path, "bytes": self.bytes})
+    }
+
+    fn from_json(v: &Value) -> Option<SharedFile> {
+        Some(SharedFile {
+            id: v["id"].as_str()?.to_string(),
+            name: v["name"].as_str()?.to_string(),
+            path: v["path"].as_str()?.to_string(),
+            bytes: v["bytes"].as_u64()?,
+        })
+    }
+}
+
+/// A device's message for the model: its text, then a note for each file
+/// it shared, saying where the file is, so the agent reads it without
+/// asking (its own session's shared folder is readable, never writable).
+/// The text alone when nothing was shared.
+pub fn with_shared(text: &str, shared: &[SharedFile]) -> String {
+    if shared.is_empty() {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    let files: Vec<String> = shared
+        .iter()
+        .map(|f| format!("- {} ({} bytes): {}", f.name, thousands(f.bytes), f.path))
+        .collect();
+    out.push_str(&format!(
+        "[The user shared {} from their phone, in this session's shared folder. Read {} there; to change one, copy it into the project first, since the shared folder can't be written.\n{}]",
+        if shared.len() == 1 { "a file" } else { "files" },
+        if shared.len() == 1 { "it" } else { "them" },
+        files.join("\n")
+    ));
+    out
+}
+
+/// `n` with thousands separators: `48,211,340`.
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// What a command a device's message runs can't take: photos sent with
@@ -708,9 +776,14 @@ impl Command {
                 text,
                 client_id,
                 attachments,
+                shared,
             } => {
                 let a: Vec<Value> = attachments.iter().map(Photo::json).collect();
-                json!({"kind": "message", "text": text, "client_id": client_id, "attachments": a})
+                let mut v = json!({"kind": "message", "text": text, "client_id": client_id, "attachments": a});
+                if !shared.is_empty() {
+                    v["shared"] = shared.iter().map(SharedFile::json).collect();
+                }
+                v
             }
             Command::Abort => json!({"kind": "abort"}),
             Command::GetConfig => json!({"kind": "get_config"}),
@@ -743,6 +816,14 @@ impl Command {
                         .as_array()?
                         .iter()
                         .map(Photo::from_json)
+                        .collect::<Option<Vec<_>>>()?,
+                },
+                shared: match &v["shared"] {
+                    Value::Null => vec![],
+                    a => a
+                        .as_array()?
+                        .iter()
+                        .map(SharedFile::from_json)
                         .collect::<Option<Vec<_>>>()?,
                 },
             },

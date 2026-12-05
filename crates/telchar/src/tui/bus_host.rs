@@ -276,6 +276,11 @@ impl Runner {
             Some(&m.body),
         );
         s.set_typed(&m.body);
+        // A prompt from a person's foreground session is a use of this
+        // one (D105, D106); an automation's or a background agent's isn't.
+        if m.from_kind == Some(telchar_core::bus::protocol::SessionKind::Interactive) {
+            s.touch_bucket();
+        }
         let tx = self.tx.clone();
         let cwd = s.cwd.clone();
         self.task = Some(tokio::spawn(async move {

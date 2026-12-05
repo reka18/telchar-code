@@ -118,6 +118,10 @@ pub struct Options {
     /// database when `None`.
     pub uploads: Option<PathBuf>,
     pub upload_limits: super::uploads::Limits,
+    /// Where files shared from a phone arrive (D105): `remote-shares`
+    /// beside `remote.db` when `None`.
+    pub shares: Option<PathBuf>,
+    pub share_limits: super::shares::Limits,
     /// Where the snapshot repositories are, read for a session's changes:
     /// `snapshot` beside the database when `None`.
     pub snapshots: Option<PathBuf>,
@@ -186,6 +190,8 @@ impl Options {
             control_grace: Duration::from_secs(20),
             uploads: None,
             upload_limits: Default::default(),
+            shares: None,
+            share_limits: Default::default(),
             snapshots: None,
             home_relay_for_tests: None,
             ports: Some(super::ports::default_path()),
@@ -413,6 +419,8 @@ struct State {
     control_grants: Option<(bool, Vec<String>)>,
     /// Photos devices uploaded and haven't sent yet.
     uploads: Arc<super::uploads::Uploads>,
+    /// Files devices are sharing, kept across restarts (D105).
+    shares: Arc<super::shares::Shares>,
     /// Where media fetches are sent from, [`super::light::AT_ONCE`] at once.
     places: super::light::Places,
     /// The connection log (D94).
@@ -460,6 +468,19 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
         &uploads_dir,
         opts.upload_limits.clone(),
     )?);
+    // Files being shared: what an earlier gateway kept carries on.
+    let shares_dir = opts.shares.clone().unwrap_or_else(|| {
+        opts.db
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(super::shares::DIR)
+    });
+    let shares = Arc::new(super::shares::Shares::open(
+        &shares_dir,
+        opts.share_limits.clone(),
+    )?);
+    // The sessions' buckets expire on their own clock (D105, D106).
+    crate::session_bucket::housekeeping(opts.buckets());
     let log = Arc::new(super::gwlog::Log::new(opts.log.clone()));
     let (endpoint, fell_back) = bind(&opts, key).await?;
     let bound = endpoint.bound_sockets();
@@ -535,6 +556,7 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
         owners: Default::default(),
         control_grants: None,
         uploads: uploads.clone(),
+        shares: shares.clone(),
         places: places.clone(),
         stop_reason: None,
         log: log.clone(),
@@ -610,8 +632,11 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                 if last_grants.elapsed() >= Duration::from_secs(1) {
                     last_grants = Instant::now();
                     control_grants(&mut state.lock().unwrap());
-                    let u = uploads.clone();
-                    tokio::task::spawn_blocking(move || u.sweep());
+                    let (u, s) = (uploads.clone(), shares.clone());
+                    tokio::task::spawn_blocking(move || {
+                        u.sweep();
+                        s.sweep();
+                    });
                 }
                 if let Some(dir) = &opts.config_dir {
                     if last_settings.elapsed() >= Duration::from_secs(2) {
@@ -1028,6 +1053,7 @@ fn revoke(state: &Shared, query: &str) -> Result<(), String> {
     st.store.revoke(&d.id).map_err(|e| e.to_string())?;
     let _ = st.store.audit(Some(&d.id), "revoked", None, None);
     st.uploads.drop_device(&d.id);
+    st.shares.drop_device(&d.id);
     for c in st.conns.remove(&d.id).unwrap_or_default() {
         c.close(close::UNPAIRED.into(), b"revoked");
     }
@@ -1867,10 +1893,11 @@ async fn send_media(send: &mut iroh::endpoint::SendStream, m: super::light::Send
 const REQUEST_TIME: Duration = Duration::from_secs(30);
 const UPLOAD_TIME: Duration = Duration::from_secs(120);
 
-/// Read a device's request: its head, then its body, at most 64 KiB, or
-/// for a photo's upload 5 MiB, refused (413) from its `Content-Length`
-/// before it's read, and only with room for it in the device's quota
-/// (429). `Err(None)`: the stream ended with no request.
+/// Read a device's request: its head, then its body, at most 64 KiB, for
+/// a photo's upload 5 MiB (only with room for it in the device's quota,
+/// else 429), and for a piece of a shared file 1 MiB
+/// ([`super::shares::CHUNK`]), refused (413) from its `Content-Length`
+/// before it's read. `Err(None)`: the stream ended with no request.
 async fn read(
     state: &Shared,
     device: &str,
@@ -1903,6 +1930,11 @@ async fn read(
             }
             Err(_) => return Err(Some(Response::error(500, "internal", "no room"))),
         }
+    } else if super::routes::is_share_piece(&head.request.method, &head.request.path) {
+        if head.length > super::shares::CHUNK {
+            return Err(Some(http::ReadError::TooLarge.into()));
+        }
+        (super::shares::CHUNK, UPLOAD_TIME, None)
     } else {
         (http::MAX_BODY, REQUEST_TIME, None)
     };
@@ -2004,6 +2036,7 @@ async fn route(
             deadline: st.opts.control_deadline,
             grace: st.opts.control_grace,
             uploads: st.uploads.clone(),
+            shares: st.shares.clone(),
             places: st.places.clone(),
             snapshots: st.opts.snapshots.clone().unwrap_or_else(|| {
                 st.opts

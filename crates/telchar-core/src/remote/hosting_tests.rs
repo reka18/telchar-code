@@ -110,6 +110,13 @@ fn world(answer: Answer, comes_up: bool, hosting: bool) -> W {
         uploads: Arc::new(
             Uploads::open(&tmp.path().join(uploads::DIR), Default::default()).unwrap(),
         ),
+        shares: Arc::new(
+            crate::remote::shares::Shares::open(
+                &tmp.path().join(crate::remote::shares::DIR),
+                Default::default(),
+            )
+            .unwrap(),
+        ),
         places: Default::default(),
         node_id: "n".into(),
         machine: "m".into(),
