@@ -69,6 +69,7 @@ Patterns:
 | `external_directory` | the path outside the project | See [Paths outside the project](#paths-outside-the-project). |
 | `<server>_<tool>` | `*` | An MCP tool, by the name the model sees. See [MCP](mcp.md#permissions). |
 | `list_mcp_resources`, `read_mcp_resource` | server, or `server:uri` | See [MCP resources](mcp.md#resources). |
+| `artifact` | `*` | The [`artifact` tool](tools.md#artifact). Allowed by default, and in [read-only runs](#read-only-runs): it writes nothing in the project. Deny it to hide the tool. |
 | `automation`, `watch_mcp_event` | operation (`create`, `pause`, ...), or server | See [automations](automations.md#what-the-agent-may-schedule). |
 | `list_mcp_events` | server | Also denied where `watch_mcp_event` is denied on the server. See [MCP events](mcp.md#instructions-notifications-and-events). |
 | plugin tools | `*` | By tool name, like any other tool. |
@@ -449,6 +450,11 @@ session's.
   from above the data folder (your home folder, say), which Telchar
   can't tell from any other search there.
 
+A session's artifacts' versions (`sessions/<id>/artifacts/`,
+[D106](decisions/d106.md)) are protected the same way: its own agent reads
+them without asking and can't write there; no other session's agent can
+read them, by any route.
+
 Uploads still arriving from a phone (`remote-shares` in the data folder)
 are kept like the photos waiting for their message: reading or changing
 them always asks, and no command can read them in the sandbox.
@@ -505,7 +511,8 @@ checked before every other rule and lasts as long as the process.
   taking a tailbus request, and in the shell only read-only commands:
   `git diff`, `git show`, `git log`, `git blame`, `git status`,
   `git ls-files`, `git rev-parse`, `git merge-base`, `ls` and `wc`,
-  without options that write files or run programs.
+  without options that write files or run programs, and making
+  [artifacts](tools.md#artifact), which writes nothing in the project.
 - **Refused:** edits and writes, every other shell command, MCP and
   plugin tools, subagents, automations, generating images, and sending on
   the bus. [Secret files](#secret-files) are refused, not asked about.

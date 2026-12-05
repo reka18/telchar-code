@@ -125,10 +125,11 @@ Every error body is:
 | `rate_limited` | 429 | Too many bad claims from this device key. |
 | `too_many_uploads` | 429 | The device has as many photos waiting, or uploading, as it may; or as many shared files in progress (or the machine has). |
 | `secret` | 403 | A session's file that a secret-file guard covers ([A session's files](#a-sessions-files)). |
-| `protected` | 403 | A session's file that's one of Telchar's own, or another session's shared file. |
+| `protected` | 403 | A session's file that's one of Telchar's own, or another session's shared file or artifact. |
 | `not_a_file` | 404 | A session's path that's a folder, a socket or a device. |
 | `confirm_needed` | 409 | A file over 10 MiB to download or share: the error has `name`, `size` and a `warning` to show; ask again with `confirmed`. |
 | `low_data` | 409 | A file's download asked for with `detail=low`. |
+| `exists` | 409 | Saving an artifact where a file already is: never overwritten. The error's `path` says where ([A session's artifacts](#a-sessions-artifacts)). |
 | `offset` | 409 | A shared file's piece that doesn't start where the upload stands: the error's `offset` says where it does. |
 | `incomplete` | 409 | A message names a shared file that hasn't finished uploading. |
 | `checksum` | 422 | A shared file whose SHA-256 isn't the one given at the start. The upload is deleted. |
@@ -339,6 +340,7 @@ answers 404 `not_found` on every route, and the lists leave it out.
 | `GET /v1/sessions/{id}/config` | Its agent, model and effort, and the choices. |
 | `GET /v1/sessions/{id}/commands` | The slash commands a device may run in it. |
 | `GET /v1/sessions/{id}/media/{ref}` | One image or file of its history, as its bytes ([Light loading](#light-loading)). |
+| `GET /v1/sessions/{id}/artifacts` | Its bucket: its artifacts and the files it wrote or was shared ([A session's artifacts](#a-sessions-artifacts)). |
 
 The routes that drive a session are in [Control](#control). A device with
 a grant on the session may use all of them: every grant is control.
@@ -349,7 +351,7 @@ a grant on the session may use all of them: every grant is control.
 {"id": "<node id>", "name": "my-mac", "version": "0.8.0", "protocol": 1,
  "features": ["watch", "control", "session_reply", "attachments", "undo", "diff", "jobs", "read_state",
               "media_meta", "detail_low", "tool_output", "snapshot_limit", "compression",
-              "session_files", "share_upload"],
+              "session_files", "share_upload", "artifacts"],
  "relay": "https://relay.example.com/",
  "addrs": ["192.168.1.20:61823", "100.64.0.7:61823"]}
 ```
@@ -390,6 +392,7 @@ listed:
 | `compression` | Event streams as frames with each event compressed on its own, and coded answers on the two output routes ([Compression](#compression)). |
 | `session_files` | Opening the session's files: its folder's, its shared folder's and those its tools named ([A session's files](#a-sessions-files)). |
 | `share_upload` | Sharing a document or image from the phone into the session, in resumable pieces, and `shared` on a message ([Sharing a file](#sharing-a-file)). |
+| `artifacts` | The session's bucket: its artifacts, the renderable files it wrote and the files shared into it, the `artifact` event, the snapshot's `artifacts`, the session list's `bucket`, and saving an item into the session's folder ([A session's artifacts](#a-sessions-artifacts)). |
 | `sessions_host` | Starting, reopening and stopping background sessions ([Background sessions](#background-sessions)). Listed only while the host can start them. |
 
 With `sessions_host`, the machine also says what a phone may start
@@ -430,7 +433,8 @@ whether a turn is running. `last_seq` is the seq of the newest record in
 the session's stored history (`null` with none: it rises with each
 message, each turn's start and end, an undo) and `read_seq` the newest one
 this device marked read (`null` before it marked any): see
-[Read state](#read-state).
+[Read state](#read-state). A session whose bucket has items has `bucket:
+{items, expires_at, unsaved}` ([Expiry](#expiry)).
 
 `GET /v1/sessions/{id}` adds:
 
@@ -444,6 +448,7 @@ this device marked read (`null` before it marked any): see
 | `effort` | The reasoning effort, when one was set. |
 | `last_seq` | As in the list: the newest stored record's seq, `null` with none. |
 | `history_changed_seq` | The record seq of the newest compaction, undo or redo in the stored history, 0 with none: see [Paging](#paging). |
+| `artifacts` | The session's bucket, newest first, as [records](#the-record); `[]` with none. A [low detail](#low-detail) snapshot has it too. |
 
 While a turn runs, `messages` has the finished turns only, and
 `events_seq` is the seq just before the turn's `turn_start`: the running
@@ -611,6 +616,7 @@ Every event has an envelope:
 | `retry` | `attempt`, `error`, `wait_ms`. |
 | `todos`, `media`, `step_end`, `compacted`, `child_start`, `child_end`, `child_text`, `child_reasoning`, `tool_progress` | As `telchar serve` sends them. |
 | `config` | `agent`, `model`, `effort`: the selection changed. |
+| `artifact` | `action` (`created`, `updated` or `removed`) and `artifact`, the item's [record](#the-record). Low detail streams carry it unchanged. |
 | `queued` | `count`, `next`: prompts waiting for the running turn. Reserved: nothing queues prompts yet (a device's message while a turn runs is 409 `busy`), so no machine sends it today. |
 | `done` | `error`: `null` when the turn ended cleanly, else why (`aborted`, `interrupted`, `cancelled`, or the failure). |
 | `session_status` | `busy: false`: the session really is idle now. It can come a little after `done`, for example after an abort. |
@@ -1553,13 +1559,16 @@ the audit log: `share_started`, `share_finished`, `share_failed`,
 
 Each session has a bucket in Telchar's data folder, `sessions/<id>/`
 (a subagent's session uses its root session's), owner-only, made when the
-first file arrives. Shared files are in its `shared/` folder.
+first file arrives. Shared files are in its `shared/` folder, and
+artifacts' versions in its `artifacts/` folder ([A session's
+artifacts](#a-sessions-artifacts)).
 
 - **Kept until 30 days after the session was last used**
   ([D106](decisions/d106.md)): a prompt (at the terminal, from the phone,
   or from a foreground session on the bus), opening the session (at the
-  terminal, or its snapshot on the phone), opening a file, sharing a file,
-  and saving one with `/shared save`. An automation's turns don't count.
+  terminal, or its snapshot on the phone), opening a file or an artifact,
+  sharing a file, and saving one with `/shared save` or [the save
+  route](#the-routes). An automation's turns don't count.
   `expires_at` says when, in milliseconds. Telchar's housekeeping checks
   when it starts and once a day. Deleting the session deletes its bucket.
 - **That session's agent** reads its shared folder without a prompt, but
@@ -1568,6 +1577,149 @@ first file arrives. Shared files are in its `shared/` folder.
   own tools.
 - **On the Mac**, `/shared` lists the files and `/shared save NAME [PATH]`
   copies one out.
+
+## A session's artifacts
+
+With `artifacts` in `features` ([D106](decisions/d106.md)), each session
+has a **bucket**: one list of what a phone can show from it, each item
+with its source.
+
+- **`tool`:** an artifact the agent made with the `artifact` tool: a
+  document, code, a diagram, a table or a page, in versions. The same id
+  makes a new version, and every version is kept.
+- **`file`:** a renderable file the session wrote in the project with
+  `write`, `edit` or `patch` (or Claude Code's own `Write`, `Edit` and
+  `NotebookEdit`): `.md`/`.markdown`, `.csv`, `.tsv`, `.xlsx`, `.pdf`,
+  `.mmd`/`.mermaid`, `.svg`, `.html`, `.json`, `.txt` and images (`.png`,
+  `.jpg`/`.jpeg`, `.gif`, `.webp`, `.heic`). It's read as it is now, has
+  one version, and is never deleted by Telchar.
+- **`shared`:** a file shared from the phone ([Sharing a
+  file](#sharing-a-file)).
+
+A subagent's session has its root session's bucket.
+
+### The record
+
+Content is never in the record:
+
+```json
+{"id": "a_q3x9k2m7", "source": "tool", "type": "markdown",
+ "mime": "text/markdown; charset=utf-8", "language": null,
+ "title": "Release notes", "name": "release-notes.md", "size": 18234,
+ "version": 3, "versions": 3, "path": null,
+ "created": 1764946800000, "updated": 1764947400000,
+ "seq": 812, "call": "call_1", "session": "ses_1a2b",
+ "expires_at": 1767539400000, "first": false, "saved": [], "gone": false}
+```
+
+| Field | |
+|---|---|
+| `id` | `a_` (tool), `f_` (file) or `s_` (shared), then 8 lowercase letters and digits. |
+| `source` | `tool`, `file` or `shared`. |
+| `type` | For a tool item, as the tool gave it: `markdown`, `code`, `mermaid`, `svg`, `html`, `csv`, `tsv`, `json` or `text`. For a file or shared item, from its name: those, `xlsx`, `pdf` or `image`. |
+| `mime` | The type its content is sent with. |
+| `language` | A `code` item's language; otherwise `null`. |
+| `title` | What to show. A file's name for a file or shared item. |
+| `name` | A plain file name, for saving it. |
+| `size` | The latest version's bytes. |
+| `version`, `versions` | The latest version's number and how many there are, from 1. Always 1 for a file or shared item. |
+| `path` | The file's absolute path for a file or shared item; `null` for a tool item. |
+| `created`, `updated` | Milliseconds. |
+| `seq`, `call` | The history message and tool call that made the item, or for a file item its latest write. A transcript puts the item's card there. A shared item has the `seq` of the message that named it, or `null` until one does, and no `call`. |
+| `session` | The session whose history `seq` and `call` are in: a subagent's session for an item it made, else the session itself. |
+| `expires_at` | When the bucket goes if the session isn't used again (the same for every item), or `null` for a file item, which never goes. |
+| `first` | True on the session's first item: show the one-time note about expiry. |
+| `saved` | The copies saved from it: `[{path, version, at}]`. |
+| `gone` | True once it's gone: its bucket expired, or a file item's file was deleted. A gone item leaves the list and the snapshot, but its record stays readable. |
+
+An item is **unsaved** when it's a tool or shared item with no saved copy.
+A file item is never unsaved: it's already a file in the project.
+
+### The routes
+
+```
+GET  /v1/sessions/{id}/artifacts
+GET  /v1/sessions/{id}/artifacts/{aid}
+HEAD /v1/sessions/{id}/artifacts/{aid}/content[?version=N][&confirmed=1][&detail=low]
+GET  /v1/sessions/{id}/artifacts/{aid}/content[?version=N][&confirmed=1][&detail=low]
+POST /v1/sessions/{id}/artifacts/{aid}/save
+```
+
+- **The list** is the bucket's live items, newest first (by `updated`), as
+  records. It's audited (`artifacts_listed`).
+- **One item** is its record, gone or not, and for a tool item `history`:
+  its versions, `[{version, size, created}]`, oldest first.
+- **Its content** is the latest version's bytes, or version `N`'s
+  (`version` is a number from 1; anything else is 400 `bad_request`, and a
+  version that isn't there 404). Every rule of [A session's
+  files](#a-sessions-files) holds: the 100 MiB cap, `confirmed` over 10
+  MiB, ranges, `etag`, `detail=low` refused 409 `low_data` (a `HEAD` still
+  answers), `nosniff`, at most four transfers and the stall reset. A file
+  item is checked as a file is, each time: one that's now a secret is 403
+  `secret`, one of Telchar's own is 403 `protected`, and one that's been
+  deleted is 404. The `content-type` is the record's `mime`. Each open,
+  `HEAD` and refusal is audited (`artifact_opened`, `artifact_checked`,
+  `artifact_refused`), and opening an item is a use of the session.
+- **Saving** ("Save to Mac") copies an item into the session's folder. The
+  body is `{"version": N, "path": "…"}`, both optional (an empty body is
+  `{}`): the latest version by default, to `artifacts/NAME` in the
+  session's folder by default. A `path` is absolute or relative to the
+  session's folder and must be inside it, links followed (else 400
+  `bad_request`); one that's a folder, or ends in `/`, gets `NAME` added.
+  Missing folders are made. It's never over a file (409 `exists`, with
+  the error's `path`), never a secret path (403 `secret`) and never one of
+  Telchar's own (403 `protected`). The answer is `{"path", "version",
+  "at"}`, the copy is recorded in the item's `saved`, saving is a use of
+  the session, and it's audited (`artifact_saved`).
+
+"Save to phone" is a download through `/content`.
+
+An id of the wrong shape, another session's item and an item that isn't
+there are all 404 `not_found`; a session the device has no grant for is
+404 as everywhere.
+
+### HTML and SVG
+
+They're sent with their real type (`text/html; charset=utf-8`,
+`image/svg+xml`) and:
+
+```
+content-security-policy: sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:
+```
+
+Draw them in a web view with no network, no storage or cookies, no
+navigation or pop-ups, and no bridge to the app: scripts may run but can
+reach nothing. That holds for a file item's `.html` and `.svg` too (D105's
+`files/open` sends a page as `text/plain`).
+
+### The artifact event
+
+```
+event: artifact
+data: {"type": "artifact", "action": "created", "artifact": {…record…}}
+```
+
+- `created` when an item first appears (and for a shared item when a
+  message first names it), right after the tool call's `tool_end`.
+- `updated` for a new version, or a new write to a file item.
+- `removed` when a session's tools delete a file item's file. Items that
+  go otherwise (an expired bucket, a file deleted from outside) aren't
+  announced: they leave the list, and their records say `gone`.
+
+### Expiry
+
+The bucket is kept until 30 days after the session was last used, by the
+rules of [The shared folder](#the-shared-folder); saving an item and
+opening one count as uses. Every record's `expires_at` says when. Show it
+on every item, as "kept until 4 January (30 days after this session was
+last used)", and under the first item (`first`) the one-time note.
+
+`GET /v1/sessions` adds `bucket: {items, expires_at, unsaved}` to each
+session whose bucket has items: how many, when they go (`null` when all
+are file items) and how many are unsaved. Flag a session whose `unsaved`
+is above 0 and whose `expires_at` is within 7 days, as "3 artifacts expire
+on 4 January". The machine sends nothing unasked; the app may notify from
+these fields.
 
 ## Background sessions
 

@@ -344,6 +344,21 @@ no watch-only grant. In a session that's open somewhere, the phone can:
   the session when it's deleted; automations' turns don't count as use.
   In the terminal, `/shared` lists them with that date, and `/shared save
   NAME [PATH]` copies one out.
+- **See the session's artifacts** <a id="artifacts"></a>([D106](decisions/d106.md)): one
+  list per session of what the agent made with the
+  [`artifact` tool](tools.md#artifact) (documents, code, diagrams, tables
+  and pages, every version kept), the renderable files its tools wrote,
+  and the files you shared. The app shows each where it was made in the
+  transcript, and draws HTML and SVG in a sandbox: scripts may run, but
+  reach no network, storage or app. Artifacts and shared files are kept
+  until 30 days after you last used the session (saving or opening one
+  counts too), and every item says when it goes; a file the session wrote
+  is yours and never goes. The phone's session list flags a session whose
+  unsaved items expire within 7 days, as `telchar session list` does.
+  "Save to Mac" copies an item into the session's folder (`artifacts/NAME`
+  by default), never over a file, never outside the folder and never to a
+  secret or protected path, and the item records the copy; "Save to phone"
+  downloads it.
 
 Each phone's read state (which sessions it has read up to where) is kept
 in `remote.db`, so it survives reinstalling the app.

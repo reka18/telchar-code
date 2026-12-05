@@ -1,7 +1,9 @@
 # Artifacts and the session's bucket (D106)
 
-Status: proposed, 2026-12-05. Waiting for the maintainer's approval. It
-builds on [D105](session-files.md) (opening a session's files, sharing
+Status: built, as stage 1: everything here but Telchar's own UI (the
+transcript's cards, `/artifacts`, `/shared` showing the bucket, the start
+screen's daily list and the session picker's flag), which comes later.
+Approved 2026-12-05. It builds on [D105](session-files.md) (opening a session's files, sharing
 files into a session).
 
 ## Why
