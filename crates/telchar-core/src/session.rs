@@ -2588,6 +2588,19 @@ impl Session {
         }
     }
 
+    /// The bucket's items that went without the stream being told, each
+    /// once (D106): checked now, so a file deleted since is among them.
+    /// The turn's end tells its sink; a frontend may call this when it
+    /// opens the session.
+    pub fn removed_artifacts(&self) -> Vec<crate::artifact::Change> {
+        match self.bucket() {
+            Some((st, owner)) => {
+                crate::artifact::take_removed(st, &crate::session_bucket::Buckets::here(), owner)
+            }
+            None => vec![],
+        }
+    }
+
     /// Run the `artifact` tool's call `call` (D106): the answer, whether
     /// it failed, and what it made.
     fn run_artifact(
@@ -2738,6 +2751,12 @@ impl Session {
         let _idle = (self.model.provider.protocol == telchar_ai::Protocol::ClaudeAgent)
             .then(|| ClaudeIdle(self.id.clone()));
         let r = self.turn_inner(origin, text, attached, sink).await;
+        // Items that went during the turn (a file the shell deleted) or
+        // before it while nobody was watching (an expired bucket): their
+        // `removed`, once each (D106).
+        for c in self.removed_artifacts() {
+            sink.artifact(&c);
+        }
         stop.finished = true;
         r
     }

@@ -51,9 +51,10 @@ pub async fn list(ctx: Arc<Ctx>, id: &str) -> Reply {
     let Some(owner) = share_session(&ctx, id).await else {
         return not_found();
     };
-    let c = ctx.clone();
+    let (c, sid) = (ctx.clone(), id.to_string());
     let got = blocking(move || {
         let db = sessions(&c)?;
+        announce(&c.owners, &db, &c.buckets, &sid, &owner);
         Some(artifact::list(&db, &c.buckets, &owner))
     })
     .await
@@ -73,10 +74,12 @@ pub async fn show(ctx: Arc<Ctx>, id: &str, aid: &str) -> Reply {
     let Some(owner) = share_session(&ctx, id).await else {
         return not_found();
     };
-    let (c, a) = (ctx.clone(), aid.to_string());
+    let (c, a, sid) = (ctx.clone(), aid.to_string(), id.to_string());
     let got = blocking(move || {
         let db = sessions(&c)?;
-        artifact::get(&db, &c.buckets, &owner, &a)
+        let got = artifact::get(&db, &c.buckets, &owner, &a);
+        announce(&c.owners, &db, &c.buckets, &sid, &owner);
+        got
     })
     .await
     .flatten();
@@ -132,15 +135,20 @@ pub async fn content(ctx: Arc<Ctx>, id: &str, aid: &str, req: &Request) -> Reply
     let Some(owner) = share_session(&ctx, id).await else {
         return fail(super::routes::not_found_response());
     };
-    let (c, a) = (ctx.clone(), aid.to_string());
+    let (c, a, sid) = (ctx.clone(), aid.to_string(), id.to_string());
     let checked = blocking(move || {
         let db = sessions(&c).ok_or(None)?;
-        let (rec, path) = artifact::content_path(&db, &c.buckets, &owner, &a, version)
-            .ok_or(Some(sf::Refused::NotFound))?;
-        // In scope exactly: this item's file, nothing else.
+        let found = artifact::content_path(&db, &c.buckets, &owner, &a, version);
+        announce(&c.owners, &db, &c.buckets, &sid, &owner);
+        let (rec, path) = found.ok_or(Some(sf::Refused::NotFound))?;
+        // In scope exactly: this item's file, at the path it was indexed
+        // under (a file item whose folder became a link isn't it).
         let real = path
             .canonicalize()
             .map_err(|_| Some(sf::Refused::NotFound))?;
+        if rec.source() == artifact::Source::File && real != path {
+            return Err(Some(sf::Refused::NotFound));
+        }
         let scope = sf::Scope {
             named: HashSet::from([real]),
             ..Default::default()
@@ -233,8 +241,23 @@ pub async fn save(ctx: Arc<Ctx>, id: &str, aid: &str, req: &Request) -> Reply {
         let db = sessions(&c).ok_or_else(unavailable)?;
         let folder = session_folder(held_dir, Some(&db), &sid)
             .ok_or_else(super::routes::not_found_response)?;
-        let (rec, _) =
+        let (rec, src) =
             artifact::content_path(&db, &c.buckets, &owner, &a, version).ok_or_else(no_item)?;
+        let guards = sf::Guards::new(&owner, &c.buckets, &data_dirs(&c));
+        // The source is checked as an open is: a file item that's now a
+        // secret or one of Telchar's own is refused, never copied.
+        let real = src.canonicalize().map_err(|_| no_item())?;
+        if rec.source() == artifact::Source::File && real != src {
+            return Err(no_item());
+        }
+        let scope = sf::Scope {
+            named: HashSet::from([real]),
+            ..Default::default()
+        };
+        sf::check(&src, &scope, &guards).map_err(|r| match r {
+            sf::Refused::NotFound => no_item(),
+            r => r.response(),
+        })?;
         let dest =
             artifact::save_target(&folder, path.as_deref(), &rec.name).map_err(|e| match e {
                 SaveError::Outside => Response::error(
@@ -244,11 +267,10 @@ pub async fn save(ctx: Arc<Ctx>, id: &str, aid: &str, req: &Request) -> Reply {
                 ),
                 _ => no_item(),
             })?;
-        let guards = sf::Guards::new(&owner, &c.buckets, &data_dirs(&c));
         if let Some(r) = guards.refuses(&dest, None) {
             return Err(r.response());
         }
-        artifact::save(&db, &c.buckets, &owner, &a, version, &dest).map_err(|e| match e {
+        artifact::save(&db, &c.buckets, &owner, &a, version, &folder, &dest).map_err(|e| match e {
             SaveError::NotFound => no_item(),
             SaveError::Outside => Response::error(
                 400,
@@ -289,24 +311,56 @@ pub async fn save(ctx: Arc<Ctx>, id: &str, aid: &str, req: &Request) -> Reply {
     }
 }
 
+/// Tell the stream of session `id` (or of its root session `owner`) the
+/// bucket's items that went unannounced (D106), when a process holds one
+/// of them; otherwise they wait for whoever holds it next (the records
+/// say gone meanwhile).
+pub fn announce(
+    owners: &super::owners::Owners,
+    db: &crate::store::Store,
+    buckets: &crate::session_bucket::Buckets,
+    id: &str,
+    owner: &str,
+) {
+    let Some(to) = [owner, id].into_iter().find(|s| owners.held(s).is_some()) else {
+        artifact::list(db, buckets, owner);
+        return;
+    };
+    let events: Vec<Value> = artifact::take_removed(db, buckets, owner)
+        .iter()
+        .map(|c| {
+            let mut e = c.event();
+            e["type"] = json!("artifact");
+            e
+        })
+        .collect();
+    if !events.is_empty() {
+        owners.push_artifacts(to, &events);
+    }
+}
+
 /// The bucket of session `id` as a session list shows it (D106):
 /// `{items, expires_at, unsaved}`, or `None` with no items.
 pub fn bucket_of(
+    owners: &super::owners::Owners,
     db: &crate::store::Store,
     buckets: &crate::session_bucket::Buckets,
     id: &str,
 ) -> Option<Value> {
     let owner = crate::session_bucket::owner_of(Some(db), id);
+    announce(owners, db, buckets, id, &owner);
     artifact::summary(db, buckets, &owner).map(|s| s.json())
 }
 
 /// The bucket's records, for a snapshot's `artifacts`.
 pub fn records_of(
+    owners: &super::owners::Owners,
     db: &crate::store::Store,
     buckets: &crate::session_bucket::Buckets,
     id: &str,
 ) -> Value {
     let owner = crate::session_bucket::owner_of(Some(db), id);
+    announce(owners, db, buckets, id, &owner);
     Value::Array(
         artifact::list(db, buckets, &owner)
             .iter()

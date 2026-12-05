@@ -65,7 +65,13 @@ pub const TABLE: &str = "CREATE TABLE IF NOT EXISTS artifact (
     created INTEGER NOT NULL, updated INTEGER NOT NULL, seq INTEGER, call TEXT,
     made_in TEXT NOT NULL, first INTEGER NOT NULL DEFAULT 0,
     saved TEXT NOT NULL DEFAULT '[]', gone INTEGER NOT NULL DEFAULT 0,
+    announced INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (session_id, id));";
+
+/// At most one live item a path, whoever indexes it (D106): two
+/// connections indexing the same shared file never make two items.
+pub const PATH_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS artifact_live_path
+    ON artifact (session_id, source, path) WHERE gone = 0 AND path IS NOT NULL;";
 
 /// A tool artifact's versions.
 pub const VERSIONS_TABLE: &str = "CREATE TABLE IF NOT EXISTS artifact_version (
@@ -482,7 +488,47 @@ pub fn derived_name(title: &str, kind: &str, language: Option<&str>) -> String {
 
 fn ensure(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch(TABLE)?;
-    conn.execute_batch(VERSIONS_TABLE)
+    conn.execute_batch(VERSIONS_TABLE)?;
+    let has = |what: &str, name: &str| -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)",
+            params![what, name],
+            |r| r.get(0),
+        )
+    };
+    if has("index", "artifact_live_path")? {
+        return Ok(());
+    }
+    // An index from before `announced` and the unique path index: add the
+    // column, and keep the oldest live item of each path (later
+    // duplicates gone, already announced), all at once.
+    conn.execute_batch("SAVEPOINT artifact_ensure")?;
+    let r = (|| {
+        let announced: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('artifact') WHERE name = 'announced')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !announced {
+            conn.execute_batch(
+                "ALTER TABLE artifact ADD COLUMN announced INTEGER NOT NULL DEFAULT 1",
+            )?;
+        }
+        conn.execute_batch(
+            "UPDATE artifact SET gone = 1, announced = 1
+               WHERE gone = 0 AND path IS NOT NULL AND rowid NOT IN (
+                 SELECT MIN(rowid) FROM artifact WHERE gone = 0 AND path IS NOT NULL
+                  GROUP BY session_id, source, path)",
+        )?;
+        conn.execute_batch(PATH_INDEX)
+    })();
+    match r {
+        Ok(()) => conn.execute_batch("RELEASE artifact_ensure"),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO artifact_ensure; RELEASE artifact_ensure");
+            Err(e)
+        }
+    }
 }
 
 /// One row of the index.
@@ -556,7 +602,7 @@ fn by_path(
 ) -> rusqlite::Result<Option<Row>> {
     conn.query_row(
         &format!(
-            "SELECT {COLUMNS} FROM artifact WHERE session_id = ?1 AND source = ?2 AND path = ?3"
+            "SELECT {COLUMNS} FROM artifact WHERE session_id = ?1 AND source = ?2 AND path = ?3 ORDER BY gone LIMIT 1"
         ),
         params![owner, source.as_str(), path],
         row,
@@ -592,9 +638,11 @@ fn any_rows(conn: &rusqlite::Connection, owner: &str) -> rusqlite::Result<bool> 
     )
 }
 
-fn insert(conn: &rusqlite::Connection, owner: &str, r: &Row) -> rusqlite::Result<()> {
-    conn.execute(
-        &format!("INSERT INTO artifact (session_id, {COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"),
+/// Index `r`; false when a live item already has its path (another
+/// connection got there first).
+fn insert(conn: &rusqlite::Connection, owner: &str, r: &Row) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        &format!("INSERT OR IGNORE INTO artifact (session_id, {COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"),
         params![
             owner,
             r.id,
@@ -614,15 +662,23 @@ fn insert(conn: &rusqlite::Connection, owner: &str, r: &Row) -> rusqlite::Result
             r.gone as i64,
         ],
     )?;
-    Ok(())
+    Ok(n == 1)
 }
 
-fn mark_gone(conn: &rusqlite::Connection, owner: &str, aid: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE artifact SET gone = 1 WHERE session_id = ?1 AND id = ?2",
-        params![owner, aid],
+/// Mark item `aid` gone: the one way an item goes (D106). `announced`
+/// when whoever noticed tells the stream now; otherwise its `removed`
+/// waits for [`take_removed`]. False when it was already gone.
+fn mark_gone(
+    conn: &rusqlite::Connection,
+    owner: &str,
+    aid: &str,
+    announced: bool,
+) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "UPDATE artifact SET gone = 1, announced = ?3 WHERE session_id = ?1 AND id = ?2 AND gone = 0",
+        params![owner, aid, announced as i64],
     )?;
-    Ok(())
+    Ok(n == 1)
 }
 
 /// A tool artifact's version file (whether or not it exists).
@@ -651,12 +707,48 @@ pub fn version_file(buckets: &Buckets, owner: &str, aid: &str, version: u32) -> 
         .then_some(f)
 }
 
-/// What a file is on disk now: its size, when it's a regular file.
+/// Where a written file is indexed: its folder's real path and its own
+/// name, so the path a file item opens is the path it resolves to. `None`
+/// for a path with no name or no folder.
+pub fn indexed_path(p: &Path) -> Option<PathBuf> {
+    let name = p.file_name()?;
+    let parent = p.parent()?;
+    let real = parent
+        .canonicalize()
+        .unwrap_or_else(|_| telchar_ai::claude_agent::guard::normalize(parent));
+    Some(real.join(name))
+}
+
+/// Open a file item's file, indexed as `p`, only while it's still what was
+/// indexed (D106): a regular file itself, never a link, opened without
+/// following one, and at the real path it was indexed under (no folder on
+/// the way swapped for a link). `None` otherwise: the item is gone.
+pub fn open_item_file(p: &Path) -> Option<std::fs::File> {
+    let before = std::fs::symlink_metadata(p).ok().filter(|m| m.is_file())?;
+    if p.canonicalize().ok()? != p {
+        return None;
+    }
+    let f = crate::session_bucket::open_regular(p).ok()?;
+    let m = f.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (m.dev(), m.ino()) != (before.dev(), before.ino()) {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (&m, &before);
+    // Checked again once open: a folder swapped meanwhile is caught.
+    if p.canonicalize().ok()? != p {
+        return None;
+    }
+    Some(f)
+}
+
+/// A file item's size now, when it can be opened ([`open_item_file`]).
 fn file_size(p: &Path) -> Option<u64> {
-    std::fs::metadata(p)
-        .ok()
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
+    open_item_file(p)?.metadata().ok().map(|m| m.len())
 }
 
 /// Whether a row's content is still there.
@@ -668,7 +760,7 @@ fn present(buckets: &Buckets, owner: &str, r: &Row, versions: &[Version]) -> boo
         Source::File => r
             .path
             .as_deref()
-            .is_some_and(|p| file_size(Path::new(p)).is_some()),
+            .is_some_and(|p| open_item_file(Path::new(p)).is_some()),
         Source::Shared => r.path.as_deref().is_some_and(|p| {
             let p = Path::new(p);
             buckets
@@ -690,11 +782,21 @@ fn record_of(buckets: &Buckets, owner: &str, r: &Row, versions: &[Version]) -> R
                 type_mime(&r.kind).to_string(),
             )
         }
-        _ => (
+        Source::File => (
             r.path
                 .as_deref()
                 .and_then(|p| file_size(Path::new(p)))
                 .unwrap_or(0),
+            1,
+            1,
+            file_mime(&r.name).to_string(),
+        ),
+        Source::Shared => (
+            r.path
+                .as_deref()
+                .and_then(|p| std::fs::symlink_metadata(p).ok())
+                .filter(|m| m.is_file())
+                .map_or(0, |m| m.len()),
             1,
             1,
             file_mime(&r.name).to_string(),
@@ -847,6 +949,73 @@ fn make_in(
     call: &str,
 ) -> Result<Change, String> {
     let internal = |e: &dyn std::fmt::Display| format!("the artifact couldn't be kept: {e}");
+    // The content goes to a name of its own first; the index is written
+    // under the database's write lock, which reserves the version's
+    // number, and only then is the content linked to its version's name,
+    // never over another writer's file.
+    buckets.make(owner).map_err(|e| internal(&e))?;
+    let parent = buckets
+        .artifacts_dir(owner)
+        .ok_or_else(|| internal(&"no bucket for this session"))?;
+    crate::session_bucket::private_dir(&parent).map_err(|e| internal(&e))?;
+    let pending = parent.join(format!(".pending.{}", crate::paths::random_token(8)));
+    crate::session_bucket::write_private(&pending, ask.content.as_bytes())
+        .map_err(|e| internal(&e))?;
+    let done = (|| -> Result<Change, String> {
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| internal(&e))?;
+        let r = make_locked(conn, buckets, owner, made_in, ask, seq, call).and_then(
+            |(change, file)| {
+                place(&pending, &file).map_err(|e| internal(&e))?;
+                Ok((change, file))
+            },
+        );
+        match r {
+            Ok((change, file)) => match conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(change),
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    let _ = std::fs::remove_file(&file);
+                    Err(internal(&e))
+                }
+            },
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    })();
+    let _ = std::fs::remove_file(&pending);
+    done
+}
+
+/// Link the content written at `pending` to its version's name `file`.
+/// The version's number is this writer's (its row is in the index, under
+/// the write lock), so a file already there is one a failed earlier
+/// attempt left: it's replaced, never another writer's.
+fn place(pending: &Path, file: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(pending, file) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(file)?;
+            std::fs::hard_link(pending, file)
+        }
+        r => r,
+    }
+}
+
+/// [`make_in`]'s index work, inside the write lock: the change, and the
+/// version's file to place.
+#[allow(clippy::too_many_arguments)]
+fn make_locked(
+    conn: &rusqlite::Connection,
+    buckets: &Buckets,
+    owner: &str,
+    made_in: &str,
+    ask: &Ask,
+    seq: Option<i64>,
+    call: &str,
+) -> Result<(Change, PathBuf), String> {
+    let internal = |e: &dyn std::fmt::Display| format!("the artifact couldn't be kept: {e}");
     let now = crate::store::now();
     let existing = match &ask.id {
         Some(aid) => {
@@ -942,50 +1111,36 @@ fn make_in(
             )
         }
     };
-    // The content first, then the index: an index never names a version
-    // that isn't there.
     let dir = buckets
         .make_artifact(owner, &row.id)
         .map_err(|e| internal(&e))?;
     let file = dir.join(version.to_string());
-    crate::session_bucket::write_private(&file, ask.content.as_bytes())
-        .map_err(|e| internal(&e))?;
-    let indexed = (|| -> rusqlite::Result<()> {
-        conn.execute_batch("SAVEPOINT artifact_make")?;
-        let r = (|| {
-            if created {
-                insert(conn, owner, &row)?;
-            } else {
-                conn.execute(
-                    "UPDATE artifact SET title = ?3, name = ?4, language = ?5, updated = ?6, seq = ?7, call = ?8, made_in = ?9 WHERE session_id = ?1 AND id = ?2",
-                    params![owner, row.id, row.title, row.name, row.language, row.updated, row.seq, row.call, row.made_in],
-                )?;
-            }
-            conn.execute(
-                "INSERT INTO artifact_version (session_id, id, version, size, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![owner, row.id, version as i64, ask.content.len() as i64, now],
-            )?;
-            Ok(())
-        })();
-        match r {
-            Ok(()) => conn.execute_batch("RELEASE artifact_make"),
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK TO artifact_make; RELEASE artifact_make");
-                Err(e)
-            }
-        }
-    })();
-    if let Err(e) = indexed {
-        let _ = std::fs::remove_file(&file);
-        return Err(internal(&e));
-    }
-    let versions = versions_of(conn, owner, &row.id).map_err(|e| internal(&e))?;
-    let rec = record_of(buckets, owner, &row, &versions);
-    Ok(if created {
-        Change::Created(rec)
+    if created {
+        insert(conn, owner, &row).map_err(|e| internal(&e))?;
     } else {
-        Change::Updated(rec)
-    })
+        conn.execute(
+            "UPDATE artifact SET title = ?3, name = ?4, language = ?5, updated = ?6, seq = ?7, call = ?8, made_in = ?9 WHERE session_id = ?1 AND id = ?2",
+            params![owner, row.id, row.title, row.name, row.language, row.updated, row.seq, row.call, row.made_in],
+        )
+        .map_err(|e| internal(&e))?;
+    }
+    conn.execute(
+        "INSERT INTO artifact_version (session_id, id, version, size, created) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![owner, row.id, version as i64, ask.content.len() as i64, now],
+    )
+    .map_err(|e| internal(&e))?;
+    let mut versions = versions_of(conn, owner, &row.id).map_err(|e| internal(&e))?;
+    // The record's size is read from the index: the file isn't placed yet.
+    versions.sort_by_key(|v| v.version);
+    let rec = record_of(buckets, owner, &row, &versions);
+    Ok((
+        if created {
+            Change::Created(rec)
+        } else {
+            Change::Updated(rec)
+        },
+        file,
+    ))
 }
 
 /// The tool's answer to the model: `{"id", "version", "bytes"}`.
@@ -1072,8 +1227,19 @@ pub fn note_file(
     if path.starts_with(buckets.root()) {
         return None;
     }
-    let shown = path.display().to_string();
-    let exists = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    // Indexed at its folder's real path: what's opened later must be
+    // there, never through a link (a link written is not an item).
+    let real = indexed_path(path)?;
+    if real.starts_with(buckets.root())
+        || buckets
+            .root()
+            .canonicalize()
+            .is_ok_and(|r| real.starts_with(r))
+    {
+        return None;
+    }
+    let shown = real.display().to_string();
+    let exists = open_item_file(&real).is_some();
     let now = crate::store::now();
     store
         .with_conn(|conn| {
@@ -1081,7 +1247,10 @@ pub fn note_file(
             let found = by_path(conn, owner, Source::File, &shown)?;
             Ok(match (found, exists) {
                 (Some(r), false) if !r.gone => {
-                    mark_gone(conn, owner, &r.id)?;
+                    // Told at once, by whoever wrote: announced.
+                    if !mark_gone(conn, owner, &r.id, true)? {
+                        return Ok(None);
+                    }
                     let mut r = r;
                     r.gone = true;
                     Some(Change::Removed(record_of(buckets, owner, &r, &[])))
@@ -1128,7 +1297,10 @@ pub fn note_file(
                         saved: vec![],
                         gone: false,
                     };
-                    insert(conn, owner, &r)?;
+                    if !insert(conn, owner, &r)? {
+                        // Another connection indexed it at the same time.
+                        return Ok(None);
+                    }
                     Some(Change::Created(record_of(buckets, owner, &r, &[])))
                 }
             })
@@ -1152,13 +1324,6 @@ pub fn sync_shared(store: &Store, buckets: &Buckets, owner: &str) {
             let Some(kind) = file_type(&f.name) else {
                 continue;
             };
-            if let Some(old) = by_path(conn, owner, Source::Shared, &shown)? {
-                // A new file under a gone item's name: a new item.
-                conn.execute(
-                    "UPDATE artifact SET path = NULL WHERE session_id = ?1 AND id = ?2",
-                    params![owner, old.id],
-                )?;
-            }
             let first = !any_rows(conn, owner)?;
             let mut id = new_id(Source::Shared);
             while one(conn, owner, &id)?.is_some() {
@@ -1169,6 +1334,9 @@ pub fn sync_shared(store: &Store, buckets: &Buckets, owner: &str) {
             } else {
                 crate::store::now()
             };
+            // A new file under a gone item's name is a new item; a live
+            // item of the path indexed meanwhile by another connection
+            // wins (the unique path index), and this one is skipped.
             insert(
                 conn,
                 owner,
@@ -1264,15 +1432,54 @@ pub fn list_changes(store: &Store, buckets: &Buckets, owner: &str) -> (Vec<Recor
                     vec![]
                 };
                 if !present(buckets, owner, &r, &versions) {
-                    mark_gone(conn, owner, &r.id)?;
-                    r.gone = true;
-                    gone.push(Change::Removed(record_of(buckets, owner, &r, &versions)));
+                    // Its `removed` waits for whoever can tell the stream.
+                    if mark_gone(conn, owner, &r.id, false)? {
+                        r.gone = true;
+                        gone.push(Change::Removed(record_of(buckets, owner, &r, &versions)));
+                    }
                     continue;
                 }
                 live.push(record_of(buckets, owner, &r, &versions));
             }
             live.sort_by(|a, b| (b.updated, b.created, &b.id).cmp(&(a.updated, a.created, &a.id)));
             Ok((live, gone))
+        })
+        .unwrap_or_default()
+}
+
+/// The items of session `owner`'s bucket that went without the stream
+/// being told (an expired bucket, a file deleted from outside, noticed by
+/// a list or by the gateway while nobody was watching), each once: their
+/// `removed` changes, for whoever tells the stream now. Checks the bucket
+/// first, so an item gone since is among them.
+pub fn take_removed(store: &Store, buckets: &Buckets, owner: &str) -> Vec<Change> {
+    if !crate::session_bucket::valid_id(owner) {
+        return vec![];
+    }
+    list_changes(store, buckets, owner);
+    store
+        .with_conn(|conn| {
+            ensure(conn)?;
+            let mut out = Vec::new();
+            for r in rows(conn, owner)? {
+                if !r.gone {
+                    continue;
+                }
+                let n = conn.execute(
+                    "UPDATE artifact SET announced = 1 WHERE session_id = ?1 AND id = ?2 AND announced = 0",
+                    params![owner, r.id],
+                )?;
+                if n == 1 {
+                    let versions = if r.source == Source::Tool {
+                        versions_of(conn, owner, &r.id)?
+                    } else {
+                        vec![]
+                    };
+                    out.push(Change::Removed(record_of(buckets, owner, &r, &versions)));
+                }
+            }
+            out.sort_by(|a, b| a.record().id.cmp(&b.record().id));
+            Ok(out)
         })
         .unwrap_or_default()
 }
@@ -1303,7 +1510,7 @@ pub fn get(
                 vec![]
             };
             if !r.gone && !present(buckets, owner, &r, &versions) {
-                mark_gone(conn, owner, aid)?;
+                mark_gone(conn, owner, aid, false)?;
                 r.gone = true;
             }
             Ok(Some((record_of(buckets, owner, &r, &versions), versions)))
@@ -1504,31 +1711,72 @@ pub fn content_path(
     }
 }
 
+/// Make `dest`'s parent folders inside session folder `folder`, one at a
+/// time, never through a link: each part is a real folder, made here or
+/// found so, and the parent, resolved again at the end, is still inside
+/// the folder. [`SaveError::Outside`] otherwise.
+fn make_parents(folder: &Path, dest: &Path) -> Result<PathBuf, SaveError> {
+    let folder_real = folder.canonicalize().map_err(|_| SaveError::Outside)?;
+    let parent = dest.parent().ok_or(SaveError::Outside)?;
+    let rest = parent
+        .strip_prefix(&folder_real)
+        .map_err(|_| SaveError::Outside)?;
+    let mut at = folder_real.clone();
+    for c in rest.components() {
+        let Component::Normal(part) = c else {
+            return Err(SaveError::Outside);
+        };
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(SaveError::Outside),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&at) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(SaveError::Io(e.to_string())),
+                }
+                // Made here, or by someone else meanwhile: a real folder.
+                if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
+                    return Err(SaveError::Outside);
+                }
+            }
+            Err(e) => return Err(SaveError::Io(e.to_string())),
+        }
+    }
+    let real = parent.canonicalize().map_err(|_| SaveError::Outside)?;
+    if real != parent || !real.starts_with(&folder_real) {
+        return Err(SaveError::Outside);
+    }
+    Ok(real)
+}
+
 /// Copy item `aid` (version `version`, or the latest) of session `owner`
-/// to `dest`, never over a file there, its parent folders made; the copy
-/// is recorded on the item, and saving is a use of the session. A `file`
-/// item's file is read as it is now.
+/// to `dest` (from [`save_target`] for session folder `folder`), never
+/// over a file there and never outside the folder, its parent folders
+/// made; the copy is recorded on the item, and saving is a use of the
+/// session. A `file` item's file is read as it is now, only while it's
+/// still the file that was indexed ([`open_item_file`]).
 pub fn save(
     store: &Store,
     buckets: &Buckets,
     owner: &str,
     aid: &str,
     version: Option<u32>,
+    folder: &Path,
     dest: &Path,
 ) -> Result<Saved, SaveError> {
     let io = |e: std::io::Error| SaveError::Io(e.to_string());
     let (rec, src) =
         content_path(store, buckets, owner, aid, version).ok_or(SaveError::NotFound)?;
     let mut from = match rec.source() {
-        Source::File => std::fs::File::open(&src).map_err(|_| SaveError::NotFound)?,
+        Source::File => open_item_file(&src).ok_or(SaveError::NotFound)?,
         _ => crate::session_bucket::open_regular(&src).map_err(|_| SaveError::NotFound)?,
     };
     if !from.metadata().is_ok_and(|m| m.is_file()) {
         return Err(SaveError::NotFound);
     }
-    if let Some(p) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(p).map_err(io)?;
-    }
+    make_parents(folder, dest)?;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -1539,6 +1787,11 @@ pub fn save(
     let mut to = match o.open(dest) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(SaveError::Exists(dest.to_path_buf()))
+        }
+        // A link put in its place (O_NOFOLLOW): something is there.
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
             return Err(SaveError::Exists(dest.to_path_buf()))
         }
         Err(e) => return Err(io(e)),

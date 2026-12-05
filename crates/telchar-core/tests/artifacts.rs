@@ -185,16 +185,62 @@ async fn written_renderable_files_become_items_and_deleted_ones_leave() {
     assert_eq!(items[0].expires_at, None);
     assert_eq!(items[0].call.as_deref(), Some("w1"));
     assert_eq!(ev.0.lock().unwrap().len(), 1);
+    let id = items[0].id.clone();
 
-    // Deleted behind the tools' back (here by the shell): gone from the
-    // list the next time it's read, its record kept.
+    // Deleted by the shell, which the bucket doesn't watch: the turn's end
+    // finds it gone and tells the sink, once.
     t.push([
         call("s1", "shell", json!({"command": "rm report.md"})),
         text("Deleted."),
     ]);
     t.s.prompt("delete it", &mut sink).await.unwrap();
     assert!(!report.exists(), "{:?}", results(&t.s));
+    let seen = ev.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(
+        (seen[1].0.as_str(), seen[1].1.as_str()),
+        ("removed", id.as_str())
+    );
     assert!(t.s.artifacts().is_empty());
+    assert!(t.s.removed_artifacts().is_empty(), "told once");
+    t.push([text("Nothing.")]);
+    t.s.prompt("again", &mut sink).await.unwrap();
+    assert_eq!(ev.0.lock().unwrap().len(), 2);
+}
+
+/// An artifact whose bucket expired while the session was closed: the
+/// session's next turn tells its stream `removed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_bucket_is_told_at_the_next_turn() {
+    use telchar_core::session_bucket::Buckets;
+    let mut t = with_store(json!({})).await;
+    t.push([
+        call(
+            "c1",
+            "artifact",
+            json!({"type": "text", "title": "Soon gone", "content": "x"}),
+        ),
+        text("Made."),
+    ]);
+    let ev = Events::default();
+    let mut sink = ev.clone();
+    t.s.prompt("make", &mut sink).await.unwrap();
+    let id = t.s.artifacts()[0].id.clone();
+    let b = Buckets::here();
+    // Its clock long past (other tests' buckets, fresh, aren't swept).
+    let clock = b
+        .dir(&t.s.id)
+        .unwrap()
+        .join(telchar_core::session_bucket::CLOCK);
+    std::fs::write(&clock, "{\"last_used\": 1000}\n").unwrap();
+    assert!(b.sweep_at(telchar_core::store::now()).contains(&t.s.id));
+    t.push([text("Hello again.")]);
+    t.s.prompt("back", &mut sink).await.unwrap();
+    let seen = ev.0.lock().unwrap().clone();
+    assert_eq!(
+        seen.last().map(|e| (e.0.as_str(), e.1.as_str())),
+        Some(("removed", id.as_str()))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

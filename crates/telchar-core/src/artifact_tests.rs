@@ -710,7 +710,7 @@ fn the_summary_counts_only_unsaved_items_and_flags_within_seven_days() {
     assert!(text.starts_with("2 artifacts expire on "), "{text}");
     // A saved item no longer counts.
     let dest = save_target(&e.project, None, &a.name).unwrap();
-    save(&e.store, &e.b, "ses_a", &a.id, None, &dest).unwrap();
+    save(&e.store, &e.b, "ses_a", &a.id, None, &e.project, &dest).unwrap();
     let s = summary(&e.store, &e.b, "ses_a").unwrap();
     assert_eq!(s.unsaved, 1);
     assert!(s.flag_text().unwrap().starts_with("1 artifact expires on "));
@@ -732,17 +732,17 @@ fn a_save_goes_into_the_folder_never_over_a_file_and_is_recorded() {
     std::thread::sleep(std::time::Duration::from_millis(3));
     let dest = save_target(&e.project, None, &r.name).unwrap();
     assert_eq!(dest, e.project.join("artifacts/notes.md"));
-    let s = save(&e.store, &e.b, "ses_a", &r.id, None, &dest).unwrap();
+    let s = save(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dest).unwrap();
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "v2");
     assert_eq!((s.path.as_str(), s.version), (dest.to_str().unwrap(), 2));
     assert!(e.b.last_used("ses_a").unwrap() > before, "saving is a use");
     // Never overwritten: the old copy stays as it was.
-    let again = save(&e.store, &e.b, "ses_a", &r.id, Some(1), &dest).unwrap_err();
+    let again = save(&e.store, &e.b, "ses_a", &r.id, Some(1), &e.project, &dest).unwrap_err();
     assert_eq!(again, SaveError::Exists(dest.clone()));
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "v2");
     // A version, to a path of its own.
     let d1 = save_target(&e.project, Some("old/v1.md"), &r.name).unwrap();
-    save(&e.store, &e.b, "ses_a", &r.id, Some(1), &d1).unwrap();
+    save(&e.store, &e.b, "ses_a", &r.id, Some(1), &e.project, &d1).unwrap();
     assert_eq!(std::fs::read_to_string(&d1).unwrap(), "v1");
     let (rec, _) = get(&e.store, &e.b, "ses_a", &r.id).unwrap();
     assert_eq!(
@@ -759,15 +759,15 @@ fn a_save_goes_into_the_folder_never_over_a_file_and_is_recorded() {
     // A version that isn't there, an item that isn't.
     let d9 = e.project.join("v9.md");
     assert_eq!(
-        save(&e.store, &e.b, "ses_a", &r.id, Some(9), &d9).unwrap_err(),
+        save(&e.store, &e.b, "ses_a", &r.id, Some(9), &e.project, &d9).unwrap_err(),
         SaveError::NotFound
     );
     assert_eq!(
-        save(&e.store, &e.b, "ses_a", "a_00000000", None, &d9).unwrap_err(),
+        save(&e.store, &e.b, "ses_a", "a_00000000", None, &e.project, &d9).unwrap_err(),
         SaveError::NotFound
     );
     assert_eq!(
-        save(&e.store, &e.b, "ses_b", &r.id, None, &d9).unwrap_err(),
+        save(&e.store, &e.b, "ses_b", &r.id, None, &e.project, &d9).unwrap_err(),
         SaveError::NotFound
     );
     assert!(!d9.exists());
@@ -788,7 +788,7 @@ fn a_save_never_follows_a_link_put_where_it_goes() {
     std::fs::create_dir_all(e.project.join("artifacts")).unwrap();
     std::os::unix::fs::symlink(&outside, e.project.join("artifacts/t.txt")).unwrap();
     let dest = save_target(&e.project, None, &r.name).unwrap();
-    let err = save(&e.store, &e.b, "ses_a", &r.id, None, &dest).unwrap_err();
+    let err = save(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dest).unwrap_err();
     assert!(matches!(err, SaveError::Exists(_)), "{err:?}");
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
 }
@@ -1032,4 +1032,295 @@ fn records_from_every_source_match_the_published_schema() {
             assert!(types.contains(&is), "{k}: {x} is not {types:?}");
         }
     }
+}
+
+/// Security: a file item whose file the agent swapped for a link (to a
+/// credentials file, say) is gone: never listed, served or saved, and its
+/// `removed` waits for the stream.
+#[cfg(unix)]
+#[test]
+fn a_file_item_swapped_for_a_link_is_gone_never_opened_or_saved() {
+    let e = env();
+    let secret = e.t.path().canonicalize().unwrap().join("credentials");
+    std::fs::write(&secret, "aws_secret_access_key=xyz").unwrap();
+    let p = e.project.join("notes.md");
+    std::fs::write(&p, "# notes").unwrap();
+    let r = note(&e, &p).unwrap().record().clone();
+    assert_eq!(list(&e.store, &e.b, "ses_a").len(), 1);
+    std::fs::remove_file(&p).unwrap();
+    std::os::unix::fs::symlink(&secret, &p).unwrap();
+    assert!(open_item_file(&p).is_none());
+    assert!(content_path(&e.store, &e.b, "ses_a", &r.id, None).is_none());
+    let dest = e.project.join("copy.md");
+    assert_eq!(
+        save(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dest).unwrap_err(),
+        SaveError::NotFound
+    );
+    assert!(!dest.exists());
+    assert!(list(&e.store, &e.b, "ses_a").is_empty());
+    assert!(get(&e.store, &e.b, "ses_a", &r.id).unwrap().0.gone);
+    // Its `removed`, once, for whoever tells the stream.
+    let gone = take_removed(&e.store, &e.b, "ses_a");
+    assert_eq!(gone.len(), 1);
+    assert_eq!(
+        (gone[0].action(), gone[0].record().id.as_str()),
+        ("removed", r.id.as_str())
+    );
+    assert!(take_removed(&e.store, &e.b, "ses_a").is_empty());
+    // A link written by a tool is never an item.
+    let l = e.project.join("link.md");
+    std::os::unix::fs::symlink(&secret, &l).unwrap();
+    assert!(note(&e, &l).is_none());
+}
+
+/// Security: a folder on the way to a file item swapped for a link to
+/// another folder (another project's file of the same name) is gone too.
+#[cfg(unix)]
+#[test]
+fn a_file_item_whose_folder_became_a_link_is_gone() {
+    let e = env();
+    let other =
+        e.t.path()
+            .canonicalize()
+            .unwrap()
+            .join("other-project/docs");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("r.md"), "theirs").unwrap();
+    std::fs::create_dir_all(e.project.join("docs")).unwrap();
+    let p = e.project.join("docs/r.md");
+    std::fs::write(&p, "mine").unwrap();
+    let r = note(&e, &p).unwrap().record().clone();
+    std::fs::rename(e.project.join("docs"), e.project.join("docs.old")).unwrap();
+    std::os::unix::fs::symlink(&other, e.project.join("docs")).unwrap();
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "theirs", "the swap");
+    assert!(open_item_file(&p).is_none());
+    assert!(content_path(&e.store, &e.b, "ses_a", &r.id, None).is_none());
+    let dest = e.project.join("copy.md");
+    assert!(save(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dest).is_err());
+    assert!(!dest.exists());
+    assert!(list(&e.store, &e.b, "ses_a").is_empty());
+}
+
+/// A file item is indexed at its folder's real path, so a project reached
+/// through a link still opens.
+#[cfg(unix)]
+#[test]
+fn a_file_item_is_indexed_at_its_real_path() {
+    let e = env();
+    let via = e.t.path().canonicalize().unwrap().join("via");
+    std::os::unix::fs::symlink(&e.project, &via).unwrap();
+    std::fs::write(e.project.join("x.csv"), "a,b").unwrap();
+    let r = note(&e, &via.join("x.csv")).unwrap().record().clone();
+    assert_eq!(
+        r.path.as_deref(),
+        Some(e.project.join("x.csv").to_str().unwrap())
+    );
+    assert_eq!(r.size, 3);
+    assert!(content_path(&e.store, &e.b, "ses_a", &r.id, None).is_some());
+    // Written again through either path: the same item.
+    let again = note(&e, &e.project.join("x.csv")).unwrap();
+    assert_eq!(
+        (again.action(), again.record().id.as_str()),
+        ("updated", r.id.as_str())
+    );
+}
+
+/// Items that go unannounced (an expired bucket, a file deleted from
+/// outside) give their `removed` once, to whoever takes them; one a write
+/// tool removed was told at once and isn't given again.
+#[test]
+fn removals_are_told_once_whoever_notices() {
+    let e = env();
+    let t = made(&e, "ses_a", &ask("markdown", "T", "x"));
+    let p = e.project.join("a.md");
+    let q = e.project.join("b.md");
+    std::fs::write(&p, "a").unwrap();
+    std::fs::write(&q, "b").unwrap();
+    note(&e, &p).unwrap();
+    let b = note(&e, &q).unwrap().record().clone();
+    // A write tool's delete: told now.
+    std::fs::remove_file(&p).unwrap();
+    assert_eq!(note(&e, &p).unwrap().action(), "removed");
+    // Deleted from outside, and the bucket expired.
+    std::fs::remove_file(&q).unwrap();
+    e.b.sweep_at(e.b.expires_at("ses_a").unwrap());
+    // A list notices (marking them gone) but tells nobody.
+    assert!(list(&e.store, &e.b, "ses_a").is_empty());
+    let mut told: Vec<String> = take_removed(&e.store, &e.b, "ses_a")
+        .iter()
+        .map(|c| {
+            assert_eq!(c.action(), "removed");
+            assert!(c.record().gone);
+            c.record().id.clone()
+        })
+        .collect();
+    told.sort();
+    let mut want = vec![t.id.clone(), b.id.clone()];
+    want.sort();
+    assert_eq!(told, want);
+    assert!(take_removed(&e.store, &e.b, "ses_a").is_empty());
+    assert!(take_removed(&e.store, &e.b, "ses_b").is_empty());
+}
+
+/// Several connections indexing one shared folder at once never make two
+/// items of a file (the unique live-path index).
+#[test]
+fn concurrent_connections_index_each_shared_file_once() {
+    let e = env();
+    let d = e.b.make_shared("ses_a").unwrap();
+    for i in 0..20 {
+        std::fs::write(d.join(format!("f{i}.txt")), "x").unwrap();
+    }
+    let db = e.t.path().canonicalize().unwrap().join("telchar.db");
+    let root = e.b.root().to_path_buf();
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let (db, root) = (db.clone(), root.clone());
+            std::thread::spawn(move || {
+                let s = Store::open(&db).unwrap();
+                let b = Buckets::new(root);
+                for _ in 0..5 {
+                    sync_shared(&s, &b, "ses_a");
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let n: i64 = e
+        .store
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM artifact WHERE session_id = 'ses_a' AND source = 'shared'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(n, 20);
+    assert_eq!(list(&e.store, &e.b, "ses_a").len(), 20);
+}
+
+/// An index from before the unique path index and `announced`, with a
+/// shared file indexed twice: opened, it keeps the oldest live item, and
+/// the duplicate goes quietly.
+#[test]
+fn an_older_index_with_duplicates_is_mended_on_open() {
+    let e = env();
+    let d = e.b.make_shared("ses_a").unwrap();
+    let f = d.join("s.txt");
+    std::fs::write(&f, "x").unwrap();
+    e.store
+        .with_conn(|c| {
+            c.execute_batch(
+                "CREATE TABLE artifact (
+                    session_id TEXT NOT NULL, id TEXT NOT NULL, source TEXT NOT NULL, type TEXT NOT NULL,
+                    language TEXT, title TEXT NOT NULL, name TEXT NOT NULL, path TEXT,
+                    created INTEGER NOT NULL, updated INTEGER NOT NULL, seq INTEGER, call TEXT,
+                    made_in TEXT NOT NULL, first INTEGER NOT NULL DEFAULT 0,
+                    saved TEXT NOT NULL DEFAULT '[]', gone INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (session_id, id));",
+            )?;
+            for id in ["s_00000001", "s_00000002"] {
+                c.execute(
+                    "INSERT INTO artifact (session_id, id, source, type, title, name, path, created, updated, made_in)
+                     VALUES ('ses_a', ?1, 'shared', 'text', 's.txt', 's.txt', ?2, 1, 1, 'ses_a')",
+                    params![id, f.display().to_string()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let l = list(&e.store, &e.b, "ses_a");
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].id, "s_00000001");
+    assert!(take_removed(&e.store, &e.b, "ses_a").is_empty(), "quietly");
+    // And it holds from now on.
+    let dup = e.store.with_conn(|c| {
+        Ok(c.execute(
+            "INSERT INTO artifact (session_id, id, source, type, title, name, path, created, updated, made_in)
+             VALUES ('ses_a', 's_00000003', 'shared', 'text', 's.txt', 's.txt', ?1, 1, 1, 'ses_a')",
+            params![f.display().to_string()],
+        )?)
+    });
+    assert!(dup.is_err());
+}
+
+/// Two connections versioning one artifact at once: each version numbered
+/// once, every version's file there with its own content (a losing writer
+/// never deletes the winner's file).
+#[test]
+fn two_connections_versioning_at_once_keep_every_version() {
+    let e = env();
+    let first = made(&e, "ses_a", &ask("markdown", "Race", "v1"));
+    let db = e.t.path().canonicalize().unwrap().join("telchar.db");
+    let root = e.b.root().to_path_buf();
+    let handles: Vec<_> = (0..2)
+        .map(|w| {
+            let (db, root, id) = (db.clone(), root.clone(), first.id.clone());
+            std::thread::spawn(move || {
+                let s = Store::open(&db).unwrap();
+                let b = Buckets::new(root);
+                let mut mine = Vec::new();
+                for i in 0..20 {
+                    let text = format!("w{w}-{i}");
+                    let a = Ask::parse(
+                        &json!({"id": id, "type": "markdown", "title": "Race", "content": text}),
+                    )
+                    .unwrap();
+                    let c = make(&s, &b, "ses_a", "ses_a", &a, None, "c").unwrap();
+                    mine.push((c.record().version, text));
+                }
+                mine
+            })
+        })
+        .collect();
+    let all: Vec<(u32, String)> = handles
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
+    assert_eq!(all.len(), 40);
+    let (rec, versions) = get(&e.store, &e.b, "ses_a", &first.id).unwrap();
+    assert_eq!(rec.versions, 41);
+    assert_eq!(
+        versions.iter().map(|v| v.version).collect::<Vec<_>>(),
+        (1..=41).collect::<Vec<_>>()
+    );
+    for (v, text) in all {
+        let f = version_file(&e.b, "ses_a", &first.id, v).unwrap();
+        assert_eq!(std::fs::read_to_string(f).unwrap(), text, "version {v}");
+    }
+    // Nothing left half-made.
+    let left: Vec<_> = std::fs::read_dir(e.b.artifacts_dir("ses_a").unwrap())
+        .unwrap()
+        .filter_map(|x| x.ok())
+        .filter(|x| x.file_name().to_string_lossy().starts_with('.'))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A save whose folder on the way became a link after the target was
+/// chosen (out of the session's folder) is refused, nothing written.
+#[cfg(unix)]
+#[test]
+fn a_save_never_makes_its_folders_through_a_link() {
+    let e = env();
+    let r = made(&e, "ses_a", &ask("text", "T", "x"));
+    let dest = save_target(&e.project, Some("deep/er/t.txt"), &r.name).unwrap();
+    let outside = e.t.path().canonicalize().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, e.project.join("deep")).unwrap();
+    assert_eq!(
+        save(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dest).unwrap_err(),
+        SaveError::Outside
+    );
+    assert!(!outside.join("er").exists());
+    // A target outside the folder given is refused outright.
+    let elsewhere = outside.join("t.txt");
+    assert_eq!(
+        save(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &elsewhere).unwrap_err(),
+        SaveError::Outside
+    );
+    assert!(!elsewhere.exists());
 }

@@ -982,7 +982,7 @@ async fn list(ctx: Arc<Ctx>) -> Response {
             return vec![None; ids.len()];
         };
         ids.iter()
-            .map(|id| super::artifacts::bucket_of(&db, &c.buckets, id))
+            .map(|id| super::artifacts::bucket_of(&c.owners, &db, &c.buckets, id))
             .collect::<Vec<_>>()
     })
     .await
@@ -1033,7 +1033,7 @@ async fn show(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
                     m,
                     s,
                     db.history_changed_seq(&sid, upto).unwrap_or(0),
-                    super::artifacts::records_of(&db, &c.buckets, &sid),
+                    super::artifacts::records_of(&c.owners, &db, &c.buckets, &sid),
                 )
             });
             (newest(m, s, limit, low), changed, a)
@@ -1069,7 +1069,7 @@ async fn show(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
         let last = db.last_seq(&sid).unwrap_or(0);
         let changed = db.history_changed_seq(&sid, i64::MAX).unwrap_or(0);
         let (m, s) = super::light::stored(&db, &sid, i64::MAX, meta);
-        let artifacts = super::artifacts::records_of(&db, &c.buckets, &sid);
+        let artifacts = super::artifacts::records_of(&c.owners, &db, &c.buckets, &sid);
         Some((
             info.clone(),
             newest(m, s, limit, low),

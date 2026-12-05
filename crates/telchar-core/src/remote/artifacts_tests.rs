@@ -258,44 +258,76 @@ async fn the_transfer_rules_are_d105s() {
     w.stop().await;
 }
 
-/// A file item is checked as D105 checks a file each time: one that is now
-/// a secret is refused, one now a link to Telchar's own files is refused,
-/// one deleted is gone (404, and its record says so).
+/// A file item is opened only while it's the file that was indexed: one
+/// swapped for a link (to a secret, to Telchar's store, to another
+/// project's file through a folder link) is gone, 404, and never served
+/// or saved; one deleted is gone too. One that is itself among
+/// Telchar's own files is refused, 403 `protected`, to open and to save.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_item_that_turned_secret_protected_or_gone_is_refused() {
+async fn a_file_item_swapped_protected_or_gone_is_refused() {
     let w = W::start(instant()).await;
     let f = folders();
     session_in(&w, "ses_a", &f.a);
     std::fs::write(f.a.join("a.json"), "{}").unwrap();
     std::fs::write(f.a.join("b.json"), "{}").unwrap();
-    std::fs::write(f.a.join("c.md"), "c").unwrap();
+    std::fs::write(f.a.join("c.md"), "c-content").unwrap();
+    std::fs::create_dir_all(f.a.join("docs")).unwrap();
+    std::fs::write(f.a.join("docs/r.md"), "mine").unwrap();
+    std::fs::create_dir_all(f.b.join("docs")).unwrap();
+    std::fs::write(f.b.join("docs/r.md"), "theirs, private").unwrap();
     let a = note(&w, "ses_a", &f.a.join("a.json"));
     let b = note(&w, "ses_a", &f.a.join("b.json"));
     let gone = note(&w, "ses_a", &f.a.join("c.md"));
-    // a.json becomes a link to a secret; b.json a link to the store.
+    let d = note(&w, "ses_a", &f.a.join("docs/r.md"));
+    // Telchar's own folder: a file the session wrote there.
+    let data = w.sessions_db().parent().unwrap().canonicalize().unwrap();
+    std::fs::write(data.join("own.md"), "telchar's").unwrap();
+    let own = note(&w, "ses_a", &data.join("own.md"));
+    // a.json becomes a link to a secret; b.json a link to the store; docs
+    // a link to the other project's docs; c.md is deleted.
     std::fs::write(f.a.join(".env"), "KEY=1").unwrap();
     std::fs::remove_file(f.a.join("a.json")).unwrap();
     std::os::unix::fs::symlink(f.a.join(".env"), f.a.join("a.json")).unwrap();
     std::fs::remove_file(f.a.join("b.json")).unwrap();
     std::os::unix::fs::symlink(&w.db, f.a.join("b.json")).unwrap();
+    std::fs::rename(f.a.join("docs"), f.a.join("docs.old")).unwrap();
+    std::os::unix::fs::symlink(f.b.join("docs"), f.a.join("docs")).unwrap();
     std::fs::remove_file(f.a.join("c.md")).unwrap();
     let (_p, c) = w.phone(&["ses_a"]).await;
-    let r = fetch(&c, &content("ses_a", &a.id), &[]).await;
-    assert_eq!(code(&r), (403, "secret".into()));
-    assert!(!String::from_utf8_lossy(&r.body).contains("KEY=1"));
-    let r = fetch(&c, &content("ses_a", &b.id), &[]).await;
-    assert_eq!(code(&r), (403, "protected".into()));
-    let r = fetch(&c, &content("ses_a", &gone.id), &[]).await;
-    assert_eq!(code(&r), (404, "not_found".into()));
-    let rec = get(&c, &format!("/v1/sessions/ses_a/artifacts/{}", gone.id)).await;
-    assert_eq!(rec.status, 200);
-    assert_eq!(rec.body["gone"], true);
+    let save = |aid: &str| format!("/v1/sessions/ses_a/artifacts/{aid}/save");
+    for (aid, never) in [
+        (&a.id, "KEY=1"),
+        (&b.id, "SQLite"),
+        (&d.id, "theirs"),
+        (&gone.id, "c-content"),
+    ] {
+        let r = fetch(&c, &content("ses_a", aid), &[]).await;
+        assert_eq!(code(&r), (404, "not_found".into()), "{aid}");
+        assert!(!String::from_utf8_lossy(&r.body).contains(never));
+        let x = post(&c, &save(aid), json!({"path": format!("copy-{aid}")})).await;
+        assert_eq!(x.status, 404, "{aid}: {}", x.body);
+        assert!(!f.a.join(format!("copy-{aid}")).exists());
+        let rec = get(&c, &format!("/v1/sessions/ses_a/artifacts/{aid}")).await;
+        assert_eq!(rec.status, 200);
+        assert_eq!(rec.body["gone"], true, "{aid}");
+    }
     let list = get(&c, "/v1/sessions/ses_a/artifacts").await.body;
-    assert!(list
+    let ids: Vec<&str> = list
         .as_array()
         .unwrap()
         .iter()
-        .all(|r| r["id"] != json!(gone.id)));
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [own.id.as_str()]);
+    // Telchar's own file: refused to open and to save, never copied.
+    let r = fetch(&c, &content("ses_a", &own.id), &[]).await;
+    assert_eq!(code(&r), (403, "protected".into()));
+    let x = post(&c, &save(&own.id), json!({"path": "own-copy.md"})).await;
+    assert_eq!(
+        (x.status, x.body["error"]["code"].as_str()),
+        (403, Some("protected"))
+    );
+    assert!(!f.a.join("own-copy.md").exists());
     let log = w.store().log(None, 1000).unwrap();
     assert_eq!(
         log.iter()
@@ -303,6 +335,57 @@ async fn a_file_item_that_turned_secret_protected_or_gone_is_refused() {
             .count(),
         2
     );
+    w.stop().await;
+}
+
+/// The gateway noticing an item gone (here a phone's list after the file
+/// was deleted from outside) tells the session's live stream: one
+/// `removed`, never again. While no process holds the session it waits,
+/// and the next request once one does tells it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gateway_tells_the_stream_what_went() {
+    let w = W::start(instant()).await;
+    let f = folders();
+    session_in(&w, "ses_a", &f.a);
+    std::fs::write(f.a.join("a.md"), "a").unwrap();
+    std::fs::write(f.a.join("b.md"), "b").unwrap();
+    let a = note(&w, "ses_a", &f.a.join("a.md"));
+    let b = note(&w, "ses_a", &f.a.join("b.md"));
+    let (_p, c) = w.phone(&["ses_a"]).await;
+    // Closed: noticed, marked gone, not told yet.
+    std::fs::remove_file(f.a.join("a.md")).unwrap();
+    let l = get(&c, "/v1/sessions/ses_a/artifacts").await.body;
+    assert_eq!(l.as_array().unwrap().len(), 1);
+    // Held: the next request tells the stream, and the later deletion too.
+    let tap = w.tap("ses_a").await;
+    let mut e = subscribe(&c, "ses_a").await;
+    assert!(w.hub.sync().await);
+    std::fs::remove_file(f.a.join("b.md")).unwrap();
+    let l = get(&c, "/v1/sessions/ses_a/artifacts").await.body;
+    assert!(l.as_array().unwrap().is_empty());
+    let mut told = Vec::new();
+    while told.len() < 2 {
+        let (_, v) = next(&mut e).await;
+        if v["type"] == "artifact" {
+            assert_eq!(v["action"], "removed");
+            assert_eq!(v["artifact"]["gone"], true);
+            told.push(v["artifact"]["id"].as_str().unwrap().to_string());
+        }
+    }
+    told.sort();
+    let mut want = vec![a.id.clone(), b.id.clone()];
+    want.sort();
+    assert_eq!(told, want);
+    // Never told twice: the next event after another list is ours.
+    get(&c, "/v1/sessions/ses_a/artifacts").await;
+    tap.push(json!({"type": "notice", "message": "marker"}));
+    loop {
+        let (_, v) = next(&mut e).await;
+        assert_ne!(v["type"], "artifact", "{v}");
+        if v["type"] == "notice" {
+            break;
+        }
+    }
     w.stop().await;
 }
 

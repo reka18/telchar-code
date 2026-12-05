@@ -501,7 +501,7 @@ fn read_clock(p: &Path) -> Option<i64> {
 
 /// Make `dir` (and its parents) with mode 0700 for the ones made here,
 /// refusing a link in its place.
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
     if let Some(p) = dir.parent() {
         std::fs::create_dir_all(p)?;
     }
