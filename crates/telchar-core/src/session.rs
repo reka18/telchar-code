@@ -849,6 +849,12 @@ impl Session {
             &crate::plugin::plan::directory(),
         );
         let mut gate = Gate::new(rules, watch(asker.clone(), &declined));
+        // Its own shared folder (D105), its root session's for a subagent.
+        let from = match (stored, opts.parent.as_deref()) {
+            (false, Some(parent)) => parent,
+            _ => id.as_str(),
+        };
+        gate.set_bucket(&crate::session_bucket::owner_of(store.as_ref(), from));
         // A browser attached to this session grants its rules while it lasts.
         gate.set_granted(Some(
             crate::plugin::browser::Browsers::global().grants_for(&id),
@@ -1758,6 +1764,10 @@ impl Session {
     pub fn set_id(&mut self, id: impl Into<String>) {
         let id = id.into();
         self.gate.rescope_tool_output(&self.id, &id);
+        // Its shared folder follows its id, unless it reads its root's.
+        if self.gate.bucket_owner() == Some(self.id.as_str()) {
+            self.gate.set_bucket(&id);
+        }
         // Browser grants follow the session's id.
         self.gate.set_granted(Some(
             crate::plugin::browser::Browsers::global().grants_for(&id),
@@ -2005,7 +2015,14 @@ impl Session {
             let o = &mut req.options;
             o.set(ca::TOOLS_OPTION, ca::OWN_TOOLS.into());
             o.set(ca::KEEP_OPTION, keep.into());
-            o.set(ca::PROTECTED_OPTION, crate::host::protected_paths().into());
+            // And the sessions' buckets (D105): every other session's
+            // can't even be read; this one's shared folder can.
+            let mut protected = crate::host::protected_paths();
+            protected.extend(crate::session_bucket::private_entries(
+                &crate::session_bucket::root(),
+                self.gate.bucket_owner(),
+            ));
+            o.set(ca::PROTECTED_OPTION, protected.into());
             o.set(
                 ca::READ_ONLY_OPTION,
                 crate::providers::claude_agent::read_only_run().into(),
@@ -2506,6 +2523,21 @@ impl Session {
     /// turn uses it, whether or not it sends a prompt.
     pub fn set_typed(&mut self, text: &str) {
         self.typed = Some(text.to_string());
+    }
+
+    /// The session whose bucket this one's agent reads (D105): its own, or
+    /// for a subagent's its root session's.
+    pub fn bucket_owner(&self) -> Option<&str> {
+        self.gate.bucket_owner()
+    }
+
+    /// The user used this session (D105, D106): its bucket's clock moves
+    /// on, when it has a bucket. Frontends call it for a person's prompt
+    /// and for opening the session; an automation's turns never do.
+    pub fn touch_bucket(&self) {
+        if let Some(owner) = self.gate.bucket_owner() {
+            crate::session_bucket::touch(owner);
+        }
     }
 
     /// One user turn: runs steps until the model answers without tool calls.

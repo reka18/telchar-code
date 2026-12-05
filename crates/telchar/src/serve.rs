@@ -793,7 +793,13 @@ impl Server {
                 text,
                 client_id,
                 attachments,
+                shared,
             } => {
+                if !shared.is_empty() && text.trim_start().starts_with('/') {
+                    return Err(Refusal::bad(
+                        "shared files go with a prompt, not a slash command",
+                    ));
+                }
                 // Photos go only where a prompt does, fitted as a client's
                 // inline images are.
                 let media =
@@ -813,6 +819,7 @@ impl Server {
                     &mut g,
                     s,
                     Turn::Device {
+                        prompt: remote::with_shared(&text, &shared),
                         text,
                         device: device.name,
                         client_id,
@@ -1425,6 +1432,9 @@ enum Turn {
     },
     Device {
         text: String,
+        /// What the model is sent: the text, and where the files the
+        /// device shared are (D105).
+        prompt: String,
         device: String,
         client_id: Option<String>,
         /// The photos it brought, as the phones list them, and for the
@@ -1471,6 +1481,9 @@ fn start_turn(
     match &turn {
         Turn::Client { text, .. } | Turn::Device { text, .. } => s.set_typed(text),
     }
+    // A person's prompt, a local client's or a phone's, is a use of the
+    // session (D105, D106).
+    s.touch_bucket();
     g.task = Some(tokio::spawn(async move {
         let mut sink = Tee {
             first: json_sink(prompter.clone()),
@@ -1504,9 +1517,12 @@ fn start_turn(
                     None => s.prompt_attached(&text, media, &mut sink).await,
                 }
             }
-            Turn::Device { text, media, .. } => {
-                device_text(&st2, &mut s, &text, media, &mut sink).await
-            }
+            Turn::Device {
+                text,
+                prompt,
+                media,
+                ..
+            } => device_text(&st2, &mut s, &text, &prompt, media, &mut sink).await,
         };
         let error = r.err().map(|e| format!("{e:#}"));
         let done = json!({"type": "done", "error": error, "usage": s.usage, "title": s.title});
@@ -1533,6 +1549,7 @@ async fn device_text(
     st: &Server,
     s: &mut Session,
     text: &str,
+    prompt: &str,
     media: Vec<telchar_ai::Media>,
     sink: &mut dyn session::Sink,
 ) -> Result<()> {
@@ -1571,7 +1588,7 @@ async fn device_text(
                 .into_iter()
                 .map(telchar_core::attachment::Attached::inline)
                 .collect();
-            s.prompt_attached(text, files, sink).await
+            s.prompt_attached(prompt, files, sink).await
         }
     }
 }
@@ -2166,6 +2183,8 @@ pub fn load_or_create_token(path: &Path) -> Result<(String, bool)> {
 }
 
 pub async fn run(st: St, host: &str, port: u16) -> Result<()> {
+    // Expired session buckets go, now and once a day (D105, D106).
+    telchar_core::session_bucket::housekeeping(telchar_core::session_bucket::Buckets::here());
     telchar_core::automation::spawn_scheduler(&st.loaded);
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     eprintln!(

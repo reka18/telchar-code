@@ -74,9 +74,12 @@ fn walk_builder(root: &Path, hidden: bool) -> ignore::WalkBuilder {
 /// The regular files the walk finds under `root` for which `keep` returns
 /// a value, with that value, in no particular order. The tree is walked on
 /// several threads; on a large project that is most of a search's time.
+/// Folders `prune` accepts are skipped whole (other sessions' buckets,
+/// D105).
 pub fn walk_files<T: Send>(
     root: &Path,
     hidden: bool,
+    prune: &(dyn Fn(&Path) -> bool + Sync),
     keep: &(dyn Fn(&ignore::DirEntry) -> Option<T> + Sync),
 ) -> Vec<(PathBuf, T)> {
     let found = std::sync::Mutex::new(Vec::new());
@@ -84,6 +87,9 @@ pub fn walk_files<T: Send>(
         let found = &found;
         Box::new(move |entry| {
             if let Ok(e) = entry {
+                if e.file_type().is_some_and(|t| t.is_dir()) && prune(e.path()) {
+                    return ignore::WalkState::Skip;
+                }
                 if e.file_type().is_some_and(|t| t.is_file()) {
                     if let Some(v) = keep(&e) {
                         found
@@ -107,10 +113,11 @@ pub fn search(
     pattern: &str,
     hidden: bool,
     limit: usize,
+    prune: &(dyn Fn(&Path) -> bool + Sync),
     listable: &dyn Fn(&Path) -> bool,
 ) -> Result<(Vec<PathBuf>, bool), String> {
     let m = Matcher::new(pattern)?;
-    let matched = walk_files(root, hidden, &|e| {
+    let matched = walk_files(root, hidden, prune, &|e| {
         let rel = e.path().strip_prefix(root).unwrap_or(e.path());
         m.is_match(rel).then(|| {
             e.metadata()
@@ -193,7 +200,11 @@ pub fn run(ctx: &Ctx, input: &Value) -> Outcome {
                 || !ctx.gate.guarded("read", &t.resources)
                 || ctx.read_effect(&t.resources) == crate::permission::Effect::Allow)
     };
-    let (found, truncated) = search(&target.absolute, pattern, hidden, limit, &listable)?;
+    // Other sessions' buckets aren't walked at all (D105); a file found in
+    // one anyway is left out by the read rules above.
+    let private = ctx.gate.private_walk();
+    let prune = |d: &Path| private.prunes(d);
+    let (found, truncated) = search(&target.absolute, pattern, hidden, limit, &prune, &listable)?;
     let shown: Vec<String> = found.iter().map(|p| p.display().to_string()).collect();
     Ok(Output::bounded(format(&shown, truncated)))
 }

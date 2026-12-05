@@ -63,14 +63,23 @@
                 "outcome_unknown",
                 "internal",
                 "no_snapshots",
-                "unsupported"
+                "unsupported",
+                "secret",
+                "protected",
+                "not_a_file",
+                "confirm_needed",
+                "low_data",
+                "offset",
+                "incomplete",
+                "checksum"
               ]
             },
             "message": {
               "description": "For people.",
               "type": "string"
             }
-          }
+          },
+          "description": "Some codes add fields: confirm_needed has name, size and warning; too_large on a file has size; offset has offset."
         }
       }
     },
@@ -317,7 +326,7 @@
           "const": 1
         },
         "features": {
-          "description": "What this machine supports; a client hides what isn't listed. \"watch\": the read routes and event streams (a feature, not a grant: every grant may use every feature listed); \"control\": abort, prompt answers and config; \"session_reply\": sending messages and slash commands; \"attachments\": photos with a message. \"undo\", \"diff\", \"jobs\", \"read_state\": undo and redo, a session's changes, its commands, and the device's read state. \"media_meta\": ?media=meta on the snapshot and messages routes, and GET /v1/sessions/{id}/media/{ref}. \"detail_low\": ?detail=low on the event streams, the snapshot and the messages route; \"tool_output\": GET /v1/sessions/{id}/tools/{call_id}/output; \"snapshot_limit\": ?limit=N on the snapshot. \"compression\": event streams as frames with each event compressed on its own (Accept: application/x-telchar-events-1), and Accept-Encoding on the two output routes. Later ones include terminal and push.",
+          "description": "What this machine supports; a client hides what isn't listed. \"watch\": the read routes and event streams (a feature, not a grant: every grant may use every feature listed); \"control\": abort, prompt answers and config; \"session_reply\": sending messages and slash commands; \"attachments\": photos with a message. \"undo\", \"diff\", \"jobs\", \"read_state\": undo and redo, a session's changes, its commands, and the device's read state. \"media_meta\": ?media=meta on the snapshot and messages routes, and GET /v1/sessions/{id}/media/{ref}. \"detail_low\": ?detail=low on the event streams, the snapshot and the messages route; \"tool_output\": GET /v1/sessions/{id}/tools/{call_id}/output; \"snapshot_limit\": ?limit=N on the snapshot. \"compression\": event streams as frames with each event compressed on its own (Accept: application/x-telchar-events-1), and Accept-Encoding on the two output routes. \"session_files\": HEAD and GET /v1/sessions/{id}/files/open, opening the session's files (D105); \"share_upload\": POST /v1/sessions/{id}/uploads and its pieces, sharing a file into the session's shared folder, and \"shared\" on a message (D105). Later ones include terminal and push.",
           "type": "array",
           "items": {
             "type": "string"
@@ -536,11 +545,11 @@
       }
     },
     "messageRequest": {
-      "description": "POST /v1/sessions/{id}/messages: text, photos, or both.",
+      "description": "POST /v1/sessions/{id}/messages: text, photos, shared files, or any of them.",
       "type": "object",
       "properties": {
         "text": {
-          "description": "Required, and not blank, unless attachments has a photo; then it may be left out, empty or blank, and is sent as \"\". A leading /name runs that command when a device may run it.",
+          "description": "Required, and not blank, unless attachments has a photo or shared a file; then it may be left out, empty or blank, and is sent as \"\". A leading /name runs that command when a device may run it (not with shared files).",
           "type": "string"
         },
         "client_id": {
@@ -565,6 +574,24 @@
               }
             }
           }
+        },
+        "shared": {
+          "description": "Up to 10 different finished uploads of this device to this session (D105): the agent is told each one's path.",
+          "type": "array",
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^upl_[0-9a-z]{1,64}$"
+              }
+            }
+          }
         }
       },
       "anyOf": [
@@ -584,6 +611,16 @@
           ],
           "properties": {
             "attachments": {
+              "minItems": 1
+            }
+          }
+        },
+        {
+          "required": [
+            "shared"
+          ],
+          "properties": {
+            "shared": {
               "minItems": 1
             }
           }
@@ -708,6 +745,143 @@
           "const": true
         }
       }
+    },
+    "shareRequest": {
+      "description": "POST /v1/sessions/{id}/uploads (D105): the file a phone will share.",
+      "type": "object",
+      "required": [
+        "name",
+        "size",
+        "sha256"
+      ],
+      "properties": {
+        "name": {
+          "description": "The file's name; cleaned, and it must end in .pdf, .xlsx, .csv, .tsv, .md, .markdown, .txt, .json, .png, .jpg, .jpeg, .gif, .webp or .heic.",
+          "type": "string"
+        },
+        "size": {
+          "description": "In bytes: 1 to 104857600.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 104857600
+        },
+        "sha256": {
+          "description": "The whole file's SHA-256, in hex.",
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        "confirmed": {
+          "description": "Required true over 10 MiB, after the user chose Send on the confirm_needed warning.",
+          "type": "boolean"
+        }
+      }
+    },
+    "shareStarted": {
+      "description": "201 to POST /v1/sessions/{id}/uploads.",
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "size",
+        "offset",
+        "chunk",
+        "expires_in"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^upl_[0-9a-z]{1,64}$"
+        },
+        "name": {
+          "description": "As cleaned.",
+          "type": "string"
+        },
+        "size": {
+          "type": "integer"
+        },
+        "offset": {
+          "const": 0
+        },
+        "chunk": {
+          "description": "The most one piece may be, in bytes.",
+          "type": "integer"
+        },
+        "expires_in": {
+          "description": "Seconds a partial upload is kept after its last piece.",
+          "type": "integer"
+        }
+      }
+    },
+    "share": {
+      "description": "200 to GET /v1/sessions/{id}/uploads/{uid} and to each piece (PUT …?offset=N): where the upload stands, or the finished file.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "offset",
+            "complete",
+            "expires_in"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "size": {
+              "type": "integer"
+            },
+            "offset": {
+              "description": "Where the next piece starts.",
+              "type": "integer"
+            },
+            "complete": {
+              "const": false
+            },
+            "expires_in": {
+              "type": "integer"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "name",
+            "complete",
+            "path",
+            "bytes",
+            "expires_at"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "complete": {
+              "const": true
+            },
+            "path": {
+              "description": "Where the file is, in the session's shared folder.",
+              "type": "string"
+            },
+            "bytes": {
+              "type": "integer"
+            },
+            "expires_at": {
+              "description": "When the session's bucket goes unless the session is used again, in ms.",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        }
+      ]
     },
     "undoResponse": {
       "description": "200 to POST /v1/sessions/{id}/undo and /redo.",

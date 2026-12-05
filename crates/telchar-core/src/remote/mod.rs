@@ -21,6 +21,7 @@
 //! - [`watchdog`]: when a session starts a gateway that's gone (D85).
 //! - [`photo`] and [`uploads`]: photos a device uploads for a message,
 //!   checked, cleaned and kept until it's sent.
+//! - [`session_files`]: opening one of a session's files (D105).
 //!
 //! Without the `remote` cargo feature only [`settings`] and the paths are
 //! built, so the secret-file guards and the config warnings still apply to
@@ -80,6 +81,10 @@ pub mod rebuild;
 #[cfg(feature = "remote")]
 pub mod routes;
 #[cfg(feature = "remote")]
+pub mod session_files;
+#[cfg(feature = "remote")]
+pub mod shares;
+#[cfg(feature = "remote")]
 pub mod store;
 #[cfg(feature = "remote")]
 pub mod uploads;
@@ -94,6 +99,8 @@ mod compression_tests;
 mod control2_tests;
 #[cfg(all(test, unix, feature = "remote"))]
 mod control_tests;
+#[cfg(all(test, unix, feature = "remote"))]
+mod files_tests;
 #[cfg(all(test, feature = "remote"))]
 mod fixture_tests;
 #[cfg(all(test, unix, feature = "remote"))]
@@ -106,6 +113,8 @@ mod photo_tests;
 mod photos2_tests;
 #[cfg(all(test, feature = "remote"))]
 mod remote_tests;
+#[cfg(all(test, unix, feature = "remote"))]
+mod share_tests;
 #[cfg(all(test, unix, feature = "remote"))]
 mod watch_tests;
 
@@ -174,6 +183,10 @@ pub const DB_FILE: &str = "remote.db";
 
 /// The folder photos wait in for their message, in the data folder.
 pub const UPLOADS_DIR: &str = "remote-uploads";
+
+/// The folder files shared from a phone arrive in, piece by piece, before
+/// they move to their session's shared folder (D105), in the data folder.
+pub const SHARES_DIR: &str = "remote-shares";
 
 /// The machine key: `<data>/remote-key`.
 pub fn key_path() -> PathBuf {

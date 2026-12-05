@@ -1271,6 +1271,8 @@ pub(crate) mod testing {
 }
 
 #[cfg(test)]
+mod bucket_tests;
+#[cfg(test)]
 mod protected_tests;
 #[cfg(test)]
 mod secret_guard_tests;

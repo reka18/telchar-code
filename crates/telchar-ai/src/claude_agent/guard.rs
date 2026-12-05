@@ -33,6 +33,27 @@
 //!   protected folder around it (a headless agent's `workspace` and
 //!   `worktrees`, where it works). `path` itself stays protected, and a
 //!   path inside it that resolves to a protected one is still caught.
+//!
+//! And two forms for folders no tool may read either (D105: the sessions'
+//! shared folders, which only the session they belong to may read):
+//!
+//! - `?<path>/*`: private. The folder and everything in it may not be
+//!   read, searched or named by any tool call, reading tools included
+//!   (changes are refused by the plain entries as usual).
+//! - `?!<path>/*`: a private carve-out. The folder and what's inside it
+//!   may be read again (the session's own shared folder), unless a path
+//!   in it resolves to a private one elsewhere.
+//!
+//! A private folder is also kept from patterns and searches: a glob (in
+//! a shell command, `cd` followed, or a tool's argument) that could match
+//! a path in it outside the carve-outs, and a `Grep` or `Glob` whose
+//! `path` is the private folder's parent or a folder between the two (in
+//! Telchar's data folder, the parent of the buckets' folder). What isn't
+//! caught: a search from above the data folder (the home folder, say)
+//! through Claude Code's own tools, which this guard can't tell from any
+//! other search of the home folder. Telchar's own grep and glob skip other
+//! sessions' buckets wherever they search from, and its shell commands run
+//! in the sandbox, which never lets them read another session's bucket.
 
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
@@ -64,6 +85,12 @@ pub struct Guard {
     /// Carve-outs (`!<path>/*`): folders whose contents a protected
     /// folder around them doesn't cover; each as written and as resolved.
     open: Vec<(PathBuf, PathBuf)>,
+    /// Private folders (`?<path>/*`): not even read; each as written and
+    /// as resolved.
+    private: Vec<(PathBuf, PathBuf)>,
+    /// Private carve-outs (`?!<path>/*`): readable again, the folder
+    /// itself included.
+    readable: Vec<(PathBuf, PathBuf)>,
     home: Option<PathBuf>,
 }
 
@@ -96,6 +123,9 @@ const READS: &[&str] = &[
 /// Tools whose `command` is shell text.
 const SHELLS: &[&str] = &["Bash", "PowerShell"];
 
+/// Claude Code's tools that search a folder (`path`, else the call's).
+const SEARCHES: &[&str] = &["Grep", "Glob", "LS"];
+
 /// The arguments that name the file a tool works on.
 const PATH_KEYS: &[&str] = &[
     "file_path",
@@ -113,7 +143,17 @@ const REMOVERS: &[&str] = &["rm", "rmdir", "mv", "unlink", "trash", "srm", "shre
 /// this; Claude Code's get [`reason`]).
 pub fn protected_reason(path: &Path) -> String {
     format!(
-        "{} is protected: it's one of Telchar's hosting files no agent may change (D92), or part of a headless agent (its folder or login service, D101), even with approval.",
+        "{} is protected: it's one of Telchar's hosting files no agent may change (D92), part of a headless agent (its folder or login service, D101), or a session's shared files (D105), even with approval.",
+        path.display()
+    )
+}
+
+/// Why reading `path` is refused: it's in another session's shared folder
+/// (or the sessions' folder around them), which only its own session's
+/// agent may read (D105).
+pub fn private_reason(path: &Path) -> String {
+    format!(
+        "{} belongs to another Telchar session: only that session's agent may read its shared files (D105).",
         path.display()
     )
 }
@@ -132,7 +172,25 @@ impl Guard {
     pub fn new(entries: &[String], home: Option<PathBuf>) -> Guard {
         let mut protected: Vec<Protected> = Vec::new();
         let mut open: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut private: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut readable: Vec<(PathBuf, PathBuf)> = Vec::new();
         for e in entries {
+            if let Some(rest) = e.strip_prefix('?') {
+                let (list, rest) = match rest.strip_prefix('!') {
+                    Some(r) => (&mut readable, r),
+                    None => (&mut private, rest),
+                };
+                let p = rest.strip_suffix("/*").unwrap_or(rest);
+                if p.is_empty() || p.contains('*') || !Path::new(p).is_absolute() {
+                    continue;
+                }
+                let written = normalize(Path::new(p));
+                let real = real(&written);
+                if !list.iter().any(|(w, _)| *w == written) {
+                    list.push((written, real));
+                }
+                continue;
+            }
             if let Some(rest) = e.strip_prefix('!') {
                 let p = rest.strip_suffix("/*").unwrap_or(rest);
                 if p.is_empty() || p.contains('*') {
@@ -184,12 +242,162 @@ impl Guard {
         Guard {
             protected,
             open,
+            private,
+            readable,
             home,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.protected.is_empty()
+        self.protected.is_empty() && self.private.is_empty()
+    }
+
+    /// The private folder `path` (absolute, normalized) is in, if any: as
+    /// written or with symlinks resolved, either spelling in a private
+    /// folder and outside every private carve-out.
+    fn private_hit(&self, path: &Path) -> Option<PathBuf> {
+        if self.private.is_empty() {
+            return None;
+        }
+        let real = real(path);
+        let opened = |c: &Path| {
+            self.readable
+                .iter()
+                .any(|(w, r)| c.starts_with(w) || c.starts_with(r))
+        };
+        let hit = [path, real.as_path()].into_iter().find_map(|c| {
+            if opened(c) {
+                return None;
+            }
+            self.private
+                .iter()
+                .find(|(w, r)| c.starts_with(w) || c.starts_with(r))
+                .map(|_| c.to_path_buf())
+        });
+        hit
+    }
+
+    /// Why reading `path` (absolute) is refused, if it's private: for
+    /// Telchar's own permission gate.
+    pub fn reads_private(&self, path: &Path) -> Option<String> {
+        if !path.is_absolute() {
+            return None;
+        }
+        self.private_hit(&normalize(path))
+            .map(|p| private_reason(&p))
+    }
+
+    /// Whether a search walking folder `dir` (absolute) may skip it whole:
+    /// it's private and holds no private carve-out (a search from a parent
+    /// folder then never reads or lists another session's bucket).
+    pub fn prunes(&self, dir: &Path) -> bool {
+        if !dir.is_absolute() || self.reads_private(dir).is_none() {
+            return false;
+        }
+        let p = normalize(dir);
+        let real = real(&p);
+        !self.readable.iter().any(|(w, r)| {
+            [w, r]
+                .iter()
+                .any(|c| c.starts_with(&p) || c.starts_with(&real))
+        })
+    }
+
+    /// Whether `path` (absolute) is inside a private carve-out (the folder
+    /// itself included), under every spelling: a read Telchar allows
+    /// without asking.
+    pub fn in_readable(&self, path: &Path) -> bool {
+        if !path.is_absolute() || self.readable.is_empty() {
+            return false;
+        }
+        let p = normalize(path);
+        let real = real(&p);
+        [p.as_path(), real.as_path()].iter().all(|c| {
+            self.readable
+                .iter()
+                .any(|(w, r)| c.starts_with(w) || c.starts_with(r))
+        })
+    }
+
+    /// The private paths a call names, for any tool (reading ones too):
+    /// its path arguments and every path-like string in its input.
+    fn check_private(&self, input: &Value, cwd: &Path) -> Option<String> {
+        if self.private.is_empty() {
+            return None;
+        }
+        let mut strings = Vec::new();
+        collect_strings(input, &mut strings, 0);
+        strings.into_iter().find_map(|s| {
+            if !path_like(s) {
+                return None;
+            }
+            let p = self.resolve(s, cwd)?;
+            self.private_hit(&p)
+                .or_else(|| self.glob_reaches_private(&p))
+                .map(|p| format!("Telchar denied this: {}", private_reason(&p)))
+        })
+    }
+
+    /// Why searching from folder `base` (absolute, normalized) is refused:
+    /// it's a private folder's parent folder, or a folder between that
+    /// parent and the private folder, or the private folder itself.
+    /// Searches from further up aren't refused.
+    pub fn search_refusal(&self, base: &Path) -> Option<String> {
+        let real_base = real(base);
+        for (w, r) in &self.private {
+            for root in [w, r] {
+                let Some(parent) = root.parent() else {
+                    continue;
+                };
+                for b in [base, real_base.as_path()] {
+                    if root.starts_with(b) && b.starts_with(parent) {
+                        return Some(format!(
+                            "Telchar denied this: {} holds other Telchar sessions' private files; search a folder inside it, or outside Telchar's data folder (D105).",
+                            b.display()
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The private folder a glob `pattern` (absolute, normalized) could
+    /// match a path in, outside every private carve-out: compared part by
+    /// part with each private folder, where a part with `*`, `?` or `[`
+    /// matches as a shell pattern and `**` matches any number of parts.
+    /// `None` for a pattern without glob characters (see
+    /// [`Guard::private_hit`] for those).
+    pub fn glob_reaches_private(&self, pattern: &Path) -> Option<PathBuf> {
+        let text = pattern.display().to_string();
+        if self.private.is_empty() || !has_glob(&text) {
+            return None;
+        }
+        let parts: Vec<String> = parts_of(pattern);
+        for (w, r) in &self.private {
+            for root in [w, r] {
+                let rp = parts_of(root);
+                if !reaches_inside(&parts, &rp) {
+                    continue;
+                }
+                // Inside the private folder: only a pattern held to a
+                // carve-out by literal parts stays allowed.
+                let held = self.readable.iter().any(|(cw, cr)| {
+                    [cw, cr].iter().any(|carve| {
+                        let cp = parts_of(carve);
+                        cp.len() > rp.len()
+                            && cp.starts_with(&rp)
+                            && parts.len() > cp.len()
+                            && (rp.len()..cp.len())
+                                .all(|i| !has_glob(&parts[i]) && parts[i] == cp[i])
+                    })
+                });
+                if !held {
+                    return Some(root.clone());
+                }
+            }
+        }
+        None
     }
 
     /// Whether `c` (absolute, normalized) is inside a carve-out.
@@ -300,6 +508,28 @@ impl Guard {
                 .as_str()
                 .and_then(|c| self.check_command(c, cwd));
         }
+        if let Some(why) = self.check_private(input, cwd) {
+            return Some(why);
+        }
+        if SEARCHES.contains(&tool) {
+            let base = input["path"]
+                .as_str()
+                .and_then(|p| self.resolve(p, cwd))
+                .unwrap_or_else(|| normalize(cwd));
+            if let Some(why) = self.search_refusal(&base) {
+                return Some(why);
+            }
+            // A pattern is relative to the folder searched.
+            for key in ["pattern", "glob"] {
+                if let Some(pat) = input[key].as_str().filter(|p| has_glob(p)) {
+                    if let Some(c) = self.resolve(pat, &base) {
+                        if let Some(p) = self.glob_reaches_private(&c) {
+                            return Some(format!("Telchar denied this: {}", private_reason(&p)));
+                        }
+                    }
+                }
+            }
+        }
         if READS.contains(&tool) {
             return None;
         }
@@ -340,6 +570,10 @@ impl Guard {
             REMOVERS.contains(&base)
         });
         let mut after_cd = false;
+        // A `cd` to a folder the text doesn't say (`cd "$d"`): relative
+        // globs after it are judged as if run in each private folder's
+        // parent (Telchar's data folder, for the buckets).
+        let mut lost = false;
         for w in &words {
             if w == "cd" || w == "pushd" {
                 after_cd = true;
@@ -352,18 +586,65 @@ impl Guard {
             let candidate = self.resolve(w, &dir);
             if after_cd {
                 after_cd = false;
+                let expands = w.contains('`')
+                    || (w.contains('$') && !w.starts_with("$HOME") && !w.starts_with("${HOME}"));
+                if expands {
+                    lost = true;
+                    continue;
+                }
                 if let Some(c) = &candidate {
                     dir = c.clone();
+                }
+            }
+            if lost && has_glob(w) && !Path::new(w).is_absolute() && !w.starts_with(['~', '$']) {
+                for (pw, pr) in &self.private {
+                    for root in [pw, pr] {
+                        let Some(parent) = root.parent() else {
+                            continue;
+                        };
+                        if let Some(p) = self.glob_reaches_private(&normalize(&parent.join(w))) {
+                            return Some(format!("Telchar denied this: {}", private_reason(&p)));
+                        }
+                    }
                 }
             }
             let Some(c) = candidate else { continue };
             if self.hit(&c).is_some() {
                 return Some(reason(&c));
             }
+            if let Some(p) = self
+                .private_hit(&c)
+                .or_else(|| self.glob_reaches_private(&c))
+            {
+                return Some(format!("Telchar denied this: {}", private_reason(&p)));
+            }
             let named = w.contains('/') || w.starts_with('~') || w.starts_with('$') || w == ".";
             if removes && named {
                 if let Some(hit) = self.holds(&c) {
                     return Some(reason(&hit.written));
+                }
+            }
+        }
+        // A private folder written out anywhere: whatever path the text
+        // goes on to name in it.
+        for (w, r) in &self.private {
+            for form in [w, r] {
+                for text in self.spellings(form) {
+                    for (at, _) in command.match_indices(&text) {
+                        let rest = &command[at..];
+                        let end = rest
+                            .find(|c: char| c.is_whitespace() || DELIMITERS.contains(&c))
+                            .unwrap_or(rest.len());
+                        let token = &rest[..end];
+                        let after = token[text.len()..].chars().next();
+                        if after.is_some_and(|c| c != '/') {
+                            continue;
+                        }
+                        if let Some(p) = self.resolve(token, cwd).and_then(|c| self.private_hit(&c))
+                        {
+                            return Some(format!("Telchar denied this: {}", private_reason(&p)));
+                        }
+                    }
                 }
             }
         }
@@ -392,6 +673,22 @@ impl Guard {
         None
     }
 
+    /// `form` as a command may write it: in full, and from the home folder
+    /// (`~/`, `$HOME/`, `${HOME}/`).
+    fn spellings(&self, form: &Path) -> Vec<String> {
+        let mut texts = vec![form.display().to_string()];
+        if let Some(rel) = self.home.as_deref().and_then(|h| form.strip_prefix(h).ok()) {
+            let rel = rel.display().to_string();
+            if !rel.is_empty() {
+                for prefix in ["~/", "$HOME/", "${HOME}/"] {
+                    texts.push(format!("{prefix}{rel}"));
+                }
+            }
+        }
+        texts.retain(|t| t.len() > 1);
+        texts
+    }
+
     /// Whether `command` names `text` (a spelling of `p`'s path) as a
     /// whole path: not as the start of a longer name (`hosting.json.bak`),
     /// and going on into it only where `p` protects what's inside (a
@@ -416,6 +713,86 @@ impl Guard {
             }
         })
     }
+}
+
+/// Whether `s` has a shell pattern's characters.
+fn has_glob(s: &str) -> bool {
+    s.contains(['*', '?', '['])
+}
+
+/// The normal parts of an absolute path, as text (`/` is none).
+fn parts_of(p: &Path) -> Vec<String> {
+    p.components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether pattern parts `pat` could match a path strictly inside the
+/// folder whose parts are `root`.
+fn reaches_inside(pat: &[String], root: &[String]) -> bool {
+    match (pat.first(), root.first()) {
+        // `**` matches no parts or more: skip it, or let it take one.
+        (Some(p), _) if p == "**" => {
+            reaches_inside(&pat[1..], root)
+                || (!root.is_empty() && reaches_inside(pat, &root[1..]))
+                || root.is_empty()
+        }
+        // Past the folder, with a part left: inside it.
+        (Some(_), None) => true,
+        (None, _) => false,
+        (Some(p), Some(r)) => part_matches(p, r) && reaches_inside(&pat[1..], &root[1..]),
+    }
+}
+
+/// Whether one path part `name` matches shell pattern part `pat`: `*`
+/// any run of characters, `?` any one, `[…]` one of a set (`!` or `^`
+/// negating it, `a-z` a range).
+fn part_matches(pat: &str, name: &str) -> bool {
+    fn go(p: &[char], n: &[char], depth: usize) -> bool {
+        if depth > 64 {
+            // Pathological patterns: assume they match.
+            return true;
+        }
+        match p.first() {
+            None => n.is_empty(),
+            Some('*') => (0..=n.len()).any(|i| go(&p[1..], &n[i..], depth + 1)),
+            Some('?') => !n.is_empty() && go(&p[1..], &n[1..], depth + 1),
+            Some('[') => {
+                let Some(end) = p.iter().skip(1).position(|&c| c == ']').map(|i| i + 1) else {
+                    return n.first() == Some(&'[') && go(&p[1..], &n[1..], depth + 1);
+                };
+                let Some(&c) = n.first() else { return false };
+                let mut set = &p[1..end];
+                let negate = matches!(set.first(), Some('!') | Some('^'));
+                if negate {
+                    set = &set[1..];
+                }
+                let mut hit = false;
+                let mut i = 0;
+                while i < set.len() {
+                    if i + 2 < set.len() && set[i + 1] == '-' {
+                        hit |= set[i] <= c && c <= set[i + 2];
+                        i += 3;
+                    } else {
+                        hit |= set[i] == c;
+                        i += 1;
+                    }
+                }
+                hit != negate && go(&p[end + 1..], &n[1..], depth + 1)
+            }
+            Some(&x) => n.first() == Some(&x) && go(&p[1..], &n[1..], depth + 1),
+        }
+    }
+    let (p, n): (Vec<char>, Vec<char>) = (pat.chars().collect(), name.chars().collect());
+    // Long or many-starred patterns: assume they match, rather than
+    // spend long matching them.
+    if p.len() > 256 || n.len() > 1024 || p.iter().filter(|&&c| c == '*').count() > 8 {
+        return true;
+    }
+    go(&p, &n, 0)
 }
 
 /// What ends a path written in a command line.
@@ -1082,5 +1459,425 @@ mod tests {
         assert!(glob("telchar-agent-*.service", "telchar-agent-a.service"));
         assert!(!glob("telchar-agent-*.service", "telchar-host.service"));
         assert!(glob("x", "x") && !glob("x", "y"));
+    }
+}
+
+#[cfg(test)]
+mod private_tests {
+    //! D105: the sessions' shared folders. Every session's folder is
+    //! protected from changes; another session's can't even be read, by
+    //! any tool or command; a session's own shared folder can be read.
+
+    use super::*;
+    use serde_json::json;
+
+    struct World {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+        root: PathBuf,
+        work: PathBuf,
+        guard: Guard,
+    }
+
+    fn world() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let root = home.join(".local/share/telchar/sessions");
+        for s in ["ses_a", "ses_b"] {
+            std::fs::create_dir_all(root.join(s).join("shared")).unwrap();
+            std::fs::write(root.join(s).join("shared/report.pdf"), "%PDF-").unwrap();
+            std::fs::write(root.join(s).join("bucket.json"), "{}").unwrap();
+        }
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let r = root.display().to_string();
+        let entries = vec![
+            r.clone(),
+            format!("{r}/*"),
+            format!("?{r}/*"),
+            format!("?!{r}/ses_a/shared/*"),
+        ];
+        let guard = Guard::new(&entries, Some(home.clone()));
+        World {
+            _dir: dir,
+            home,
+            root,
+            work,
+            guard,
+        }
+    }
+
+    fn s(p: &Path) -> String {
+        p.display().to_string()
+    }
+
+    #[test]
+    fn another_sessions_folder_is_refused_to_every_tool_reading_ones_too() {
+        let w = world();
+        let theirs = w.root.join("ses_b/shared/report.pdf");
+        for (tool, input) in [
+            ("Read", json!({"file_path": s(&theirs)})),
+            (
+                "Glob",
+                json!({"pattern": "*.pdf", "path": s(&w.root.join("ses_b"))}),
+            ),
+            ("Glob", json!({"pattern": format!("{}/**", s(&w.root))})),
+            ("Grep", json!({"pattern": "x", "path": s(&w.root)})),
+            ("LS", json!({"path": s(&w.root.join("ses_b/shared"))})),
+            ("NotebookRead", json!({"notebook_path": s(&theirs)})),
+            ("Write", json!({"file_path": s(&theirs), "content": "x"})),
+            ("mcp__fs__read", json!({"files": [s(&theirs)]})),
+            // The folder around them, and the session's own bucket outside
+            // its shared folder.
+            (
+                "Read",
+                json!({"file_path": s(&w.root.join("ses_a/bucket.json"))}),
+            ),
+            ("LS", json!({"path": s(&w.root)})),
+            (
+                "Read",
+                json!({"file_path": "~/.local/share/telchar/sessions/ses_b/shared/report.pdf"}),
+            ),
+        ] {
+            let why = w.guard.check(tool, &input, &w.work);
+            assert!(why.is_some(), "{tool} {input}");
+        }
+        let why = w
+            .guard
+            .check("Read", &json!({"file_path": s(&theirs)}), &w.work)
+            .unwrap();
+        assert!(why.contains("another Telchar session"), "{why}");
+    }
+
+    #[test]
+    fn the_sessions_own_shared_folder_is_readable_never_writable() {
+        let w = world();
+        let mine = w.root.join("ses_a/shared/report.pdf");
+        for (tool, input) in [
+            ("Read", json!({"file_path": s(&mine)})),
+            ("LS", json!({"path": s(&w.root.join("ses_a/shared"))})),
+            (
+                "Glob",
+                json!({"pattern": "*", "path": s(&w.root.join("ses_a/shared"))}),
+            ),
+            ("Grep", json!({"pattern": "PDF", "path": s(&mine)})),
+        ] {
+            assert_eq!(w.guard.check(tool, &input, &w.work), None, "{tool}");
+        }
+        for (tool, input) in [
+            ("Write", json!({"file_path": s(&mine), "content": "x"})),
+            (
+                "Edit",
+                json!({"file_path": s(&mine), "old_string": "a", "new_string": "b"}),
+            ),
+            (
+                "Write",
+                json!({"file_path": s(&w.root.join("ses_a/shared/new.txt"))}),
+            ),
+        ] {
+            let why = w.guard.check(tool, &input, &w.work).unwrap();
+            assert!(why.contains("protected"), "{tool}: {why}");
+        }
+        assert!(w.guard.reads_private(&mine).is_none());
+        assert!(w.guard.in_readable(&mine));
+        assert!(w.guard.in_readable(&w.root.join("ses_a/shared")));
+        assert!(!w.guard.in_readable(&w.root.join("ses_a")));
+        assert!(w
+            .guard
+            .reads_private(&w.root.join("ses_b/shared/report.pdf"))
+            .is_some());
+        // `..` out of the carve-out is judged where it lands.
+        let out = w.root.join("ses_a/shared/../../ses_b/shared/report.pdf");
+        assert!(w.guard.reads_private(&out).is_some());
+        assert!(!w.guard.in_readable(&out));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_judged_where_they_lead() {
+        let w = world();
+        // In the own folder, leading to another session's: refused.
+        let sneaky = w.root.join("ses_a/shared/sneaky.pdf");
+        std::os::unix::fs::symlink(w.root.join("ses_b/shared/report.pdf"), &sneaky).unwrap();
+        assert!(w
+            .guard
+            .check("Read", &json!({"file_path": s(&sneaky)}), &w.work)
+            .is_some());
+        assert!(!w.guard.in_readable(&sneaky));
+        // In the project, leading to another session's folder: refused.
+        std::os::unix::fs::symlink(w.root.join("ses_b"), w.work.join("b")).unwrap();
+        assert!(w
+            .guard
+            .check(
+                "Read",
+                &json!({"file_path": "b/shared/report.pdf"}),
+                &w.work
+            )
+            .is_some());
+        assert!(w
+            .guard
+            .check_command("cat b/shared/report.pdf", &w.work)
+            .is_some());
+        // In the project, leading to the own shared folder: readable.
+        std::os::unix::fs::symlink(w.root.join("ses_a/shared"), w.work.join("a")).unwrap();
+        assert_eq!(
+            w.guard
+                .check("Read", &json!({"file_path": "a/report.pdf"}), &w.work),
+            None
+        );
+    }
+
+    #[test]
+    fn shell_commands_naming_another_sessions_files_are_refused() {
+        let w = world();
+        let r = s(&w.root);
+        let denied = [
+            format!("cat {r}/ses_b/shared/report.pdf"),
+            format!("ls {r}"),
+            format!("ls {r}/"),
+            format!("cp {r}/ses_b/shared/report.pdf ."),
+            "cat ~/.local/share/telchar/sessions/ses_b/shared/report.pdf".to_string(),
+            "cat $HOME/.local/share/telchar/sessions/ses_b/shared/report.pdf".to_string(),
+            format!("cd {r} && cat ses_b/shared/report.pdf"),
+            format!("python3 -c 'print(open(\"{r}/ses_b/shared/report.pdf\").read())'"),
+            format!("tar czf x.tgz {r}/ses_b"),
+            format!("cat {r}/ses_a/bucket.json"),
+            // Writing even the own folder.
+            format!("echo x > {r}/ses_a/shared/report.pdf"),
+        ];
+        for c in &denied {
+            assert!(w.guard.check_command(c, &w.work).is_some(), "{c}");
+            assert!(
+                w.guard
+                    .check("Bash", &json!({"command": c}), &w.work)
+                    .is_some(),
+                "{c}"
+            );
+        }
+        // A command naming the own shared folder is refused too, as one
+        // naming any protected path is: a command line doesn't say whether
+        // it reads or writes. Claude Code reads it with its Read tool.
+        for c in [
+            format!("cat {r}/ses_a/shared/report.pdf"),
+            "cat ~/.local/share/telchar/sessions/ses_a/shared/report.pdf".to_string(),
+        ] {
+            let why = w.guard.check_command(&c, &w.work).unwrap();
+            assert!(why.contains("protected"), "{c}: {why}");
+        }
+        for c in [
+            // A sibling with a longer name isn't the folder.
+            format!("ls {r}-old"),
+            "cargo test".to_string(),
+            "ls ~/.local/share/telchar".to_string(),
+        ] {
+            assert_eq!(w.guard.check_command(&c, &w.work), None, "{c}");
+        }
+        assert!(w.home.exists());
+    }
+
+    /// Review (PR #194): globs reached another session's bucket without
+    /// spelling it out. A glob that could match inside the buckets' folder
+    /// but outside the own shared folder is refused, `cd` followed; one
+    /// held to the own shared folder isn't.
+    #[test]
+    fn globs_that_could_reach_another_sessions_bucket_are_refused() {
+        let w = world();
+        let r = s(&w.root);
+        let data = s(w.root.parent().unwrap());
+        // The private entries alone, as Telchar's own gate has them.
+        let private = Guard::new(
+            &[format!("?{r}/*"), format!("?!{r}/ses_a/shared/*")],
+            Some(w.home.clone()),
+        );
+        let denied = [
+            "cat ~/.local/share/telchar/sess*/ses_b/shared/*".to_string(),
+            "cd ~/.local/share/telchar && cat */*/shared/*".to_string(),
+            format!("cd {data} && cat */*/shared/*"),
+            format!("cat {r}/*/shared/report.pdf"),
+            format!("cat {r}/ses_?/shared/report.pdf"),
+            format!("cat {r}/ses_[a-c]/shared/report.pdf"),
+            format!("cat {r}/ses_a/*"),
+            format!("cat {r}/ses_a/sh*/report.pdf"),
+            "cat ~/.local/share/*/sessions/ses_b/shared/report.pdf".to_string(),
+            "cat ~/.local/**/report.pdf".to_string(),
+            "cd ~/.local/share && cat telchar/s*/ses_b/shared/*".to_string(),
+            "cd ~/.local/share/telchar && cd sess* && cat ses_b/shared/report.pdf".to_string(),
+            // A `cd` the text doesn't say where to.
+            "cd \"$D\" && cat */*/shared/*".to_string(),
+            "cd $D && cat sessions/*/shared/*".to_string(),
+        ];
+        for g in [&w.guard, &private] {
+            for c in &denied {
+                let why = g.check_command(c, &w.work);
+                assert!(
+                    why.as_deref().is_some_and(
+                        |y| y.contains("another Telchar session") || y.contains("protected")
+                    ),
+                    "{c}: {why:?}"
+                );
+            }
+        }
+        for c in [
+            format!("cat {r}/ses_a/shared/*"),
+            format!("cat {r}/ses_a/shared/*.pdf"),
+            format!("cd {r}/ses_a/shared && cat *"),
+            "cat ~/.local/share/telchar/sess*/ses_a/shared/report.pdf".to_string(),
+            // Patterns that can't reach the buckets' folder.
+            "cat ~/.local/share/telchar/*.json".to_string(),
+            "ls ~/.local/share/*".to_string(),
+            "grep -r 'a*b' src".to_string(),
+            "cd \"$D\" && rm *.o".to_string(),
+            format!("cat {}/*.rs", s(&w.work)),
+        ] {
+            assert_eq!(private.check_command(&c, &w.work), None, "{c}");
+        }
+        // Part matching.
+        assert!(part_matches("ses_[a-c]", "ses_b"));
+        assert!(!part_matches("ses_[!b]", "ses_b"));
+        assert!(part_matches("s*s", "sessions"));
+        assert!(part_matches("?es*", "sessions"));
+        assert!(!part_matches("x*", "sessions"));
+        assert!(part_matches("[", "["));
+    }
+
+    /// Review (PR #194): Claude Code's Grep and Glob searching from the
+    /// buckets' folder, a folder between it and the data folder, or the
+    /// data folder itself are refused; from inside the own shared folder,
+    /// or from above the data folder (what isn't caught), they aren't. A
+    /// pattern that could match another session's files is refused
+    /// wherever the search starts.
+    #[test]
+    fn searches_over_other_sessions_buckets_are_refused() {
+        let w = world();
+        let data = w.root.parent().unwrap().to_path_buf();
+        for tool in ["Grep", "Glob", "LS"] {
+            for p in [s(&data), s(&w.root), "~/.local/share/telchar".into()] {
+                let why = w
+                    .guard
+                    .check(tool, &json!({"pattern": "x", "path": p}), &w.work)
+                    .unwrap_or_default();
+                assert!(
+                    why.contains("other Telchar sessions' private files")
+                        || why.contains("another Telchar session"),
+                    "{tool} {p}: {why}"
+                );
+            }
+            // No path: the call's folder.
+            let why = w.guard.check(tool, &json!({"pattern": "x"}), &data);
+            assert!(why.is_some(), "{tool} from the data folder");
+            for p in [
+                s(&w.root.join("ses_a/shared")),
+                s(&w.home),
+                "~/.local/share".into(),
+                s(&w.work),
+            ] {
+                assert_eq!(
+                    w.guard
+                        .check(tool, &json!({"pattern": "x", "path": p}), &w.work),
+                    None,
+                    "{tool} {p}"
+                );
+            }
+        }
+        for input in [
+            json!({"pattern": "~/.local/share/telchar/sess*/ses_b/shared/*"}),
+            json!({"pattern": "*/sess*/ses_b/*", "path": s(&w.home.join(".local/share/telchar")).replace("/telchar", "")}),
+            json!({"pattern": "**/shared/*", "path": s(&w.home)}),
+            json!({"pattern": "PDF", "path": s(&w.home), "glob": ".local/share/telchar/*/ses_b/**"}),
+        ] {
+            let tool = if input.get("glob").is_some() {
+                "Grep"
+            } else {
+                "Glob"
+            };
+            assert!(w.guard.check(tool, &input, &w.work).is_some(), "{input}");
+        }
+        assert_eq!(
+            w.guard.check(
+                "Glob",
+                &json!({"pattern": "*.pdf", "path": s(&w.root.join("ses_a/shared"))}),
+                &w.work
+            ),
+            None
+        ); // What a walk skips whole: another session's bucket, never a folder
+           // holding the own shared folder, nor anything outside.
+        assert!(w.guard.prunes(&w.root.join("ses_b")));
+        assert!(w.guard.prunes(&w.root.join("ses_b/shared")));
+        for d in [
+            w.root.clone(),
+            w.root.join("ses_a"),
+            w.root.join("ses_a/shared"),
+            w.home.clone(),
+        ] {
+            assert!(!w.guard.prunes(&d), "{}", d.display());
+        }
+    }
+
+    // Bounded property test: random paths built from the pieces of the
+    // world never read another session's file, and a path the guard lets
+    // through always lands outside the sessions' folder or in the own
+    // shared folder.
+    #[test]
+    fn random_paths_never_reach_another_sessions_files() {
+        let w = world();
+        // xorshift: the crate has no random number generator of its own.
+        let mut state: u64 = 105;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let pieces = [
+            "..",
+            ".",
+            "ses_a",
+            "ses_b",
+            "shared",
+            "report.pdf",
+            "bucket.json",
+            "x",
+            "",
+            "sessions",
+        ];
+        for _ in 0..3000 {
+            let mut p = if next(2) == 0 {
+                w.root.clone()
+            } else {
+                w.root.join("ses_a/shared")
+            };
+            for _ in 0..next(6) {
+                p.push(pieces[next(pieces.len())]);
+            }
+            let input = json!({"file_path": s(&p)});
+            let allowed = w.guard.check("Read", &input, &w.work).is_none();
+            let landed = real(&normalize(&p));
+            if allowed {
+                assert!(
+                    !landed.starts_with(&w.root) || landed.starts_with(w.root.join("ses_a/shared")),
+                    "{} -> {}",
+                    p.display(),
+                    landed.display()
+                );
+            }
+            if landed.starts_with(w.root.join("ses_b")) {
+                assert!(!allowed, "{}", p.display());
+            }
+        }
+    }
+
+    #[test]
+    fn odd_private_entries_are_skipped() {
+        let g = Guard::new(
+            &[
+                "?".into(),
+                "?relative/*".into(),
+                "?/a/*/b/*".into(),
+                "?!".into(),
+            ],
+            None,
+        );
+        assert!(g.is_empty());
     }
 }

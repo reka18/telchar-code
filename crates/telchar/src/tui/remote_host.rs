@@ -10,7 +10,8 @@ use super::Runner;
 use serde_json::{json, Value};
 use telchar_core::command::{self, Invoked};
 use telchar_core::remote::tap::{
-    refuse_photos_for, Command, Controlled, Controller, Device, Origin, Photo, Refusal,
+    refuse_photos_for, with_shared, Command, Controlled, Controller, Device, Origin, Photo,
+    Refusal, SharedFile,
 };
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
@@ -103,8 +104,9 @@ impl Runner {
                 text,
                 client_id,
                 attachments,
+                shared,
             } => {
-                let out = self.device_message(&r.device, text, client_id, attachments);
+                let out = self.device_message(&r.device, text, client_id, attachments, shared);
                 let _ = r.reply.send(out);
             }
             Command::Abort => {
@@ -156,9 +158,15 @@ impl Runner {
         text: String,
         client_id: Option<String>,
         photos: Vec<Photo>,
+        shared: Vec<SharedFile>,
     ) -> Result<Value, Refusal> {
         if self.app.busy || self.task.is_some() || self.stopping || self.session.is_none() {
             return Err(Refusal::busy());
+        }
+        if !shared.is_empty() && text.trim_start().starts_with('/') {
+            return Err(Refusal::bad(
+                "shared files go with a prompt, not a slash command",
+            ));
         }
         let all = if text.trim_start().starts_with('/') {
             crate::all_commands_with(&self.cwd, &self.loaded, &self.mcp)
@@ -167,7 +175,8 @@ impl Runner {
         };
         refuse_photos_for(&text, &all, &photos)?;
         let media = Photo::all_media(&photos, &self.loaded.config.media.image)?;
-        let shown: Vec<String> = photos.iter().map(Photo::shown).collect();
+        let mut shown: Vec<String> = photos.iter().map(Photo::shown).collect();
+        shown.extend(shared.iter().map(|f| format!("[Shared {}]", f.path)));
         self.from_device = Some(FromDevice {
             origin: Origin::device(&device.name),
             text: text.clone(),
@@ -186,7 +195,7 @@ impl Runner {
             Some(Invoked::Compact) => self.device_compact(),
             None => {
                 let media = self.device_media();
-                self.submit(text.clone(), text, media)
+                self.submit(text.clone(), with_shared(&text, &shared), media)
             }
         }
         self.from_device = None;

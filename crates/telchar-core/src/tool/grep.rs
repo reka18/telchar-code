@@ -47,9 +47,11 @@ pub struct Query<'a> {
 /// When `root` is a directory, only files `searchable` accepts are searched;
 /// it is offered only regular files the walk found below `root` (the walk
 /// does not follow symlinks, and symlinks are not searched).
+/// Folders `prune` accepts aren't walked.
 pub fn search(
     root: &Path,
     q: &Query,
+    prune: &(dyn Fn(&Path) -> bool + Sync),
     searchable: &dyn Fn(&Path) -> bool,
 ) -> Result<(Vec<Hit>, bool), String> {
     let matcher = RegexMatcherBuilder::new()
@@ -65,7 +67,7 @@ pub fn search(
     let files: Vec<PathBuf> = if root.is_file() {
         vec![root.to_path_buf()]
     } else {
-        let mut v: Vec<PathBuf> = walk_files(root, false, &|e| {
+        let mut v: Vec<PathBuf> = walk_files(root, false, prune, &|e| {
             let p = e.path();
             include
                 .as_ref()
@@ -239,7 +241,11 @@ pub fn run(ctx: &Ctx, input: &Value) -> Outcome {
             Effect::Deny => false,
         }
     };
-    let (hits, truncated) = search(&target.absolute, &q, &searchable)?;
+    // Other sessions' buckets aren't walked at all (D105); a file found in
+    // one anyway is refused by the read rules above.
+    let private = ctx.gate.private_walk();
+    let prune = |d: &Path| private.prunes(d);
+    let (hits, truncated) = search(&target.absolute, &q, &prune, &searchable)?;
     let mut out = format(&hits, truncated);
     let skipped = skipped.into_inner();
     if !skipped.is_empty() {

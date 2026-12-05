@@ -1,6 +1,7 @@
 # Opening a session's files from the phone (D105)
 
-Status: proposed, 2026-12-05. Waiting for the maintainer's approval.
+Status: built, as stage 1: everything here but the list of named files
+(`GET /v1/sessions/{id}/files`), which comes later. Approved 2026-12-05.
 
 ## Why
 
@@ -213,8 +214,9 @@ existing file (`report (1).pdf`, `report (2).pdf` and so on), and answers:
 ```
 
 A wrong checksum is 422 `checksum`, and a file that isn't the type its
-name says is 415 `unsupported_type`. Either way the upload is deleted and
-the phone starts again.
+name says is 415 `unsupported_type`. A file the machine can't put in the
+shared folder is 500 `internal`. Each way the upload is deleted and the
+phone starts again.
 
 ### The session's shared folder
 
@@ -234,7 +236,30 @@ the phone starts again.
     project to change it.
   - **Other sessions' agents can't** read or write another session's
     shared folder: those folders are protected paths, as the hosting files
-    are.
+    are, and private (no tool may read them). Subagents count as their
+    root session. The refusal covers every way a tool call can name them
+    that Telchar can see:
+    - a path, under any spelling (`~`, `$HOME`, relative, through a
+      symlink);
+    - a glob that could match a file in another session's bucket, in a
+      shell command (`cat ~/.local/share/telchar/sess*/ses_b/shared/*`,
+      `cd ~/.local/share/telchar && cat */*/shared/*`, with `cd`
+      followed) or a tool's pattern;
+    - a search whose folder is Telchar's data folder, the buckets' folder
+      or a folder between them (Claude Code's `Grep`, `Glob` and `LS`).
+      Telchar's own grep and glob search from anywhere but skip other
+      sessions' buckets.
+  - **What isn't caught:** a search from above Telchar's data folder (the
+    home folder, say) through Claude Code's own `Grep` or `Glob`, which
+    the D96 hook can't tell from any other search of the home folder; and
+    a shell command that reaches the files in a way its text doesn't show
+    (a script, a variable set earlier). Telchar's own shell is still
+    covered there by the sandbox, which never lets a command read another
+    session's bucket.
+- **Only a folder with a valid `bucket.json` is a bucket** for housekeeping
+  and deletion. `sessions/` sits beside whatever database `TELCHAR_DB`
+  names, so a folder there without one (or with a broken one) is never
+  deleted: its age doesn't count.
 - **The phone's viewer** can open the session's shared files: the folder
   is in scope for the session it belongs to, and its files are listed with
   the files its tools named.
@@ -256,7 +281,9 @@ the phone starts again.
 - **100 MiB at most:** a `size` over that is 413 `too_large` at the start,
   and a piece that would go past the declared `size` is 400.
 - **The name** is cleaned as a photo's is: control characters, `/` and `\`
-  are removed, it's cut to 128 characters, and a leading dot is removed.
+  are removed, it's cut to 128 characters and 255 bytes (what file
+  systems allow, on a character boundary, the extension kept), and a
+  leading dot is removed.
   It must keep one of the extensions above.
 - **Quotas:**
   - a device may have 3 uploads in progress and 500 MiB of them;

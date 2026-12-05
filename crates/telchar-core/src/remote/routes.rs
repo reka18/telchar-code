@@ -27,7 +27,7 @@ use super::tap::{Answer, Command, Photo};
 use super::uploads::{self, Ticket, Uploads};
 use crate::permission::Reply as PermissionReply;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -51,6 +51,8 @@ pub const FEATURES: &[&str] = &[
     "tool_output",
     "snapshot_limit",
     "compression",
+    "session_files",
+    "share_upload",
 ];
 
 /// The most photos one message may carry.
@@ -96,6 +98,8 @@ pub struct Ctx {
     pub grace: std::time::Duration,
     /// The photos devices uploaded and haven't sent yet.
     pub uploads: Arc<Uploads>,
+    /// Files devices are sharing with sessions (D105).
+    pub shares: Arc<super::shares::Shares>,
     /// The gateway's places to send media from.
     pub places: super::light::Places,
     /// Where the snapshot repositories are (`<data>/snapshot`).
@@ -110,6 +114,11 @@ pub struct Ctx {
     pub grant: super::hosting::GrantFn,
     /// How long a started or reopened session may take to come up.
     pub start_wait: std::time::Duration,
+    /// The sessions' buckets (D105): their shared folders and last-used
+    /// clocks.
+    pub buckets: crate::session_bucket::Buckets,
+    /// How long a file's transfer may send nothing before it's reset.
+    pub stall: std::time::Duration,
 }
 
 /// The machine's home relay (`None` until it has one) and every direct
@@ -130,6 +139,14 @@ pub fn is_upload(method: &str, path: &str) -> bool {
     method == "POST" && matches!(parts.as_slice(), ["", "v1", "sessions", _, "attachments"])
 }
 
+/// Whether a request is a piece of a shared file
+/// (`PUT /v1/sessions/{id}/uploads/{uid}`), whose body may be up to
+/// [`super::shares::CHUNK`].
+pub fn is_share_piece(method: &str, path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    method == "PUT" && matches!(parts.as_slice(), ["", "v1", "sessions", _, "uploads", _])
+}
+
 pub enum Reply {
     Json(Response),
     /// An event stream: frames until it ends.
@@ -140,6 +157,11 @@ pub enum Reply {
     Frames(mpsc::Receiver<Item>),
     /// One tool call's output, compressed whole (D64).
     Encoded(super::frames::Encoded),
+    /// One of a session's files (D105), or its head alone.
+    File(super::session_files::Sending),
+    /// A response's bytes as they are: an error's head without its body,
+    /// answering a `HEAD`.
+    Raw(Vec<u8>),
 }
 
 fn not_found() -> Reply {
@@ -227,6 +249,9 @@ pub async fn route_with(ctx: Arc<Ctx>, req: &Request, ticket: Option<Ticket>) ->
             }
             let id = id.to_string();
             match (get, rest) {
+                (_, ["files", "open"]) if get || req.method == "HEAD" => {
+                    open_file(ctx, &id, req).await
+                }
                 (true, []) => show(ctx, &id, req).await,
                 (true, ["messages"]) => messages(ctx, &id, req).await,
                 (true, ["media", r @ ..]) => media(ctx, &id, r).await,
@@ -258,6 +283,14 @@ pub async fn route_with(ctx: Arc<Ctx>, req: &Request, ticket: Option<Ticket>) ->
                 (false, ["attachments", aid]) if req.method == "DELETE" => {
                     delete_upload(ctx, &id, aid).await
                 }
+                (false, ["uploads"]) if req.method == "POST" => share_begin(ctx, &id, req).await,
+                (true, ["uploads", uid]) => share_status(ctx, &id, uid).await,
+                (false, ["uploads", uid]) if req.method == "PUT" => {
+                    share_put(ctx, &id, uid, req).await
+                }
+                (false, ["uploads", uid]) if req.method == "DELETE" => {
+                    share_delete(ctx, &id, uid).await
+                }
                 (false, ["open"]) if req.method == "POST" => super::hosting::open(ctx, &id).await,
                 (false, ["stop"]) if req.method == "POST" => super::hosting::stop(ctx, &id).await,
                 (false, rest) => match control_request(&req.method, rest, &req.body) {
@@ -286,6 +319,8 @@ enum Drive {
         text: String,
         client_id: Option<String>,
         photos: Vec<String>,
+        /// The ids of finished uploads the message names (D105).
+        shared: Vec<String>,
         detail: Option<String>,
     },
 }
@@ -343,15 +378,40 @@ fn control_request(method: &str, rest: &[&str], body: &[u8]) -> Result<Option<Dr
                     ))
                 }
             };
-            // Photos may go without text (D61): it's then "", never
-            // anything made up.
+            let shared_bad = || {
+                bad(&format!(
+                    "shared is up to {} different finished uploads, as [{{\"id\": \"upl_…\"}}]",
+                    super::shares::MAX_PER_MESSAGE
+                ))
+            };
+            let shared = match o.get("shared") {
+                None | Some(Value::Null) => vec![],
+                Some(Value::Array(a)) if a.len() <= super::shares::MAX_PER_MESSAGE => {
+                    let mut ids: Vec<String> = Vec::new();
+                    for p in a {
+                        match p.get("id").and_then(Value::as_str) {
+                            Some(id)
+                                if super::shares::valid_id(id) && !ids.iter().any(|i| i == id) =>
+                            {
+                                ids.push(id.to_string())
+                            }
+                            _ => return Err(shared_bad()),
+                        }
+                    }
+                    ids
+                }
+                _ => return Err(shared_bad()),
+            };
+            // Photos and shared files may go without text (D61, D105):
+            // it's then "", never anything made up.
+            let carries = !photos.is_empty() || !shared.is_empty();
             let text = match o.get("text") {
                 Some(Value::String(t)) if !t.trim().is_empty() => t.clone(),
-                None | Some(Value::Null) if !photos.is_empty() => String::new(),
-                Some(Value::String(_)) if !photos.is_empty() => String::new(),
+                None | Some(Value::Null) if carries => String::new(),
+                Some(Value::String(_)) if carries => String::new(),
                 _ => {
                     return Err(bad(
-                        "\"text\" is required, and not blank, unless photos are attached",
+                        "\"text\" is required, and not blank, unless photos or shared files are attached",
                     ))
                 }
             };
@@ -361,9 +421,13 @@ fn control_request(method: &str, rest: &[&str], body: &[u8]) -> Result<Option<Dr
                 _ => return Err(bad("client_id is 1 to 64 of A-Z a-z 0-9 - _ .")),
             };
             let slash = text.trim_start().starts_with('/');
+            if slash && !shared.is_empty() {
+                return Err(bad("shared files go with a prompt, not a slash command"));
+            }
             let detail = [
                 slash.then(|| "command".to_string()),
                 (!photos.is_empty()).then(|| format!("photos={}", photos.len())),
+                (!shared.is_empty()).then(|| format!("shared={}", shared.len())),
             ]
             .into_iter()
             .flatten()
@@ -373,6 +437,7 @@ fn control_request(method: &str, rest: &[&str], body: &[u8]) -> Result<Option<Dr
                 text,
                 client_id,
                 photos,
+                shared,
                 detail: (!detail.is_empty()).then_some(detail),
             }
         }
@@ -488,13 +553,41 @@ async fn drive(ctx: Arc<Ctx>, id: &str, d: Drive) -> Reply {
     let device = json!({"id": ctx.device, "name": ctx.device_name});
     // The photos a message takes, held for it until the owner answers.
     let mut claimed: Vec<String> = Vec::new();
+    let is_message = matches!(d, Drive::Message { .. });
     let body = match d {
         Drive::Message {
             text,
             client_id,
             photos,
+            shared,
             detail,
         } => {
+            // The files it names: finished uploads of this device and
+            // session, their files still there.
+            let shared = if shared.is_empty() {
+                vec![]
+            } else {
+                let (s, dev, sid) = (ctx.shares.clone(), ctx.device.clone(), id.to_string());
+                match blocking(move || s.claim(&dev, &sid, &shared)).await {
+                    Some(Ok(files)) => files
+                        .into_iter()
+                        .map(|f| super::tap::SharedFile {
+                            id: f.id,
+                            name: f.name,
+                            path: f.path.display().to_string(),
+                            bytes: f.bytes,
+                        })
+                        .collect(),
+                    Some(Err(e)) => return Reply::Json(e),
+                    None => {
+                        return Reply::Json(Response::error(
+                            500,
+                            "internal",
+                            "the machine couldn't read the shared files",
+                        ))
+                    }
+                }
+            };
             let attachments = if photos.is_empty() {
                 vec![]
             } else {
@@ -532,6 +625,7 @@ async fn drive(ctx: Arc<Ctx>, id: &str, d: Drive) -> Reply {
                 text,
                 client_id,
                 attachments,
+                shared,
             };
             json!({"device": device, "command": c.json()})
         }
@@ -570,6 +664,12 @@ async fn drive(ctx: Arc<Ctx>, id: &str, d: Drive) -> Reply {
             Controlled::NotDone(_) => false,
         };
         ctx.uploads.finish(&claimed, used);
+    }
+    // A prompt from the phone is a use of the session (D105, D106).
+    if is_message
+        && matches!(&outcome, Controlled::Answered(l) if l["status"].as_u64() == Some(202))
+    {
+        touch_session(&ctx, id).await;
     }
     match outcome {
         Controlled::NotDone(e) => Reply::Json(Response::error(
@@ -877,6 +977,8 @@ async fn show(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
         Ok(l) => l,
         Err(e) => return Reply::Json(e),
     };
+    // Opening the session on the phone is a use of it (D105, D106).
+    touch_session(&ctx, id).await;
     if let Some(h) = ctx.owners.held(id) {
         let snap = match ctx.owners.snapshot(id).await {
             Ok(s) => s,
@@ -1226,6 +1328,293 @@ async fn media(ctx: Arc<Ctx>, id: &str, r: &[&str]) -> Reply {
     }
 }
 
+/// `HEAD` or `GET /v1/sessions/{id}/files/open?path=PATH` (D105): one of
+/// the session's files, checked by [`super::session_files`], after the
+/// device's grant is checked again.
+async fn open_file(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
+    use super::session_files as sf;
+    let head = req.method == "HEAD";
+    // A `HEAD` gets an error's head alone.
+    let fail = |r: Response| {
+        if head {
+            Reply::Raw(r.head_bytes())
+        } else {
+            Reply::Json(r)
+        }
+    };
+    let path = match sf::decode_path(&req.query) {
+        Ok(p) => p,
+        Err(m) => return fail(bad(m)),
+    };
+    let confirmed = match sf::confirmed(req) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let low = match super::low::wants_low(req) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    let Some(grants) = (ctx.recheck)() else {
+        return fail(not_found_response());
+    };
+    if !has_grant(&grants, id) {
+        return fail(not_found_response());
+    }
+    let held_dir = ctx
+        .owners
+        .held(id)
+        .and_then(|h| h.info["directory"].as_str().map(PathBuf::from));
+    let (c, sid, p) = (ctx.clone(), id.to_string(), path.clone());
+    let checked = blocking(move || {
+        let db = sessions(&c);
+        let stored = db.as_ref().and_then(|d| d.get(&sid).ok().flatten());
+        let folder = held_dir.or_else(|| stored.as_ref().map(|i| PathBuf::from(&i.directory)));
+        // No such session at all.
+        if folder.is_none() && stored.is_none() {
+            return Err(sf::Refused::NotFound);
+        }
+        let scope = sf::scope(db.as_ref(), &sid, folder.as_deref(), &c.buckets);
+        let mut data: Vec<PathBuf> = c
+            .sessions_db
+            .iter()
+            .filter_map(|p| p.parent().map(Path::to_path_buf))
+            .collect();
+        data.extend(c.snapshots.parent().map(Path::to_path_buf));
+        let owner = crate::session_bucket::owner_of(db.as_ref(), &sid);
+        let guards = sf::Guards::new(&owner, &c.buckets, &data);
+        sf::check(&p, &scope, &guards)
+    })
+    .await;
+    let shown = path.display().to_string();
+    let found = match checked {
+        Some(Ok(f)) => f,
+        Some(Err(r)) => {
+            if matches!(r, sf::Refused::Secret(_) | sf::Refused::Protected(_)) {
+                (ctx.audit)("file_refused", Some(id), Some(&shown));
+            }
+            return fail(r.response());
+        }
+        None => {
+            return fail(Response::error(
+                500,
+                "internal",
+                "the machine couldn't check the file",
+            ))
+        }
+    };
+    let (status, headers, body) = match sf::plan(&found, req, head, confirmed, low) {
+        sf::Plan::Error(r) => return fail(r),
+        sf::Plan::Send {
+            status,
+            headers,
+            body,
+        } => (status, headers, body),
+    };
+    // A place to send from, held until the last byte goes.
+    let place = match body {
+        Some(_) => match ctx.places.take().await {
+            Some(p) => Some(p),
+            None => {
+                return fail(Response::error(
+                    503,
+                    "unavailable",
+                    "the gateway is stopping",
+                ))
+            }
+        },
+        None => None,
+    };
+    let body = match body {
+        Some((start, len)) => {
+            let f = found.clone();
+            match blocking(move || sf::open(&f)).await {
+                Some(Ok(file)) => Some((file, start, len)),
+                // Replaced or changed since it was checked: as if missing.
+                _ => return fail(sf::Refused::NotFound.response()),
+            }
+        }
+        None => None,
+    };
+    (ctx.audit)(
+        if head { "file_checked" } else { "file_opened" },
+        Some(id),
+        Some(&shown),
+    );
+    // Opening a file is a use of the session (D105, D106).
+    if !head {
+        touch_session(&ctx, id).await;
+    }
+    Reply::File(sf::Sending {
+        head: sf::head_text(status, &headers),
+        body,
+        stall: ctx.stall,
+        _place: place,
+    })
+}
+
+/// The user used session `id` from the phone (D105, D106): its bucket's
+/// clock (its root session's, for a subagent's) moves on.
+async fn touch_session(ctx: &Arc<Ctx>, id: &str) {
+    let (c, sid) = (ctx.clone(), id.to_string());
+    let _ = blocking(move || {
+        let db = sessions(&c);
+        c.buckets
+            .touch(&crate::session_bucket::owner_of(db.as_ref(), &sid))
+    })
+    .await;
+}
+
+fn not_found_response() -> Response {
+    Response::error(404, "not_found", "no such session or route")
+}
+
+/// A device's request about session `id`'s shared files (D105), its
+/// grant checked again; `None` when it's gone or the session doesn't
+/// exist (404). The session's bucket: its own, or its root session's.
+async fn share_session(ctx: &Arc<Ctx>, id: &str) -> Option<String> {
+    let grants = (ctx.recheck)()?;
+    if !has_grant(&grants, id) {
+        return None;
+    }
+    let held = ctx.owners.held(id).is_some();
+    let (c, sid) = (ctx.clone(), id.to_string());
+    blocking(move || {
+        let db = sessions(&c);
+        let stored = db
+            .as_ref()
+            .is_some_and(|d| d.get(&sid).ok().flatten().is_some());
+        (held || stored).then(|| crate::session_bucket::owner_of(db.as_ref(), &sid))
+    })
+    .await
+    .flatten()
+}
+
+/// `POST /v1/sessions/{id}/uploads`: start sharing a file (D105).
+async fn share_begin(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
+    let b = match super::shares::Begin::parse(&req.body) {
+        Ok(b) => b,
+        Err(e) => return Reply::Json(e),
+    };
+    if share_session(&ctx, id).await.is_none() {
+        return not_found();
+    }
+    let (s, dev, sid, b2) = (
+        ctx.shares.clone(),
+        ctx.device.clone(),
+        id.to_string(),
+        b.clone(),
+    );
+    match blocking(move || s.begin(&dev, &sid, &b2)).await {
+        Some(Ok(v)) => {
+            let detail = format!(
+                "{} {}",
+                v["id"].as_str().unwrap_or(""),
+                v["name"].as_str().unwrap_or("")
+            );
+            (ctx.audit)("share_started", Some(id), Some(&detail));
+            Reply::Json(Response {
+                status: 201,
+                body: v,
+            })
+        }
+        Some(Err(e)) => Reply::Json(e),
+        None => Reply::Json(Response::error(
+            500,
+            "internal",
+            "the machine couldn't start the upload",
+        )),
+    }
+}
+
+/// `GET /v1/sessions/{id}/uploads/{uid}`: where an upload stands.
+async fn share_status(ctx: Arc<Ctx>, id: &str, uid: &str) -> Reply {
+    if share_session(&ctx, id).await.is_none() {
+        return not_found();
+    }
+    let (s, dev, sid, u, b) = (
+        ctx.shares.clone(),
+        ctx.device.clone(),
+        id.to_string(),
+        uid.to_string(),
+        ctx.buckets.clone(),
+    );
+    match blocking(move || s.status(&dev, &sid, &u, &b)).await {
+        Some(Ok(v)) => Reply::Json(Response::ok(v)),
+        Some(Err(e)) => Reply::Json(e),
+        None => Reply::Json(Response::error(
+            500,
+            "internal",
+            "the machine couldn't read the upload",
+        )),
+    }
+}
+
+/// `PUT /v1/sessions/{id}/uploads/{uid}?offset=N`: a piece.
+async fn share_put(ctx: Arc<Ctx>, id: &str, uid: &str, req: &Request) -> Reply {
+    use super::shares::Put;
+    let offset = match req.param("offset").map(str::parse::<u64>) {
+        Some(Ok(n)) => n,
+        _ => return Reply::Json(bad("offset is where the piece starts, in bytes")),
+    };
+    let Some(bucket) = share_session(&ctx, id).await else {
+        return not_found();
+    };
+    let (s, dev, sid, u, b, body) = (
+        ctx.shares.clone(),
+        ctx.device.clone(),
+        id.to_string(),
+        uid.to_string(),
+        ctx.buckets.clone(),
+        req.body.clone(),
+    );
+    let put = blocking(move || s.put(&dev, &sid, &u, offset, &body, &b, &bucket)).await;
+    match put {
+        Some(Put::Moved(v)) => Reply::Json(Response::ok(v)),
+        Some(Put::Finished(v)) => {
+            let detail = format!("{uid} {}", v["name"].as_str().unwrap_or(""));
+            (ctx.audit)("share_finished", Some(id), Some(&detail));
+            Reply::Json(Response::ok(v))
+        }
+        Some(Put::Again(v)) => Reply::Json(Response::ok(v)),
+        Some(Put::Refused(e)) => Reply::Json(e),
+        Some(Put::Failed(e)) => {
+            let detail = format!("{uid} {}", e.body["error"]["code"].as_str().unwrap_or(""));
+            (ctx.audit)("share_failed", Some(id), Some(&detail));
+            Reply::Json(e)
+        }
+        None => Reply::Json(Response::error(
+            500,
+            "internal",
+            "the machine couldn't write the piece",
+        )),
+    }
+}
+
+/// `DELETE /v1/sessions/{id}/uploads/{uid}`: throw an upload away.
+async fn share_delete(ctx: Arc<Ctx>, id: &str, uid: &str) -> Reply {
+    if share_session(&ctx, id).await.is_none() {
+        return not_found();
+    }
+    let (s, dev, sid, u) = (
+        ctx.shares.clone(),
+        ctx.device.clone(),
+        id.to_string(),
+        uid.to_string(),
+    );
+    match blocking(move || s.delete(&dev, &sid, &u)).await {
+        Some(Ok(())) => {
+            (ctx.audit)("share_deleted", Some(id), Some(uid));
+            Reply::Json(Response::ok(json!({"deleted": true})))
+        }
+        Some(Err(e)) => Reply::Json(e),
+        None => Reply::Json(Response::error(
+            500,
+            "internal",
+            "the machine couldn't delete the upload",
+        )),
+    }
+}
+
 /// `GET /v1/sessions/{id}/events`, resuming after `Last-Event-ID` (S5).
 async fn events(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
     let low = match super::low::wants_low(req) {
@@ -1279,8 +1668,17 @@ mod tests {
             hosting: None,
             grant: Arc::new(|_| false),
             start_wait: std::time::Duration::from_secs(1),
+            buckets: crate::session_bucket::Buckets::new(tmp.path().join("sessions")),
+            stall: super::super::session_files::STALL,
             uploads: Arc::new(
                 Uploads::open(&tmp.path().join(uploads::DIR), Default::default()).unwrap(),
+            ),
+            shares: Arc::new(
+                super::super::shares::Shares::open(
+                    &tmp.path().join(super::super::shares::DIR),
+                    Default::default(),
+                )
+                .unwrap(),
             ),
             places: Default::default(),
             node_id: "n".into(),
@@ -1350,7 +1748,10 @@ mod tests {
                 hosting: None,
                 grant: Arc::new(|_| false),
                 start_wait: base.start_wait,
+                buckets: base.buckets.clone(),
+                stall: base.stall,
                 uploads: base.uploads.clone(),
+                shares: base.shares.clone(),
                 places: base.places.clone(),
                 node_id: base.node_id.clone(),
                 machine: base.machine.clone(),
