@@ -241,3 +241,47 @@ fn open_existing_on_a_missing_database_creates_nothing() {
         .is_none());
     assert!(!d.path().join("no").exists());
 }
+
+/// D106: a session's bucket in `session list`: the JSON carries it when it
+/// has items, a line flags unsaved items expiring within 7 days (yellow
+/// only on a terminal), a subagent's session shows its root's bucket.
+#[test]
+fn the_list_shows_a_bucket_and_flags_one_about_to_expire() {
+    use telchar_core::artifact::{self, Ask, Summary};
+    use telchar_core::session_bucket::{Buckets, KEEP_MS};
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().canonicalize().unwrap().join("telchar.db");
+    let db = Store::open(&path).unwrap();
+    let buckets = Buckets::beside(&path);
+    let root = info("ses_root", None, 1);
+    let child = info("ses_child", Some("ses_root"), 2);
+    let other = info("ses_other", None, 3);
+    for s in [&root, &child, &other] {
+        db.create(s).unwrap();
+    }
+    assert!(bucket(&db, &buckets, &root).is_none());
+    let v = with_bucket(&root, None).unwrap();
+    assert!(v.get("bucket").is_none());
+    assert_eq!(v["id"], "ses_root");
+    let a = Ask::parse(&serde_json::json!({"type": "text", "title": "T", "content": "x"})).unwrap();
+    artifact::make(&db, &buckets, "ses_root", "ses_child", &a, None, "c").unwrap();
+    let b = bucket(&db, &buckets, &root).unwrap();
+    assert_eq!((b.items, b.unsaved), (1, 1));
+    assert_eq!(bucket(&db, &buckets, &child), Some(b.clone()), "the root's");
+    assert!(bucket(&db, &buckets, &other).is_none());
+    let v = with_bucket(&root, Some(&b)).unwrap();
+    assert_eq!(v["bucket"]["items"], 1);
+    assert_eq!(v["bucket"]["unsaved"], 1);
+    let exp = b.expires_at.unwrap();
+    assert_eq!(exp, buckets.last_used("ses_root").unwrap() + KEEP_MS);
+    // Fresh: no flag. Within 7 days: flagged, plain off a terminal.
+    assert_eq!(flag(&b, exp - artifact::WARN_MS - 1, false), None);
+    let plain = flag(&b, exp - artifact::WARN_MS, false).unwrap();
+    assert!(plain.starts_with("  · 1 artifact expires on "), "{plain}");
+    assert!(!plain.contains('\x1b'));
+    let yellow = flag(&b, exp - 1, true).unwrap();
+    assert!(yellow.contains("\x1b[33m") && yellow.ends_with("\x1b[0m"));
+    // Nothing unsaved: never flagged.
+    let saved = Summary { unsaved: 0, ..b };
+    assert_eq!(flag(&saved, exp - 1, true), None);
+}

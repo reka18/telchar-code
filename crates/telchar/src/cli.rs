@@ -4011,8 +4011,15 @@ fn session_cmd(cwd: PathBuf, what: SessionCmd) -> Result<()> {
                     list.push((depth, i));
                 }
             }
+            // Each session's bucket (D106): the JSON carries it, and a line
+            // flags one whose unsaved items expire within 7 days.
+            let buckets = telchar_core::session_bucket::Buckets::beside(&loc.path);
+            let bucket_of = |i: &store::Info| sessionctl::bucket(&db, &buckets, i);
             if json {
-                let flat: Vec<&store::Info> = list.iter().map(|(_, i)| i).collect();
+                let flat: Vec<serde_json::Value> = list
+                    .iter()
+                    .map(|(_, i)| sessionctl::with_bucket(i, bucket_of(i).as_ref()))
+                    .collect::<Result<_>>()?;
                 println!("{}", serde_json::to_string_pretty(&flat)?);
                 return Ok(());
             }
@@ -4022,11 +4029,14 @@ fn session_cmd(cwd: PathBuf, what: SessionCmd) -> Result<()> {
                     sessionctl::none_listed(&loc, all, archived, search.as_deref())
                 );
             }
+            let now = store::now();
+            let colour = std::io::stdout().is_terminal();
             for (depth, s) in list {
-                println!(
-                    "{}",
-                    sessionctl::line(depth, &s, &chrono_like(s.updated), all)
-                );
+                let mut l = sessionctl::line(depth, &s, &chrono_like(s.updated), all);
+                if let Some(flag) = bucket_of(&s).and_then(|b| sessionctl::flag(&b, now, colour)) {
+                    l.push_str(&flag);
+                }
+                println!("{l}");
             }
         }
         SessionCmd::Delete { id } => {
