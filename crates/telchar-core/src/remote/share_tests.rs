@@ -53,6 +53,24 @@ fn begin_body(name: &str, bytes: &[u8]) -> Value {
     json!({"name": name, "size": bytes.len(), "sha256": hex(&Sha256::digest(bytes))})
 }
 
+/// Every key the published schema's definition `def` requires is in `v`
+/// (the variant of a `oneOf` whose `complete` matches, for `share`).
+fn matches_schema(def: &str, v: &Value) {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../../docs/remote-protocol.schema.json")).unwrap();
+    let d = &schema["$defs"][def];
+    let d = match d["oneOf"].as_array() {
+        Some(all) => all
+            .iter()
+            .find(|o| o["properties"]["complete"]["const"] == v["complete"])
+            .unwrap_or_else(|| panic!("{def}: no variant for {v}")),
+        None => d,
+    };
+    for k in d["required"].as_array().unwrap() {
+        assert!(v.get(k.as_str().unwrap()).is_some(), "{def}: {k} in {v}");
+    }
+}
+
 fn mode(p: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777
@@ -99,12 +117,14 @@ async fn a_shared_file_survives_cuts_and_a_restart_and_reaches_the_session() {
     assert_eq!(r.body["offset"], 0);
     assert_eq!(r.body["chunk"], CHUNK);
     assert_eq!(r.body["expires_in"], 24 * 3600);
+    matches_schema("shareStarted", &r.body);
     let uid = r.body["id"].as_str().unwrap().to_string();
     let r = put(&c, "ses_a", &uid, 0, &bytes[..CHUNK]).await;
     assert_eq!(
         (r.status, r.body["offset"].as_u64()),
         (200, Some(CHUNK as u64))
     );
+    matches_schema("share", &r.body);
     let r = put(&c, "ses_a", &uid, 0, &bytes[..CHUNK]).await;
     assert_eq!(code(&r), (409, Some("offset")), "sent twice");
     assert_eq!(r.body["error"]["offset"], CHUNK);
@@ -126,6 +146,7 @@ async fn a_shared_file_survives_cuts_and_a_restart_and_reaches_the_session() {
     let st = get(&c, &format!("/v1/sessions/ses_a/uploads/{uid}")).await;
     assert_eq!(st.status, 200);
     assert_eq!(st.body["offset"], CHUNK, "the cut piece wrote nothing");
+    matches_schema("share", &st.body);
     assert_eq!(st.body["complete"], false);
     let r = put(&c, "ses_a", &uid, CHUNK, &bytes[CHUNK..2 * CHUNK]).await;
     assert_eq!(r.body["offset"], 2 * CHUNK);
@@ -140,6 +161,7 @@ async fn a_shared_file_survives_cuts_and_a_restart_and_reaches_the_session() {
     let r = put(&c, "ses_a", &uid, 3 * CHUNK, &bytes[3 * CHUNK..]).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body["complete"], true);
+    matches_schema("share", &r.body);
     assert_eq!(r.body["bytes"], bytes.len());
     let buckets = crate::session_bucket::Buckets::beside(&w.sessions_db());
     let shared = buckets.shared_dir("ses_a").unwrap();

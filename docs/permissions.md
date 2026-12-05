@@ -420,6 +420,31 @@ give itself a key. All of these are checked before any rule: a rule allowing
 them, an approval, a grant or `--auto` doesn't lift it, and neither does
 letting commands write a folder that holds one.
 
+## A session's shared files
+
+Files shared from a phone go in the session's shared folder,
+`sessions/<id>/shared/` in the data folder
+([D105](decisions/d105.md)); a subagent's session uses its root
+session's.
+
+- **That session's agent reads them without asking,** as it reads an
+  attached file: a read, glob or grep there is allowed (a secret-file
+  guard still asks), and its commands may read the folder in the
+  sandbox. It can't write there, with approval or without: it copies a
+  file into the project to change it.
+- **No other session's agent can read or write them**, with approval or
+  without, by any route: Telchar's file tools refuse the paths, a shell
+  command naming one is refused before it runs (whatever the command),
+  the sandbox lets no command read the sessions folder but its own
+  shared folder, and on Claude Code's own tools Telchar's hook refuses
+  them (below). On Claude Code a shell command naming even the session's
+  own shared folder is refused: its Read tool reads the files instead.
+  Like the host's files, this is checked before any rule.
+
+Uploads still arriving from a phone (`remote-shares` in the data folder)
+are kept like the photos waiting for their message: reading or changing
+them always asks, and no command can read them in the sandbox.
+
 ## Claude Code's own tools
 
 On the [Claude Code provider](configuration.md#claude-agent-your-claude-code-login)
@@ -447,6 +472,8 @@ them, such as its MCP servers).
   best effort, and MCP tools by any path in their arguments. `~`,
   relative paths and symlinks are resolved first. If Claude Code doesn't
   confirm the hook, the session uses Telchar's tools instead.
+  The same hook refuses another session's [shared
+  files](#a-sessions-shared-files), for reading too.
 - **`--auto`** answers *once* to every request Claude Code relays.
   Claude Code's own deny rules, and the guard on the host's files, still
   hold.

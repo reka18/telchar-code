@@ -542,6 +542,7 @@ and `opencode` is used.
 | `/compact` | Summarize older history now. See [compaction](configuration.md#compaction). |
 | `/login` | [Sign in](#signing-in-to-providers) to a provider, or sign out. |
 | `/context-import [STORE:SESSION] [--mode summary\|last\|full] [--turns N]` | Bring another session's conversation into this one, from [Claude Code or Telchar](sessions.md#importing-context): pick the store, the session and the mode, after a preview. Summary is the default: its estimated cost is shown and confirmed before anything is sent ("Don't send" is selected, so Enter alone sends nothing), Esc stops it, and its usage counts in this session. Reading Claude Code's folder asks first. |
+| `/shared [save NAME [PATH]]` | The files a phone [shared with this session](remote.md#what-a-phone-can-and-cant-do-yet), each with its size, and the date they're kept until unless the session is used again ([D105](decisions/d105.md)). `save` copies one out: to `artifacts/NAME` in the project, or to `PATH` (from the session's folder; into it when it's a folder or ends in `/`). A file already there is replaced only if you choose "Replace it" ("Keep it" is selected, so Enter alone keeps it). Saving counts as using the session. |
 | `/export` (**Ctrl+X x**) | [Export the session](#exporting-a-session) as Markdown or JSON: copy it or save it to a file. |
 | `/clear` | Clear the screen. The session is kept. |
 | `/thinking` | Show or hide reasoning. |
