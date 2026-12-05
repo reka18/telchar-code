@@ -222,7 +222,7 @@ impl Runner {
         };
         match r {
             Ok(saved) => {
-                // The card says it's saved: the record changed.
+                // Its title, as its card shows it.
                 let title = core_artifact::get(&db, &buckets, &owner, aid)
                     .map(|(r, _)| artifacts::title(&r))
                     .unwrap_or_else(|| aid.to_string());
