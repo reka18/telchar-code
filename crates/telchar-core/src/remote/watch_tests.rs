@@ -264,7 +264,8 @@ async fn the_machine_and_the_granted_sessions() {
             "snapshot_limit",
             "compression",
             "session_files",
-            "share_upload"
+            "share_upload",
+            "artifacts"
         ])
     );
     let l = get(&c, "/v1/sessions").await;

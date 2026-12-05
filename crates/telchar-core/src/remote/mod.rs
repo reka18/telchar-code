@@ -22,6 +22,8 @@
 //! - [`photo`] and [`uploads`]: photos a device uploads for a message,
 //!   checked, cleaned and kept until it's sent.
 //! - [`session_files`]: opening one of a session's files (D105).
+//! - [`artifacts`]: a session's bucket, its records, content and saves
+//!   (D106).
 //!
 //! Without the `remote` cargo feature only [`settings`] and the paths are
 //! built, so the secret-file guards and the config warnings still apply to
@@ -42,6 +44,8 @@ pub mod tap;
 
 #[cfg(feature = "remote")]
 pub mod addrs;
+#[cfg(feature = "remote")]
+pub mod artifacts;
 #[cfg(feature = "remote")]
 pub mod client;
 #[cfg(feature = "remote")]
@@ -93,6 +97,8 @@ pub mod watchdog;
 
 #[cfg(all(test, feature = "remote"))]
 mod addrs_tests;
+#[cfg(all(test, unix, feature = "remote"))]
+mod artifacts_tests;
 #[cfg(all(test, unix, feature = "remote"))]
 mod compression_tests;
 #[cfg(all(test, unix, feature = "remote"))]
