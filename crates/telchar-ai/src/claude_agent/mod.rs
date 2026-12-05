@@ -199,7 +199,9 @@ pub const TOOLS_OPTION: &str = "claudeCodeTools";
 /// mode with only its reading tools.
 pub const READ_ONLY_OPTION: &str = "claudeCodeReadOnly";
 /// With Claude Code's own tools: the paths no tool call may change (D92's
-/// hosting files), each a path or `<path>/*`.
+/// hosting files), each a path or `<path>/*`, and the folders no tool call
+/// may read either (D105's buckets, `?<path>/*`, with `?!<path>/*` for the
+/// session's own shared folder): see [`guard::Guard::new`].
 pub const PROTECTED_OPTION: &str = "claudeCodeProtected";
 /// With Claude Code's own tools: the names of Telchar's tools still
 /// offered (those Claude Code has no own counterpart for: MCP servers

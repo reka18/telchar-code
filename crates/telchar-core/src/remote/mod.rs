@@ -175,6 +175,10 @@ pub const DB_FILE: &str = "remote.db";
 /// The folder photos wait in for their message, in the data folder.
 pub const UPLOADS_DIR: &str = "remote-uploads";
 
+/// The folder files shared from a phone arrive in, piece by piece, before
+/// they move to their session's shared folder (D105), in the data folder.
+pub const SHARES_DIR: &str = "remote-shares";
+
 /// The machine key: `<data>/remote-key`.
 pub fn key_path() -> PathBuf {
     crate::paths::data_dir().join(KEY_FILE)

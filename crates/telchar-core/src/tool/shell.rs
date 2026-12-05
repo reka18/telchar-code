@@ -1961,6 +1961,10 @@ fn plain_command(text: &str) -> bool {
 
 /// [`authorize`], returning what it approved (see [`Grants`]).
 pub fn authorize_grants(ctx: &Ctx<'_>, command: &str, dir: &Path) -> Result<Grants, String> {
+    // Another session's shared files (D105): refused whatever the rules.
+    if let Some(why) = ctx.gate.shell_private_refusal(command, dir) {
+        return Err(why);
+    }
     let mut grants = Grants::default();
     let dir = dir.to_path_buf();
     let analysis = shell_scan::analyze(command, &dir)?;
@@ -2428,6 +2432,10 @@ fn sandbox_policy(
         .map_err(|e| format!("Unable to prepare the sandbox: {e}"))??;
     let mut policy = crate::sandbox::policy(&inputs)
         .map_err(|e| format!("Unable to prepare the sandbox: {e}"))?;
+    // Its own session's shared folder (D105), which it may read.
+    if let Some(owner) = ctx.gate.bucket_owner() {
+        crate::sandbox::open_bucket(&mut policy, owner);
+    }
     // A home only the run knows: GPG may not be using the environment's.
     if gpg.gpg_unplaced {
         let named: Vec<PathBuf> = gpg
