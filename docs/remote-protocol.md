@@ -1623,7 +1623,7 @@ Content is never in the record:
 | `name` | A plain file name, for saving it. |
 | `size` | The latest version's bytes. |
 | `version`, `versions` | The latest version's number and how many there are, from 1. Always 1 for a file or shared item. |
-| `path` | The file's absolute path for a file or shared item; `null` for a tool item. |
+| `path` | The file's absolute path for a file or shared item, its folder's real path (links resolved); `null` for a tool item. |
 | `created`, `updated` | Milliseconds. |
 | `seq`, `call` | The history message and tool call that made the item, or for a file item its latest write. A transcript puts the item's card there. A shared item has the `seq` of the message that named it, or `null` until one does, and no `call`. |
 | `session` | The session whose history `seq` and `call` are in: a subagent's session for an item it made, else the session itself. |
@@ -1657,7 +1657,11 @@ POST /v1/sessions/{id}/artifacts/{aid}/save
   answers), `nosniff`, at most four transfers and the stall reset. A file
   item is checked as a file is, each time: one that's now a secret is 403
   `secret`, one of Telchar's own is 403 `protected`, and one that's been
-  deleted is 404. The `content-type` is the record's `mime`. Each open,
+  deleted is 404. A file item is opened only while it's still the file
+  that was indexed: a regular file itself (never a link put in its
+  place, never opened through one) at the real path in `path` (no folder
+  on the way turned into a link). Anything else is 404 and the item is
+  gone. The `content-type` is the record's `mime`. Each open,
   `HEAD` and refusal is audited (`artifact_opened`, `artifact_checked`,
   `artifact_refused`), and opening an item is a use of the session.
 - **Saving** ("Save to Mac") copies an item into the session's folder. The
@@ -1666,9 +1670,13 @@ POST /v1/sessions/{id}/artifacts/{aid}/save
   session's folder by default. A `path` is absolute or relative to the
   session's folder and must be inside it, links followed (else 400
   `bad_request`); one that's a folder, or ends in `/`, gets `NAME` added.
-  Missing folders are made. It's never over a file (409 `exists`, with
-  the error's `path`), never a secret path (403 `secret`) and never one of
-  Telchar's own (403 `protected`). The answer is `{"path", "version",
+  Missing folders are made one at a time, never through a link, and the
+  folder is checked again just before the copy is made. It's never over a
+  file or a link (409 `exists`, with the error's `path`), never a secret
+  path (403 `secret`) and never one of Telchar's own (403 `protected`).
+  The item is checked as an open is: a file item that's no longer the
+  indexed file is 404, and one that's a secret or one of Telchar's own is
+  403, never copied. The answer is `{"path", "version",
   "at"}`, the copy is recorded in the item's `saved`, saving is a use of
   the session, and it's audited (`artifact_saved`).
 
@@ -1702,9 +1710,21 @@ data: {"type": "artifact", "action": "created", "artifact": {…record…}}
 - `created` when an item first appears (and for a shared item when a
   message first names it), right after the tool call's `tool_end`.
 - `updated` for a new version, or a new write to a file item.
-- `removed` when a session's tools delete a file item's file. Items that
-  go otherwise (an expired bucket, a file deleted from outside) aren't
-  announced: they leave the list, and their records say `gone`.
+- `removed` when an item goes, once each:
+  - a file item whose file Telchar's write tools deleted: right after the
+    call's `tool_end`;
+  - a file item's file deleted otherwise (by a shell command, say), or no
+    longer the file that was indexed: at the end of the turn it happened
+    in, if the session is open, before `done`;
+  - noticed by the machine while a phone asks (a list, a record, a
+    snapshot, content or a save): at once, on the stream of the session
+    if a process holds it;
+  - tool artifacts and shared files whose bucket expired, and anything
+    noticed while no process held the session: when it's next open, at
+    its next request from a phone or the end of its next turn.
+
+  Until then the item is out of the list and the snapshot, and its record
+  says `gone`.
 
 ### Expiry
 
