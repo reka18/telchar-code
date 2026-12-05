@@ -38,6 +38,8 @@ fn reading_searching_and_read_only_git_are_allowed() {
         ("todowrite", "*"),
         ("skill", "review"),
         ("tailbus_receive", "someone@somewhere"),
+        // An artifact goes into the session's bucket only (D106).
+        ("artifact", "*"),
         ("shell", "git diff HEAD"),
         ("shell", "git log --oneline"),
         ("shell", "git status"),
@@ -198,6 +200,7 @@ fn unknown_actions_are_always_refused() {
         "skill",
         "external_directory",
         "tailbus_receive",
+        "artifact",
         "shell",
     ];
     let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;

@@ -4,7 +4,9 @@
 //! beside the session database, in `sessions/<id>/`.
 //!
 //! - `sessions/<id>/shared/` holds the files shared into the session from
-//!   the phone (D105). D106 adds `sessions/<id>/artifacts/` beside it.
+//!   the phone (D105), and `sessions/<id>/artifacts/` the versions of the
+//!   artifacts its agent made with the `artifact` tool (D106, see
+//!   [`crate::artifact`]), one folder per artifact.
 //! - `sessions/<id>/bucket.json` is the session's **last-used clock**:
 //!   `{"last_used": <ms since the epoch>}`. The bucket is kept until
 //!   [`KEEP_MS`] after it ([`Buckets::expires_at`]). Every use by the user
@@ -30,9 +32,9 @@
 //! The buckets aren't the agent's: every session's folder is a protected
 //! path ([`protected_entries`]): no agent may change it, approval or not.
 //! Reading is private too ([`private_entries`]): a session's agent may read
-//! its own `shared` folder, without being asked (and the sandbox lets its
-//! commands read it), but no other session's bucket. Subagents count as
-//! their root session ([`owner_of`]).
+//! its own `shared` and `artifacts` folders, without being asked (and the
+//! sandbox lets its commands read them), but no other session's bucket.
+//! Subagents count as their root session ([`owner_of`]).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -41,6 +43,8 @@ use std::time::Duration;
 pub const DIR: &str = "sessions";
 /// The shared files' folder in a bucket (D105).
 pub const SHARED: &str = "shared";
+/// The artifacts' folder in a bucket (D106): `<aid>/<version>` files.
+pub const ARTIFACTS: &str = "artifacts";
 /// The bucket's last-used clock.
 pub const CLOCK: &str = "bucket.json";
 /// How long a bucket is kept after the session was last used: 30 days.
@@ -149,6 +153,18 @@ impl Buckets {
         real_dir(&d).then_some(d)
     }
 
+    /// Session `id`'s artifacts folder (whether or not it exists).
+    pub fn artifacts_dir(&self, id: &str) -> Option<PathBuf> {
+        self.dir(id).map(|d| d.join(ARTIFACTS))
+    }
+
+    /// Session `id`'s artifacts folder when it and its bucket are folders
+    /// themselves, not links.
+    pub fn real_artifacts_dir(&self, id: &str) -> Option<PathBuf> {
+        let d = self.dir(id).filter(|d| real_dir(d))?.join(ARTIFACTS);
+        real_dir(&d).then_some(d)
+    }
+
     /// Whether session `id` has a bucket: a real folder, not a link.
     pub fn exists(&self, id: &str) -> bool {
         self.dir(id).is_some_and(|d| real_dir(&d))
@@ -214,6 +230,22 @@ impl Buckets {
         let d = self.make(id)?.join(SHARED);
         private_dir(&d)?;
         Ok(d)
+    }
+
+    /// Artifact `aid`'s folder in session `id`'s bucket, made (owner-only,
+    /// the bucket and its clock too) when it isn't there. `aid` must be one
+    /// plain folder name.
+    pub fn make_artifact(&self, id: &str, aid: &str) -> std::io::Result<PathBuf> {
+        if !valid_id(aid) {
+            return Err(std::io::Error::other(format!(
+                "not an artifact id: {aid:?}"
+            )));
+        }
+        let d = self.make(id)?.join(ARTIFACTS);
+        private_dir(&d)?;
+        let a = d.join(aid);
+        private_dir(&a)?;
+        Ok(a)
     }
 
     /// Delete session `id`'s bucket. True when there was one. A folder
@@ -423,13 +455,15 @@ pub fn protected_entries(root: &Path) -> Vec<String> {
 
 /// The buckets' folder as private entries
 /// ([`telchar_ai::claude_agent::guard::Guard`]'s `?…` forms): no agent may
-/// read another session's bucket; `own`'s shared folder may be read.
+/// read another session's bucket; `own`'s shared and artifacts folders
+/// may be read.
 pub fn private_entries(root: &Path, own: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     for r in spellings(root) {
         out.push(format!("?{r}/*"));
         if let Some(id) = own.filter(|id| valid_id(id)) {
             out.push(format!("?!{r}/{id}/{SHARED}/*"));
+            out.push(format!("?!{r}/{id}/{ARTIFACTS}/*"));
         }
     }
     out
@@ -499,10 +533,10 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Write `bytes` to `path` through a temporary file, mode 0600.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".{CLOCK}.{}.tmp", crate::paths::random_token(6)));
+    let tmp = dir.join(format!(".write.{}.tmp", crate::paths::random_token(6)));
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]

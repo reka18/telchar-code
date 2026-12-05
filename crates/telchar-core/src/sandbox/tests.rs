@@ -2770,6 +2770,34 @@ fn the_policy_protects_every_bucket_and_opens_the_own_shared_folder() {
     assert_eq!(p.readable, before);
 }
 
+/// The own session's artifacts folder (D106) is opened as its shared folder
+/// is: readable, never writable; another session's stays refused.
+#[test]
+fn the_policy_opens_the_own_artifacts_folder_only() {
+    let t = TwoBuckets::new();
+    for id in [&t.own, &t.other] {
+        let d = t.b.make_artifact(id, "a_00000001").unwrap();
+        std::fs::write(d.join("1"), format!("artifact of {id}")).unwrap();
+    }
+    let mut p = policy(&Inputs {
+        project: None,
+        session_id: "buckets",
+        settings: &Settings::default(),
+        grants: &[],
+        rules: &[],
+        env: None,
+        gpg_homes: &[],
+    })
+    .unwrap();
+    let own = canonical(&t.b.artifacts_dir(&t.own).unwrap().join("a_00000001/1"));
+    let other = canonical(&t.b.artifacts_dir(&t.other).unwrap().join("a_00000001/1"));
+    assert!(p.refuses_read(&own) && p.refuses_read(&other));
+    open_bucket(&mut p, &t.own);
+    assert!(!p.refuses_read(&own), "{:?}", p.readable);
+    assert!(p.refuses_read(&other));
+    assert!(!p.writes(&own), "never writable");
+}
+
 /// Through the `shell` tool, with paths the command analysis can't see
 /// (read from a file at run time): the session's commands read its own
 /// shared files, never another session's, and write neither.
