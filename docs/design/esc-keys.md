@@ -1,8 +1,8 @@
 # Esc then a control key (D107)
 
-Status: proposed, 2026-12-05. Waiting for the maintainer's approval of
-the keys below; the input rule itself ("Esc wins") is his decision of
-2026-12-05. Issue: [#196](https://github.com/reka18/telchar-code/issues/196).
+Status: proposed, 2026-12-05. The input rule ("Esc wins") and the keys
+below are the maintainer's decisions of 2026-12-05; this design waits for
+his approval to build. Issue: [#196](https://github.com/reka18/telchar-code/issues/196).
 
 ## Why
 
@@ -91,19 +91,19 @@ these differ.
 |---|---|---|---|
 | `session.page.up` | `ctrl+alt+b` | removed, **pgup** still does it (and keypad PgUp, the wheel) | `ESC 0x02` is Esc, Ctrl+B. |
 | `session.page.down` | `ctrl+alt+f` | removed, **pgdn** still does it | `ESC 0x06`. |
-| `session.half.page.up` | `ctrl+alt+u` | **alt+pgup** | `ESC [ 5 ; 3 ~`, sent by common terminals without setup; free in every scope; next to `alt+home`/`alt+end`. |
-| `session.half.page.down` | `ctrl+alt+d` | **alt+pgdn** | `ESC [ 6 ; 3 ~`. Today's key is the very byte pair in #196. |
-| `session.line.up` | `ctrl+alt+y` | **none** (recommended); the wheel scrolls three rows | No free key that every terminal sends: Ctrl+↑/↓ is Mission Control on macOS, Shift+↑/↓ selects in the prompt, Alt+↑/↓ switch tabs, Alt+Shift+↑/↓ go to unread tabs. Bindable, like `session.message.next`. |
-| `session.line.down` | `ctrl+alt+e` | **none** (recommended) | As above. |
+| `session.half.page.up` | `ctrl+alt+u` | **none**; PgUp and the wheel cover it | `ESC 0x15`. Bindable in `tui.keybinds`, like `session.message.next`. |
+| `session.half.page.down` | `ctrl+alt+d` | **none**; PgDn and the wheel cover it | `ESC 0x04`, the very byte pair in #196. |
+| `session.line.up` | `ctrl+alt+y` | **ctrl+alt+↑** | `ESC [ 1 ; 7 A`, sent distinctly; free once the which-key scroll commands drop it. The others are taken: Ctrl+↑/↓ is Mission Control on macOS, Shift+↑/↓ selects in the prompt, Alt+↑/↓ switch tabs, Alt+Shift+↑/↓ go to unread tabs. |
+| `session.line.down` | `ctrl+alt+e` | **ctrl+alt+↓** | `ESC [ 1 ; 7 B`. Some Linux desktops switch workspaces with Ctrl+Alt+↑/↓ and never pass it on; the docs say so, and how to rebind. |
 | `session.last` | `ctrl+alt+g` | removed, **end** and **ctrl+end** still do it (and keypad End) | `ESC 0x07`. The status bar's "scrolled N lines (end to follow)" already shows End, its shortest key. |
 | `which-key.toggle` | `ctrl+alt+k` | **none** | Telchar has no which-key panel, so none of these commands runs; OpenCode's ids are kept so a shared config loads. |
 | `which-key.layout.toggle` | `ctrl+alt+shift+k` | **none** | Shift is lost: terminals send the same `ESC 0x0B` as Ctrl+Alt+K. |
 | `which-key.pending.toggle` | `ctrl+alt+shift+p` | **none** | `ESC 0x10`, as Ctrl+Alt+P. |
 | `which-key.group.previous` | `ctrl+alt+left,ctrl+alt+[` | `ctrl+alt+left` | Ctrl+[ is `ESC`, so terminals send `ESC ESC`: it never worked. |
 | `which-key.group.next` | `ctrl+alt+right,ctrl+alt+]` | `ctrl+alt+right` | `ESC 0x1D` reads as Ctrl+Alt+5: it never matched. |
-| `which-key.scroll.up` | `ctrl+alt+up,ctrl+alt+p` | `ctrl+alt+up` | `ESC 0x10`. |
-| `which-key.scroll.down` | `ctrl+alt+down,ctrl+alt+n` | `ctrl+alt+down` | `ESC 0x0E`. |
-| `which-key.page.up/down`, `.home`, `.end` | `ctrl+alt+pageup` etc. | unchanged | `ESC [` sequences. |
+| `which-key.scroll.up` | `ctrl+alt+up,ctrl+alt+p` | **none** | `ESC 0x10`; Ctrl+Alt+↑ now scrolls the transcript a line, and this command never runs. |
+| `which-key.scroll.down` | `ctrl+alt+down,ctrl+alt+n` | **none** | `ESC 0x0E`; Ctrl+Alt+↓ as above. |
+| `which-key.page.up/down`, `.home`, `.end` | `ctrl+alt+pageup` etc. | unchanged | `ESC [` sequences, and no other default uses them. |
 
 No other default has Ctrl+Alt. Outside the keymap, `app.rs`, `replies.rs`,
 `login_view.rs` and `form.rs` match Ctrl or Alt only to stop a modified key
@@ -129,12 +129,13 @@ several. Today it works, when the key is typed slowly enough. After this:
   End, Delete, Insert, F-keys) are fine.
 - **Ignored, with a warning** among the other keybinds warnings (shown
   once at start): `keybinds: session.half.page.up: ctrl+alt+u is ignored:
-  terminals send it as esc, then ctrl+u (D107); its key is now alt+pgup`.
+  terminals send it as esc, then ctrl+u (D107); bind another key`.
   The ending names what the command has now: "pgup still does it" for a
-  removed key, "its key is now X" for a moved one, "bind another key" for
-  a command with no default key.
-- **The command's other alternatives stay.** If none is left, it keeps its
-  default keys, as a binding that doesn't parse does today.
+  removed key, "its key is now ctrl+alt+↑" for a moved one, "bind another
+  key" for a command with no default key.
+- **The command's other alternatives stay.** If none is left, it falls
+  back to its default keys (decided 2026-12-05), as a binding that
+  doesn't parse does today; for the half-page commands that's none.
 - **Only for commands Telchar runs** (those in `scope::ALL`), as conflicts
   are: a shared OpenCode config naming `which-key.toggle` loads quietly.
 - **The same check in `telchar debug config`,** if it lists keybinds
@@ -149,8 +150,11 @@ entries and the comment above them.
 Docs:
 
 - `docs/interactive-ui.md`, "Everything else": **pgup/pgdn** scroll a
-  page; **alt+pgup/pgdn** half a page; **end**, **ctrl+end** follow the
-  bottom again; line scrolling is unbound (`session.line.up/down`).
+  page; **ctrl+alt+↑/↓** a line, with a note that some Linux desktops
+  take it for switching workspaces and that `session.line.up/down` can be
+  rebound; **end**, **ctrl+end** follow the bottom again. Half-page
+  scrolling (`session.half.page.up/down`) joins the commands named below
+  the table as having no key by default.
 - `docs/interactive-ui.md`, "Key bindings": a sentence that Ctrl+Alt with
   a letter or symbol can't be bound (terminals send it as Esc then the
   Ctrl key), while Ctrl+Alt with arrows, PgUp/PgDn, Home and End can.
@@ -182,8 +186,10 @@ went, the ones that moved, and the warning for a configured one.
 - **Defaults:** no default of a command Telchar runs has a Ctrl+Alt
   character key (a test over `scope::ALL`); the new keys run their
   commands; the new defaults add no conflict in any scope.
-- **Config:** `ctrl+alt+u` alone warns with the new key and leaves the
-  default; with `pgup` beside it, only `pgup` stays; a key object with
+- **Config:** `session.line.up: ctrl+alt+y` alone warns naming
+  ctrl+alt+↑ and falls back to it; `session.half.page.up: ctrl+alt+u`
+  alone warns "bind another key" and leaves it unbound;
+  `session.page.up: pgup,ctrl+alt+b` keeps only `pgup`; a key object with
   `meta` warns the same; `ctrl+alt+up` and `ctrl+alt+pageup` don't warn;
   `which-key.toggle: ctrl+alt+k` doesn't warn; the existing tests that
   bind `ctrl+alt+v`, `ctrl+alt+g` and `ctrl+alt+t` move to keys that work.
@@ -192,13 +198,19 @@ went, the ones that moved, and the warning for a configured one.
   nothing is lost or reordered, and every Esc + control byte comes out as
   two keys.
 
-## Open questions
+## Decided (2026-12-05)
 
-- **Line scrolling:** unbound (recommended), or `ctrl+alt+↑/↓` (sent
-  distinctly, but some Linux desktops switch workspaces with it), or
-  `alt+shift+pgup/pgdn`.
-- **Half-page scrolling:** `alt+pgup/pgdn` (recommended), or unbound too.
-- **The which-key keys:** set as above, or leave OpenCode's untouched
-  since Telchar never runs those commands.
-- **Release:** the config change (a key that worked now ignored) should
-  land before 1.0 is tagged; after, D104's promise makes it a 2.0 change.
+The maintainer's answers to the questions this design first raised:
+
+- **Line scrolling:** Ctrl+Alt+↑/↓, sent distinctly; the docs note the
+  Linux workspace-switch caveat.
+- **Half-page scrolling:** unbound by default; PgUp/PgDn and the wheel
+  cover it, and a user can bind it.
+- **The which-key keys:** the Ctrl+Alt letter and punctuation keys go, and
+  so do the scroll commands' Ctrl+Alt+↑/↓, so they don't clash with line
+  scrolling (those commands never run in Telchar). The Page/Home/End keys
+  stay, as they clash with nothing.
+- **Release:** this lands before 1.0 is tagged, and 1.0 is cut from main
+  whenever the maintainer is ready, so there's no 2.0 concern under D104.
+- **A configured key with nothing left:** the command falls back to its
+  default.
