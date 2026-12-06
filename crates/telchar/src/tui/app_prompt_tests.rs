@@ -352,3 +352,57 @@ fn many_concurrent_asks_are_each_answered_by_the_person() {
     }
     assert!(a.modal.is_none() && a.held.is_empty());
 }
+
+// A prompt held behind a dialog that closed outside a key (a picker whose
+// background read failed) shows as soon as another prompt comes, not at
+// the next key; the newcomer waits behind it.
+#[test]
+fn held_prompts_show_at_once_when_nothing_is_open() {
+    let mut a = App::new();
+    let (qtx, mut qrx) = oneshot::channel();
+    let (ptx, mut prx) = oneshot::channel();
+    a.modal = Some(Modal::Help(0));
+    a.on_event(Ev::Question(question("Q?"), qtx));
+    assert!(matches!(a.modal, Some(Modal::Help(_))));
+    // Closed by the runner, not by a key: nothing unholds it yet.
+    a.modal = None;
+    a.on_event(Ev::Permission(fetch("https://a"), ptx));
+    assert!(
+        matches!(a.modal, Some(Modal::Question { .. })),
+        "the held question shows at once"
+    );
+    assert!(a.permission_held());
+    a.on_key(key(KeyCode::Char('1')));
+    assert_eq!(qrx.try_recv().unwrap(), Some(vec![vec!["Yes".to_string()]]));
+    a.on_key(key(KeyCode::Char('y')));
+    assert_eq!(prx.try_recv().unwrap(), Reply::Once);
+}
+
+// The diff viewer's source chooser opens over a waiting prompt without
+// refusing it (a dropped prompt is a deny + interrupt to Claude Code);
+// the prompt shows again once the chooser closes.
+#[test]
+fn the_diff_source_chooser_keeps_a_waiting_prompt() {
+    let mut a = App::new();
+    let d = tempfile::tempdir().unwrap();
+    a.toggle_diff(d.path().to_path_buf());
+    let (tx, mut rx) = oneshot::channel();
+    a.on_event(Ev::Permission(fetch("https://a"), tx));
+    a.open_diff_source();
+    assert!(matches!(a.modal, Some(Modal::Picker(_))));
+    assert!(rx.try_recv().is_err(), "not refused");
+    assert!(!tx_closed_held(&a), "still waited for");
+    a.on_key(key(KeyCode::Esc));
+    assert!(matches!(a.modal, Some(Modal::Permission { .. })));
+    // A focused viewer keeps its keys beside a prompt: close it to answer.
+    a.diff = None;
+    a.on_key(key(KeyCode::Char('y')));
+    assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+}
+
+fn tx_closed_held(a: &App) -> bool {
+    a.held.iter().all(|m| match m {
+        Modal::Permission { reply: Some(r), .. } => r.is_closed(),
+        _ => true,
+    })
+}

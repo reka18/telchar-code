@@ -902,12 +902,14 @@ impl Questioner for Person {
     }
 }
 
-/// The session in which Claude's subagents were "stopped by user": a
-/// background subagent's WebFetch asked while the main turn's
-/// AskUserQuestion came, and a subagent's two WebFetch calls asked at
-/// once. Every request open at the same time is answered with what the
-/// person said; none is refused, and none interrupts Claude Code (which
-/// would stop the subagent and report it stopped by the user).
+/// Concurrent `can_use_tool` requests, as in the session whose subagents
+/// were "stopped by user" (a background subagent's WebFetch beside the
+/// main turn's AskUserQuestion, and a subagent's two WebFetch calls at
+/// once): the provider and registry keep every request open at the same
+/// time and answer each with what the person said, without an interrupt.
+/// This pins that layer's behaviour; the bug itself was in the terminal,
+/// and its regression tests are in `crates/telchar/src/tui/
+/// app_prompt_tests.rs`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prompts_asked_at_once_are_each_answered_and_none_interrupts() {
     let _serial = serial();

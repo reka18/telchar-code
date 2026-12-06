@@ -1085,6 +1085,10 @@ impl App {
     fn prompt(&mut self, m: Modal) {
         if self.prompting() || !self.held.is_empty() {
             self.held.push(m);
+            // Held ones may wait with nothing open, when a dialog closed
+            // outside a key (a picker whose background read failed): the
+            // first shows now, not at the next key.
+            self.unhold();
             return;
         }
         match self.modal {
@@ -3458,7 +3462,8 @@ impl App {
         });
         let mut p = Picker::new(Pick::DiffSource, "Diff source", items);
         p.filterable = false;
-        self.modal = Some(Modal::Picker(p));
+        // Over a waiting prompt, which shows again once the picker closes.
+        self.cover(Modal::Picker(p));
     }
 
     /// A choice in one of the viewer's pickers.
