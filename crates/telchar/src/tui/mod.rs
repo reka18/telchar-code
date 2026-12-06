@@ -34,6 +34,7 @@ pub(crate) mod dirs;
 mod editor;
 pub(crate) mod effort;
 mod leave;
+mod quit;
 mod select;
 mod shared_host;
 mod tailbus_host;
@@ -290,6 +291,10 @@ struct Runner {
     remote_pending: Option<(String, String)>,
     /// What the phones are told stopped the next interrupted turn.
     stop_reason: &'static str,
+    /// A session whose Claude Code still runs this agent because a
+    /// device's switch away from it waits for its background agents (D109,
+    /// Q6): switching back to it needs no restart.
+    held_agent: Option<(String, String)>,
 }
 
 /// How long an interrupt waits for the turn's task to stop. A tool parked
@@ -1097,8 +1102,19 @@ impl Runner {
     /// Switch to agent `id`. On Claude Code its system prompt needs a new
     /// process: with background agents running, it asks first (D109, Q6).
     fn set_agent(&mut self, id: &str) -> Result<()> {
-        if id != self.current_agent() && self.ask_restart(agents_host::Restart::Agent(id.into())) {
-            return Ok(());
+        let held = self
+            .held_agent
+            .as_ref()
+            .filter(|(s, _)| *s == self.session_id)
+            .map(|(_, a)| a.as_str());
+        match agents_host::switch(&self.current_agent(), id, held, self.app.agents.len()) {
+            agents_host::Switch::Ask => {
+                if self.ask_restart(agents_host::Restart::Agent(id.into())) {
+                    return Ok(());
+                }
+            }
+            agents_host::Switch::Back => self.held_agent = None,
+            agents_host::Switch::Apply => {}
         }
         self.apply_agent(id)
     }
@@ -2464,6 +2480,10 @@ impl Runner {
                         self.toggle_favorite(&id);
                         Ok(())
                     }
+                    Some(Action::QuitArmed) => {
+                        self.quit_armed();
+                        Ok(())
+                    }
                     Some(Action::Quit) | None => Ok(()),
                 };
                 if let Err(e) = result {
@@ -3186,6 +3206,7 @@ async fn run_in(
         from_device: None,
         last_turn: None,
         remote_pending: None,
+        held_agent: None,
         stop_reason: "interrupted",
         mcp,
         agent: opts.agent,
@@ -3430,7 +3451,9 @@ async fn run_in(
             let anim = r.app.animating().then_some(view::FORGE_FRAME);
             // Background agents' elapsed times and ends between turns.
             let agents = (r.agents_running() > 0).then_some(agents_host::AGENT_POLL);
-            let tick = [following.then_some(SHELL_POLL), toast, anim, agents]
+            // The quit message goes when its second runs out (D109).
+            let quit = r.app.quit_hint_left();
+            let tick = [following.then_some(SHELL_POLL), toast, anim, agents, quit]
                 .into_iter()
                 .flatten()
                 .min();

@@ -617,7 +617,7 @@ Every event has an envelope:
 | `permission` | `id`, `action`, `resources`, `title`, `save`, `origin` (who started the turn asking, as `turn_start` has it), `always: true` when a phone may answer `always` (a prompt Claude Code asks, [D108](decisions/d108.md)), and for an edit, write or patch `diff`. See [Answering prompts](#answering-prompts). |
 | `question` | `id`, `prompts`, `origin`. |
 | `prompt_resolved` | `id` (the permission's or question's), `kind`, `reply`, `by: {kind, name}`: `terminal`, `device` (with its name) or `timeout`. |
-| `notice` | `message`. A background agent's report Telchar recorded ([D109](decisions/d109.md)) also has `report`, the report as the model reads it, with its heading (`background agent "…" finished`) in `message`. |
+| `notice` | `message`. A background agent's report Telchar recorded ([D109](decisions/d109.md)) also has `report`, the report as the model reads it, with its heading (`background agent "…" finished`) in `message` (cut in a [low detail](#low-detail) stream, with `report_truncated` and `report_bytes`). |
 | `agent_started` | `id`, `description`, `agent_type`, `started` (milliseconds since the Unix epoch): one of Claude Code's [background agents](#background-agents) started. Like the two below, it can come between turns, with `turn: null`. |
 | `agent_progress` | `id`, `tokens`, `tool_uses`, `last_tool`, `summary`: at most one every 10 seconds per agent. Not in a [low detail](#low-detail) stream. |
 | `agent_ended` | `id`, `status` (`completed`, `failed`, `killed` or `stopped`), `summary`: Claude Code's, or why Telchar stopped it (`Stopped: Telchar closed the session`, `Stopped: stopped from a paired device`, `Stopped: you stopped it in the terminal`, `Stopped: Claude Code restarted for a change`). |
@@ -775,6 +775,11 @@ still applies what's above it.
   events have ([Resuming](#resuming)). Any other event of the session
   sends the held text first, so order is kept. One delta alone comes as it
   is, without `merged_from`.
+- **A background agent's report.** A `notice` whose `report` is over
+  2 KiB has it cut to its first 2 KiB, ending at a whole character, with
+  `"report_truncated": true` and `report_bytes`, its full size. The whole
+  report is in the stored history (the snapshot or `/messages`, without
+  `?detail=low`).
 - **A tool's result.** A `tool_end` whose `output` is over 40 lines or 4
   KiB has it cut to its first 20 lines and its last 20, each side at most
   2 KiB and ending at a whole character, with one line between:
@@ -1443,7 +1448,8 @@ sent. Audited as `agent_stopped`.
 
 A change of agent from `PUT /config` that needs Claude Code restarted
 (another agent's prompt) doesn't stop the agents: Claude Code goes on as
-it was, a `notice` says so, and the change applies once they end.
+it was, a `notice` says so, and the change applies at the first request
+after they end.
 
 ### Read state
 

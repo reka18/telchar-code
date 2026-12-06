@@ -198,8 +198,9 @@ printing escape codes when the mouse moves: run `reset`.
 |---|---|
 | **tab** / **shift+tab** | Next or previous primary agent (`build`, `plan`, your own). |
 | **esc** | Interrupt the running turn; when idle, clear the prompt. |
-| **ctrl+c** | Interrupt a running turn; on an empty prompt, quit; otherwise clear the prompt. |
-| **ctrl+d** on an empty prompt, **ctrl+x q** | Quit. |
+| **ctrl+c** | Interrupt a running turn; on an empty prompt, quit (pressed twice, below); otherwise clear the prompt. |
+| **ctrl+d** on an empty prompt | Quit (pressed twice, below). |
+| **ctrl+x q** | Quit, asking first when something runs, as `/exit` does. |
 | **ctrl+o** | Expand or collapse all tool output, subagent activity and [groups](#verbosity) (Telchar's). |
 | **ctrl+x ↑** | Select the latest [tool group](#tool-groups), to open or close it from the keyboard (Telchar's). |
 | **ctrl+t** | Next model [variant](configuration.md#provider-options-and-variants) (as `/variant`). |
@@ -857,7 +858,18 @@ returns at once and the agent works on after the turn
 - **The [subagent panel](#the-subagent-and-shell-panel)** lists them
   first.
 
-**Leaving asks first** while background agents run: quitting, `/upgrade`
+**The quit keys need two presses** ([D109](decisions/d109.md), the
+maintainer's decision): on an empty prompt, the first **ctrl+c** or
+**ctrl+d** only shows `Press ctrl+c again to quit` in the prompt's title,
+naming what would stop (`… it stops 2 background agents and 1 command`).
+A second press of either key within a second quits at once, with no
+question, stopping every tab's background agents (each noted "Stopped:
+Telchar closed the session") and background commands. After a second,
+or after any other key, the next press starts over. **ctrl+c** still
+clears a prompt with text and interrupts a running turn first, and
+**ctrl+d** in the subagent panel stays its stop key.
+
+**Leaving asks first** while background agents run: `/exit`, `/upgrade`
 and closing a tab say how many would stop (`Close this tab? 1 background
 agent is running in it.`, Close or Stay), and closing a tab asks about its
 background commands too. Going ahead stops each agent with Claude Code's
@@ -869,9 +881,10 @@ session: switching to an agent with another prompt (`/agent`, **Tab**), or
 moving the session to a worktree or opening it in another folder ("This
 restarts Claude Code, which stops 2 background agents. Switch anyway?",
 Switch or Stay). Going ahead stops them, noted "Stopped: Claude Code
-restarted for a change". A change made from the phone doesn't ask: Claude
-Code goes on as it was, a notice says the change applies once the agents
-end, and it does then.
+restarted for a change". Switching back to the agent Claude Code still
+runs asks nothing. A change made from the phone doesn't ask: Claude Code
+goes on as it was, a notice says the change applies once the agents end,
+and it applies at the first request after they end.
 
 ### The subagent and shell panel
 

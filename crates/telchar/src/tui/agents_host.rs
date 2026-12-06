@@ -45,6 +45,30 @@ pub(crate) enum Restart {
     },
 }
 
+/// What switching from agent `current` to `target` does in the terminal
+/// (Q6), with `held` the agent Claude Code still runs while a change
+/// waits for the session's `agents` background agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Switch {
+    /// Nothing to restart (no agents, or the same agent): switch.
+    Apply,
+    /// Back to the agent the held process runs: switch, with no restart
+    /// and nothing to ask (the held change is taken back).
+    Back,
+    /// A restart that stops the agents: ask first.
+    Ask,
+}
+
+pub(crate) fn switch(current: &str, target: &str, held: Option<&str>, agents: usize) -> Switch {
+    if held == Some(target) {
+        Switch::Back
+    } else if target == current || agents == 0 {
+        Switch::Apply
+    } else {
+        Switch::Ask
+    }
+}
+
 /// What the terminal asks before `what` restarts Claude Code with `n`
 /// background agents running (Q6).
 pub(crate) fn restart_question(n: usize, what: &Restart) -> String {
@@ -115,6 +139,23 @@ impl Runner {
             let tasks = claude_agents::tasks(&id);
             self.app.apply_tasks(&tasks, now);
         }
+        if changed {
+            self.app.resync_panel();
+        }
+        // The agents ended: a held change applies at the next request.
+        if self.app.agents.is_empty() && self.held_agent.as_ref().is_some_and(|(s, _)| *s == id) {
+            self.held_agent = None;
+        }
+    }
+
+    /// A first press of a quit key (D109): say a second one quits, and
+    /// what quitting stops in every tab.
+    pub(super) fn quit_armed(&mut self) {
+        self.app.quit_hint = Some(super::quit::hint(
+            &self.app.quit_key,
+            self.agents_running(),
+            self.commands_running(),
+        ));
     }
 
     /// Background agents running in every tab.
@@ -206,6 +247,7 @@ impl Runner {
     pub(super) fn restart_now(&mut self, what: Restart) {
         match what {
             Restart::Agent(agent) => {
+                self.held_agent = None;
                 claude_agents::allow_restart_now(&self.session_id);
                 if let Err(e) = self.apply_agent(&agent) {
                     self.app.error(format!("{e:#}"));
@@ -262,6 +304,21 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Q6 in the terminal: a switch asks only when it would restart
+    /// Claude Code under running agents; back to the agent a held process
+    /// still runs (a device's switch waiting for the agents) asks nothing.
+    #[test]
+    fn a_switch_asks_only_when_it_restarts_under_agents() {
+        assert_eq!(switch("build", "plan", None, 2), Switch::Ask);
+        assert_eq!(switch("build", "plan", None, 0), Switch::Apply);
+        assert_eq!(switch("build", "build", None, 2), Switch::Apply);
+        // A device switched build → plan while agents ran: Claude Code
+        // still runs build.
+        assert_eq!(switch("plan", "build", Some("build"), 2), Switch::Back);
+        assert_eq!(switch("plan", "explore", Some("build"), 2), Switch::Ask);
+        assert_eq!(switch("plan", "plan", Some("build"), 2), Switch::Apply);
+    }
 
     #[test]
     fn the_restart_question_counts_and_names_the_change() {

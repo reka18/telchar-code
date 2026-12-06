@@ -58,6 +58,8 @@ pub struct Task {
     pub parent: Option<String>,
     /// When its `task_started` arrived, in milliseconds since the epoch.
     pub started: u64,
+    /// When it ended, in milliseconds since the epoch; `None` while it runs.
+    pub ended: Option<u64>,
     /// Runs in the background: nothing waits on it.
     pub background: bool,
     pub running: bool,
@@ -164,6 +166,7 @@ impl Table {
                     tool_use_id: None,
                     parent: None,
                     started: now_ms(),
+                    ended: None,
                     background: false,
                     running: true,
                     status: None,
@@ -179,6 +182,7 @@ impl Table {
                 // there), with its earlier description kept if none comes.
                 row.running = true;
                 row.status = None;
+                row.ended = None;
                 if let Some(k) = text(&m["task_type"]) {
                     row.kind = k;
                 }
@@ -230,11 +234,13 @@ impl Table {
                 match patch["status"].as_str() {
                     Some(s @ ("killed" | "stopped" | "completed" | "failed")) if row.running => {
                         row.running = false;
+                        row.ended = Some(now_ms());
                         row.status = Some(s.to_string());
                         return Some(Change::Ended(id));
                     }
                     Some("running" | "pending" | "paused") if !row.running => {
                         row.running = true;
+                        row.ended = None;
                         row.status = None;
                     }
                     _ => {}
@@ -256,6 +262,9 @@ impl Table {
                 }
                 let was = row.running;
                 row.running = false;
+                if was {
+                    row.ended = Some(now_ms());
+                }
                 row.status = Some(
                     m["status"]
                         .as_str()
@@ -351,11 +360,20 @@ impl Table {
         }
     }
 
+    /// Forget why Telchar stopped `id` while it still runs: the stop
+    /// failed, so the reason noted for it was never true.
+    pub fn clear_why(&mut self, id: &str) {
+        if let Some(t) = self.rows.get_mut(id).filter(|t| t.running) {
+            t.why = None;
+        }
+    }
+
     /// The process ended: nothing it ran runs any more.
     pub fn end_all(&mut self, status: &str) -> Vec<String> {
         let mut ended = Vec::new();
         for t in self.rows.values_mut().filter(|t| t.running) {
             t.running = false;
+            t.ended = Some(now_ms());
             t.status = Some(status.to_string());
             ended.push(t.id.clone());
         }

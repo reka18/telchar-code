@@ -21,6 +21,10 @@
 //!   [`CUT_OVER_BYTES`] bytes is cut to a head and a tail ([`cut`]), in a
 //!   `tool_end` event and in a stored `tool_result`.
 //!
+//! - **A background agent's report** on a `notice` (D109) over
+//!   [`REPORT_BYTES`] is cut to its start, with `report_truncated` and
+//!   `report_bytes`; the stored history has it whole.
+//!
 //! Nothing a person decides on is trimmed: a permission request, its diff
 //! and a question pass as they are (L18).
 
@@ -39,6 +43,8 @@ pub const CUT_OVER_BYTES: usize = 4 * 1024;
 pub const CUT_LINES: usize = 20;
 /// The most bytes kept from each end.
 pub const CUT_SIDE: usize = 2 * 1024;
+/// The most of a recorded report's text a low `notice` carries (D109).
+pub const REPORT_BYTES: usize = 2 * 1024;
 /// How long a block's text is held to send as one event.
 pub const TEXT_WINDOW: Duration = Duration::from_millis(500);
 /// The most text one merged event carries: far under an event's limit
@@ -273,6 +279,23 @@ impl Filter {
                         self.thinking.remove(&agent);
                     }
                     "done" | "turn_start" => self.thinking.retain(|(s, _)| *s != session),
+                    "notice" => {
+                        let long = ev["report"]
+                            .as_str()
+                            .filter(|r| r.len() > REPORT_BYTES)
+                            .map(|r| {
+                                let mut end = REPORT_BYTES;
+                                while !r.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                (r[..end].to_string(), r.len())
+                            });
+                        if let Some((short, full)) = long {
+                            ev["report"] = json!(short);
+                            ev["report_truncated"] = json!(true);
+                            ev["report_bytes"] = json!(full);
+                        }
+                    }
                     "tool_end" => {
                         let short = ev["output"].as_str().and_then(|o| Some((cut(o)?, o.len())));
                         if let Some((short, full)) = short {

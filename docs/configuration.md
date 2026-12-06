@@ -1547,8 +1547,11 @@ With Claude Code's own tools (`"tools": "claude"`, the default):
   background shells or monitors. You see them on the `Agent` call's card,
   in the status line, the tab strip and the subagent panel, where
   **ctrl+d** stops one ([the terminal UI](interactive-ui.md#claude-codes-background-agents)),
-  on the phone, and in `telchar session list`. Quitting, `/upgrade` and
-  closing a tab ask first while agents run; going ahead (or closing the
+  on the phone, and in `telchar session list`. `/exit`, `/upgrade` and
+  closing a tab ask first while agents run, and the quit keys (**ctrl+c**,
+  **ctrl+d** on an empty prompt) need a second press within a second,
+  the first saying what would stop ([the terminal UI](interactive-ui.md#claude-codes-background-agents));
+  going ahead (or closing the
   session elsewhere: `telchar run` ending, an editor or `serve` letting
   it go) stops its agents with Claude Code's own stop, each noted
   "Stopped: Telchar closed the session"; the process then stops after the
@@ -1559,7 +1562,8 @@ With Claude Code's own tools (`"tools": "claude"`, the default):
   Claude Code, which would stop them. The terminal UI asks first ("This
   restarts Claude Code, which stops 2 background agents. Switch
   anyway?"); going ahead stops them, noted "Stopped: Claude Code
-  restarted for a change". Anywhere else (a phone, `serve`, a headless
+  restarted for a change"; switching back to the agent Claude Code still
+  runs asks nothing. Anywhere else (a phone, `serve`, a headless
   agent) Claude Code goes on as it was, with a notice saying the change
   applies once the agents end, and the change applies at the first
   request after that.

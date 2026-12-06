@@ -158,3 +158,30 @@ fn the_new_telchar_starts_on_the_same_session() {
     assert!(resume_args(None, false, false).is_empty());
     assert!(resume_args(Some(""), false, false).is_empty());
 }
+
+/// Closing a tab asks only when background commands or agents would stop
+/// (the maintainer confirmed it, 2026-12-06), and then names a running
+/// turn too; a turn alone closes as before.
+#[test]
+fn closing_a_tab_asks_only_for_commands_or_agents() {
+    assert_eq!(close_tab_question(0, 0, 0), None);
+    assert_eq!(close_tab_question(1, 0, 0), None, "a turn alone");
+    assert_eq!(
+        close_tab_question(0, 0, 1).as_deref(),
+        Some("Close this tab? 1 background agent is running in it.")
+    );
+    let q = close_tab_question(1, 2, 1).unwrap();
+    assert!(
+        q.to_lowercase().contains("a turn")
+            && q.contains("2 background commands")
+            && q.contains("1 background agent"),
+        "{q}"
+    );
+    for t in 0..2 {
+        for c in 0..3 {
+            for a in 0..3 {
+                assert_eq!(close_tab_question(t, c, a).is_some(), c + a > 0);
+            }
+        }
+    }
+}

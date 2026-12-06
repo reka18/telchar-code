@@ -959,3 +959,49 @@ fn detail_is_low_or_left_out() {
         );
     }
 }
+
+/// D109: a recorded report's text on a `notice` is cut to its first
+/// `REPORT_BYTES` at a whole character, flagged with its full size; a
+/// short one, a plain notice and `agent_started`/`agent_ended` pass as
+/// they are; `agent_progress` is left out.
+#[test]
+fn a_long_report_is_cut_and_agent_progress_left_out() {
+    let mut f = Filter::default();
+    let now = Instant::now();
+    let long = "é".repeat(REPORT_BYTES); // 2 bytes each
+    let out = f.push(
+        a(1, json!({"type": "notice", "message": "h", "report": long})),
+        now,
+    );
+    assert_eq!(out.len(), 1);
+    let r = out[0]["report"].as_str().unwrap();
+    assert!(
+        r.len() <= REPORT_BYTES && long.starts_with(r),
+        "{}",
+        r.len()
+    );
+    assert_eq!(out[0]["report_truncated"], true);
+    assert_eq!(out[0]["report_bytes"], long.len());
+    assert_eq!(out[0]["message"], "h");
+    let short = json!({"type": "notice", "message": "h", "report": "done"});
+    assert_eq!(f.push(a(2, short.clone()), now)[0]["report"], "done");
+    assert!(f.push(a(3, short), now)[0]
+        .get("report_truncated")
+        .is_none());
+    let plain = f.push(a(4, json!({"type": "notice", "message": "x"})), now);
+    assert!(plain[0].get("report").is_none());
+    for t in ["agent_started", "agent_ended"] {
+        assert_eq!(f.push(a(5, json!({"type": t, "id": "a1"})), now).len(), 1);
+    }
+    assert_eq!(
+        f.push(a(6, json!({"type": "agent_progress", "id": "a1"})), now),
+        none()
+    );
+    // Exactly the limit is sent whole.
+    let edge = "x".repeat(REPORT_BYTES);
+    let out = f.push(
+        a(7, json!({"type": "notice", "message": "h", "report": edge})),
+        now,
+    );
+    assert!(out[0].get("report_truncated").is_none());
+}

@@ -57,6 +57,38 @@ pub struct Panel {
     /// The background agent whose progress is shown (Enter on its row,
     /// D109), by task id.
     pub detail: Option<String>,
+    /// The selected Subagents row by identity ([`row_ids`]), since its
+    /// lists refresh under the selection: a key acts on this row or on
+    /// none, never on whichever row now has its index.
+    pub sel_id: Option<String>,
+}
+
+/// The Subagents tab's rows by identity, in order: each background agent
+/// (`bg:<task id>`), then each subagent (`sub:<session id>`).
+pub fn row_ids(bg: &[Task], rows: &[(&Subagent, String)]) -> Vec<String> {
+    bg.iter()
+        .map(|t| format!("bg:{}", t.id))
+        .chain(rows.iter().map(|(s, _)| format!("sub:{}", s.id)))
+        .collect()
+}
+
+/// Find the selected row in `ids` again: `true` when it's still there
+/// (`sel` follows it), `false` when it went (`sel` moves to the row now
+/// in its place, or the last, and keys acting on a row do nothing this
+/// time). With no row chosen yet, `sel`'s row is taken.
+pub fn resync(sel: &mut usize, sel_id: &mut Option<String>, ids: &[String]) -> bool {
+    if let Some(id) = sel_id.as_ref() {
+        if let Some(i) = ids.iter().position(|x| x == id) {
+            *sel = i;
+            return true;
+        }
+        *sel = (*sel).min(ids.len().saturating_sub(1));
+        *sel_id = ids.get(*sel).cloned();
+        return false;
+    }
+    *sel = (*sel).min(ids.len().saturating_sub(1));
+    *sel_id = ids.get(*sel).cloned();
+    true
 }
 
 /// Claude Code's background agents as the Subagents tab lists them: before

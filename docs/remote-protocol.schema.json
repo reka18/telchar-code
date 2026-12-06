@@ -1761,8 +1761,17 @@
               "type": "string"
             },
             "report": {
-              "description": "On a background agent's report Telchar recorded (D109): the report as the model reads it; message is then its heading. Absent on other notices.",
+              "description": "On a background agent's report Telchar recorded (D109): the report as the model reads it; message is then its heading. Absent on other notices. In a low detail stream one over 2048 bytes is cut to its start, with report_truncated and report_bytes; the stored history has it whole.",
               "type": "string"
+            },
+            "report_truncated": {
+              "description": "Only in a low detail stream: report was cut.",
+              "type": "boolean"
+            },
+            "report_bytes": {
+              "description": "With report_truncated: the report's full size in bytes.",
+              "type": "integer",
+              "minimum": 0
             }
           }
         },

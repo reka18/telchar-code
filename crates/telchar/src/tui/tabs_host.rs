@@ -715,13 +715,10 @@ impl Runner {
         let turn = usize::from(self.app.busy || self.stopping);
         let commands = self.jobs.running_jobs().len();
         let agents = self.app.agents.len();
-        let what = (commands + agents > 0)
-            .then(|| super::leave::in_tab(turn, commands, agents))
-            .flatten();
-        if let Some(what) = what {
+        if let Some(question) = super::leave::close_tab_question(turn, commands, agents) {
             let prompts = super::agents_host::yes_no(
                 "Close tab",
-                format!("Close this tab? {what}"),
+                question,
                 "Close",
                 "Stop them and close it",
             );

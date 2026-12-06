@@ -246,6 +246,11 @@ async fn the_agents_routes_list_and_stop_only_this_sessions_agents() {
         8,
         "each stop asked for on a granted session is audited, refused or not (6 + 2)"
     );
+    assert!(
+        log.iter()
+            .any(|x| x.action == "agent_stopped" && x.detail.as_deref() == Some("a1")),
+        "with the agent's id"
+    );
     // A device with no grant on the session: 404 for the list and stop.
     let (_q, elsewhere) = w.phone(&["ses_other"]).await;
     assert_eq!(

@@ -340,11 +340,34 @@ impl Runner {
         let Some((agent, model)) = self.remote_pending.take() else {
             return;
         };
+        let before = self.current_agent();
         let (pa, pm) = (self.agent.replace(agent), self.model.replace(model));
         if let Err(e) = self.reload() {
             self.agent = pa;
             self.model = pm;
             self.app.error(format!("{e:#}"));
+            return;
+        }
+        // Back to the agent the held process runs: nothing waits now.
+        let now = self.current_agent();
+        if self
+            .held_agent
+            .as_ref()
+            .is_some_and(|(s, a)| *s == self.session_id && *a == now)
+        {
+            self.held_agent = None;
+            return;
+        }
+        // Another agent while background agents run waits for them (D109,
+        // Q6): Claude Code still runs `before` meanwhile.
+        if now != before
+            && !self.app.agents.is_empty()
+            && !self
+                .held_agent
+                .as_ref()
+                .is_some_and(|(s, _)| *s == self.session_id)
+        {
+            self.held_agent = Some((self.session_id.clone(), before));
         }
     }
 }

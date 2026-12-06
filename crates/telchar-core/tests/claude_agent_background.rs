@@ -1838,6 +1838,54 @@ async fn running_agents_are_recorded_for_session_list() {
     check(&t.fake);
 }
 
+// Letting the session go clears its rows while the agent still runs, and
+// nothing the recorder was writing puts them back: churn many recorders
+// whose writes race their drop, and every one ends cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn letting_go_clears_rows_and_no_write_puts_them_back() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let db = Arc::new(telchar_core::store::Store::open(&t.dir.path().join("t.db")).unwrap());
+    let rows = |db: &telchar_core::store::Store| telchar_core::claude_agents::recorded(db);
+    let _run = t.launch("bg-s3-race").await;
+    let rec = telchar_core::claude_agents::Recorder::start_in(
+        "bg-s3-race",
+        db.clone(),
+        t.registry.clone(),
+    )
+    .unwrap();
+    until("the agent is recorded", || rows(&db).len() == 1).await;
+    drop(rec);
+    until("cleared on letting go", || rows(&db).is_empty()).await;
+    // Bounded stress: 50 recorders dropped as soon as (or before) their
+    // first write starts.
+    for i in 0..50u64 {
+        let rec = telchar_core::claude_agents::Recorder::start_in(
+            "bg-s3-race",
+            db.clone(),
+            t.registry.clone(),
+        )
+        .unwrap();
+        if i % 2 == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(rec);
+    }
+    until("cleared after the churn", || rows(&db).is_empty()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(rows(&db).is_empty(), "no late write restored a row");
+    t.close().await;
+    check(&t.fake);
+}
+
 /// A device's view of the test registry.
 struct Source(Registry);
 
@@ -1928,6 +1976,114 @@ async fn the_phone_lists_and_stops_agents_from_the_registry() {
         .await
         .unwrap();
     assert_eq!(again, json!({"stopped": false}));
+    t.close().await;
+    check(&t.fake);
+}
+
+/// `followup()`, its reply and one more prompt.
+fn followup_again(prompt: &str) -> Vec<Message> {
+    let mut m = followup();
+    m.push(Message {
+        role: Role::Assistant,
+        parts: vec![Part::text("COPPER-OTTER")],
+    });
+    m.push(Message::user(prompt));
+    m
+}
+
+// Q6, elsewhere than the terminal: the held change applies at the first
+// request after the agents end, with a new process (the old one stopped).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_change_applies_at_the_first_request_after_the_agents_end() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+            guarded_startup(),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-s3-q6c").await;
+    let held = t.request_sys("bg-s3-q6c", followup(), "You are the plan agent.");
+    let parts = within("held", collect(agent::stream_with(&t.registry, held))).await;
+    assert_eq!(error(&parts), None);
+    assert_eq!(t.fake.runs().len(), 1, "held while the agent runs");
+    assert!(t.registry.take_deferred("bg-s3-q6c").is_some());
+    run.push_all(&part_replies(REC, "end")).await;
+    until("the agent ended", || {
+        t.registry.agents("bg-s3-q6c").is_empty()
+    })
+    .await;
+    let next = t.request_sys(
+        "bg-s3-q6c",
+        followup_again("Anything else?"),
+        "You are the plan agent.",
+    );
+    let parts = within("applied", collect(agent::stream_with(&t.registry, next))).await;
+    assert_eq!(error(&parts), None);
+    assert_eq!(t.fake.runs().len(), 2, "the change took a new process");
+    within("the old one stopped", run.closed.wait()).await;
+    assert_eq!(t.registry.take_deferred("bg-s3-q6c"), None, "nothing stale");
+    t.close().await;
+    check(&t.fake);
+}
+
+// Q6: a held change taken back (the next request matches the process
+// again) drops its notice if not yet shown, and a later held change says
+// so again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_change_taken_back_is_said_again_next_time() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            turn_part(REC, "next"),
+            turn_part(REC, "next"),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-s3-q6d").await;
+    let plan = "You are the plan agent.";
+    let r = t.request_sys("bg-s3-q6d", followup(), plan);
+    assert_eq!(
+        error(&within("held", collect(agent::stream_with(&t.registry, r))).await),
+        None
+    );
+    // Taken back before the notice was shown: dropped.
+    let r = t.request("bg-s3-q6d", followup_again("Back to building."));
+    assert_eq!(
+        error(&within("back", collect(agent::stream_with(&t.registry, r))).await),
+        None
+    );
+    assert_eq!(t.registry.take_deferred("bg-s3-q6d"), None, "dropped");
+    // Held again: said again.
+    let mut m = followup_again("Back to building.");
+    m.push(Message {
+        role: Role::Assistant,
+        parts: vec![Part::text("COPPER-OTTER")],
+    });
+    m.push(Message::user("Plan it after all."));
+    let r = t.request_sys("bg-s3-q6d", m, plan);
+    assert_eq!(
+        error(&within("again", collect(agent::stream_with(&t.registry, r))).await),
+        None
+    );
+    assert!(
+        t.registry.take_deferred("bg-s3-q6d").is_some(),
+        "said again"
+    );
+    assert_eq!(t.fake.runs().len(), 1, "one process throughout");
+    assert!(run.requests("stop_task").is_empty());
     t.close().await;
     check(&t.fake);
 }

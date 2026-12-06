@@ -76,6 +76,19 @@ pub(super) fn in_tab(turn: usize, commands: usize, agents: usize) -> Option<Stri
     ))
 }
 
+/// What closing a tab asks (D109, Q3, as the maintainer confirmed): only
+/// when background commands or agents would stop, naming a running turn
+/// too; a turn alone closes without asking, as before.
+pub(super) fn close_tab_question(turn: usize, commands: usize, agents: usize) -> Option<String> {
+    if commands + agents == 0 {
+        return None;
+    }
+    Some(format!(
+        "Close this tab? {}",
+        in_tab(turn, commands, agents)?
+    ))
+}
+
 /// `a`, `a and b`, `a, b and c`, capitalized.
 fn joined(parts: Vec<String>) -> Option<String> {
     let s = match parts.as_slice() {
@@ -152,7 +165,7 @@ pub(crate) enum Leave {
 
 impl Runner {
     /// Background commands running in every tab.
-    fn commands_running(&self) -> usize {
+    pub(super) fn commands_running(&self) -> usize {
         self.jobs.running_jobs().len() + self.tab_jobs_running()
     }
 

@@ -2232,6 +2232,13 @@ fn input_hint(app: &App, p: &theme::Palette) -> Line<'static> {
             fg(p.muted),
         ));
     }
+    // A first press of a quit key, while a second one would quit (D109).
+    if let Some(h) = app.quit_hint_shown() {
+        return Line::from(Span::styled(
+            format!(" {} ", display_safe(h)),
+            fg(p.warning),
+        ));
+    }
     if app.busy {
         let elapsed = app.busy_since.map(|t| t.elapsed()).unwrap_or_default();
         let key = k.hint("session.interrupt");

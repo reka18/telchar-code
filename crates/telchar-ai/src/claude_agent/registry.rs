@@ -1617,8 +1617,8 @@ impl Registry {
 
     /// The last front end holding `session_id` let it go (D109): stop its
     /// background agents and workflows with `stop_task`, each noted as
-    /// [`CLOSED_SESSION`]. The process then idles out as usual. (Stage 3
-    /// asks first, Q3.)
+    /// [`CLOSED_SESSION`]. The process then idles out as usual. (The
+    /// terminal UI asks first, Q3.)
     pub async fn session_closed(&self, session_id: &str) {
         self.stop_agents(session_id, CLOSED_SESSION).await;
     }
@@ -1635,6 +1635,9 @@ impl Registry {
             s.board().set_why(&t.id, why);
             if s.stop_task(&t.id).await.is_ok() {
                 n += 1;
+            } else {
+                // Not stopped: the reason isn't true (unless it ended).
+                s.board().clear_why(&t.id);
             }
         }
         n
@@ -1686,7 +1689,11 @@ impl Registry {
             {
                 Ok(AgentStop::Ended)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                // Still running: it wasn't stopped, so not for `why`.
+                s.board().clear_why(task_id);
+                Err(e)
+            }
         }
     }
 
@@ -1880,8 +1887,15 @@ impl Registry {
                             .insert(id.clone(), deferred_notice(agents));
                     }
                 }
-            } else if changed {
-                entry.deferred_said.store(false, Ordering::SeqCst);
+            } else {
+                // Applied, or taken back (the request matches the process
+                // again): a later held change says so again, and a notice
+                // not yet shown for this one is dropped.
+                if entry.deferred_said.swap(false, Ordering::SeqCst) {
+                    if let Some(id) = &request.session_id {
+                        self.0.deferred.lock().unwrap().remove(id);
+                    }
+                }
             }
             if p.session.ended() || (changed && !parked && !held) {
                 stop(st).await;

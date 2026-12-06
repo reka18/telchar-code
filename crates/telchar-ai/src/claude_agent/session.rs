@@ -269,6 +269,12 @@ impl Board {
         self.bump();
     }
 
+    /// [`Table::clear_why`].
+    pub fn clear_why(&self, id: &str) {
+        self.tasks.lock().unwrap().clear_why(id);
+        self.bump();
+    }
+
     /// Something keeps the process busy without Telchar's turn: a running
     /// background agent or workflow, or a turn Claude Code started itself.
     pub fn busy(&self) -> bool {

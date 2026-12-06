@@ -176,7 +176,8 @@ place. On the events stream, the `notice` for a recorded report carries
 the heading in `message` and the report itself in `report`. A change
 that needs a new Claude Code process (another agent's prompt, say) while
 background agents run doesn't stop them: Claude Code goes on as it was,
-a `notice` says the change applies once they end, and it does.
+a `notice` says the change applies once they end, and it applies at the
+first request after they end.
 
 A message posted before the command finishes runs as usual and reports the
 command itself, so the session is not resumed for it again. While a resumed

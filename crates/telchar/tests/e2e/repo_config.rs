@@ -453,7 +453,7 @@ async fn the_ui_ignores_the_repositorys_config_and_asks_nothing() {
     })
     .await;
     assert_eq!(seen, Ok(true), "not answered:\n{screen}");
-    stdin.write_all(b"\x04").await.unwrap();
+    stdin.write_all(b"\x04\x04").await.unwrap();
     stdin.flush().await.unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(20), child.wait()).await;
     check(&e, &m, &r, &screen);

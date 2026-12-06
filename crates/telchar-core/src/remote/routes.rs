@@ -464,7 +464,13 @@ fn control_request(method: &str, rest: &[&str], body: &[u8]) -> Result<Option<Dr
             Drive::Do(Command::CancelJob(jid.to_string()), "job_cancelled", None)
         }
         ("POST", ["agents", aid, "stop"]) => {
-            Drive::Do(Command::StopAgent(aid.to_string()), "agent_stopped", None)
+            // The agent's id as the detail, bounded (it's the device's).
+            let detail: String = aid.chars().filter(|c| !c.is_control()).take(64).collect();
+            Drive::Do(
+                Command::StopAgent(aid.to_string()),
+                "agent_stopped",
+                Some(detail),
+            )
         }
         ("POST", ["permissions", pid]) => {
             let o = o()?;

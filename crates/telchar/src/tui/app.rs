@@ -410,6 +410,8 @@ pub enum Action {
     /// Move the running turn's foreground commands to the background.
     Background,
     Quit,
+    /// A first press of a quit key (D109): show what a second one does.
+    QuitArmed,
     Picked(Pick, String),
     /// Switch to the next (+1) or previous (-1) primary agent.
     CycleAgent(i32),
@@ -525,6 +527,12 @@ pub struct App {
     /// Whether adjacent reads and searches are one row.
     pub grouping: super::group::Grouping,
     pub quit: bool,
+    /// The quit keys' double press (D109): the clock it's timed on, when
+    /// the first press came, the key pressed, and the message it shows.
+    pub clock: super::quit::Clock,
+    pub quit_gate: super::quit::Gate,
+    pub quit_key: String,
+    pub quit_hint: Option<String>,
     /// Slash commands offered by autocomplete.
     pub commands: Vec<complete::Item>,
     /// Project files offered for `@` mentions.
@@ -2352,9 +2360,21 @@ impl App {
             "session.background" if self.busy || via_leader => {
                 return Some(Some(Action::Background))
             }
-            "app.exit" if empty || via_leader => {
-                self.quit = true;
-                return Some(Some(Action::Quit));
+            // The leader's quit and the palette's ask as `/exit` does.
+            "app.exit" if via_leader => {
+                return Some(Some(Action::Slash {
+                    name: "exit".into(),
+                    args: String::new(),
+                }))
+            }
+            // Twice within a second quits at once (D109); once only says so.
+            "app.exit" if empty => {
+                if self.quit_gate.press(self.clock.now()) {
+                    self.quit = true;
+                    self.quit_hint = None;
+                    return Some(Some(Action::Quit));
+                }
+                return Some(Some(Action::QuitArmed));
             }
             "terminal.suspend" => return Some(Some(Action::Run("terminal.suspend"))),
             "mcp.list" => return Some(Some(Action::Run("mcp.list"))),
@@ -2572,6 +2592,17 @@ impl App {
     }
 
     fn key(&mut self, k: KeyEvent) -> Option<Action> {
+        self.quit_key = super::quit::key_name(&k);
+        let a = self.key_inner(k);
+        // Anything but a quit press between two starts the count over.
+        if a != Some(Action::QuitArmed) && !self.quit {
+            self.quit_gate.disarm();
+            self.quit_hint = None;
+        }
+        a
+    }
+
+    fn key_inner(&mut self, k: KeyEvent) -> Option<Action> {
         // Esc clears a transcript selection first (D95); any other key
         // clears it and goes on.
         if self.select.take().is_some() && k.code == KeyCode::Esc {
@@ -2910,8 +2941,12 @@ impl App {
             }) else {
                 continue;
             };
+            // When it really ended (kept across a rebuild of the
+            // transcript); the time it was first seen ended only for a row
+            // that doesn't say.
             let ended = match &t.bg {
                 _ if task.running => None,
+                _ if task.ended.is_some() => task.ended,
                 Some(BgCard {
                     ended: Some(at), ..
                 }) => Some(*at),
@@ -2927,6 +2962,46 @@ impl App {
                 started: task.started,
                 ended,
             });
+        }
+    }
+
+    /// The quit message, while its first press still counts (D109).
+    pub fn quit_hint_shown(&self) -> Option<&str> {
+        self.quit_gate
+            .armed_at(self.clock.now())
+            .then_some(self.quit_hint.as_deref())
+            .flatten()
+    }
+
+    /// How long until the quit message goes, while it shows.
+    pub fn quit_hint_left(&self) -> Option<std::time::Duration> {
+        self.quit_hint.as_ref()?;
+        self.quit_gate
+            .left(self.clock.now())
+            .map(std::time::Duration::from_millis)
+    }
+
+    /// Keep the panel's selection on its row when the lists under it
+    /// changed (D109): the row highlighted is the one keys act on.
+    pub fn resync_panel(&mut self) {
+        let subs = self.subagents();
+        let Some(Modal::Panel(p)) = self.modal.as_mut() else {
+            return;
+        };
+        if p.tab != super::panel::Tab::Subagents {
+            return;
+        }
+        let rows = super::panel::subagent_rows(&subs, p.active);
+        let ids = super::panel::row_ids(super::panel::bg_rows(&self.agents, p.active), &rows);
+        match p.sel_id.as_ref().map(|id| ids.iter().position(|x| x == id)) {
+            Some(Some(i)) => p.sel = i,
+            // It went: the highlight stays in bounds, but the row chosen
+            // is still the one that went, so the next key acting on a row
+            // does nothing rather than act on the one now there.
+            Some(None) => p.sel = p.sel.min(ids.len().saturating_sub(1)),
+            None => {
+                super::panel::resync(&mut p.sel, &mut p.sel_id, &ids);
+            }
         }
     }
 
@@ -3016,51 +3091,65 @@ impl App {
             Tab::Subagents => {
                 let rows = subagent_rows(&subs, p.active);
                 let bg = super::panel::bg_rows(&agents, p.active);
-                let total = bg.len() + rows.len();
+                let ids = super::panel::row_ids(bg, &rows);
+                let total = ids.len();
+                // The lists refresh under the selection: act on the row
+                // chosen, found again by identity, or on none (D109).
+                let still = super::panel::resync(&mut p.sel, &mut p.sel_id, &ids);
                 if hit("composer.subagent.up") {
                     if p.sel == 0 {
                         self.modal = None;
                     } else {
                         p.sel -= 1;
+                        p.sel_id = ids.get(p.sel).cloned();
                     }
                     return None;
                 }
                 if hit("composer.subagent.down") {
                     if total > 0 {
                         p.sel = (p.sel + 1) % total;
+                        p.sel_id = ids.get(p.sel).cloned();
                     }
                     return None;
                 }
-                // Claude Code's background agents come first (D109).
-                if let Some(t) = bg.get(p.sel) {
-                    if hit("composer.subagent.select") {
-                        p.detail = Some(t.id.clone());
+                if ctrl && k.code == KeyCode::Char('a') {
+                    p.active = !p.active;
+                    p.sel = 0;
+                    p.sel_id = None;
+                    self.panel_inactive = !p.active;
+                    return None;
+                }
+                let acts = hit("composer.subagent.select") || hit("composer.subagent.interrupt");
+                if acts {
+                    if !still {
+                        // The chosen row went: nothing acts on another.
                         return None;
                     }
-                    if hit("composer.subagent.interrupt") {
+                    let select = hit("composer.subagent.select");
+                    let chosen = p.sel_id.clone().unwrap_or_default();
+                    // Claude Code's background agents come first (D109).
+                    if let Some(task) = chosen.strip_prefix("bg:") {
+                        let t = bg.iter().find(|t| t.id == task)?;
+                        if select {
+                            p.detail = Some(t.id.clone());
+                            return None;
+                        }
                         // Its own stop: the turn goes on.
                         return Some(Action::StopAgent {
                             id: t.id.clone(),
                             description: t.description.clone(),
                         });
                     }
-                }
-                let at = p.sel.checked_sub(bg.len());
-                if hit("composer.subagent.select") {
-                    let id = at.and_then(|i| rows.get(i)).map(|(s, _)| s.id.clone())?;
-                    self.modal = None;
-                    return Some(Action::Picked(Pick::Session, id));
-                }
-                if hit("composer.subagent.interrupt") {
-                    // A subagent runs inside the turn: stopping it stops the turn.
-                    let running = at.and_then(|i| rows.get(i)).is_some_and(|(s, _)| s.running);
-                    return (running && self.busy).then_some(Action::Interrupt);
-                }
-                if ctrl && k.code == KeyCode::Char('a') {
-                    p.active = !p.active;
-                    p.sel = 0;
-                    self.panel_inactive = !p.active;
-                    return None;
+                    let session = chosen.strip_prefix("sub:")?;
+                    let (s, _) = rows.iter().find(|(s, _)| s.id == session)?;
+                    if select {
+                        let id = s.id.clone();
+                        self.modal = None;
+                        return Some(Action::Picked(Pick::Session, id));
+                    }
+                    // A subagent runs inside the turn: stopping it stops
+                    // the turn.
+                    return (s.running && self.busy).then_some(Action::Interrupt);
                 }
             }
             Tab::Shell => {
@@ -3102,6 +3191,7 @@ impl App {
                     Tab::Shell => Tab::Subagents,
                 };
                 p.sel = 0;
+                p.sel_id = None;
             }
             KeyCode::Esc => self.modal = None,
             _ => {}
@@ -4039,6 +4129,9 @@ mod tests {
         let mut a = App::new();
         typ(&mut a, "x");
         assert_eq!(a.on_key(ctrl('c')), None, "first Ctrl+C clears the input");
+        // On the empty prompt it takes two presses (D109).
+        assert_eq!(a.on_key(ctrl('c')), Some(Action::QuitArmed));
+        assert!(!a.quit);
         assert_eq!(a.on_key(ctrl('c')), Some(Action::Quit));
         assert!(a.quit);
     }

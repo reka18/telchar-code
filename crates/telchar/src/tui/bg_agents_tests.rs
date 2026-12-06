@@ -103,15 +103,26 @@ fn the_agent_call_card_follows_its_task() {
     assert!(!a.cards_stale());
     evs.push(progress("t1", 9800));
     evs.push(ended("t1", "completed"));
-    a.apply_tasks(&tasks(&evs), NOW + 65_000);
+    // One table, as the registry keeps it: its end time is fixed.
+    let done = tasks(&evs);
+    let real = done[0].ended.expect("its end time");
+    a.apply_tasks(&done, NOW + 65_000);
     let c = card(&a, 0).unwrap();
     assert!(!c.running);
     assert_eq!(c.status.as_deref(), Some("completed"));
     assert_eq!(c.tokens, 9800);
-    assert_eq!(c.ended, Some(NOW + 65_000));
-    // Seen again later, the end time it first saw stays.
-    a.apply_tasks(&tasks(&evs), NOW + 99_000);
-    assert_eq!(card(&a, 0).unwrap().ended, Some(NOW + 65_000));
+    assert_eq!(c.ended, Some(real), "its real end");
+    // Seen again later, and after the transcript was rebuilt (cards
+    // gone), it keeps its real end, not the time it was seen ended.
+    a.apply_tasks(&done, NOW + 99_000);
+    assert_eq!(card(&a, 0).unwrap().ended, Some(real));
+    a.entries = vec![
+        agent_call("toolu_1"),
+        agent_call("toolu_2"),
+        agent_call("toolu_3"),
+    ];
+    a.apply_tasks(&done, real + 3_600_000);
+    assert_eq!(card(&a, 0).unwrap().ended, Some(real));
     a.entries.push(agent_call("toolu_4"));
     assert!(a.cards_stale(), "a new call reads the tasks again");
 }
@@ -399,4 +410,182 @@ fn panel_keys_stay_on_a_row() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The quit keys' double press (D109, the maintainer's decision of
+// 2026-12-06), on a clock the test moves.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+fn clocked() -> (App, Arc<AtomicU64>) {
+    let mut a = App::new();
+    let t = Arc::new(AtomicU64::new(NOW));
+    let c = t.clone();
+    a.clock = super::quit::Clock(Arc::new(move || c.load(Ordering::SeqCst)));
+    (a, t)
+}
+
+fn hinted(a: &mut App, text: &str) {
+    // What the runner does with a first press.
+    a.quit_hint = Some(text.to_string());
+}
+
+/// One press only says so (in the prompt's title, until its second runs
+/// out); a second within a second quits at once with no question; presses
+/// 1.1 s apart never quit; ctrl+c and ctrl+d count for each other.
+#[test]
+fn the_quit_keys_take_two_presses_within_a_second() {
+    let (mut a, t) = clocked();
+    assert_eq!(a.on_key(ctrl('c')), Some(Action::QuitArmed));
+    assert!(!a.quit && a.modal.is_none(), "no question");
+    assert_eq!(a.quit_key, "ctrl+c");
+    hinted(&mut a, "Press ctrl+c again to quit");
+    let f = frame(&a, 100, 20);
+    assert!(f.contains("Press ctrl+c again to quit"), "{f}");
+    assert_eq!(
+        a.quit_hint_left(),
+        Some(std::time::Duration::from_millis(1001))
+    );
+    t.fetch_add(900, Ordering::SeqCst);
+    assert_eq!(a.on_key(ctrl('c')), Some(Action::Quit));
+    assert!(a.quit);
+
+    // 1.1 s apart: each a first press; the message is gone meanwhile.
+    let (mut a, t) = clocked();
+    assert_eq!(a.on_key(ctrl('d')), Some(Action::QuitArmed));
+    assert_eq!(a.quit_key, "ctrl+d");
+    hinted(&mut a, "Press ctrl+d again to quit");
+    t.fetch_add(1100, Ordering::SeqCst);
+    assert_eq!(a.quit_hint_shown(), None);
+    assert!(!frame(&a, 100, 20).contains("again to quit"));
+    assert_eq!(a.on_key(ctrl('d')), Some(Action::QuitArmed));
+    assert!(!a.quit);
+    t.fetch_add(1100, Ordering::SeqCst);
+    assert_eq!(a.on_key(ctrl('c')), Some(Action::QuitArmed));
+    assert!(!a.quit);
+
+    // Mixed keys within the second.
+    t.fetch_add(500, Ordering::SeqCst);
+    assert_eq!(a.on_key(ctrl('d')), Some(Action::Quit));
+    assert!(a.quit);
+}
+
+/// Another key between two presses starts over; ctrl+c still clears a
+/// prompt with text and interrupts a running turn first, and neither
+/// counts as a quit press.
+#[test]
+fn only_quit_presses_count() {
+    let (mut a, t) = clocked();
+    assert_eq!(a.on_key(ctrl('c')), Some(Action::QuitArmed));
+    a.on_key(key(KeyCode::Char('x')));
+    assert_eq!(a.quit_hint_shown(), None);
+    assert_eq!(a.on_key(ctrl('c')), None, "clears the prompt");
+    assert_eq!(a.on_key(ctrl('c')), Some(Action::QuitArmed), "starts over");
+    t.fetch_add(100, Ordering::SeqCst);
+    a.busy = true;
+    assert_eq!(a.on_key(ctrl('c')), Some(Action::Interrupt));
+    assert!(!a.quit);
+    a.busy = false;
+    assert_eq!(a.on_key(ctrl('c')), Some(Action::QuitArmed), "starts over");
+    // The leader's quit asks as /exit does.
+    let (mut a, _) = clocked();
+    a.on_key(ctrl('x'));
+    assert_eq!(
+        a.on_key(key(KeyCode::Char('q'))),
+        Some(Action::Slash {
+            name: "exit".into(),
+            args: String::new()
+        })
+    );
+    assert!(!a.quit);
+}
+
+/// In the subagent panel ctrl+d is the panel's stop: it never arms or
+/// quits, however fast it's pressed.
+#[test]
+fn ctrl_d_in_the_panel_stops_an_agent_and_never_quits() {
+    let (mut a, _) = clocked();
+    a.agents = running(&[started("t1", "One", "c1", true, "local_agent")]);
+    a.toggle_panel(Some(panel::Tab::Subagents));
+    for _ in 0..3 {
+        assert!(matches!(
+            a.on_key(ctrl('d')),
+            Some(Action::StopAgent { .. })
+        ));
+        assert!(!a.quit);
+        assert_eq!(a.quit_hint_shown(), None);
+    }
+}
+
+/// The panel's lists refresh under the selection: a key acts on the row
+/// chosen, found again by its identity, or on none; never on whichever
+/// row now has its index (an agent's end must not make ctrl+d interrupt
+/// the turn through the subagent row that moved up).
+#[test]
+fn a_panel_key_never_acts_on_a_row_that_moved_into_place() {
+    use super::app::{Sub, SubStatus};
+    let sub = |id: &str| {
+        let mut s = Sub::default();
+        s.session = id.into();
+        s.agent = "explore".into();
+        s.title = format!("Sub {id}");
+        s.status = SubStatus::Running;
+        Entry::Tool(Tool {
+            id: format!("call-{id}"),
+            name: "subagent".into(),
+            sub: Some(Box::new(s)),
+            ..Default::default()
+        })
+    };
+    let (mut a, _) = clocked();
+    a.busy = true;
+    a.entries = vec![sub("child-a")];
+    let both = running(&[
+        started("t1", "One", "c1", true, "local_agent"),
+        started("t2", "Two", "c2", true, "local_agent"),
+    ]);
+    a.agents = both.clone();
+    a.toggle_panel(Some(panel::Tab::Subagents));
+    a.on_key(key(KeyCode::Down)); // t2
+                                  // t2 ends between keys: the subagent row now has its index.
+    a.agents.retain(|t| t.id != "t2");
+    a.resync_panel();
+    assert_eq!(a.on_key(ctrl('d')), None, "never the subagent's interrupt");
+    assert!(!a.quit);
+    // Now on the row in its place, chosen afresh: keys act on it.
+    assert_eq!(a.on_key(ctrl('d')), Some(Action::Interrupt));
+    // An agent starting above the selection moves its index, not it.
+    let (mut a, _) = clocked();
+    a.busy = true;
+    a.entries = vec![sub("child-a")];
+    a.agents = running(&[started("t2", "Two", "c2", true, "local_agent")]);
+    a.toggle_panel(Some(panel::Tab::Subagents));
+    a.on_key(key(KeyCode::Down)); // child-a
+    a.agents = both.clone();
+    a.resync_panel();
+    assert_eq!(panel_open(&a).unwrap().sel, 2, "the highlight follows it");
+    assert_eq!(a.on_key(ctrl('d')), Some(Action::Interrupt));
+    // Without the refresh, the key itself finds it again.
+    let (mut a, _) = clocked();
+    a.agents = both.clone();
+    a.toggle_panel(Some(panel::Tab::Subagents));
+    a.on_key(key(KeyCode::Down)); // t2
+    a.agents = running(&[
+        started("t0", "Zero", "c0", true, "local_agent"),
+        started("t1", "One", "c1", true, "local_agent"),
+        started("t2", "Two", "c2", true, "local_agent"),
+    ]);
+    assert_eq!(
+        a.on_key(ctrl('d')),
+        Some(Action::StopAgent {
+            id: "t2".into(),
+            description: "Two".into()
+        })
+    );
+    // Its row gone with no refresh: nothing, then the row in its place.
+    a.agents.retain(|t| t.id != "t2");
+    assert_eq!(a.on_key(key(KeyCode::Enter)), None);
+    assert_eq!(panel_open(&a).unwrap().detail, None);
 }

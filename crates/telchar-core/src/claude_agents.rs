@@ -166,12 +166,29 @@ pub fn recorded(db: &Store) -> Vec<AgentRow> {
 
 /// Keeps session `id`'s rows in the database in step with what its Claude
 /// Code runs, for as long as it's held; dropping it clears them.
+///
+/// Every write runs on a blocking thread under one lock, and checks under
+/// it whether the recorder was dropped: so a write already under way when
+/// it's dropped either lands before the clear or not at all, and never
+/// puts rows back after it.
 pub struct Recorder {
     id: String,
     task: tokio::task::JoinHandle<()>,
     db: Arc<Store>,
     holder: Holder,
+    writes: Arc<Writes>,
 }
+
+/// What the recorder's writes share: the lock they take, and whether it
+/// was dropped.
+#[derive(Default)]
+struct Writes {
+    lock: std::sync::Mutex<()>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+/// How many times dropping a recorder tries to clear its rows.
+const CLEAR_TRIES: usize = 3;
 
 impl Recorder {
     /// Start recording session `id`'s agents in `db` (needs a tokio
@@ -191,7 +208,8 @@ impl Recorder {
     ) -> Option<Recorder> {
         let rt = tokio::runtime::Handle::try_current().ok()?;
         let holder = this_holder();
-        let (sid, store) = (id.to_string(), db.clone());
+        let writes = Arc::new(Writes::default());
+        let (sid, store, w) = (id.to_string(), db.clone(), writes.clone());
         let task = rt.spawn(async move {
             let mut changed = registry.wake(&sid);
             let mut last: Option<Vec<(String, String, i64)>> = None;
@@ -203,9 +221,14 @@ impl Recorder {
                     .map(|t| (t.id, t.description, t.started as i64))
                     .collect();
                 if last.as_ref() != Some(&now) {
-                    let (s, d, rows) = (sid.clone(), store.clone(), now.clone());
-                    let _ =
-                        tokio::task::spawn_blocking(move || d.set_agents(&s, holder, &rows)).await;
+                    let (s, d, rows, w) = (sid.clone(), store.clone(), now.clone(), w.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _g = w.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if !w.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                            let _ = d.set_agents(&s, holder, &rows);
+                        }
+                    })
+                    .await;
                     last = Some(now);
                 }
                 if changed.changed().await.is_err() {
@@ -218,6 +241,7 @@ impl Recorder {
             task,
             db,
             holder,
+            writes,
         })
     }
 
@@ -230,8 +254,35 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         self.task.abort();
-        // The session is let go: nothing runs for it from here.
-        let _ = self.db.set_agents(&self.id, self.holder, &[]);
+        // The session is let go: nothing runs for it from here. Cleared
+        // after any write under way, on a blocking thread when there's a
+        // runtime (Drop can run on an async worker).
+        self.writes
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (id, db, holder, w) = (
+            self.id.clone(),
+            self.db.clone(),
+            self.holder,
+            self.writes.clone(),
+        );
+        let clear = move || {
+            let _g = w.lock.lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..CLEAR_TRIES {
+                if db.set_agents(&id, holder, &[]).is_ok() {
+                    return;
+                }
+                if i + 1 < CLEAR_TRIES {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn_blocking(clear);
+            }
+            Err(_) => clear(),
+        }
     }
 }
 
