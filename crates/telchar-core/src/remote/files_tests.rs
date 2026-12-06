@@ -406,7 +406,11 @@ async fn big_files_need_confirming_and_huge_ones_never_open() {
 #[tokio::test(flavor = "multi_thread")]
 async fn transfers_share_four_places_and_a_stalled_one_is_reset() {
     use super::light::AT_ONCE;
-    let w = W::start_with(instant(), |o| o.stall = Duration::from_millis(400)).await;
+    // The stall time is longer than setting up the four held transfers
+    // takes under load: the first is held while the others start, and at
+    // 400 ms it was sometimes reset before the fourth had its place.
+    let stall = Duration::from_secs(2);
+    let w = W::start_with(instant(), |o| o.stall = stall).await;
     let places = w.ready.places.clone();
     let f = folders();
     session_in(&w, "ses_a", &f.a);
@@ -479,7 +483,7 @@ async fn transfers_share_four_places_and_a_stalled_one_is_reset() {
         got.extend_from_slice(&buf[..n]);
         reads += 1;
         if reads % 8 == 0 {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(stall / 4).await;
         }
     }
     let end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap();

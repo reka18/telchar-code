@@ -114,10 +114,24 @@ async fn restart_after_checked_admits_the_saved_result_once() {
     r.kill(&w.db).await;
     assert_eq!(w.get(&id).state, Value::Null, "nothing committed yet");
     w.db.release_session(&creator, "other").unwrap();
-    w.stale();
+    // The killed runner may have left a lease job running: a blocking
+    // task outlives its dropped waiter, as nothing in a killed process
+    // would. Run after "other" let go, it takes the session's lease, and
+    // the cancelled wait's cleanup lets it go a moment later. Until then
+    // the resumed handoff finds the session busy and leaves the run for a
+    // later tick, as it should (issue #171).
+    let begun = Instant::now();
     let runner = w.runner();
-    runner.tick().await.unwrap();
-    assert_eq!(w.phase(&id, 1).as_deref(), Some(au::SETTLED));
+    w.stale();
+    tick_until(&runner, "the resumed handoff", || {
+        w.stale();
+        w.phase(&id, 1).as_deref() == Some(au::SETTLED)
+    })
+    .await;
+    assert!(
+        begun.elapsed() < Duration::from_millis(telchar_core::store::TURN_LEASE_MS as u64),
+        "a leftover lease was let go, not left to expire"
+    );
     assert_eq!(w.posts(), ["checked"], "the check ran once");
     assert_eq!(w.get(&id).state, json!(7));
     assert_eq!(w.tagged(&au::message_id(&id, 1)), 1);

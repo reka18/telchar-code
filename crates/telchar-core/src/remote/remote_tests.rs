@@ -1539,6 +1539,28 @@ fn v4_port(gw: &Gw) -> u16 {
         .unwrap()
 }
 
+/// Wait until the stopped gateway's ports can be bound again. Its
+/// sockets can outlive it for a moment: a child process another test
+/// forks has a copy of every descriptor until it execs. A gateway
+/// started then finds its port taken and rightly moves to another.
+async fn ports_free(saved: super::ports::Ports) {
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let v4 = saved.v4 == 0 || std::net::UdpSocket::bind(("0.0.0.0", saved.v4)).is_ok();
+        let v6 = saved.v6 == 0 || std::net::UdpSocket::bind(("::", saved.v6)).is_ok();
+        if v4 && v6 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ports {}/{} never freed",
+            saved.v4,
+            saved.v6
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_gateway_keeps_its_port_across_restarts() {
     let shared = tempfile::tempdir_in("/tmp").unwrap();
@@ -1549,6 +1571,7 @@ async fn the_gateway_keeps_its_port_across_restarts() {
     let saved = super::ports::load(&shared.path().join("ports.json"));
     assert_eq!(saved.v4, first, "the port is saved");
     for _ in 0..2 {
+        ports_free(saved).await;
         let gw = on_ports(shared.path()).await;
         assert_eq!(gw.id(), id, "the same machine");
         assert_eq!(v4_port(&gw), first, "and the same port");

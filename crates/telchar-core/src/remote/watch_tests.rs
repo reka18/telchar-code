@@ -83,9 +83,7 @@ impl W {
             .unwrap()
             .unwrap()
             .unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.task = tokio::spawn(gateway::serve(self.opts.clone(), Some(tx)));
-        self.ready = tokio::time::timeout(WAIT, rx).await.unwrap().unwrap();
+        (self.task, self.ready) = serve_again(&self.opts).await;
     }
 
     /// Connect phone `p` (already paired) to the gateway.
@@ -179,6 +177,37 @@ impl W {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+}
+
+/// A gateway started again on `opts`' files, once it serves. A child
+/// process another test forks has a copy of every descriptor until it
+/// execs, the stopped gateway's lock among them: a gateway started in that
+/// moment finds the lock taken and leaves at once, as it does when another
+/// gateway runs, and a restart under a full `cargo test --workspace` then
+/// failed with `RecvError`. Telchar waits for the lock to be free before
+/// it starts a gateway (`control::start`); this tries again likewise.
+pub(super) async fn serve_again(
+    opts: &Options,
+) -> (tokio::task::JoinHandle<std::io::Result<()>>, Ready) {
+    let end = tokio::time::Instant::now() + WAIT;
+    loop {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(gateway::serve(opts.clone(), Some(tx)));
+        match tokio::time::timeout_at(end, rx).await {
+            Ok(Ok(ready)) => return (task, ready),
+            Ok(Err(_)) => {
+                // It returned without serving: an error fails here, and
+                // only the lock being taken comes back as `Ok`.
+                task.await.unwrap().unwrap();
+                assert!(
+                    tokio::time::Instant::now() < end,
+                    "the gateway's lock stayed taken"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(_) => panic!("the restarted gateway never served"),
+        }
     }
 }
 
@@ -1252,9 +1281,7 @@ async fn a_restarted_gateway_gets_the_sessions_again() {
     o.config_dir = None;
     o.loopback = true;
     o.idle = Duration::from_secs(3600);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(gateway::serve(o, Some(tx)));
-    let ready = tokio::time::timeout(WAIT, rx).await.unwrap().unwrap();
+    let (task, ready) = serve_again(&o).await;
     assert!(w.hub.sync().await, "the hub came back");
     let p = Phone::new().await.unwrap();
     Store::open(&w.db)
@@ -1284,6 +1311,39 @@ async fn a_restarted_gateway_gets_the_sessions_again() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+/// A gateway started while something still holds the stopped one's lock
+/// (a child another test forked, until it execs) leaves without serving;
+/// [`serve_again`] starts it once the lock is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_while_the_lock_is_held_serves_once_it_is_free() {
+    let mut w = W::start(instant()).await;
+    let _ = w.ready.stop.send(true);
+    let task = std::mem::replace(&mut w.task, tokio::spawn(async { Ok(()) }));
+    tokio::time::timeout(WAIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // The lock as such a child has it: another hold on the same file.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(w.dir.join(super::LOCK))
+        .unwrap();
+    assert!(crate::daemon::fs::try_lock(&held));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    gateway::serve(w.opts.clone(), Some(tx)).await.unwrap();
+    assert!(rx.await.is_err(), "it left without serving");
+    let child = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    (w.task, w.ready) = serve_again(&w.opts).await;
+    child.join().unwrap();
+    assert!(control::status(&w.dir).await.is_some(), "it serves");
+    w.stop().await;
 }
 
 /// Stress: many phones follow one session while it streams; each gets

@@ -310,6 +310,44 @@ impl Ui {
         );
     }
 
+    /// Read until the screen as drawn has stayed the same for `quiet`, so
+    /// what a test finds on it (a row to click) is still there when its
+    /// keys or mouse events arrive.
+    pub(crate) async fn wait_still(&mut self, quiet: Duration) {
+        let mut buf = [0u8; 8192];
+        let (stdout, term, screen) = (&mut self.stdout, &mut self.term, &mut self.screen);
+        let still = tokio::time::timeout(Duration::from_secs(30), async {
+            let mut shown = term.screen().contents();
+            let mut since = tokio::time::Instant::now();
+            loop {
+                let left = quiet.saturating_sub(since.elapsed());
+                if left.is_zero() {
+                    return true;
+                }
+                match tokio::time::timeout(left, stdout.read(&mut buf)).await {
+                    Err(_) => {}
+                    Ok(Ok(0)) | Ok(Err(_)) => return false,
+                    Ok(Ok(n)) => {
+                        term.process(&buf[..n]);
+                        screen.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        let now = term.screen().contents();
+                        if now != shown {
+                            shown = now;
+                            since = tokio::time::Instant::now();
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            still,
+            Ok(true),
+            "the screen never settled:\n{}",
+            self.term.screen().contents()
+        );
+    }
+
     /// How the UI exited, after `read_to_end`.
     pub(crate) async fn status(&mut self) -> std::process::ExitStatus {
         tokio::time::timeout(Duration::from_secs(20), self.child.wait())
@@ -2031,8 +2069,10 @@ async fn an_artifact_is_a_card_saved_into_the_project_and_opened() {
     ui.send(format!("/artifacts open {aid}\r").as_bytes()).await;
     ui.wait_on_screen("Big heading").await;
     ui.wait_on_screen("esc close").await;
-    // (`q` closes it too; a lone Esc byte would wait for a sequence.)
-    ui.send(b"q").await;
+    // Esc closes it. The next key goes once it has: sent together, the
+    // two bytes are what a terminal sends for Ctrl+Alt+D (issue #196).
+    ui.send(b"\x1b").await;
+    ui.wait_gone("esc close").await;
     ui.quit().await;
     m.assert_done();
     let (rec, _) = telchar::core::artifact::get(&store, &buckets, &id, &aid).unwrap();
@@ -2092,10 +2132,13 @@ async fn sessions_whose_artifacts_expire_soon_are_listed_once_a_day() {
         .await;
     ui.wait_for(&format!("telchar -s {id}")).await;
     ui.send(b"/sessions\r").await;
-    ui.wait_on_screen("1 artifact expires on").await;
+    // The picker lists it too ("1 artifact expires on" is also the
+    // notice's). Esc closes it before Ctrl+D quits (issue #196).
+    ui.wait_on_screen("type to filter").await;
+    ui.wait_on_screen(&format!("{id} · 1 artifact expires on"))
+        .await;
     ui.send(b"\x1b").await;
-    // A lone Esc byte waits a moment for a sequence: Ctrl+D comes after.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    ui.wait_gone("type to filter").await;
     ui.quit().await;
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     assert_eq!(

@@ -8,8 +8,12 @@ use crate::tui::Ui;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-/// Where `text` is on the screen: its column and row (0-based).
-fn find(ui: &Ui, text: &str) -> (u16, u16) {
+/// Where `text` is on the screen: its column and row (0-based), once the
+/// screen has settled. A row found while it still changes (the turn's
+/// end puts the title in the header and a footer under the reply) can
+/// hold other text by the time the mouse events arrive (issue #178).
+async fn find(ui: &mut Ui, text: &str) -> (u16, u16) {
+    ui.wait_still(Duration::from_millis(300)).await;
     let screen = ui.term.screen();
     let (rows, _) = screen.size();
     for r in 0..rows {
@@ -58,6 +62,7 @@ async fn started(e: &Env) -> Option<Ui> {
     std::mem::forget(m);
     let mut ui = Ui::start(e, "--prompt 'say it'")?;
     ui.wait_for("Delta epsilon").await;
+    ui.wait_idle().await;
     Some(ui)
 }
 
@@ -67,7 +72,7 @@ async fn a_drag_selects_and_copies_when_let_go() {
     let Some(mut ui) = started(&e).await else {
         return;
     };
-    let (c, r) = find(&ui, "Alpha beta gamma");
+    let (c, r) = find(&mut ui, "Alpha beta gamma").await;
     ui.send(&mouse("down", c, r)).await;
     ui.send(&mouse("drag", c + 5, r)).await;
     ui.send(&mouse("drag", c + 9, r)).await;
@@ -75,7 +80,8 @@ async fn a_drag_selects_and_copies_when_let_go() {
     copied(&e, "Alpha beta").await;
     ui.wait_for("Copied 10 characters").await;
     // Across rows: from "beta" to the end of "Delta".
-    let (d, dr) = find(&ui, "Delta epsilon");
+    let (c, r) = find(&mut ui, "Alpha beta gamma").await;
+    let (d, dr) = find(&mut ui, "Delta epsilon").await;
     ui.send(&mouse("down", c + 6, r)).await;
     ui.send(&mouse("drag", d + 4, dr)).await;
     ui.send(&mouse("up", d + 4, dr)).await;
@@ -89,13 +95,13 @@ async fn double_click_copies_a_word_and_triple_click_a_line() {
     let Some(mut ui) = started(&e).await else {
         return;
     };
-    let (c, r) = find(&ui, "beta");
+    let (c, r) = find(&mut ui, "beta").await;
     for _ in 0..2 {
         ui.send(&mouse("down", c + 1, r)).await;
         ui.send(&mouse("up", c + 1, r)).await;
     }
     copied(&e, "beta").await;
-    let (d, dr) = find(&ui, "Delta epsilon");
+    let (d, dr) = find(&mut ui, "Delta epsilon").await;
     for _ in 0..3 {
         ui.send(&mouse("down", d + 2, dr)).await;
         ui.send(&mouse("up", d + 2, dr)).await;
@@ -110,7 +116,7 @@ async fn a_plain_click_copies_nothing() {
     let Some(mut ui) = started(&e).await else {
         return;
     };
-    let (c, r) = find(&ui, "Alpha");
+    let (c, r) = find(&mut ui, "Alpha").await;
     ui.send(&mouse("down", c, r)).await;
     ui.send(&mouse("up", c, r)).await;
     // Something to wait on, then nothing was copied.
