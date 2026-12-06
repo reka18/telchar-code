@@ -2069,8 +2069,10 @@ async fn an_artifact_is_a_card_saved_into_the_project_and_opened() {
     ui.send(format!("/artifacts open {aid}\r").as_bytes()).await;
     ui.wait_on_screen("Big heading").await;
     ui.wait_on_screen("esc close").await;
-    // (`q` closes it too; a lone Esc byte would wait for a sequence.)
-    ui.send(b"q").await;
+    // Esc closes it. The next key goes once it has: sent together, the
+    // two bytes are what a terminal sends for Ctrl+Alt+D (issue #196).
+    ui.send(b"\x1b").await;
+    ui.wait_gone("esc close").await;
     ui.quit().await;
     m.assert_done();
     let (rec, _) = telchar::core::artifact::get(&store, &buckets, &id, &aid).unwrap();
@@ -2130,10 +2132,13 @@ async fn sessions_whose_artifacts_expire_soon_are_listed_once_a_day() {
         .await;
     ui.wait_for(&format!("telchar -s {id}")).await;
     ui.send(b"/sessions\r").await;
-    ui.wait_on_screen("1 artifact expires on").await;
+    // The picker lists it too ("1 artifact expires on" is also the
+    // notice's). Esc closes it before Ctrl+D quits (issue #196).
+    ui.wait_on_screen("type to filter").await;
+    ui.wait_on_screen(&format!("{id} · 1 artifact expires on"))
+        .await;
     ui.send(b"\x1b").await;
-    // A lone Esc byte waits a moment for a sequence: Ctrl+D comes after.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    ui.wait_gone("type to filter").await;
     ui.quit().await;
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     assert_eq!(
