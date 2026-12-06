@@ -1142,6 +1142,33 @@ pub fn always_saves(req: &Request) -> Vec<String> {
 /// lines already say what "always" allows and where (D108).
 pub const CLAUDE_CODE_ASKS: &str = "Claude Code asks: ";
 
+thread_local! {
+    static RELAYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the prompts asked on this thread are Claude Code's own,
+/// relayed by Telchar (D96): a phone may answer them "always" (D108).
+/// Only Telchar's relay makes one; nothing a model writes can.
+pub struct Relaying(bool);
+
+/// Mark the prompts asked on this thread, until the result is dropped, as
+/// Claude Code's own.
+pub fn relaying() -> Relaying {
+    Relaying(RELAYING.with(|r| r.replace(true)))
+}
+
+impl Drop for Relaying {
+    fn drop(&mut self) {
+        RELAYING.with(|r| r.set(self.0));
+    }
+}
+
+/// Whether the prompt being asked on this thread is one Claude Code asks,
+/// relayed by Telchar.
+pub fn relayed() -> bool {
+    RELAYING.with(|r| r.get())
+}
+
 /// A one-line description of [`always_saves`], for prompts: for Claude
 /// Code's prompts, what "always" allows and where (`always: allow
 /// mcp__s__t in every folder`, D108).

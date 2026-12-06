@@ -294,7 +294,8 @@ async fn the_machine_and_the_granted_sessions() {
             "compression",
             "session_files",
             "share_upload",
-            "artifacts"
+            "artifacts",
+            "claude_always"
         ])
     );
     let l = get(&c, "/v1/sessions").await;

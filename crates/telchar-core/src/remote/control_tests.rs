@@ -461,10 +461,6 @@ async fn bad_bodies_are_refused() {
         (m, json!({"text": "x", "client_id": "x".repeat(65)})),
         (m, json!("text")),
         (m, json!([1])),
-        (
-            "/v1/sessions/ses_a/permissions/p",
-            json!({"reply": "always"}),
-        ),
         ("/v1/sessions/ses_a/permissions/p", json!({"reply": "yes"})),
         ("/v1/sessions/ses_a/permissions/p", json!({})),
         (
@@ -587,6 +583,95 @@ async fn a_phone_answers_a_permission_first() {
             .all(|a| !a.detail.as_deref().unwrap_or("").contains("not that file")),
         "U1: no content in the log"
     );
+    w.stop().await;
+}
+
+/// D108: a phone answers "always" to a prompt Claude Code asks in the
+/// session's own turn (its event says `"always": true`), and Claude Code
+/// saves the rule. Everywhere else "always" is still refused, 400, and the
+/// prompt stays open: Telchar's own prompts (D42), a prompt only titled
+/// like Claude Code's, one with nothing to save, and one asked for another
+/// session (D24).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_answers_always_only_to_claude_codes_own_prompts() {
+    let w = W::start(instant()).await;
+    w.stored("ses_a");
+    let tap = w.tap("ses_a").await;
+    let (_p, c) = w.phone(&["ses_a"]).await;
+    let mut e = subscribe(&c, "ses_a").await;
+    let (a, mut terminal) = asker(&tap);
+    tap.turn_start(&Origin::terminal(), Some("x"));
+    let claude = |save: &[&str]| Request {
+        action: "mcp__plugin_tailbus_tailbus__msg_send".into(),
+        resources: vec!["mcp__plugin_tailbus_tailbus__msg_send: {}".into()],
+        save: save.iter().map(|s| s.to_string()).collect(),
+        title: format!(
+            "{}mcp__plugin_tailbus_tailbus__msg_send: {{}}",
+            crate::permission::CLAUDE_CODE_ASKS
+        ),
+        access: None,
+    };
+    let rule = "allow mcp__plugin_tailbus_tailbus__msg_send in every folder";
+    // (request, relayed by Telchar's Claude Code relay, asked for another
+    // session, "always" allowed)
+    let cases: Vec<(Request, bool, Option<&str>, bool)> = vec![
+        (claude(&[rule]), true, None, true),
+        (edit("a.rs"), false, None, false),
+        (edit("a.rs"), true, None, false),
+        (claude(&[rule]), false, None, false),
+        (claude(&[]), true, None, false),
+        (claude(&[rule]), true, Some("worker"), false),
+    ];
+    for (req, relayed, by, allowed) in cases {
+        let a = a.clone();
+        let by = by.map(str::to_string);
+        let asking = std::thread::spawn(move || {
+            let _r = relayed.then(crate::permission::relaying);
+            match &by {
+                Some(b) => a.ask_for(&req, b),
+                None => a.ask(&req),
+            }
+        });
+        let shown = terminal.recv().await.unwrap();
+        let p = until(&mut e, "permission").await;
+        let id = p["id"].as_str().unwrap().to_string();
+        let path = format!("/v1/sessions/ses_a/permissions/{id}");
+        let r = post(&c, &path, json!({"reply": "always"})).await;
+        if allowed {
+            assert_eq!(p["always"], true, "{p}");
+            assert_eq!(p["save"], json!([rule]));
+            assert_eq!((r.status, r.body.clone()), (200, json!({"ok": true})));
+            assert_eq!(asking.join().unwrap(), Reply::Always);
+            let done = until(&mut e, "prompt_resolved").await;
+            assert_eq!(done["reply"], "always");
+            assert_eq!(done["by"]["kind"], "device");
+            drop(shown);
+        } else {
+            assert!(p.get("always").is_none(), "{p}");
+            assert_eq!(code(&r), (400, Some("bad_request")), "{p}");
+            // Still open: the terminal answers it.
+            shown.send(Reply::Once).unwrap();
+            assert_eq!(asking.join().unwrap(), Reply::Once);
+            let done = until(&mut e, "prompt_resolved").await;
+            assert_eq!(done["by"]["kind"], "terminal");
+        }
+    }
+    // A reply that isn't one of the four is still refused at the route.
+    let r = post(
+        &c,
+        "/v1/sessions/ses_a/permissions/p",
+        json!({"reply": "forever"}),
+    )
+    .await;
+    assert_eq!(code(&r), (400, Some("bad_request")));
+    // "always" to a prompt that isn't open is 404, as any answer.
+    let r = post(
+        &c,
+        "/v1/sessions/ses_a/permissions/p",
+        json!({"reply": "always"}),
+    )
+    .await;
+    assert_eq!(code(&r), (404, Some("not_found")));
     w.stop().await;
 }
 
