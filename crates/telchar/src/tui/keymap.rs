@@ -1817,6 +1817,23 @@ pub mod scope {
     ];
 }
 
+/// The Ctrl key a terminal sends after Esc for Ctrl+Alt with `key`, when
+/// it has a control byte of its own: a letter but `i` (Tab) and `m`
+/// (Enter), space, or `4`–`7`. Others (`ctrl+alt+1`, `ctrl+alt+[`, which
+/// is Esc Esc) arrive as some other key.
+fn control_key(key: &str) -> Option<&str> {
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        _ if key == "space" => Some(key),
+        (Some(c), None)
+            if (c.is_ascii_lowercase() && c != 'i' && c != 'm') || ('4'..='7').contains(&c) =>
+        {
+            Some(key)
+        }
+        _ => None,
+    }
+}
+
 /// A configured key no terminal sends as itself (D107): the alternative
 /// as written, and the stroke in it with Ctrl+Alt and a character.
 struct Unsendable {
@@ -1992,10 +2009,13 @@ impl Keymap {
                 format!("{now} still does it")
             };
             for u in dropped {
+                let sent = match control_key(&u.stroke.key) {
+                    Some(c) => format!("terminals send it as esc, then ctrl+{c}"),
+                    None => "terminals don't send it as itself".into(),
+                };
                 k.warnings.push(format!(
-                    "keybinds: {id}: {} is ignored: terminals send it as esc, then ctrl+{} (D107); {ending}",
-                    u.text,
-                    show_key(&u.stroke.key)
+                    "keybinds: {id}: {} is ignored: {sent} (D107); {ending}",
+                    u.text
                 ));
             }
         }

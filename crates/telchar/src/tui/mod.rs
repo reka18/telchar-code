@@ -2336,6 +2336,8 @@ impl Runner {
     async fn handle(&mut self, ev: Ev) {
         match ev {
             Ev::Key(k) => {
+                #[cfg(all(debug_assertions, unix))]
+                log_key(&self.app, &k);
                 let result = match self.app.on_key(k) {
                     Some(Action::Submit(t)) if user_command(&t).is_some() => {
                         let command = user_command(&t).unwrap_or_default().to_string();
@@ -2831,17 +2833,10 @@ fn spawn_input(tx: UnboundedSender<Ev>) {
         // Late terminal replies (a color answer after the query stopped
         // waiting) are dropped here, never typed into the prompt.
         let mut replies = replies::Filter::default();
-        // Tests: every key the UI gets, as shown, a line each.
-        let key_log = std::env::var_os("TELCHAR_KEY_LOG");
         let send = |events: Vec<Event>| {
             for e in events {
                 let ev = match e {
-                    Event::Key(k) if k.kind != KeyEventKind::Release => {
-                        if let Some(path) = &key_log {
-                            log_key(path, &k);
-                        }
-                        Ev::Key(k)
-                    }
+                    Event::Key(k) if k.kind != KeyEventKind::Release => Ev::Key(k),
                     Event::Paste(s) => Ev::Paste(s),
                     // The wheel, and the left button for selecting (D95);
                     // moves without a button are dropped here, so a moving
@@ -2901,16 +2896,40 @@ fn deliver(replies: &mut replies::Filter, e: Event, now: std::time::Instant) -> 
     out
 }
 
-/// Append `k` as shown (`ctrl+d`, `alt+b`, `esc`) to the file at `path`.
-fn log_key(path: &std::ffi::OsStr, k: &ratatui::crossterm::event::KeyEvent) {
+/// The end-to-end tests' key log (`TELCHAR_KEY_LOG`): debug builds on
+/// Unix only, so a release build never records keys.
+#[cfg(all(debug_assertions, unix))]
+fn key_log_path() -> Option<std::ffi::OsString> {
+    std::env::var_os("TELCHAR_KEY_LOG")
+}
+
+/// A key as the key log writes it: as shown (`ctrl+d`, `alt+b`, `esc`),
+/// or `<secret>` while the login dialog, which takes keys masked, is open.
+#[cfg(any(test, all(debug_assertions, unix)))]
+fn key_log_line(app: &App, k: &ratatui::crossterm::event::KeyEvent) -> String {
+    if matches!(app.modal, Some(Modal::Login(_))) {
+        return "<secret>".into();
+    }
+    keymap::stroke(k)
+        .map(|s| keymap::show(&s))
+        .unwrap_or_else(|| format!("{:?}", k.code))
+}
+
+/// Append the key the UI is about to handle to the key log, if set: a
+/// file of the user's alone (0600), never through a symlink.
+#[cfg(all(debug_assertions, unix))]
+fn log_key(app: &App, k: &ratatui::crossterm::event::KeyEvent) {
     use std::io::Write;
-    let shown = keymap::stroke(k).map(|s| keymap::show(&s));
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(path) = key_log_path() else { return };
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
     {
-        let _ = writeln!(f, "{}", shown.unwrap_or_else(|| format!("{:?}", k.code)));
+        let _ = writeln!(f, "{}", key_log_line(app, k));
     }
 }
 

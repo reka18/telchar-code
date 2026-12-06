@@ -509,3 +509,69 @@ fn a_ctrl_alt_key_unbound_in_help() {
     assert!(!help.contains("ctrl+alt+d"), "{help}");
     assert!(!help.contains("half a page"), "{help}");
 }
+
+// The key log the end-to-end tests read exists in debug builds only: a
+// release build has no code that reads `TELCHAR_KEY_LOG`.
+#[test]
+fn the_key_log_is_debug_only() {
+    let src = include_str!("mod.rs");
+    let reads: Vec<_> = src.match_indices("\"TELCHAR_KEY_LOG\"").collect();
+    assert_eq!(reads.len(), 1, "read in one place");
+    let before = &src[..reads[0].0];
+    let gate = before.rfind("#[cfg(").unwrap();
+    let f = before.rfind("fn key_log_path()").unwrap();
+    assert!(gate < f, "the gate is on key_log_path");
+    assert_eq!(
+        &before[gate..f],
+        "#[cfg(all(debug_assertions, unix))]\n",
+        "key_log_path is gated"
+    );
+    for call in ["log_key(&self.app, &k);", "fn log_key("] {
+        let at = src.find(call).unwrap();
+        let line_start = src[..at].rfind('\n').unwrap();
+        let prev = src[..line_start].lines().last().unwrap().trim();
+        assert_eq!(prev, "#[cfg(all(debug_assertions, unix))]", "{call}");
+    }
+}
+
+#[test]
+fn the_warning_names_the_ctrl_key_only_when_there_is_one() {
+    for (key, ctrl) in [
+        ("ctrl+alt+a", "ctrl+a"),
+        ("ctrl+alt+z", "ctrl+z"),
+        ("ctrl+alt+h", "ctrl+h"),
+        ("ctrl+alt+space", "ctrl+space"),
+        ("ctrl+alt+4", "ctrl+4"),
+        ("ctrl+alt+7", "ctrl+7"),
+        ("ctrl+alt+shift+k", "ctrl+k"),
+    ] {
+        let k = keymap(json!({"session.half.page.up": key}));
+        assert_eq!(
+            k.warnings,
+            [format!(
+                "keybinds: session.half.page.up: {key} is ignored: terminals send it as esc, \
+                 then {ctrl} (D107); bind another key"
+            )],
+            "{key}"
+        );
+    }
+    for key in [
+        "ctrl+alt+i",
+        "ctrl+alt+m",
+        "ctrl+alt+1",
+        "ctrl+alt+8",
+        "ctrl+alt+[",
+        "ctrl+alt+/",
+        "ctrl+alt+comma",
+    ] {
+        let k = keymap(json!({"session.half.page.up": key}));
+        assert_eq!(
+            k.warnings,
+            [format!(
+                "keybinds: session.half.page.up: {key} is ignored: terminals don't send it \
+                 as itself (D107); bind another key"
+            )],
+            "{key}"
+        );
+    }
+}
