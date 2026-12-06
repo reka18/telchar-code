@@ -1,9 +1,9 @@
 # Claude Code's background agents outlive their turn (D109)
 
-Status: proposed, 2026-12-05. That background agents keep running is the
-maintainer's decision of 2026-12-05 ("Keep them alive"), and so are the
-answers to this design's questions ([Decided](#decided-2026-12-05)); it
-waits for his approval to build.
+Status: approved (#207); stage 1 of [Building it](#building-it) built,
+2026-12-06. That background agents keep running is the maintainer's
+decision of 2026-12-05 ("Keep them alive"), and so are the answers to
+this design's questions ([Decided](#decided-2026-12-05)).
 
 ## Why
 

@@ -120,6 +120,10 @@ pub struct Step {
     pub before_result: Option<Gate>,
     pub started: Gate,
     pub done: Gate,
+    /// The uuid of the user message the recording answered: the replies'
+    /// `user_message_uuid` stamps carry it, and are rewritten to the uuid
+    /// Telchar actually sent, as Claude Code stamps it.
+    pub recorded_uuid: Option<String>,
 }
 
 impl Step {
@@ -134,6 +138,7 @@ impl Step {
             before_result: None,
             started: Gate::default(),
             done: Gate::default(),
+            recorded_uuid: None,
         }
     }
 
@@ -172,10 +177,12 @@ pub fn expect_startup() -> Step {
     startup("startup")
 }
 
-/// Replays one recorded user turn or interrupt, up to the next input.
-fn recorded(recording: &str, kind: Kind, index: usize) -> Vec<Value> {
+/// Replays one recorded user turn or interrupt, up to the next input; with
+/// the recorded user message's uuid.
+fn recorded(recording: &str, kind: Kind, index: usize) -> (Vec<Value>, Option<String>) {
     let mut replies = Vec::new();
     let mut found = false;
+    let mut uuid = None;
     let mut seen = 0;
     for line in load(recording) {
         if line["from"] == "sdk" {
@@ -190,6 +197,7 @@ fn recorded(recording: &str, kind: Kind, index: usize) -> Vec<Value> {
             if matches {
                 if seen == index {
                     found = true;
+                    uuid = m["uuid"].as_str().map(str::to_string);
                 }
                 seen += 1;
             }
@@ -200,12 +208,62 @@ fn recorded(recording: &str, kind: Kind, index: usize) -> Vec<Value> {
         }
     }
     assert!(found, "no {kind:?} {index} in {recording}");
-    replies
+    (replies, uuid)
 }
 
 pub fn turn(recording: &str, index: usize) -> Step {
     let mut s = Step::new(Kind::User);
-    s.replies = recorded(recording, Kind::User, index);
+    (s.replies, s.recorded_uuid) = recorded(recording, Kind::User, index);
+    s
+}
+
+/// The lines of a recording tagged `"part": part`, Claude Code's and the
+/// SDK's, in order (recordings of D109 split a session into parts: a turn,
+/// what came between turns, …).
+pub fn part(recording: &str, part: &str) -> Vec<Value> {
+    load(recording)
+        .into_iter()
+        .filter(|l| l["part"] == part)
+        .collect()
+}
+
+/// Claude Code's messages in part `name` of a recording.
+pub fn part_replies(recording: &str, name: &str) -> Vec<Value> {
+    part(recording, name)
+        .into_iter()
+        .filter(|l| l["from"] == "claude")
+        .map(|l| l["message"].clone())
+        .collect()
+}
+
+/// A user turn answered with part `name` of a recording: the SDK's user
+/// message there is the one it answers.
+pub fn turn_part(recording: &str, name: &str) -> Step {
+    let mut s = Step::new(Kind::User);
+    let lines = part(recording, name);
+    s.recorded_uuid = lines
+        .iter()
+        .find(|l| l["from"] == "sdk" && l["message"]["type"] == "user")
+        .and_then(|l| l["message"]["uuid"].as_str().map(str::to_string));
+    s.replies = part_replies(recording, name);
+    s
+}
+
+/// The step that takes the SDK's control request in part `name` (matched
+/// by its subtype) and answers with Claude Code's replies there.
+pub fn exchange_part(recording: &str, name: &str) -> Step {
+    let lines = part(recording, name);
+    let mut s = Step::new(Kind::Exchange);
+    s.input = lines
+        .iter()
+        .find(|l| l["from"] == "sdk")
+        .map(|l| l["message"].clone())
+        .unwrap_or_else(|| panic!("no SDK input in part {name} of {recording}"));
+    s.replies = lines
+        .iter()
+        .filter(|l| l["from"] == "claude")
+        .map(|l| l["message"].clone())
+        .collect();
     s
 }
 
@@ -215,7 +273,7 @@ pub fn expect_turn() -> Step {
 
 pub fn interrupt(recording: &str) -> Step {
     let mut s = Step::new(Kind::Interrupt);
-    s.replies = recorded(recording, Kind::Interrupt, 0);
+    s.replies = recorded(recording, Kind::Interrupt, 0).0;
     s
 }
 
@@ -238,6 +296,7 @@ pub fn replay(recording: &str) -> Vec<Step> {
             }
             let mut s = Step::new(Kind::Exchange);
             s.input = line["message"].clone();
+            s.recorded_uuid = s.input["uuid"].as_str().map(str::to_string);
             steps.push(s);
             current = Some(steps.len() - 1);
             continue;
@@ -266,9 +325,91 @@ pub struct Run {
     writer: tokio::sync::Mutex<Option<OwnedWriteHalf>>,
     exited: AtomicBool,
     request_ids: Mutex<HashMap<String, String>>,
+    /// Recorded user message uuids to the ones Telchar sent.
+    uuids: Mutex<HashMap<String, String>>,
+    /// The ids of control requests pushed unasked ([`Run::push`]): their
+    /// answers are taken outside the script.
+    pushed: Mutex<std::collections::HashSet<String>>,
+    fake: std::sync::Weak<Inner>,
 }
 
 impl Run {
+    /// Write `message` now, unasked, as Claude Code writes what comes
+    /// between turns (task events, a background agent's prompt, a turn of
+    /// its own): its session id and hook callback ids made this run's,
+    /// and its user and assistant messages kept in the transcript.
+    pub async fn push(&self, message: &Value) {
+        let mut m = message.clone();
+        self.prepare(&mut m);
+        if let Some(id) = m["request_id"].as_str() {
+            self.pushed.lock().unwrap().insert(id.to_string());
+        }
+        if let Some(inner) = self.fake.upgrade() {
+            Fake(inner).remember(self, &m);
+        }
+        self.write(&line(&m)).await;
+    }
+
+    /// Push each of `messages` in order.
+    pub async fn push_all(&self, messages: &[Value]) {
+        for m in messages {
+            self.push(m).await;
+        }
+    }
+
+    /// Telchar's answer to the control request `id` Claude Code sent,
+    /// waiting for it up to `within`.
+    pub async fn answer(&self, id: &str, within: Duration) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let found = self
+                .received()
+                .into_iter()
+                .find(|m| m["type"] == "control_response" && m["response"]["request_id"] == id);
+            if let Some(m) = found {
+                return Some(m["response"].clone());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Make a reply this run's: its session id, its hook callback ids and
+    /// its `user_message_uuid` and `user_message_uuids` stamps.
+    fn prepare(&self, reply: &mut Value) {
+        let initialize = self.initialize();
+        connect_servers(reply, &initialize);
+        if reply["type"] == "control_request" && reply["request"]["subtype"] == "hook_callback" {
+            let event = reply["request"]["input"]["hook_event_name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            reply["request"]["callback_id"] =
+                initialize["hooks"][&event][0]["hookCallbackIds"][0].clone();
+        }
+        if let Some(id) = self.session() {
+            if reply.get("session_id").is_some() {
+                reply["session_id"] = json!(id);
+            }
+        }
+        let uuids = self.uuids.lock().unwrap();
+        if let Some(stamp) = reply["user_message_uuid"].as_str() {
+            if let Some(actual) = uuids.get(stamp) {
+                reply["user_message_uuid"] = json!(actual);
+            }
+        }
+        // Every user message the turn consumed (Claude Code 2.1.337).
+        if let Some(list) = reply["user_message_uuids"].as_array_mut() {
+            for u in list {
+                if let Some(actual) = u.as_str().and_then(|s| uuids.get(s)) {
+                    *u = json!(actual);
+                }
+            }
+        }
+    }
+
     pub fn received(&self) -> Vec<Value> {
         self.received.lock().unwrap().clone()
     }
@@ -504,6 +645,9 @@ impl Fake {
             writer: tokio::sync::Mutex::new(Some(write)),
             exited: AtomicBool::new(false),
             request_ids: Mutex::default(),
+            uuids: Mutex::default(),
+            pushed: Mutex::default(),
+            fake: Arc::downgrade(&self.0),
         });
         {
             let mut runs = self.0.runs.lock().unwrap();
@@ -557,6 +701,15 @@ impl Fake {
                 .unwrap_or_default()
                 .to_string()
         };
+        // The answer to a request pushed unasked: the test reads it.
+        if message["type"] == "control_response" {
+            let id = message["response"]["request_id"]
+                .as_str()
+                .unwrap_or_default();
+            if run.pushed.lock().unwrap().contains(id) {
+                return None;
+            }
+        }
         if self.0.probes && run.is_probe() && kind == "startup" {
             let reply = startup_reply(&load("startup"));
             let line = startup_response(&message["request_id"], &reply);
@@ -632,6 +785,14 @@ impl Fake {
         self.0.next.fetch_add(1, Ordering::SeqCst);
         if message["type"] == "user" {
             self.remember(run, &message);
+            if let (Some(recorded), Some(actual)) =
+                (step.recorded_uuid.as_deref(), message["uuid"].as_str())
+            {
+                run.uuids
+                    .lock()
+                    .unwrap()
+                    .insert(recorded.to_string(), actual.to_string());
+            }
         }
         step.started.open();
         let me = self.clone();
@@ -652,7 +813,6 @@ impl Fake {
                     }
                 }
             } else {
-                let initialize = run.initialize();
                 // Replies go out in one write (up to a held result), so a
                 // step is finished by the time Telchar sees its answer.
                 let mut batch = Vec::new();
@@ -680,22 +840,7 @@ impl Fake {
                             reply["response"]["request_id"] = message["request_id"].clone();
                         }
                     }
-                    connect_servers(&mut reply, &initialize);
-                    if reply["type"] == "control_request"
-                        && reply["request"]["subtype"] == "hook_callback"
-                    {
-                        let event = reply["request"]["input"]["hook_event_name"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_string();
-                        reply["request"]["callback_id"] =
-                            initialize["hooks"][&event][0]["hookCallbackIds"][0].clone();
-                    }
-                    if let Some(id) = run.session() {
-                        if reply.get("session_id").is_some() {
-                            reply["session_id"] = json!(id);
-                        }
-                    }
+                    run.prepare(&mut reply);
                     me.remember(&run, &reply);
                     batch.extend(line(&reply));
                 }

@@ -28,6 +28,13 @@
 //!   process (as its idle timer would stop it: it resumes next time). A
 //!   running or parked turn is never stopped for room: the request waits
 //!   for one to finish, failing after [`Timing::queue`].
+//! - **Background agents** (D109). Claude Code's background agents and
+//!   workflows run on in its process after their turn. A process running
+//!   one isn't idle: its idle timer waits for them (5 minutes after the
+//!   last one ends, with no turn, it stops as before) and it is never
+//!   stopped for room, so it holds its slot like a running turn; a request
+//!   that finds every slot held fails after [`Timing::queue`], naming the
+//!   sessions whose agents hold them. No other cap applies.
 //! - **Prewarm** starts a session's process as its turn begins, exactly as
 //!   the turn would (resuming its Claude session or starting a new one);
 //!   the turn still decides everything about the history, and stops a
@@ -40,8 +47,9 @@ use super::probe::{self, Probe};
 use super::process::Handler;
 use super::query::{Launch, Own, System};
 use super::relay;
-use super::session::{Session, Step};
+use super::session::{Board, Session, Step};
 use super::store::{Record, Records};
+use super::tasks::Task;
 use super::tools::{self, Outcome, Pending};
 use super::{Io, Pool, Timing};
 use crate::ToolSpec;
@@ -200,6 +208,9 @@ struct Entry {
     active: Mutex<Option<watch::Sender<bool>>>,
     /// When it was last used (the registry's clock), for eviction.
     used: AtomicU64,
+    /// The process bound now, to read what it runs without waiting for a
+    /// request that holds `state`.
+    current: Mutex<Option<Arc<Session>>>,
 }
 
 struct Continuation {
@@ -308,7 +319,24 @@ struct ChatHandler {
     /// The Telchar session the process serves now, whose relay shows
     /// Claude Code's prompts.
     session: Mutex<Option<String>>,
+    /// What the process runs besides Telchar's turn (D109).
+    board: Arc<Board>,
 }
+
+/// What a call of one of Telchar's own tools gets outside Telchar's turn
+/// (D109): a background agent's, or one in a turn Claude Code started by
+/// itself. They run only inside Telchar's steps, so it is refused at once
+/// rather than left waiting for a step that never takes it (which would
+/// hold that turn, and the process, for good).
+pub const MAIN_ONLY: &str = "Telchar's own tools work only in a turn Telchar started: a background agent, or a turn Claude Code started by itself, can't use them. Carry on without it, or say in your report what you needed.";
+
+/// How long a Telchar tool's hook waits for the reader to read the call
+/// it is about, to tell whose turn it is in.
+const CLASSIFY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Why Telchar stops a session's background agents when the last front
+/// end holding the session lets it go (D109, Q3 until stage 3 asks first).
+pub const CLOSED_SESSION: &str = "Stopped: Telchar closed the session";
 
 fn mcp(id: &Value, result: Value) -> Value {
     json!({"mcp_response": {"jsonrpc": "2.0", "id": id, "result": result}})
@@ -340,8 +368,25 @@ impl ChatHandler {
         guard.check(tool, &input["tool_input"], &cwd)
     }
 
+    /// Whether a call of one of Telchar's own tools must be refused at
+    /// once: whenever no Telchar turn it belongs to runs, with or without
+    /// the hook's `agent_id`. That is a call read in a turn Claude Code
+    /// started by itself (between turns, or racing Telchar's prompt), any
+    /// call while no Telchar turn is bound, and a background agent's (or
+    /// one nested under it, or a workflow's) at any time.
+    async fn main_only(&self, input: &Value) -> bool {
+        let id = input["tool_use_id"].as_str().unwrap_or_default();
+        if self.board.classified(id, CLASSIFY_WAIT).await == Some(false) {
+            return true;
+        }
+        let agent = input["agent_id"].as_str();
+        !self.board.by(agent).ours()
+    }
+
     /// Claude Code asks permission, or asks the user a question: shown by
-    /// the session's relay, which blocks until answered.
+    /// the session's relay, which blocks until answered. A background
+    /// agent's prompt is headed with the agent (D109); with no relay (no
+    /// front end holds the session) it is refused as nobody can answer now.
     async fn permission(&self, request: &Value) -> Value {
         let tool = request["tool_name"].as_str().unwrap_or_default();
         // The guard holds whatever is answered.
@@ -349,30 +394,59 @@ impl ChatHandler {
         if let Some(why) = self.guard_denies(tool, &check) {
             return relay::refusal(request, &why, false);
         }
+        let by = self.board.by(request["agent_id"].as_str());
+        // Telchar's own turn asking with nobody to show it is refused as
+        // before (D96); anything else, as nobody can answer now (D109).
+        let ours = by.ours();
         let session = self.session.lock().unwrap().clone();
         let Some(r) = session.as_deref().and_then(relay::get) else {
-            return relay::refusal(request, relay::NOBODY, false);
+            return if tool == "AskUserQuestion" {
+                let why = if ours {
+                    relay::NOBODY_QUESTIONS
+                } else {
+                    relay::NOBODY_NOW_QUESTION
+                };
+                relay::refusal(request, why, false)
+            } else {
+                let why = if ours {
+                    relay::NOBODY
+                } else {
+                    relay::NOBODY_NOW
+                };
+                relay::refusal(request, why, false)
+            };
         };
         if tool == "AskUserQuestion" {
             if !r.asks_questions() {
-                return relay::refusal(request, relay::NOBODY_QUESTIONS, false);
+                let why = if ours {
+                    relay::NOBODY_QUESTIONS
+                } else {
+                    relay::NOBODY_NOW_QUESTION
+                };
+                return relay::refusal(request, why, false);
             }
             let qs = match relay::questions(&request["input"]) {
                 Ok(q) => q,
                 Err(e) => return relay::refusal(request, &e, false),
             };
             let asked = qs.clone();
-            return match tokio::task::spawn_blocking(move || r.question(&asked)).await {
-                Ok(Some(a)) => relay::answered(request, &qs, &a),
-                Ok(None) => relay::refusal(request, relay::DISMISSED, true),
+            let who = by.clone();
+            return match tokio::task::spawn_blocking(move || r.questions_for(&who, &asked)).await {
+                Ok(relay::Asked::Answered(a)) => relay::answered(request, &qs, &a),
+                // Only the turn on screen is stopped by a dismissal.
+                Ok(relay::Asked::Dismissed) => relay::refusal(request, relay::DISMISSED, ours),
+                Ok(relay::Asked::Nobody) => {
+                    relay::refusal(request, relay::NOBODY_NOW_QUESTION, false)
+                }
                 Err(_) => relay::refusal(request, relay::UNSHOWN_QUESTION, false),
             };
         }
-        let ask = relay::ask_of(request);
-        // Only a person's refusal stops the turn: a prompt that failed to
-        // show is refused saying so.
+        let mut ask = relay::ask_of(request);
+        ask.by = by.clone();
+        // Only a person's refusal stops the turn, and only the turn on
+        // screen's: a prompt that failed to show is refused saying so.
         match tokio::task::spawn_blocking(move || r.permission(&ask)).await {
-            Ok(answer) => relay::reply(request, &answer),
+            Ok(answer) => relay::reply_by(request, &answer, &by),
             Err(_) => relay::refusal(request, relay::UNSHOWN, false),
         }
     }
@@ -386,7 +460,17 @@ impl ChatHandler {
                     .or(request["tool_use_id"].as_str())
                     .unwrap_or_default();
                 let name = input["tool_name"].as_str().unwrap_or_default();
+                let refuse = input["hook_event_name"] == "PreToolUse"
+                    && name.starts_with(tools::PREFIX)
+                    && self.main_only(input).await;
                 Some(match input["hook_event_name"].as_str() {
+                    // A call outside a Telchar turn is refused at once: no
+                    // step would ever take it (D109).
+                    Some("PreToolUse") if refuse => Ok(json!({"hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": MAIN_ONLY,
+                    }})),
                     Some("PreToolUse") if name.starts_with(tools::PREFIX) => {
                         self.pending.before(id, name).map(|_| json!({}))
                     }
@@ -693,13 +777,45 @@ impl Registry {
                 _ = changed.changed() => {}
                 _ = cancelled => return Err(CANCELLED.into()),
                 _ = tokio::time::sleep_until(deadline) => {
-                    return Err(format!(
-                        "Telchar is already running {} Claude Code processes (claude_agent.max_processes) and none of them is idle",
-                        self.pool().max_processes
-                    ));
+                    return Err(self.full());
                 }
             }
         }
+    }
+
+    /// Why no slot could be had: every process is busy, and which sessions'
+    /// background agents keep theirs (D109).
+    fn full(&self) -> String {
+        let mut e = format!(
+            "Telchar is already running {} Claude Code processes (claude_agent.max_processes) and none of them is idle",
+            self.pool().max_processes
+        );
+        let mut holding: Vec<(String, usize)> = self
+            .0
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, en)| {
+                let n = en.current.lock().unwrap().as_ref()?.board().agents().len();
+                (n > 0).then(|| (id.clone(), n))
+            })
+            .collect();
+        if !holding.is_empty() {
+            holding.sort();
+            let list: Vec<String> = holding
+                .iter()
+                .map(|(id, n)| {
+                    let agents = if *n == 1 { "agent" } else { "agents" };
+                    format!("{id} ({n} background {agents})")
+                })
+                .collect();
+            e.push_str(&format!(
+                ". Claude Code background agents keep these sessions' processes running: {}. Wait for them to finish, or close those sessions (closing one stops its agents).",
+                list.join(", ")
+            ));
+        }
+        e
     }
 
     /// Stop one process to make room: a spare first (it never carried a
@@ -731,10 +847,11 @@ impl Registry {
             let Ok(mut st) = e.state.try_lock() else {
                 continue;
             };
+            // Background agents keep it busy (D109).
             let idle = st
                 .process
                 .as_ref()
-                .is_some_and(|p| p.waiting.is_none() && !p.session.running());
+                .is_some_and(|p| p.waiting.is_none() && !p.session.running() && !p.session.busy());
             if !idle {
                 continue;
             }
@@ -781,14 +898,21 @@ impl Registry {
                 .unwrap_or_default();
             (Guard::new(&o.protected, home), dir)
         });
+        let board = Arc::new(Board::default());
         let handler = Arc::new(ChatHandler {
             pending: pending.clone(),
             tools: request.tools.clone(),
             cancelled: Mutex::default(),
             own,
             session: Mutex::new(request.session_id.clone()),
+            board: board.clone(),
         });
-        let session = Session::start(&launch, Arc::new(handler.clone()), Some(Box::new(slot)))?;
+        let session = Session::start(
+            &launch,
+            Arc::new(handler.clone()),
+            Some(Box::new(slot)),
+            board,
+        )?;
         self.0.started.fetch_add(1, Ordering::SeqCst);
         Ok(Live {
             session: Arc::new(session),
@@ -946,6 +1070,7 @@ impl Registry {
                 }
             }
         };
+        *entry.current.lock().unwrap() = Some(live.session.clone());
         st.process = Some(live);
         entry.used.store(self.tick(), Ordering::SeqCst);
         drop(st);
@@ -1170,18 +1295,51 @@ impl Registry {
         self.arm_idle(entry);
     }
 
+    /// Stop the entry's process after the idle time, unless a request
+    /// comes first. While its background agents run (or a turn Claude Code
+    /// started by itself), it waits for them, then for the idle time again
+    /// (D109).
     fn arm_idle(&self, entry: &Arc<Entry>) {
         let generation = entry.idle.fetch_add(1, Ordering::SeqCst) + 1;
         let entry = entry.clone();
         let idle = self.0.timing.idle;
+        let slots = self.0.slots.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(idle).await;
-            if entry.idle.load(Ordering::SeqCst) != generation {
-                return;
-            }
-            let mut st = entry.state.lock().await;
-            if entry.idle.load(Ordering::SeqCst) == generation {
-                stop(&mut st).await;
+            loop {
+                tokio::time::sleep(idle).await;
+                if entry.idle.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let mut st = entry.state.lock().await;
+                if entry.idle.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let busy = st
+                    .process
+                    .as_ref()
+                    .filter(|p| p.session.busy())
+                    .map(|p| p.session.clone());
+                let Some(session) = busy else {
+                    stop(&mut st).await;
+                    return;
+                };
+                drop(st);
+                let mut changed = session.board().watch();
+                loop {
+                    changed.mark_unchanged();
+                    if entry.idle.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    if !session.busy() {
+                        break;
+                    }
+                    if changed.changed().await.is_err() {
+                        break;
+                    }
+                }
+                // Idle again: a request waiting for a slot may now stop it
+                // for room; else the timer runs again.
+                slots.bump();
             }
         });
     }
@@ -1235,6 +1393,69 @@ impl Registry {
         for s in spares {
             s.live.session.stop().await;
         }
+    }
+
+    /// The running background agents and workflows of `session_id`'s
+    /// process (D109), oldest first; none without a running process.
+    pub fn agents(&self, session_id: &str) -> Vec<Task> {
+        self.current(session_id)
+            .map(|s| s.board().agents())
+            .unwrap_or_default()
+    }
+
+    /// Every task `session_id`'s running process ran (shells and monitors
+    /// too), oldest first; none once it stopped.
+    pub fn tasks(&self, session_id: &str) -> Vec<Task> {
+        self.current(session_id)
+            .map(|s| s.board().tasks())
+            .unwrap_or_default()
+    }
+
+    /// A signal bumped whenever what `session_id`'s process runs changes,
+    /// while that process lives; `None` without one.
+    pub fn agents_changed(&self, session_id: &str) -> Option<watch::Receiver<u64>> {
+        self.current(session_id).map(|s| s.board().watch())
+    }
+
+    /// How many turns Claude Code started by itself on `session_id`'s
+    /// process have ended (D109; for tests).
+    pub fn own_turns(&self, session_id: &str) -> u64 {
+        self.current(session_id).map_or(0, |s| s.own_turns())
+    }
+
+    /// Stop one running task of `session_id`'s process with Claude Code's
+    /// `stop_task`: any task it lists, a background shell or monitor as
+    /// well as an agent or workflow.
+    pub async fn stop_task(&self, session_id: &str, task_id: &str) -> Result<(), String> {
+        let Some(s) = self.current(session_id) else {
+            return Err(format!("Session {session_id} has no running Claude Code"));
+        };
+        s.stop_task(task_id).await
+    }
+
+    /// The last front end holding `session_id` let it go (D109): stop its
+    /// background agents and workflows with `stop_task`, each noted as
+    /// [`CLOSED_SESSION`]. The process then idles out as usual. (Stage 3
+    /// asks first, Q3.)
+    pub async fn session_closed(&self, session_id: &str) {
+        let Some(s) = self.current(session_id) else {
+            return;
+        };
+        for t in s.board().agents() {
+            s.board().set_why(&t.id, CLOSED_SESSION);
+            let _ = s.stop_task(&t.id).await;
+        }
+    }
+
+    /// The running process bound to `session_id`; one that stopped is
+    /// forgotten here.
+    fn current(&self, session_id: &str) -> Option<Arc<Session>> {
+        let e = self.0.entries.lock().unwrap().get(session_id).cloned()?;
+        let mut c = e.current.lock().unwrap();
+        if c.as_ref().is_some_and(|s| s.ended()) {
+            *c = None;
+        }
+        c.clone()
     }
 
     /// How many sessions have a running process.
@@ -1468,6 +1689,11 @@ impl Registry {
         }
         // Controls go before input or parked results.
         let live = st.process.as_mut().unwrap();
+        if let Some(id) = &request.session_id {
+            if let Some(e) = self.0.entries.lock().unwrap().get(id) {
+                *e.current.lock().unwrap() = Some(live.session.clone());
+            }
+        }
         // A claimed spare served another session's request when it started.
         *live.handler.session.lock().unwrap() = request.session_id.clone();
         if live.model != request.model {
@@ -1510,9 +1736,18 @@ impl Registry {
         let step: Result<(), String> = async {
             match &continuation {
                 None => {
-                    session
-                        .begin(content, user_id.as_deref().unwrap_or_default())
-                        .await?
+                    // Waiting for a turn Claude Code started by itself can
+                    // be called off: then nothing is sent.
+                    let sent = session
+                        .begin(
+                            content,
+                            user_id.as_deref().unwrap_or_default(),
+                            cancel.wait(),
+                        )
+                        .await?;
+                    if !sent {
+                        return Err(CANCELLED.to_string());
+                    }
                 }
                 Some(c) => {
                     if let Some(u) = &user_id {

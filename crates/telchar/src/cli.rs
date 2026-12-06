@@ -4460,6 +4460,9 @@ async fn run_one(cwd: PathBuf, args: RunArgs) -> Result<()> {
             open(Some(spec), db)?
         }
     };
+    // A background agent's prompt between turns is asked as the turn's
+    // are: refused unless --auto approves it (D109, Q2).
+    session.answer_claude_between_turns();
     // On the bus if a broker is already running (a run never starts one:
     // with another `HOME` its folders aren't the user's), taking replies to
     // what it sends but no requests, which wait for the session to open.

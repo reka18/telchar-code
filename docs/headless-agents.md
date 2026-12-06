@@ -362,6 +362,12 @@ the request**, over the local bus, and its user answers it:
 - In a turn no request started (a response to something the agent sent,
   say), what would ask is refused, as in any
   [headless run](headless.md#what-changes-without-a-person).
+- On the Claude Code provider with its own tools, Claude Code's background
+  agents keep running after the request's turn ([D109](decisions/d109.md)).
+  For now their prompts and questions after that turn are refused with
+  "Nobody can approve this now", which lets the agent carry on without the
+  call; keeping the request open until its agents end, so the sender can
+  answer them, comes later.
 
 The agent's own rules come first: what they deny is never asked. The bus
 messages are described in [the bus's docs](bus.md#a-headless-agents-asks).

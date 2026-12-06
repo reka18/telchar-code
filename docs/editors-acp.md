@@ -96,8 +96,12 @@ text and reasoning stream as they happen, marked as theirs:
   `session/request_permission`, pointing at its call (prefixed id, titled
   and marked as above).
 
-A subagent never keeps running after its turn: there are no background
-subagents.
+Telchar's own subagents never keep running after their turn. On the
+Claude Code provider with its own tools, Claude Code's background agents
+do ([D109](decisions/d109.md)), and their permission requests come as
+`session/request_permission` between turns too, titled `Background agent
+"…" asks: …`; one the editor can't take is refused without stopping the
+agent.
 
 ## Background commands
 

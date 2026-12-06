@@ -246,7 +246,7 @@ impl Prompter {
         match self.open(id, ev, Pending::Permission(tx), rx, race) {
             Shown::Answered(r) => Some(r),
             Shown::Unseen => Some(Reply::Reject(Some(
-                "No client is connected to approve this.".into(),
+                telchar_core::permission::NO_CLIENT.into(),
             ))),
             Shown::Dropped => Some(Reply::Reject(None)),
             Shown::Elsewhere => None,
@@ -560,7 +560,7 @@ impl Server {
             )
         };
         crate::serve_bifrost_fetch(&self.loaded.config);
-        let s = Session::new(
+        let mut s = Session::new(
             &self.loaded,
             self.cwd.clone(),
             Options {
@@ -576,6 +576,10 @@ impl Server {
             asker,
             Some(self.store()?),
         )?;
+        // A client on the events stream answers a background agent's prompt
+        // between turns, within the usual wait (D109, Q2). Kept with the
+        // jobs, so every reload has it.
+        s.answer_claude_between_turns();
         #[cfg(unix)]
         if let Some(d) = &self.daemon {
             s.jobs()

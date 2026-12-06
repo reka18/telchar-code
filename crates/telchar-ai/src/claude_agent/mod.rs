@@ -32,6 +32,7 @@ pub mod registry;
 pub mod relay;
 mod session;
 pub mod store;
+pub mod tasks;
 pub mod token;
 pub mod tools;
 

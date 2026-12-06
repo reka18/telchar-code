@@ -1138,6 +1138,48 @@ pub fn always_saves(req: &Request) -> Vec<String> {
     safe_saves(req)
 }
 
+/// Why a front end refused a prompt it showed nobody: no client was there
+/// to take it (`telchar serve`, an editor).
+pub const NO_CLIENT: &str = "No client is connected to approve this.";
+
+/// How the refusal of a prompt nobody answered in time starts (a phone's
+/// `remote.prompt_timeout`).
+pub const NOBODY_ANSWERED_WITHIN: &str = "Nobody answered within ";
+
+/// Whether a refusal's reason says nobody was there to answer, rather than
+/// that a person refused: a prompt Claude Code relays then gets "Nobody can
+/// approve this now" (D109).
+pub fn nobody_answered(reason: &str) -> bool {
+    reason == NO_CLIENT || reason.starts_with(NOBODY_ANSWERED_WITHIN)
+}
+
+thread_local! {
+    static BETWEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the prompt asked on this thread comes between the
+/// session's turns (a Claude Code background agent's, D109): an asker
+/// that finds nobody to take it refuses with [`NO_CLIENT`] rather than as
+/// a person's refusal.
+pub struct BetweenTurns(bool);
+
+/// Mark the prompts asked on this thread, until the result is dropped, as
+/// coming between turns.
+pub fn between_turns() -> BetweenTurns {
+    BetweenTurns(BETWEEN.with(|r| r.replace(true)))
+}
+
+impl Drop for BetweenTurns {
+    fn drop(&mut self) {
+        BETWEEN.with(|r| r.set(self.0));
+    }
+}
+
+/// Whether the prompt being asked on this thread comes between turns.
+pub fn asked_between_turns() -> bool {
+    BETWEEN.with(|r| r.get())
+}
+
 /// How the title of a prompt Claude Code asks (D96) starts. Only for
 /// people to read: what Telchar does with a prompt goes by [`relayed`],
 /// never by its title.
@@ -3007,5 +3049,39 @@ mod person_only_tests {
             Err(Denied::Blocked { .. })
         ));
         assert!(person.asked.lock().unwrap().is_empty());
+    }
+}
+
+/// D109: the refusals that mean nobody was there are told from a person's,
+/// and the between-turns mark holds only while it lives, on its thread.
+#[cfg(test)]
+mod between_turns_tests {
+    use super::*;
+
+    #[test]
+    fn nobody_answered_is_told_from_a_persons_refusal() {
+        assert!(nobody_answered(NO_CLIENT));
+        assert!(nobody_answered(&crate::remote::tap::timeout_reason(
+            std::time::Duration::from_secs(1800)
+        )));
+        for person in ["", "no", "Not now, the tests are slow", "No client"] {
+            assert!(!nobody_answered(person), "{person}");
+        }
+    }
+
+    #[test]
+    fn the_between_turns_mark_lasts_while_held_and_nests() {
+        assert!(!asked_between_turns());
+        let outer = between_turns();
+        assert!(asked_between_turns());
+        {
+            let _inner = between_turns();
+            assert!(asked_between_turns());
+        }
+        assert!(asked_between_turns(), "the outer mark still holds");
+        let other = std::thread::spawn(asked_between_turns).join().unwrap();
+        assert!(!other, "another thread isn't marked");
+        drop(outer);
+        assert!(!asked_between_turns());
     }
 }
