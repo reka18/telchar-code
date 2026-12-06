@@ -54,6 +54,23 @@ fn shell(name: &str) -> Option<String> {
 /// environment: `(exit code, stdout, stderr)`.
 fn run(exe: &str, prelude: &str, source: &str) -> (Option<i32>, String, String) {
     let home = tempfile::tempdir().unwrap();
+    run_in(home.path(), exe, prelude, source)
+}
+
+/// [`run`], for probes that append their names to `$HOME/probes`: `(exit
+/// code, stderr, what the probes wrote)`. A probe writing to stderr, a
+/// pipe, can fail: macOS's Bash 3.2 doesn't restart a write a signal
+/// interrupts, and a process substitution's end is one (`printf: write
+/// error: Interrupted system call`, issue #172). A regular file's write
+/// isn't interrupted.
+fn run_probes(exe: &str, prelude: &str, source: &str) -> (Option<i32>, String, String) {
+    let home = tempfile::tempdir().unwrap();
+    let (code, _, stderr) = run_in(home.path(), exe, prelude, source);
+    let probes = std::fs::read_to_string(home.path().join("probes")).unwrap_or_default();
+    (code, stderr, probes)
+}
+
+fn run_in(home: &Path, exe: &str, prelude: &str, source: &str) -> (Option<i32>, String, String) {
     let flags: &[&str] = if exe.ends_with("/bash") {
         &["--noprofile", "--norc"]
     } else if exe.ends_with("/zsh") {
@@ -64,10 +81,10 @@ fn run(exe: &str, prelude: &str, source: &str) -> (Option<i32>, String, String) 
     let out = Command::new(exe)
         .args(flags)
         .args(["-c", &format!("{prelude}{source}")])
-        .current_dir(home.path())
+        .current_dir(home)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("HOME", home.path())
+        .env("HOME", home)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .output()
@@ -544,7 +561,7 @@ fn oc_scan_names_every_probe_the_shell_runs_in_every_context() {
     ];
     let prelude: String = probes
         .iter()
-        .map(|p| format!("{p}() {{ printf '{p}\\n' >&2; }}; "))
+        .map(|p| format!("{p}() {{ printf '{p}\\n' >>\"$HOME/probes\"; }}; "))
         .collect();
     let posix = shell("dash").or_else(|| shell("sh"));
     for exe in [shell("bash"), shell("zsh"), posix].into_iter().flatten() {
@@ -558,14 +575,11 @@ fn oc_scan_names_every_probe_the_shell_runs_in_every_context() {
         for word in sources {
             for context in contexts {
                 let source = context(word);
-                let (code, _, stderr) = run(&exe, &prelude, &source);
+                let (code, stderr, ran) = run_probes(&exe, &prelude, &source);
                 assert_eq!(code, Some(0), "{exe}: {source:?}: {stderr}");
-                let observed: Vec<&str> = stderr.lines().filter(|l| !l.is_empty()).collect();
-                assert!(!observed.is_empty(), "{exe}: {source:?}");
-                assert!(
-                    observed.iter().all(|n| probes.contains(n)),
-                    "{exe}: {stderr}"
-                );
+                let observed: Vec<&str> = ran.lines().filter(|l| !l.is_empty()).collect();
+                assert!(!observed.is_empty(), "{exe}: {source:?}: {stderr}");
+                assert!(observed.iter().all(|n| probes.contains(n)), "{exe}: {ran}");
                 let found = heads(&source).unwrap_or_else(|e| panic!("{source:?}: {e}"));
                 for name in observed {
                     assert!(
