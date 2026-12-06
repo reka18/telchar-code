@@ -327,7 +327,7 @@ async fn a_permission_request_is_shown_as_the_sessions_prompt_and_answered_once(
     assert!(asked[0].title.contains("npm test"), "{}", asked[0].title);
     assert_eq!(
         asked[0].save,
-        vec!["allow Bash(npm test:*) in this project"]
+        vec!["in this project: allow Bash(npm test:*)"]
     );
     assert_eq!(answer["behavior"], "allow");
     assert_eq!(answer["updatedInput"], json!({"command": "npm test"}));
@@ -426,11 +426,15 @@ async fn always_without_a_suggestion_saves_the_tools_rule_in_user_settings() {
     assert_eq!(asked.len(), 1);
     assert_eq!(
         asked[0].save,
-        vec![format!("allow {TAILBUS} in every folder")]
+        vec![format!("in every folder: allow {TAILBUS}")]
     );
     assert_eq!(
-        telchar_core::permission::always_summary(&asked[0]),
-        format!("always: allow {TAILBUS} in every folder")
+        telchar_core::permission::summary(&asked[0], true, false),
+        format!("always, in every folder: allow {TAILBUS}")
+    );
+    assert_eq!(
+        telchar_core::permission::summary(&asked[0], true, true),
+        format!("for this session: allow {TAILBUS}")
     );
     assert_eq!(answer["behavior"], "allow");
     assert_eq!(

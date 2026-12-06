@@ -290,6 +290,15 @@ fn permission_keys_for(
     }
 }
 
+/// `keys` with "always" (or "for this session") taken out: only once or
+/// no.
+fn once_permission_keys_text(keys: &str) -> String {
+    keys.split("   ")
+        .filter(|k| !k.contains("always") && !k.contains("for this session"))
+        .collect::<Vec<_>>()
+        .join("   ")
+}
+
 /// The keys of a request with nothing to remember (no rule to save, as
 /// for a Claude Code call no rule can be written for, D108): only once or
 /// no.
@@ -307,14 +316,86 @@ fn once_permission_keys(k: &super::keymap::Keymap) -> String {
 const PERMISSION_FEEDBACK: &str =
     "or type feedback for the agent and press Enter to reject with it";
 
+/// Who asks a permission prompt, for its dialog.
+#[derive(Clone, Copy, Default)]
+struct Asked<'a> {
+    /// The subagent asking, when one is.
+    from: Option<&'a str>,
+    /// Claude Code asks it, relayed by Telchar (D96).
+    relayed: bool,
+    /// Only "for this session" can be answered (another session's turn).
+    peer: bool,
+}
+
+/// The most rows one rule takes in the dialog: a longer one keeps its
+/// start and end and loses its middle to "…".
+const RULE_ROWS: usize = 2;
+
+/// `line` in at most [`RULE_ROWS`] rows of `width` after a two-column
+/// indent: whole when it fits, else its start and its end with "…" in the
+/// middle, so where it applies (its start) and how the rule ends are
+/// always shown.
+fn fitted_rule(line: &str, width: usize) -> Vec<String> {
+    let inner = width.saturating_sub(2).max(8);
+    let chars: Vec<char> = line.chars().collect();
+    let cap = inner * RULE_ROWS;
+    let text: String = if chars.len() <= cap {
+        line.to_string()
+    } else {
+        let head = (cap - 1) * 3 / 5;
+        let tail = cap - 1 - head;
+        let mut t: String = chars[..head].iter().collect();
+        t.push('…');
+        t.extend(&chars[chars.len() - tail..]);
+        t
+    };
+    hard_wrap(&text, inner)
+        .into_iter()
+        .map(|r| format!("  {r}"))
+        .collect()
+}
+
+/// What a Claude Code prompt's answer saves (D108), one rule after another,
+/// each with where it applies, none left out: "always" in the person's own
+/// turn, "for this session" in another session's.
+fn relayed_rows(req: &telchar_core::permission::Request, peer: bool, width: usize) -> Vec<String> {
+    let saves = telchar_core::permission::always_saves(req);
+    let (head, lines) = if peer {
+        (
+            "for this session saves:",
+            telchar_ai::claude_agent::relay::for_session(&saves),
+        )
+    } else {
+        ("always saves:", saves)
+    };
+    if lines.is_empty() {
+        return vec![cut(
+            if peer {
+                "for this session: saves nothing (same as once)"
+            } else {
+                "always: saves nothing (same as once)"
+            },
+            width,
+        )];
+    }
+    let mut rows = vec![head.to_string()];
+    for l in &lines {
+        rows.extend(fitted_rule(&display_safe(l), width));
+    }
+    rows
+}
+
 /// The permission dialog's rows, fitted to `width` columns and `rows` rows.
 /// The key hints always fit; the request text gets the room left, and when
 /// it does not fit it scrolls (`scroll` is clamped here) with a line saying
 /// how much is hidden. The diff preview takes whatever is left after that.
+/// For a Claude Code prompt, what its answer saves is shown whole or, when
+/// the dialog can't hold it, "always" isn't offered (`fits` says which).
 #[allow(clippy::too_many_arguments)]
 fn permission_lines(
     req: &telchar_core::permission::Request,
-    from: Option<&str>,
+    asked: Asked<'_>,
+    fits: &std::cell::Cell<bool>,
     feedback: &str,
     diff: Option<&Diff>,
     scroll: &std::cell::Cell<usize>,
@@ -322,31 +403,44 @@ fn permission_lines(
     rows: usize,
     keys: &str,
 ) -> Vec<Line<'static>> {
+    let from = asked.from;
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let title = hard_wrap(&display_safe(&req.title), width);
-    let hints = wrap(keys, width);
+    // A Claude Code prompt's rules, and whether they fit with the keys.
+    let rules = asked.relayed.then(|| relayed_rows(req, asked.peer, width));
+    let mut keys = keys.to_string();
+    let rules = match rules {
+        Some(r) if r.len() + wrap(&keys, width).len() + 1 > rows => {
+            fits.set(false);
+            keys = once_permission_keys_text(&keys);
+            vec![cut(
+                "\"always\" isn't offered: the window is too small to show what it saves",
+                width,
+            )]
+        }
+        Some(r) => {
+            fits.set(true);
+            r
+        }
+        None => {
+            fits.set(true);
+            vec![]
+        }
+    };
+    let hints = wrap(&keys, width);
     let fb_hint = wrap(PERMISSION_FEEDBACK, width);
     let fb = if feedback.is_empty() {
         vec![]
     } else {
         hard_wrap(&escape_controls(&format!("> {feedback}")), width)
     };
-    let must = hints.len() + fb.len();
-    // What the request is for and what "always" saves. For Claude Code's
-    // prompts the title names the tool, and what "always" allows and where
-    // is wrapped, never cut, so the person sees all of it (D108).
-    let summary = telchar_core::permission::always_summary(req);
-    let action_rows: Vec<String> = if req
-        .title
-        .starts_with(telchar_core::permission::CLAUDE_CODE_ASKS)
-    {
-        let mut w = wrap(&display_safe(&summary), width);
-        if w.len() > 3 {
-            w.truncate(3);
-            w[2] = cut(&format!("{}…", w[2]), width);
-        }
-        w
+    // A Claude Code prompt's rules are never shed (D108); other prompts
+    // show their action and what "always" saves on one row, shed first.
+    let must = hints.len() + fb.len() + rules.len();
+    let action_rows: Vec<String> = if asked.relayed {
+        vec![]
     } else {
+        let summary = telchar_core::permission::summary(req, false, asked.peer);
         vec![cut(
             &display_safe(&format!("action: {} · {summary}", req.action)),
             width,
@@ -426,6 +520,11 @@ fn permission_lines(
                 .map(|r| Line::from(Span::styled(r, dim()))),
         );
     }
+    lines.extend(
+        rules
+            .into_iter()
+            .map(|r| Line::from(Span::styled(r, dim()))),
+    );
     if let Some(d) = diff.filter(|_| budget >= 3) {
         lines.push(Line::default());
         lines.extend(diff_lines(d, budget - 2, width, ""));
@@ -2635,6 +2734,8 @@ fn draw_modal(f: &mut Frame, area: Rect, m: &Modal, app: &App) {
             from,
             scroll,
             by,
+            relayed,
+            fits,
             ..
         } => {
             let width = MODAL_WIDTH
@@ -2642,7 +2743,12 @@ fn draw_modal(f: &mut Frame, area: Rect, m: &Modal, app: &App) {
                 .saturating_sub(2);
             let lines = permission_lines(
                 req,
-                from.as_deref(),
+                Asked {
+                    from: from.as_deref(),
+                    relayed: *relayed,
+                    peer: by.is_some(),
+                },
+                fits,
                 feedback,
                 diff.as_ref(),
                 scroll,
@@ -3310,13 +3416,9 @@ mod tests {
         assert!(t[0].starts_with("│ Explore Subagent"), "{t:?}");
     }
 
-    /// D108: a Claude Code prompt Claude suggested no rule for offers
-    /// "always", and says what it allows and where.
-    #[test]
-    fn a_claude_code_prompt_shows_what_always_allows_and_where() {
+    /// A Claude Code prompt as Telchar's relay shows it (D108).
+    fn relayed(a: &mut App, request: serde_json::Value, by: Option<&str>) {
         use crate::tui::bridge::Ev;
-        let request = serde_json::json!({"tool_name": "mcp__plugin_tailbus_tailbus__msg_send",
-            "input": {"to": "peer", "text": "done"}});
         let ask = telchar_ai::claude_agent::relay::ask_of(&request);
         let req = telchar_core::permission::Request {
             action: ask.tool.clone(),
@@ -3329,28 +3431,155 @@ mod tests {
             ),
             access: None,
         };
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        // The receiver is dropped: the dialog stays until replaced.
+        std::mem::forget(_rx);
+        a.on_event(Ev::Relayed(req, by.map(str::to_string), tx));
+    }
+
+    /// The dialog's text with its borders and all spaces taken off, rows
+    /// joined (a rule may wrap anywhere).
+    fn dialog_text(rows: &[String]) -> String {
+        rows.iter()
+            .flat_map(|r| r.chars())
+            .filter(|c| !c.is_whitespace() && *c != '│')
+            .collect()
+    }
+
+    fn has(text: &str, want: &str) -> bool {
+        text.contains(&want.replace(' ', ""))
+    }
+
+    fn fits(a: &App) -> bool {
+        match &a.modal {
+            Some(crate::tui::app::Modal::Permission { fits, .. }) => fits.get(),
+            _ => panic!("no permission dialog"),
+        }
+    }
+
+    /// D108: a Claude Code prompt Claude suggested no rule for offers
+    /// "always", and says what it saves and where, before anything else.
+    #[test]
+    fn a_claude_code_prompt_shows_what_always_allows_and_where() {
+        let mut a = App::new();
+        relayed(
+            &mut a,
+            serde_json::json!({"tool_name": "mcp__plugin_tailbus_tailbus__msg_send",
+                "input": {"to": "peer", "text": "done"}}),
+            None,
+        );
+        for w in [140, 60, 40] {
+            let rows = screen(&a, w, 24);
+            let s = rows.join("\n");
+            let text = dialog_text(&rows);
+            assert!(has(&text, "always saves:"), "{s}");
+            assert!(
+                has(
+                    &text,
+                    "in every folder: allow mcp__plugin_tailbus_tailbus__msg_send"
+                ),
+                "{w}: {s}"
+            );
+            assert!(s.contains("always allow"), "{s}");
+            assert!(fits(&a));
+        }
+    }
+
+    /// D108: a 10,000-character command and several suggestions, in narrow
+    /// windows: every rule is shown with where it applies, a long one
+    /// losing only its middle; when they can't all fit, "always" isn't
+    /// offered, by the keys shown or the key pressed.
+    #[test]
+    fn every_rule_shows_where_it_applies_or_always_isnt_offered() {
+        let long = format!("echo {}END", "x".repeat(9_990));
+        let request = serde_json::json!({"tool_name": "Bash", "input": {"command": long},
+        "permission_suggestions": [
+            {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+             "rules": [{"toolName": "Bash", "ruleContent": long.clone()},
+                       {"toolName": "Bash", "ruleContent": "make test"}]},
+            {"type": "addDirectories", "directories": ["/opt/data"], "destination": "session"},
+            {"type": "addRules", "behavior": "allow", "destination": "userSettings",
+             "rules": [{"toolName": "WebSearch"}]},
+        ]});
+        let mut a = App::new();
+        relayed(&mut a, request.clone(), None);
+        for w in [100, 60, 44] {
+            let rows = screen(&a, w, 40);
+            let s = rows.join("\n");
+            let text = dialog_text(&rows);
+            assert!(fits(&a), "{w}: {s}");
+            assert!(has(&text, "in this project: allow Bash(echo x"), "{w}: {s}");
+            assert!(has(&text, "…"), "the long one loses its middle: {s}");
+            assert!(has(&text, "xxEND)"), "and keeps its end: {s}");
+            assert!(
+                has(&text, "in this project: allow Bash(make test)"),
+                "{w}: {s}"
+            );
+            assert!(
+                has(&text, "for this session: add folder /opt/data"),
+                "{w}: {s}"
+            );
+            assert!(has(&text, "in every folder: allow WebSearch"), "{w}: {s}");
+            assert!(s.contains("always allow"), "{s}");
+        }
+        // Too short a window for them all: no "always", shown or taken.
+        let s = screen(&a, 60, 10).join("\n");
+        assert!(!fits(&a), "{s}");
+        assert!(s.contains("isn't offered"), "{s}");
+        assert!(!s.contains("always allow"), "{s}");
+        assert!(s.contains("allow once"), "{s}");
+    }
+
+    /// D108: when only "for this session" can be answered, the dialog says
+    /// each rule is for this session, never "always … in every folder".
+    #[test]
+    fn a_peer_sees_the_rules_for_this_session() {
+        let mut a = App::new();
+        relayed(
+            &mut a,
+            serde_json::json!({"tool_name": "mcp__plugin_tailbus_tailbus__msg_send",
+                "input": {"to": "peer", "text": "done"}}),
+            Some("worker"),
+        );
+        let rows = screen(&a, 100, 24);
+        let s = rows.join("\n");
+        let text = dialog_text(&rows);
+        assert!(
+            has(
+                &text,
+                "for this session: allow mcp__plugin_tailbus_tailbus__msg_send"
+            ),
+            "{s}"
+        );
+        assert!(!has(&text, "in every folder"), "{s}");
+        assert!(!has(&text, "always"), "{s}");
+        assert!(s.contains("allow for this session"), "{s}");
+    }
+
+    /// A Telchar prompt only titled like Claude Code's keeps Telchar's
+    /// layout: the layout goes by the relay's mark (D108).
+    #[test]
+    fn a_title_alone_doesnt_make_a_claude_code_prompt() {
+        use crate::tui::bridge::Ev;
         let mut a = App::new();
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        a.on_event(Ev::Permission(req, tx));
-        let s = screen(&a, 140, 24).join("\n");
+        std::mem::forget(_rx);
+        a.on_event(Ev::Permission(
+            telchar_core::permission::Request {
+                action: "shell".into(),
+                resources: vec!["x".into()],
+                save: vec!["Claude *".into()],
+                title: format!("{}x", telchar_core::permission::CLAUDE_CODE_ASKS),
+                access: None,
+            },
+            tx,
+        ));
+        let s = screen(&a, 100, 24).join("\n");
         assert!(
-            s.contains("always: allow mcp__plugin_tailbus_tailbus__msg_send in every folder"),
+            s.contains("action: shell · always saves shell: Claude *"),
             "{s}"
         );
-        assert!(s.contains("always allow"), "{s}");
-        assert!(s.contains("[y] allow once"), "{s}");
-        // A narrow terminal wraps it rather than cutting where it applies.
-        let rows = screen(&a, 60, 24);
-        let s = rows.join("\n");
-        let text: String = rows
-            .iter()
-            .map(|r| r.trim().trim_matches('│').trim().to_string() + " ")
-            .collect();
-        assert!(
-            text.contains("always: allow mcp__plugin_tailbus_tailbus__msg_send in every folder"),
-            "{s}"
-        );
-        assert!(s.contains("always allow"), "{s}");
+        assert!(!s.contains("always saves:"), "{s}");
     }
 
     // A subagent's permission prompt says which subagent asks.
@@ -3600,6 +3829,8 @@ mod tests {
             diff: Some(diff::diff("old\n", "new\n", 3)),
             from: None,
             by: None,
+            relayed: false,
+            fits: std::cell::Cell::new(true),
             scroll: Default::default(),
         });
         let s = screen(&a, 80, 24).join("\n");
@@ -3623,6 +3854,8 @@ mod tests {
             diff: None,
             from: None,
             by: None,
+            relayed: false,
+            fits: std::cell::Cell::new(true),
             scroll: Default::default(),
         }
     }

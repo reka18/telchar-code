@@ -611,7 +611,7 @@ async fn a_phone_answers_always_only_to_claude_codes_own_prompts() {
         ),
         access: None,
     };
-    let rule = "allow mcp__plugin_tailbus_tailbus__msg_send in every folder";
+    let rule = "in every folder: allow mcp__plugin_tailbus_tailbus__msg_send";
     // (request, relayed by Telchar's Claude Code relay, asked for another
     // session, "always" allowed)
     let cases: Vec<(Request, bool, Option<&str>, bool)> = vec![
@@ -624,6 +624,7 @@ async fn a_phone_answers_always_only_to_claude_codes_own_prompts() {
     ];
     for (req, relayed, by, allowed) in cases {
         let a = a.clone();
+        let by_name = by;
         let by = by.map(str::to_string);
         let asking = std::thread::spawn(move || {
             let _r = relayed.then(crate::permission::relaying);
@@ -648,6 +649,13 @@ async fn a_phone_answers_always_only_to_claude_codes_own_prompts() {
             drop(shown);
         } else {
             assert!(p.get("always").is_none(), "{p}");
+            if relayed && by_name.is_some() {
+                assert_eq!(
+                    p["save"],
+                    json!(["for this session: allow mcp__plugin_tailbus_tailbus__msg_send"]),
+                    "only this session's rule is shown"
+                );
+            }
             assert_eq!(code(&r), (400, Some("bad_request")), "{p}");
             // Still open: the terminal answers it.
             shown.send(Reply::Once).unwrap();

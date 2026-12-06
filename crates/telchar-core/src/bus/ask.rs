@@ -56,6 +56,10 @@ pub enum AskBody {
         /// agent.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         save: Vec<String>,
+        /// Claude Code asks it, relayed by the agent's Telchar (D96): the
+        /// sender's dialog shows its rules for this session (D108).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        claude: bool,
     },
     /// Questions, as the `question` tool asks them.
     Question { prompts: Vec<Prompt> },
@@ -69,6 +73,7 @@ impl AskBody {
             title: req.title.clone(),
             access: req.access.map(|a| a.as_str().to_string()),
             save: crate::permission::always_saves(req),
+            claude: crate::permission::relayed(),
         }
     }
 }
@@ -534,7 +539,9 @@ pub fn shown(m: &Message) -> Option<AskBody> {
             title,
             access,
             save,
+            claude,
         } => AskBody::Permission {
+            claude,
             save: save
                 .into_iter()
                 .take(SHOWN_SAVES)
@@ -604,6 +611,7 @@ impl Asked {
                     title,
                     access,
                     save,
+                    claude,
                 } => {
                     let req = Request {
                         action,
@@ -623,6 +631,9 @@ impl Asked {
                         .lock()
                         .unwrap()
                         .insert(m.id.clone(), Open::Permission(race.clone()));
+                    // A Claude Code prompt shows as one, for this session
+                    // only: `by` keeps "always" off (D24, D108).
+                    let _claude = claude.then(crate::permission::relaying);
                     asker
                         .ask_racing(&req, Some(&by), &race)
                         .map(|r| AnswerBody::of_reply(&r))

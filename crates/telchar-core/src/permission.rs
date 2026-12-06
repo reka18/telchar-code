@@ -1138,8 +1138,9 @@ pub fn always_saves(req: &Request) -> Vec<String> {
     safe_saves(req)
 }
 
-/// How the title of a prompt Claude Code asks (D96) starts. Its `save`
-/// lines already say what "always" allows and where (D108).
+/// How the title of a prompt Claude Code asks (D96) starts. Only for
+/// people to read: what Telchar does with a prompt goes by [`relayed`],
+/// never by its title.
 pub const CLAUDE_CODE_ASKS: &str = "Claude Code asks: ";
 
 thread_local! {
@@ -1169,15 +1170,31 @@ pub fn relayed() -> bool {
     RELAYING.with(|r| r.get())
 }
 
-/// A one-line description of [`always_saves`], for prompts: for Claude
-/// Code's prompts, what "always" allows and where (`always: allow
-/// mcp__s__t in every folder`, D108).
+/// A one-line description of [`always_saves`], for prompts asked on this
+/// thread (see [`summary`]).
 pub fn always_summary(req: &Request) -> String {
+    summary(req, relayed(), false)
+}
+
+/// What answering `req` remembers, in one line, for its prompt. For a
+/// prompt Claude Code asks (`claude`, D108), each rule with where it
+/// applies (`always, in every folder: allow mcp__s__t`); when the person
+/// can only answer "for this session" (`peer`: another session's turn, a
+/// bus ask), the rules for this session only.
+pub fn summary(req: &Request, claude: bool, peer: bool) -> String {
     let saves = always_saves(req);
+    if claude && peer {
+        let lines = telchar_ai::claude_agent::relay::for_session(&saves);
+        return if lines.is_empty() {
+            "for this session: saves nothing (same as once)".into()
+        } else {
+            lines.join("; ")
+        };
+    }
     if saves.is_empty() {
         "always: saves nothing (same as once)".into()
-    } else if req.title.starts_with(CLAUDE_CODE_ASKS) {
-        format!("always: {}", saves.join(", "))
+    } else if claude {
+        format!("always, {}", saves.join("; "))
     } else {
         format!("always saves {}: {}", req.action, saves.join(", "))
     }

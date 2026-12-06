@@ -68,19 +68,27 @@ fn a_relayed_claude_code_prompt_shows_its_rule_bounded() {
         "Claude Code asks: mcp__plugin_tailbus_tailbus__msg_send: {}",
         None,
     );
-    r.save = vec!["allow mcp__plugin_tailbus_tailbus__msg_send in every folder".into()];
+    r.save = vec!["in every folder: allow mcp__plugin_tailbus_tailbus__msg_send".into()];
+    // Marked as Claude Code's only when Telchar's relay asks it.
     let text = serde_json::to_string(&AskBody::permission(&r)).unwrap();
-    let Some(AskBody::Permission { save, title, .. }) = shown(&msg(Kind::Ask, &text, None)) else {
+    assert!(!text.contains("claude"), "{text}");
+    let text = {
+        let _r = crate::permission::relaying();
+        serde_json::to_string(&AskBody::permission(&r)).unwrap()
+    };
+    let Some(AskBody::Permission { save, claude, .. }) = shown(&msg(Kind::Ask, &text, None)) else {
         panic!()
     };
     assert_eq!(save, r.save);
-    assert!(title.starts_with(crate::permission::CLAUDE_CODE_ASKS));
+    assert!(claude);
+    assert!(!crate::permission::relayed());
     let body = AskBody::Permission {
         action: "x".into(),
         resources: vec![],
         title: "t".into(),
         access: None,
         save: (0..100).map(|_| "é".repeat(5000)).collect(),
+        claude: false,
     };
     let text = serde_json::to_string(&body).unwrap();
     let Some(AskBody::Permission { save, .. }) = shown(&msg(Kind::Ask, &text, None)) else {

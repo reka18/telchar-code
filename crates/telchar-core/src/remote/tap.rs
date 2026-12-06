@@ -1430,7 +1430,15 @@ impl SlotAsker {
         // A phone may answer "always" only to a prompt Claude Code asks in
         // this session's own turn, with a rule to save (D108); never to
         // Telchar's own prompts, nor in a turn another session started.
-        let always = crate::permission::relayed() && by.is_none() && !req.save.is_empty();
+        let relayed = crate::permission::relayed();
+        let always = relayed && by.is_none() && !req.save.is_empty();
+        // When the phone can only answer "for this session", a Claude Code
+        // prompt's lines say each rule is for this session.
+        let save = if relayed && by.is_some() {
+            telchar_ai::claude_agent::relay::for_session(&req.save)
+        } else {
+            req.save.clone()
+        };
         let open = tap.open(
             &id,
             Open::Permission {
@@ -1440,7 +1448,7 @@ impl SlotAsker {
             },
         );
         let mut ev = json!({"type": "permission", "id": id, "action": req.action,
-            "resources": req.resources, "title": req.title, "save": req.save});
+            "resources": req.resources, "title": req.title, "save": save});
         if always {
             ev["always"] = json!(true);
         }
@@ -2245,7 +2253,7 @@ mod tests {
         let p = evs.iter().find(|e| e["type"] == "permission").unwrap();
         assert_eq!(
             p["save"],
-            json!(["allow mcp__plugin_tailbus_tailbus__msg_send in every folder"])
+            json!(["in every folder: allow mcp__plugin_tailbus_tailbus__msg_send"])
         );
         // Telchar's relay marks it as Claude Code's: a phone may answer
         // "always" (D108). The same request asked any other way may not.
