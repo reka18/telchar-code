@@ -74,7 +74,10 @@ pub struct Own {
 
 impl Own {
     /// The `--settings` Claude Code is given: the protected paths as deny
-    /// rules for its file tools, a second layer under Telchar's hook.
+    /// rules for its file tools, a second layer under Telchar's hook; and
+    /// in a read-only run every MCP tool denied ([`DENY_MCP`]), so no allow
+    /// rule, one "always" saved included, lets one act (D108, a small
+    /// exception to D97's "Claude Code's own protection only").
     pub fn settings(&self) -> Value {
         let mut deny = Vec::new();
         for p in &self.protected {
@@ -89,9 +92,17 @@ impl Own {
                 }
             }
         }
+        if self.read_only {
+            deny.push(DENY_MCP.to_string());
+        }
         json!({"permissions": {"deny": deny}})
     }
 }
+
+/// Claude Code's deny rule for every MCP tool of every server: a bare-name
+/// glob, which takes them out of Claude's context and outranks any allow
+/// rule in every mode.
+pub const DENY_MCP: &str = "mcp__*";
 
 /// A path in Claude Code's rule syntax: an absolute path starts with `//`.
 fn rule_path(p: &str) -> String {
@@ -445,6 +456,25 @@ mod tests {
                 assert!(deny.contains(&rule), "{rule} not in {deny:?}");
             }
         }
+    }
+
+    /// D108: a read-only run denies every MCP tool in `--settings`; any
+    /// other run doesn't.
+    #[test]
+    fn a_read_only_run_denies_every_mcp_tool() {
+        let deny = |read_only: bool| own(read_only).settings()["permissions"]["deny"].clone();
+        let ro = deny(true);
+        assert!(ro.as_array().unwrap().iter().any(|r| r == DENY_MCP), "{ro}");
+        assert!(ro
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap().starts_with("Edit(")));
+        let rw = deny(false);
+        assert!(
+            !rw.as_array().unwrap().iter().any(|r| r == DENY_MCP),
+            "{rw}"
+        );
     }
 
     #[test]
