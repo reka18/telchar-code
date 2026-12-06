@@ -3005,7 +3005,8 @@ impl App {
                     None
                 };
                 let peer = by.is_some();
-                // Nothing to remember: only once or no are offered (D96).
+                // Nothing to remember (no rule can be written for the
+                // call): only once or no are offered (D96, D108).
                 let once_only = req.save.is_empty();
                 let answer = match (bound, k.code) {
                     (Some("permission.allow.once"), _) => Some(Reply::Once),

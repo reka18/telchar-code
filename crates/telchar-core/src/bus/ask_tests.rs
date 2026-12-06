@@ -26,22 +26,70 @@ fn req(action: &str, resources: &[&str], title: &str, access: Option<Access>) ->
     Request {
         action: action.into(),
         resources: resources.iter().map(|s| s.to_string()).collect(),
-        save: vec!["never sent".into()],
+        save: vec!["rm *".into()],
         title: title.into(),
         access,
     }
 }
 
+/// An ask carries what allowing it allows, for the sender to show (D108);
+/// the sender's answer still saves nothing.
 #[test]
-fn a_permission_ask_carries_the_request_but_no_rule_to_save() {
+fn a_permission_ask_carries_what_it_would_allow() {
     let r = req("shell", &["rm -rf x"], "rm -rf x", Some(Access::Write));
     let text = serde_json::to_string(&AskBody::permission(&r)).unwrap();
-    assert!(!text.contains("never sent"), "{text}");
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["type"], "permission");
     assert_eq!(v["access"], "write");
+    assert_eq!(v["save"], serde_json::json!(["rm *"]));
     let back: AskBody = serde_json::from_str(&text).unwrap();
     assert_eq!(back, AskBody::permission(&r));
+    // An older Telchar's ask, without it, still reads.
+    let old = r#"{"type":"permission","action":"shell","resources":[],"title":"t"}"#;
+    let Some(AskBody::Permission { save, .. }) = serde_json::from_str(old).ok() else {
+        panic!()
+    };
+    assert!(save.is_empty());
+    // Nothing to save, nothing sent.
+    let mut none = r.clone();
+    none.save.clear();
+    let text = serde_json::to_string(&AskBody::permission(&none)).unwrap();
+    assert!(!text.contains("save"), "{text}");
+}
+
+/// A Claude Code prompt asked over the bus shows the sender the rule, so
+/// the sender's dialog offers "for this session" (D108); however many or
+/// long the lines, what's shown is bounded.
+#[test]
+fn a_relayed_claude_code_prompt_shows_its_rule_bounded() {
+    let mut r = req(
+        "mcp__plugin_tailbus_tailbus__msg_send",
+        &["mcp__plugin_tailbus_tailbus__msg_send: {}"],
+        "Claude Code asks: mcp__plugin_tailbus_tailbus__msg_send: {}",
+        None,
+    );
+    r.save = vec!["allow mcp__plugin_tailbus_tailbus__msg_send in every folder".into()];
+    let text = serde_json::to_string(&AskBody::permission(&r)).unwrap();
+    let Some(AskBody::Permission { save, title, .. }) = shown(&msg(Kind::Ask, &text, None)) else {
+        panic!()
+    };
+    assert_eq!(save, r.save);
+    assert!(title.starts_with(crate::permission::CLAUDE_CODE_ASKS));
+    let body = AskBody::Permission {
+        action: "x".into(),
+        resources: vec![],
+        title: "t".into(),
+        access: None,
+        save: (0..100).map(|_| "é".repeat(5000)).collect(),
+    };
+    let text = serde_json::to_string(&body).unwrap();
+    let Some(AskBody::Permission { save, .. }) = shown(&msg(Kind::Ask, &text, None)) else {
+        panic!()
+    };
+    assert_eq!(save.len(), SHOWN_SAVES);
+    assert!(save
+        .iter()
+        .all(|l| l.chars().count() == SHOWN_SAVE_CHARS + 1 && l.ends_with('…')));
 }
 
 /// Bounded property: whatever the strings (quotes, newlines, control

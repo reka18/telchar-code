@@ -50,6 +50,12 @@ pub enum AskBody {
         /// agent's project.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         access: Option<String>,
+        /// What allowing it for the session allows, one line each, for
+        /// the sender's prompt to show (D108). Nothing is saved by the
+        /// sender: the answer is at most "for this session", kept by the
+        /// agent.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        save: Vec<String>,
     },
     /// Questions, as the `question` tool asks them.
     Question { prompts: Vec<Prompt> },
@@ -62,9 +68,14 @@ impl AskBody {
             resources: req.resources.clone(),
             title: req.title.clone(),
             access: req.access.map(|a| a.as_str().to_string()),
+            save: crate::permission::always_saves(req),
         }
     }
 }
+
+/// The most `save` lines a shown ask keeps, and the longest line.
+const SHOWN_SAVES: usize = 16;
+const SHOWN_SAVE_CHARS: usize = 500;
 
 /// An answer to an ask: one of its fields is set.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -522,7 +533,16 @@ pub fn shown(m: &Message) -> Option<AskBody> {
             resources,
             title,
             access,
+            save,
         } => AskBody::Permission {
+            save: save
+                .into_iter()
+                .take(SHOWN_SAVES)
+                .map(|l| match l.char_indices().nth(SHOWN_SAVE_CHARS) {
+                    Some((at, _)) => format!("{}…", &l[..at]),
+                    None => l,
+                })
+                .collect(),
             title: format!(
                 "{} (asked by {}, working on your request)",
                 if title.is_empty() { &action } else { &title },
@@ -583,12 +603,14 @@ impl Asked {
                     resources,
                     title,
                     access,
+                    save,
                 } => {
                     let req = Request {
                         action,
                         resources,
-                        // Nothing is saved here: the answer is the agent's.
-                        save: vec![],
+                        // Shown, never saved here: the answer is the
+                        // agent's, and at most "for this session".
+                        save,
                         title,
                         access: match access.as_deref() {
                             Some("read") => Some(Access::Read),

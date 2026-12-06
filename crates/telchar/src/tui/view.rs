@@ -291,8 +291,8 @@ fn permission_keys_for(
 }
 
 /// The keys of a request with nothing to remember (no rule to save, as
-/// when Claude Code suggests none, D96): only once or no, as Claude Code's
-/// own dialog offers then.
+/// for a Claude Code call no rule can be written for, D108): only once or
+/// no.
 fn once_permission_keys(k: &super::keymap::Keymap) -> String {
     let key = |id: &str| match k.hint(id) {
         h if h.is_empty() => String::new(),
@@ -332,11 +332,35 @@ fn permission_lines(
         hard_wrap(&escape_controls(&format!("> {feedback}")), width)
     };
     let must = hints.len() + fb.len();
+    // What the request is for and what "always" saves. For Claude Code's
+    // prompts the title names the tool, and what "always" allows and where
+    // is wrapped, never cut, so the person sees all of it (D108).
+    let summary = telchar_core::permission::always_summary(req);
+    let action_rows: Vec<String> = if req
+        .title
+        .starts_with(telchar_core::permission::CLAUDE_CODE_ASKS)
+    {
+        let mut w = wrap(&display_safe(&summary), width);
+        if w.len() > 3 {
+            w.truncate(3);
+            w[2] = cut(&format!("{}…", w[2]), width);
+        }
+        w
+    } else {
+        vec![cut(
+            &display_safe(&format!("action: {} · {summary}", req.action)),
+            width,
+        )]
+    };
     // Optional rows, shed (last first) until the request text gets room.
     let (mut source, mut action, mut blank, mut show_fb_hint, mut fb_blank) =
         (from.is_some(), true, true, true, !fb.is_empty());
     let fixed = |s: bool, a: bool, b: bool, h: bool, f: bool| {
-        must + s as usize + a as usize + b as usize + if h { fb_hint.len() } else { 0 } + f as usize
+        must + s as usize
+            + if a { action_rows.len() } else { 0 }
+            + b as usize
+            + if h { fb_hint.len() } else { 0 }
+            + f as usize
     };
     let want = title.len().min(3);
     while rows < fixed(source, action, blank, show_fb_hint, fb_blank) + want {
@@ -396,17 +420,11 @@ fn permission_lines(
         budget = 0;
     }
     if action {
-        lines.push(Line::from(Span::styled(
-            cut(
-                &display_safe(&format!(
-                    "action: {} · {}",
-                    req.action,
-                    telchar_core::permission::always_summary(req)
-                )),
-                width,
-            ),
-            dim(),
-        )));
+        lines.extend(
+            action_rows
+                .into_iter()
+                .map(|r| Line::from(Span::styled(r, dim()))),
+        );
     }
     if let Some(d) = diff.filter(|_| budget >= 3) {
         lines.push(Line::default());
@@ -2787,9 +2805,9 @@ fn draw_modal(f: &mut Frame, area: Rect, m: &Modal, app: &App) {
 #[cfg(test)]
 mod tests {
 
-    /// D96: a request with nothing to remember (Claude Code suggested no
-    /// rule) offers only once or no; with a rule to save, always (or, in
-    /// another session's turn, "for this session").
+    /// D96, D108: a request with nothing to remember offers only once or
+    /// no; with a rule to save, always (or, in another session's turn, "for
+    /// this session").
     #[test]
     fn a_request_with_nothing_to_remember_offers_only_once_or_no() {
         let k = super::super::keymap::Keymap::new(
@@ -2810,7 +2828,7 @@ mod tests {
             assert!(!keys.contains("always"), "{keys}");
             assert!(!keys.contains("for this session"), "{keys}");
         }
-        let save = vec!["Bash(make:*)".to_string()];
+        let save = vec!["allow Bash(make) in every folder".to_string()];
         assert!(permission_keys_for(&req(save.clone()), false, &k).contains("always allow"));
         assert!(permission_keys_for(&req(save), true, &k).contains("for this session"));
     }
@@ -3290,6 +3308,49 @@ mod tests {
             "  └ interrupted · 4 tool calls (ctrl+o to expand)"
         );
         assert!(t[0].starts_with("│ Explore Subagent"), "{t:?}");
+    }
+
+    /// D108: a Claude Code prompt Claude suggested no rule for offers
+    /// "always", and says what it allows and where.
+    #[test]
+    fn a_claude_code_prompt_shows_what_always_allows_and_where() {
+        use crate::tui::bridge::Ev;
+        let request = serde_json::json!({"tool_name": "mcp__plugin_tailbus_tailbus__msg_send",
+            "input": {"to": "peer", "text": "done"}});
+        let ask = telchar_ai::claude_agent::relay::ask_of(&request);
+        let req = telchar_core::permission::Request {
+            action: ask.tool.clone(),
+            resources: vec![ask.title.clone()],
+            save: ask.save.clone(),
+            title: format!(
+                "{}{}",
+                telchar_core::permission::CLAUDE_CODE_ASKS,
+                ask.title
+            ),
+            access: None,
+        };
+        let mut a = App::new();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        a.on_event(Ev::Permission(req, tx));
+        let s = screen(&a, 140, 24).join("\n");
+        assert!(
+            s.contains("always: allow mcp__plugin_tailbus_tailbus__msg_send in every folder"),
+            "{s}"
+        );
+        assert!(s.contains("always allow"), "{s}");
+        assert!(s.contains("[y] allow once"), "{s}");
+        // A narrow terminal wraps it rather than cutting where it applies.
+        let rows = screen(&a, 60, 24);
+        let s = rows.join("\n");
+        let text: String = rows
+            .iter()
+            .map(|r| r.trim().trim_matches('│').trim().to_string() + " ")
+            .collect();
+        assert!(
+            text.contains("always: allow mcp__plugin_tailbus_tailbus__msg_send in every folder"),
+            "{s}"
+        );
+        assert!(s.contains("always allow"), "{s}");
     }
 
     // A subagent's permission prompt says which subagent asks.

@@ -21,8 +21,10 @@ pub struct Ask {
     pub input: Value,
     /// One line about the call, for the prompt.
     pub title: String,
-    /// The rules Claude Code suggests saving, in its rule syntax
-    /// (`Bash(npm test:*)`): what "always" and "for this session" allow.
+    /// What "always" allows and where, one line each
+    /// (`allow Bash(npm test:*) in this project`): Claude Code's own
+    /// suggestions, else the rule Telchar makes for the call (D108).
+    /// Empty when there's nothing to save: then only once or no.
     pub save: Vec<String>,
     /// Why Claude Code asks, when it says.
     pub reason: Option<String>,
@@ -35,7 +37,8 @@ pub enum Answer {
     /// Allowed for the rest of this Claude Code session.
     Session,
     /// Allowed, and Claude Code saves its suggested rules where it
-    /// suggested (the user's Claude settings).
+    /// suggested, or, when it suggested none, the rule Telchar makes for
+    /// the call in the user's Claude settings (D108).
     Always,
     /// Refused, with what the user said, if anything.
     Deny(Option<String>),
@@ -120,36 +123,183 @@ fn rule_text(rule: &Value) -> Option<String> {
     })
 }
 
-/// The rules Claude Code's suggestions would allow, for the prompt.
+/// Where a permission update applies, for the prompt (D108): Claude
+/// Code's settings destinations in words.
+fn applies(destination: &Value) -> &'static str {
+    match destination.as_str() {
+        Some("userSettings") => " in every folder",
+        Some("localSettings") => " in this project",
+        Some("projectSettings") => " in this project, for everyone who shares it",
+        Some("session") => " for this session",
+        Some("cliArg") => " for this run",
+        _ => "",
+    }
+}
+
+/// What permission updates allow, and where, for the prompt:
+/// `allow Bash(npm test:*) in this project`, `allow mcp__s__t in every
+/// folder`, `add folder /x for this session`, `switch to acceptEdits mode
+/// for this session`.
 pub fn saves(suggestions: &[Value]) -> Vec<String> {
     let mut out = Vec::new();
+    let mut push = |t: String| {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    };
     for s in suggestions {
+        let at = applies(&s["destination"]);
         match s["type"].as_str() {
             Some("addRules") | Some("replaceRules") if s["behavior"] == "allow" => {
                 for r in s["rules"].as_array().into_iter().flatten() {
                     if let Some(t) = rule_text(r) {
-                        if !out.contains(&t) {
-                            out.push(t);
-                        }
+                        push(format!("allow {t}{at}"));
                     }
                 }
             }
             Some("addDirectories") => {
                 for d in s["directories"].as_array().into_iter().flatten() {
                     if let Some(d) = d.as_str() {
-                        out.push(format!("folder {d}"));
+                        push(format!("add folder {d}{at}"));
                     }
                 }
             }
             Some("setMode") => {
                 if let Some(m) = s["mode"].as_str() {
-                    out.push(format!("mode {m}"));
+                    push(format!("switch to {m} mode{at}"));
                 }
             }
             _ => {}
         }
     }
     out
+}
+
+/// Claude Code's tools that ask Telchar only to be shown (questions, plan
+/// mode): "always" never saves a rule of Telchar's making for them.
+const NEVER_SAVED: &[&str] = &["AskUserQuestion", "ExitPlanMode", "EnterPlanMode"];
+/// Claude Code's shell tools: a rule is the exact command.
+const SHELLS: &[&str] = &["Bash", "PowerShell"];
+/// Claude Code's tools that change a file: a rule is an `Edit` path rule,
+/// which Claude Code checks for all of them.
+const EDITS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
+/// Claude Code's tools that read one file: a `Read` path rule.
+const READS_FILE: &[&str] = &["Read", "NotebookRead"];
+/// Claude Code's tools that search a folder: a `Read` rule for under it.
+const SEARCHES: &[&str] = &["Grep", "Glob", "LS"];
+/// Longer commands always prompt in Claude Code, so a rule is no use.
+const MAX_COMMAND: usize = 10_000;
+
+/// `path` as an absolute path rule in Claude Code's syntax (`//abs/path`,
+/// gitignore patterns), when it can be written so that it matches only
+/// that path: absolute, with no `.`/`..` steps, and no character a
+/// gitignore pattern would read as a wildcard, an escape or a negation.
+fn path_rule(path: &str) -> Option<String> {
+    if !path.starts_with('/') || path.len() < 2 || path.ends_with(' ') {
+        return None;
+    }
+    if path
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '\\' | '!') || c.is_control())
+    {
+        return None;
+    }
+    if path.split('/').any(|step| step == "." || step == "..") {
+        return None;
+    }
+    Some(format!("/{}", path.trim_end_matches('/')))
+}
+
+/// A URL's host, for a `WebFetch(domain:…)` rule: http(s) only, a plain
+/// host name or IPv4 address.
+fn url_host(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default();
+    let ok = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        && !host.starts_with('.')
+        && !host.ends_with('.');
+    ok.then(|| host.to_ascii_lowercase())
+}
+
+/// The rule "always" saves for a call when Claude Code suggests nothing to
+/// save (D108), as Claude Code's `{toolName, ruleContent}`: the narrowest
+/// rule in its syntax that covers this call.
+///
+/// - Bash or PowerShell: the exact command (none when it has a `*`, which
+///   Claude Code would read as a wildcard).
+/// - A file tool: its absolute path, `Edit(//path)` for tools that change
+///   files, `Read(//path)` for reading one, `Read(//folder/**)` for a
+///   search of a folder.
+/// - WebFetch: the URL's domain, `WebFetch(domain:host)`.
+/// - An MCP tool or any other tool: its bare name.
+///
+/// `None` when no such rule can be written: then "always" isn't offered.
+pub fn fallback_rule(tool: &str, input: &Value) -> Option<Value> {
+    let named = |name: &str, content: String| json!({"toolName": name, "ruleContent": content});
+    let text = |k: &str| input[k].as_str().filter(|s| !s.trim().is_empty());
+    if tool.is_empty() || NEVER_SAVED.contains(&tool) {
+        return None;
+    }
+    if tool.contains(['(', ')']) || tool.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if SHELLS.contains(&tool) {
+        let c = text("command")?;
+        if c.contains('*') || c.chars().count() > MAX_COMMAND {
+            return None;
+        }
+        return Some(named(tool, c.to_string()));
+    }
+    if EDITS.contains(&tool) {
+        let p = text("file_path").or_else(|| text("notebook_path"))?;
+        return Some(named("Edit", path_rule(p)?));
+    }
+    if READS_FILE.contains(&tool) {
+        let p = text("file_path").or_else(|| text("notebook_path"))?;
+        return Some(named("Read", path_rule(p)?));
+    }
+    if SEARCHES.contains(&tool) {
+        let p = text("path")?;
+        let dir = path_rule(p)?;
+        return Some(named("Read", format!("{}/**", dir.trim_end_matches('/'))));
+    }
+    if tool == "WebFetch" {
+        let host = url_host(text("url")?)?;
+        return Some(named(tool, format!("domain:{host}")));
+    }
+    Some(json!({"toolName": tool}))
+}
+
+/// What "always" sends Claude Code for `request` (D108): its own
+/// suggestions when they save anything, exactly as it made them; else the
+/// [`fallback_rule`] for the call, saved in the user's Claude settings
+/// (`userSettings`, for every folder); else nothing.
+pub fn always_updates(request: &Value) -> Vec<Value> {
+    let suggestions = request["permission_suggestions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !saves(&suggestions).is_empty() {
+        return suggestions;
+    }
+    let tool = request["tool_name"].as_str().unwrap_or_default();
+    match fallback_rule(tool, &request["input"]) {
+        Some(rule) => vec![json!({
+            "type": "addRules",
+            "rules": [rule],
+            "behavior": "allow",
+            "destination": "userSettings",
+        })],
+        None => Vec::new(),
+    }
 }
 
 /// One line about a call, for the prompt.
@@ -190,10 +340,6 @@ pub fn ask_of(request: &Value) -> Ask {
         .unwrap_or_default()
         .to_string();
     let input = request["input"].clone();
-    let suggestions = request["permission_suggestions"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
     let reason = request["decision_reason"]
         .as_str()
         .or(request["description"].as_str())
@@ -201,7 +347,7 @@ pub fn ask_of(request: &Value) -> Ask {
         .filter(|r| !r.is_empty());
     Ask {
         title: title(&tool, &input),
-        save: saves(&suggestions),
+        save: saves(&always_updates(request)),
         tool,
         input,
         reason,
@@ -233,16 +379,13 @@ fn strip_ansi(s: &str) -> String {
 }
 
 /// Claude Code's answer to a permission request answered `answer`: allow
-/// with the input as it was, adding Claude Code's own suggestions as rules
-/// for "always" (where it suggested saving them) or, for this session
-/// only, for "for this session"; or deny, stopping the turn unless the
-/// user said why.
+/// with the input as it was, adding [`always_updates`] (Claude Code's own
+/// suggestions, else the rule Telchar makes for the call) as rules for
+/// "always" (where they say) or, for this session only, for "for this
+/// session"; or deny, stopping the turn unless the user said why.
 pub fn reply(request: &Value, answer: &Answer) -> Value {
     let input = request["input"].clone();
-    let suggestions = request["permission_suggestions"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let suggestions = always_updates(request);
     let id = request["tool_use_id"].clone();
     let mut r = match answer {
         Answer::Once => json!({
@@ -386,7 +529,13 @@ mod tests {
         let a = ask_of(&request());
         assert_eq!(a.tool, "Bash");
         assert_eq!(a.title, "Bash: npm test");
-        assert_eq!(a.save, vec!["Bash(npm test:*)", "mode acceptEdits"]);
+        assert_eq!(
+            a.save,
+            vec![
+                "allow Bash(npm test:*) in this project",
+                "switch to acceptEdits mode for this session"
+            ]
+        );
         assert_eq!(a.reason.as_deref(), Some("ask rule"));
     }
 
@@ -420,9 +569,200 @@ mod tests {
         assert!(r["message"].as_str().unwrap().ends_with("use yarn"));
     }
 
+    fn rule(tool: &str, input: Value) -> Option<String> {
+        fallback_rule(tool, &input).map(|r| rule_text(&r).unwrap())
+    }
+
+    /// D108: with no suggestion from Claude Code, "always" saves the
+    /// narrowest rule in its syntax for the call.
     #[test]
-    fn session_and_always_without_suggestions_allow_only_this_call() {
-        let req = json!({"tool_name": "Edit", "input": {"file_path": "/a"}});
+    fn the_rule_made_for_each_kind_of_tool() {
+        let tailbus = "mcp__plugin_tailbus_tailbus__msg_send";
+        assert_eq!(
+            rule(tailbus, json!({"to": "x", "text": "hi (there)"})).as_deref(),
+            Some(tailbus),
+            "an MCP tool: its bare name, whatever its input"
+        );
+        assert_eq!(
+            rule("WebSearch", json!({"query": "q"})).as_deref(),
+            Some("WebSearch")
+        );
+        assert_eq!(rule("Agent", json!(null)).as_deref(), Some("Agent"));
+        // The shell: the exact command.
+        assert_eq!(
+            rule("Bash", json!({"command": "cargo test -p x"})).as_deref(),
+            Some("Bash(cargo test -p x)")
+        );
+        assert_eq!(
+            rule("PowerShell", json!({"command": "Get-Date"})).as_deref(),
+            Some("PowerShell(Get-Date)")
+        );
+        // File tools: an absolute path rule (`//`), `Edit` for every tool
+        // that changes files, `Read` for reading, a folder's contents for
+        // a search.
+        for t in ["Edit", "Write", "MultiEdit"] {
+            assert_eq!(
+                rule(t, json!({"file_path": "/Users/me/app/src/main.rs"})).as_deref(),
+                Some("Edit(//Users/me/app/src/main.rs)"),
+                "{t}"
+            );
+        }
+        assert_eq!(
+            rule("NotebookEdit", json!({"notebook_path": "/w/a b.ipynb"})).as_deref(),
+            Some("Edit(//w/a b.ipynb)")
+        );
+        assert_eq!(
+            rule("Read", json!({"file_path": "/etc/hosts"})).as_deref(),
+            Some("Read(//etc/hosts)")
+        );
+        assert_eq!(
+            rule("Grep", json!({"pattern": "x", "path": "/opt/lib/"})).as_deref(),
+            Some("Read(//opt/lib/**)")
+        );
+        assert_eq!(
+            rule("WebFetch", json!({"url": "https://User@Docs.RS:443/a?b"})).as_deref(),
+            Some("WebFetch(domain:docs.rs)")
+        );
+    }
+
+    /// No rule when none would match only this call, or there's nothing
+    /// to match: then "always" isn't offered at all.
+    #[test]
+    fn no_rule_when_none_is_narrow_enough() {
+        for (tool, input) in [
+            // Empty input, or none.
+            ("", json!({})),
+            ("Bash", json!({})),
+            ("Bash", json!({"command": "   "})),
+            ("Bash", json!(null)),
+            ("Edit", json!({})),
+            ("Read", json!({"file_path": 3})),
+            ("Grep", json!({"pattern": "x"})),
+            ("WebFetch", json!({})),
+            // A `*` in a command is a wildcard to Claude Code.
+            ("Bash", json!({"command": "rm *.tmp"})),
+            ("Bash", json!({"command": "ls:*"})),
+            ("Bash", json!({"command": "x".repeat(MAX_COMMAND + 1)})),
+            // Paths: relative, `..`, gitignore's wildcards, escapes and
+            // negation, the root.
+            ("Edit", json!({"file_path": "src/main.rs"})),
+            ("Edit", json!({"file_path": "/a/../etc/passwd"})),
+            ("Edit", json!({"file_path": "/a/./b"})),
+            ("Write", json!({"file_path": "/a/*.rs"})),
+            ("Write", json!({"file_path": "/a/b?"})),
+            ("Write", json!({"file_path": "/a/[ab]"})),
+            ("Write", json!({"file_path": "/a/\\b"})),
+            ("Write", json!({"file_path": "/a/!b"})),
+            ("Write", json!({"file_path": "/a/b "})),
+            ("Write", json!({"file_path": "/a/\nb"})),
+            ("Write", json!({"file_path": "/"})),
+            ("Glob", json!({"pattern": "*", "path": "/"})),
+            // URLs other than plain http(s) hosts.
+            ("WebFetch", json!({"url": "file:///etc/passwd"})),
+            ("WebFetch", json!({"url": "https://"})),
+            ("WebFetch", json!({"url": "https://[::1]/"})),
+            ("WebFetch", json!({"url": "https://a b/"})),
+            ("WebFetch", json!({"url": "example.com"})),
+            // Tools that are only shown, and names that aren't a tool's.
+            ("AskUserQuestion", json!({})),
+            ("ExitPlanMode", json!({"plan": "p"})),
+            ("EnterPlanMode", json!({})),
+            ("Bash(rm:*)", json!({})),
+            ("mcp__a b", json!({})),
+        ] {
+            assert_eq!(rule(tool, input.clone()), None, "{tool} {input}");
+        }
+    }
+
+    /// D108: without a suggestion, "always" adds the rule to the user's
+    /// Claude settings and "for this session" to the session; the prompt
+    /// says what and where.
+    #[test]
+    fn without_suggestions_always_saves_the_made_rule_in_user_settings() {
+        let req = json!({"tool_name": "mcp__plugin_tailbus_tailbus__msg_send",
+            "input": {"to": "a", "text": "hi"}, "tool_use_id": "toolu_9"});
+        let a = ask_of(&req);
+        assert_eq!(
+            a.save,
+            vec!["allow mcp__plugin_tailbus_tailbus__msg_send in every folder"]
+        );
+        let r = reply(&req, &Answer::Always);
+        assert_eq!(r["behavior"], "allow");
+        assert_eq!(r["decisionClassification"], "user_permanent");
+        assert_eq!(r["toolUseID"], "toolu_9");
+        assert_eq!(r["updatedInput"], req["input"]);
+        assert_eq!(
+            r["updatedPermissions"],
+            json!([{"type": "addRules",
+                "rules": [{"toolName": "mcp__plugin_tailbus_tailbus__msg_send"}],
+                "behavior": "allow", "destination": "userSettings"}])
+        );
+        let r = reply(&req, &Answer::Session);
+        assert_eq!(r["updatedPermissions"][0]["destination"], "session");
+        assert_eq!(
+            r["updatedPermissions"][0]["rules"][0]["toolName"],
+            "mcp__plugin_tailbus_tailbus__msg_send"
+        );
+        assert!(reply(&req, &Answer::Once)
+            .get("updatedPermissions")
+            .is_none());
+
+        let req = json!({"tool_name": "Bash", "input": {"command": "make check"},
+            "permission_suggestions": []});
+        let r = reply(&req, &Answer::Always);
+        assert_eq!(
+            r["updatedPermissions"][0]["rules"],
+            json!([{"toolName": "Bash", "ruleContent": "make check"}])
+        );
+        assert_eq!(
+            ask_of(&req).save,
+            vec!["allow Bash(make check) in every folder"]
+        );
+
+        let req = json!({"tool_name": "Write", "input": {"file_path": "/w/notes.md"}});
+        assert_eq!(
+            ask_of(&req).save,
+            vec!["allow Edit(//w/notes.md) in every folder"]
+        );
+        assert_eq!(
+            reply(&req, &Answer::Always)["updatedPermissions"][0]["rules"][0]["ruleContent"],
+            "//w/notes.md"
+        );
+    }
+
+    /// A suggestion Claude Code made is kept exactly; one that saves
+    /// nothing (a deny rule, an unknown kind) counts as none.
+    #[test]
+    fn claude_codes_own_suggestions_win() {
+        let mut req = request();
+        let r = reply(&req, &Answer::Always);
+        assert_eq!(r["updatedPermissions"], req["permission_suggestions"]);
+        req["permission_suggestions"] = json!([
+            {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "npm *"}],
+             "behavior": "deny", "destination": "localSettings"},
+            {"type": "somethingNew"},
+        ]);
+        let r = reply(&req, &Answer::Always);
+        assert_eq!(
+            r["updatedPermissions"],
+            json!([{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "npm test"}],
+                "behavior": "allow", "destination": "userSettings"}])
+        );
+        req["permission_suggestions"] = json!([{"type": "addDirectories",
+            "directories": ["/x"], "destination": "session"}]);
+        assert_eq!(ask_of(&req).save, vec!["add folder /x for this session"]);
+        assert_eq!(
+            reply(&req, &Answer::Always)["updatedPermissions"],
+            req["permission_suggestions"]
+        );
+    }
+
+    /// Nothing to save (no suggestion, no rule to make): "for this session"
+    /// and "always" allow only this call.
+    #[test]
+    fn session_and_always_with_nothing_to_save_allow_only_this_call() {
+        let req = json!({"tool_name": "Edit", "input": {"file_path": "rel/a"}});
+        assert!(ask_of(&req).save.is_empty());
         for a in [Answer::Session, Answer::Always] {
             let r = reply(&req, &a);
             assert_eq!(r["behavior"], "allow");

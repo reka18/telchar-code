@@ -1138,11 +1138,19 @@ pub fn always_saves(req: &Request) -> Vec<String> {
     safe_saves(req)
 }
 
-/// A one-line description of [`always_saves`], for prompts.
+/// How the title of a prompt Claude Code asks (D96) starts. Its `save`
+/// lines already say what "always" allows and where (D108).
+pub const CLAUDE_CODE_ASKS: &str = "Claude Code asks: ";
+
+/// A one-line description of [`always_saves`], for prompts: for Claude
+/// Code's prompts, what "always" allows and where (`always: allow
+/// mcp__s__t in every folder`, D108).
 pub fn always_summary(req: &Request) -> String {
     let saves = always_saves(req);
     if saves.is_empty() {
         "always: saves nothing (same as once)".into()
+    } else if req.title.starts_with(CLAUDE_CODE_ASKS) {
+        format!("always: {}", saves.join(", "))
     } else {
         format!("always saves {}: {}", req.action, saves.join(", "))
     }

@@ -325,7 +325,10 @@ async fn a_permission_request_is_shown_as_the_sessions_prompt_and_answered_once(
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].action, "Bash");
     assert!(asked[0].title.contains("npm test"), "{}", asked[0].title);
-    assert_eq!(asked[0].save, vec!["Bash(npm test:*)"]);
+    assert_eq!(
+        asked[0].save,
+        vec!["allow Bash(npm test:*) in this project"]
+    );
     assert_eq!(answer["behavior"], "allow");
     assert_eq!(answer["updatedInput"], json!({"command": "npm test"}));
     assert!(answer.get("updatedPermissions").is_none());
@@ -364,6 +367,130 @@ async fn a_declined_request_is_denied() {
     assert_eq!(answer["behavior"], "deny");
     assert_eq!(answer["interrupt"], false);
     assert!(answer["message"].as_str().unwrap().contains("use yarn"));
+}
+
+const TAILBUS: &str = "mcp__plugin_tailbus_tailbus__msg_send";
+
+/// A turn in which Claude Code asks, with no suggestion, to call
+/// `tool` with `input`, then answers DONE.
+fn unsuggested_script(tool: &str, input: Value) -> Vec<Step> {
+    vec![
+        guarded_startup(),
+        turn_with(vec![
+            init(),
+            tool_use("toolu_u", tool, input.clone()),
+            json!({"type": "control_request", "request_id": "perm-u", "request": {
+                "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "toolu_u",
+                "input": input}}),
+        ]),
+        exchange(
+            "perm-u",
+            vec![
+                tool_result("toolu_u", "ok", false),
+                text("DONE"),
+                result("DONE"),
+            ],
+        ),
+        expect_interrupt(),
+    ]
+}
+
+/// D108: Claude Code suggests no rule for an MCP tool (the tailbus reply
+/// that asked every time): the prompt offers "always" with the tool's
+/// rule, and "always" has Claude Code save it in the user's settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn always_without_a_suggestion_saves_the_tools_rule_in_user_settings() {
+    let _serial = serial();
+    let e = start(unsuggested_script(
+        TAILBUS,
+        json!({"to": "peer", "text": "done"}),
+    ));
+    let l = loaded(e.dir.path());
+    let asker = Arc::new(Recording {
+        reply: Reply::Always,
+        asked: Mutex::default(),
+    });
+    let mut s = Session::new(
+        &l,
+        e.dir.path().to_path_buf(),
+        options(),
+        asker.clone(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(prompt(&mut s, "Reply to the peer.").await.text, "DONE");
+    let answer = answer_to(&e.fake.run(0), "perm-u");
+    close().await;
+    check(&e.fake);
+    let asked = asker.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(
+        asked[0].save,
+        vec![format!("allow {TAILBUS} in every folder")]
+    );
+    assert_eq!(
+        telchar_core::permission::always_summary(&asked[0]),
+        format!("always: allow {TAILBUS} in every folder")
+    );
+    assert_eq!(answer["behavior"], "allow");
+    assert_eq!(
+        answer["updatedPermissions"],
+        json!([{"type": "addRules", "rules": [{"toolName": TAILBUS}],
+            "behavior": "allow", "destination": "userSettings"}])
+    );
+    // Telchar wrote no Claude settings of its own: Claude Code saves it.
+    let claude = e.dir.path().join("claude");
+    assert!(!claude.join("settings.json").exists());
+    assert!(!e.dir.path().join("home/.claude/settings.json").exists());
+}
+
+/// D108: "always" can never get past Telchar's guard. A write to the
+/// hosting files is refused before anyone is asked, so no rule is ever
+/// sent, and the guard's hook refuses the same write whatever rule Claude
+/// Code holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn always_never_gets_past_the_guard() {
+    let _serial = serial();
+    std::env::set_var("XDG_DATA_HOME", data());
+    let hosting = telchar_core::host::settings_path().display().to_string();
+    let input = json!({"file_path": hosting, "content": "{}"});
+    let mut script = unsuggested_script("Write", input.clone());
+    script[2].replies = vec![hook("h-w", "PreToolUse", "Write", input)];
+    script.insert(
+        3,
+        exchange(
+            "h-w",
+            vec![
+                tool_result("toolu_u", "denied", true),
+                text("NO"),
+                result("NO"),
+            ],
+        ),
+    );
+    let e = start(script);
+    let l = loaded(e.dir.path());
+    let asker = Arc::new(Recording {
+        reply: Reply::Always,
+        asked: Mutex::default(),
+    });
+    let mut s = Session::new(
+        &l,
+        e.dir.path().to_path_buf(),
+        options(),
+        asker.clone(),
+        None,
+    )
+    .unwrap();
+    prompt(&mut s, "Change the hosting settings.").await;
+    let run = e.fake.run(0);
+    let refused = answer_to(&run, "perm-u");
+    assert_eq!(refused["behavior"], "deny");
+    assert!(refused.get("updatedPermissions").is_none(), "{refused}");
+    assert!(asker.asked.lock().unwrap().is_empty(), "never asked");
+    let hooked = answer_to(&run, "h-w");
+    assert_eq!(hooked["hookSpecificOutput"]["permissionDecision"], "deny");
+    close().await;
+    check(&e.fake);
 }
 
 /// Another session's turn (over the local bus) can't be why a rule is

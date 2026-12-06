@@ -323,9 +323,10 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
     ) -> telchar_ai::claude_agent::relay::Answer {
         use crate::permission::Reply;
         use telchar_ai::claude_agent::relay::Answer;
+        let asks = crate::permission::CLAUDE_CODE_ASKS;
         let title = match &ask.reason {
-            Some(r) => format!("Claude Code asks: {} ({r})", ask.title),
-            None => format!("Claude Code asks: {}", ask.title),
+            Some(r) => format!("{asks}{} ({r})", ask.title),
+            None => format!("{asks}{}", ask.title),
         };
         let req = crate::permission::Request {
             action: ask.tool.clone(),

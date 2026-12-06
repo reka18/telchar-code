@@ -2192,6 +2192,48 @@ mod tests {
         ));
     }
 
+    /// D108: a Claude Code prompt Claude suggested no rule for reaches the
+    /// phone with the rule "always" would save and where; the phone's
+    /// "session" answer adds that rule for Claude Code's session only.
+    #[test]
+    fn a_relayed_claude_code_prompt_shows_the_phone_its_rule() {
+        use telchar_ai::claude_agent::relay::{self, Relay};
+        let hub = on();
+        let tap = hub.tap_for("ses_1", Info::default(), 0);
+        let slot = TapSlot::default();
+        slot.set(tap.clone());
+        let asker = slot.asker(Arc::new(Fixed(Reply::Session)));
+        tap.turn_start(&Origin::terminal(), Some("x"));
+        let request = json!({"tool_name": "mcp__plugin_tailbus_tailbus__msg_send",
+            "input": {"to": "peer", "text": "done"}, "tool_use_id": "toolu_1"});
+        let r = crate::providers::claude_agent::SessionRelay {
+            gate: crate::permission::Gate::new(vec![], asker),
+            questioner: None,
+        };
+        let answer = r.permission(&relay::ask_of(&request));
+        assert_eq!(answer, relay::Answer::Session);
+        let reply = relay::reply(&request, &answer);
+        assert_eq!(reply["updatedPermissions"][0]["destination"], "session");
+        assert_eq!(
+            reply["updatedPermissions"][0]["rules"][0]["toolName"],
+            "mcp__plugin_tailbus_tailbus__msg_send"
+        );
+        let evs = tap
+            .mirror()
+            .unwrap()
+            .subscribe(Some((hub.epoch(), 0)))
+            .events;
+        let p = evs.iter().find(|e| e["type"] == "permission").unwrap();
+        assert_eq!(
+            p["save"],
+            json!(["allow mcp__plugin_tailbus_tailbus__msg_send in every folder"])
+        );
+        assert!(p["title"]
+            .as_str()
+            .unwrap()
+            .starts_with(crate::permission::CLAUDE_CODE_ASKS));
+    }
+
     struct Answers;
     impl Questioner for Answers {
         fn ask(&self, _: &[Prompt]) -> Option<Vec<Vec<String>>> {
