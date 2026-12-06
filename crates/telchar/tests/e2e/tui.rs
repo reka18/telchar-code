@@ -310,6 +310,44 @@ impl Ui {
         );
     }
 
+    /// Read until the screen as drawn has stayed the same for `quiet`, so
+    /// what a test finds on it (a row to click) is still there when its
+    /// keys or mouse events arrive.
+    pub(crate) async fn wait_still(&mut self, quiet: Duration) {
+        let mut buf = [0u8; 8192];
+        let (stdout, term, screen) = (&mut self.stdout, &mut self.term, &mut self.screen);
+        let still = tokio::time::timeout(Duration::from_secs(30), async {
+            let mut shown = term.screen().contents();
+            let mut since = tokio::time::Instant::now();
+            loop {
+                let left = quiet.saturating_sub(since.elapsed());
+                if left.is_zero() {
+                    return true;
+                }
+                match tokio::time::timeout(left, stdout.read(&mut buf)).await {
+                    Err(_) => {}
+                    Ok(Ok(0)) | Ok(Err(_)) => return false,
+                    Ok(Ok(n)) => {
+                        term.process(&buf[..n]);
+                        screen.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        let now = term.screen().contents();
+                        if now != shown {
+                            shown = now;
+                            since = tokio::time::Instant::now();
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            still,
+            Ok(true),
+            "the screen never settled:\n{}",
+            self.term.screen().contents()
+        );
+    }
+
     /// How the UI exited, after `read_to_end`.
     pub(crate) async fn status(&mut self) -> std::process::ExitStatus {
         tokio::time::timeout(Duration::from_secs(20), self.child.wait())
