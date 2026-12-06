@@ -676,8 +676,8 @@ fn a_running_subagent_stays_in_view_below_its_summary() {
 #[test]
 fn the_verbosity_and_grouping_commands_can_be_bound() {
     let tui = json!({"keybinds": {
-        "session.verbosity.cycle": "ctrl+alt+v",
-        "session.toggle.exploration_grouping": "ctrl+alt+g",
+        "session.verbosity.cycle": "f5",
+        "session.toggle.exploration_grouping": "f6",
     }});
     let (s, e) = settings::load(&tui);
     assert!(e.is_empty(), "{e:?}");
@@ -685,20 +685,20 @@ fn the_verbosity_and_grouping_commands_can_be_bound() {
     assert!(k.warnings.is_empty(), "{:?}", k.warnings);
     let mut a = App::new();
     a.keymap = std::sync::Arc::new(k);
-    let press = |a: &mut App, c: char| {
+    let press = |a: &mut App, n: u8| {
         a.on_key(KeyEvent {
-            code: KeyCode::Char(c),
-            modifiers: KeyModifiers::CONTROL | KeyModifiers::ALT,
+            code: KeyCode::F(n),
+            modifiers: KeyModifiers::NONE,
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         });
     };
-    press(&mut a, 'v');
+    press(&mut a, 5);
     assert_eq!(a.verbosity, Verbosity::Medium);
-    press(&mut a, 'v');
-    press(&mut a, 'v');
+    press(&mut a, 5);
+    press(&mut a, 5);
     assert_eq!(a.verbosity, Verbosity::Low);
-    press(&mut a, 'g');
+    press(&mut a, 6);
     assert_eq!(a.grouping, Grouping::None);
     assert!(a.input.is_empty());
     let unbound = super::keymap::Keymap::new(&Default::default(), 2000, true);

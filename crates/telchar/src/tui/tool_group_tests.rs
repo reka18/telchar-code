@@ -729,7 +729,7 @@ fn an_open_group_scrolls_to_show_its_rows() {
 #[test]
 fn the_cursor_keys_can_be_rebound() {
     let binds = json!({
-        "session.tool.select": "ctrl+alt+t",
+        "session.tool.select": "f7",
         "session.tool.previous": "k",
         "session.tool.next": "j",
         "session.tool.open": "o",
@@ -742,10 +742,7 @@ fn the_cursor_keys_can_be_rebound() {
     a.keymap = std::sync::Arc::new(k);
     select_group(&mut a);
     assert_eq!(a.tool_cursor, None, "ctrl+x ↑ is no longer bound");
-    a.on_key(KeyEvent::new(
-        KeyCode::Char('t'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ));
+    a.on_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE));
     assert_eq!(selected(&a), Some("shell-step 1"));
     a.on_key(key(KeyCode::Char('k')));
     assert_eq!(selected(&a), Some("shell-step 0"));
@@ -758,10 +755,7 @@ fn the_cursor_keys_can_be_rebound() {
     // Up is no longer the cursor's: it leaves (and recalls nothing).
     a.on_key(key(KeyCode::Up));
     assert_eq!(a.tool_cursor, None);
-    a.on_key(KeyEvent::new(
-        KeyCode::Char('t'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ));
+    a.on_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE));
     a.on_key(key(KeyCode::Char('q')));
     assert_eq!(a.tool_cursor, None);
     assert!(a.input.is_empty());

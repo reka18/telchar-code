@@ -127,64 +127,67 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
             let Event::Key(k) = event::read()? else {
                 continue;
             };
-            if k.kind == KeyEventKind::Release {
-                continue;
-            }
-            match &mut screen {
-                Screen::Dash => {
-                    d.page = term
-                        .size()
-                        .map(|s| s.height as usize)
-                        .unwrap_or(24)
-                        .saturating_sub(3);
-                    match d.key(k, &mut sys) {
-                        dash::Action::None => {}
-                        dash::Action::Quit => return Ok(()),
-                        dash::Action::New => {
-                            screen = Screen::Wizard(
-                                Box::new(wizard::Wizard::new(&real, None, None)),
-                                true,
-                            )
-                        }
-                        dash::Action::Edit(name) => match agents::load(&real.root, &name) {
-                            Ok(a) => {
+            // Esc then a control key is two keys (D107).
+            for k in crate::tui::keymap::split_key(k) {
+                if k.kind == KeyEventKind::Release {
+                    continue;
+                }
+                match &mut screen {
+                    Screen::Dash => {
+                        d.page = term
+                            .size()
+                            .map(|s| s.height as usize)
+                            .unwrap_or(24)
+                            .saturating_sub(3);
+                        match d.key(k, &mut sys) {
+                            dash::Action::None => {}
+                            dash::Action::Quit => return Ok(()),
+                            dash::Action::New => {
                                 screen = Screen::Wizard(
-                                    Box::new(wizard::Wizard::new(&real, Some(&name), Some(a))),
+                                    Box::new(wizard::Wizard::new(&real, None, None)),
                                     true,
                                 )
                             }
-                            Err(e) => d.note = e,
-                        },
-                    }
-                }
-                Screen::Wizard(w, to_dash) => match w.key(k, &real) {
-                    wizard::Action::None => {}
-                    wizard::Action::Cancel | wizard::Action::Close => {
-                        if !*to_dash {
-                            return Ok(());
+                            dash::Action::Edit(name) => match agents::load(&real.root, &name) {
+                                Ok(a) => {
+                                    screen = Screen::Wizard(
+                                        Box::new(wizard::Wizard::new(&real, Some(&name), Some(a))),
+                                        true,
+                                    )
+                                }
+                                Err(e) => d.note = e,
+                            },
                         }
-                        let name = w.a.name.clone();
-                        screen = Screen::Dash;
-                        d.refresh(&sys);
-                        d.select(&name);
                     }
-                    wizard::Action::SetupToken => {
-                        ratatui::restore();
-                        let r =
-                            crate::claude_token::create_on_terminal().map_err(|e| format!("{e:#}"));
-                        term = ratatui::init();
-                        term.clear()?;
-                        w.token_made(&real, r);
-                    }
-                    wizard::Action::Save(plan) => {
-                        ratatui::restore();
-                        eprintln!();
-                        let o = save_and_try(&real, &places, &runner, &plan).await;
-                        term = ratatui::init();
-                        term.clear()?;
-                        w.finished(o);
-                    }
-                },
+                    Screen::Wizard(w, to_dash) => match w.key(k, &real) {
+                        wizard::Action::None => {}
+                        wizard::Action::Cancel | wizard::Action::Close => {
+                            if !*to_dash {
+                                return Ok(());
+                            }
+                            let name = w.a.name.clone();
+                            screen = Screen::Dash;
+                            d.refresh(&sys);
+                            d.select(&name);
+                        }
+                        wizard::Action::SetupToken => {
+                            ratatui::restore();
+                            let r = crate::claude_token::create_on_terminal()
+                                .map_err(|e| format!("{e:#}"));
+                            term = ratatui::init();
+                            term.clear()?;
+                            w.token_made(&real, r);
+                        }
+                        wizard::Action::Save(plan) => {
+                            ratatui::restore();
+                            eprintln!();
+                            let o = save_and_try(&real, &places, &runner, &plan).await;
+                            term = ratatui::init();
+                            term.clear()?;
+                            w.finished(o);
+                        }
+                    },
+                }
             }
         }
     }

@@ -1253,6 +1253,24 @@ mod tests {
         assert!(!view_mut(&mut a).ask_key("claude-agent"));
     }
 
+    // The tests' key log never records what the login dialog is typed.
+    #[test]
+    fn the_key_log_writes_secret_while_the_login_is_open() {
+        let (mut a, _d) = picker();
+        type_text(&mut a, "fireworks");
+        let k = key(KeyCode::Char('s'));
+        assert_eq!(crate::tui::key_log_line(&a, &k), "<secret>");
+        a.modal = None;
+        assert_eq!(crate::tui::key_log_line(&a, &k), "s");
+        assert_eq!(
+            crate::tui::key_log_line(
+                &a,
+                &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)
+            ),
+            "ctrl+d"
+        );
+    }
+
     #[test]
     fn a_key_is_typed_masked_and_handed_only_to_the_login() {
         let (mut a, _d) = picker();

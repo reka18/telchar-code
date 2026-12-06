@@ -388,7 +388,13 @@ impl Ui {
     /// Quit, reading (into `screen` and `term`) all the UI writes until it
     /// exits.
     pub(crate) async fn quit_reading(&mut self) {
-        self.send(b"\x04").await;
+        self.quit_sending(b"\x04").await;
+    }
+
+    /// Send `bytes`, which make the UI quit, in one write, then read all
+    /// it writes until it exits.
+    pub(crate) async fn quit_sending(&mut self, bytes: &[u8]) {
+        self.send(bytes).await;
         let mut buf = [0u8; 8192];
         let (stdout, term, screen) = (&mut self.stdout, &mut self.term, &mut self.screen);
         let _ = tokio::time::timeout(Duration::from_secs(20), async {
@@ -2069,11 +2075,10 @@ async fn an_artifact_is_a_card_saved_into_the_project_and_opened() {
     ui.send(format!("/artifacts open {aid}\r").as_bytes()).await;
     ui.wait_on_screen("Big heading").await;
     ui.wait_on_screen("esc close").await;
-    // Esc closes it. The next key goes once it has: sent together, the
-    // two bytes are what a terminal sends for Ctrl+Alt+D (issue #196).
-    ui.send(b"\x1b").await;
-    ui.wait_gone("esc close").await;
-    ui.quit().await;
+    // Esc closes it and Ctrl+D quits, sent in one write: the two bytes are
+    // also what a terminal sends for Ctrl+Alt+D, and they are two keys
+    // (D107, issue #196).
+    ui.quit_sending(b"\x1b\x04").await;
     m.assert_done();
     let (rec, _) = telchar::core::artifact::get(&store, &buckets, &id, &aid).unwrap();
     assert_eq!(rec.saved.len(), 2, "{:?}", rec.saved);
@@ -2086,6 +2091,55 @@ async fn an_artifact_is_a_card_saved_into_the_project_and_opened() {
     ui.wait_on_screen("Release notes").await;
     ui.wait_on_screen(&aid).await;
     ui.quit().await;
+}
+
+// D107, through crossterm's own parser in a terminal: Esc then a control
+// byte in one write is two keys, Esc then a printable key, Enter or
+// Backspace is still Alt with it, Ctrl+Alt with an arrow or PgUp is
+// itself, and Esc then BEL (Ctrl+G) gets past the reply filter.
+#[tokio::test(flavor = "multi_thread")]
+async fn esc_then_a_control_byte_in_one_write_is_two_keys() {
+    let e = Env::new();
+    let m = Model::start(Script::new()).await;
+    e.config(&m.url, json!({}));
+    let log = e.root.join("keys.log");
+    let log_var = log.display().to_string();
+    let Some(mut ui) = Ui::start_with(&e, "", &[("TELCHAR_KEY_LOG", &log_var)]) else {
+        return;
+    };
+    ui.wait_for("/help for commands").await;
+    let mut want: Vec<&str> = vec![];
+    for (bytes, keys) in [
+        (&b"\x1b\x15"[..], &["esc", "ctrl+u"][..]),
+        (b"\x1b\x00", &["esc", "ctrl+space"]),
+        (b"\x1bb", &["alt+b"]),
+        (b"\x1b\r", &["alt+enter"]),
+        (b"\x1b\x7f", &["alt+backspace"]),
+        (b"\x1b[1;7A", &["ctrl+alt+↑"]),
+        (b"\x1b[5;7~", &["ctrl+alt+pgup"]),
+        (b"\x1b\x07", &["esc", "ctrl+g"]),
+    ] {
+        ui.send(bytes).await;
+        want.extend(keys);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = std::fs::read_to_string(&log).unwrap_or_default();
+            if got.lines().count() >= want.len() {
+                assert_eq!(got.lines().collect::<Vec<_>>(), want, "after {bytes:?}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "after {bytes:?}: {got:?}"
+            );
+            ui.wait_still(Duration::from_millis(50)).await;
+        }
+    }
+    // Esc clears the prompt and Ctrl+D quits, though sent together (#196).
+    ui.quit_sending(b"\x1b\x04").await;
+    let got = std::fs::read_to_string(&log).unwrap();
+    want.extend(["esc", "ctrl+d"]);
+    assert_eq!(got.lines().collect::<Vec<_>>(), want);
 }
 
 // D106: a session whose unsaved artifacts expire within 7 days is listed
@@ -2133,13 +2187,11 @@ async fn sessions_whose_artifacts_expire_soon_are_listed_once_a_day() {
     ui.wait_for(&format!("telchar -s {id}")).await;
     ui.send(b"/sessions\r").await;
     // The picker lists it too ("1 artifact expires on" is also the
-    // notice's). Esc closes it before Ctrl+D quits (issue #196).
+    // notice's). Esc closes it and Ctrl+D quits, in one write (D107).
     ui.wait_on_screen("type to filter").await;
     ui.wait_on_screen(&format!("{id} · 1 artifact expires on"))
         .await;
-    ui.send(b"\x1b").await;
-    ui.wait_gone("type to filter").await;
-    ui.quit().await;
+    ui.quit_sending(b"\x1b\x04").await;
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     assert_eq!(
         std::fs::read_to_string(e.data.join("telchar/artifacts-warned")).unwrap(),

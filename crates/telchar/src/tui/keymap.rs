@@ -15,7 +15,7 @@
 //! their ids and defaults, so a shared config is accepted, but do
 //! nothing; conflicts are only reported between commands Telchar runs.
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -825,13 +825,35 @@ pub const DEFINITIONS: &[Def] = &[
 /// send Ctrl+M as Enter, the worktrees dialog also moves the session with
 /// Ctrl+G. Closing the terminal pane has no key, since Telchar has no
 /// terminal pane and Ctrl+X ↑ selects a tool group.
+///
+/// No default has Ctrl+Alt with a character (D107): without the kitty
+/// keyboard protocol a terminal sends one as Esc then the character's
+/// control byte, which Telchar reads as the two keys ([`split_key`]). So
+/// the page keys keep only PgUp/PgDn, following the bottom only End and
+/// Ctrl+End, line scrolling moves to Ctrl+Alt+↑/↓ (sent as `ESC [ 1 ; 7
+/// A`), half-page scrolling has no key, and the which-key commands
+/// (which Telchar never runs) lose their Ctrl+Alt character keys and,
+/// for scrolling, Ctrl+Alt+↑/↓ too.
 pub const TELCHAR_DEFAULTS: &[(&str, &str)] = &[
     ("session.tab.reopen", "ctrl+shift+t,<leader>shift+t"),
     ("agent.cycle", "tab"),
     ("agent.cycle.reverse", "shift+tab"),
     ("help.show", "<leader>h"),
     ("session.background", "ctrl+b,<leader>b"),
-    ("session.last", "ctrl+alt+g,end,kpend,ctrl+end"),
+    ("session.page.up", "pageup,kppageup"),
+    ("session.page.down", "pagedown,kppagedown"),
+    ("session.line.up", "ctrl+alt+up"),
+    ("session.line.down", "ctrl+alt+down"),
+    ("session.half.page.up", "none"),
+    ("session.half.page.down", "none"),
+    ("session.last", "end,kpend,ctrl+end"),
+    ("which-key.toggle", "none"),
+    ("which-key.layout.toggle", "none"),
+    ("which-key.pending.toggle", "none"),
+    ("which-key.group.previous", "ctrl+alt+left"),
+    ("which-key.group.next", "ctrl+alt+right"),
+    ("which-key.scroll.up", "none"),
+    ("which-key.scroll.down", "none"),
     ("dialog.select.next", "down,ctrl+n,tab"),
     ("open.menu", "<leader>o"),
     ("dialog.move_session.move", "ctrl+m,ctrl+g"),
@@ -1384,6 +1406,57 @@ pub fn stroke(k: &KeyEvent) -> Option<Stroke> {
     Some(normal(s))
 }
 
+// ----- Esc then a control key (D107) ----------------------------------------
+
+/// Whether `k` is what crossterm reads from Esc followed at once by a
+/// control byte: `Char(c)` with exactly Ctrl and Alt, `c` a letter, a
+/// space (NUL) or `4`–`7` (`0x1C`–`0x1F`).
+fn esc_then_control(k: &KeyEvent) -> bool {
+    let KeyCode::Char(c) = k.code else {
+        return false;
+    };
+    k.modifiers == KeyModifiers::CONTROL | KeyModifiers::ALT
+        && (c.is_ascii_lowercase() || c == ' ' || ('4'..='7').contains(&c))
+}
+
+/// The keys a key event is (D107). Without the kitty keyboard protocol,
+/// which Telchar never turns on, a terminal sends Ctrl+Alt+D as `ESC
+/// 0x04`, the same bytes as Esc then Ctrl+D pressed quickly, and crossterm
+/// reads both as Ctrl+Alt+D. Esc wins: such a press is Esc, then the Ctrl
+/// key; its release is dropped. Everything else is itself: Alt with a
+/// printable key, Enter, Tab or Backspace, and every `ESC [` and `ESC O`
+/// sequence (arrows, PgUp/PgDn, Home and End with Ctrl+Alt included).
+///
+/// Unix only: the Windows console reports real modifiers, and AltGr
+/// arrives there as Ctrl+Alt.
+pub fn split_key(k: KeyEvent) -> Vec<KeyEvent> {
+    if !cfg!(unix) || !esc_then_control(&k) {
+        return vec![k];
+    }
+    if k.kind == ratatui::crossterm::event::KeyEventKind::Release {
+        return vec![];
+    }
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let mut ctrl = k;
+    ctrl.modifiers = KeyModifiers::CONTROL;
+    vec![esc, ctrl]
+}
+
+/// [`split_key`] for any terminal event; events other than keys pass.
+pub fn split_event(e: Event) -> Vec<Event> {
+    match e {
+        Event::Key(k) => split_key(k).into_iter().map(Event::Key).collect(),
+        e => vec![e],
+    }
+}
+
+/// Whether a configured stroke has Ctrl and Alt with a character or
+/// space, which a terminal sends as Esc then a Ctrl key (D107). Named
+/// keys (arrows, PgUp/PgDn, Home, End, F-keys) are sent distinctly.
+fn unsendable(s: &Stroke) -> bool {
+    s.ctrl && s.alt && (s.key == "space" || s.key.chars().count() == 1)
+}
+
 // ----- display --------------------------------------------------------------
 
 fn show_key(k: &str) -> &str {
@@ -1744,6 +1817,86 @@ pub mod scope {
     ];
 }
 
+/// The Ctrl key a terminal sends after Esc for Ctrl+Alt with `key`, when
+/// it has a control byte of its own: a letter but `i` (Tab) and `m`
+/// (Enter), space, or `4`–`7`. Others (`ctrl+alt+1`, `ctrl+alt+[`, which
+/// is Esc Esc) arrive as some other key.
+fn control_key(key: &str) -> Option<&str> {
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        _ if key == "space" => Some(key),
+        (Some(c), None)
+            if (c.is_ascii_lowercase() && c != 'i' && c != 'm') || ('4'..='7').contains(&c) =>
+        {
+            Some(key)
+        }
+        _ => None,
+    }
+}
+
+/// A configured key no terminal sends as itself (D107): the alternative
+/// as written, and the stroke in it with Ctrl+Alt and a character.
+struct Unsendable {
+    text: String,
+    stroke: Stroke,
+}
+
+/// `bindings` less the alternatives with a Ctrl+Alt character key, and
+/// those alternatives. An alternative that doesn't parse stays, for its
+/// own warning.
+fn drop_unsendable(bindings: &[Binding]) -> (Vec<Binding>, Vec<Unsendable>) {
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for b in bindings {
+        match &b.key {
+            BindingKey::Stroke(s) if unsendable(s) => dropped.push(Unsendable {
+                text: show_stroke(s),
+                stroke: s.clone(),
+            }),
+            BindingKey::Stroke(_) => kept.push(b.clone()),
+            BindingKey::Text(t) if t.trim() == "," => kept.push(b.clone()),
+            BindingKey::Text(t) => {
+                let mut alts = Vec::new();
+                for alt in t.split(',') {
+                    let bad = parse_sequence(alt).ok().and_then(|seq| {
+                        seq.into_iter().find_map(|tok| match tok {
+                            Tok::Key(s) if unsendable(&s) => Some(s),
+                            _ => None,
+                        })
+                    });
+                    match bad {
+                        Some(stroke) => dropped.push(Unsendable {
+                            text: alt.trim().to_string(),
+                            stroke,
+                        }),
+                        None => alts.push(alt),
+                    }
+                }
+                if alts.len() == t.split(',').count() {
+                    kept.push(b.clone());
+                } else if !alts.is_empty() {
+                    kept.push(Binding {
+                        key: BindingKey::Text(alts.join(",")),
+                        release: b.release,
+                    });
+                }
+            }
+        }
+    }
+    (kept, dropped)
+}
+
+/// Whether OpenCode's default for `id` has no key a terminal sends as
+/// itself, so Telchar's default replaced it rather than kept some of it.
+fn default_moved(id: &str) -> bool {
+    let Some(d) = def(id) else { return false };
+    let Ok(b) = parse_value(&Value::String(d.default.into())) else {
+        return false;
+    };
+    let (kept, dropped) = drop_unsendable(&b);
+    kept.is_empty() && !dropped.is_empty()
+}
+
 fn expand(seq: &[Tok], leader: &[Vec<Stroke>]) -> Vec<Vec<Stroke>> {
     let mut out: Vec<Vec<Stroke>> = vec![vec![]];
     for t in seq {
@@ -1771,7 +1924,29 @@ impl Keymap {
     /// Build from `tui.keybinds` (already [`migrate`]d), the leader timeout
     /// in milliseconds and whether `ctrl+z` suspends.
     pub fn new(overrides: &Map<String, Value>, timeout_ms: u64, terminal_suspend: bool) -> Keymap {
-        let (binds, mut warnings) = resolve(overrides, terminal_suspend);
+        let (mut binds, mut warnings) = resolve(overrides, terminal_suspend);
+        // A configured Ctrl+Alt character key is ignored (D107); a command
+        // left with no key falls back to its default. Only for the
+        // commands Telchar runs, so a shared OpenCode config loads quietly.
+        let mut ignored: Vec<(&str, Vec<Unsendable>, bool)> = Vec::new();
+        let ids =
+            std::iter::once("leader").chain(scope::ALL.iter().flat_map(|s| s.iter().copied()));
+        for id in ids {
+            if !binds.configured(id) || ignored.iter().any(|(i, ..)| *i == id) {
+                continue;
+            }
+            let (mut kept, dropped) = drop_unsendable(binds.get(id));
+            if dropped.is_empty() {
+                continue;
+            }
+            let fell_back = kept.is_empty();
+            if fell_back {
+                kept = drop_unsendable(&parse_value(&default_json(id)).unwrap_or_default()).0;
+                binds.user.remove(id);
+            }
+            binds.map.insert(id.to_string(), kept);
+            ignored.push((id, dropped, fell_back));
+        }
         let mut leader = Vec::new();
         for b in binds.get("leader") {
             match sequences(b) {
@@ -1824,6 +1999,26 @@ impl Keymap {
             timeout: Duration::from_millis(timeout_ms.max(1)),
             warnings,
         };
+        for (id, dropped, fell_back) in ignored {
+            let now = k.hint(id);
+            let ending = if now.is_empty() {
+                "bind another key".to_string()
+            } else if fell_back && default_moved(id) {
+                format!("its key is now {now}")
+            } else {
+                format!("{now} still does it")
+            };
+            for u in dropped {
+                let sent = match control_key(&u.stroke.key) {
+                    Some(c) => format!("terminals send it as esc, then ctrl+{c}"),
+                    None => "terminals don't send it as itself".into(),
+                };
+                k.warnings.push(format!(
+                    "keybinds: {id}: {} is ignored: {sent} (D107); {ending}",
+                    u.text
+                ));
+            }
+        }
         k.warnings.extend(k.conflicts());
         k
     }
@@ -1986,3 +2181,7 @@ mod tests {
         assert_eq!(b[0].key_text(), "ctrl+x");
     }
 }
+
+#[cfg(test)]
+#[path = "esc_keys_tests.rs"]
+mod esc_keys_tests;

@@ -198,12 +198,15 @@ fn screen(d: &mut Dash, sys: &mut Real) -> Result<Action> {
             term.draw(|f| d.draw(f, sys))?;
             if event::poll(Duration::from_millis(500))? {
                 if let Event::Key(k) = event::read()? {
-                    if k.kind == KeyEventKind::Release {
-                        continue;
-                    }
-                    match d.key(k, sys) {
-                        Action::None => {}
-                        a => return Ok(a),
+                    // Esc then a control key is two keys (D107).
+                    for k in crate::tui::keymap::split_key(k) {
+                        if k.kind == KeyEventKind::Release {
+                            continue;
+                        }
+                        match d.key(k, sys) {
+                            Action::None => {}
+                            a => return Ok(a),
+                        }
                     }
                 }
             }

@@ -1,8 +1,7 @@
 # Esc then a control key (D107)
 
-Status: proposed, 2026-12-05. The input rule ("Esc wins") and the keys
-below are the maintainer's decisions of 2026-12-05; this design waits for
-his approval to build. Issue: [#196](https://github.com/reka18/telchar-code/issues/196).
+Status: built. The input rule ("Esc wins") and the keys below are the
+maintainer's decisions of 2026-12-05; approved 2026-12-05. Issue: [#196](https://github.com/reka18/telchar-code/issues/196).
 
 ## Why
 

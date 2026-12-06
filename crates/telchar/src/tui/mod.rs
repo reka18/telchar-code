@@ -2336,6 +2336,8 @@ impl Runner {
     async fn handle(&mut self, ev: Ev) {
         match ev {
             Ev::Key(k) => {
+                #[cfg(all(debug_assertions, unix))]
+                log_key(&self.app, &k);
                 let result = match self.app.on_key(k) {
                     Some(Action::Submit(t)) if user_command(&t).is_some() => {
                         let command = user_command(&t).unwrap_or_default().to_string();
@@ -2876,11 +2878,59 @@ fn spawn_input(tx: UnboundedSender<Ev>) {
                 continue;
             }
             match event::read() {
-                Ok(e) => send(replies.push(e, std::time::Instant::now())),
+                Ok(e) => send(deliver(&mut replies, e, std::time::Instant::now())),
                 Err(_) => break,
             }
         }
     });
+}
+
+/// What the input thread delivers for an event crossterm read at `now`:
+/// the keys it is (Esc then a control key is two, D107), past the reply
+/// filter, which so sees the keys the user pressed.
+fn deliver(replies: &mut replies::Filter, e: Event, now: std::time::Instant) -> Vec<Event> {
+    let mut out = Vec::new();
+    for e in keymap::split_event(e) {
+        out.extend(replies.push(e, now));
+    }
+    out
+}
+
+/// The end-to-end tests' key log (`TELCHAR_KEY_LOG`): debug builds on
+/// Unix only, so a release build never records keys.
+#[cfg(all(debug_assertions, unix))]
+fn key_log_path() -> Option<std::ffi::OsString> {
+    std::env::var_os("TELCHAR_KEY_LOG")
+}
+
+/// A key as the key log writes it: as shown (`ctrl+d`, `alt+b`, `esc`),
+/// or `<secret>` while the login dialog, which takes keys masked, is open.
+#[cfg(any(test, all(debug_assertions, unix)))]
+fn key_log_line(app: &App, k: &ratatui::crossterm::event::KeyEvent) -> String {
+    if matches!(app.modal, Some(Modal::Login(_))) {
+        return "<secret>".into();
+    }
+    keymap::stroke(k)
+        .map(|s| keymap::show(&s))
+        .unwrap_or_else(|| format!("{:?}", k.code))
+}
+
+/// Append the key the UI is about to handle to the key log, if set: a
+/// file of the user's alone (0600), never through a symlink.
+#[cfg(all(debug_assertions, unix))]
+fn log_key(app: &App, k: &ratatui::crossterm::event::KeyEvent) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(path) = key_log_path() else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        let _ = writeln!(f, "{}", key_log_line(app, k));
+    }
 }
 
 /// The event a wheel notch is: up or down (with any modifier held, as
