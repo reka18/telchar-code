@@ -58,6 +58,12 @@ pub trait Relay: Send + Sync {
     /// The labels (or typed answers) chosen for each question; `None`
     /// when dismissed.
     fn question(&self, questions: &[Question]) -> Option<Vec<Vec<String>>>;
+    /// Whether anyone can be asked questions here. A relay that can't
+    /// has its questions refused as unanswerable, never as dismissed by
+    /// the user (which stops Claude's turn as the user's interrupt).
+    fn asks_questions(&self) -> bool {
+        true
+    }
 }
 
 type Relays = Mutex<HashMap<String, Arc<dyn Relay>>>;
@@ -110,6 +116,15 @@ pub const NOBODY: &str =
 pub const DECLINED: &str = "The user declined this request.";
 /// What a dismissed question tells Claude.
 pub const DISMISSED: &str = "The user dismissed the question.";
+/// What a question tells Claude when nobody can answer it.
+pub const NOBODY_QUESTIONS: &str =
+    "Nobody is available to answer questions in this session, so Telchar refused it. Go on without asking, or say what you need in your reply.";
+/// What a prompt tells Claude when Telchar failed to show it.
+pub const UNSHOWN: &str =
+    "Telchar could not show this permission request to the user, so it refused it.";
+/// What a question tells Claude when Telchar failed to show it.
+pub const UNSHOWN_QUESTION: &str =
+    "Telchar could not show this question to the user, so it refused it.";
 
 /// A rule from Claude Code's suggestions, in its own syntax.
 fn rule_text(rule: &Value) -> Option<String> {

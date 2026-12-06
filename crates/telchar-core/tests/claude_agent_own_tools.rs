@@ -849,3 +849,162 @@ fn a_request_with_no_relay_is_refused() {
     assert_eq!(r["behavior"], "deny");
     assert_eq!(r["toolUseID"], "t");
 }
+
+/// A person at the prompts, as the terminal shows them: each ask waits
+/// until all of them arrived (so they are open at once), then they are
+/// answered one by one in `order` (by what each asks, with its request
+/// id), each once Claude Code has the answer before it.
+struct Person {
+    order: Vec<(&'static str, &'static str)>,
+    fake: claude_fake::Fake,
+    arrived: Mutex<Vec<String>>,
+}
+
+impl Person {
+    /// Wait for all the asks, then for this one's turn.
+    fn turn(&self, what: &str) {
+        self.arrived.lock().unwrap().push(what.to_string());
+        let me = self
+            .order
+            .iter()
+            .position(|(key, _)| what.contains(key))
+            .unwrap_or_else(|| panic!("unexpected ask {what}"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let all = self.arrived.lock().unwrap().len() == self.order.len();
+            let previous =
+                me == 0 || {
+                    let id = self.order[me - 1].1;
+                    self.fake.run(0).received().iter().any(|m| {
+                        m["type"] == "control_response" && m["response"]["request_id"] == id
+                    })
+                };
+            if all && previous {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "asks never all came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Asker for Person {
+    fn ask(&self, req: &Request) -> Reply {
+        self.turn(&req.title);
+        Reply::Once
+    }
+}
+
+impl Questioner for Person {
+    fn ask(&self, prompts: &[Prompt]) -> Option<Vec<Vec<String>>> {
+        self.turn(&prompts[0].question);
+        Some(vec![vec!["Yes".into()]])
+    }
+}
+
+/// The session in which Claude's subagents were "stopped by user": a
+/// background subagent's WebFetch asked while the main turn's
+/// AskUserQuestion came, and a subagent's two WebFetch calls asked at
+/// once. Every request open at the same time is answered with what the
+/// person said; none is refused, and none interrupts Claude Code (which
+/// would stop the subagent and report it stopped by the user).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompts_asked_at_once_are_each_answered_and_none_interrupts() {
+    let _serial = serial();
+    let fetch = |id: &str, url: &str| {
+        json!({"type": "control_request", "request_id": id, "request": {
+            "subtype": "can_use_tool", "tool_name": "WebFetch",
+            "tool_use_id": format!("toolu_{id}"), "agent_id": "a583b704478e10d39",
+            "input": {"url": url, "prompt": "collection dates"}}})
+    };
+    let questions = json!({"questions": [{"question": "Use recalled dates?", "header": "Dates",
+        "multiSelect": false, "options": [{"label": "Yes"}, {"label": "No"}]}]});
+    let ask = json!({"type": "control_request", "request_id": "q", "request": {
+        "subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+        "tool_use_id": "toolu_q", "input": questions}});
+    let e = start(vec![
+        guarded_startup(),
+        turn_with(vec![
+            init(),
+            fetch("bg", "https://www.census.gov/a"),
+            ask,
+            fetch("f1", "https://www.census.gov/b"),
+            fetch("f2", "https://www.census.gov/c"),
+        ]),
+        exchange("bg", vec![]),
+        exchange("q", vec![]),
+        exchange("f1", vec![]),
+        exchange("f2", vec![text("DONE"), result("DONE")]),
+        expect_interrupt(),
+    ]);
+    let l = loaded(e.dir.path());
+    let person = Arc::new(Person {
+        order: vec![
+            ("census.gov/a", "bg"),
+            ("recalled dates", "q"),
+            ("census.gov/b", "f1"),
+            ("census.gov/c", "f2"),
+        ],
+        fake: e.fake.clone(),
+        arrived: Mutex::default(),
+    });
+    let mut o = options();
+    o.questioner = Some(person.clone());
+    let mut s = Session::new(&l, e.dir.path().to_path_buf(), o, person.clone(), None).unwrap();
+    let seen = prompt(&mut s, "Find the dates.").await;
+    assert_eq!(seen.text, "DONE");
+    let run = e.fake.run(0);
+    for id in ["bg", "f1", "f2"] {
+        let a = answer_to(&run, id);
+        assert_eq!(a["behavior"], "allow", "{id}: {a}");
+        assert_eq!(a["toolUseID"], format!("toolu_{id}"));
+        assert!(a.get("interrupt").is_none(), "{id}: {a}");
+    }
+    let q = answer_to(&run, "q");
+    assert_eq!(q["behavior"], "allow", "{q}");
+    assert_eq!(q["updatedInput"]["answers"]["Use recalled dates?"], "Yes");
+    assert_eq!(person.arrived.lock().unwrap().len(), 4);
+    close().await;
+    check(&e.fake);
+}
+
+/// A session nobody can ask questions in refuses AskUserQuestion saying
+/// so, without the interrupt a user's dismissal carries (which Claude
+/// Code reports as "interrupted by user" and stops a subagent on).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_nobody_can_answer_is_refused_without_an_interrupt() {
+    let _serial = serial();
+    let questions = json!({"questions": [{"question": "Which?", "header": "Pick",
+        "multiSelect": false, "options": [{"label": "A"}, {"label": "B"}]}]});
+    let e = start(vec![
+        guarded_startup(),
+        turn_with(vec![
+            init(),
+            json!({"type": "control_request", "request_id": "q-1", "request": {
+                "subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+                "tool_use_id": "toolu_q", "input": questions}}),
+        ]),
+        exchange("q-1", vec![text("OK"), result("OK")]),
+        expect_interrupt(),
+    ]);
+    let l = loaded(e.dir.path());
+    let mut s = Session::new(
+        &l,
+        e.dir.path().to_path_buf(),
+        options(),
+        Arc::new(Fixed(Reply::Once)),
+        None,
+    )
+    .unwrap();
+    prompt(&mut s, "Ask me.").await;
+    let answer = answer_to(&e.fake.run(0), "q-1");
+    assert_eq!(answer["behavior"], "deny");
+    assert_eq!(answer["interrupt"], false);
+    assert_eq!(
+        answer["message"],
+        telchar_ai::claude_agent::relay::NOBODY_QUESTIONS
+    );
+    assert_eq!(answer["toolUseID"], "toolu_q");
+    close().await;
+    check(&e.fake);
+}

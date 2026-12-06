@@ -365,6 +365,10 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
             .collect();
         q.ask(&prompts)
     }
+
+    fn asks_questions(&self) -> bool {
+        self.questioner.is_some()
+    }
 }
 
 #[cfg(test)]

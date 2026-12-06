@@ -354,25 +354,27 @@ impl ChatHandler {
             return relay::refusal(request, relay::NOBODY, false);
         };
         if tool == "AskUserQuestion" {
+            if !r.asks_questions() {
+                return relay::refusal(request, relay::NOBODY_QUESTIONS, false);
+            }
             let qs = match relay::questions(&request["input"]) {
                 Ok(q) => q,
                 Err(e) => return relay::refusal(request, &e, false),
             };
             let asked = qs.clone();
-            let answers = tokio::task::spawn_blocking(move || r.question(&asked))
-                .await
-                .ok()
-                .flatten();
-            return match answers {
-                Some(a) => relay::answered(request, &qs, &a),
-                None => relay::refusal(request, relay::DISMISSED, true),
+            return match tokio::task::spawn_blocking(move || r.question(&asked)).await {
+                Ok(Some(a)) => relay::answered(request, &qs, &a),
+                Ok(None) => relay::refusal(request, relay::DISMISSED, true),
+                Err(_) => relay::refusal(request, relay::UNSHOWN_QUESTION, false),
             };
         }
         let ask = relay::ask_of(request);
-        let answer = tokio::task::spawn_blocking(move || r.permission(&ask))
-            .await
-            .unwrap_or(relay::Answer::Deny(None));
-        relay::reply(request, &answer)
+        // Only a person's refusal stops the turn: a prompt that failed to
+        // show is refused saying so.
+        match tokio::task::spawn_blocking(move || r.permission(&ask)).await {
+            Ok(answer) => relay::reply(request, &answer),
+            Err(_) => relay::refusal(request, relay::UNSHOWN, false),
+        }
     }
 
     async fn answer(&self, request: Value) -> Option<Result<Value, String>> {
