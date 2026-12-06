@@ -303,6 +303,22 @@ pub fn record_side_call(
 /// A stored session being continued: its row and its history with sequence numbers.
 type Resumed = (Info, Vec<(Option<i64>, Message)>);
 
+/// Holds a flag set while it lives (a session's `claude_turn`).
+struct TurnFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl TurnFlag {
+    fn on(flag: &Arc<std::sync::atomic::AtomicBool>) -> TurnFlag {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        TurnFlag(flag.clone())
+    }
+}
+
+impl Drop for TurnFlag {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub struct Options {
     pub agent: Option<String>,
     pub model: Option<String>,
@@ -473,6 +489,9 @@ pub struct Session {
     /// Claude Code didn't take the guard, so this session went on with
     /// Telchar's tools (D96); Claude Code then reads no CLAUDE.md itself.
     claude_fell_back: std::sync::atomic::AtomicBool,
+    /// Set while a turn runs, for the relay of Claude Code's prompts, which
+    /// stays registered between turns (D109).
+    claude_turn: Arc<std::sync::atomic::AtomicBool>,
     /// The provider search assumed instead of detecting it from the base
     /// URL ([`Session::set_provider_search`]).
     provider_search: Option<Option<&'static str>>,
@@ -988,6 +1007,7 @@ impl Session {
             ),
             search_fallback: None,
             claude_fell_back: Default::default(),
+            claude_turn: Arc::default(),
             provider_search: None,
         })
     }
@@ -2975,17 +2995,10 @@ impl Session {
 
     async fn run_steps(&mut self, sink: &mut dyn Sink) -> Result<()> {
         // Claude Code's own permission requests and questions are shown as
-        // this session's prompts while its steps run (D96): a new, resumed
-        // or continued turn alike.
-        let _relay = self.claude_own_tools().then(|| {
-            telchar_ai::claude_agent::relay::register(
-                &self.id,
-                Arc::new(crate::providers::claude_agent::SessionRelay {
-                    gate: self.gate.clone(),
-                    questioner: self.questioner.clone(),
-                }),
-            )
-        });
+        // this session's prompts (D96): a new, resumed or continued turn
+        // alike, and between turns for its background agents (D109).
+        self.hold_claude_relay();
+        let _turn = TurnFlag::on(&self.claude_turn);
         let max_steps = self.agent.steps.unwrap_or(DEFAULT_MAX_STEPS).max(1);
         let mut overflow_compacted = false;
         let mut steps = 0;
@@ -3584,9 +3597,51 @@ impl Session {
 
     /// Take over `jobs` (from an earlier build of the same session): their
     /// results are reported by this session's turns and waits. Any job
-    /// this session had started itself loses its handle here.
+    /// this session had started itself loses its handle here. The relay of
+    /// Claude Code's prompts the front end holds with them now shows this
+    /// build's prompts (D109).
     pub fn adopt_jobs(&mut self, jobs: tool::shell::Jobs) {
         self.jobs = jobs;
+        self.hold_claude_relay();
+    }
+
+    /// Ask Claude Code's background agents' prompts between turns as the
+    /// turn's are (D109, Q2): for a front end where someone answers then
+    /// (the terminal UI, `serve`, an editor, `run`). Elsewhere they are
+    /// refused as nobody can answer now. Kept with the jobs handle.
+    pub fn answer_claude_between_turns(&mut self) {
+        self.jobs.set_claude_between_turns(true);
+        self.hold_claude_relay();
+    }
+
+    /// Register this session's relay of Claude Code's prompts with its jobs
+    /// handle, which the front end holds for as long as it holds the
+    /// session, so a background agent's prompt between turns reaches it
+    /// (D109). Nothing unless the session runs Claude Code's own tools.
+    fn hold_claude_relay(&self) {
+        if !self.claude_own_tools() {
+            return;
+        }
+        let relay = crate::providers::claude_agent::SessionRelay {
+            gate: self.gate.clone(),
+            questioner: self.questioner.clone(),
+            turn: self.claude_turn.clone(),
+            between: self.jobs.claude_between_turns(),
+        };
+        self.jobs
+            .hold_claude_relay(telchar_ai::claude_agent::relay::register(
+                &self.id,
+                Arc::new(relay),
+            ));
+    }
+
+    /// Claude Code's background agents running for this session now
+    /// (D109), oldest first.
+    pub fn claude_agents(&self) -> Vec<telchar_ai::claude_agent::tasks::Task> {
+        if self.model.provider.protocol != telchar_ai::Protocol::ClaudeAgent {
+            return Vec::new();
+        }
+        telchar_ai::claude_agent::global().agents(&self.id)
     }
 
     /// Replace the environment this session's shell commands run in

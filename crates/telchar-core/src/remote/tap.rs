@@ -1594,7 +1594,11 @@ pub fn human_duration(d: Duration) -> String {
 /// What the model is told when nobody answered a permission request in
 /// `d` (`remote.prompt_timeout`, C7): `Nobody answered within 30 minutes.`
 pub fn timeout_reason(d: Duration) -> String {
-    format!("Nobody answered within {}.", human_duration(d))
+    format!(
+        "{}{}.",
+        crate::permission::NOBODY_ANSWERED_WITHIN,
+        human_duration(d)
+    )
 }
 
 /// The hub's connection to the gateway.
@@ -2236,6 +2240,8 @@ mod tests {
         let r = crate::providers::claude_agent::SessionRelay {
             gate: crate::permission::Gate::new(vec![], asker),
             questioner: None,
+            turn: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            between: false,
         };
         let answer = r.permission(&relay::ask_of(&request));
         assert_eq!(answer, relay::Answer::Session);
@@ -2263,6 +2269,59 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with(crate::permission::CLAUDE_CODE_ASKS));
+    }
+
+    /// D109: a background agent's prompt between turns reaches the phone
+    /// headed with the agent, still one a phone may answer "always"; one
+    /// nobody answers in time is refused as nobody can answer now, which
+    /// doesn't stop the agent.
+    #[test]
+    fn a_background_agents_prompt_reaches_the_phone_naming_it() {
+        use telchar_ai::claude_agent::relay::{self, Relay};
+        let hub = on();
+        let tap = hub.tap_for("ses_bg", Info::default(), 0);
+        let slot = TapSlot::default();
+        slot.set(tap.clone());
+        let request = json!({"tool_name": "Bash", "input": {"command": "cargo test"},
+            "tool_use_id": "toolu_bg", "agent_id": "a1"});
+        let mut ask = relay::ask_of(&request);
+        ask.agent = Some("Review the parser".into());
+        for (reply, want) in [
+            (Reply::Once, relay::Answer::Once),
+            (
+                Reply::Reject(Some(timeout_reason(Duration::from_secs(1800)))),
+                relay::Answer::Nobody,
+            ),
+        ] {
+            let r = crate::providers::claude_agent::SessionRelay {
+                gate: crate::permission::Gate::new(vec![], slot.asker(Arc::new(Fixed(reply)))),
+                questioner: None,
+                turn: Arc::default(),
+                between: true,
+            };
+            assert_eq!(r.permission(&ask), want);
+        }
+        let evs = tap
+            .mirror()
+            .unwrap()
+            .subscribe(Some((hub.epoch(), 0)))
+            .events;
+        let p = evs.iter().find(|e| e["type"] == "permission").unwrap();
+        assert_eq!(
+            p["title"],
+            "Background agent \"Review the parser\" asks: Bash: cargo test"
+        );
+        assert_eq!(p["always"], true);
+        assert!(!crate::permission::asked_between_turns());
+        // A session where nobody answers between turns asks nobody.
+        let r = crate::providers::claude_agent::SessionRelay {
+            gate: crate::permission::Gate::new(vec![], Arc::new(Fixed(Reply::Once))),
+            questioner: Some(Arc::new(Answers)),
+            turn: Arc::default(),
+            between: false,
+        };
+        assert_eq!(r.permission(&ask), relay::Answer::Nobody);
+        assert_eq!(r.questions_for(Some("x"), &[]), relay::Asked::Nobody);
     }
 
     struct Answers;

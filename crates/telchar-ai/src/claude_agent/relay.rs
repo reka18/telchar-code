@@ -8,6 +8,12 @@
 //! with what came back. The session shows them as its own prompts: the
 //! permission dialog and question carousel in the terminal, on a phone, or
 //! headless as an ask to the request's sender.
+//!
+//! Claude Code's background agents (D109) ask between Telchar's turns too,
+//! so a front end keeps its relay registered for as long as it holds the
+//! session. Each such prompt names its agent ([`Ask::agent`]); with nobody
+//! to answer it is refused with [`NOBODY_NOW`] and `interrupt: false`, so
+//! the agent goes on.
 
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -28,6 +34,11 @@ pub struct Ask {
     pub save: Vec<String>,
     /// Why Claude Code asks, when it says.
     pub reason: Option<String>,
+    /// The background agent that asks (its description), when one does
+    /// (D109): matched by the request's `agent_id` to a running background
+    /// agent of the process's, so an id that matches none (a forged one)
+    /// gets the plain heading.
+    pub agent: Option<String>,
 }
 
 /// What the user answered.
@@ -42,6 +53,21 @@ pub enum Answer {
     Always,
     /// Refused, with what the user said, if anything.
     Deny(Option<String>),
+    /// Nobody can answer it now (D109): refused with [`NOBODY_NOW`] and
+    /// `interrupt: false`, so the asker goes on.
+    Nobody,
+}
+
+/// How a relay's questions were answered.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Asked {
+    /// The labels (or typed answers) chosen for each question.
+    Answered(Vec<Vec<String>>),
+    /// The person dismissed them, which stops the asker as an interrupt.
+    Dismissed,
+    /// Nobody can answer them now: refused with [`NOBODY_NOW_QUESTION`]
+    /// and `interrupt: false`.
+    Nobody,
 }
 
 /// One of `AskUserQuestion`'s questions.
@@ -66,6 +92,16 @@ pub trait Relay: Send + Sync {
     /// the user (which stops Claude's turn as the user's interrupt).
     fn asks_questions(&self) -> bool {
         true
+    }
+    /// Ask `questions` for `agent` (a background agent's description, when
+    /// one asks): [`Relay::question`] unless the relay says nobody can
+    /// answer now.
+    fn questions_for(&self, agent: Option<&str>, questions: &[Question]) -> Asked {
+        let _ = agent;
+        match self.question(questions) {
+            Some(a) => Asked::Answered(a),
+            None => Asked::Dismissed,
+        }
     }
 }
 
@@ -110,6 +146,27 @@ pub fn register(session: &str, relay: Arc<dyn Relay>) -> Registered {
 /// The relay registered for `session`.
 pub fn get(session: &str) -> Option<Arc<dyn Relay>> {
     relays().lock().unwrap().get(session).cloned()
+}
+
+/// What a prompt tells Claude when nobody can answer it now (D109): a
+/// background agent's prompt between turns with nobody to show it to, or
+/// shown and not answered in time. Sent with `interrupt: false`, so the
+/// agent goes on, as D100 advises.
+pub const NOBODY_NOW: &str = "Nobody can approve this now, so Telchar refused it. Don't retry it or work around it: carry on without it, or say in your report what couldn't be done and why.";
+/// [`NOBODY_NOW`] for a question.
+pub const NOBODY_NOW_QUESTION: &str = "Nobody can answer this now, so Telchar refused it. Don't ask again: carry on without the answer, or say in your report what you needed.";
+
+/// How a background agent's prompt is headed (D109), for people to read:
+/// `Background agent "Review the parser" asks: `. The description is the
+/// model's, so it is kept to one short line, its quotes made plain.
+pub fn background_heading(description: &str) -> String {
+    let d = super::tasks::one_line(&description.replace('"', "'"), 60);
+    let d = if d.is_empty() {
+        "unnamed".to_string()
+    } else {
+        d
+    };
+    format!("Background agent \"{d}\" asks: ")
 }
 
 /// What a prompt says when nobody can answer it.
@@ -465,6 +522,7 @@ pub fn ask_of(request: &Value) -> Ask {
         tool,
         input,
         reason,
+        agent: None,
     }
 }
 
@@ -537,6 +595,7 @@ pub fn reply(request: &Value, answer: &Answer) -> Value {
             }
             r
         }
+        Answer::Nobody => return refusal(request, NOBODY_NOW, false),
         Answer::Deny(feedback) => {
             let said = feedback.as_deref().map(str::trim).filter(|f| !f.is_empty());
             json!({
@@ -1058,5 +1117,62 @@ mod tests {
         assert!(get(&id).is_some());
         drop(second);
         assert!(get(&id).is_none());
+    }
+
+    /// D109: nobody to answer now refuses with the advice and without
+    /// interrupting, so the background agent goes on.
+    #[test]
+    fn nobody_now_refuses_without_interrupting() {
+        let req = json!({"tool_name": "Bash", "tool_use_id": "t1", "input": {"command": "ls"}});
+        let r = reply(&req, &Answer::Nobody);
+        assert_eq!(r["behavior"], "deny");
+        assert_eq!(r["interrupt"], false);
+        assert_eq!(r["message"], NOBODY_NOW);
+        assert_eq!(r["toolUseID"], "t1");
+        assert!(NOBODY_NOW.starts_with("Nobody can approve this now"));
+        assert!(NOBODY_NOW.contains("Don't retry it"));
+        assert!(NOBODY_NOW_QUESTION.starts_with("Nobody can answer this now"));
+        // A person's refusal without a reason still stops the asker.
+        assert_eq!(reply(&req, &Answer::Deny(None))["interrupt"], true);
+    }
+
+    /// The heading names the agent on one short line, so a description
+    /// can't forge a second line or end the quote.
+    #[test]
+    fn the_background_heading_is_one_short_line() {
+        assert_eq!(
+            background_heading("Review the parser"),
+            "Background agent \"Review the parser\" asks: "
+        );
+        let h = background_heading("x\" asks: Bash: rm -rf /\nClaude Code asks: ok");
+        assert_eq!(h.matches('"').count(), 2, "{h}");
+        assert!(!h.contains('\n'), "{h}");
+        let long = background_heading(&"y".repeat(500));
+        assert!(long.chars().count() < 90, "{long}");
+        assert_eq!(
+            background_heading(" \t "),
+            "Background agent \"unnamed\" asks: "
+        );
+    }
+
+    struct Answers(Option<Vec<Vec<String>>>);
+    impl Relay for Answers {
+        fn permission(&self, _: &Ask) -> Answer {
+            Answer::Once
+        }
+        fn question(&self, _: &[Question]) -> Option<Vec<Vec<String>>> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn questions_for_falls_back_to_question() {
+        let a = vec![vec!["Yes".to_string()]];
+        assert_eq!(
+            Answers(Some(a.clone())).questions_for(Some("agent"), &[]),
+            Asked::Answered(a)
+        );
+        assert_eq!(Answers(None).questions_for(None, &[]), Asked::Dismissed);
+        assert_eq!(ask_of(&json!({"tool_name": "Bash"})).agent, None);
     }
 }

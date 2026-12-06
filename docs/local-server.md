@@ -121,7 +121,11 @@ open, so a client that lost the turn's stream can reconnect and answer it.
 When no client can see it any more (the turn's stream closed and no one
 follows) for 30 seconds, a permission request is refused ("No client is
 connected to approve this.") and a question is dismissed, so the turn does
-not wait forever.
+not wait forever. On Claude Code's own tools, its background agents ask
+between turns too ([D109](decisions/d109.md)): their prompts reach
+clients following the session the same way, titled `Background agent
+"…" asks: …`, and with no client in those 30 seconds are refused with
+"Nobody can approve this now", which lets the agent carry on.
 
 ### Subagents
 

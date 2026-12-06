@@ -498,8 +498,22 @@ impl Reaper {
     }
 }
 
-/// Stops what is still running when the last [`Jobs`] handle is dropped.
-struct Owner(Arc<Shared>);
+/// Stops what is still running when the last [`Jobs`] handle is dropped,
+/// and lets go of what the front end held for the session with them: the
+/// relay of Claude Code's prompts (D109).
+struct Owner(Arc<Shared>, Mutex<Held>);
+
+/// What a front end holds for a session for as long as it holds the
+/// session, beside its commands.
+#[derive(Default)]
+struct Held {
+    /// The relay of Claude Code's prompts, registered for the session's
+    /// life (D109): a background agent asks between turns.
+    claude_relay: Option<telchar_ai::claude_agent::relay::Registered>,
+    /// Claude Code's prompts between turns are asked as the turn's are;
+    /// without it, they are refused as nobody can answer now.
+    claude_between_turns: bool,
+}
 
 impl Drop for Owner {
     fn drop(&mut self) {
@@ -511,7 +525,7 @@ impl Default for Jobs {
     fn default() -> Self {
         let shared = Arc::new(Shared::default());
         Jobs {
-            _owner: Arc::new(Owner(shared.clone())),
+            _owner: Arc::new(Owner(shared.clone(), Mutex::default())),
             shared,
             next: Arc::default(),
         }
@@ -746,6 +760,32 @@ impl Jobs {
     /// goes back to the process's own. Commands already running keep theirs.
     pub fn set_environment(&self, variables: Option<BTreeMap<String, String>>) {
         *self.shared.environment.lock().unwrap() = variables;
+    }
+
+    /// Keep `relay` registered (Claude Code's prompts for the session,
+    /// D109) until the last handle goes, replacing the one held before.
+    pub fn hold_claude_relay(&self, relay: telchar_ai::claude_agent::relay::Registered) {
+        let old = self._owner.1.lock().unwrap().claude_relay.replace(relay);
+        // Dropped after the new one is in place, so the session is never
+        // left without a relay.
+        drop(old);
+    }
+
+    /// Whether a relay of Claude Code's prompts is held.
+    pub fn holds_claude_relay(&self) -> bool {
+        self._owner.1.lock().unwrap().claude_relay.is_some()
+    }
+
+    /// Ask Claude Code's prompts between turns as the turn's are (a front
+    /// end someone answers in: the terminal UI, `serve`, an editor, `run`),
+    /// rather than refuse them as nobody can answer now (D109, Q2).
+    pub fn set_claude_between_turns(&self, on: bool) {
+        self._owner.1.lock().unwrap().claude_between_turns = on;
+    }
+
+    /// See [`Jobs::set_claude_between_turns`].
+    pub fn claude_between_turns(&self) -> bool {
+        self._owner.1.lock().unwrap().claude_between_turns
     }
 
     /// Set which variables the session's commands lose (see

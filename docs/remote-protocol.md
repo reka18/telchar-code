@@ -1217,8 +1217,9 @@ When the `permission` event's `save` is empty there's nothing to remember
 (a Claude Code call no rule can be written for, say): offer only `once`
 and `reject`, as the terminal does; `session` then allows just this
 request. For a prompt Claude Code asks (its `title` starts `Claude Code
-asks: `), `session` adds the `save` lines' rules for the rest of Claude
-Code's session only. 200 `{"ok": true}` when this answer won. Requests
+asks: `, or `Background agent "…" asks: ` for one of its background
+agents, which can ask between turns, [D109](decisions/d109.md)), `session`
+adds the `save` lines' rules for the rest of Claude Code's session only. 200 `{"ok": true}` when this answer won. Requests
 the secret-file guards always ask about (reading a `.env`, say) are
 answered the same way.
 

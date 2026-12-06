@@ -335,6 +335,9 @@ impl Runner {
         )?;
         s.share_approvals(self.approvals.clone());
         s.adopt_jobs(self.jobs.clone());
+        // The terminal waits for an answer to a background agent's prompt
+        // between turns, as Claude Code's own does (D109, Q2).
+        s.answer_claude_between_turns();
         Ok(s)
     }
 

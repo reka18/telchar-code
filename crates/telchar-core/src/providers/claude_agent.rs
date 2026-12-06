@@ -311,9 +311,36 @@ pub fn kept_with_own_tools(name: &str) -> bool {
 /// requests through the session's asker (the terminal, a phone, or an ask
 /// to a headless request's sender; a phone may answer "always" (D108),
 /// another session never), questions through its questioner.
+///
+/// A front end keeps it registered for as long as it holds the session,
+/// as Claude Code's background agents ask between turns too (D109). Then
+/// it asks only where someone answers between turns (`between`: the
+/// terminal UI, `serve`, an editor, `run`); anywhere else, and when the
+/// asker found nobody to take it, the prompt is refused as nobody can
+/// answer now, so the agent goes on (Q2).
 pub struct SessionRelay {
     pub gate: crate::permission::Gate,
     pub questioner: Option<std::sync::Arc<dyn crate::question::Questioner>>,
+    /// Set while the session runs a turn.
+    pub turn: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Ask between turns as during them, rather than refuse.
+    pub between: bool,
+}
+
+impl SessionRelay {
+    /// Whether no turn of the session's runs now.
+    fn between_turns(&self) -> bool {
+        !self.turn.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// How a prompt Claude Code relays is headed: a background agent's names
+/// it (D109), any other says it is Claude Code's.
+pub fn heading(agent: Option<&str>) -> String {
+    match agent {
+        Some(a) => telchar_ai::claude_agent::relay::background_heading(a),
+        None => crate::permission::CLAUDE_CODE_ASKS.to_string(),
+    }
 }
 
 impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
@@ -323,7 +350,11 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
     ) -> telchar_ai::claude_agent::relay::Answer {
         use crate::permission::Reply;
         use telchar_ai::claude_agent::relay::Answer;
-        let asks = crate::permission::CLAUDE_CODE_ASKS;
+        let between = self.between_turns();
+        if between && !self.between {
+            return Answer::Nobody;
+        }
+        let asks = heading(ask.agent.as_deref());
         let title = match &ask.reason {
             Some(r) => format!("{asks}{} ({r})", ask.title),
             None => format!("{asks}{}", ask.title),
@@ -337,12 +368,21 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
         };
         // A phone may answer this one "always" (D108).
         let relaying = crate::permission::relaying();
+        let marked = between.then(crate::permission::between_turns);
         let reply = self.gate.ask_user(&req);
+        drop(marked);
         drop(relaying);
         match reply {
             Reply::Once => Answer::Once,
             Reply::Session => Answer::Session,
             Reply::Always => Answer::Always,
+            // Shown to nobody, or nobody answered in time: not a person's
+            // refusal, so the background agent goes on.
+            Reply::Reject(Some(r))
+                if (between || ask.agent.is_some()) && crate::permission::nobody_answered(&r) =>
+            {
+                Answer::Nobody
+            }
             Reply::Reject(f) => Answer::Deny(f),
         }
     }
@@ -351,8 +391,26 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
         &self,
         questions: &[telchar_ai::claude_agent::relay::Question],
     ) -> Option<Vec<Vec<String>>> {
-        let q = self.questioner.as_ref()?;
-        let prompts: Vec<crate::question::Prompt> = questions
+        match self.questions_for(None, questions) {
+            telchar_ai::claude_agent::relay::Asked::Answered(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    fn questions_for(
+        &self,
+        agent: Option<&str>,
+        questions: &[telchar_ai::claude_agent::relay::Question],
+    ) -> telchar_ai::claude_agent::relay::Asked {
+        use telchar_ai::claude_agent::relay::Asked;
+        let between = self.between_turns();
+        if between && !self.between {
+            return Asked::Nobody;
+        }
+        let Some(q) = self.questioner.as_ref() else {
+            return Asked::Nobody;
+        };
+        let mut prompts: Vec<crate::question::Prompt> = questions
             .iter()
             .map(|x| crate::question::Prompt {
                 question: x.question.clone(),
@@ -368,7 +426,20 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
                 multiple: x.multiple,
             })
             .collect();
-        q.ask(&prompts)
+        // A background agent's questions say whose they are (D109).
+        if let (Some(a), Some(first)) = (agent, prompts.first_mut()) {
+            first.question = format!("{}{}", heading(Some(a)), first.question);
+        }
+        let marked = between.then(crate::permission::between_turns);
+        let answer = q.ask(&prompts);
+        drop(marked);
+        match answer {
+            Some(a) => Asked::Answered(a),
+            // A questioner says no answer the same way for a dismissal and
+            // for nobody there in time; between turns, the agent goes on.
+            None if between => Asked::Nobody,
+            None => Asked::Dismissed,
+        }
     }
 
     fn asks_questions(&self) -> bool {

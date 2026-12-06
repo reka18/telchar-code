@@ -1515,6 +1515,20 @@ With Claude Code's own tools (`"tools": "claude"`, the default):
   the history (with Edit and Write diffs) as calls the model's side ran,
   so the session reads back, exports and syncs to the phone. One request
   is Claude Code's whole loop; stopping the turn interrupts it.
+- **Background agents keep running after their turn**
+  ([D109](decisions/d109.md)), as in Claude Code's own terminal: an
+  `Agent` call with `run_in_background` returns at once and the agent
+  works on until it finishes or the session closes. Telchar keeps the
+  session's `claude` running while one does (below), Esc stops only the
+  turn and spares them, and their permission prompts and questions come
+  up between turns, headed with the agent (`Background agent "Review the
+  parser" asks: …`; see [permissions](permissions.md#claude-codes-own-tools)).
+  For now the turn Claude Code starts by itself with an agent's report
+  isn't shown: a prompt you send meanwhile waits for it to end, and it is
+  never taken for the reply to yours. Only background agents and
+  workflows count, not Claude Code's background shells or monitors. Agents
+  can't outlive the Telchar that holds the session: quitting, or closing
+  its tab, stops them.
 - **Undo** restores the files a turn changed, whichever tool changed
   them, from the snapshots taken at the turn's start and end. Claude
   Code's background shells aren't in `/jobs`, and Telchar's own agents'
@@ -1611,6 +1625,13 @@ change) the cap.
   waiting for tool results (a subagent, a permission prompt, a question),
   is never stopped for room: the request waits for one to finish, and
   fails after two minutes with a message naming this setting.
+- **Background agents** ([D109](decisions/d109.md)): a process with a
+  Claude Code background agent or workflow running isn't idle. Its
+  five-minute idle stop waits until the last one ends (and the turn
+  Claude Code starts with its report), and it is never stopped for room,
+  so it holds its slot like a running turn. A request that finds every
+  slot held fails after the same two minutes, naming the sessions whose
+  agents hold them. There is no other limit on background agents.
 - **`prewarm`** (default off) starts a session's process as its turn
   begins, once the instructions are known, so Claude Code starts while
   Telchar prepares the turn (snapshot, title, tool lists) rather than
