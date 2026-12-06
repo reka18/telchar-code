@@ -51,6 +51,7 @@ fn session(id: &str, title: &str, dir: &str, root: Option<&str>, updated: i64) -
         root: root.map(p),
         updated,
         parent: None,
+        flag: None,
     }
 }
 

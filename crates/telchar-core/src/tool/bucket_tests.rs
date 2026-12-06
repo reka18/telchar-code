@@ -468,3 +468,65 @@ async fn artifacts_are_read_by_their_own_session_only_and_never_written() {
         assert!(!o.content.contains("ses_b"), "{}", o.content);
     }
 }
+
+/// D106: the terminal's copies for the system's viewer sit in the buckets'
+/// folder (`.viewer/`), so every tool and the shell are refused them,
+/// the own session's included, even with rules allowing everything and
+/// every ask approved: no agent can write or swap a copy before it's
+/// opened, nor read it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_viewer_copies_are_refused_to_every_tool_and_the_shell() {
+    let w = world();
+    let b = crate::session_bucket::Buckets::new(&w.root);
+    let folder = b.make_viewer_folder("ses_a", "a_00000001").unwrap();
+    let copy = folder.join("page.html");
+    std::fs::write(&copy, "<h1>copy</h1>").unwrap();
+    let env = permissive(&w, "ses_a");
+    let ctx = env.ctx();
+    let viewer = b.viewer_root();
+    for (tool, input) in [
+        (Tool::Read, json!({"path": s(&copy)})),
+        (Tool::Glob, json!({"pattern": "*", "path": s(&viewer)})),
+        (Tool::Grep, json!({"pattern": "copy", "path": s(&viewer)})),
+        (Tool::Write, json!({"path": s(&copy), "content": "pwned"})),
+        (
+            Tool::Write,
+            json!({"path": s(&folder.join("x.terminal")), "content": "pwned"}),
+        ),
+        (
+            Tool::Edit,
+            json!({"path": s(&copy), "oldString": "copy", "newString": "pwned"}),
+        ),
+        (
+            Tool::Patch,
+            json!({"patchText": format!("*** Begin Patch\n*** Delete File: {}\n*** End Patch", s(&copy))}),
+        ),
+    ] {
+        let name = tool.name();
+        assert!(tool.run(&ctx, &input).await.is_err(), "{name} {input}");
+    }
+    for cmd in [
+        format!("cat {}", s(&copy)),
+        format!("echo pwned > {}", s(&copy)),
+        format!("rm -rf {}", s(&folder)),
+        format!("ln -sf /etc/hosts {}", s(&copy)),
+    ] {
+        let r = Tool::Shell.run(&ctx, &json!({"command": cmd})).await;
+        assert!(r.is_err(), "{cmd}: {r:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "<h1>copy</h1>");
+    // The D96 hook's guard is built from the same entries.
+    let g = telchar_ai::claude_agent::guard::Guard::new(
+        &[
+            crate::session_bucket::protected_entries(&w.root),
+            crate::session_bucket::private_entries(&w.root, Some("ses_a")),
+        ]
+        .concat(),
+        None,
+    );
+    assert!(g.protects(&copy).is_some());
+    assert!(g.reads_private(&copy).is_some());
+    assert!(g
+        .check_command(&format!("cat {}", s(&copy)), &w.root)
+        .is_some());
+}

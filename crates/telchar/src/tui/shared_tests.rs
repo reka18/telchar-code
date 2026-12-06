@@ -22,22 +22,70 @@ fn sizes_and_dates_read_as_the_phone_says_them() {
 }
 
 #[test]
-fn the_list_shows_each_file_its_size_and_when_they_go() {
-    let (_t, b) = bucket_with(&[("report.pdf", &[7u8; 2_500_000]), ("notes.md", b"# n\n")]);
-    let text = listing(&b, "ses_a");
-    let until = date_text(b.expires_at("ses_a").unwrap());
-    assert!(text.contains(&format!("kept until {until}")), "{text}");
-    assert!(text.contains("report.pdf  2.5 MB"), "{text}");
-    assert!(text.contains("notes.md  4 bytes"), "{text}");
+fn the_list_shows_each_file_its_size_id_and_when_it_goes() {
+    let (t, b) = bucket_with(&[("report.pdf", &[7u8; 2_500_000]), ("notes.md", b"# n\n")]);
+    let db = Store::open(&t.path().join("telchar.db")).unwrap();
+    let text = listing(&db, &b, "ses_a");
+    let until = super::super::artifacts::day_text(b.expires_at("ses_a").unwrap());
+    assert!(
+        text.contains(&format!(
+            "kept until {until} (30 days after this session was last used)"
+        )),
+        "{text}"
+    );
+    assert_eq!(text.matches("kept until").count(), 2, "on each row: {text}");
+    assert!(text.contains("report.pdf  2.5 MB  s_"), "{text}");
+    assert!(text.contains("notes.md  4 bytes  s_"), "{text}");
     assert!(
         text.find("notes.md").unwrap() < text.find("report.pdf").unwrap(),
         "by name"
     );
     assert!(text.contains("/shared save NAME [PATH]"));
     // No bucket, or an empty one: said so.
-    assert!(listing(&b, "ses_none").starts_with("No files were shared"));
-    let (_t2, empty) = bucket_with(&[]);
-    assert!(listing(&empty, "ses_a").starts_with("No files were shared"));
+    assert!(listing(&db, &b, "ses_none").starts_with("No files were shared"));
+    let (t2, empty) = bucket_with(&[]);
+    let db2 = Store::open(&t2.path().join("telchar.db")).unwrap();
+    assert!(listing(&db2, &empty, "ses_a").starts_with("No files were shared"));
+}
+
+/// D106: an id names a shared file too, and a save is recorded on its
+/// item, which no longer counts as unsaved.
+#[test]
+fn a_shared_save_by_id_is_recorded_on_its_item() {
+    let (t, b) = bucket_with(&[("a b.md", b"x"), ("r.pdf", b"%PDF-1")]);
+    let db = Store::open(&t.path().join("telchar.db")).unwrap();
+    let items = shared_items(&db, &b, "ses_a");
+    assert_eq!(items.len(), 2);
+    let ab = items.iter().find(|r| r.name == "a b.md").unwrap();
+    assert_eq!(
+        by_id(&format!("{} out/", ab.id), &items).as_deref(),
+        Some("a b.md out/")
+    );
+    assert_eq!(by_id(&ab.id, &items).as_deref(), Some("a b.md"));
+    assert_eq!(by_id("s_00000000", &items), None);
+    assert_eq!(
+        by_id("a b.md", &items),
+        None,
+        "a name is left to parse_save"
+    );
+    assert_eq!(by_id("", &items), None);
+    let before = telchar_core::artifact::summary(&db, &b, "ses_a").unwrap();
+    assert_eq!(before.unsaved, 2);
+    let dest = t.path().join("copy.md");
+    b.save("ses_a", "a b.md", &dest, false).unwrap();
+    record_shared_save(&db, &b, "ses_a", "a b.md", &dest);
+    let after = telchar_core::artifact::summary(&db, &b, "ses_a").unwrap();
+    assert_eq!(after.unsaved, 1);
+    let (rec, _) = telchar_core::artifact::get(&db, &b, "ses_a", &ab.id).unwrap();
+    assert_eq!(rec.saved[0].path, dest.display().to_string());
+    // A name that isn't shared records nothing.
+    record_shared_save(&db, &b, "ses_a", "missing.md", &dest);
+    assert_eq!(
+        telchar_core::artifact::summary(&db, &b, "ses_a")
+            .unwrap()
+            .unsaved,
+        1
+    );
 }
 
 #[test]

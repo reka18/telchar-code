@@ -1447,6 +1447,33 @@ pub fn list_changes(store: &Store, buckets: &Buckets, owner: &str) -> (Vec<Recor
         .unwrap_or_default()
 }
 
+/// Every item session `owner`'s bucket ever held, gone ones included
+/// (marked so), oldest first (by `created`): what a transcript shows as
+/// cards when it's rebuilt from history. Checks the bucket first, so an
+/// item gone since is marked so (its `removed` waits, as for [`list`]).
+pub fn history(store: &Store, buckets: &Buckets, owner: &str) -> Vec<Record> {
+    if !crate::session_bucket::valid_id(owner) {
+        return vec![];
+    }
+    list_changes(store, buckets, owner);
+    store
+        .with_conn(|conn| {
+            ensure(conn)?;
+            let mut out = Vec::new();
+            for r in rows(conn, owner)? {
+                let versions = if r.source == Source::Tool {
+                    versions_of(conn, owner, &r.id)?
+                } else {
+                    vec![]
+                };
+                out.push(record_of(buckets, owner, &r, &versions));
+            }
+            out.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
+            Ok(out)
+        })
+        .unwrap_or_default()
+}
+
 /// The items of session `owner`'s bucket that went without the stream
 /// being told (an expired bucket, a file deleted from outside, noticed by
 /// a list or by the gateway while nobody was watching), each once: their
@@ -1603,6 +1630,138 @@ pub fn summary(store: &Store, buckets: &Buckets, owner: &str) -> Option<Summary>
     })
 }
 
+/// The sessions whose buckets in `buckets` have unsaved items that go
+/// within [`WARN_MS`] of `now`, soonest first: each owner and its
+/// [`Summary`]. Only buckets whose clock is that close are opened.
+pub fn expiring(store: &Store, buckets: &Buckets, now: i64) -> Vec<(String, Summary)> {
+    let mut out: Vec<(String, Summary)> = buckets
+        .ids()
+        .into_iter()
+        .filter(|id| buckets.expires_at(id).is_some_and(|e| e - now <= WARN_MS))
+        .filter_map(|id| {
+            let s = summary(store, buckets, &id)?;
+            s.flagged(now).then_some((id, s))
+        })
+        .collect();
+    out.sort_by(|a, b| (a.1.expires_at, &a.0).cmp(&(b.1.expires_at, &b.0)));
+    out
+}
+
+/// The extensions the terminal may hand to the system's viewer (D106),
+/// and nothing else: pages, diagrams, documents, tables and the images
+/// phones share.
+pub const VIEWER_EXTENSIONS: [&str; 14] = [
+    "html", "htm", "svg", "mmd", "pdf", "xlsx", "csv", "tsv", "png", "jpg", "jpeg", "gif", "webp",
+    "heic",
+];
+
+/// The extension item `r`'s copy for the system's viewer gets, or `None`
+/// when it may not go to the viewer: a tool artifact's comes from its
+/// type, never from the name the model gave it; a written or shared
+/// file's is its own, only when it's one of [`VIEWER_EXTENSIONS`].
+pub fn viewer_extension(r: &Record) -> Option<&'static str> {
+    match r.source() {
+        Source::Tool => match r.kind.as_str() {
+            "html" => Some("html"),
+            "svg" => Some("svg"),
+            "mermaid" => Some("mmd"),
+            "csv" => Some("csv"),
+            "tsv" => Some("tsv"),
+            _ => None,
+        },
+        _ => {
+            let name = r
+                .path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or(&r.name);
+            let ext = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+            VIEWER_EXTENSIONS.iter().copied().find(|e| *e == ext)
+        }
+    }
+}
+
+/// The plain stem of a copy's name: `name` without its extension, only
+/// letters, digits, spaces, `-` and `_` (anything else, dots included,
+/// becomes `_`), at most 64 characters; `artifact` when nothing's left.
+pub fn viewer_stem(name: &str) -> String {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let out: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let out = out.trim().trim_start_matches('-').to_string();
+    if out.trim_matches('_').is_empty() {
+        "artifact".into()
+    } else {
+        out
+    }
+}
+
+/// Copy item `aid` (its latest version) of session `owner` for the
+/// system's viewer, at the moment it's opened (D106): a new owner-only
+/// folder under [`crate::session_bucket::VIEWER`] in the buckets'
+/// folder, where no agent may write, holding `STEM.EXT` with the
+/// extension from [`viewer_extension`]. A written file is copied only
+/// while it's still the file that was indexed ([`open_item_file`]), so
+/// the viewer opens the copy, never the agent's file. Opening an item is
+/// a use of the session.
+pub fn viewer_copy(
+    store: &Store,
+    buckets: &Buckets,
+    owner: &str,
+    aid: &str,
+) -> Result<PathBuf, String> {
+    let (rec, src) = content_path(store, buckets, owner, aid, None)
+        .ok_or_else(|| format!("there's no artifact {aid} in this session any more"))?;
+    let ext = viewer_extension(&rec).ok_or_else(|| {
+        format!(
+            "{} can't be opened in the system's viewer",
+            rec.name
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+        )
+    })?;
+    let mut from = match rec.source() {
+        Source::File => open_item_file(&src),
+        _ => crate::session_bucket::open_regular(&src).ok(),
+    }
+    .filter(|f| f.metadata().is_ok_and(|m| m.is_file()))
+    .ok_or_else(|| format!("there's no artifact {aid} in this session any more"))?;
+    let folder = buckets
+        .make_viewer_folder(owner, aid)
+        .map_err(|e| format!("couldn't make the copy: {e}"))?;
+    let file = folder.join(format!("{}.{ext}", viewer_stem(&rec.name)));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let made = o
+        .open(&file)
+        .and_then(|mut to| std::io::copy(&mut from, &mut to).and_then(|_| to.sync_all()));
+    if let Err(e) = made {
+        let _ = std::fs::remove_dir_all(&folder);
+        return Err(format!("couldn't make the copy: {e}"));
+    }
+    buckets.touch(owner);
+    Ok(file)
+}
+
 /// Why a save didn't happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveError {
@@ -1751,6 +1910,158 @@ fn make_parents(folder: &Path, dest: &Path) -> Result<PathBuf, SaveError> {
     Ok(real)
 }
 
+/// The real path of open folder `dir`, as the system has it now.
+#[cfg(target_os = "macos")]
+fn open_folder_path(dir: &std::fs::File) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes and a NUL into buf.
+    let r = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if r == -1 {
+        return None;
+    }
+    let n = buf.iter().position(|b| *b == 0)?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n])))
+}
+
+/// The real path of open folder `dir`, as the system has it now.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_folder_path(dir: &std::fs::File) -> Option<PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()
+}
+
+/// Write `from` over the file at `dest` (its parent made inside session
+/// folder `folder_real`, resolved), never through a link and never
+/// outside the folder: the parent is opened once (never through a link
+/// at its end), checked to be inside the folder as opened, and the copy
+/// is written in it under a short name of its own and renamed over
+/// `dest`'s name in that same open folder, so swapping the folder's path
+/// meanwhile changes nothing. A link at `dest` is replaced, never
+/// followed; a folder there stays ([`SaveError::Exists`]).
+#[cfg(unix)]
+fn replace_in_folder(
+    from: &mut std::fs::File,
+    folder_real: &Path,
+    dest: &Path,
+) -> Result<(), SaveError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let io = |e: std::io::Error| SaveError::Io(e.to_string());
+    let parent = dest.parent().ok_or(SaveError::Outside)?;
+    let name = dest.file_name().ok_or(SaveError::Outside)?;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)
+        .map_err(|_| SaveError::Outside)?;
+    let at = open_folder_path(&dir).ok_or(SaveError::Outside)?;
+    if !at.starts_with(folder_real) {
+        return Err(SaveError::Outside);
+    }
+    let name_c = CString::new(name.as_bytes()).map_err(|_| SaveError::Outside)?;
+    // A folder in the way stays.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid folder handle, a NUL-terminated name and a stat buffer.
+    let r = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name_c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if r == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+        return Err(SaveError::Exists(dest.to_path_buf()));
+    }
+    let tmp = CString::new(format!(".telchar-save-{}", &new_id(Source::Tool)[2..]))
+        .map_err(|_| SaveError::Outside)?;
+    // SAFETY: a valid folder handle and a NUL-terminated name.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o666 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io(std::io::Error::last_os_error()));
+    }
+    // SAFETY: fd was just opened here and is owned by `to` from now on.
+    let mut to = unsafe { std::fs::File::from_raw_fd(fd) };
+    let unlink = || {
+        // SAFETY: a valid folder handle and a NUL-terminated name.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), tmp.as_ptr(), 0) };
+    };
+    if let Err(e) = std::io::copy(from, &mut to).and_then(|_| to.sync_all()) {
+        drop(to);
+        unlink();
+        return Err(io(e));
+    }
+    drop(to);
+    // SAFETY: the same folder handle on both sides and NUL-terminated names.
+    let r = unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            tmp.as_ptr(),
+            dir.as_raw_fd(),
+            name_c.as_ptr(),
+        )
+    };
+    if r != 0 {
+        let e = std::io::Error::last_os_error();
+        unlink();
+        return Err(match e.raw_os_error() {
+            Some(libc::EISDIR) | Some(libc::ENOTEMPTY) | Some(libc::EEXIST) => {
+                SaveError::Exists(dest.to_path_buf())
+            }
+            _ => io(e),
+        });
+    }
+    Ok(())
+}
+
+/// [`replace_in_folder`] where there are no folder handles: the copy is
+/// written beside it and renamed over it.
+#[cfg(not(unix))]
+fn replace_in_folder(
+    from: &mut std::fs::File,
+    folder_real: &Path,
+    dest: &Path,
+) -> Result<(), SaveError> {
+    let io = |e: std::io::Error| SaveError::Io(e.to_string());
+    let parent = dest.parent().ok_or(SaveError::Outside)?;
+    if !parent
+        .canonicalize()
+        .is_ok_and(|p| p.starts_with(folder_real))
+    {
+        return Err(SaveError::Outside);
+    }
+    if dest.is_dir() {
+        return Err(SaveError::Exists(dest.to_path_buf()));
+    }
+    let tmp = parent.join(format!(".telchar-save-{}", &new_id(Source::Tool)[2..]));
+    let mut to = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(io)?;
+    if let Err(e) = std::io::copy(from, &mut to).and_then(|_| to.sync_all()) {
+        drop(to);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(e));
+    }
+    drop(to);
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io(e)
+    })
+}
+
 /// Copy item `aid` (version `version`, or the latest) of session `owner`
 /// to `dest` (from [`save_target`] for session folder `folder`), never
 /// over a file there and never outside the folder, its parent folders
@@ -1766,6 +2077,39 @@ pub fn save(
     folder: &Path,
     dest: &Path,
 ) -> Result<Saved, SaveError> {
+    save_as(store, buckets, owner, aid, version, folder, dest, false)
+}
+
+/// [`save`], over the file at `dest` when there is one: the person said
+/// to replace it (the terminal asks first; the phone's route never does).
+/// The copy is written beside it under a name of its own and renamed over
+/// it, so `dest` is the old file or the whole copy, never half of one, and
+/// a link at `dest` is replaced, never followed. A folder there isn't
+/// replaced ([`SaveError::Exists`]).
+#[allow(clippy::too_many_arguments)]
+pub fn replace(
+    store: &Store,
+    buckets: &Buckets,
+    owner: &str,
+    aid: &str,
+    version: Option<u32>,
+    folder: &Path,
+    dest: &Path,
+) -> Result<Saved, SaveError> {
+    save_as(store, buckets, owner, aid, version, folder, dest, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_as(
+    store: &Store,
+    buckets: &Buckets,
+    owner: &str,
+    aid: &str,
+    version: Option<u32>,
+    folder: &Path,
+    dest: &Path,
+    over: bool,
+) -> Result<Saved, SaveError> {
     let io = |e: std::io::Error| SaveError::Io(e.to_string());
     let (rec, src) =
         content_path(store, buckets, owner, aid, version).ok_or(SaveError::NotFound)?;
@@ -1777,30 +2121,35 @@ pub fn save(
         return Err(SaveError::NotFound);
     }
     make_parents(folder, dest)?;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut to = match o.open(dest) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(SaveError::Exists(dest.to_path_buf()))
-        }
-        // A link put in its place (O_NOFOLLOW): something is there.
+    if over {
+        let folder_real = folder.canonicalize().map_err(|_| SaveError::Outside)?;
+        replace_in_folder(&mut from, &folder_real, dest)?;
+    } else {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
         #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(SaveError::Exists(dest.to_path_buf()))
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(libc::O_NOFOLLOW);
         }
-        Err(e) => return Err(io(e)),
-    };
-    let r = std::io::copy(&mut from, &mut to).and_then(|_| to.sync_all());
-    if let Err(e) = r {
-        drop(to);
-        let _ = std::fs::remove_file(dest);
-        return Err(io(e));
+        let mut to = match o.open(dest) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(SaveError::Exists(dest.to_path_buf()))
+            }
+            // A link put in its place (O_NOFOLLOW): something is there.
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(SaveError::Exists(dest.to_path_buf()))
+            }
+            Err(e) => return Err(io(e)),
+        };
+        let r = std::io::copy(&mut from, &mut to).and_then(|_| to.sync_all());
+        if let Err(e) = r {
+            drop(to);
+            let _ = std::fs::remove_file(dest);
+            return Err(io(e));
+        }
     }
     let saved = Saved {
         path: dest.display().to_string(),

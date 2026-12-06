@@ -388,6 +388,7 @@ fn bench_open_menu() {
                 root: Some(root),
                 updated: now - i * 60_000,
                 parent: None,
+                flag: None,
             }
         })
         .collect();

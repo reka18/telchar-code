@@ -359,6 +359,9 @@ no watch-only grant. In a session that's open somewhere, the phone can:
   by default), never over a file, never outside the folder and never to a
   secret or protected path, and the item records the copy; "Save to phone"
   downloads it.
+  In the terminal, `/artifacts` lists and opens the session's items and
+  `/artifacts save ID [PATH]` copies one into the project (see
+  [artifacts](interactive-ui.md#artifacts)).
 
 Each phone's read state (which sessions it has read up to where) is kept
 in `remote.db`, so it survives reinstalling the app.

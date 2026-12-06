@@ -45,6 +45,14 @@ pub const DIR: &str = "sessions";
 pub const SHARED: &str = "shared";
 /// The artifacts' folder in a bucket (D106): `<aid>/<version>` files.
 pub const ARTIFACTS: &str = "artifacts";
+/// The folder in the buckets' folder that the terminal's copies for the
+/// system's viewer go in (D106): `.viewer/<session>/<item folder>/<file>`.
+/// Inside the buckets' folder, so no agent may write there or read it
+/// (the same protected and private entries, the sandbox's whole folder),
+/// and never a bucket (not a session id).
+pub const VIEWER: &str = ".viewer";
+/// How long a copy for the system's viewer may stay, at most.
+pub const VIEWER_KEEP_MS: i64 = 24 * 3600 * 1000;
 /// The bucket's last-used clock.
 pub const CLOCK: &str = "bucket.json";
 /// How long a bucket is kept after the session was last used: 30 days.
@@ -258,11 +266,126 @@ impl Buckets {
         if !self.is_bucket(id) {
             return Ok(false);
         }
+        // Its copies for the system's viewer go with it (D106).
+        if let Some(v) = self.viewer_dir(id) {
+            let _ = std::fs::remove_dir_all(v);
+        }
         match std::fs::remove_dir_all(&d) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// The folder for copies for the system's viewer ([`VIEWER`]).
+    pub fn viewer_root(&self) -> PathBuf {
+        self.root.join(VIEWER)
+    }
+
+    /// Session `id`'s folder of copies for the system's viewer.
+    pub fn viewer_dir(&self, id: &str) -> Option<PathBuf> {
+        valid_id(id).then(|| self.viewer_root().join(id))
+    }
+
+    /// A new folder for one copy of session `id`'s item `aid` for the
+    /// system's viewer, owner-only: the buckets' folder, [`VIEWER`] and the
+    /// session's folder are each a real folder (made here or found so,
+    /// never a link), and the copy's own folder is new.
+    pub fn make_viewer_folder(&self, id: &str, aid: &str) -> std::io::Result<PathBuf> {
+        let session = self
+            .viewer_dir(id)
+            .filter(|_| valid_id(aid))
+            .ok_or_else(|| std::io::Error::other("not a session or an item"))?;
+        if !real_dir(&self.root) {
+            private_dir(&self.root)?;
+        }
+        for d in [self.viewer_root(), session.clone()] {
+            one_private_dir(&d)?;
+        }
+        for _ in 0..16 {
+            let mut n = [0u8; 6];
+            getrandom_fill(&mut n);
+            let tag: String = n.iter().map(|b| format!("{b:02x}")).collect();
+            let d = session.join(format!("{aid}-{tag}"));
+            let mut b = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            match b.create(&d) {
+                Ok(()) => return Ok(d),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::other("no free name for the copy's folder"))
+    }
+
+    /// Whether `file` is still a copy for the system's viewer of session
+    /// `id` as it was made: `<root>/.viewer/<id>/<folder>/<name>`, each
+    /// folder on the way a real folder (never a link) and the file a
+    /// regular file, never a link. Checked right before the viewer is
+    /// launched.
+    pub fn viewer_copy_intact(&self, id: &str, file: &Path) -> bool {
+        let Some(session) = self.viewer_dir(id) else {
+            return false;
+        };
+        let Some(folder) = file.parent() else {
+            return false;
+        };
+        if folder.parent() != Some(session.as_path()) || file.file_name().is_none() {
+            return false;
+        }
+        [self.root.as_path(), &self.viewer_root(), &session, folder]
+            .iter()
+            .all(|d| real_dir(d))
+            && std::fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_file())
+    }
+
+    /// Delete copies for the system's viewer made more than
+    /// [`VIEWER_KEEP_MS`] before `now`, and the folders of sessions
+    /// without a bucket any more. The number of copy folders deleted.
+    pub fn sweep_viewer_at(&self, now: i64) -> usize {
+        let Ok(rd) = std::fs::read_dir(self.viewer_root()) else {
+            return 0;
+        };
+        let mut gone = 0;
+        for s in rd.flatten() {
+            let path = s.path();
+            let id = s.file_name().to_string_lossy().into_owned();
+            if !valid_id(&id) || !self.is_bucket(&id) {
+                // Not a session's, or its bucket went: all of it (a link
+                // is removed, never followed).
+                if std::fs::remove_dir_all(&path)
+                    .or_else(|_| std::fs::remove_file(&path))
+                    .is_ok()
+                {
+                    gone += 1;
+                }
+                continue;
+            }
+            let Ok(items) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            for i in items.flatten() {
+                let made = i
+                    .path()
+                    .symlink_metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64);
+                if made.is_none_or(|t| now - t >= VIEWER_KEEP_MS)
+                    && std::fs::remove_dir_all(i.path())
+                        .or_else(|_| std::fs::remove_file(i.path()))
+                        .is_ok()
+                {
+                    gone += 1;
+                }
+            }
+        }
+        gone
     }
 
     /// Delete every bucket whose clock ran out by `now`: the sessions
@@ -290,9 +413,28 @@ impl Buckets {
         gone
     }
 
-    /// [`Buckets::sweep_at`] now.
+    /// The sessions that have a bucket here (a real folder with a valid
+    /// clock), by id.
+    pub fn ids(&self) -> Vec<String> {
+        let Ok(rd) = std::fs::read_dir(&self.root) else {
+            return vec![];
+        };
+        let mut out: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|id| valid_id(id) && self.is_bucket(id))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// [`Buckets::sweep_at`] now, and the old copies for the system's
+    /// viewer ([`Buckets::sweep_viewer_at`]).
     pub fn sweep(&self) -> Vec<String> {
-        self.sweep_at(now_ms())
+        let now = now_ms();
+        let gone = self.sweep_at(now);
+        self.sweep_viewer_at(now);
+        gone
     }
 
     /// The files in session `id`'s shared folder, by name: regular files
@@ -479,6 +621,34 @@ fn spellings(root: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+/// Make folder `d` (owner-only) when it isn't there, its parent already
+/// made: a real folder, never a link.
+fn one_private_dir(d: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    match b.create(d) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    if !real_dir(d) {
+        return Err(std::io::Error::other(format!(
+            "not a folder: {}",
+            d.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Random bytes for a name nobody can guess.
+fn getrandom_fill(buf: &mut [u8]) {
+    use rand::RngCore;
+    rand::thread_rng().fill_bytes(buf);
 }
 
 /// Whether `p` is a folder itself, not a link to one.

@@ -1953,3 +1953,154 @@ async fn a_late_terminal_color_reply_never_reaches_the_prompt() {
         ui.quit_reading().await;
     }
 }
+
+// D106 in the terminal: an artifact the agent makes is a card with when it
+// goes and, as the session's first item, the one-time note; `/artifacts
+// save` copies it into the project's `artifacts/`, a second save asks
+// before replacing the file ("Keep it" is selected), and the save is
+// recorded on the item; `/artifacts open` shows it rendered; a session
+// opened again shows the card where it was made.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_artifact_is_a_card_saved_into_the_project_and_opened() {
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("Notes")
+            .then(
+                "make",
+                M::tools().and(M::prompt("write notes")).and(M::step(0)),
+                Reply::call(
+                    "artifact",
+                    json!({"type": "markdown", "title": "Release notes", "content": "# Big heading\n\nThe body.\n"}),
+                ),
+            )
+            .then(
+                "answer",
+                M::tools().and(M::prompt("write notes")).and(M::step(1)),
+                Reply::text("Made the release notes."),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let Some(mut ui) = Ui::start(&e, "--auto --prompt 'write notes'") else {
+        return;
+    };
+    ui.wait_for("Made the release notes.").await;
+    ui.wait_on_screen("Release notes").await;
+    ui.wait_for("kept until").await;
+    ui.wait_for("30 days after this session was last used")
+        .await;
+    ui.wait_for("Save one to keep it for good").await;
+    let store = e.store();
+    let id = store.list(None, false).unwrap()[0].id.clone();
+    let buckets = telchar::core::session_bucket::Buckets::beside(&e.db);
+    let items = telchar::core::artifact::list(&store, &buckets, &id);
+    assert_eq!(items.len(), 1, "{items:?}");
+    let aid = items[0].id.clone();
+    ui.wait_for(&aid).await;
+    // Saved into the project.
+    ui.send(format!("/artifacts save {aid}\r").as_bytes()).await;
+    ui.wait_for("A saved copy never expires.").await;
+    let dest = e.project.join("artifacts/release-notes.md");
+    assert_eq!(
+        std::fs::read_to_string(&dest).unwrap(),
+        "# Big heading\n\nThe body.\n"
+    );
+    // Again: it asks, and Enter keeps the file.
+    std::fs::write(&dest, "mine").unwrap();
+    ui.send(format!("/artifacts save {aid}\r").as_bytes()).await;
+    ui.wait_for("Replace it with artifact").await;
+    ui.send(b"\r").await;
+    ui.wait_for("is unchanged").await;
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "mine");
+    // Replace it.
+    ui.send(format!("/artifacts save {aid}\r").as_bytes()).await;
+    ui.wait_for("Replace it with artifact").await;
+    ui.send(b"\x1b[B").await;
+    ui.send(b"\r").await;
+    ui.wait_for("A saved copy never expires.").await;
+    assert!(std::fs::read_to_string(&dest)
+        .unwrap()
+        .contains("The body."));
+    // Outside the project: refused.
+    ui.send(format!("/artifacts save {aid} ../../out.md\r").as_bytes())
+        .await;
+    ui.wait_for("must be inside the project").await;
+    assert!(!e.root.join("out.md").exists());
+    // Opened: rendered, with when it goes.
+    ui.send(format!("/artifacts open {aid}\r").as_bytes()).await;
+    ui.wait_on_screen("Big heading").await;
+    ui.wait_on_screen("esc close").await;
+    // (`q` closes it too; a lone Esc byte would wait for a sequence.)
+    ui.send(b"q").await;
+    ui.quit().await;
+    m.assert_done();
+    let (rec, _) = telchar::core::artifact::get(&store, &buckets, &id, &aid).unwrap();
+    assert_eq!(rec.saved.len(), 2, "{:?}", rec.saved);
+    assert!(!rec.unsaved());
+    // Opened again: the card is where it was made.
+    let Some(mut ui) = Ui::start(&e, &format!("-s {id}")) else {
+        return;
+    };
+    ui.wait_for("Made the release notes.").await;
+    ui.wait_on_screen("Release notes").await;
+    ui.wait_on_screen(&aid).await;
+    ui.quit().await;
+}
+
+// D106: a session whose unsaved artifacts expire within 7 days is listed
+// on the start screen once a day, with the command that opens it, and
+// flagged in the session picker.
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_whose_artifacts_expire_soon_are_listed_once_a_day() {
+    use telchar::core::artifact::{self, Ask};
+    use telchar::core::session_bucket::{Buckets, KEEP_MS};
+    let e = Env::new();
+    let m = Model::start(Script::new()).await;
+    e.config(&m.url, json!({}));
+    let store = e.store();
+    let id = "ses_0123456789abcdef0";
+    store
+        .create(&telchar::core::store::Info {
+            id: id.into(),
+            directory: e.project.display().to_string(),
+            title: Some("Quarterly report".into()),
+            agent: "build".into(),
+            model: "p/m".into(),
+            parent_id: None,
+            created: 1,
+            updated: 1,
+            usage: Default::default(),
+        })
+        .unwrap();
+    let buckets = Buckets::beside(&e.db);
+    let a = Ask::parse(&json!({"type": "text", "title": "Figures", "content": "1,2"})).unwrap();
+    artifact::make(&store, &buckets, id, id, &a, None, "c").unwrap();
+    // Last used 25 days ago: it goes in 5.
+    let used = telchar::core::store::now() - KEEP_MS + 5 * 24 * 3600 * 1000;
+    std::fs::write(
+        buckets.dir(id).unwrap().join("bucket.json"),
+        format!("{{\"last_used\": {used}}}\n"),
+    )
+    .unwrap();
+    let Some(mut ui) = Ui::start(&e, "") else {
+        return;
+    };
+    ui.wait_for("Artifacts expire soon in these sessions.")
+        .await;
+    ui.wait_for("Quarterly report · 1 artifact expires on")
+        .await;
+    ui.wait_for(&format!("telchar -s {id}")).await;
+    ui.send(b"/sessions\r").await;
+    ui.wait_on_screen("1 artifact expires on").await;
+    ui.send(b"\x1b").await;
+    // A lone Esc byte waits a moment for a sequence: Ctrl+D comes after.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ui.quit().await;
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    assert_eq!(
+        std::fs::read_to_string(e.data.join("telchar/artifacts-warned")).unwrap(),
+        today,
+        "shown once today"
+    );
+}

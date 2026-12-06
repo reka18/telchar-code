@@ -172,7 +172,10 @@ records still hold their media inline.
 [artifacts](tools.md#artifact) or shared files expire within 7 days, as
 `· 3 artifacts expire on 4 January` after its line
 ([D106](decisions/d106.md)); `--json` gives each session with items a
-`bucket: {items, expires_at, unsaved}`. Deleting a session deletes its
+`bucket: {items, expires_at, unsaved}`. The UI's `/sessions` picker and
+open menu flag them the same way, and once a day its start screen lists
+them with the command that opens each (see
+[artifacts](interactive-ui.md#artifacts)). Deleting a session deletes its
 bucket: its artifacts and shared files, never a file it wrote in the
 project.
 

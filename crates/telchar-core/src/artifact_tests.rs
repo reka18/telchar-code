@@ -1324,3 +1324,339 @@ fn a_save_never_makes_its_folders_through_a_link() {
     );
     assert!(!elsewhere.exists());
 }
+
+/// Stage 2 (D106): the whole history a transcript rebuilds its cards from,
+/// gone items included and marked, oldest first; another session's never.
+#[test]
+fn the_history_keeps_gone_items_marked_oldest_first() {
+    let e = env();
+    assert!(history(&e.store, &e.b, "ses_a").is_empty());
+    assert!(history(&e.store, &e.b, "../x").is_empty(), "no such owner");
+    let a = made(&e, "ses_a", &ask("markdown", "First", "1"));
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let p = e.project.join("w.md");
+    std::fs::write(&p, "w").unwrap();
+    let f = note(&e, &p).unwrap().record().clone();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let b = made(&e, "ses_a", &ask("text", "Third", "3"));
+    made(&e, "ses_b", &ask("text", "Elsewhere", "x"));
+    let h = history(&e.store, &e.b, "ses_a");
+    assert_eq!(
+        h.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        [a.id.as_str(), f.id.as_str(), b.id.as_str()]
+    );
+    assert!(h[0].first && !h[1].first && !h[2].first);
+    // The file deleted: still in the history, gone; not in the list.
+    std::fs::remove_file(&p).unwrap();
+    let h = history(&e.store, &e.b, "ses_a");
+    assert_eq!(h.len(), 3);
+    assert!(h[1].gone, "{:?}", h[1]);
+    assert!(!h[0].gone && !h[2].gone);
+    assert_eq!(list(&e.store, &e.b, "ses_a").len(), 2);
+    // Its removed still waits for whoever tells the stream.
+    let told = take_removed(&e.store, &e.b, "ses_a");
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].record().id, f.id);
+    // The bucket expired: everything but the file item is gone too.
+    let exp = e.b.expires_at("ses_a").unwrap();
+    e.b.sweep_at(exp);
+    assert!(history(&e.store, &e.b, "ses_a").iter().all(|r| r.gone));
+}
+
+/// The start screen's list: only buckets with unsaved items within 7
+/// days, soonest first; saved and file-only buckets never.
+#[test]
+fn expiring_lists_only_unsaved_buckets_within_seven_days() {
+    let e = env();
+    let now = crate::store::now();
+    assert!(expiring(&e.store, &e.b, now).is_empty());
+    made(&e, "ses_a", &ask("text", "A", "1"));
+    made(&e, "ses_b", &ask("text", "B", "2"));
+    let c = made(&e, "ses_c", &ask("text", "C", "3"));
+    // A file-only session: no bucket clock, never listed.
+    let p = e.project.join("f.md");
+    std::fs::write(&p, "f").unwrap();
+    note_file(&e.store, &e.b, "ses_d", "ses_d", &p, None, "c").unwrap();
+    // ses_b used later than ses_a: it goes later.
+    e.b.touch_at("ses_b", e.b.last_used("ses_a").unwrap() + 1000);
+    let dest = save_target(&e.project, Some("c.txt"), &c.name).unwrap();
+    save(&e.store, &e.b, "ses_c", &c.id, None, &e.project, &dest).unwrap();
+    assert!(expiring(&e.store, &e.b, now).is_empty(), "fresh");
+    let a_exp = e.b.expires_at("ses_a").unwrap();
+    let soon = expiring(&e.store, &e.b, a_exp - WARN_MS);
+    assert_eq!(
+        soon.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["ses_a"]
+    );
+    let later = expiring(&e.store, &e.b, a_exp);
+    assert_eq!(
+        later.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["ses_a", "ses_b"],
+        "soonest first; the saved one and the file-only one never"
+    );
+    assert_eq!(later[0].1.unsaved, 1);
+    assert_eq!(e.b.ids(), ["ses_a", "ses_b", "ses_c"]);
+}
+
+/// The terminal's Replace: the copy replaces the file whole, a link there
+/// is replaced and never followed, a folder there is never replaced, and
+/// the save is recorded at the path asked for.
+#[test]
+fn replace_swaps_the_file_whole_and_never_follows_a_link() {
+    let e = env();
+    let r = made(&e, "ses_a", &ask("markdown", "Notes", "new"));
+    let dest = save_target(&e.project, None, &r.name).unwrap();
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, "old").unwrap();
+    assert!(matches!(
+        save(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dest),
+        Err(SaveError::Exists(_))
+    ));
+    let s = replace(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dest).unwrap();
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+    assert_eq!(s.path, dest.display().to_string());
+    let left: Vec<_> = std::fs::read_dir(dest.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(left.len(), 1, "no temporary copy left: {left:?}");
+    // Replacing where nothing is: an ordinary save.
+    let fresh = e.project.join("fresh.md");
+    replace(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &fresh).unwrap();
+    assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "new");
+    // A folder in the way stays.
+    let dir = e.project.join("adir");
+    std::fs::create_dir_all(dir.join("inside")).unwrap();
+    assert!(matches!(
+        replace(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dir),
+        Err(SaveError::Exists(_))
+    ));
+    assert!(dir.join("inside").is_dir());
+    #[cfg(unix)]
+    {
+        let outside = e.t.path().canonicalize().unwrap().join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        let link = e.project.join("link.md");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        replace(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &link).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert!(!std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "new");
+    }
+    let (rec, _) = get(&e.store, &e.b, "ses_a", &r.id).unwrap();
+    assert!(rec
+        .saved
+        .iter()
+        .any(|s| s.path == dest.display().to_string()));
+    // Gone or unknown: nothing written.
+    let nowhere = e.project.join("nowhere.md");
+    assert_eq!(
+        replace(
+            &e.store,
+            &e.b,
+            "ses_a",
+            "a_00000000",
+            None,
+            &e.project,
+            &nowhere
+        )
+        .unwrap_err(),
+        SaveError::NotFound
+    );
+    assert!(!nowhere.exists());
+}
+
+/// Bounded property: replacing again and again leaves exactly the latest
+/// copy and no temporary files, whatever the content.
+#[test]
+fn replacing_repeatedly_leaves_only_the_latest_copy() {
+    let e = env();
+    let r = made(&e, "ses_a", &ask("text", "T", "v0"));
+    let dest = save_target(&e.project, Some("out/t.txt"), &r.name).unwrap();
+    for i in 1..=25u32 {
+        let content = "x".repeat((i as usize * 37) % 500);
+        version_of_text(&e, &r.id, &content);
+        replace(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), content, "{i}");
+    }
+    assert_eq!(
+        std::fs::read_dir(dest.parent().unwrap()).unwrap().count(),
+        1
+    );
+    let (rec, _) = get(&e.store, &e.b, "ses_a", &r.id).unwrap();
+    assert_eq!(rec.saved.len(), 25);
+}
+
+fn version_of_text(e: &Env, id: &str, content: &str) {
+    let a =
+        Ask::parse(&json!({"id": id, "type": "text", "title": "T", "content": content})).unwrap();
+    make(&e.store, &e.b, "ses_a", "ses_a", &a, None, "c").unwrap();
+}
+
+/// Review fix: a copy for the system's viewer takes its extension from
+/// the item's type (a tool artifact) or from an allowed list (a file),
+/// never from the name the model gave: no hostile name reaches the
+/// opener as something it would run.
+#[test]
+fn a_viewer_copy_never_takes_the_models_extension() {
+    let e = env();
+    let hostile = [
+        "page.terminal",
+        "x.fileloc",
+        "x.desktop",
+        "x.app",
+        "x.command",
+        "x.sh",
+        "../../evil.command",
+        ".hidden",
+        "a.b.c.webloc",
+        "",
+    ];
+    for (kind, ext) in [
+        ("html", "html"),
+        ("svg", "svg"),
+        ("mermaid", "mmd"),
+        ("csv", "csv"),
+        ("tsv", "tsv"),
+    ] {
+        for name in hostile {
+            let mut v = json!({"type": kind, "title": "T", "content": "x"});
+            if !name.is_empty() {
+                v["name"] = json!(name);
+            }
+            let Ok(a) = Ask::parse(&v) else {
+                continue; // a name the tool refuses never gets this far
+            };
+            let r = made(&e, "ses_a", &a);
+            assert_eq!(viewer_extension(&r), Some(ext), "{kind} {name}");
+            let p = viewer_copy(&e.store, &e.b, "ses_a", &r.id).unwrap();
+            let file = p.file_name().unwrap().to_str().unwrap();
+            assert!(file.ends_with(&format!(".{ext}")), "{kind} {name}: {file}");
+            assert_eq!(file.matches('.').count(), 1, "{kind} {name}: {file}");
+            assert!(e.b.viewer_copy_intact("ses_a", &p));
+            assert!(p.starts_with(e.b.viewer_root()));
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "x");
+        }
+    }
+    // Types that are shown in the terminal never go to the viewer.
+    for kind in ["markdown", "code", "json", "text"] {
+        let mut v = json!({"type": kind, "title": "T", "content": "x", "name": "x.html"});
+        if kind == "code" {
+            v["language"] = json!("rust");
+        }
+        let r = made(&e, "ses_a", &Ask::parse(&v).unwrap());
+        assert_eq!(viewer_extension(&r), None, "{kind}");
+        assert!(
+            viewer_copy(&e.store, &e.b, "ses_a", &r.id).is_err(),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn only_listed_file_extensions_go_to_the_viewer() {
+    let file = |name: &str| {
+        let mut r = made(&env(), "ses_a", &ask("text", "T", "x"));
+        r.source = "file".into();
+        r.path = Some(format!("/p/{name}"));
+        r.name = name.into();
+        r
+    };
+    for ok in VIEWER_EXTENSIONS {
+        assert_eq!(viewer_extension(&file(&format!("x.{ok}"))), Some(ok));
+        let upper = format!("X.{}", ok.to_uppercase());
+        assert_eq!(viewer_extension(&file(&upper)), Some(ok));
+    }
+    for bad in [
+        "x.terminal",
+        "x.command",
+        "x.desktop",
+        "x.app",
+        "x.fileloc",
+        "x.md",
+        "x.json",
+        "x.txt",
+        "x.mermaid",
+        "x",
+        "html",
+        "x.html.command",
+    ] {
+        assert_eq!(viewer_extension(&file(bad)), None, "{bad}");
+    }
+    assert_eq!(viewer_stem("../../a b.c-d_e.html"), "a b_c-d_e");
+    assert_eq!(viewer_stem(".terminal"), "_terminal");
+    assert_eq!(viewer_stem("-rf.html"), "rf");
+    assert_eq!(viewer_stem("…"), "artifact");
+    assert_eq!(viewer_stem(&"x".repeat(300)).len(), 64);
+}
+
+/// A written file is copied for the viewer only while it's the file that
+/// was indexed: one swapped for a link is refused, and the copy made
+/// before a swap stays the copy.
+#[cfg(unix)]
+#[test]
+fn a_swapped_file_item_never_reaches_the_viewer() {
+    let e = env();
+    let p = e.project.join("report.pdf");
+    std::fs::write(&p, "%PDF-1 real").unwrap();
+    let r = note(&e, &p).unwrap().record().clone();
+    let copy = viewer_copy(&e.store, &e.b, "ses_a", &r.id).unwrap();
+    assert!(copy.to_str().unwrap().ends_with("report.pdf"));
+    assert!(copy.starts_with(e.b.viewer_root()), "a copy, not the file");
+    let outside = e.t.path().canonicalize().unwrap().join("evil.pdf");
+    std::fs::write(&outside, "evil").unwrap();
+    std::fs::remove_file(&p).unwrap();
+    std::os::unix::fs::symlink(&outside, &p).unwrap();
+    assert!(viewer_copy(&e.store, &e.b, "ses_a", &r.id).is_err());
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "%PDF-1 real");
+}
+
+/// Replace writes a short temporary name, so the longest name a file
+/// system takes still works.
+#[test]
+fn replace_takes_a_255_byte_name() {
+    let e = env();
+    let r = made(&e, "ses_a", &ask("text", "T", "new"));
+    let name = format!("{}.txt", "n".repeat(251));
+    assert_eq!(name.len(), 255);
+    let dest = save_target(&e.project, Some(&name), &r.name).unwrap();
+    std::fs::write(&dest, "old").unwrap();
+    replace(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dest).unwrap();
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+    assert_eq!(std::fs::read_dir(&e.project).unwrap().count(), 1);
+}
+
+/// The replace's rename happens in the folder as opened and checked: a
+/// destination whose folder is a link, or a folder outside the session's
+/// folder, is refused and nothing is written there.
+#[cfg(unix)]
+#[test]
+fn replace_renames_only_inside_the_folder_it_opened() {
+    let e = env();
+    let r = made(&e, "ses_a", &ask("text", "T", "new"));
+    let outside = e.t.path().canonicalize().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("t.txt"), "keep").unwrap();
+    let link = e.project.join("linked");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let mut from = std::fs::File::open(
+        content_path(&e.store, &e.b, "ses_a", &r.id, None)
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    assert_eq!(
+        replace_in_folder(&mut from, &e.project, &link.join("t.txt")),
+        Err(SaveError::Outside)
+    );
+    assert_eq!(
+        replace_in_folder(&mut from, &e.project, &outside.join("t.txt")),
+        Err(SaveError::Outside)
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("t.txt")).unwrap(),
+        "keep"
+    );
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+}
