@@ -395,3 +395,78 @@ fn a_bucket_that_cant_be_deleted_doesnt_stop_the_sessions_deletion() {
     assert!(store.get("ses_c").unwrap().is_none());
     assert!(!mine.exists(), "the parent's bucket went");
 }
+
+/// D106: copies for the system's viewer: each in a new owner-only folder
+/// under `.viewer/<session>/`, never through a link on the way; checked
+/// as intact; swept after a day or once the bucket's gone, and deleted
+/// with the session's bucket. `.viewer` is never taken for a bucket.
+#[test]
+fn viewer_copies_live_in_private_folders_and_go() {
+    let (_t, b) = buckets();
+    b.make("ses_a").unwrap();
+    let f1 = b.make_viewer_folder("ses_a", "a_00000001").unwrap();
+    let f2 = b.make_viewer_folder("ses_a", "a_00000001").unwrap();
+    assert_ne!(f1, f2, "a new folder each time");
+    assert_eq!(f1.parent().unwrap(), b.viewer_dir("ses_a").unwrap());
+    #[cfg(unix)]
+    for d in [b.viewer_root(), b.viewer_dir("ses_a").unwrap(), f1.clone()] {
+        assert_eq!(mode(&d), 0o700, "{}", d.display());
+    }
+    let copy = f1.join("x.html");
+    std::fs::write(&copy, "x").unwrap();
+    assert!(b.viewer_copy_intact("ses_a", &copy));
+    assert!(!b.viewer_copy_intact("ses_b", &copy), "another session's");
+    assert!(!b.viewer_copy_intact("ses_a", &f1.join("missing.html")));
+    assert!(!b.viewer_copy_intact("ses_a", &b.root().join("x.html")));
+    // Not ids: refused.
+    assert!(b.make_viewer_folder("../x", "a_00000001").is_err());
+    assert!(b.make_viewer_folder("ses_a", "../a").is_err());
+    // Never a bucket, never swept as one.
+    assert!(!b.ids().iter().any(|i| i.starts_with('.')));
+    assert_eq!(b.sweep_at(i64::MAX - DAY).len(), 1, "only ses_a");
+    assert!(!b.viewer_root().join("ses_a").exists(), "with its bucket");
+    // Old copies go, new ones stay; a session without a bucket loses all.
+    b.make("ses_c").unwrap();
+    let old = b.make_viewer_folder("ses_c", "a_00000002").unwrap();
+    let now = now_ms();
+    assert_eq!(b.sweep_viewer_at(now), 0);
+    assert!(old.exists());
+    assert_eq!(b.sweep_viewer_at(now + VIEWER_KEEP_MS + 1000), 1);
+    assert!(!old.exists());
+    let orphan = b.viewer_root().join("ses_gone");
+    std::fs::create_dir_all(orphan.join("a_00000003-x")).unwrap();
+    b.sweep_viewer_at(now);
+    assert!(!orphan.exists());
+    // Deleting a session deletes its copies.
+    let f = b.make_viewer_folder("ses_c", "a_00000004").unwrap();
+    assert!(b.delete("ses_c").unwrap());
+    assert!(!f.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_viewer_copy_with_a_link_on_the_way_is_not_intact() {
+    let (t, b) = buckets();
+    b.make("ses_a").unwrap();
+    let f = b.make_viewer_folder("ses_a", "a_00000001").unwrap();
+    let copy = f.join("x.html");
+    std::fs::write(&copy, "x").unwrap();
+    // The copy swapped for a link.
+    let outside = t.path().join("outside.terminal");
+    std::fs::write(&outside, "evil").unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    std::os::unix::fs::symlink(&outside, &copy).unwrap();
+    assert!(!b.viewer_copy_intact("ses_a", &copy));
+    // Its folder swapped for a link to a folder holding the same name.
+    let elsewhere = t.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("x.html"), "evil").unwrap();
+    std::fs::remove_dir_all(&f).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &f).unwrap();
+    assert!(!b.viewer_copy_intact("ses_a", &f.join("x.html")));
+    // The session's folder made a link: new folders are refused.
+    let sd = b.viewer_dir("ses_a").unwrap();
+    std::fs::remove_dir_all(&sd).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &sd).unwrap();
+    assert!(b.make_viewer_folder("ses_a", "a_00000001").is_err());
+}

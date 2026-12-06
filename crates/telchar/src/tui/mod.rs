@@ -2411,8 +2411,8 @@ impl Runner {
                         self.jobs.cancel(&id);
                         Ok(())
                     }
-                    Some(Action::OpenFile(path)) => {
-                        artifacts_host::open_in_viewer(&path);
+                    Some(Action::OpenArtifact(aid)) => {
+                        self.artifact_launch(&aid);
                         Ok(())
                     }
                     Some(Action::OpenUrl(url)) => {

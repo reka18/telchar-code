@@ -419,8 +419,9 @@ pub enum Action {
     Export(super::export_view::Outcome),
     /// The port dialog's answer.
     Port(super::port_view::Outcome),
-    /// Open this file in the browser (an HTML, SVG or Mermaid item, D106).
-    OpenFile(std::path::PathBuf),
+    /// Open this item of the session's bucket in the browser (an HTML, SVG
+    /// or Mermaid item, D106): its copy is made now.
+    OpenArtifact(String),
 }
 
 #[derive(Default)]
@@ -3199,9 +3200,9 @@ impl App {
                 }
                 (KeyCode::Home, _) => v.top = 0,
                 (KeyCode::End, _) => v.end(),
-                (_, Some('o')) if v.file.is_some() => {
-                    v.status = Some("Opened in the browser.".into());
-                    return v.file.clone().map(Action::OpenFile);
+                (_, Some('o')) if v.openable => {
+                    v.status = Some("Opening it in the browser…".into());
+                    return Some(Action::OpenArtifact(v.record.id.clone()));
                 }
                 (KeyCode::Esc | KeyCode::Enter, _) | (_, Some('q')) => self.modal = None,
                 _ => {}

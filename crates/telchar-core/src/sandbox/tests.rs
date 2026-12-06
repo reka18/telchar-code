@@ -2827,3 +2827,30 @@ async fn commands_read_only_their_own_sessions_shared_files() {
         format!("notes of {}", t.own)
     );
 }
+
+/// D106: the terminal's copies for the system's viewer are in the buckets'
+/// folder, so a command can neither read nor write them, the own
+/// session's included, even with its bucket opened.
+#[test]
+fn the_policy_protects_the_viewer_copies() {
+    let t = TwoBuckets::new();
+    let folder = t.b.make_viewer_folder(&t.own, "a_00000001").unwrap();
+    let copy = folder.join("page.html");
+    std::fs::write(&copy, "<h1>copy</h1>").unwrap();
+    let mut p = policy(&Inputs {
+        project: None,
+        session_id: "buckets",
+        settings: &Settings::default(),
+        grants: &[],
+        rules: &[],
+        env: None,
+        gpg_homes: &[],
+    })
+    .unwrap();
+    open_bucket(&mut p, &t.own);
+    let c = canonical(&copy);
+    assert!(p.refuses_read(&c), "{:?}", p.readable);
+    assert!(!p.writes(&c));
+    assert!(!p.writes(&canonical(&folder).join("x.terminal")));
+    let _ = std::fs::remove_dir_all(t.b.viewer_dir(&t.own).unwrap());
+}

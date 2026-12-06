@@ -1493,3 +1493,170 @@ fn version_of_text(e: &Env, id: &str, content: &str) {
         Ask::parse(&json!({"id": id, "type": "text", "title": "T", "content": content})).unwrap();
     make(&e.store, &e.b, "ses_a", "ses_a", &a, None, "c").unwrap();
 }
+
+/// Review fix: a copy for the system's viewer takes its extension from
+/// the item's type (a tool artifact) or from an allowed list (a file),
+/// never from the name the model gave: no hostile name reaches the
+/// opener as something it would run.
+#[test]
+fn a_viewer_copy_never_takes_the_models_extension() {
+    let e = env();
+    let hostile = [
+        "page.terminal",
+        "x.fileloc",
+        "x.desktop",
+        "x.app",
+        "x.command",
+        "x.sh",
+        "../../evil.command",
+        ".hidden",
+        "a.b.c.webloc",
+        "",
+    ];
+    for (kind, ext) in [
+        ("html", "html"),
+        ("svg", "svg"),
+        ("mermaid", "mmd"),
+        ("csv", "csv"),
+        ("tsv", "tsv"),
+    ] {
+        for name in hostile {
+            let mut v = json!({"type": kind, "title": "T", "content": "x"});
+            if !name.is_empty() {
+                v["name"] = json!(name);
+            }
+            let Ok(a) = Ask::parse(&v) else {
+                continue; // a name the tool refuses never gets this far
+            };
+            let r = made(&e, "ses_a", &a);
+            assert_eq!(viewer_extension(&r), Some(ext), "{kind} {name}");
+            let p = viewer_copy(&e.store, &e.b, "ses_a", &r.id).unwrap();
+            let file = p.file_name().unwrap().to_str().unwrap();
+            assert!(file.ends_with(&format!(".{ext}")), "{kind} {name}: {file}");
+            assert_eq!(file.matches('.').count(), 1, "{kind} {name}: {file}");
+            assert!(e.b.viewer_copy_intact("ses_a", &p));
+            assert!(p.starts_with(e.b.viewer_root()));
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "x");
+        }
+    }
+    // Types that are shown in the terminal never go to the viewer.
+    for kind in ["markdown", "code", "json", "text"] {
+        let mut v = json!({"type": kind, "title": "T", "content": "x", "name": "x.html"});
+        if kind == "code" {
+            v["language"] = json!("rust");
+        }
+        let r = made(&e, "ses_a", &Ask::parse(&v).unwrap());
+        assert_eq!(viewer_extension(&r), None, "{kind}");
+        assert!(
+            viewer_copy(&e.store, &e.b, "ses_a", &r.id).is_err(),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn only_listed_file_extensions_go_to_the_viewer() {
+    let file = |name: &str| {
+        let mut r = made(&env(), "ses_a", &ask("text", "T", "x"));
+        r.source = "file".into();
+        r.path = Some(format!("/p/{name}"));
+        r.name = name.into();
+        r
+    };
+    for ok in VIEWER_EXTENSIONS {
+        assert_eq!(viewer_extension(&file(&format!("x.{ok}"))), Some(ok));
+        let upper = format!("X.{}", ok.to_uppercase());
+        assert_eq!(viewer_extension(&file(&upper)), Some(ok));
+    }
+    for bad in [
+        "x.terminal",
+        "x.command",
+        "x.desktop",
+        "x.app",
+        "x.fileloc",
+        "x.md",
+        "x.json",
+        "x.txt",
+        "x.mermaid",
+        "x",
+        "html",
+        "x.html.command",
+    ] {
+        assert_eq!(viewer_extension(&file(bad)), None, "{bad}");
+    }
+    assert_eq!(viewer_stem("../../a b.c-d_e.html"), "a b_c-d_e");
+    assert_eq!(viewer_stem(".terminal"), "_terminal");
+    assert_eq!(viewer_stem("-rf.html"), "rf");
+    assert_eq!(viewer_stem("…"), "artifact");
+    assert_eq!(viewer_stem(&"x".repeat(300)).len(), 64);
+}
+
+/// A written file is copied for the viewer only while it's the file that
+/// was indexed: one swapped for a link is refused, and the copy made
+/// before a swap stays the copy.
+#[cfg(unix)]
+#[test]
+fn a_swapped_file_item_never_reaches_the_viewer() {
+    let e = env();
+    let p = e.project.join("report.pdf");
+    std::fs::write(&p, "%PDF-1 real").unwrap();
+    let r = note(&e, &p).unwrap().record().clone();
+    let copy = viewer_copy(&e.store, &e.b, "ses_a", &r.id).unwrap();
+    assert!(copy.to_str().unwrap().ends_with("report.pdf"));
+    assert!(copy.starts_with(e.b.viewer_root()), "a copy, not the file");
+    let outside = e.t.path().canonicalize().unwrap().join("evil.pdf");
+    std::fs::write(&outside, "evil").unwrap();
+    std::fs::remove_file(&p).unwrap();
+    std::os::unix::fs::symlink(&outside, &p).unwrap();
+    assert!(viewer_copy(&e.store, &e.b, "ses_a", &r.id).is_err());
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "%PDF-1 real");
+}
+
+/// Replace writes a short temporary name, so the longest name a file
+/// system takes still works.
+#[test]
+fn replace_takes_a_255_byte_name() {
+    let e = env();
+    let r = made(&e, "ses_a", &ask("text", "T", "new"));
+    let name = format!("{}.txt", "n".repeat(251));
+    assert_eq!(name.len(), 255);
+    let dest = save_target(&e.project, Some(&name), &r.name).unwrap();
+    std::fs::write(&dest, "old").unwrap();
+    replace(&e.store, &e.b, "ses_a", &r.id, None, &e.project, &dest).unwrap();
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+    assert_eq!(std::fs::read_dir(&e.project).unwrap().count(), 1);
+}
+
+/// The replace's rename happens in the folder as opened and checked: a
+/// destination whose folder is a link, or a folder outside the session's
+/// folder, is refused and nothing is written there.
+#[cfg(unix)]
+#[test]
+fn replace_renames_only_inside_the_folder_it_opened() {
+    let e = env();
+    let r = made(&e, "ses_a", &ask("text", "T", "new"));
+    let outside = e.t.path().canonicalize().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("t.txt"), "keep").unwrap();
+    let link = e.project.join("linked");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let mut from = std::fs::File::open(
+        content_path(&e.store, &e.b, "ses_a", &r.id, None)
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    assert_eq!(
+        replace_in_folder(&mut from, &e.project, &link.join("t.txt")),
+        Err(SaveError::Outside)
+    );
+    assert_eq!(
+        replace_in_folder(&mut from, &e.project, &outside.join("t.txt")),
+        Err(SaveError::Outside)
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("t.txt")).unwrap(),
+        "keep"
+    );
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+}

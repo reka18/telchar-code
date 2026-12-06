@@ -22,20 +22,87 @@ pub(crate) struct Pending {
 }
 
 /// Open `path` in the system's viewer (the browser for HTML and SVG): the
-/// Mac's `open`, `xdg-open` elsewhere. Best effort.
+/// Mac's `open`, `xdg-open` elsewhere. Best effort. In tests nothing is
+/// ever launched: the path is noted in [`LAUNCHED`] instead.
 pub(crate) fn open_in_viewer(path: &Path) {
-    let cmd = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
+    #[cfg(test)]
+    {
+        LAUNCHED.with(|l| l.borrow_mut().push(path.to_path_buf()));
+    }
+    #[cfg(not(test))]
+    {
+        let cmd = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let _ = std::process::Command::new(cmd)
+            .env_remove(telchar_core::SERVER_TOKEN_VAR)
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`open_in_viewer`] would have launched, in tests.
+    pub(crate) static LAUNCHED: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How long a copy for the system's viewer stays after it's launched: the
+/// viewer may still be reading it.
+pub(crate) const COPY_KEEP: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Launch the system's viewer on copy `file` of session `owner`'s item
+/// (from [`core_artifact::viewer_copy`]), through `launch`, only while it's
+/// still the copy as made: checked right before launching. A copy that
+/// changed is deleted and nothing is launched.
+pub(crate) fn launch_copy(
+    buckets: &Buckets,
+    owner: &str,
+    file: &Path,
+    launch: &mut dyn FnMut(&Path),
+) -> Result<(), String> {
+    if !buckets.viewer_copy_intact(owner, file) {
+        remove_copy(buckets, owner, file);
+        return Err("its copy changed before it could be opened; nothing was opened".into());
+    }
+    launch(file);
+    Ok(())
+}
+
+/// Delete copy `file`'s folder, when it's one of session `owner`'s copy
+/// folders (a link there is removed, never followed).
+pub(crate) fn remove_copy(buckets: &Buckets, owner: &str, file: &Path) {
+    let Some(folder) = file.parent() else {
+        return;
     };
-    let _ = std::process::Command::new(cmd)
-        .env_remove(telchar_core::SERVER_TOKEN_VAR)
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    if buckets.viewer_dir(owner).as_deref() != folder.parent() {
+        return;
+    }
+    if std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_dir_all(folder);
+    } else {
+        let _ = std::fs::remove_file(folder);
+    }
+}
+
+/// Make item `aid`'s copy now and launch the system's viewer on it
+/// ([`core_artifact::viewer_copy`], [`launch_copy`]): the copy's path.
+pub(crate) fn open_item(
+    db: &Store,
+    buckets: &Buckets,
+    owner: &str,
+    aid: &str,
+    launch: &mut dyn FnMut(&Path),
+) -> Result<PathBuf, String> {
+    let file = core_artifact::viewer_copy(db, buckets, owner, aid)?;
+    launch_copy(buckets, owner, &file, launch)?;
+    Ok(file)
 }
 
 /// Item `aid`'s content in `db`'s bucket of `owner`, to show: the record,
@@ -142,7 +209,7 @@ impl Runner {
         };
         let buckets = Buckets::here();
         let owner = self.artifact_owner(&db);
-        let Some((rec, bytes, cut, src)) = read_item(&db, &buckets, &owner, aid) else {
+        let Some((rec, bytes, cut, _)) = read_item(&db, &buckets, &owner, aid) else {
             self.app.notice(format!(
                 "There's no artifact {} in this session any more; /artifacts lists them.",
                 super::view::escape_controls(aid)
@@ -150,30 +217,41 @@ impl Runner {
             return;
         };
         buckets.touch(&owner);
-        let tmp = telchar_core::paths::tmp_dir().join("artifacts");
         if artifacts::shown_as(&rec) == Shown::External {
-            match artifacts::viewer_file(&rec, &src, &tmp) {
-                Ok(p) => {
-                    open_in_viewer(&p);
-                    self.app.notice(format!(
-                        "Opened {} in the system's viewer.",
-                        artifacts::title(&rec)
-                    ));
-                }
-                Err(e) => self
-                    .app
-                    .error(format!("couldn't open {}: {e}", artifacts::title(&rec))),
-            }
+            self.artifact_launch(aid);
             return;
         }
-        let file = if artifacts::offers_browser(&rec) {
-            artifacts::viewer_file(&rec, &src, &tmp).ok()
-        } else {
-            None
-        };
+        let openable = artifacts::offers_browser(&rec);
         self.app.modal = Some(Modal::Artifact(Box::new(ArtifactView::new(
-            rec, &bytes, cut, file,
+            rec, &bytes, cut, openable,
         ))));
+    }
+
+    /// Open item `aid` in the system's viewer: its copy is made now, in
+    /// the protected viewer folder, checked again right before the launch,
+    /// and deleted a minute later.
+    pub(super) fn artifact_launch(&mut self, aid: &str) {
+        let Some(db) = open_store() else {
+            self.app.error("the session store is unavailable");
+            return;
+        };
+        let buckets = Buckets::here();
+        let owner = self.artifact_owner(&db);
+        match open_item(&db, &buckets, &owner, aid, &mut |p| open_in_viewer(p)) {
+            Ok(file) => {
+                self.app.notice(format!(
+                    "Opened {} in the system's viewer.",
+                    file.file_name()
+                        .map(|n| super::view::escape_controls(&n.to_string_lossy()))
+                        .unwrap_or_default()
+                ));
+                std::thread::spawn(move || {
+                    std::thread::sleep(COPY_KEEP);
+                    remove_copy(&buckets, &owner, &file);
+                });
+            }
+            Err(e) => self.app.notice(format!("Nothing opened: {e}.")),
+        }
     }
 
     fn artifact_save_command(&mut self, db: &Store, buckets: &Buckets, owner: &str, args: &str) {

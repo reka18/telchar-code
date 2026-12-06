@@ -208,57 +208,12 @@ pub fn shown_as(r: &Record) -> Shown {
     }
 }
 
-/// Whether the viewer offers to open the item from a file (HTML, SVG and
-/// Mermaid: the terminal shows their source).
+/// Whether the viewer offers `o` for the item: HTML, SVG and Mermaid
+/// (the terminal shows their source), and only when its copy may go to
+/// the system's viewer ([`telchar_core::artifact::viewer_extension`]).
 pub fn offers_browser(r: &Record) -> bool {
     matches!(r.kind.as_str(), "html" | "svg" | "mermaid")
-}
-
-/// The file an item opens from in the system's viewer: a written or
-/// shared file is opened where it is; a tool artifact's version is copied
-/// to `dir/<id>-v<version>/<name>` (owner-only folders), so the viewer
-/// knows its type from its name.
-pub fn viewer_file(r: &Record, src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
-    if r.source() != Source::Tool {
-        return Ok(src.to_path_buf());
-    }
-    let name = telchar_core::artifact::clean_name(&r.name)
-        .ok_or_else(|| std::io::Error::other("the artifact has no usable name"))?;
-    let folder = dir.join(format!("{}-v{}", r.id, r.version));
-    make_private(dir)?;
-    make_private(&folder)?;
-    let dest = folder.join(name);
-    let _ = std::fs::remove_file(&dest);
-    let mut from = telchar_core::session_bucket::open_regular(src)?;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut to = o.open(&dest)?;
-    std::io::copy(&mut from, &mut to)?;
-    Ok(dest)
-}
-
-/// A folder only its owner can use, never a link.
-fn make_private(d: &Path) -> std::io::Result<()> {
-    match std::fs::create_dir(d) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    let m = std::fs::symlink_metadata(d)?;
-    if !m.is_dir() {
-        return Err(std::io::Error::other("not a folder"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+        && telchar_core::artifact::viewer_extension(r).is_some()
 }
 
 /// One row of a comma- or tab-separated table: quoted fields may hold the
@@ -351,8 +306,9 @@ pub struct ArtifactView {
     pub shown: Shown,
     /// The content was cut at [`VIEW_MAX`].
     pub cut: bool,
-    /// The file the browser opens (HTML, SVG, Mermaid), when offered.
-    pub file: Option<PathBuf>,
+    /// `o` opens it in the browser (HTML, SVG, Mermaid): its copy is made
+    /// when `o` is pressed.
+    pub openable: bool,
     /// The first row shown.
     pub top: usize,
     /// The rows and the rows shown, as last drawn.
@@ -365,13 +321,13 @@ pub struct ArtifactView {
 }
 
 impl ArtifactView {
-    pub fn new(record: Record, bytes: &[u8], cut: bool, file: Option<PathBuf>) -> ArtifactView {
+    pub fn new(record: Record, bytes: &[u8], cut: bool, openable: bool) -> ArtifactView {
         let shown = shown_as(&record);
         ArtifactView {
             text: String::from_utf8_lossy(bytes).into_owned(),
             shown,
             cut,
-            file,
+            openable,
             record,
             top: 0,
             shape: Default::default(),
@@ -394,7 +350,7 @@ impl ArtifactView {
 
     pub fn title(&self) -> String {
         let mut t = format!("{} · {}", title(&self.record), facts(&self.record));
-        t.push_str(if self.file.is_some() {
+        t.push_str(if self.openable {
             " · o open in browser · esc close"
         } else {
             " · esc close"

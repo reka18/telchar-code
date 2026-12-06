@@ -551,7 +551,7 @@ fn the_viewer_scrolls_shows_when_it_goes_and_offers_the_browser() {
         r.clone(),
         text.as_bytes(),
         false,
-        None,
+        false,
     ))));
     let s = screen(&a, 100, 30);
     assert!(s.contains("line 0"), "{s}");
@@ -576,7 +576,7 @@ fn the_viewer_scrolls_shows_when_it_goes_and_offers_the_browser() {
         h,
         b"<h1>Hi</h1><script>x()</script>",
         true,
-        Some(PathBuf::from("/tmp/page.html")),
+        true,
     ))));
     let s = screen(&a, 100, 30);
     assert!(s.contains("<h1>Hi</h1>"), "source: {s}");
@@ -584,15 +584,15 @@ fn the_viewer_scrolls_shows_when_it_goes_and_offers_the_browser() {
     assert!(s.contains("Only the first 4.2 MB are shown."), "{s}");
     assert_eq!(
         a.on_key(key(KeyCode::Char('o'))),
-        Some(Action::OpenFile(PathBuf::from("/tmp/page.html")))
+        Some(Action::OpenArtifact("a_bbbbbbbb".into()))
     );
-    assert!(screen(&a, 100, 30).contains("Opened in the browser."));
+    assert!(screen(&a, 100, 30).contains("Opening it in the browser"));
 }
 
 #[test]
 fn the_viewer_draws_markdown_and_tables() {
     let r = rec("a_aaaaaaaa", "tool", "markdown");
-    let v = ArtifactView::new(r, b"# Heading\n\n- one\n- two\n", false, None);
+    let v = ArtifactView::new(r, b"# Heading\n\n- one\n- two\n", false, false);
     let body: Vec<String> = v.body(60).iter().map(|l| l.to_string()).collect();
     assert!(body.iter().any(|l| l.contains("Heading")), "{body:?}");
     assert!(
@@ -600,19 +600,19 @@ fn the_viewer_draws_markdown_and_tables() {
         "rendered: {body:?}"
     );
     let c = rec("a_bbbbbbbb", "tool", "csv");
-    let v = ArtifactView::new(c, b"a,b\n1,2\n", false, None);
+    let v = ArtifactView::new(c, b"a,b\n1,2\n", false, false);
     let body: Vec<String> = v.body(60).iter().map(|l| l.to_string()).collect();
     assert_eq!(body, ["a │ b", "1 │ 2"]);
     // Text that would redraw the terminal is escaped.
     let t = rec("a_cccccccc", "tool", "text");
-    let v = ArtifactView::new(t, b"ok\x1b[2Jok", false, None);
+    let v = ArtifactView::new(t, b"ok\x1b[2Jok", false, false);
     assert!(v.body(60)[0].to_string().contains("\\x1b"));
     // Not UTF-8: shown, never a panic.
     let v = ArtifactView::new(
         rec("a_dddddddd", "tool", "text"),
         &[0xff, 0xfe, b'a'],
         false,
-        None,
+        false,
     );
     assert!(v.body(60)[0].to_string().contains('a'));
 }
@@ -627,7 +627,7 @@ fn a_big_item_scrolls_without_laying_out_again() {
         rec("a_aaaaaaaa", "tool", "text"),
         text.as_bytes(),
         false,
-        None,
+        false,
     );
     let start = std::time::Instant::now();
     v.lines(80, 30);
@@ -640,47 +640,6 @@ fn a_big_item_scrolls_without_laying_out_again() {
     let l = v.lines(80, 30);
     assert!(l.iter().any(|x| x.to_string().contains("row 49999")));
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
-}
-
-#[cfg(unix)]
-#[test]
-fn a_tool_artifact_opens_from_a_private_copy_named_for_its_type() {
-    use std::os::unix::fs::PermissionsExt;
-    let t = tempfile::tempdir().unwrap();
-    let src = t.path().join("v3");
-    std::fs::write(&src, "<svg/>").unwrap();
-    let dir = t.path().join("tmp/artifacts");
-    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
-    let mut r = rec("a_aaaaaaaa", "tool", "svg");
-    r.name = "diagram.svg".into();
-    let p = viewer_file(&r, &src, &dir).unwrap();
-    assert_eq!(p, dir.join("a_aaaaaaaa-v3/diagram.svg"));
-    assert_eq!(std::fs::read_to_string(&p).unwrap(), "<svg/>");
-    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&dir), 0o700);
-    assert_eq!(mode(p.parent().unwrap()), 0o700);
-    assert_eq!(mode(&p), 0o600);
-    // Again: the copy is made afresh.
-    std::fs::write(&src, "<svg>2</svg>").unwrap();
-    let p2 = viewer_file(&r, &src, &dir).unwrap();
-    assert_eq!(std::fs::read_to_string(&p2).unwrap(), "<svg>2</svg>");
-    // A link where the copy goes is replaced, never written through.
-    let outside = t.path().join("outside");
-    std::fs::write(&outside, "keep").unwrap();
-    std::fs::remove_file(&p2).unwrap();
-    std::os::unix::fs::symlink(&outside, &p2).unwrap();
-    viewer_file(&r, &src, &dir).unwrap();
-    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
-    // A written or shared file opens where it is.
-    let f = rec("f_aaaaaaaa", "file", "pdf");
-    assert_eq!(
-        viewer_file(&f, Path::new("/p/x.pdf"), &dir).unwrap(),
-        Path::new("/p/x.pdf")
-    );
-    // A link where the folder goes: refused.
-    let d2 = t.path().join("linked");
-    std::os::unix::fs::symlink(t.path(), &d2).unwrap();
-    assert!(viewer_file(&r, &src, &d2).is_err());
 }
 
 struct Bucket {
@@ -819,4 +778,110 @@ fn flagging_many_sessions_opens_only_buckets_about_to_go() {
         .collect();
     assert_eq!(flagged, [due]);
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}
+
+fn launched() -> Vec<PathBuf> {
+    super::super::artifacts_host::LAUNCHED.with(|l| l.borrow().clone())
+}
+
+/// Review fix: the copy for the system's viewer is made only when it's
+/// opened (`o`), never by showing the item; it's in the protected viewer
+/// folder; it's checked right before the launch; and a copy, a folder or
+/// a written file swapped meanwhile is refused with nothing launched.
+#[cfg(unix)]
+#[test]
+fn the_viewer_is_launched_only_on_an_intact_copy() {
+    use super::super::artifacts_host::{launch_copy, open_item, read_item, remove_copy};
+    let x = bucket();
+    let a = Ask::parse(
+        &json!({"type": "html", "title": "Page", "name": "page.terminal", "content": "<h1>x</h1>"}),
+    )
+    .unwrap();
+    let r = core_artifact::make(&x.db, &x.b, "ses_a", "ses_a", &a, None, "c")
+        .unwrap()
+        .record()
+        .clone();
+    // Showing it makes no copy.
+    read_item(&x.db, &x.b, "ses_a", &r.id).unwrap();
+    assert!(!x.b.viewer_root().exists());
+    let mut opened = Vec::new();
+    let file = open_item(&x.db, &x.b, "ses_a", &r.id, &mut |p| {
+        opened.push(p.to_path_buf())
+    })
+    .unwrap();
+    assert_eq!(opened, std::slice::from_ref(&file));
+    assert!(file.starts_with(x.b.viewer_root()));
+    // The model's extension is dropped, the type's put on.
+    assert_eq!(file.file_name().unwrap(), "page.html");
+    remove_copy(&x.b, "ses_a", &file);
+    assert!(!file.parent().unwrap().exists());
+    let outside = x.b.root().parent().unwrap().join("evil.terminal");
+    std::fs::write(&outside, "evil").unwrap();
+    // The copy swapped for a link after it was made.
+    let copy = core_artifact::viewer_copy(&x.db, &x.b, "ses_a", &r.id).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    std::os::unix::fs::symlink(&outside, &copy).unwrap();
+    let mut opened = Vec::new();
+    let err = launch_copy(&x.b, "ses_a", &copy, &mut |p| opened.push(p.to_path_buf())).unwrap_err();
+    assert!(err.contains("nothing was opened"), "{err}");
+    assert!(opened.is_empty());
+    assert!(
+        !copy.parent().unwrap().exists(),
+        "the changed copy is deleted"
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "evil");
+    // Its folder swapped for a link to a folder holding the same name.
+    let copy = core_artifact::viewer_copy(&x.db, &x.b, "ses_a", &r.id).unwrap();
+    let elsewhere = x.b.root().parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::copy(&copy, elsewhere.join(copy.file_name().unwrap())).unwrap();
+    std::fs::remove_dir_all(copy.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, copy.parent().unwrap()).unwrap();
+    assert!(launch_copy(&x.b, "ses_a", &copy, &mut |p| opened.push(p.to_path_buf())).is_err());
+    assert!(opened.is_empty());
+    assert!(
+        elsewhere.join(copy.file_name().unwrap()).exists(),
+        "never followed"
+    );
+    // A written file swapped for a link: no copy, nothing launched.
+    let proj = x.b.root().parent().unwrap().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let pdf = proj.join("r.pdf");
+    std::fs::write(&pdf, "%PDF-1").unwrap();
+    let f = core_artifact::note_file(&x.db, &x.b, "ses_a", "ses_a", &pdf, None, "c")
+        .unwrap()
+        .record()
+        .clone();
+    std::fs::remove_file(&pdf).unwrap();
+    std::os::unix::fs::symlink(&outside, &pdf).unwrap();
+    assert!(open_item(&x.db, &x.b, "ses_a", &f.id, &mut |p| opened
+        .push(p.to_path_buf()))
+    .is_err());
+    assert!(opened.is_empty());
+    // A text artifact never goes to the viewer.
+    let m = made(&x, "ses_a", "ses_a");
+    assert!(open_item(&x.db, &x.b, "ses_a", &m.id, &mut |p| opened
+        .push(p.to_path_buf()))
+    .is_err());
+    assert!(opened.is_empty());
+    // Nothing reached the real opener in any of this.
+    assert!(launched().is_empty());
+}
+
+#[test]
+fn only_listed_kinds_offer_o() {
+    let mut f = rec("f_aaaaaaaa", "file", "html");
+    f.path = Some("/p/page.html".into());
+    f.name = "page.html".into();
+    assert!(offers_browser(&f));
+    f.path = Some("/p/page.terminal".into());
+    f.name = "page.terminal".into();
+    assert!(
+        !offers_browser(&f),
+        "a file item's own extension must be listed"
+    );
+    let mut t = rec("a_aaaaaaaa", "tool", "html");
+    t.name = "x.terminal".into();
+    assert!(offers_browser(&t), "a tool artifact's comes from its type");
+    assert!(!offers_browser(&rec("a_aaaaaaaa", "tool", "markdown")));
 }
