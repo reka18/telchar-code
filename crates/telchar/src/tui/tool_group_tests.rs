@@ -988,3 +988,26 @@ fn group_keys_are_unique_for_distinct_first_calls() {
         view::tool_groups(&a).into_iter().map(|g| g.key).collect();
     assert_eq!(keys.len(), 100);
 }
+
+// D109: a background task's report Telchar recorded replays as its heading,
+// as shown live; the same text typed by the user replays as theirs.
+#[test]
+fn a_recorded_report_replays_as_its_heading() {
+    use telchar_ai::claude_agent::report::{message, Report};
+    let r = Report {
+        task_id: "a1".into(),
+        description: "Review the parser".into(),
+        kind: "local_agent".into(),
+        status: "completed".into(),
+        ..Default::default()
+    };
+    let entries = super::app::replay(&[
+        message(std::slice::from_ref(&r)),
+        telchar_ai::Message::user(r.text()),
+    ]);
+    assert!(
+        matches!(&entries[0], super::app::Entry::Notice(n) if n == "background agent \"Review the parser\" finished")
+    );
+    assert!(matches!(&entries[1], super::app::Entry::User(u) if u.contains("<task-notification>")));
+    assert_eq!(entries.len(), 2);
+}

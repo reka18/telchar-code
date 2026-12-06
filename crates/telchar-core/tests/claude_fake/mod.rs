@@ -236,6 +236,17 @@ pub fn part_replies(recording: &str, name: &str) -> Vec<Value> {
         .collect()
 }
 
+/// What Claude Code keeps only in its transcript in part `name` of a
+/// recording (lines `from` `transcript`): the `<task-notification>` it
+/// queues for its model when a background agent ends (D109).
+pub fn part_transcript(recording: &str, name: &str) -> Vec<Value> {
+    part(recording, name)
+        .into_iter()
+        .filter(|l| l["from"] == "transcript")
+        .map(|l| l["message"].clone())
+        .collect()
+}
+
 /// A user turn answered with part `name` of a recording: the SDK's user
 /// message there is the one it answers.
 pub fn turn_part(recording: &str, name: &str) -> Step {
@@ -348,6 +359,17 @@ impl Run {
             Fake(inner).remember(self, &m);
         }
         self.write(&line(&m)).await;
+    }
+
+    /// Keep `message` in the run's transcript only, never on stdout, as
+    /// Claude Code keeps the `<task-notification>` it queues for its model
+    /// (D109).
+    pub fn note(&self, message: &Value) {
+        let mut m = message.clone();
+        self.prepare(&mut m);
+        if let Some(inner) = self.fake.upgrade() {
+            Fake(inner).remember(self, &m);
+        }
     }
 
     /// Push each of `messages` in order.
@@ -885,13 +907,19 @@ impl Fake {
             .last()
             .map(|e| e["uuid"].clone())
             .unwrap_or(Value::Null);
-        let entry = json!({
+        let mut entry = json!({
             "type": message["type"],
             "uuid": message["uuid"],
             "parentUuid": parent,
             "sessionId": id,
             "message": message["message"],
         });
+        // Claude Code marks what it queued itself (a task notification).
+        for k in ["isMeta", "isSidechain"] {
+            if let Some(v) = message.get(k) {
+                entry[k] = v.clone();
+            }
+        }
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut text = text;
         text.push_str(&entry.to_string());

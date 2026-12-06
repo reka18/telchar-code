@@ -118,6 +118,10 @@ and the session is idle, the agent wakes the session by itself:
   the editor as usual.
 - A prompt sent while the session waits takes over: its turn reports the
   command (once), and the session is not woken for it again.
+- On the Claude Code provider with its own tools, the turn Claude Code
+  starts by itself when a background agent ends streams the same way
+  ([D109](decisions/d109.md)); a prompt sent while it waits shows it
+  first.
 - A prompt sent while a woken turn runs waits for that turn to end, then
   runs as usual: it starts the next turn, never joining the running one. A
   second prompt meanwhile is refused as busy.

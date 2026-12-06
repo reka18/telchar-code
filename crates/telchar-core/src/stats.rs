@@ -274,7 +274,16 @@ fn lite(body: &str) -> Result<Lite> {
                 let data = p.data.map(|d| d.get()).unwrap_or("null");
                 parts.push(match p.kind.as_ref() {
                     // Plain, or `{text, meta}` with provider state.
-                    "text" => LitePart::Text(serde_json::from_str::<telchar_ai::Text>(data)?.text),
+                    "text" => {
+                        let t = serde_json::from_str::<telchar_ai::Text>(data)?;
+                        // A background task's report Telchar recorded is
+                        // never a prompt (D109).
+                        if t.report.is_some() {
+                            LitePart::Other
+                        } else {
+                            LitePart::Text(t.text)
+                        }
+                    }
                     "tool_result" => {
                         let r: ToolResultData = serde_json::from_str(data)?;
                         LitePart::ToolResult {

@@ -603,7 +603,7 @@ Every event has an envelope:
 
 | Type | Fields |
 |---|---|
-| `turn_start` | `origin: {kind, name}`: `kind` is `terminal` (a prompt on this machine: the TUI, an editor or a `serve` client), `device`, `bus` (another session, `name` saying which) or `resumed` (the machine resumed the session itself when a background command finished). |
+| `turn_start` | `origin: {kind, name}`: `kind` is `terminal` (a prompt on this machine: the TUI, an editor or a `serve` client), `device`, `bus` (another session, `name` saying which) or `resumed` (the machine resumed the session itself when a background command finished, or showed the turn Claude Code started by itself when a background agent ended, [D109](decisions/d109.md)). |
 | `user_message` | `text`, the prompt exactly as it was typed in the terminal or posted, never with a skill's or command's content joined in, and `attachments`: a device's photos as `{id, type, bytes, name, width, height}`, never their data (a prompt typed on the machine has `[]`). A device's message also has the `client_id` it was sent with, if any. |
 | `text`, `reasoning` | `delta`. |
 | `reasoning_start`, `child_reasoning_start` | Only in a [low detail](#low-detail) stream, in place of a block's reasoning. |

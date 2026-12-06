@@ -264,6 +264,7 @@ mod tests {
             parts: vec![Part::Text(Text {
                 text: "provider-written".into(),
                 meta: Some(ReasoningMeta::default()),
+                report: None,
             })],
         };
         let result = Message {

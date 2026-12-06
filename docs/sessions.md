@@ -116,6 +116,16 @@ once:
   their commands and resume the model with each result before they end. A
   command that never exits (a dev server) keeps them waiting until they are
   interrupted.
+- **Claude Code's background agents** ([D109](decisions/d109.md)) work the
+  same way on its own tools: when one ends, the turn Claude Code starts by
+  itself with the agent's report is shown as a resumed turn, headed
+  `background agent "…" finished`, and the report is kept in the history
+  before that turn's reply, headed the same way when the session is
+  opened again. A session no front end holds keeps that turn for the next
+  one that opens it while Telchar runs: it is kept in memory only (at most
+  16 per session), so quitting Telchar first loses it from Telchar's
+  history, though it stays in Claude Code's. One-shot runs wait for the
+  agents too, not for background shells or monitors.
 
 A session's commands last as long as the session: they keep
 running when a later turn is interrupted, cancelled or aborted, when you

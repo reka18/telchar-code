@@ -833,6 +833,11 @@ when one finishes; closing the tab stops them, and so does quitting. With
 tabs off, leaving the session with `/new` or `/sessions` (for a different
 one) stops them. See [background commands](sessions.md#background-commands).
 
+On Claude Code's own tools, a background agent's end wakes the session the
+same way ([D109](decisions/d109.md)): the turn Claude Code starts with its
+report is shown live, headed `background agent "Review the parser"
+finished`, and **Esc** interrupts it without stopping the other agents.
+
 ### The subagent and shell panel
 
 **↓** on an empty prompt (`session.child.first`, also *Toggle subagent

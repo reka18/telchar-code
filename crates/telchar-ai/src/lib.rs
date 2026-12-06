@@ -178,6 +178,11 @@ pub struct Text {
     pub text: String,
     /// Provider state: a Responses message item id and phase.
     pub meta: Option<ReasoningMeta>,
+    /// Set by Telchar on a background task's report it recorded (D109):
+    /// how people see it (`background agent "Review the parser"
+    /// finished`). Its text goes to models as any user text; views show
+    /// this heading instead. Never set from what anyone typed.
+    pub report: Option<String>,
 }
 
 // A transient serde form; never stored in bulk.
@@ -191,30 +196,44 @@ enum TextRepr {
         text: String,
         #[serde(default)]
         meta: Option<ReasoningMeta>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<String>,
     },
 }
 
 impl From<TextRepr> for Text {
     fn from(r: TextRepr) -> Self {
         match r {
-            TextRepr::Plain(text) => Text { text, meta: None },
-            TextRepr::Full { text, meta } => Text { text, meta },
+            TextRepr::Plain(text) => Text {
+                text,
+                meta: None,
+                report: None,
+            },
+            TextRepr::Full { text, meta, report } => Text { text, meta, report },
         }
     }
 }
 
 impl From<Text> for TextRepr {
     fn from(t: Text) -> Self {
-        match t.meta {
-            None => TextRepr::Plain(t.text),
-            meta => TextRepr::Full { text: t.text, meta },
+        match (t.meta, t.report) {
+            (None, None) => TextRepr::Plain(t.text),
+            (meta, report) => TextRepr::Full {
+                text: t.text,
+                meta,
+                report,
+            },
         }
     }
 }
 
 impl From<String> for Text {
     fn from(text: String) -> Self {
-        Text { text, meta: None }
+        Text {
+            text,
+            meta: None,
+            report: None,
+        }
     }
 }
 
@@ -260,6 +279,7 @@ impl Text {
         Text {
             text: text.into(),
             meta: Some(meta),
+            report: None,
         }
     }
 

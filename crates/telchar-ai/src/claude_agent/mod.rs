@@ -30,6 +30,7 @@ mod process;
 pub mod query;
 pub mod registry;
 pub mod relay;
+pub mod report;
 mod session;
 pub mod store;
 pub mod tasks;
@@ -44,6 +45,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub use registry::Registry;
+pub use session::REPORT_GRACE;
 
 /// The provider's id.
 pub const ID: &str = "claude-agent";
@@ -208,6 +210,11 @@ pub const PROTECTED_OPTION: &str = "claudeCodeProtected";
 /// offered (those Claude Code has no own counterpart for: MCP servers
 /// configured in Telchar, plugin tools, the local bus).
 pub const KEEP_OPTION: &str = "claudeCodeKeep";
+/// Show the turn Claude Code started by itself (D109) instead of sending
+/// the conversation: the request reads that turn, sends nothing, and
+/// records it as the reply to the history it carries (which ends with the
+/// reports the turn took, [`report::message`]).
+pub const ADOPT_OPTION: &str = "claudeCodeAdopt";
 
 /// The value of [`TOOLS_OPTION`] for Claude Code's own tools.
 pub const OWN_TOOLS: &str = "claude";
@@ -447,6 +454,7 @@ pub fn agent_request(p: &Provider, req: &Request) -> Result<registry::Request, E
         });
     let session = header(req, SESSION_HEADER).map(str::to_string);
     let primary = kind == Kind::Primary;
+    let adopt = primary && req.options.bool(ADOPT_OPTION) == Some(true);
     let branch = matches!(kind, Kind::Generate | Kind::Compaction);
     let flat = crate::flatten_namespaces(req);
     let tools = match (&req.tool_choice, primary || branch) {
@@ -458,7 +466,10 @@ pub fn agent_request(p: &Provider, req: &Request) -> Result<registry::Request, E
         read_only: o.bool(READ_ONLY_OPTION).unwrap_or(false),
         protected: o.strings(PROTECTED_OPTION).unwrap_or_default(),
     });
+    // A turn being shown calls none of Telchar's tools: its calls were
+    // refused (D109), so none is read as one.
     let (tools, fallback_tools) = match &own {
+        _ if adopt => (Vec::new(), Vec::new()),
         Some(own) => {
             let keep: HashSet<String> = o
                 .strings(KEEP_OPTION)
@@ -522,6 +533,7 @@ pub fn agent_request(p: &Provider, req: &Request) -> Result<registry::Request, E
             .collect::<HashSet<_>>(),
         own,
         fallback_tools,
+        adopt,
     })
 }
 

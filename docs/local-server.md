@@ -166,7 +166,13 @@ only to clients following `GET /sessions/{id}/events`, and it ends with a
 `done` event carrying `resumed: true`. Its permission requests and questions
 go to those followers too; with none following, a permission request is
 refused (unless `--auto` or a rule settles it) and questions are dismissed.
-`GET /sessions/{id}` shows its messages once it is over.
+`GET /sessions/{id}` shows its messages once it is over. On Claude Code's
+own tools, the turn Claude Code starts by itself when a background agent
+ends is resumed the same way ([D109](decisions/d109.md)), with a
+`background agent "…" finished` notice and `resumed: true`. In
+`GET /sessions/{id}` the agent's report is the user message before that
+turn's reply whose text part carries `report`, the heading to show in its
+place.
 
 A message posted before the command finishes runs as usual and reports the
 command itself, so the session is not resumed for it again. While a resumed

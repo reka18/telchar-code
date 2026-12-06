@@ -345,7 +345,7 @@ impl Builder {
                             output: shown.text,
                             error: shown.failed,
                         });
-                    } else if !engine_text(t) {
+                    } else if !engine_text(t) && t.report.is_none() {
                         blocks.push(Block::Text(t.text.clone()));
                     }
                 }

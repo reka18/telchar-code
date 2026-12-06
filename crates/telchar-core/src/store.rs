@@ -160,9 +160,7 @@ pub fn stored_text(m: &Message) -> String {
     m.parts
         .iter()
         .filter_map(|p| match p {
-            telchar_ai::Part::Text(t) if !crate::runner::is_engine_message(t.as_str()) => {
-                Some(t.as_str())
-            }
+            telchar_ai::Part::Text(t) if !crate::runner::is_engine_text(t) => Some(t.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()

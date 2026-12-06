@@ -224,6 +224,33 @@ impl Transcripts {
             .collect())
     }
 
+    /// The entries in the last `max` bytes of `session`'s transcript,
+    /// oldest first (a line cut at the start left out), and whether that
+    /// was the whole file. Reads only that much, whatever the file's size.
+    pub fn tail(&self, session: &str, max: u64) -> std::io::Result<(Vec<Value>, bool)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Some(path) = self.find(session) else {
+            return Ok((Vec::new(), true));
+        };
+        let mut f = std::fs::File::open(path)?;
+        let len = f.metadata()?.len();
+        let from = len.saturating_sub(max);
+        f.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::with_capacity((len - from) as usize);
+        f.take(max).read_to_end(&mut bytes)?;
+        let mut text = String::from_utf8_lossy(&bytes);
+        if from > 0 {
+            let cut = text.find('\n').map_or(text.len(), |i| i + 1);
+            text = std::borrow::Cow::Owned(text[cut..].to_string());
+        }
+        let entries = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        Ok((entries, from == 0))
+    }
+
     /// The conversation of a transcript, oldest first: the chain of user
     /// and assistant messages that ends at its latest one.
     pub fn messages(&self, session: &str) -> std::io::Result<Vec<Value>> {
@@ -322,4 +349,60 @@ fn chain(entries: &[Value]) -> Vec<Value> {
     }
     out.reverse();
     out
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A transcript of `filler` bytes of other entries between two
+    /// notifications of task `a`.
+    fn transcript(dir: &Path, filler: usize) -> Transcripts {
+        let project = dir.join("projects").join("-work");
+        std::fs::create_dir_all(&project).unwrap();
+        let note = |uuid: &str| {
+            json!({"type": "user", "isMeta": true, "uuid": uuid,
+                "message": {"content": "<task-notification><task-id>a</task-id></task-notification>"}})
+            .to_string()
+        };
+        let mut text = note("first") + "\n";
+        let line =
+            json!({"type": "assistant", "uuid": "x", "message": {"content": "y".repeat(1000)}})
+                .to_string();
+        while text.len() < filler {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        text.push_str(&note("last"));
+        text.push('\n');
+        std::fs::write(project.join("s1.jsonl"), text).unwrap();
+        Transcripts {
+            root: dir.to_path_buf(),
+            observe: None,
+        }
+    }
+
+    /// D109: only the end of a transcript is read, as much as asked, the
+    /// line cut at its start left out; a small one is read whole.
+    #[test]
+    fn only_the_tail_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = transcript(dir.path(), 64 * 1024);
+        let (entries, whole) = t.tail("s1", 8 * 1024).unwrap();
+        assert!(!whole);
+        assert!(entries.len() <= 8, "{}", entries.len());
+        assert_eq!(entries.last().unwrap()["uuid"], "last");
+        assert!(entries.iter().all(|e| e["uuid"] != "first"));
+        assert!(
+            entries.iter().all(|e| e.is_object()),
+            "a cut line is left out"
+        );
+        let (entries, whole) = t.tail("s1", 1 << 20).unwrap();
+        assert!(whole);
+        assert_eq!(entries[0]["uuid"], "first");
+        // A session with no transcript, or a bad id, reads nothing.
+        assert_eq!(t.tail("nope", 1024).unwrap(), (Vec::new(), true));
+        assert_eq!(t.tail("../x", 1024).unwrap(), (Vec::new(), true));
+    }
 }
