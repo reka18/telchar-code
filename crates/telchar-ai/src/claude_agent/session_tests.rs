@@ -656,9 +656,10 @@ fn a_huge_claude_started_turn_stays_bounded() {
 /// Bounded property: background agents end, Claude Code starts turns of
 /// its own and Telchar runs turns, at random, and the front end shows
 /// Claude-started turns whenever it can. Then every report is in exactly
-/// one place (waiting, a queued turn's, Telchar's turn's or shown), in the
-/// order the agents ended; the queue never passes its bound; and a shown
-/// turn is exactly that turn's messages up to its result.
+/// one place (waiting, a queued turn's, Telchar's turn's or shown) unless
+/// the bounded queue dropped its turn; each place keeps the order the
+/// agents ended in; the queue never passes its bound; and a shown turn is
+/// exactly that turn's messages up to its result.
 #[test]
 fn random_runs_never_lose_or_repeat_a_report() {
     let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -720,7 +721,7 @@ fn random_runs_never_lose_or_repeat_a_report() {
         }
         let queued: Vec<String> = s.own.iter().flat_map(|t| ids(&t.reports)).collect();
         let waiting = ids(&s.pending_reports);
-        let mut all: Vec<String> = shown
+        let all: Vec<String> = shown
             .iter()
             .chain(&telchar)
             .chain(&queued)
@@ -730,11 +731,16 @@ fn random_runs_never_lose_or_repeat_a_report() {
         assert_eq!(all.len() + dropped, ended.len(), "lost or repeated");
         let unique: std::collections::HashSet<&String> = all.iter().collect();
         assert_eq!(unique.len(), all.len(), "repeated: {all:?}");
-        all.sort();
         for id in &all {
             assert!(ended.contains(id));
         }
-        // Waiting reports are the latest ends, in order.
+        // Each place in the order the agents ended.
+        let at = |id: &String| ended.iter().position(|e| e == id).unwrap();
+        for place in [&shown, &telchar, &queued, &waiting] {
+            let order: Vec<usize> = place.iter().map(at).collect();
+            assert!(order.windows(2).all(|w| w[0] < w[1]), "{ended:?} {place:?}");
+        }
+        // Waiting reports are the latest ends.
         assert!(ended.ends_with(&waiting), "{ended:?} {waiting:?}");
     }
 }

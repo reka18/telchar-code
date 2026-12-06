@@ -908,12 +908,15 @@ impl remote::Controller for Control {
 }
 
 /// Messages as a client shows them: without the ones the engine wrote
-/// itself (system updates, output-limit nudges), as in the TUI and ACP replay.
+/// itself (system updates, output-limit nudges), as in the TUI and ACP
+/// replay, except a background task's report (D109), kept with its heading
+/// (`report` on its text) for the client to show in its place.
 fn transcript(messages: &[telchar_ai::Message]) -> Vec<&telchar_ai::Message> {
-    messages
-        .iter()
-        .filter(|m| !telchar_core::runner::is_engine(m))
-        .collect()
+    messages.iter().filter(|m| shown(m)).collect()
+}
+
+fn shown(m: &telchar_ai::Message) -> bool {
+    !telchar_core::runner::is_engine(m) || telchar_core::runner::report_heading(m).is_some()
 }
 
 /// The record sequence number (a message's id, as `fork` takes it) of
@@ -922,7 +925,7 @@ fn transcript_seqs(messages: &[telchar_ai::Message], seqs: &[Option<i64>]) -> Ve
     messages
         .iter()
         .zip(seqs)
-        .filter(|(m, _)| !telchar_core::runner::is_engine(m))
+        .filter(|(m, _)| shown(m))
         .map(|(_, s)| *s)
         .collect()
 }
@@ -2219,6 +2222,36 @@ mod tests {
     use super::*;
     use futures_util::StreamExt;
     use telchar_core::session::Sink;
+
+    // D109: a background task's report Telchar recorded stays in the
+    // session's messages, with its heading for the client to show; text
+    // the user typed in the same shape is theirs.
+    #[test]
+    fn a_recorded_report_is_kept_with_its_heading() {
+        use telchar_ai::claude_agent::report::{message, Report};
+        let r = Report {
+            task_id: "a1".into(),
+            description: "Review the parser".into(),
+            kind: "local_agent".into(),
+            status: "completed".into(),
+            ..Default::default()
+        };
+        let report = message(std::slice::from_ref(&r));
+        let typed = telchar_ai::Message::user(r.text());
+        let nudge = telchar_ai::Message::user(telchar_core::runner::NO_REPLY_NUDGE);
+        let all = vec![typed.clone(), report.clone(), nudge];
+        let shown = transcript(&all);
+        assert_eq!(shown, vec![&typed, &report]);
+        let v = serde_json::to_value(shown[1]).unwrap();
+        assert_eq!(
+            v["parts"][0]["data"]["report"], "background agent \"Review the parser\" finished",
+            "{v}"
+        );
+        assert_eq!(
+            transcript_seqs(&all, &[Some(1), Some(2), Some(3)]),
+            vec![Some(1), Some(2)]
+        );
+    }
 
     // Generated media is announced by its metadata only; clients read the
     // bytes from the session's messages.

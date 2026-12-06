@@ -70,7 +70,30 @@ pub fn is_engine_message(text: &str) -> bool {
         || crate::nearby::paths_of(t).is_some()
         || crate::skill_mention::is_content(t)
         || crate::context::is_import_text(t)
-        || telchar_ai::claude_agent::report::is_report(t)
+}
+
+/// Whether a user message's text part is the engine's: [`is_engine_message`],
+/// or a background task's report Telchar recorded (marked by origin,
+/// D109; its heading is what views show).
+pub fn is_engine_text(t: &telchar_ai::Text) -> bool {
+    t.report.is_some() || is_engine_message(t)
+}
+
+/// The heading of a background task's report Telchar recorded (D109), for
+/// views that show it in its place: its parts' headings, one per line.
+pub fn report_heading(m: &Message) -> Option<String> {
+    if m.role != Role::User || m.parts.is_empty() {
+        return None;
+    }
+    let headings: Option<Vec<&str>> = m
+        .parts
+        .iter()
+        .map(|p| match p {
+            Part::Text(t) => t.report.as_deref(),
+            _ => None,
+        })
+        .collect();
+    headings.map(|h| h.join("\n"))
 }
 
 /// Whether a stored message is the engine's, not the user's: a system update
@@ -87,7 +110,7 @@ pub fn is_engine(m: &Message) -> bool {
                 || !m.parts.is_empty()
                     && m.parts
                         .iter()
-                        .all(|p| matches!(p, Part::Text(t) if is_engine_message(t)))
+                        .all(|p| matches!(p, Part::Text(t) if is_engine_text(t)))
         }
     }
 }

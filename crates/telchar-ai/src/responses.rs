@@ -1597,6 +1597,7 @@ pub(crate) async fn compact_endpoint(
                         Part::Text(crate::Text {
                             text: t.to_string(),
                             meta: Some(ReasoningMeta::of(Protocol::OpenaiResponses)),
+                            report: None,
                         })
                     })
                     .collect();

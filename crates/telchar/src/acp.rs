@@ -2477,7 +2477,7 @@ impl Agent {
                 match (&m.role, p) {
                     // The engine's own notes are not the user's prompts.
                     (Role::System, _) => {}
-                    (Role::User, Part::Text(t)) if is_prompt(t) => {
+                    (Role::User, Part::Text(t)) if is_prompt(t) && t.report.is_none() => {
                         // Attached files replay as the links they came as.
                         let (typed, files) = prompt_attachments(t);
                         if !typed.is_empty() || files.is_empty() {

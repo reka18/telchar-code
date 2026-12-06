@@ -118,6 +118,23 @@ impl Board {
                 .any(|t| t.running && t.background && t.parent.is_none())
     }
 
+    /// What a one-shot caller (`telchar run`, a headless agent's request)
+    /// waits for before it ends (D109): a running background agent or
+    /// workflow the main conversation started (never a background shell
+    /// or monitor, which may never end), a turn Claude Code started by
+    /// itself running, or one a report is expected to start.
+    pub fn settling(&self) -> bool {
+        self.own_turn.load(Ordering::SeqCst)
+            || self.expecting_report()
+            || self
+                .tasks
+                .lock()
+                .unwrap()
+                .all()
+                .iter()
+                .any(|t| t.holds() && t.parent.is_none())
+    }
+
     /// A background task's report waits, within [`REPORT_GRACE`], for the
     /// turn Claude Code starts with it.
     pub fn expecting_report(&self) -> bool {
@@ -337,6 +354,11 @@ pub(crate) struct OwnTurn {
     trimmed: bool,
     /// The Claude session it belongs to.
     pub claude_session_id: String,
+    /// A turn of Telchar's started after it: in Claude's transcript it
+    /// comes before that turn, though Telchar shows it after.
+    pub behind: bool,
+    /// Its process stopped before it ended: it is kept as far as it got.
+    pub cut: bool,
 }
 
 impl OwnTurn {
@@ -479,6 +501,9 @@ struct State {
     adopted_running: bool,
     /// Background tasks' reports no turn took yet.
     pending_reports: Vec<Report>,
+    /// The turn shown last came before a turn of Telchar's in Claude's
+    /// transcript ([`OwnTurn::behind`]).
+    adopted_behind: bool,
     /// The reports Telchar's last turn took (a notification Claude Code
     /// folded into it), until the registry takes them.
     carried: Vec<Report>,
@@ -511,6 +536,7 @@ impl State {
         }
         let t = self.own.pop_front()?;
         self.adopted_running = !t.finished && !self.ended;
+        self.adopted_behind = t.behind;
         self.turn = Some(Turn {
             messages: t.messages,
             finished: t.finished || self.ended,
@@ -807,23 +833,31 @@ impl Session {
     /// then reads it, from its first message, as Telchar's own (the rest as
     /// it comes, when it still runs). Its reports, or `None` when none
     /// waits or a turn runs.
-    pub fn adopt(&self) -> Option<Vec<Report>> {
+    /// Also whether it came before a turn of Telchar's in Claude's
+    /// transcript ([`OwnTurn::behind`]).
+    pub fn adopt(&self) -> Option<(Vec<Report>, bool)> {
         let mut s = self.state.lock().unwrap();
         let reports = s.adopt()?;
+        let behind = s.adopted_behind;
         let open = s.turn_open();
         drop(s);
         self.board.turn_open.store(open, Ordering::SeqCst);
         self.board.bump();
         self.wake.notify_waiters();
-        Some(reports)
+        Some((reports, behind))
     }
 
-    /// The finished turns Claude Code started by itself not shown yet, for
-    /// keeping past this process (it is being stopped).
+    /// The turns Claude Code started by itself not shown yet, for keeping
+    /// past this process (it is being stopped): one still running is kept
+    /// as far as it got, marked cut, with its reports.
     pub fn take_own_turns(&self) -> Vec<OwnTurn> {
         let mut s = self.state.lock().unwrap();
-        let all: Vec<OwnTurn> = s.own.drain(..).collect();
-        all.into_iter().filter(|t| t.finished).collect()
+        let mut all: Vec<OwnTurn> = s.own.drain(..).collect();
+        for t in all.iter_mut().filter(|t| !t.finished) {
+            t.cut = true;
+            t.finished = true;
+        }
+        all
     }
 
     /// The reports Telchar's last turn took, once.
@@ -971,6 +1005,9 @@ impl Session {
                 uuid: (!uuid.is_empty()).then(|| uuid.to_string()),
                 ..Turn::default()
             });
+            for t in s.own.iter_mut() {
+                t.behind = true;
+            }
             self.board.turn_open.store(true, Ordering::SeqCst);
             break;
         }

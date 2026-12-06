@@ -1528,16 +1528,21 @@ With Claude Code's own tools (`"tools": "claude"`, the default):
   own; Telchar shows that turn live as a resumed turn, headed
   `background agent "Review the parser" finished`, wherever the session
   is open (the terminal UI, `serve`, an editor, the phone), or the next
-  time it's opened, and records the report (Claude Code's own copy, from
-  its transcript) in the session's history just before the turn's reply,
-  so the next request continues Claude Code's session. **Esc** interrupts
+  time it's opened while Telchar still runs (an unshown turn is kept in
+  Telchar's memory only, at most 16 per session: quitting Telchar loses
+  it from Telchar's history, though it stays in Claude Code's), and
+  records the report (Claude Code's own copy, from its transcript) in the
+  session's history just before the turn's reply, headed the same way on
+  reload, so the next request continues Claude Code's session. A turn its
+  process stopped part way is shown as far as it got. **Esc** interrupts
   that turn and spares the other agents. A prompt you send while it waits
   shows it first; one Claude Code takes in with the report has the report
   recorded after its reply. That turn is never taken for the reply to
   yours, and Telchar's own tools are refused in it. `telchar run` and a
   headless agent's request wait for the agents with the request open
   (`waiting for 1 background agent: "…"`), so their prompts reach you or
-  the sender, and end with the turn the last report starts.
+  the sender, and end with the turn the last report starts; they never
+  wait for a background shell or monitor.
   Only background agents and workflows count, not Claude Code's
   background shells or monitors. Closing the session (its tab, `telchar
   run` ending, an editor or `serve` letting it go) stops its agents with

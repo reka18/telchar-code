@@ -243,7 +243,19 @@ struct Entry {
     /// The reports Telchar's last turn took, until Telchar's session takes
     /// them to record after its reply (D109).
     carried: Mutex<Vec<Report>>,
+    /// Claude Code's copies of reports found in its transcript, by task id,
+    /// so each is read once (bounded: see [`MAX_RESOLVED`]).
+    resolved: Mutex<HashMap<String, (String, Option<String>)>>,
 }
+
+/// The most copies [`Entry::resolved`] keeps before it starts over.
+const MAX_RESOLVED: usize = 256;
+
+/// How much of the end of Claude Code's transcript is read for a report's
+/// copy, first, and at most (D109): it was written just before the turn
+/// that took it, so it is near the end.
+pub const TRANSCRIPT_TAIL: u64 = 4 << 20;
+pub const TRANSCRIPT_TAIL_MAX: u64 = 32 << 20;
 
 impl Default for Entry {
     fn default() -> Self {
@@ -260,6 +272,7 @@ impl Default for Entry {
             leftover,
             wake: Arc::new(watch::channel(0).0),
             carried: Mutex::default(),
+            resolved: Mutex::default(),
         }
     }
 }
@@ -368,6 +381,11 @@ pub const MAX_SHOWN: usize = 2 * MAX_OWN_TURNS;
 /// What a request to show a Claude-started turn fails with when none
 /// waits.
 pub const NOTHING_TO_SHOW: &str = "Claude Code has no turn of its own to show";
+
+/// Why a turn Claude Code started by itself is shown only in part: its
+/// process stopped before it ended (D109).
+pub const CUT_SHORT: &str =
+    "Claude Code stopped before its turn ended; it is kept as far as it got";
 
 async fn interrupt(st: &mut EntryState) -> Result<(), String> {
     if let Some(live) = st.process.as_mut() {
@@ -1297,7 +1315,9 @@ impl Registry {
         // step failed after them) are stale now.
         entry.carried.lock().unwrap().clear();
         if request.adopt {
-            let r = self.adopt(&mut st, &request, emit, &mut cancel).await;
+            let r = self
+                .adopt(&entry, &mut st, &request, emit, &mut cancel)
+                .await;
             self.release(&entry, &mut st, &request).await;
             drop(st);
             self.0.slots.bump();
@@ -1554,7 +1574,7 @@ impl Registry {
     /// stopped process first, then the running process's. `None` when
     /// none waits, or while a turn runs. Each report carries Claude Code's
     /// own copy when its transcript has it.
-    pub fn adoptable(&self, session_id: &str) -> Option<Vec<Report>> {
+    pub async fn adoptable(&self, session_id: &str) -> Option<Vec<Report>> {
         let current = self.current(session_id);
         let e = self.0.entries.lock().unwrap().get(session_id).cloned()?;
         let left = e
@@ -1570,7 +1590,7 @@ impl Registry {
                 (s.id.clone(), s.adoptable()?)
             }
         };
-        self.resolve(&claude, &mut reports);
+        self.resolve(&e, &claude, &mut reports).await;
         Some(reports)
     }
 
@@ -1602,6 +1622,14 @@ impl Registry {
             .is_some_and(|s| s.board().wakeful())
     }
 
+    /// Whether a one-shot caller of `session_id` still waits (see
+    /// [`super::session::Board::settling`]): agents and workflows, not
+    /// background shells or monitors.
+    pub fn settling(&self, session_id: &str) -> bool {
+        self.current(session_id)
+            .is_some_and(|s| s.board().settling())
+    }
+
     /// A signal bumped whenever what `session_id`'s process runs changes,
     /// whichever process that is (D109): a front end waits on it to show a
     /// turn Claude Code started by itself.
@@ -1630,13 +1658,50 @@ impl Registry {
             .unwrap_or_default()
     }
 
-    /// Fill `reports` from Claude session `claude`'s transcript.
-    fn resolve(&self, claude: &str, reports: &mut [Report]) {
-        if reports.is_empty() || claude.is_empty() {
+    /// Fill `reports` from Claude session `claude`'s transcript: each
+    /// found once and kept, read from the transcript's end only (a bounded
+    /// tail, grown once if a copy isn't in it), off the async workers.
+    async fn resolve(&self, entry: &Entry, claude: &str, reports: &mut [Report]) {
+        {
+            let known = entry.resolved.lock().unwrap();
+            for r in reports.iter_mut().filter(|r| r.text.is_none()) {
+                if let Some((t, u)) = known.get(&r.task_id) {
+                    r.text = Some(t.clone());
+                    r.claude_uuid = u.clone();
+                }
+            }
+        }
+        if claude.is_empty() || reports.iter().all(|r| r.text.is_some()) {
             return;
         }
-        if let Ok(t) = self.0.io.transcripts().messages(claude) {
-            report::resolve(&t, reports);
+        let transcripts = self.0.io.transcripts();
+        let (claude, mut missing) = (claude.to_string(), reports.to_vec());
+        let found = tokio::task::spawn_blocking(move || {
+            let mut size = TRANSCRIPT_TAIL;
+            while let Ok((entries, whole)) = transcripts.tail(&claude, size) {
+                report::resolve(&entries, &mut missing);
+                if whole || size >= TRANSCRIPT_TAIL_MAX || missing.iter().all(|r| r.text.is_some())
+                {
+                    break;
+                }
+                size = TRANSCRIPT_TAIL_MAX;
+            }
+            missing
+        })
+        .await;
+        let Ok(found) = found else {
+            return;
+        };
+        let mut known = entry.resolved.lock().unwrap();
+        if known.len() > MAX_RESOLVED {
+            known.clear();
+        }
+        for (r, f) in reports.iter_mut().zip(found) {
+            if let (None, Some(t)) = (&r.text, &f.text) {
+                known.insert(r.task_id.clone(), (t.clone(), f.claude_uuid.clone()));
+                r.text = f.text;
+                r.claude_uuid = f.claude_uuid;
+            }
         }
     }
 
@@ -1896,8 +1961,14 @@ impl Registry {
     /// sent; cancelling interrupts it (sparing background agents), and its
     /// drained transcript then owns the partial reply, as for any turn.
     /// Telchar's tools are never called from it (they were refused).
+    ///
+    /// Once taken, the turn is recorded whatever happens next: completed,
+    /// or interrupted as far as it got (cancelled, its process gone, or
+    /// cut by a stop before it was shown), with its reports, so a retry
+    /// never shows it, or another turn, under the same reports again.
     async fn adopt(
         &self,
+        entry: &Entry,
         st: &mut EntryState,
         request: &Request,
         emit: &mut (dyn FnMut(&Value) + Send),
@@ -1915,7 +1986,7 @@ impl Registry {
         let mut reply = Reply::default();
         let (mut completed, mut interrupted) = (false, false);
         let left = st.leftover.lock().unwrap().pop_front();
-        let (claude, mut reports, step) = match left {
+        let (claude, mut reports, behind, step) = match left {
             Some(t) => {
                 let pending = Pending::default();
                 let mut r = Ok(());
@@ -1926,15 +1997,19 @@ impl Registry {
                     }
                     emit(m);
                 }
+                if r.is_ok() && t.cut {
+                    r = Err(CUT_SHORT.to_string());
+                }
                 completed = r.is_ok() && t.finished;
-                (t.claude_session_id, t.reports, r)
+                interrupted = !completed;
+                (t.claude_session_id, t.reports, t.behind, r)
             }
             None => {
                 let Some(live) = st.process.as_ref() else {
                     return Err(NOTHING_TO_SHOW.into());
                 };
                 let (session, pending) = (live.session.clone(), live.pending.clone());
-                let Some(reports) = session.adopt() else {
+                let Some((reports, behind)) = session.adopt() else {
                     return Err(NOTHING_TO_SHOW.into());
                 };
                 let step: Result<(), String> = async {
@@ -1945,22 +2020,22 @@ impl Registry {
                     };
                     tokio::select! {
                         r = session.read_step(&mut handle, &[]) => r?,
-                        _ = cancel.wait() => {
-                            interrupted = true;
-                            return Err(CANCELLED.to_string());
-                        }
+                        _ = cancel.wait() => return Err(CANCELLED.to_string()),
                     };
                     completed = true;
                     Ok(())
                 }
                 .await;
-                if interrupted {
-                    let _ = interrupt(st).await;
+                if !completed {
+                    interrupted = true;
+                    if !session.ended() {
+                        let _ = interrupt(st).await;
+                    }
                 }
-                (session.id.clone(), reports, step)
+                (session.id.clone(), reports, behind, step)
             }
         };
-        self.resolve(&claude, &mut reports);
+        self.resolve(entry, &claude, &mut reports).await;
         // Recorded only on the Claude session the record follows: one left
         // from before a branch is shown, never made the session's.
         let same = st
@@ -1968,7 +2043,12 @@ impl Registry {
             .as_ref()
             .is_none_or(|r| r.claude_session_id == claude);
         if same && (completed || interrupted) {
-            let history = history::checkpoints(history::Checkpoints {
+            let previous: Vec<super::store::Checkpoint> = st
+                .record
+                .as_ref()
+                .and_then(|r| r.history.clone())
+                .unwrap_or_default();
+            let mut history = history::checkpoints(history::Checkpoints {
                 prompt: &request.prompt,
                 previous: st.record.as_ref(),
                 user_id: reports.iter().rev().find_map(|r| r.claude_uuid.as_deref()),
@@ -1980,6 +2060,19 @@ impl Registry {
                 },
                 tool_messages: &reply.tool_messages,
             });
+            // In Claude's transcript it came before Telchar's last turn,
+            // which Telchar shows first: its reports and reply map to that
+            // turn's end, so a branch never starts before a message
+            // Telchar's history has.
+            if behind {
+                let anchor = previous
+                    .iter()
+                    .rev()
+                    .find_map(|c| c.claude_message_id.clone());
+                for c in history.iter_mut().skip(previous.len()) {
+                    c.claude_message_id = anchor.clone();
+                }
+            }
             let record = Record {
                 claude_session_id: claude,
                 history: Some(history),
@@ -2057,12 +2150,7 @@ impl Registry {
                     && m["subtype"] == "success"
                     && m["is_error"] != true
                 {
-                    let mut c = session.take_carried();
-                    if !c.is_empty() {
-                        self.resolve(&session.id, &mut c);
-                        carried.extend(c.iter().cloned());
-                        entry.carried.lock().unwrap().extend(c);
-                    }
+                    carried.extend(session.take_carried());
                 }
                 emit(m);
                 Ok(())
@@ -2081,6 +2169,16 @@ impl Registry {
         .await;
         if let Some(live) = st.process.as_mut() {
             live.waiting = parked.then(|| reply.waiting.clone());
+        }
+        // Their copies are read now, never in the stream's reader; Telchar's
+        // session collects them once the stream ends.
+        if !carried.is_empty() {
+            self.resolve(entry, &session.id, &mut carried).await;
+            entry
+                .carried
+                .lock()
+                .unwrap()
+                .extend(carried.iter().cloned());
         }
 
         // A tool boundary ends only the Telchar step; the Claude turn
@@ -2106,7 +2204,7 @@ impl Registry {
                     // The reports the turn took come right after its reply
                     // in Telchar's history (D109).
                     if completed && !parked {
-                        h.extend(report_checkpoint(&carried));
+                        h.extend(report_checkpoint(&carried, reply.message_id.as_deref()));
                     }
                     h
                 });
@@ -2124,9 +2222,15 @@ impl Registry {
 }
 
 /// The checkpoint of the message Telchar records for `reports` (see
-/// [`report::message`]), mapped to the last one's copy in Claude Code's
-/// transcript; none without reports.
-fn report_checkpoint(reports: &[Report]) -> Option<super::store::Checkpoint> {
+/// [`report::message`]) right after the reply of the turn that took them,
+/// mapped to that reply (`reply_id`): in Claude's transcript the
+/// notification came before the reply, so a branch from the report's own
+/// copy would leave out the reply (and the prompt, when it came first)
+/// that Telchar's history has before it. None without reports.
+fn report_checkpoint(
+    reports: &[Report],
+    reply_id: Option<&str>,
+) -> Option<super::store::Checkpoint> {
     if reports.is_empty() {
         return None;
     }
@@ -2134,7 +2238,7 @@ fn report_checkpoint(reports: &[Report]) -> Option<super::store::Checkpoint> {
     let g = history::groups(&msgs, &[]).into_iter().next()?;
     Some(super::store::Checkpoint {
         hash: g.hash,
-        claude_message_id: reports.iter().rev().find_map(|r| r.claude_uuid.clone()),
+        claude_message_id: reply_id.map(str::to_string),
     })
 }
 

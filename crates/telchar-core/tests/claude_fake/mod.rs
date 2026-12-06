@@ -907,13 +907,19 @@ impl Fake {
             .last()
             .map(|e| e["uuid"].clone())
             .unwrap_or(Value::Null);
-        let entry = json!({
+        let mut entry = json!({
             "type": message["type"],
             "uuid": message["uuid"],
             "parentUuid": parent,
             "sessionId": id,
             "message": message["message"],
         });
+        // Claude Code marks what it queued itself (a task notification).
+        for k in ["isMeta", "isSidechain"] {
+            if let Some(v) = message.get(k) {
+                entry[k] = v.clone();
+            }
+        }
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut text = text;
         text.push_str(&entry.to_string());

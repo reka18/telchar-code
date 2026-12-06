@@ -4404,6 +4404,11 @@ fn replay_ends(messages: &[telchar_ai::Message]) -> (Vec<Entry>, Vec<usize>) {
             match (&m.role, p) {
                 // The engine's own notes (the compaction continue note).
                 (Role::System, _) => {}
+                // A background task's report Telchar recorded (D109): its
+                // heading, as shown live.
+                (Role::User, Part::Text(t)) if t.report.is_some() => {
+                    out.push(Entry::Notice(t.report.clone().unwrap_or_default()));
+                }
                 (Role::User, Part::Text(t)) if t.starts_with("<conversation-checkpoint>") => {
                     out.push(Entry::Notice("(earlier conversation summarized)".into()));
                 }

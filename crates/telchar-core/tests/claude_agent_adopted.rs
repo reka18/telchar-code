@@ -288,7 +288,7 @@ async fn an_adopted_turn_is_read_and_recorded_so_the_next_request_continues() {
         t.registry.turn_waiting("ad-1")
     })
     .await;
-    let reports = t.registry.adoptable("ad-1").unwrap();
+    let reports = t.registry.adoptable("ad-1").await.unwrap();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].task_id, AGENT);
     assert_eq!(reports[0].heading(), HEADING);
@@ -349,7 +349,7 @@ async fn nothing_to_show_fails_and_another_sessions_turn_is_never_shown() {
     })
     .await;
     assert!(!t.registry.turn_waiting("ad-other"));
-    assert_eq!(t.registry.adoptable("ad-other"), None);
+    assert_eq!(t.registry.adoptable("ad-other").await, None);
     let parts = t.adopt("ad-other", vec![]).await;
     assert!(error(&parts).is_some_and(|e| e.contains(registry::NOTHING_TO_SHOW)));
     assert!(t.registry.turn_waiting("ad-2"), "still this session's");
@@ -433,7 +433,7 @@ async fn a_turn_nobody_showed_outlives_its_process() {
     agent_ends_and_claude_answers(&run).await;
     within("the idle process stopped", run.closed.wait()).await;
     until("the turn waits", || t.registry.turn_waiting("ad-4")).await;
-    let reports = t.registry.adoptable("ad-4").unwrap();
+    let reports = t.registry.adoptable("ad-4").await.unwrap();
     assert_eq!(reports[0].claude_uuid.as_deref(), Some(REPORT_UUID));
     let mut history = launched();
     history.push(report::message(&reports));
@@ -471,7 +471,7 @@ async fn two_agents_ending_together_share_one_turn() {
     run.note(&transcript_report());
     run.push_all(&part_replies(REC, "own-turn")).await;
     until("the turn waits", || t.registry.turn_waiting("ad-5")).await;
-    let reports = t.registry.adoptable("ad-5").unwrap();
+    let reports = t.registry.adoptable("ad-5").await.unwrap();
     let headings: Vec<String> = reports.iter().map(|r| r.heading()).collect();
     assert_eq!(
         headings,
@@ -495,9 +495,34 @@ async fn two_agents_ending_together_share_one_turn() {
     check(&t.fake);
 }
 
+/// The order of `texts` in the conversation of the transcript the process
+/// `run` resumed (a branch's), each found by a part of its text; panics if
+/// one is missing.
+fn order_in(fake: &Fake, run: &Run, texts: &[&str]) -> Vec<usize> {
+    let id = run.arg("--resume=").expect("a branch is resumed");
+    let path = fake.transcript(&id).expect("the branch's transcript");
+    let lines: Vec<String> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    texts
+        .iter()
+        .map(|t| {
+            lines
+                .iter()
+                .position(|l| l.contains(t))
+                .unwrap_or_else(|| panic!("{t:?} missing from the branch: {lines:#?}"))
+        })
+        .collect()
+}
+
 // A report Claude Code folded into Telchar's own turn (the agent ended
 // before the prompt and no turn of its own came) is recorded right after
-// that turn's reply, and the request after it still continues.
+// that turn's reply, mapped to that reply: in Claude's transcript the
+// notification came before the prompt. The request after it continues;
+// undoing that request and sending another branches from the reply, so
+// the branch keeps the prompt, the notification and the reply.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_report_folded_into_telchars_turn_is_recorded_after_its_reply() {
     let _serial = serial();
@@ -507,6 +532,9 @@ async fn a_report_folded_into_telchars_turn_is_recorded_after_its_reply() {
             turn_part(REC, "launch"),
             turn_part(REC, "next"),
             turn_part(REC, "next"),
+            expect_interrupt(),
+            guarded_startup(),
+            claude_fake::expect_turn(),
             expect_interrupt(),
         ],
         Timing::default(),
@@ -525,14 +553,18 @@ async fn a_report_folded_into_telchars_turn_is_recorded_after_its_reply() {
     assert_eq!(carried[0].text(), transcript_text());
     assert!(t.registry.take_carried("ad-6").is_empty(), "once");
     let h = t.registry.records().get("ad-6").unwrap().history.unwrap();
+    let n = h.len();
     assert_eq!(
-        h.last().unwrap().claude_message_id.as_deref(),
-        Some(REPORT_UUID)
+        h[n - 1].claude_message_id,
+        h[n - 2].claude_message_id,
+        "the report maps to the reply: {h:?}"
     );
+    assert_ne!(h[n - 1].claude_message_id.as_deref(), Some(REPORT_UUID));
     history.push(assistant("COPPER-OTTER"));
     history.push(report::message(&carried));
-    history.push(Message::user("And the other marker?"));
-    let parts = t.reply("ad-6", history).await;
+    let mut next = history.clone();
+    next.push(Message::user("And the other marker?"));
+    let parts = t.reply("ad-6", next).await;
     assert_eq!(error(&parts), None);
     let sent = last_sent(&run);
     assert!(sent.contains("And the other marker?"), "{sent}");
@@ -542,6 +574,116 @@ async fn a_report_folded_into_telchars_turn_is_recorded_after_its_reply() {
     );
     assert!(!sent.contains("task-notification"), "{sent}");
     assert_eq!(t.fake.runs().len(), 1);
+    // Undo that request, send another: a branch from the reply.
+    history.push(Message::user("A replacement question"));
+    let parts = t.reply("ad-6", history).await;
+    assert_eq!(error(&parts), None);
+    let branch = t.fake.run(1);
+    let at = order_in(
+        &t.fake,
+        &branch,
+        &[FOLLOWUP, "a7f3c2e9b1d4e6f8</task-id>", "COPPER-OTTER"],
+    );
+    assert_eq!(at.len(), 3);
+    let sent = last_sent(&branch);
+    assert!(sent.contains("A replacement question"), "{sent}");
+    assert!(!sent.contains("task-notification"), "sent again: {sent}");
+    assert!(!sent.contains(FOLLOWUP), "sent again: {sent}");
+    t.close().await;
+    check(&t.fake);
+}
+
+// The race: Telchar's prompt waits while Claude Code's own turn (with an
+// agent's report) runs, so in Claude's transcript that turn comes first,
+// but Telchar shows it after its own reply. Its report and reply map to
+// Telchar's reply, the last of them in Claude's transcript: the next
+// request continues, and undoing it and sending another branches from
+// there, keeping all four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_shown_after_telchars_reply_keeps_branches_whole() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            turn_part(REC, "next"),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+            guarded_startup(),
+            claude_fake::expect_turn(),
+            expect_interrupt(),
+        ],
+        Timing::default(),
+    );
+    let t = Arc::new(t);
+    let run = t.launch("ad-8").await;
+    run.push_all(&part_replies(REC, "end")).await;
+    run.note(&transcript_report());
+    let own = part_replies(REC, "own-turn");
+    let at = own.iter().position(|m| m["type"] == "result").unwrap();
+    run.push_all(&own[..at]).await;
+    until("Claude Code's turn runs", || {
+        t.registry.own_turn_running("ad-8")
+    })
+    .await;
+    // Telchar's prompt waits for it.
+    let mut history = launched();
+    history.push(Message::user(FOLLOWUP));
+    let (t2, h2) = (t.clone(), history.clone());
+    let telchars = tokio::spawn(async move { t2.reply("ad-8", h2).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!telchars.is_finished());
+    run.push_all(&own[at..]).await;
+    let parts = within("Telchar's reply", telchars).await.unwrap();
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    // Then the front end shows Claude Code's turn.
+    let reports = t.registry.adoptable("ad-8").await.unwrap();
+    history.push(assistant("COPPER-OTTER"));
+    history.push(report::message(&reports));
+    let parts = t.adopt("ad-8", history.clone()).await;
+    assert_eq!(text(&parts), OWN);
+    let h = t.registry.records().get("ad-8").unwrap().history.unwrap();
+    let n = h.len();
+    assert_eq!(
+        h[n - 1].claude_message_id,
+        h[n - 3].claude_message_id,
+        "{h:?}"
+    );
+    assert_eq!(
+        h[n - 2].claude_message_id,
+        h[n - 3].claude_message_id,
+        "{h:?}"
+    );
+    history.push(assistant(OWN));
+    let mut next = history.clone();
+    next.push(Message::user("And the other marker?"));
+    let parts = t.reply("ad-8", next).await;
+    assert_eq!(error(&parts), None);
+    let sent = last_sent(&run);
+    assert!(
+        !sent.contains("conversation-checkpoint"),
+        "branched: {sent}"
+    );
+    assert_eq!(t.fake.runs().len(), 1);
+    history.push(Message::user("A replacement question"));
+    let parts = t.reply("ad-8", history).await;
+    assert_eq!(error(&parts), None);
+    let branch = t.fake.run(1);
+    let at = order_in(
+        &t.fake,
+        &branch,
+        &[
+            "a7f3c2e9b1d4e6f8</task-id>",
+            "OWN-TURN-REPORT",
+            FOLLOWUP,
+            "COPPER-OTTER",
+        ],
+    );
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "Claude's order: {at:?}");
+    let sent = last_sent(&branch);
+    assert!(sent.contains("A replacement question"), "{sent}");
+    assert!(!sent.contains("OWN-TURN"), "sent again: {sent}");
+    assert!(!sent.contains(FOLLOWUP), "sent again: {sent}");
     t.close().await;
     check(&t.fake);
 }
@@ -570,7 +712,7 @@ async fn many_turns_in_a_row_stay_bounded() {
     }
     until("every turn was read", || t.registry.own_turns("ad-7") == 20).await;
     let mut shown = Vec::new();
-    while let Some(reports) = t.registry.adoptable("ad-7") {
+    while let Some(reports) = t.registry.adoptable("ad-7").await {
         assert!(shown.len() < 20, "shown more than came");
         let mut history = launched();
         history.push(report::message(&reports));
@@ -735,7 +877,9 @@ fn layout(s: &Session) -> Vec<String> {
                 })
                 .collect();
             match m.role {
-                Role::User if report::is_report(&t) => "report".to_string(),
+                Role::User if telchar_core::runner::report_heading(m).is_some() => {
+                    "report".to_string()
+                }
                 Role::User => format!("user:{t}"),
                 Role::Assistant => format!("assistant:{t}"),
                 Role::System => "system".to_string(),
@@ -1083,4 +1227,224 @@ async fn settling_waits_for_the_turn_after_the_last_agent_then_returns_at_once()
     drop(jobs);
     close_global().await;
     check(&e.fake);
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes (PR #210)
+
+// A turn of Claude Code's still running when its process stops, before
+// anyone showed it, is kept as far as it got, with its report, and shown
+// by the next front end: its reply so far, then an error saying it was
+// cut short; the record says interrupted, with the report's copy, so the
+// next request lets Claude's transcript own the partial reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_cut_short_by_its_process_stopping_is_kept_with_its_report() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![guarded_startup(), turn_part(REC, "launch")],
+        Timing::default(),
+    );
+    let run = t.launch("ad-9").await;
+    run.push_all(&part_replies(REC, "end")).await;
+    run.note(&transcript_report());
+    let own = part_replies(REC, "own-turn");
+    let at = own.iter().position(|m| m["type"] == "result").unwrap();
+    run.push_all(&own[..at]).await;
+    until("Claude Code's turn runs", || {
+        t.registry.own_turn_running("ad-9")
+    })
+    .await;
+    run.exit(1).await;
+    until("the cut turn waits", || t.registry.turn_waiting("ad-9")).await;
+    let reports = t.registry.adoptable("ad-9").await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].claude_uuid.as_deref(), Some(REPORT_UUID));
+    let mut history = launched();
+    history.push(report::message(&reports));
+    let parts = t.adopt("ad-9", history).await;
+    assert_eq!(text(&parts), OWN, "as far as it got");
+    assert!(
+        error(&parts).is_some_and(|e| e.contains(registry::CUT_SHORT)),
+        "{parts:?}"
+    );
+    assert!(!t.registry.turn_waiting("ad-9"), "shown once");
+    let rec = t.registry.records().get("ad-9").unwrap();
+    assert_eq!(rec.interrupted, Some(true));
+    let h = rec.history.unwrap();
+    assert_eq!(
+        h.last().unwrap().claude_message_id.as_deref(),
+        Some(REPORT_UUID)
+    );
+    assert_eq!(t.fake.runs().len(), 1, "no process started to show it");
+    t.close().await;
+    check(&t.fake);
+}
+
+// A shown turn whose process exits part way: the step fails and is never
+// retried; the report is in the history once, the turn is recorded as
+// interrupted with it, nothing waits to be shown again, and the next
+// prompt (on a new process) doesn't send the report again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_shown_turn_records_its_report_once() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_part(REC, "launch"),
+        guarded_startup(),
+        turn_part(REC, "next"),
+        expect_interrupt(),
+    ]);
+    let mut s = session(&e, Asked::new(Reply::Once));
+    let run = launch_in(&mut s, &e.fake).await;
+    run.push_all(&part_replies(REC, "end")).await;
+    run.note(&transcript_report());
+    let own = part_replies(REC, "own-turn");
+    let at = own.iter().position(|m| m["type"] == "result").unwrap();
+    run.push_all(&own[..at]).await;
+    until("the turn waits", || s.claude_turn_waiting()).await;
+    let jobs = s.jobs();
+    let shown = Shown::default();
+    let mut sink = shown.clone();
+    let resume = tokio::spawn(async move {
+        let r = s.resume_background(&mut sink).await;
+        (s, r)
+    });
+    until("its reply so far is shown", || shown.text() == OWN).await;
+    run.exit(1).await;
+    let (mut s, r) = within("the resume", resume).await.unwrap();
+    assert!(r.is_err(), "the step failed");
+    let reports = layout(&s).iter().filter(|l| *l == "report").count();
+    assert_eq!(reports, 1, "{:?}", layout(&s));
+    assert!(!s.claude_turn_waiting(), "nothing left to show");
+    let rec = agent::global().records().get(&s.id).unwrap();
+    assert_eq!(rec.interrupted, Some(true));
+    // Again: nothing to resume, nothing pushed.
+    let before = s.messages.len();
+    within("again", s.resume_background(&mut Shown::default()))
+        .await
+        .unwrap();
+    assert_eq!(s.messages.len(), before);
+    let mut shown = Shown::default();
+    within("the prompt", s.prompt(FOLLOWUP, &mut shown))
+        .await
+        .unwrap();
+    assert_eq!(shown.text(), "COPPER-OTTER");
+    let next = e
+        .fake
+        .runs()
+        .into_iter()
+        .rfind(|r| r.arg("--resume=").is_some())
+        .expect("a new process resumed Claude's session");
+    let sent = last_sent(&next);
+    assert!(!sent.contains("task-notification"), "sent again: {sent}");
+    assert_eq!(
+        layout(&s).iter().filter(|l| *l == "report").count(),
+        1,
+        "{:?}",
+        layout(&s)
+    );
+    drop(s);
+    drop(jobs);
+    close_global().await;
+    check(&e.fake);
+}
+
+// `telchar run` and a headless request don't wait for a background shell
+// or monitor (a dev server may never end): with only one running,
+// settling returns at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settling_never_waits_for_a_background_shell() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_part(REC, "launch"),
+        expect_interrupt(),
+    ]);
+    let mut s = session(&e, Asked::new(Reply::Once));
+    let run = launch_in(&mut s, &e.fake).await;
+    // The agent ends and its turn is shown; a dev server keeps running.
+    let mut shell = second_agent("dev1");
+    shell["task_type"] = json!("local_bash");
+    shell["description"] = json!("npm run dev");
+    run.push(&shell).await;
+    let mut monitor = second_agent("mon1");
+    monitor["task_type"] = json!("monitor");
+    run.push(&monitor).await;
+    agent_ends_and_claude_answers(&run).await;
+    let id = s.id.clone();
+    until("the turn waits", || agent::global().turn_waiting(&id)).await;
+    within("shown", s.resume_background(&mut Shown::default()))
+        .await
+        .unwrap();
+    assert!(agent::global().wakeful(&id), "a front end still watches");
+    assert!(!agent::global().settling(&id));
+    let mut shown = Shown::default();
+    let started = std::time::Instant::now();
+    within("settled", s.settle_claude(&mut shown, &mut |_| {}))
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(shown.notices().is_empty(), "{:?}", shown.all());
+    drop(s);
+    close_global().await;
+    check(&e.fake);
+}
+
+// Text the user typed that is shaped like Claude Code's notification is
+// theirs: shown and counted as a prompt, never taken for a report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_notification_shaped_text_is_never_a_report() {
+    let _serial = serial();
+    let typed = transcript_text();
+    let m = Message::user(typed.clone());
+    assert!(!telchar_core::runner::is_engine(&m));
+    assert_eq!(telchar_core::runner::report_heading(&m), None);
+    let recorded = report::message(&[report::Report {
+        task_id: AGENT.into(),
+        description: "Review the parser".into(),
+        kind: "local_agent".into(),
+        status: "completed".into(),
+        text: Some(typed),
+        ..Default::default()
+    }]);
+    assert!(telchar_core::runner::is_engine(&recorded));
+    assert_eq!(
+        telchar_core::runner::report_heading(&recorded).as_deref(),
+        Some(HEADING)
+    );
+}
+
+// Only the end of Claude Code's transcript is read for a report's copy,
+// up to a hard cap: one further back than that isn't read (the copy made
+// from the event is used instead), however large the transcript.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_beyond_the_transcript_tail_is_never_read() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            expect_interrupt(),
+        ],
+        Timing::default(),
+    );
+    let run = t.launch("ad-10").await;
+    run.push_all(&part_replies(REC, "end")).await;
+    run.note(&transcript_report());
+    // Then more than the cap of other entries.
+    let path = t.fake.transcript(&run.session().unwrap()).unwrap();
+    let line =
+        json!({"type": "system", "uuid": "pad", "content": "p".repeat(4000)}).to_string() + "\n";
+    let pad = line.repeat((registry::TRANSCRIPT_TAIL_MAX as usize) / line.len() + 2);
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str(&pad);
+    std::fs::write(&path, text).unwrap();
+    run.push_all(&part_replies(REC, "own-turn")).await;
+    until("the turn waits", || t.registry.turn_waiting("ad-10")).await;
+    let reports = t.registry.adoptable("ad-10").await.unwrap();
+    assert_eq!(reports[0].claude_uuid, None, "not read");
+    assert!(reports[0].text.is_none());
+    assert!(report::is_report(&reports[0].text()));
+    t.close().await;
+    check(&t.fake);
 }

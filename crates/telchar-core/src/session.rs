@@ -3808,7 +3808,7 @@ impl Session {
             if !self.claude_own_tools() {
                 return Ok(());
             }
-            let Some(reports) = telchar_ai::claude_agent::global().adoptable(&self.id) else {
+            let Some(reports) = telchar_ai::claude_agent::global().adoptable(&self.id).await else {
                 return Ok(());
             };
             if let Some(results) = runner::unsettled(&self.messages) {
@@ -3820,7 +3820,12 @@ impl Session {
             if reports.is_empty() {
                 sink.notice("Claude Code continued on its own");
             } else {
-                self.push(telchar_ai::claude_agent::report::message(&reports))?;
+                // Once: a resume after a step that failed before the turn
+                // was taken (it still waits) finds the report recorded.
+                let m = telchar_ai::claude_agent::report::message(&reports);
+                if self.messages.last() != Some(&m) {
+                    self.push(m)?;
+                }
             }
             self.turn.stopped = None;
             self.turn.refusals.clear();
@@ -4066,7 +4071,9 @@ impl Session {
                 let agents = registry.agents(&self.id);
                 // An agent's end is followed by the turn its report starts:
                 // waited for a while too (REPORT_GRACE).
-                if !registry.wakeful(&self.id) {
+                // Agents and workflows only: a background shell or monitor
+                // (a dev server) may never end.
+                if !registry.settling(&self.id) {
                     return Ok(());
                 }
                 if told != Some(agents.len()) && !agents.is_empty() {
@@ -5953,9 +5960,13 @@ impl Session {
                         let chatgpt = self.model.provider_id == crate::providers::chatgpt::ID
                             && self.loaded.config.chatgpt();
                         let text = e.to_string();
+                        // Showing Claude Code's own turn is never retried:
+                        // once taken it is recorded, and a retry would show
+                        // another turn, or none (D109).
                         let wait = policy
                             .next(&e, std::time::Instant::now())
-                            .filter(|_| !(chatgpt && crate::providers::chatgpt::is_final(&text)));
+                            .filter(|_| !(chatgpt && crate::providers::chatgpt::is_final(&text)))
+                            .filter(|_| !self.claude_adopt);
                         let guidance = chatgpt
                             .then(|| crate::providers::chatgpt::guidance(&text))
                             .flatten();
@@ -6987,6 +6998,7 @@ mod tests {
                 Part::Text(telchar_ai::Text {
                     text: "Checking.".into(),
                     meta: meta(model),
+                    report: None,
                 }),
                 Part::ToolCall {
                     id: "local".into(),

@@ -652,11 +652,14 @@ mod report_tests {
             message_id: Some("a-claude"),
             tool_messages: &Default::default(),
         });
+        // As the registry records a report after the reply that took it:
+        // mapped to that reply, which in Claude's transcript comes after
+        // the notification (`r-claude`, never used).
         if let Some(r) = reports {
             let g = groups(std::slice::from_ref(r), &[]).remove(0);
             h.push(Checkpoint {
                 hash: g.hash,
-                claude_message_id: Some("r-claude".into()),
+                claude_message_id: Some("a-claude".into()),
             });
         }
         Record {
@@ -696,11 +699,16 @@ mod report_tests {
             tool_messages: &Default::default(),
         });
         assert_eq!(next.len(), 4);
-        assert_eq!(next[2].claude_message_id.as_deref(), Some("r-claude"));
+        assert_eq!(next[2].claude_message_id.as_deref(), Some("a-claude"));
         assert_eq!(next[3].claude_message_id.as_deref(), Some("u2"));
-        // A branch can start right after the report.
+        // A branch after the report starts from the reply, the last of the
+        // three in Claude's transcript (notification, prompt, reply), so it
+        // keeps every message Telchar's history has before the branch; and
+        // sends only what follows the report.
+        let transcript = ["u-claude", "r-claude", "a-claude"];
         let b = boundary(&prompt, Some(&rec)).unwrap();
-        assert_eq!(b.message_id, "r-claude");
+        let at = transcript.iter().position(|m| *m == b.message_id).unwrap();
+        assert_eq!(at, transcript.len() - 1, "{b:?}");
         assert_eq!(b.start, 3);
         // Without the record's boundary the two would merge, and the
         // history would read as changed.
