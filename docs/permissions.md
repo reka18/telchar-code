@@ -474,7 +474,8 @@ them, such as its MCP servers).
   agent has nobody to ask and refuses it. *Once* allows the
   call; *for this session* adds the rule below for the rest of Claude
   Code's session; *always* has Claude Code save it; *no* refuses it, and
-  stops the turn unless you say why. A phone with control of the session
+  stops the turn unless you say why (a background agent's prompt, below,
+  is never stopped). A phone with control of the session
   may answer *always* too, saving the same rule (for Telchar's own
   prompts a phone still can't). A turn another session started, such as a
   headless agent's ask, never answers *always*, only *once* or *for this
@@ -484,9 +485,12 @@ them, such as its MCP servers).
   ([D109](decisions/d109.md)). Claude Code's background agents keep
   running after their turn, so their prompts can come while no turn runs.
   Each is headed with its agent, `Background agent "Review the parser"
-  asks: Bash: cargo test`, so it isn't taken for the turn on screen (an
-  agent id that matches no running background agent gets the plain
-  heading). Who answers depends on where the session is open:
+  asks: Bash: cargo test`, so it isn't taken for the turn on screen; an
+  agent that a background agent started is headed with its own name, and
+  a prompt from the turn Claude Code starts by itself with an agent's
+  report reads `Claude Code (after a background agent finished) asks: …`
+  (an agent id that matches no task gets the plain heading). Who answers
+  depends on where the session is open:
 
   | The session is | Between turns |
   |---|---|
@@ -499,9 +503,12 @@ them, such as its MCP servers).
   With nobody to answer, the prompt is refused saying "Nobody can
   approve this now" and what to do instead, without interrupting, so the
   agent carries on without it; a question nobody can answer is refused
-  the same way. Your own *no* without a reason stops only the agent that
-  asked. A background agent can't use Telchar's own tools (its MCP
-  servers, the bus): such a call is refused at once.
+  the same way. A refusal of any of these prompts, *no* with or without a
+  reason, Esc, or an editor's cancel, is sent without interrupting: the
+  agent (or Claude Code's own turn) is told no and carries on, and
+  nothing else stops. Telchar's own tools (its MCP servers, the bus) work
+  only in a turn Telchar started: a background agent's call of one, or
+  one from the turn Claude Code starts by itself, is refused at once.
 - **What *always* saves** ([D108](decisions/d108.md)) is shown in the
   prompt, every rule with where it applies, first: `in every folder: allow
   mcp__github__get_issue`. A long rule keeps its start and end and loses

@@ -323,10 +323,20 @@ struct ChatHandler {
     board: Arc<Board>,
 }
 
-/// What a background agent's call of one of Telchar's own tools gets
-/// (D109): they run only inside Telchar's steps, so it is refused at once
-/// rather than left waiting for a step that never takes it.
-pub const MAIN_ONLY: &str = "Telchar's own tools are for the main conversation only: a background agent can't use them. Carry on without it, or say in your report what you needed.";
+/// What a call of one of Telchar's own tools gets outside Telchar's turn
+/// (D109): a background agent's, or one in a turn Claude Code started by
+/// itself. They run only inside Telchar's steps, so it is refused at once
+/// rather than left waiting for a step that never takes it (which would
+/// hold that turn, and the process, for good).
+pub const MAIN_ONLY: &str = "Telchar's own tools work only in a turn Telchar started: a background agent, or a turn Claude Code started by itself, can't use them. Carry on without it, or say in your report what you needed.";
+
+/// How long a Telchar tool's hook waits for the reader to read the call
+/// it is about, to tell whose turn it is in.
+const CLASSIFY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Why Telchar stops a session's background agents when the last front
+/// end holding the session lets it go (D109, Q3 until stage 3 asks first).
+pub const CLOSED_SESSION: &str = "Stopped: Telchar closed the session";
 
 fn mcp(id: &Value, result: Value) -> Value {
     json!({"mcp_response": {"jsonrpc": "2.0", "id": id, "result": result}})
@@ -358,14 +368,19 @@ impl ChatHandler {
         guard.check(tool, &input["tool_input"], &cwd)
     }
 
-    /// Whether a call of one of Telchar's own tools must be refused as for
-    /// the main conversation only: a subagent's (the hook's `agent_id`)
-    /// that is a background agent, or that comes with no Telchar turn open.
-    fn main_only(&self, input: &Value) -> bool {
-        let Some(agent) = input["agent_id"].as_str().filter(|a| !a.is_empty()) else {
-            return false;
-        };
-        !self.board.turn_open() || self.board.background_agent(agent).is_some()
+    /// Whether a call of one of Telchar's own tools must be refused at
+    /// once: whenever no Telchar turn it belongs to runs, with or without
+    /// the hook's `agent_id`. That is a call read in a turn Claude Code
+    /// started by itself (between turns, or racing Telchar's prompt), any
+    /// call while no Telchar turn is bound, and a background agent's (or
+    /// one nested under it, or a workflow's) at any time.
+    async fn main_only(&self, input: &Value) -> bool {
+        let id = input["tool_use_id"].as_str().unwrap_or_default();
+        if self.board.classified(id, CLASSIFY_WAIT).await == Some(false) {
+            return true;
+        }
+        let agent = input["agent_id"].as_str();
+        !self.board.by(agent).ours()
     }
 
     /// Claude Code asks permission, or asks the user a question: shown by
@@ -379,12 +394,10 @@ impl ChatHandler {
         if let Some(why) = self.guard_denies(tool, &check) {
             return relay::refusal(request, &why, false);
         }
-        let agent = request["agent_id"]
-            .as_str()
-            .and_then(|id| self.board.background_agent(id));
+        let by = self.board.by(request["agent_id"].as_str());
         // Telchar's own turn asking with nobody to show it is refused as
         // before (D96); anything else, as nobody can answer now (D109).
-        let ours = agent.is_none() && self.board.turn_open();
+        let ours = by.ours();
         let session = self.session.lock().unwrap().clone();
         let Some(r) = session.as_deref().and_then(relay::get) else {
             return if tool == "AskUserQuestion" {
@@ -417,12 +430,11 @@ impl ChatHandler {
                 Err(e) => return relay::refusal(request, &e, false),
             };
             let asked = qs.clone();
-            let by = agent.clone();
-            return match tokio::task::spawn_blocking(move || r.questions_for(by.as_deref(), &asked))
-                .await
-            {
+            let who = by.clone();
+            return match tokio::task::spawn_blocking(move || r.questions_for(&who, &asked)).await {
                 Ok(relay::Asked::Answered(a)) => relay::answered(request, &qs, &a),
-                Ok(relay::Asked::Dismissed) => relay::refusal(request, relay::DISMISSED, true),
+                // Only the turn on screen is stopped by a dismissal.
+                Ok(relay::Asked::Dismissed) => relay::refusal(request, relay::DISMISSED, ours),
                 Ok(relay::Asked::Nobody) => {
                     relay::refusal(request, relay::NOBODY_NOW_QUESTION, false)
                 }
@@ -430,11 +442,11 @@ impl ChatHandler {
             };
         }
         let mut ask = relay::ask_of(request);
-        ask.agent = agent;
-        // Only a person's refusal stops the turn: a prompt that failed to
-        // show is refused saying so.
+        ask.by = by.clone();
+        // Only a person's refusal stops the turn, and only the turn on
+        // screen's: a prompt that failed to show is refused saying so.
         match tokio::task::spawn_blocking(move || r.permission(&ask)).await {
-            Ok(answer) => relay::reply(request, &answer),
+            Ok(answer) => relay::reply_by(request, &answer, &by),
             Err(_) => relay::refusal(request, relay::UNSHOWN, false),
         }
     }
@@ -448,19 +460,17 @@ impl ChatHandler {
                     .or(request["tool_use_id"].as_str())
                     .unwrap_or_default();
                 let name = input["tool_name"].as_str().unwrap_or_default();
+                let refuse = input["hook_event_name"] == "PreToolUse"
+                    && name.starts_with(tools::PREFIX)
+                    && self.main_only(input).await;
                 Some(match input["hook_event_name"].as_str() {
-                    // A subagent's call outside Telchar's turn, or a
-                    // background agent's at any time, is refused at once:
-                    // no step would ever take it (D109).
-                    Some("PreToolUse")
-                        if name.starts_with(tools::PREFIX) && self.main_only(input) =>
-                    {
-                        Ok(json!({"hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": MAIN_ONLY,
-                        }}))
-                    }
+                    // A call outside a Telchar turn is refused at once: no
+                    // step would ever take it (D109).
+                    Some("PreToolUse") if refuse => Ok(json!({"hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": MAIN_ONLY,
+                    }})),
                     Some("PreToolUse") if name.starts_with(tools::PREFIX) => {
                         self.pending.before(id, name).map(|_| json!({}))
                     }
@@ -801,7 +811,7 @@ impl Registry {
                 })
                 .collect();
             e.push_str(&format!(
-                ". Claude Code background agents keep these sessions' processes running: {}. Wait for them to finish, or stop them or close those sessions.",
+                ". Claude Code background agents keep these sessions' processes running: {}. Wait for them to finish, or close those sessions (closing one stops its agents).",
                 list.join(", ")
             ));
         }
@@ -1389,13 +1399,12 @@ impl Registry {
     /// process (D109), oldest first; none without a running process.
     pub fn agents(&self, session_id: &str) -> Vec<Task> {
         self.current(session_id)
-            .filter(|s| !s.ended())
             .map(|s| s.board().agents())
             .unwrap_or_default()
     }
 
-    /// Every task `session_id`'s process ran (shells and monitors too),
-    /// oldest first.
+    /// Every task `session_id`'s running process ran (shells and monitors
+    /// too), oldest first; none once it stopped.
     pub fn tasks(&self, session_id: &str) -> Vec<Task> {
         self.current(session_id)
             .map(|s| s.board().tasks())
@@ -1414,18 +1423,39 @@ impl Registry {
         self.current(session_id).map_or(0, |s| s.own_turns())
     }
 
-    /// Stop one running task of `session_id`'s process (`stop_task`).
-    pub async fn stop_agent(&self, session_id: &str, task_id: &str) -> Result<(), String> {
-        let Some(s) = self.current(session_id).filter(|s| !s.ended()) else {
+    /// Stop one running task of `session_id`'s process with Claude Code's
+    /// `stop_task`: any task it lists, a background shell or monitor as
+    /// well as an agent or workflow.
+    pub async fn stop_task(&self, session_id: &str, task_id: &str) -> Result<(), String> {
+        let Some(s) = self.current(session_id) else {
             return Err(format!("Session {session_id} has no running Claude Code"));
         };
         s.stop_task(task_id).await
     }
 
+    /// The last front end holding `session_id` let it go (D109): stop its
+    /// background agents and workflows with `stop_task`, each noted as
+    /// [`CLOSED_SESSION`]. The process then idles out as usual. (Stage 3
+    /// asks first, Q3.)
+    pub async fn session_closed(&self, session_id: &str) {
+        let Some(s) = self.current(session_id) else {
+            return;
+        };
+        for t in s.board().agents() {
+            s.board().set_why(&t.id, CLOSED_SESSION);
+            let _ = s.stop_task(&t.id).await;
+        }
+    }
+
+    /// The running process bound to `session_id`; one that stopped is
+    /// forgotten here.
     fn current(&self, session_id: &str) -> Option<Arc<Session>> {
         let e = self.0.entries.lock().unwrap().get(session_id).cloned()?;
-        let s = e.current.lock().unwrap().clone();
-        s
+        let mut c = e.current.lock().unwrap();
+        if c.as_ref().is_some_and(|s| s.ended()) {
+            *c = None;
+        }
+        c.clone()
     }
 
     /// How many sessions have a running process.
@@ -1706,9 +1736,18 @@ impl Registry {
         let step: Result<(), String> = async {
             match &continuation {
                 None => {
-                    session
-                        .begin(content, user_id.as_deref().unwrap_or_default())
-                        .await?
+                    // Waiting for a turn Claude Code started by itself can
+                    // be called off: then nothing is sent.
+                    let sent = session
+                        .begin(
+                            content,
+                            user_id.as_deref().unwrap_or_default(),
+                            cancel.wait(),
+                        )
+                        .await?;
+                    if !sent {
+                        return Err(CANCELLED.to_string());
+                    }
                 }
                 Some(c) => {
                     if let Some(u) = &user_id {

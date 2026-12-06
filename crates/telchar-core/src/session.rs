@@ -3601,8 +3601,11 @@ impl Session {
     /// Claude Code's prompts the front end holds with them now shows this
     /// build's prompts (D109).
     pub fn adopt_jobs(&mut self, jobs: tool::shell::Jobs) {
-        self.jobs = jobs;
+        let old = std::mem::replace(&mut self.jobs, jobs);
         self.hold_claude_relay();
+        // Let go of the old handle only now: its relay going first would
+        // read as the session closed, stopping its agents.
+        drop(old);
     }
 
     /// Ask Claude Code's background agents' prompts between turns as the

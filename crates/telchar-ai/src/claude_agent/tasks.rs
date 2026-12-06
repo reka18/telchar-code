@@ -6,14 +6,16 @@
 //!
 //! - `task_started`: `task_id`, `description`, `task_type` (`local_agent`,
 //!   `local_bash`, `local_workflow`, `monitor`, `mcp_task`, …),
-//!   `subagent_type`, `tool_use_id` (the call that started it) and
+//!   `subagent_type`, `tool_use_id` (the call that started it),
 //!   `is_backgrounded` (true for a background agent, false for one its
-//!   turn waits on). A resumed subagent sends it again for the same id.
+//!   turn waits on) and, for a subagent another subagent started,
+//!   `parent_task_id` (that agent's task id) and `spawn_depth`. A resumed
+//!   subagent sends it again for the same id.
 //! - `task_progress`: `usage` (`total_tokens`, `tool_uses`,
 //!   `duration_ms`), `last_tool_name` and, with progress summaries on, a
 //!   `summary`.
-//! - `task_updated`: a `patch` of what changed: `status` (`killed`
-//!   among them), `is_backgrounded` (moved to the background),
+//! - `task_updated`: a `patch` of what changed: `status` (`killed` or
+//!   `stopped` among them), `is_backgrounded` (moved to the background),
 //!   `description`, `end_time`.
 //! - `task_notification`: the task ended, with `status` (`completed`,
 //!   `failed`, `stopped`) and `summary`; except that a subagent that
@@ -51,6 +53,9 @@ pub struct Task {
     pub subagent_type: Option<String>,
     /// The tool call that started it.
     pub tool_use_id: Option<String>,
+    /// The subagent that started it (`parent_task_id`), for one nested in
+    /// another.
+    pub parent: Option<String>,
     /// When its `task_started` arrived, in milliseconds since the epoch.
     pub started: u64,
     /// Runs in the background: nothing waits on it.
@@ -62,6 +67,9 @@ pub struct Task {
     pub tool_uses: u64,
     pub last_tool: Option<String>,
     pub summary: Option<String>,
+    /// Why Telchar stopped it, when Telchar did ("Stopped: Telchar closed
+    /// the session").
+    pub why: Option<String>,
     /// The order rows were made in, for dropping the oldest.
     seq: u64,
 }
@@ -154,6 +162,7 @@ impl Table {
                     description: String::new(),
                     subagent_type: None,
                     tool_use_id: None,
+                    parent: None,
                     started: now_ms(),
                     background: false,
                     running: true,
@@ -162,6 +171,7 @@ impl Table {
                     tool_uses: 0,
                     last_tool: None,
                     summary: None,
+                    why: None,
                     seq,
                 });
                 // A resumed subagent starts again under its id: running
@@ -180,6 +190,9 @@ impl Table {
                 }
                 if let Some(t) = text(&m["tool_use_id"]) {
                     row.tool_use_id = Some(t);
+                }
+                if let Some(t) = text(&m["parent_task_id"]).filter(|t| !t.is_empty() && *t != id) {
+                    row.parent = Some(t);
                 }
                 row.background = m["is_backgrounded"] == true;
                 self.trim();
@@ -215,7 +228,7 @@ impl Table {
                     row.description = d;
                 }
                 match patch["status"].as_str() {
-                    Some(s @ ("killed" | "completed" | "failed")) if row.running => {
+                    Some(s @ ("killed" | "stopped" | "completed" | "failed")) if row.running => {
                         row.running = false;
                         row.status = Some(s.to_string());
                         return Some(Change::Ended(id));
@@ -302,6 +315,40 @@ impl Table {
     pub fn background_agent(&self, id: &str) -> Option<String> {
         let t = self.rows.get(id)?;
         (t.running && t.background && t.kind == "local_agent").then(|| t.description.clone())
+    }
+
+    /// `id` and the subagents above it, nearest first (bounded, so a cycle
+    /// in what Claude Code reported can't loop).
+    fn chain(&self, id: &str) -> Vec<&Task> {
+        let mut out: Vec<&Task> = Vec::new();
+        let mut next = self.rows.get(id);
+        while let Some(t) = next {
+            if out.len() == 32 || out.iter().any(|o| o.id == t.id) {
+                break;
+            }
+            out.push(t);
+            next = t.parent.as_deref().and_then(|p| self.rows.get(p));
+        }
+        out
+    }
+
+    /// The running background agent or workflow `id` runs under: itself, or
+    /// the nearest subagent above it that is one. Its prompts are a
+    /// background agent's, never the turn on screen's.
+    pub fn under_background(&self, id: &str) -> Option<&Task> {
+        self.chain(id).into_iter().find(|t| t.holds())
+    }
+
+    /// The top of `id`'s chain of subagents: the one a turn's call started.
+    pub fn root(&self, id: &str) -> Option<&Task> {
+        self.chain(id).pop()
+    }
+
+    /// Note why Telchar stops a task, before it asks Claude Code to.
+    pub fn set_why(&mut self, id: &str, why: &str) {
+        if let Some(t) = self.rows.get_mut(id) {
+            t.why = Some(why.to_string());
+        }
     }
 
     /// The process ended: nothing it ran runs any more.

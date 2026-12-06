@@ -3,6 +3,7 @@
 //! next user message, and a bounded property over random interleavings.
 
 use super::*;
+use crate::claude_agent::relay::By;
 use serde_json::{json, Value};
 
 fn start(stamp: Option<&str>) -> Value {
@@ -191,6 +192,138 @@ fn telchar_message_folded_into_a_claude_started_turn_takes_the_rest() {
     assert!(o.bound);
     assert!(!r.own);
     assert_eq!(r.route(&result(Some("u1")), Some(&mut o)), Dest::Turn);
+}
+
+/// Item 3: Claude Code 2.1.337 names a folded message only in the turn's
+/// result, in `user_message_uuids` (with `user_message_uuid` the last one
+/// consumed). That result ends Telchar's turn, the held turn first.
+#[test]
+fn a_result_listing_telchars_message_ends_telchars_turn_with_the_whole_turn() {
+    let board = Board::default();
+    let mut s = State::default();
+    take(&mut s, &board, start(Some("u0")));
+    take(&mut s, &board, result(Some("u0")));
+    s.turn = Some(Turn {
+        uuid: Some("u1".into()),
+        ..Turn::default()
+    });
+    board.turn_open.store(true, Ordering::SeqCst);
+    // The racing Claude-started turn: unstamped first frames.
+    take(&mut s, &board, start(None));
+    assert!(s.router.own);
+    assert!(!board.turn_bound(), "Telchar's turn isn't the one running");
+    take(&mut s, &board, delta());
+    take(&mut s, &board, assistant(None));
+    assert!(s.turn.as_ref().unwrap().messages.is_empty());
+    // Its result lists u1 among what it consumed, after another message.
+    let mut end = result(Some("u1"));
+    end["user_message_uuids"] = json!(["other", "u1"]);
+    take(&mut s, &board, end);
+    let t = s.turn.as_ref().unwrap();
+    assert!(t.finished && t.bound);
+    let kinds: Vec<&str> = t
+        .messages
+        .iter()
+        .map(|m| m["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["stream_event", "stream_event", "assistant", "result"]
+    );
+    assert!(!s.router.own);
+    // The u0 turn came with no Telchar turn open: Claude Code's too.
+    assert_eq!(s.router.own_turns, 2);
+    // Only in the list (the last consumed is another message): still bound.
+    let mut r = Router::default();
+    let mut o = open("u1");
+    r.route(&start(Some("u0")), None);
+    r.route(&result(Some("u0")), None);
+    assert_eq!(r.route(&start(None), Some(&mut o)), Dest::Own);
+    let mut end = result(Some("u2"));
+    end["user_message_uuids"] = json!(["u1", "u2"]);
+    assert_eq!(r.route(&end, Some(&mut o)), Dest::Fold);
+    // A first frame listing u1 binds Telchar's turn too.
+    let mut r = Router::default();
+    let mut o = open("u1");
+    let mut first = start(Some("u9"));
+    first["user_message_uuids"] = json!(["u1", "u9"]);
+    assert_eq!(r.route(&first, Some(&mut o)), Dest::Turn);
+    assert!(o.bound);
+    // A result naming someone else ends the Claude-started turn only.
+    let mut r = Router::default();
+    let mut o = open("u1");
+    r.route(&start(Some("u0")), None);
+    r.route(&result(Some("u0")), None);
+    r.route(&start(None), Some(&mut o));
+    let mut end = result(Some("u3"));
+    end["user_message_uuids"] = json!(["u3"]);
+    assert_eq!(r.route(&end, Some(&mut o)), Dest::Own);
+    assert!(!o.bound);
+}
+
+/// Item 1: calls are classified by whose turn they were read in, and who
+/// asks follows the table and the turn (nit a).
+#[test]
+fn calls_and_askers_are_classified_by_turn_and_agent() {
+    let board = Board::default();
+    let mut s = State::default();
+    let call = |id: &str| {
+        json!({"type": "assistant", "parent_tool_use_id": null,
+            "message": {"content": [{"type": "tool_use", "id": id, "name": "Agent", "input": {}}]}})
+    };
+    // Between turns: Claude Code's own turn.
+    take(&mut s, &board, call("own-call"));
+    assert_eq!(board.call("own-call"), Some(false));
+    assert_eq!(board.by(None), By::Own);
+    assert_eq!(board.by(Some("forged")), By::Other);
+    take(&mut s, &board, result(None));
+    // Telchar's turn starts a foreground agent and a background one.
+    s.turn = Some(Turn {
+        uuid: Some("u1".into()),
+        ..Turn::default()
+    });
+    board.turn_open.store(true, Ordering::SeqCst);
+    take(&mut s, &board, start(Some("u1")));
+    take(&mut s, &board, call("fg-call"));
+    assert_eq!(board.call("fg-call"), Some(true));
+    for (id, tool, bg) in [("fg", "fg-call", false), ("bg", "bg-call", true)] {
+        take(
+            &mut s,
+            &board,
+            json!({"type": "system", "subtype": "task_started", "task_id": id,
+                "tool_use_id": tool, "task_type": "local_agent",
+                "is_backgrounded": bg, "description": format!("{id} agent")}),
+        );
+    }
+    take(
+        &mut s,
+        &board,
+        json!({"type": "system", "subtype": "task_started", "task_id": "wf-inner",
+            "task_type": "local_agent", "is_backgrounded": false, "description": "inner"}),
+    );
+    assert_eq!(board.by(None), By::Turn);
+    assert_eq!(board.by(Some("fg")), By::Turn, "Telchar's turn waits on it");
+    assert_eq!(board.by(Some("bg")), By::Agent("bg agent".into()));
+    assert_eq!(board.by(Some("wf-inner")), By::Agent("inner".into()));
+    assert_eq!(board.by(Some("forged")), By::Turn);
+    assert_eq!(board.call("never-read"), None);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    assert_eq!(
+        rt.block_on(board.classified("never-read", std::time::Duration::from_millis(20))),
+        None
+    );
+    assert_eq!(
+        rt.block_on(board.classified("fg-call", std::time::Duration::from_millis(20))),
+        Some(true)
+    );
+    // Bounded: past the limit the calls start over.
+    for i in 0..(MAX_CALLS + 10) {
+        take(&mut s, &board, call(&format!("c{i}")));
+    }
+    assert!(board.calls.lock().unwrap().len() <= MAX_CALLS);
 }
 
 #[test]

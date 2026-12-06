@@ -377,7 +377,7 @@ impl Run {
     }
 
     /// Make a reply this run's: its session id, its hook callback ids and
-    /// its `user_message_uuid` stamps.
+    /// its `user_message_uuid` and `user_message_uuids` stamps.
     fn prepare(&self, reply: &mut Value) {
         let initialize = self.initialize();
         connect_servers(reply, &initialize);
@@ -394,9 +394,18 @@ impl Run {
                 reply["session_id"] = json!(id);
             }
         }
+        let uuids = self.uuids.lock().unwrap();
         if let Some(stamp) = reply["user_message_uuid"].as_str() {
-            if let Some(actual) = self.uuids.lock().unwrap().get(stamp) {
+            if let Some(actual) = uuids.get(stamp) {
                 reply["user_message_uuid"] = json!(actual);
+            }
+        }
+        // Every user message the turn consumed (Claude Code 2.1.337).
+        if let Some(list) = reply["user_message_uuids"].as_array_mut() {
+            for u in list {
+                if let Some(actual) = u.as_str().and_then(|s| uuids.get(s)) {
+                    *u = json!(actual);
+                }
             }
         }
     }

@@ -15,11 +15,12 @@
 use super::probe::{version_error, Probe};
 use super::process::{Guard, Handler, Process, Spawn};
 use super::query::Launch;
+use super::relay::By;
 use super::tasks::{self, Table, Task};
 use super::tools;
 use crate::ToolSpec;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{watch, Notify, OnceCell};
@@ -45,7 +46,15 @@ pub(crate) struct Board {
     /// A Claude-started turn is running (see [`Router`]).
     own_turn: AtomicBool,
     changed: watch::Sender<u64>,
+    /// The tool calls read so far: `true` for one in Telchar's turn, `false`
+    /// for one in a turn Claude Code started by itself.
+    calls: Mutex<HashMap<String, bool>>,
+    /// Woken when a call is read.
+    seen: Notify,
 }
+
+/// The most calls [`Board`] remembers before it starts over.
+const MAX_CALLS: usize = 4096;
 
 impl Default for Board {
     fn default() -> Self {
@@ -54,6 +63,8 @@ impl Default for Board {
             turn_open: AtomicBool::new(false),
             own_turn: AtomicBool::new(false),
             changed: watch::channel(0).0,
+            calls: Mutex::default(),
+            seen: Notify::new(),
         }
     }
 }
@@ -74,6 +85,7 @@ impl Board {
     }
 
     /// The description of running background agent `id`, if it is one.
+    #[cfg(test)]
     pub fn background_agent(&self, id: &str) -> Option<String> {
         self.tasks.lock().unwrap().background_agent(id)
     }
@@ -81,6 +93,110 @@ impl Board {
     /// Telchar's turn is open: begun, and its result not yet read.
     pub fn turn_open(&self) -> bool {
         self.turn_open.load(Ordering::SeqCst)
+    }
+
+    /// Telchar's turn is the one running: open, with no turn Claude Code
+    /// started by itself going on before it.
+    pub fn turn_bound(&self) -> bool {
+        self.turn_open() && !self.own_turn.load(Ordering::SeqCst)
+    }
+
+    /// Whose turn the tool call `id` was read in: `true` Telchar's, `false`
+    /// one Claude Code started by itself; `None` when not read (yet).
+    pub fn call(&self, id: &str) -> Option<bool> {
+        self.calls.lock().unwrap().get(id).copied()
+    }
+
+    /// [`Board::call`], waiting up to `within` for the reader to read the
+    /// message with the call (a control request can overtake it).
+    pub async fn classified(&self, id: &str, within: std::time::Duration) -> Option<bool> {
+        if id.is_empty() {
+            return None;
+        }
+        let wait = async {
+            loop {
+                let notified = self.seen.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(c) = self.call(id) {
+                    return c;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(within, wait).await.ok()
+    }
+
+    fn note_calls(&self, m: &Value, telchar: bool) {
+        if m["type"] != "assistant" {
+            return;
+        }
+        let ids: Vec<String> = m["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["type"] == "tool_use")
+            .filter_map(|p| p["id"].as_str().map(str::to_string))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut calls = self.calls.lock().unwrap();
+        if calls.len() + ids.len() > MAX_CALLS {
+            calls.clear();
+        }
+        for id in ids {
+            calls.insert(id, telchar);
+        }
+        drop(calls);
+        self.seen.notify_waiters();
+    }
+
+    /// Who a prompt or call with `agent_id` comes from (D109):
+    ///
+    /// - no agent: the turn on screen while Telchar's turn runs, else a
+    ///   turn Claude Code started by itself;
+    /// - an agent running under a background agent or workflow (itself or
+    ///   one above it): that background agent's, headed with the asker's
+    ///   own description;
+    /// - a foreground agent whose chain a call in Telchar's running turn
+    ///   started: the turn on screen;
+    /// - any other agent the table knows (a workflow's, or one a turn
+    ///   Claude Code started by itself started): a background agent's;
+    /// - an id no task has (a forged one): the turn on screen while
+    ///   Telchar's turn runs, else nobody's Telchar can name.
+    pub fn by(&self, agent_id: Option<&str>) -> By {
+        let bound = self.turn_bound();
+        let Some(a) = agent_id.filter(|a| !a.is_empty()) else {
+            return if bound { By::Turn } else { By::Own };
+        };
+        let t = self.tasks.lock().unwrap();
+        let Some(task) = t.get(a) else {
+            return if bound { By::Turn } else { By::Other };
+        };
+        let named = |fallback: &Task| {
+            if task.description.is_empty() {
+                fallback.description.clone()
+            } else {
+                task.description.clone()
+            }
+        };
+        if let Some(bg) = t.under_background(a) {
+            return By::Agent(named(bg));
+        }
+        let root = t.root(a).unwrap_or(task);
+        let in_turn = root.tool_use_id.as_deref().and_then(|u| self.call(u)) == Some(true);
+        if bound && in_turn && task.running {
+            By::Turn
+        } else {
+            By::Agent(named(root))
+        }
+    }
+
+    /// Note why Telchar stops task `id`.
+    pub fn set_why(&self, id: &str, why: &str) {
+        self.tasks.lock().unwrap().set_why(id, why);
+        self.bump();
     }
 
     /// Something keeps the process busy without Telchar's turn: a running
@@ -104,6 +220,9 @@ pub(crate) enum Dest {
     Own,
     /// Neither: between turns, or a task event (the task table has it).
     Drop,
+    /// The result of a Claude-started turn that consumed Telchar's user
+    /// message: it ends Telchar's turn, the turn's held messages first.
+    Fold,
 }
 
 /// Tells which turn each message belongs to (D109).
@@ -122,8 +241,14 @@ pub(crate) enum Dest {
 ///   from a Claude Code that stamps (it stamped any earlier message), is a
 ///   Claude-started turn that began before Telchar's user message was
 ///   taken: it goes on to its own result, and Telchar's turn after it.
-/// - A Claude-started turn that folds Telchar's user message in stamps it
-///   from then on: the rest of it answers Telchar's turn.
+/// - A Claude-started turn can fold Telchar's user message in between tool
+///   rounds. Claude Code 2.1.337 says so only in that turn's result, whose
+///   `user_message_uuids` lists every user message the turn consumed (and
+///   whose `user_message_uuid` is the last of them): such a result ends
+///   Telchar's turn, with the whole of the Claude-started turn as its
+///   reply, since where the fold fell can't be told. A turn-opening frame
+///   naming Telchar's uuid (`user_message_uuid`, or in its
+///   `user_message_uuids`) binds Telchar's turn from there.
 ///
 /// A Claude Code that never stamps (older than these fields) is read as
 /// before: everything while a turn is open is that turn's.
@@ -135,13 +260,43 @@ pub(crate) struct Router {
     pub own: bool,
     /// Claude-started turns that ended.
     pub own_turns: u64,
+    /// The running Claude-started turn's messages, for when its result
+    /// turns out to answer Telchar's turn ([`Dest::Fold`]); bounded.
+    held: Vec<Value>,
+    /// [`Router::held`] passed its bound: a fold then hands over only the
+    /// result.
+    overflowed: bool,
 }
+
+/// The most messages of a Claude-started turn [`Router`] holds.
+const MAX_HELD: usize = 10_000;
 
 /// The view of Telchar's turn [`Router::route`] needs.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Open {
     pub uuid: Option<String>,
     pub bound: bool,
+}
+
+/// `m` names Telchar's user message `uuid`: as its `user_message_uuid`, or
+/// in its `user_message_uuids` (Claude Code 2.1.337 lists there every user
+/// message a turn consumed, folded ones included).
+fn names(m: &Value, uuid: Option<&str>) -> bool {
+    let Some(u) = uuid else {
+        return false;
+    };
+    m["user_message_uuid"].as_str() == Some(u)
+        || m["user_message_uuids"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(u)))
+}
+
+/// `m` carries Claude Code's stamps at all.
+fn stamped(m: &Value) -> bool {
+    m["user_message_uuid"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty())
+        || m["user_message_uuids"].is_array()
 }
 
 fn top(m: &Value) -> bool {
@@ -165,18 +320,19 @@ impl Router {
         if tasks::is_task_event(m) {
             return Dest::Drop;
         }
-        let stamp = m["user_message_uuid"].as_str().filter(|s| !s.is_empty());
-        if stamp.is_some() {
+        let stamp = stamped(m);
+        if stamp {
             self.stamps = true;
         }
         let is_result = m["type"] == "result" && top(m);
         if self.own {
-            // Telchar's user message folded into it: the rest is Telchar's.
-            if let (Some(o), Some(s)) = (open, stamp) {
-                if o.uuid.as_deref() == Some(s) {
+            // Telchar's user message folded into it: its result answers
+            // Telchar's turn, and a frame naming it begins Telchar's reply.
+            if let Some(o) = open {
+                if names(m, o.uuid.as_deref()) {
                     o.bound = true;
                     self.end_own();
-                    return Dest::Turn;
+                    return if is_result { Dest::Fold } else { Dest::Turn };
                 }
             }
             if is_result {
@@ -197,14 +353,37 @@ impl Router {
         if o.bound {
             return Dest::Turn;
         }
-        match stamp {
-            Some(s) if o.uuid.as_deref() == Some(s) => {
-                o.bound = true;
-                Dest::Turn
-            }
-            Some(_) if o.uuid.is_some() && opens(m) => self.foreign(is_result),
-            None if self.stamps && o.uuid.is_some() && opens(m) => self.foreign(is_result),
-            _ => Dest::Turn,
+        if names(m, o.uuid.as_deref()) {
+            o.bound = true;
+            return Dest::Turn;
+        }
+        if o.uuid.is_some() && opens(m) && (stamp || self.stamps) {
+            return self.foreign(is_result);
+        }
+        Dest::Turn
+    }
+
+    /// Hold a message of the running Claude-started turn, or let the held
+    /// ones go once none runs.
+    fn hold(&mut self, m: &Value) {
+        if !self.own {
+            self.held.clear();
+            self.overflowed = false;
+        } else if self.held.len() < MAX_HELD {
+            self.held.push(m.clone());
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    /// The held messages, for a fold; none past the bound.
+    fn take_held(&mut self) -> Vec<Value> {
+        let held = std::mem::take(&mut self.held);
+        let over = std::mem::replace(&mut self.overflowed, false);
+        if over {
+            Vec::new()
+        } else {
+            held
         }
     }
 
@@ -276,9 +455,25 @@ fn take(s: &mut State, board: &Board, m: Value) {
     });
     let was_own = s.router.own;
     let dest = s.router.route(&m, view.as_mut());
+    match dest {
+        Dest::Turn | Dest::Fold => board.note_calls(&m, true),
+        Dest::Own => board.note_calls(&m, false),
+        Dest::Drop => {}
+    }
+    match dest {
+        Dest::Own => s.router.hold(&m),
+        Dest::Fold => {
+            let held = s.router.take_held();
+            if let Some(t) = s.turn.as_mut().filter(|t| !t.finished) {
+                t.messages.extend(held);
+            }
+        }
+        _ => {}
+    }
+    let open_turn = s.turn.as_mut().filter(|t| !t.finished);
     if let (Some(t), Some(v)) = (open_turn, view) {
         t.bound = v.bound;
-        if dest == Dest::Turn {
+        if matches!(dest, Dest::Turn | Dest::Fold) {
             t.messages.push_back(m);
             if kind == "result" {
                 t.finished = true;
@@ -507,10 +702,20 @@ impl Session {
     }
 
     /// Start a turn with this input, once a turn Claude Code started by
-    /// itself has ended.
-    pub async fn begin(&self, content: Vec<Value>, uuid: &str) -> Result<(), String> {
+    /// itself has ended. `false` when `cancel` came first: nothing was sent.
+    pub async fn begin(
+        &self,
+        content: Vec<Value>,
+        uuid: &str,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> Result<bool, String> {
+        let mut cancel = std::pin::pin!(cancel);
         loop {
-            self.own_turn_over().await;
+            tokio::select! {
+                biased;
+                _ = &mut cancel => return Ok(false),
+                _ = self.own_turn_over() => {}
+            }
             let mut s = self.state.lock().unwrap();
             if s.ended || s.stopping {
                 return Err(Self::stopped_error(&s));
@@ -529,7 +734,10 @@ impl Session {
             break;
         }
         self.board.bump();
-        self.process.send(&Self::user(content, uuid, false)).await
+        self.process
+            .send(&Self::user(content, uuid, false))
+            .await
+            .map(|_| true)
     }
 
     /// Steer the running turn with more input, ahead of anything queued.
@@ -621,7 +829,25 @@ impl Session {
         self.process
             .request(json!({"subtype": "interrupt"}))
             .await?;
-        self.drained().await;
+        if tokio::time::timeout(DRAIN_WAIT, self.drained())
+            .await
+            .is_err()
+        {
+            // Let it go: what it still sends reads as a turn Claude Code
+            // started by itself, which the next turn waits for.
+            let mut s = self.state.lock().unwrap();
+            if let Some(t) = s.turn.as_mut() {
+                t.finished = true;
+                t.messages.clear();
+            }
+            drop(s);
+            self.board.turn_open.store(false, Ordering::SeqCst);
+            self.board.bump();
+            return Err(format!(
+                "Claude Code didn't finish the interrupted turn within {} seconds",
+                DRAIN_WAIT.as_secs()
+            ));
+        }
         Ok(())
     }
 
@@ -678,6 +904,9 @@ impl Session {
 /// How long stopping waits for Claude Code to drain and exit before
 /// killing it.
 const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long an interrupt waits for the turn to drain to its result.
+const DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[cfg(test)]
 #[path = "session_tests.rs"]

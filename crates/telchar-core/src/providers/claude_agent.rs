@@ -335,12 +335,11 @@ impl SessionRelay {
 }
 
 /// How a prompt Claude Code relays is headed: a background agent's names
-/// it (D109), any other says it is Claude Code's.
-pub fn heading(agent: Option<&str>) -> String {
-    match agent {
-        Some(a) => telchar_ai::claude_agent::relay::background_heading(a),
-        None => crate::permission::CLAUDE_CODE_ASKS.to_string(),
-    }
+/// it, a turn Claude Code started by itself says so (D109), any other says
+/// it is Claude Code's.
+pub fn heading(by: &telchar_ai::claude_agent::relay::By) -> String {
+    by.heading()
+        .unwrap_or_else(|| crate::permission::CLAUDE_CODE_ASKS.to_string())
 }
 
 impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
@@ -354,7 +353,7 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
         if between && !self.between {
             return Answer::Nobody;
         }
-        let asks = heading(ask.agent.as_deref());
+        let asks = heading(&ask.by);
         let title = match &ask.reason {
             Some(r) => format!("{asks}{} ({r})", ask.title),
             None => format!("{asks}{}", ask.title),
@@ -379,7 +378,7 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
             // Shown to nobody, or nobody answered in time: not a person's
             // refusal, so the background agent goes on.
             Reply::Reject(Some(r))
-                if (between || ask.agent.is_some()) && crate::permission::nobody_answered(&r) =>
+                if (between || !ask.by.ours()) && crate::permission::nobody_answered(&r) =>
             {
                 Answer::Nobody
             }
@@ -391,7 +390,7 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
         &self,
         questions: &[telchar_ai::claude_agent::relay::Question],
     ) -> Option<Vec<Vec<String>>> {
-        match self.questions_for(None, questions) {
+        match self.questions_for(&telchar_ai::claude_agent::relay::By::Turn, questions) {
             telchar_ai::claude_agent::relay::Asked::Answered(a) => Some(a),
             _ => None,
         }
@@ -399,7 +398,7 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
 
     fn questions_for(
         &self,
-        agent: Option<&str>,
+        by: &telchar_ai::claude_agent::relay::By,
         questions: &[telchar_ai::claude_agent::relay::Question],
     ) -> telchar_ai::claude_agent::relay::Asked {
         use telchar_ai::claude_agent::relay::Asked;
@@ -426,9 +425,10 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
                 multiple: x.multiple,
             })
             .collect();
-        // A background agent's questions say whose they are (D109).
-        if let (Some(a), Some(first)) = (agent, prompts.first_mut()) {
-            first.question = format!("{}{}", heading(Some(a)), first.question);
+        // A background agent's questions, or those of a turn Claude Code
+        // started by itself, say whose they are (D109).
+        if let (Some(h), Some(first)) = (by.heading(), prompts.first_mut()) {
+            first.question = format!("{h}{}", first.question);
         }
         let marked = between.then(crate::permission::between_turns);
         let answer = q.ask(&prompts);
@@ -437,7 +437,7 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
             Some(a) => Asked::Answered(a),
             // A questioner says no answer the same way for a dismissal and
             // for nobody there in time; between turns, the agent goes on.
-            None if between => Asked::Nobody,
+            None if between || !by.ours() => Asked::Nobody,
             None => Asked::Dismissed,
         }
     }

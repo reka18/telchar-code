@@ -556,13 +556,13 @@ async fn stop_task_stops_one_agent_and_close_still_stops_everything() {
     let run = t.launch("bg-stop").await;
     let e = t
         .registry
-        .stop_agent("bg-stop", "not-a-task")
+        .stop_task("bg-stop", "not-a-task")
         .await
         .unwrap_err();
     assert!(e.contains("No running Claude Code task"), "{e}");
-    assert!(t.registry.stop_agent("bg-nobody", AGENT).await.is_err());
+    assert!(t.registry.stop_task("bg-nobody", AGENT).await.is_err());
     assert!(run.requests("stop_task").is_empty());
-    within("stopped", t.registry.stop_agent("bg-stop", AGENT))
+    within("stopped", t.registry.stop_task("bg-stop", AGENT))
         .await
         .unwrap();
     assert_eq!(run.requests("stop_task")[0]["request"]["task_id"], AGENT);
@@ -612,7 +612,9 @@ async fn close_stops_a_process_with_running_agents() {
 struct Recorder {
     answer: relay::Answer,
     asked: Mutex<Vec<relay::Ask>>,
-    questions: Mutex<Vec<Option<String>>>,
+    questions: Mutex<Vec<relay::By>>,
+    /// Dismiss questions rather than answer them.
+    dismiss: bool,
 }
 
 impl Recorder {
@@ -621,8 +623,29 @@ impl Recorder {
             answer,
             asked: Mutex::default(),
             questions: Mutex::default(),
+            dismiss: false,
         })
     }
+
+    fn dismissing(answer: relay::Answer) -> Arc<Recorder> {
+        Arc::new(Recorder {
+            dismiss: true,
+            ..Arc::into_inner(Recorder::new(answer)).unwrap()
+        })
+    }
+
+    fn by(&self) -> Vec<relay::By> {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a.by.clone())
+            .collect()
+    }
+}
+
+fn agent_by(d: &str) -> relay::By {
+    relay::By::Agent(d.to_string())
 }
 
 impl relay::Relay for Recorder {
@@ -633,11 +656,11 @@ impl relay::Relay for Recorder {
     fn question(&self, _: &[relay::Question]) -> Option<Vec<Vec<String>>> {
         Some(vec![vec!["Yes".into()]])
     }
-    fn questions_for(&self, agent: Option<&str>, qs: &[relay::Question]) -> relay::Asked {
-        self.questions
-            .lock()
-            .unwrap()
-            .push(agent.map(str::to_string));
+    fn questions_for(&self, by: &relay::By, qs: &[relay::Question]) -> relay::Asked {
+        self.questions.lock().unwrap().push(by.clone());
+        if self.dismiss {
+            return relay::Asked::Dismissed;
+        }
         relay::Asked::Answered(vec![vec![qs[0].options[0].0.clone()]])
     }
 }
@@ -711,21 +734,26 @@ async fn a_background_prompt_between_turns_is_relayed_naming_its_agent() {
         "Yes"
     );
     let asked = r.asked.lock().unwrap().clone();
-    assert_eq!(asked[0].agent.as_deref(), Some("Review the parser"));
+    assert_eq!(asked[0].by, agent_by("Review the parser"));
     assert_eq!(asked[0].title, "Bash: cargo test -p parser");
-    assert_eq!(asked[1].agent, None, "a forged id gets no agent's name");
+    assert_eq!(
+        asked[1].by,
+        relay::By::Other,
+        "a forged id gets no agent's name"
+    );
     assert_eq!(
         r.questions.lock().unwrap().clone(),
-        vec![Some("Review the parser".to_string())]
+        vec![agent_by("Review the parser")]
     );
-    // Once the agent ended, its id names nobody.
+    // Once the agent ended, its id is still no prompt of the turn on
+    // screen's.
     run.push_all(&part_replies(REC, "end")).await;
     until("the agent ended", || {
         t.registry.agents("bg-relay").is_empty()
     })
     .await;
     ask(&run, &request_in("ask", "r-4")).await;
-    assert_eq!(r.asked.lock().unwrap()[2].agent, None);
+    assert_eq!(r.by()[2], agent_by("Review the parser"));
     // A relay that says nobody can answer: refused, not interrupted.
     drop(reg);
     let nobody = Recorder::new(relay::Answer::Nobody);
@@ -1035,12 +1063,27 @@ async fn launch_in(s: &mut Session, fake: &Fake) -> Arc<Run> {
     run
 }
 
+/// A session whose front end lets it go stops its agents first (item 4).
 fn session_script() -> Vec<Step> {
     vec![
         guarded_startup(),
         turn_part(REC, "launch"),
+        exchange_part(REC, "stop"),
         expect_interrupt(),
     ]
+}
+
+/// Let the session go, as its last front end does, and wait until its
+/// agents were stopped and say why.
+async fn let_go(s: Session, run: &Run) {
+    let id = s.id.clone();
+    drop(s);
+    until("the agent was stopped", || {
+        !run.requests("stop_task").is_empty() && agent::global().agents(&id).is_empty()
+    })
+    .await;
+    let tasks = agent::global().tasks(&id);
+    assert_eq!(tasks[0].why.as_deref(), Some(registry::CLOSED_SESSION));
 }
 
 // Where nobody answers between turns (a headless agent's session in this
@@ -1061,22 +1104,24 @@ async fn a_session_that_answers_nobody_between_turns_refuses() {
     let a = ask(&run, &request_in("question", "q2-2")).await;
     assert_eq!(a["response"]["message"], relay::NOBODY_NOW_QUESTION);
     assert!(asker.titles().is_empty(), "nobody was asked");
-    drop(s);
+    let_go(s, &run).await;
     close_global().await;
     check(&e.fake);
 }
 
 // A front end that answers between turns (the terminal UI, `serve`, an
-// editor, `run`) is asked, with the agent named in the heading; a person's
-// refusal without a reason stops only that agent's call (interrupt), and
-// an asker that found nobody (no client, timed out) gets "Nobody can
-// approve this now" without interrupting.
+// editor, `run`) is asked, with the agent named in the heading; a refusal
+// never interrupts a background agent (Esc and a reasonless "no" included),
+// and an asker that found nobody (no client, timed out) gets "Nobody can
+// approve this now".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_answers_between_turns_asks_naming_the_agent() {
     let _serial = serial();
     for (reply, behavior, interrupt, message) in [
         (Reply::Once, "allow", None, None),
-        (Reply::Reject(None), "deny", Some(true), None),
+        // Esc, an editor's cancel, or a "no" without a reason: the agent is
+        // told no and goes on, never interrupted (item 5).
+        (Reply::Reject(None), "deny", Some(false), None),
         (
             Reply::Reject(Some(telchar_core::permission::NO_CLIENT.into())),
             "deny",
@@ -1121,7 +1166,7 @@ async fn a_session_that_answers_between_turns_asks_naming_the_agent() {
             "{:?}",
             asker.titles()
         );
-        drop(s);
+        let_go(s, &run).await;
         close_global().await;
         check(&e.fake);
     }
@@ -1154,11 +1199,367 @@ async fn the_relay_survives_a_rebuild_and_goes_with_the_session() {
     assert_eq!(second.titles().len(), 1, "the rebuilt session asks");
     assert_eq!(first.titles().len(), 1);
 
-    drop(rebuilt);
+    assert!(
+        run.requests("stop_task").is_empty(),
+        "a rebuild stops nothing"
+    );
     drop(jobs);
+    let_go(rebuilt, &run).await;
     assert!(relay::get(&id).is_none(), "unregistered with the session");
     let a = ask(&run, &request_in("ask", "rb-3")).await;
     assert_eq!(a["response"]["message"], relay::NOBODY_NOW);
+    close_global().await;
+    check(&e.fake);
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes (PR #209)
+
+/// Wait until Claude Code's own turn (pushed so far) is running.
+async fn own_turn_running(t: &Test, session: &str, run: &Run, upto: &str) {
+    let own = part_replies(REC, upto);
+    let at = own.iter().position(|m| m["type"] == "result").unwrap();
+    run.push_all(&own[..at]).await;
+    // The agent's end and the turn's first frames have been read.
+    until("Claude Code's own turn runs", || {
+        t.registry.agents(session).is_empty() && t.registry.own_turns(session) == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+// Item 1: a turn Claude Code started by itself calling one of Telchar's own
+// tools (no agent_id) is refused at once rather than hung; its other
+// prompts are headed as that turn's and, with a "no", never interrupt. The
+// turn then ends and Telchar's next prompt is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claude_started_turns_telchar_tool_call_is_refused_at_once() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-own-tool").await;
+    run.push_all(&part_replies(REC, "end")).await;
+    let r = Recorder::new(relay::Answer::Deny(None));
+    let _reg = relay::register("bg-own-tool", r.clone());
+    let part = part_replies(REC, "own-telchar-tool");
+    let at = part
+        .iter()
+        .position(|m| m["type"] == "control_request")
+        .unwrap();
+    run.push_all(&part[..at]).await;
+    let started = std::time::Instant::now();
+    let a = ask(&run, &request_in("own-telchar-tool", "own-1")).await;
+    let out = &a["response"]["hookSpecificOutput"];
+    assert_eq!(out["permissionDecision"], "deny", "{a}");
+    assert_eq!(out["permissionDecisionReason"], registry::MAIN_ONLY);
+    assert!(started.elapsed() < Duration::from_secs(5), "never waits");
+    // Its permission prompt: headed as Claude Code's own turn, and a "no"
+    // doesn't interrupt it.
+    let mut perm = part
+        .iter()
+        .find(|m| m["request_id"] == "perm-own")
+        .cloned()
+        .unwrap();
+    perm["request_id"] = json!("own-2");
+    let a = ask(&run, &perm).await;
+    assert_eq!(a["response"]["behavior"], "deny");
+    assert_eq!(a["response"]["interrupt"], false, "{a}");
+    assert_eq!(r.by(), vec![relay::By::Own]);
+    let rest: Vec<Value> = part
+        .iter()
+        .filter(|m| m["type"] != "control_request")
+        .skip(at)
+        .cloned()
+        .collect();
+    run.push_all(&rest).await;
+    until("Claude Code's own turn ended", || {
+        t.registry.own_turns("bg-own-tool") == 1
+    })
+    .await;
+    let parts = t.reply("bg-own-tool", followup()).await;
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    t.close().await;
+    check(&t.fake);
+}
+
+// Item 1, the race: Telchar's prompt is out but Claude Code's own turn runs
+// first; that turn's Telchar tool call is refused at once, and Telchar's
+// turn is answered after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_telchar_tool_call_racing_telchars_prompt_is_refused() {
+    let _serial = serial();
+    let mut next = turn_part(REC, "next");
+    let replies = std::mem::take(&mut next.replies);
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            next,
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-race-tool").await;
+    run.push_all(&part_replies(REC, "end")).await;
+    let reply = tokio::spawn(collect(t.stream("bg-race-tool", followup())));
+    until("Telchar's prompt was sent", || run.users().len() == 2).await;
+    let part = part_replies(REC, "own-telchar-tool");
+    let at = part
+        .iter()
+        .position(|m| m["type"] == "control_request")
+        .unwrap();
+    run.push_all(&part[..at]).await;
+    let a = ask(&run, &request_in("own-telchar-tool", "race-1")).await;
+    assert_eq!(
+        a["response"]["hookSpecificOutput"]["permissionDecisionReason"],
+        registry::MAIN_ONLY,
+        "{a}"
+    );
+    let rest: Vec<Value> = part
+        .iter()
+        .filter(|m| m["type"] != "control_request")
+        .skip(at)
+        .cloned()
+        .collect();
+    run.push_all(&rest).await;
+    run.push_all(&replies).await;
+    let parts = within("the reply finished", reply).await.unwrap();
+    assert_eq!(error(&parts), None);
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    assert_eq!(t.registry.own_turns("bg-race-tool"), 1);
+    t.close().await;
+    check(&t.fake);
+}
+
+// Item 2: Esc on a prompt still waiting for Claude Code's own turn calls it
+// off: it is never sent, and the next prompt is answered as usual.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn esc_while_waiting_for_a_claude_started_turn_sends_nothing() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-esc-wait").await;
+    run.push_all(&part_replies(REC, "end")).await;
+    own_turn_running(&t, "bg-esc-wait", &run, "own-turn").await;
+    let s = t.stream("bg-esc-wait", followup());
+    let waiting = tokio::spawn(collect(s));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    waiting.abort();
+    let _ = waiting.await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(run.users().len(), 1, "the called-off prompt was never sent");
+    assert!(run.requests("interrupt").is_empty(), "nothing to interrupt");
+    let own = part_replies(REC, "own-turn");
+    let at = own.iter().position(|m| m["type"] == "result").unwrap();
+    run.push_all(&own[at..]).await;
+    let parts = t.reply("bg-esc-wait", followup()).await;
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    assert_eq!(run.users().len(), 2);
+    t.close().await;
+    check(&t.fake);
+}
+
+// Item 2: closing (quit, or the restart after /login) while a prompt waits
+// for Claude Code's own turn doesn't hang on it, and sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_while_a_prompt_waits_for_a_claude_started_turn() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-close-wait").await;
+    run.push_all(&part_replies(REC, "end")).await;
+    own_turn_running(&t, "bg-close-wait", &run, "own-turn").await;
+    let waiting = tokio::spawn(collect(t.stream("bg-close-wait", followup())));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    t.close().await;
+    let parts = within("the waiting prompt ended", waiting).await.unwrap();
+    assert_eq!(text(&parts), "", "no reply: {parts:?}");
+    assert_eq!(run.users().len(), 1);
+    assert!(run.closed.is_open());
+    check(&t.fake);
+}
+
+// Item 3: Claude Code's own turn had begun when Telchar's prompt came and
+// folded it in; only its result names Telchar's message (in
+// `user_message_uuids`). That result ends Telchar's turn, with the whole
+// turn as its reply, and the next prompt is answered as usual.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claude_started_turn_that_folds_telchars_prompt_answers_it() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            turn_part(REC, "fold"),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    t.launch("bg-fold").await;
+    let parts = t.reply("bg-fold", followup()).await;
+    assert_eq!(error(&parts), None);
+    assert_eq!(
+        text(&parts),
+        "FOLDED-REPLY: the review found two bugs; the marker is COPPER-OTTER."
+    );
+    assert_eq!(t.registry.own_turns("bg-fold"), 1);
+    let mut again = followup();
+    again.push(Message {
+        role: Role::Assistant,
+        parts: vec![Part::text(text(&parts))],
+    });
+    again.push(Message::user(FOLLOWUP));
+    let parts = t.reply("bg-fold", again).await;
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    t.close().await;
+    check(&t.fake);
+}
+
+// Nit (a): an agent the background agent started (nested, `parent_task_id`)
+// asks as a background agent, under its own name; its Telchar tool call is
+// refused at once; with nobody to answer it is refused without interrupt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nested_agent_asks_as_a_background_agent() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-nested").await;
+    let part = part_replies(REC, "nested");
+    run.push(&part[0]).await;
+    until("the nested agent is known", || {
+        t.registry.tasks("bg-nested").len() == 2
+    })
+    .await;
+    let a = ask(&run, &request_in("nested", "nest-0")).await;
+    assert_eq!(a["response"]["message"], relay::NOBODY_NOW);
+    assert_eq!(a["response"]["interrupt"], false);
+    let r = Recorder::new(relay::Answer::Deny(None));
+    let _reg = relay::register("bg-nested", r.clone());
+    let a = ask(&run, &request_in("nested", "nest-1")).await;
+    assert_eq!(a["response"]["interrupt"], false, "{a}");
+    assert_eq!(r.by(), vec![agent_by("Check the lexer")]);
+    let mut hook = part
+        .iter()
+        .find(|m| m["request_id"] == "hook-nested")
+        .cloned()
+        .unwrap();
+    hook["request_id"] = json!("nest-2");
+    let a = ask(&run, &hook).await;
+    assert_eq!(
+        a["response"]["hookSpecificOutput"]["permissionDecisionReason"],
+        registry::MAIN_ONLY
+    );
+    t.close().await;
+    check(&t.fake);
+}
+
+// Item 5: a background agent's prompt refused by a person ("no" without a
+// reason) or its questions dismissed never interrupt: the agent is told no
+// and goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refusing_a_background_agent_never_interrupts() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-no").await;
+    let r = Recorder::dismissing(relay::Answer::Deny(None));
+    let _reg = relay::register("bg-no", r.clone());
+    let a = ask(&run, &request_in("ask", "no-1")).await;
+    assert_eq!(a["response"]["behavior"], "deny");
+    assert_eq!(a["response"]["interrupt"], false, "{a}");
+    let a = ask(&run, &request_in("question", "no-2")).await;
+    assert_eq!(a["response"]["behavior"], "deny");
+    assert_eq!(a["response"]["interrupt"], false, "{a}");
+    assert_eq!(t.registry.agents("bg-no").len(), 1);
+    t.close().await;
+    check(&t.fake);
+}
+
+// Nit (e): once the process stopped, `tasks()` lists nothing, as
+// `agents()`; nit (c) is in the task table's tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_process_lists_no_tasks() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        timing(Duration::from_millis(100)),
+    );
+    let run = t.launch("bg-gone").await;
+    run.push_all(&part_replies(REC, "end")).await;
+    assert!(!t.registry.tasks("bg-gone").is_empty());
+    within("the process idled out", run.closed.wait()).await;
+    until("its tasks are gone", || {
+        t.registry.tasks("bg-gone").is_empty()
+    })
+    .await;
+    assert!(t.registry.agents("bg-gone").is_empty());
+    assert!(t.registry.stop_task("bg-gone", AGENT).await.is_err());
+    t.close().await;
+    check(&t.fake);
+}
+
+// Item 4: letting the session go (its last front end closed) stops its
+// agents with `stop_task`, noting why; the process then idles out as usual.
+// A session another session's relay serves isn't touched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_the_session_stops_its_agents() {
+    let _serial = serial();
+    let e = start(session_script());
+    let asker = Asked::new(Reply::Once);
+    let mut s = session(&e, asker.clone());
+    s.answer_claude_between_turns();
+    let run = launch_in(&mut s, &e.fake).await;
+    let id = s.id.clone();
+    let_go(s, &run).await;
+    let task = agent::global().tasks(&id)[0].clone();
+    assert_eq!(task.status.as_deref(), Some("stopped"));
+    assert_eq!(run.requests("stop_task")[0]["request"]["task_id"], AGENT);
+    assert!(!run.closed.is_open(), "the process idles out as usual");
     close_global().await;
     check(&e.fake);
 }

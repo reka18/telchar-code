@@ -1523,12 +1523,18 @@ With Claude Code's own tools (`"tools": "claude"`, the default):
   turn and spares them, and their permission prompts and questions come
   up between turns, headed with the agent (`Background agent "Review the
   parser" asks: …`; see [permissions](permissions.md#claude-codes-own-tools)).
+  Refusing one never interrupts it: the agent is told no and carries on.
   For now the turn Claude Code starts by itself with an agent's report
-  isn't shown: a prompt you send meanwhile waits for it to end, and it is
-  never taken for the reply to yours. Only background agents and
-  workflows count, not Claude Code's background shells or monitors. Agents
-  can't outlive the Telchar that holds the session: quitting, or closing
-  its tab, stops them.
+  isn't shown: a prompt you send meanwhile waits for it to end (Esc calls
+  that prompt off unsent), and it is never taken for the reply to yours,
+  unless that turn took your prompt in, when its whole reply is yours.
+  Only background agents and workflows count, not Claude Code's
+  background shells or monitors. Closing the session (its tab, `telchar
+  run` ending, an editor or `serve` letting it go) stops its agents with
+  Claude Code's own stop, each noted "Stopped: Telchar closed the
+  session"; the process then stops after the usual five idle minutes.
+  Quitting Telchar stops the process and its agents at once. (Asking
+  before stopping them comes later.)
 - **Undo** restores the files a turn changed, whichever tool changed
   them, from the snapshots taken at the turn's start and end. Claude
   Code's background shells aren't in `/jobs`, and Telchar's own agents'

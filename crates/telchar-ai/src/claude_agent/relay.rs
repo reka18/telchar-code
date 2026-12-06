@@ -11,9 +11,10 @@
 //!
 //! Claude Code's background agents (D109) ask between Telchar's turns too,
 //! so a front end keeps its relay registered for as long as it holds the
-//! session. Each such prompt names its agent ([`Ask::agent`]); with nobody
-//! to answer it is refused with [`NOBODY_NOW`] and `interrupt: false`, so
-//! the agent goes on.
+//! session. Each such prompt says who asks ([`Ask::by`], [`By`]); with
+//! nobody to answer it is refused with [`NOBODY_NOW`]. A refusal of any
+//! prompt but the turn on screen's is sent with `interrupt: false`, so the
+//! asker is told no and goes on ([`reply_by`]).
 
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -34,11 +35,55 @@ pub struct Ask {
     pub save: Vec<String>,
     /// Why Claude Code asks, when it says.
     pub reason: Option<String>,
-    /// The background agent that asks (its description), when one does
-    /// (D109): matched by the request's `agent_id` to a running background
-    /// agent of the process's, so an id that matches none (a forged one)
-    /// gets the plain heading.
-    pub agent: Option<String>,
+    /// Who asks (D109): the turn on screen, a background agent, or a turn
+    /// Claude Code started by itself.
+    pub by: By,
+}
+
+/// Who a prompt of Claude Code's comes from (D109).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum By {
+    /// The turn on screen: Telchar's main conversation, or a subagent it
+    /// waits on.
+    #[default]
+    Turn,
+    /// A background agent, one nested under it or a workflow's (its
+    /// description): it runs on whatever the person is doing.
+    Agent(String),
+    /// A turn Claude Code started by itself, with a background agent's
+    /// report: nobody's prompt on screen started it.
+    Own,
+    /// No turn Telchar can name: an agent id that matches no task (a
+    /// forged one) outside Telchar's turn.
+    Other,
+}
+
+/// How a prompt from a turn Claude Code started by itself is headed.
+pub const OWN_TURN_HEADING: &str = "Claude Code (after a background agent finished) asks: ";
+
+impl By {
+    /// The turn on screen asks: a person's refusal stops it, as before.
+    pub fn ours(&self) -> bool {
+        *self == By::Turn
+    }
+
+    /// The heading that says who asks, when it isn't the turn on screen's
+    /// usual one.
+    pub fn heading(&self) -> Option<String> {
+        match self {
+            By::Agent(d) => Some(background_heading(d)),
+            By::Own => Some(OWN_TURN_HEADING.to_string()),
+            By::Turn | By::Other => None,
+        }
+    }
+
+    /// The background agent's description, if one asks.
+    pub fn agent(&self) -> Option<&str> {
+        match self {
+            By::Agent(d) => Some(d),
+            _ => None,
+        }
+    }
 }
 
 /// What the user answered.
@@ -93,11 +138,10 @@ pub trait Relay: Send + Sync {
     fn asks_questions(&self) -> bool {
         true
     }
-    /// Ask `questions` for `agent` (a background agent's description, when
-    /// one asks): [`Relay::question`] unless the relay says nobody can
-    /// answer now.
-    fn questions_for(&self, agent: Option<&str>, questions: &[Question]) -> Asked {
-        let _ = agent;
+    /// Ask `questions` for `by` (who asks): [`Relay::question`] unless the
+    /// relay says nobody can answer now.
+    fn questions_for(&self, by: &By, questions: &[Question]) -> Asked {
+        let _ = by;
         match self.question(questions) {
             Some(a) => Asked::Answered(a),
             None => Asked::Dismissed,
@@ -132,6 +176,13 @@ impl Drop for Registered {
 
 /// Show `session`'s Claude Code prompts through `relay` until the result
 /// is dropped.
+impl Registered {
+    /// The session it is registered for.
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+}
+
 pub fn register(session: &str, relay: Arc<dyn Relay>) -> Registered {
     relays()
         .lock()
@@ -522,8 +573,20 @@ pub fn ask_of(request: &Value) -> Ask {
         tool,
         input,
         reason,
-        agent: None,
+        by: By::Turn,
     }
+}
+
+/// [`reply`] for a prompt from `by`: a refusal of any prompt but the turn
+/// on screen's never interrupts (D109). A background agent, or a turn Claude
+/// Code started by itself, is told no and goes on, rather than risking the
+/// turn or the other agents it runs beside.
+pub fn reply_by(request: &Value, answer: &Answer, by: &By) -> Value {
+    let mut r = reply(request, answer);
+    if !by.ours() && r["interrupt"] == true {
+        r["interrupt"] = json!(false);
+    }
+    r
 }
 
 /// `s` without terminal escapes (Claude Code's reasons may carry them).
@@ -1132,8 +1195,24 @@ mod tests {
         assert!(NOBODY_NOW.starts_with("Nobody can approve this now"));
         assert!(NOBODY_NOW.contains("Don't retry it"));
         assert!(NOBODY_NOW_QUESTION.starts_with("Nobody can answer this now"));
-        // A person's refusal without a reason still stops the asker.
+        // A person's refusal without a reason still stops the turn on
+        // screen, but never anyone else (D109).
         assert_eq!(reply(&req, &Answer::Deny(None))["interrupt"], true);
+        assert_eq!(
+            reply_by(&req, &Answer::Deny(None), &By::Turn)["interrupt"],
+            true
+        );
+        for by in [By::Agent("a".into()), By::Own, By::Other] {
+            let r = reply_by(&req, &Answer::Deny(None), &by);
+            assert_eq!(r["behavior"], "deny");
+            assert_eq!(r["interrupt"], false, "{by:?}");
+            let r = reply_by(&req, &Answer::Deny(Some("no".into())), &by);
+            assert_eq!(r["interrupt"], false, "{by:?}");
+            assert_eq!(reply_by(&req, &Answer::Once, &by)["behavior"], "allow");
+        }
+        assert_eq!(By::Own.heading().as_deref(), Some(OWN_TURN_HEADING));
+        assert_eq!(By::Turn.heading(), None);
+        assert_eq!(By::Other.heading(), None);
     }
 
     /// The heading names the agent on one short line, so a description
@@ -1169,10 +1248,13 @@ mod tests {
     fn questions_for_falls_back_to_question() {
         let a = vec![vec!["Yes".to_string()]];
         assert_eq!(
-            Answers(Some(a.clone())).questions_for(Some("agent"), &[]),
+            Answers(Some(a.clone())).questions_for(&By::Agent("agent".into()), &[]),
             Asked::Answered(a)
         );
-        assert_eq!(Answers(None).questions_for(None, &[]), Asked::Dismissed);
-        assert_eq!(ask_of(&json!({"tool_name": "Bash"})).agent, None);
+        assert_eq!(
+            Answers(None).questions_for(&By::Turn, &[]),
+            Asked::Dismissed
+        );
+        assert_eq!(ask_of(&json!({"tool_name": "Bash"})).by, By::Turn);
     }
 }

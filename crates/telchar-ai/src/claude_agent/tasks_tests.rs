@@ -76,6 +76,64 @@ fn killed_by_a_patch_ends_it() {
 }
 
 #[test]
+fn stopped_by_a_patch_ends_it_too() {
+    let mut t = Table::default();
+    t.apply(&started("a", "local_agent", true));
+    assert_eq!(
+        t.apply(&updated("a", json!({"status": "stopped"}))),
+        Some(Change::Ended("a".into()))
+    );
+    assert_eq!(t.holding(), 0);
+    assert_eq!(t.get("a").unwrap().status.as_deref(), Some("stopped"));
+}
+
+/// Nit (a): an agent started inside a background agent runs under it, at
+/// any depth; one inside a foreground agent doesn't; a cycle in what was
+/// reported ends the walk.
+#[test]
+fn nested_agents_run_under_the_background_agent_above_them() {
+    let mut t = Table::default();
+    t.apply(&started("bg", "local_agent", true));
+    let mut child = started("child", "local_agent", false);
+    child["parent_task_id"] = json!("bg");
+    t.apply(&child);
+    let mut grand = started("grand", "local_agent", false);
+    grand["parent_task_id"] = json!("child");
+    t.apply(&grand);
+    assert_eq!(t.under_background("grand").unwrap().id, "bg");
+    assert_eq!(t.under_background("child").unwrap().id, "bg");
+    assert_eq!(t.root("grand").unwrap().id, "bg");
+    assert_eq!(t.holding(), 1, "a nested foreground agent holds nothing");
+
+    t.apply(&started("fg", "local_agent", false));
+    let mut inner = started("inner", "local_agent", false);
+    inner["parent_task_id"] = json!("fg");
+    t.apply(&inner);
+    assert!(t.under_background("inner").is_none());
+    assert_eq!(t.root("inner").unwrap().id, "fg");
+
+    // Once the background agent ended, nothing runs under it.
+    t.apply(&notification("bg", "completed"));
+    assert!(t.under_background("grand").is_none());
+
+    // A reported cycle, and a parent naming itself.
+    let mut x = started("x", "local_agent", false);
+    x["parent_task_id"] = json!("y");
+    t.apply(&x);
+    let mut y = started("y", "local_agent", false);
+    y["parent_task_id"] = json!("x");
+    t.apply(&y);
+    assert!(t.under_background("x").is_none());
+    assert!(t.root("x").is_some());
+    let mut me = started("me", "local_agent", true);
+    me["parent_task_id"] = json!("me");
+    t.apply(&me);
+    assert_eq!(t.get("me").unwrap().parent, None);
+    t.set_why("me", "Stopped: test");
+    assert_eq!(t.get("me").unwrap().why.as_deref(), Some("Stopped: test"));
+}
+
+#[test]
 fn the_waiting_note_does_not_end_it() {
     for flag in ["summary_ends_in_waiting_note", "waiting_on_agents"] {
         let mut t = Table::default();

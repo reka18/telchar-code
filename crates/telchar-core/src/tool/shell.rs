@@ -518,6 +518,21 @@ struct Held {
 impl Drop for Owner {
     fn drop(&mut self) {
         terminate_groups(self.0.groups());
+        // The last front end holding the session let it go: Claude Code's
+        // background agents stop, each noted why (D109; stage 3 asks
+        // first). Not when a rebuild already holds the session's relay.
+        let held = self.1.get_mut().map(|h| h.claude_relay.take());
+        if let Ok(Some(relay)) = held {
+            let id = relay.session().to_string();
+            drop(relay);
+            if telchar_ai::claude_agent::relay::get(&id).is_none() {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        telchar_ai::claude_agent::global().session_closed(&id).await;
+                    });
+                }
+            }
+        }
     }
 }
 

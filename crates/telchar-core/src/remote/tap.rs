@@ -2285,7 +2285,7 @@ mod tests {
         let request = json!({"tool_name": "Bash", "input": {"command": "cargo test"},
             "tool_use_id": "toolu_bg", "agent_id": "a1"});
         let mut ask = relay::ask_of(&request);
-        ask.agent = Some("Review the parser".into());
+        ask.by = relay::By::Agent("Review the parser".into());
         for (reply, want) in [
             (Reply::Once, relay::Answer::Once),
             (
@@ -2321,7 +2321,10 @@ mod tests {
             between: false,
         };
         assert_eq!(r.permission(&ask), relay::Answer::Nobody);
-        assert_eq!(r.questions_for(Some("x"), &[]), relay::Asked::Nobody);
+        assert_eq!(
+            r.questions_for(&relay::By::Agent("x".into()), &[]),
+            relay::Asked::Nobody
+        );
     }
 
     struct Answers;
