@@ -351,7 +351,7 @@ a grant on the session may use all of them: every grant is control.
 {"id": "<node id>", "name": "my-mac", "version": "0.8.0", "protocol": 1,
  "features": ["watch", "control", "session_reply", "attachments", "undo", "diff", "jobs", "read_state",
               "media_meta", "detail_low", "tool_output", "snapshot_limit", "compression",
-              "session_files", "share_upload", "artifacts"],
+              "session_files", "share_upload", "artifacts", "claude_always"],
  "relay": "https://relay.example.com/",
  "addrs": ["192.168.1.20:61823", "100.64.0.7:61823"]}
 ```
@@ -393,6 +393,7 @@ listed:
 | `session_files` | Opening the session's files: its folder's, its shared folder's and those its tools named ([A session's files](#a-sessions-files)). |
 | `share_upload` | Sharing a document or image from the phone into the session, in resumable pieces, and `shared` on a message ([Sharing a file](#sharing-a-file)). |
 | `artifacts` | The session's bucket: its artifacts, the renderable files it wrote and the files shared into it, the `artifact` event, the snapshot's `artifacts`, the session list's `bucket`, and saving an item into the session's folder ([A session's artifacts](#a-sessions-artifacts)). |
+| `claude_always` | Answering `always` to a prompt Claude Code asks, one whose `permission` event has `"always": true` ([Answering prompts](#answering-prompts), [D108](decisions/d108.md)). |
 | `sessions_host` | Starting, reopening and stopping background sessions ([Background sessions](#background-sessions)). Listed only while the host can start them. |
 
 With `sessions_host`, the machine also says what a phone may start
@@ -609,7 +610,7 @@ Every event has an envelope:
 | `tool_start` | `id`, `name`, `input`. |
 | `tool_output` | `id`, `delta`: a running command's output so far. |
 | `tool_end` | `id`, `name`, `output`, `error` (a boolean). In a [low detail](#low-detail) stream a long `output` is cut, with `truncated` and `full_bytes`. |
-| `permission` | `id`, `action`, `resources`, `title`, `save`, `origin` (who started the turn asking, as `turn_start` has it), and for an edit, write or patch `diff`. See [Answering prompts](#answering-prompts). |
+| `permission` | `id`, `action`, `resources`, `title`, `save`, `origin` (who started the turn asking, as `turn_start` has it), `always: true` when a phone may answer `always` (a prompt Claude Code asks, [D108](decisions/d108.md)), and for an edit, write or patch `diff`. See [Answering prompts](#answering-prompts). |
 | `question` | `id`, `prompts`, `origin`. |
 | `prompt_resolved` | `id` (the permission's or question's), `kind`, `reply`, `by: {kind, name}`: `terminal`, `device` (with its name) or `timeout`. |
 | `notice` | `message`. |
@@ -1194,15 +1195,32 @@ POST /v1/sessions/{id}/permissions/{pid}
 |---|---|
 | `once` | Allow this request. |
 | `session` | Allow it and the same requests for the rest of this session. |
+| `always` | Only when the `permission` event has `"always": true`: allow it and save its rules (below). |
 | `reject` | Refuse it. An optional `message` (at most 4 KiB) goes to the model as the reason. |
 
-`always`, which saves a rule, is only given at the terminal: it's 400
-`bad_request`, as is any other reply. When the `permission` event's `save` is
-empty there's nothing to remember (Claude Code suggested no rule, say):
-offer only `once` and `reject`, as the terminal does; `session` then
-allows just this request. 200 `{"ok": true}` when this answer
-won. Requests the secret-file guards always ask about (reading a `.env`,
-say) are answered the same way.
+`always`, which saves a rule, is otherwise only given at the terminal
+([D42](../DECISIONLOG.md#d42)): for Telchar's own prompts, and in a turn
+another session started, it's 400 `bad_request` and the prompt stays
+open, as is any other reply. The one exception is a prompt Claude Code
+asks in the session's own turn ([D108](decisions/d108.md)): its event
+carries `"always": true` (on a machine with `claude_always` in
+`features`), and `always` has Claude Code save the rules its `save` lines
+name, each line saying where, then what, such as `in every folder: allow
+mcp__github__get_issue` (Claude Code's suggestion, or the narrowest rule
+for the call in the user's Claude settings). Show every line, whole or
+with only its middle cut, next to the `always` button; offer `always` only
+when the event says so, and not when the lines can't all be shown. In a
+turn another session started, the lines already read `for this session:
+allow …`.
+
+When the `permission` event's `save` is empty there's nothing to remember
+(a Claude Code call no rule can be written for, say): offer only `once`
+and `reject`, as the terminal does; `session` then allows just this
+request. For a prompt Claude Code asks (its `title` starts `Claude Code
+asks: `), `session` adds the `save` lines' rules for the rest of Claude
+Code's session only. 200 `{"ok": true}` when this answer won. Requests
+the secret-file guards always ask about (reading a `.env`, say) are
+answered the same way.
 
 ```
 POST /v1/sessions/{id}/questions/{qid}

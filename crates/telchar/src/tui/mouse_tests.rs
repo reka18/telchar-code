@@ -138,6 +138,8 @@ fn permission(
         diff: None,
         from: None,
         by: None,
+        relayed: false,
+        fits: std::cell::Cell::new(true),
         scroll: Default::default(),
     };
     (m, rx)

@@ -472,13 +472,43 @@ them, such as its MCP servers).
 - **Where Claude Code would ask you,** Telchar asks: the usual dialog
   in the terminal, or on a phone with control of the session; a headless
   agent has nobody to ask and refuses it. *Once* allows the
-  call; *for this session* adds Claude Code's suggested rule for the
-  rest of its session; *always* lets Claude Code save its suggested rule
-  where it suggested (your Claude settings); *no* refuses it, and stops
-  the turn unless you say why. When Claude Code suggests no rule, only
-  *once* and *no* are offered, as in its own dialog. A phone, or a turn another session
-  started, never answers *always*, and an unanswered phone prompt is
-  refused after `remote.prompt_timeout`.
+  call; *for this session* adds the rule below for the rest of Claude
+  Code's session; *always* has Claude Code save it; *no* refuses it, and
+  stops the turn unless you say why. A phone with control of the session
+  may answer *always* too, saving the same rule (for Telchar's own
+  prompts a phone still can't). A turn another session started, such as a
+  headless agent's ask, never answers *always*, only *once* or *for this
+  session*. An unanswered phone prompt is refused after
+  `remote.prompt_timeout`.
+- **What *always* saves** ([D108](decisions/d108.md)) is shown in the
+  prompt, every rule with where it applies, first: `in every folder: allow
+  mcp__github__get_issue`. A long rule keeps its start and end and loses
+  its middle to "…"; if the rules can't all fit in the window, *always*
+  isn't offered for that prompt. When Claude Code suggests a rule, it's Claude Code's
+  suggestion, saved where it suggested (usually this project's
+  `.claude/settings.local.json`). When it suggests none, as for most MCP
+  tools, it's the narrowest rule for the call, saved in your user settings
+  (`~/.claude/settings.json`), so it applies in every folder:
+
+  | The call | The rule |
+  |---|---|
+  | An MCP tool | its name: `mcp__plugin_tailbus_tailbus__msg_send` |
+  | WebSearch, TodoWrite, TodoRead, Agent, Task | its name |
+  | Bash, PowerShell | the exact command: `Bash(cargo test -p app)` |
+  | Edit, Write, MultiEdit, NotebookEdit | the file: `Edit(//Users/me/app/notes.md)` |
+  | Read | the file: `Read(//etc/hosts)` |
+  | Grep, Glob, LS | everything in the folder: `Read(//opt/lib/**)` (never `/`, your home folder or above it) |
+  | WebFetch | the domain: `WebFetch(domain:docs.rs)` |
+
+  Claude Code writes the rule (Telchar never edits Claude's settings
+  files), and you can remove it with Claude Code's `/permissions`. Where
+  no rule would match only this call (a command with a `*`, which Claude
+  Code reads as a wildcard; a folder, a relative path or one with `..`, an
+  empty step or a wildcard; a URL whose host isn't certain; any other
+  built-in tool), only *once* and *no* are offered. Where you can only
+  answer *for this session*, the prompt shows each rule as `for this
+  session: allow …`. A rule saved this way never gets past the guard
+  below or `--read-only` (which denies every MCP tool, below).
 - **The host's files stay protected:** Telchar's own hook, which Claude
   Code runs before any rule and in every mode, denies a call that would
   change [the host's files](#the-hosts-files): file tools by their path,
@@ -494,7 +524,9 @@ them, such as its MCP servers).
 - **`--read-only`:** Claude Code runs in its own plan mode with only its
   reading tools (Read, Grep, Glob, WebFetch, WebSearch, TodoWrite), and
   none of Telchar's tools are offered beside them
-  ([D97](../DECISIONLOG.md#d97)).
+  ([D97](../DECISIONLOG.md#d97)). Every MCP tool is denied too, with a
+  `mcp__*` deny rule Telchar passes in `--settings`, so no allow rule in
+  your Claude settings lets one act ([D108](decisions/d108.md)).
 - **Untrusted folders:** Claude Code ignores a project's allow rules in a
   folder you never trusted in Claude Code, so more requests come to
   Telchar there. Telchar doesn't mark folders trusted for you.

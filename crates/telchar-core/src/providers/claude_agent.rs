@@ -309,8 +309,8 @@ pub fn kept_with_own_tools(name: &str) -> bool {
 
 /// Shows Claude Code's prompts as the session's own (D96): permission
 /// requests through the session's asker (the terminal, a phone, or an ask
-/// to a headless request's sender; a phone's or another session's answer
-/// is never "always"), questions through its questioner.
+/// to a headless request's sender; a phone may answer "always" (D108),
+/// another session never), questions through its questioner.
 pub struct SessionRelay {
     pub gate: crate::permission::Gate,
     pub questioner: Option<std::sync::Arc<dyn crate::question::Questioner>>,
@@ -323,9 +323,10 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
     ) -> telchar_ai::claude_agent::relay::Answer {
         use crate::permission::Reply;
         use telchar_ai::claude_agent::relay::Answer;
+        let asks = crate::permission::CLAUDE_CODE_ASKS;
         let title = match &ask.reason {
-            Some(r) => format!("Claude Code asks: {} ({r})", ask.title),
-            None => format!("Claude Code asks: {}", ask.title),
+            Some(r) => format!("{asks}{} ({r})", ask.title),
+            None => format!("{asks}{}", ask.title),
         };
         let req = crate::permission::Request {
             action: ask.tool.clone(),
@@ -334,7 +335,11 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
             title,
             access: None,
         };
-        match self.gate.ask_user(&req) {
+        // A phone may answer this one "always" (D108).
+        let relaying = crate::permission::relaying();
+        let reply = self.gate.ask_user(&req);
+        drop(relaying);
+        match reply {
             Reply::Once => Answer::Once,
             Reply::Session => Answer::Session,
             Reply::Always => Answer::Always,

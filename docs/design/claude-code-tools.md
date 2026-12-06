@@ -86,8 +86,42 @@ the control protocol). Telchar answers that request by showing it:
   - "Always" sends Claude Code's own suggestion (`updatedPermissions`), so
     Claude Code saves the rule in the user's Claude settings where it
     suggested.
-  - **On the phone, never "always":** a phone answers once, session (sent
-    as a `session` rule) or no. This is today's rule for phones, kept.
+  - **When Claude Code suggests nothing to save** (most MCP tools), "always"
+    sends the narrowest rule for the call instead, as `addRules` with
+    `behavior: allow` and `destination: userSettings`, so Claude Code saves
+    it in `~/.claude/settings.json` for every folder ([D108](../decisions/d108.md)).
+    The rule: an MCP tool's bare name, and the bare name of WebSearch,
+    TodoWrite, TodoRead, Agent and Task; the exact command for Bash and
+    PowerShell; `Edit(//abs/path)` for Edit, Write, MultiEdit and
+    NotebookEdit and `Read(//abs/path)` for Read, one file, never a folder;
+    `Read(//abs/folder/**)` for Grep, Glob and LS, never `/`, the home
+    folder or above; `WebFetch(domain:host)` when the `url` crate's WHATWG
+    parse and the URL as written agree on the host. Where none would match
+    only this call (a `*` in a command; a folder, a relative path, `..`,
+    `.`, an empty step or a gitignore wildcard in a path; an uncertain
+    host; any other built-in tool), there is no rule and only once or no
+    are offered. "For this session" sends the same rule with destination
+    `session`.
+  - **The prompt shows every rule, where first,** one line each
+    (`in this project: allow Bash(npm test:*)`, `in every folder: allow
+    mcp__…`). The terminal never sheds these rows; a long rule keeps its
+    start and end around "…"; when they don't fit the window, or Claude
+    suggests more than four, "always" isn't offered (the key is refused
+    too). Where only "for this session" can be answered, each shows as
+    `for this session: allow …`. The lines are the request's `save`, so a
+    phone's `permission` event and a bus ask to a headless agent's sender
+    carry them too (the bus ask also carries the relay's mark, so the
+    sender's dialog uses this layout).
+  - **On the phone, "always" for these prompts only** (D108, 2026-12-05):
+    the `permission` event carries `"always": true`, and the phone's
+    `always` saves the same rule as the terminal's. Telchar's own prompts
+    keep D42's rule (once, session or no on a phone). The relay marks the
+    prompts it asks (a thread-local scope around the ask), so a prompt
+    only titled like Claude Code's can't claim it. A bus ask's sender
+    still answers once, for this session or no (D24).
+  - **Guards still win:** a call Telchar's hook refuses is refused before
+    the dialog, so no rule is ever sent for it, and the hook runs before
+    Claude Code's rules on every later call.
 - **AskUserQuestion** arrives the same way. Telchar shows its questions
   (1–4, with 2–4 options each, multi-select, free text) and answers with
   the input plus `answers`.
@@ -210,6 +244,11 @@ flag that holds on every provider, D96's mode included.
   (`--tools Read,Grep,Glob,WebFetch,WebSearch,TodoWrite`). Telchar's hook
   adds no read-only checks of its own; it still guards only the hosting
   files.
+  - **One exception (D108, 2026-12-05):** `--tools` limits only Claude
+    Code's built-in tools, and its docs don't say that plan mode stops an
+    MCP tool an allow rule covers. So a read-only run's `--settings` also
+    denies `mcp__*`, every MCP tool, which removes them from Claude's
+    context and outranks any allow rule, such as one "always" saved.
 - **`-m` and `--agent` with `--headless`:** both already work; their help
   text says so.
 

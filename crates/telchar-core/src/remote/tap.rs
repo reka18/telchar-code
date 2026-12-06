@@ -374,6 +374,9 @@ enum Open {
     Permission {
         session: String,
         race: Race<Reply>,
+        /// Whether a device may answer "always": only a prompt Claude Code
+        /// asks in the session's own turn (D108).
+        always: bool,
     },
     Question {
         session: String,
@@ -739,11 +742,18 @@ impl HubInner {
             return Err(Refusal::late());
         }
         let won = match (prompts.get(id), answer) {
-            (Some(Open::Permission { session: s, race }), Answer::Permission(r))
-                if s == session =>
-            {
-                if r == Reply::Always {
-                    return Err(Refusal::bad("\"always\" is only given at the terminal"));
+            (
+                Some(Open::Permission {
+                    session: s,
+                    race,
+                    always,
+                }),
+                Answer::Permission(r),
+            ) if s == session => {
+                if r == Reply::Always && !always {
+                    return Err(Refusal::bad(
+                        "\"always\" is only given at the terminal, but for a prompt Claude Code asks (its event says \"always\": true)",
+                    ));
                 }
                 race.settle(r, Answerer::device(&by.name))
             }
@@ -1417,15 +1427,31 @@ impl SlotAsker {
         let id = format!("perm_{}", crate::paths::random_token(16));
         let child = tap.child();
         let race: Race<Reply> = Race::new(tap.controlled());
+        // A phone may answer "always" only to a prompt Claude Code asks in
+        // this session's own turn, with a rule to save (D108); never to
+        // Telchar's own prompts, nor in a turn another session started.
+        let relayed = crate::permission::relayed();
+        let always = relayed && by.is_none() && !req.save.is_empty();
+        // When the phone can only answer "for this session", a Claude Code
+        // prompt's lines say each rule is for this session.
+        let save = if relayed && by.is_some() {
+            telchar_ai::claude_agent::relay::for_session(&req.save)
+        } else {
+            req.save.clone()
+        };
         let open = tap.open(
             &id,
             Open::Permission {
                 session: tap.session().to_string(),
                 race: race.clone(),
+                always,
             },
         );
         let mut ev = json!({"type": "permission", "id": id, "action": req.action,
-            "resources": req.resources, "title": req.title, "save": req.save});
+            "resources": req.resources, "title": req.title, "save": save});
+        if always {
+            ev["always"] = json!(true);
+        }
         if let Some((d, cut)) = tap.diff_for(req) {
             ev["diff"] = json!(d);
             if cut {
@@ -2190,6 +2216,53 @@ mod tests {
             &fresh.mirror().unwrap(),
             &tap.mirror().unwrap()
         ));
+    }
+
+    /// D108: a Claude Code prompt Claude suggested no rule for reaches the
+    /// phone with the rule "always" would save and where, marked as one a
+    /// phone may answer "always"; a "session" answer adds that rule for
+    /// Claude Code's session only.
+    #[test]
+    fn a_relayed_claude_code_prompt_shows_the_phone_its_rule() {
+        use telchar_ai::claude_agent::relay::{self, Relay};
+        let hub = on();
+        let tap = hub.tap_for("ses_1", Info::default(), 0);
+        let slot = TapSlot::default();
+        slot.set(tap.clone());
+        let asker = slot.asker(Arc::new(Fixed(Reply::Session)));
+        tap.turn_start(&Origin::terminal(), Some("x"));
+        let request = json!({"tool_name": "mcp__plugin_tailbus_tailbus__msg_send",
+            "input": {"to": "peer", "text": "done"}, "tool_use_id": "toolu_1"});
+        let r = crate::providers::claude_agent::SessionRelay {
+            gate: crate::permission::Gate::new(vec![], asker),
+            questioner: None,
+        };
+        let answer = r.permission(&relay::ask_of(&request));
+        assert_eq!(answer, relay::Answer::Session);
+        let reply = relay::reply(&request, &answer);
+        assert_eq!(reply["updatedPermissions"][0]["destination"], "session");
+        assert_eq!(
+            reply["updatedPermissions"][0]["rules"][0]["toolName"],
+            "mcp__plugin_tailbus_tailbus__msg_send"
+        );
+        let evs = tap
+            .mirror()
+            .unwrap()
+            .subscribe(Some((hub.epoch(), 0)))
+            .events;
+        let p = evs.iter().find(|e| e["type"] == "permission").unwrap();
+        assert_eq!(
+            p["save"],
+            json!(["in every folder: allow mcp__plugin_tailbus_tailbus__msg_send"])
+        );
+        // Telchar's relay marks it as Claude Code's: a phone may answer
+        // "always" (D108). The same request asked any other way may not.
+        assert_eq!(p["always"], true);
+        assert!(!crate::permission::relayed(), "only while it was asked");
+        assert!(p["title"]
+            .as_str()
+            .unwrap()
+            .starts_with(crate::permission::CLAUDE_CODE_ASKS));
     }
 
     struct Answers;

@@ -414,7 +414,9 @@ impl Runner {
         };
         let failed = matches!(&*ev, Ev::Done { result: Err(_), .. });
         let asks = match &*ev {
-            Ev::Permission(..) | Ev::PermissionBy(..) => Some(Attention::Permission),
+            Ev::Permission(..) | Ev::PermissionBy(..) | Ev::Relayed(..) => {
+                Some(Attention::Permission)
+            }
             Ev::Question(..) => Some(Attention::Question),
             _ => None,
         };

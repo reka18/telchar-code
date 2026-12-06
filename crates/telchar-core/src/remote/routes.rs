@@ -54,6 +54,7 @@ pub const FEATURES: &[&str] = &[
     "session_files",
     "share_upload",
     "artifacts",
+    "claude_always",
 ];
 
 /// The most photos one message may carry.
@@ -470,12 +471,10 @@ fn control_request(method: &str, rest: &[&str], body: &[u8]) -> Result<Option<Dr
                 Some("once") => PermissionReply::Once,
                 Some("session") => PermissionReply::Session,
                 Some("reject") => PermissionReply::Reject(message),
-                Some("always") => {
-                    return Err(bad(
-                        "\"always\" saves a rule, and is only given at the terminal; reply once or session",
-                    ))
-                }
-                _ => return Err(bad("reply must be once, session or reject")),
+                // Only for a prompt Claude Code asks (D108): the session
+                // that holds the prompt refuses it for any other.
+                Some("always") => PermissionReply::Always,
+                _ => return Err(bad("reply must be once, session, always or reject")),
             };
             Drive::Answer(pid.to_string(), Answer::Permission(reply))
         }

@@ -318,6 +318,12 @@ pub enum Modal {
         /// session's did: the dialog says so and offers "allow for this
         /// session" in place of "always".
         by: Option<String>,
+        /// Claude Code asks it, relayed by Telchar (D96): the dialog says
+        /// what its answer saves and where (D108).
+        relayed: bool,
+        /// Whether the dialog, as last drawn, showed every rule "always"
+        /// would save: when it couldn't, "always" isn't offered (D108).
+        fits: std::cell::Cell<bool>,
         /// First row of the request text shown when it is too long to fit
         /// (the view clamps it).
         scroll: std::cell::Cell<usize>,
@@ -1020,6 +1026,7 @@ impl App {
         req: Request,
         reply: tokio::sync::oneshot::Sender<Reply>,
         by: Option<String>,
+        relayed: bool,
     ) {
         self.asks += 1;
         // Prompts come in order with the events, so the asker is
@@ -1063,6 +1070,8 @@ impl App {
             diff,
             from,
             by,
+            relayed,
+            fits: std::cell::Cell::new(!relayed),
             scroll: Default::default(),
         });
     }
@@ -1694,9 +1703,13 @@ impl App {
             }
             Ev::Permission(req, reply) => {
                 let by = self.bus_origin.clone();
-                self.permission(req, reply, by);
+                self.permission(req, reply, by, false);
             }
-            Ev::PermissionBy(req, by, reply) => self.permission(req, reply, Some(by)),
+            Ev::PermissionBy(req, by, reply) => self.permission(req, reply, Some(by), false),
+            Ev::Relayed(req, by, reply) => {
+                let by = by.or_else(|| self.bus_origin.clone());
+                self.permission(req, reply, by, true);
+            }
             Ev::PromptClosed { by } => self.prompt_closed(&by),
             Ev::Question(prompts, reply) => {
                 let form = super::form::Form::questions(&prompts);
@@ -3070,6 +3083,7 @@ impl App {
                 reply,
                 scroll,
                 by,
+                fits,
                 ..
             } => {
                 let bound = if feedback.is_empty() {
@@ -3078,8 +3092,10 @@ impl App {
                     None
                 };
                 let peer = by.is_some();
-                // Nothing to remember: only once or no are offered (D96).
-                let once_only = req.save.is_empty();
+                // Nothing to remember (no rule can be written for the
+                // call), or a Claude Code prompt whose rules the dialog
+                // couldn't show: only once or no are offered (D96, D108).
+                let once_only = req.save.is_empty() || !fits.get();
                 let answer = match (bound, k.code) {
                     (Some("permission.allow.once"), _) => Some(Reply::Once),
                     (Some("permission.allow.always"), _) if once_only => None,
@@ -4039,6 +4055,49 @@ mod tests {
         );
         assert!(rx.try_recv().is_err(), "not answered");
         a.guard_until = None;
+        a.on_key(key(KeyCode::Char('y')));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+    }
+
+    /// D108: a Claude Code prompt answers "always" only once its dialog
+    /// showed every rule; before that, or when they didn't fit, the key
+    /// does nothing.
+    #[test]
+    fn always_on_a_claude_code_prompt_waits_for_its_rules_to_be_shown() {
+        let request = || Request {
+            action: "mcp__a__b".into(),
+            resources: vec!["mcp__a__b".into()],
+            save: vec!["in every folder: allow mcp__a__b".into()],
+            title: "Claude Code asks: mcp__a__b".into(),
+            access: None,
+        };
+        let fits = |a: &App| match &a.modal {
+            Some(Modal::Permission { fits, .. }) => fits.clone(),
+            _ => panic!(),
+        };
+        let mut a = App::new();
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Relayed(request(), None, tx));
+        a.guard_until = None;
+        // Not drawn yet: nothing shown, so no "always".
+        a.on_key(key(KeyCode::Char('a')));
+        assert!(a.modal.is_some() && rx.try_recv().is_err());
+        // Drawn whole.
+        if let Some(Modal::Permission { fits, .. }) = &a.modal {
+            fits.set(true);
+        }
+        assert!(fits(&a).get());
+        a.on_key(key(KeyCode::Char('a')));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Always);
+        // Drawn without room for them: no "always" again.
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Relayed(request(), None, tx));
+        a.guard_until = None;
+        if let Some(Modal::Permission { fits, .. }) = &a.modal {
+            fits.set(false);
+        }
+        a.on_key(key(KeyCode::Char('a')));
+        assert!(a.modal.is_some() && rx.try_recv().is_err());
         a.on_key(key(KeyCode::Char('y')));
         assert_eq!(rx.try_recv().unwrap(), Reply::Once);
     }

@@ -282,8 +282,10 @@ no watch-only grant. In a session that's open somewhere, the phone can:
   answers first, the terminal's dialog closes and says so; keys pressed in
   the 300 ms after a dialog appears or closes are ignored, so a key meant
   for one never answers the next. A phone answers "once", "for this
-  session" or "no", never "always", which saves a rule and stays at the
-  terminal. It can allow reads of secret files that always ask, as you
+  session" or "no", not "always", which saves a rule and stays at the
+  terminal; the exception is a prompt Claude Code asks on its own tools,
+  which a phone may answer "always" too, saving the rule the prompt shows
+  ([D108](decisions/d108.md)). It can allow reads of secret files that always ask, as you
   can. An edit's request shows the phone its diff.
 - **Switch the agent, model and effort.** A change made during a turn
   applies when the turn ends.

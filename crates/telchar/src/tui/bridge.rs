@@ -116,6 +116,10 @@ pub enum Ev {
     /// started the turn, or a headless agent serving this session's
     /// request (D101).
     PermissionBy(Request, String, oneshot::Sender<Reply>),
+    /// A permission prompt Claude Code asks, relayed by Telchar (D96),
+    /// with who's asking when another session is: the dialog says what
+    /// "always" (or "for this session") saves and where (D108).
+    Relayed(Request, Option<String>, oneshot::Sender<Reply>),
     Question(Vec<Prompt>, oneshot::Sender<Answers>),
     /// Leave, confirmed (D93).
     Leave(super::leave::Leave),
@@ -386,8 +390,12 @@ enum Waited<T> {
     Elsewhere(String),
 }
 
-/// The event showing `req`, as asked by `by` when given.
+/// The event showing `req`, as asked by `by` when given: a Claude Code
+/// prompt when Telchar's relay asks it on this thread.
 fn permission_ev(req: &Request, by: Option<&str>, tx: oneshot::Sender<Reply>) -> Ev {
+    if telchar_core::permission::relayed() {
+        return Ev::Relayed(req.clone(), by.map(str::to_string), tx);
+    }
     match by {
         Some(b) => Ev::PermissionBy(req.clone(), b.to_string(), tx),
         None => Ev::Permission(req.clone(), tx),
@@ -398,7 +406,7 @@ impl Asker for ChanPrompter {
     fn ask(&self, req: &Request) -> Reply {
         let (tx, rx) = oneshot::channel();
         if self.stopping.load(Ordering::SeqCst)
-            || self.tx.send(Ev::Permission(req.clone(), tx)).is_err()
+            || self.tx.send(permission_ev(req, None, tx)).is_err()
         {
             return Reply::Reject(None);
         }
