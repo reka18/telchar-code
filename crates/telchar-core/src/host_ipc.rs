@@ -403,9 +403,23 @@ pub fn serve(
     }))
 }
 
+/// Whether [`notify`] posts anything. `TELCHAR_NO_NOTIFY` set to anything
+/// but an empty value turns notifications off. The repo's cargo config sets
+/// it for every process cargo runs, so tests that start a real host never
+/// post to the developer's Notification Center.
+pub fn notifications_on() -> bool {
+    std::env::var_os(NO_NOTIFY).is_none_or(|v| v.is_empty())
+}
+
+/// The variable that turns [`notify`] off.
+pub const NO_NOTIFY: &str = "TELCHAR_NO_NOTIFY";
+
 /// Post a notification on this machine: Notification Center on macOS,
 /// `notify-send` on Linux where it's installed. Best effort.
 pub fn notify(text: &str) {
+    if !notifications_on() {
+        return;
+    }
     let text: String = text.chars().filter(|c| !c.is_control()).collect();
     if cfg!(target_os = "macos") {
         // Passed as an argument, never spliced into the script.

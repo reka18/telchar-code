@@ -455,3 +455,14 @@ fn the_socket_answers_this_user_and_a_missing_host_is_hosting_off() {
         .mode();
     assert_eq!(mode & 0o777, 0o600);
 }
+
+/// Tests never post to the developer's Notification Center: the repo's
+/// cargo config turns notifications off for every process cargo runs.
+#[test]
+fn notifications_are_off_under_cargo() {
+    assert!(
+        !super::notifications_on(),
+        "set {} in .cargo/config.toml",
+        super::NO_NOTIFY
+    );
+}
