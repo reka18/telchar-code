@@ -146,6 +146,9 @@ impl Env {
             // session.
             ("TELCHAR_BUS_DIR".into(), p(&self.root.join("bus"))),
             ("TELCHAR_BUS_IDLE_MS".into(), "1500".into()),
+            // Never a notification in the developer's Notification Center
+            // (a phone-started session in a real host posts one).
+            ("TELCHAR_NO_NOTIFY".into(), "1".into()),
             // And its own remote-access gateway folder, never the user's.
             ("TELCHAR_REMOTE_DIR".into(), p(&self.root.join("rm"))),
             // No notice about another Telchar on the machine's PATH (D85);
