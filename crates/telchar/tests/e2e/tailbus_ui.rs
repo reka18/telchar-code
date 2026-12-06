@@ -120,17 +120,24 @@ async fn a_request_cancelled_by_its_sender_stops_its_turn_unanswered() {
         .to_string(),
     )
     .unwrap();
+    let Some(mut ui) = start(&e, &b) else { return };
+    // The request's turn waits on the permission prompt when the cancel comes.
+    ui.wait_for("Permission required").await;
+    // Only now is the cancel there to hand out: the fake hands it out on the
+    // first wait two seconds after the request, and on a loaded machine the
+    // turn could take longer than that to ask (#200). Written whole, then
+    // renamed, so the fake never reads half of it.
+    let later = e.root.join("later.json");
+    let part = e.root.join("later.json.part");
     std::fs::write(
-        e.root.join("later.json"),
+        &part,
         json!([{"id": "01CAN", "kind": "cancel", "from": "helper@m", "to": "me@m", "body": "",
                 "reply_to": "01REQ", "expects_reply": false, "created_at": 2, "owner": null,
                 "ext": {"cancel": "01REQ"}}])
         .to_string(),
     )
     .unwrap();
-    let Some(mut ui) = start(&e, &b) else { return };
-    // The request's turn waits on the permission prompt when the cancel comes.
-    ui.wait_for("Permission required").await;
+    std::fs::rename(&part, &later).unwrap();
     // Then the turn stops (its notice goes with the reload that follows).
     ui.wait_for("stopped").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
