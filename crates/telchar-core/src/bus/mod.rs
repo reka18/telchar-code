@@ -144,6 +144,16 @@ pub fn idle() -> std::time::Duration {
     std::time::Duration::from_millis(ms)
 }
 
+/// The progress note a headless agent sends while its request waits for
+/// Claude Code's background agents (D109): `waiting for 2 background
+/// agents`.
+pub fn waiting_note(agents: usize) -> String {
+    format!(
+        "waiting for {agents} background agent{}",
+        if agents == 1 { "" } else { "s" }
+    )
+}
+
 /// The text a session's model gets for a message from another session:
 /// framed as data, with who sent it and how to answer.
 pub fn framed(m: &Message) -> String {

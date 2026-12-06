@@ -16,6 +16,7 @@ use super::probe::{version_error, Probe};
 use super::process::{Guard, Handler, Process, Spawn};
 use super::query::Launch;
 use super::relay::By;
+use super::report::{self, Report};
 use super::tasks::{self, Table, Task};
 use super::tools;
 use crate::ToolSpec;
@@ -51,7 +52,19 @@ pub(crate) struct Board {
     calls: Mutex<HashMap<String, bool>>,
     /// Woken when a call is read.
     seen: Notify,
+    /// Bumped with [`Board::changed`]: the registry's signal for the
+    /// session the process serves, which outlives the process (D109).
+    link: Mutex<Option<Arc<watch::Sender<u64>>>>,
+    /// Since when a background task's report waits for the turn Claude
+    /// Code starts with it (none while Telchar's turn runs, which takes
+    /// it): the turn is expected for [`REPORT_GRACE`] (D109).
+    expecting: Mutex<Option<std::time::Instant>>,
 }
+
+/// How long after a background task's end, with no turn running, the turn
+/// Claude Code starts with its report is waited for: a front end that sees
+/// the last agent end keeps watching that long, so it shows the turn.
+pub const REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The most calls [`Board`] remembers before it starts over.
 const MAX_CALLS: usize = 4096;
@@ -65,6 +78,8 @@ impl Default for Board {
             changed: watch::channel(0).0,
             calls: Mutex::default(),
             seen: Notify::new(),
+            link: Mutex::default(),
+            expecting: Mutex::default(),
         }
     }
 }
@@ -72,6 +87,44 @@ impl Default for Board {
 impl Board {
     fn bump(&self) {
         self.changed.send_modify(|g| *g = g.wrapping_add(1));
+        if let Some(l) = self.link.lock().unwrap().as_ref() {
+            l.send_modify(|g| *g = g.wrapping_add(1));
+        }
+    }
+
+    /// Bump `to` too at each change from now on (the session's signal).
+    pub fn link(&self, to: Arc<watch::Sender<u64>>) {
+        *self.link.lock().unwrap() = Some(to);
+        self.bump();
+    }
+
+    /// A turn Claude Code started by itself runs now.
+    pub fn own_running(&self) -> bool {
+        self.own_turn.load(Ordering::SeqCst)
+    }
+
+    /// Something may yet start a turn by itself: a running background task
+    /// of any kind (its end is reported to the model), or a turn Claude
+    /// Code started by itself running now.
+    pub fn wakeful(&self) -> bool {
+        self.own_turn.load(Ordering::SeqCst)
+            || self.expecting_report()
+            || self
+                .tasks
+                .lock()
+                .unwrap()
+                .all()
+                .iter()
+                .any(|t| t.running && t.background && t.parent.is_none())
+    }
+
+    /// A background task's report waits, within [`REPORT_GRACE`], for the
+    /// turn Claude Code starts with it.
+    pub fn expecting_report(&self) -> bool {
+        self.expecting
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < REPORT_GRACE)
     }
 
     /// The running background agents and workflows, oldest first.
@@ -260,16 +313,51 @@ pub(crate) struct Router {
     pub own: bool,
     /// Claude-started turns that ended.
     pub own_turns: u64,
-    /// The running Claude-started turn's messages, for when its result
-    /// turns out to answer Telchar's turn ([`Dest::Fold`]); bounded.
-    held: Vec<Value>,
-    /// [`Router::held`] passed its bound: a fold then hands over only the
-    /// result.
-    overflowed: bool,
 }
 
-/// The most messages of a Claude-started turn [`Router`] holds.
+/// The most messages of a Claude-started turn kept with their stream
+/// events; past it only whole messages are kept (see [`OwnTurn::push`]).
 const MAX_HELD: usize = 10_000;
+
+/// The most Claude-started turns a process keeps for showing; past it the
+/// oldest go.
+pub(crate) const MAX_OWN_TURNS: usize = 16;
+
+/// A turn Claude Code started by itself (D109), kept until Telchar shows
+/// it as a resumed turn ([`Session::adopt`]), or until its result turns
+/// out to answer Telchar's turn ([`Dest::Fold`]).
+#[derive(Debug, Default)]
+pub(crate) struct OwnTurn {
+    pub messages: VecDeque<Value>,
+    pub finished: bool,
+    /// The background tasks' reports it took (see [`Report`]).
+    pub reports: Vec<Report>,
+    /// Past [`MAX_HELD`] messages its stream events were let go: the whole
+    /// messages say the same.
+    trimmed: bool,
+    /// The Claude session it belongs to.
+    pub claude_session_id: String,
+}
+
+impl OwnTurn {
+    /// Keep one of its messages, bounded: past [`MAX_HELD`] its stream
+    /// events go (a reader then shows the whole messages), and past twice
+    /// that only its result is kept.
+    fn push(&mut self, m: Value) {
+        let stream = m["type"] == "stream_event";
+        if self.messages.len() >= MAX_HELD && !self.trimmed {
+            self.messages.retain(|m| m["type"] != "stream_event");
+            self.trimmed = true;
+        }
+        if self.trimmed && stream {
+            return;
+        }
+        if self.messages.len() >= 2 * MAX_HELD && m["type"] != "result" {
+            return;
+        }
+        self.messages.push_back(m);
+    }
+}
 
 /// The view of Telchar's turn [`Router::route`] needs.
 #[derive(Debug, Clone, Default)]
@@ -363,30 +451,6 @@ impl Router {
         Dest::Turn
     }
 
-    /// Hold a message of the running Claude-started turn, or let the held
-    /// ones go once none runs.
-    fn hold(&mut self, m: &Value) {
-        if !self.own {
-            self.held.clear();
-            self.overflowed = false;
-        } else if self.held.len() < MAX_HELD {
-            self.held.push(m.clone());
-        } else {
-            self.overflowed = true;
-        }
-    }
-
-    /// The held messages, for a fold; none past the bound.
-    fn take_held(&mut self) -> Vec<Value> {
-        let held = std::mem::take(&mut self.held);
-        let over = std::mem::replace(&mut self.overflowed, false);
-        if over {
-            Vec::new()
-        } else {
-            held
-        }
-    }
-
     fn foreign(&mut self, is_result: bool) -> Dest {
         if is_result {
             self.own_turns += 1;
@@ -406,6 +470,18 @@ impl Router {
 struct State {
     turn: Option<Turn>,
     router: Router,
+    /// The Claude session this process runs.
+    claude_id: String,
+    /// Claude-started turns not shown yet, oldest first (D109).
+    own: VecDeque<OwnTurn>,
+    /// The running Claude-started turn is shown: its messages go to
+    /// [`State::turn`].
+    adopted_running: bool,
+    /// Background tasks' reports no turn took yet.
+    pending_reports: Vec<Report>,
+    /// The reports Telchar's last turn took (a notification Claude Code
+    /// folded into it), until the registry takes them.
+    carried: Vec<Report>,
     ended: bool,
     failure: Option<String>,
     initialized: bool,
@@ -418,6 +494,30 @@ struct State {
 impl State {
     fn turn_open(&self) -> bool {
         self.turn.as_ref().is_some_and(|t| !t.finished)
+    }
+
+    /// See [`Session::adoptable`].
+    fn adoptable(&self) -> Option<Vec<Report>> {
+        if self.turn_open() || self.adopted_running {
+            return None;
+        }
+        self.own.front().map(|t| t.reports.clone())
+    }
+
+    /// See [`Session::adopt`].
+    fn adopt(&mut self) -> Option<Vec<Report>> {
+        if self.turn_open() || self.adopted_running {
+            return None;
+        }
+        let t = self.own.pop_front()?;
+        self.adopted_running = !t.finished && !self.ended;
+        self.turn = Some(Turn {
+            messages: t.messages,
+            finished: t.finished || self.ended,
+            uuid: None,
+            bound: true,
+        });
+        Some(t.reports)
     }
 }
 
@@ -440,6 +540,39 @@ pub(crate) struct Session {
     board: Arc<Board>,
 }
 
+/// The report Claude Code gives its model for `m`, when `m` is the end of
+/// a background task the main conversation started (a nested agent's goes
+/// to the agent that started it, a foreground one's is its call's result).
+fn report_of(m: &Value, table: &Table) -> Option<Report> {
+    if m["type"] != "system" || m["subtype"] != "task_notification" {
+        return None;
+    }
+    if m["summary_ends_in_waiting_note"] == true || m["waiting_on_agents"] == true {
+        return None;
+    }
+    let task = table.get(m["task_id"].as_str()?)?;
+    if !task.background || task.parent.is_some() {
+        return None;
+    }
+    Some(Report::from_event(m, &task.description, &task.kind))
+}
+
+/// The running (unfinished) Claude-started turn, taken off the queue.
+fn pop_running(q: &mut VecDeque<OwnTurn>) -> Option<OwnTurn> {
+    if q.back().is_some_and(|t| !t.finished) {
+        q.pop_back()
+    } else {
+        None
+    }
+}
+
+fn bounded_push(v: &mut Vec<Report>, r: Report) {
+    if v.len() >= report::MAX_REPORTS {
+        v.remove(0);
+    }
+    v.push(r);
+}
+
 /// Take one message into the state: the task table, then the turn it
 /// belongs to.
 fn take(s: &mut State, board: &Board, m: Value) {
@@ -447,7 +580,14 @@ fn take(s: &mut State, board: &Board, m: Value) {
     if kind == "assistant" || kind == "result" {
         s.persisted = true;
     }
-    let mut changed = board.tasks.lock().unwrap().apply(&m).is_some();
+    let mut changed = {
+        let mut table = board.tasks.lock().unwrap();
+        let change = table.apply(&m).is_some();
+        if let Some(r) = report_of(&m, &table) {
+            bounded_push(&mut s.pending_reports, r);
+        }
+        change
+    };
     let open_turn = s.turn.as_mut().filter(|t| !t.finished);
     let mut view = open_turn.as_ref().map(|t| Open {
         uuid: t.uuid.clone(),
@@ -460,12 +600,58 @@ fn take(s: &mut State, board: &Board, m: Value) {
         Dest::Own => board.note_calls(&m, false),
         Dest::Drop => {}
     }
+    // A Claude-started turn begins: it takes the reports waiting (D109).
+    if dest == Dest::Own && !was_own {
+        s.adopted_running = false;
+        let reports = std::mem::take(&mut s.pending_reports);
+        if s.own.len() >= MAX_OWN_TURNS {
+            s.own.pop_front();
+        }
+        s.own.push_back(OwnTurn {
+            reports,
+            claude_session_id: s.claude_id.clone(),
+            ..OwnTurn::default()
+        });
+        changed = true;
+    }
+    let own_result = kind == "result" && top(&m);
     match dest {
-        Dest::Own => s.router.hold(&m),
+        Dest::Own if s.adopted_running => {
+            // Shown as it runs: Telchar's reader reads it.
+            if let Some(t) = s.turn.as_mut() {
+                t.messages.push_back(m.clone());
+                if own_result {
+                    t.finished = true;
+                }
+            }
+            if own_result {
+                s.adopted_running = false;
+            }
+        }
+        Dest::Own => {
+            if let Some(t) = s.own.back_mut() {
+                t.push(m.clone());
+                if own_result {
+                    t.finished = true;
+                    changed = true;
+                }
+            }
+        }
+        // It took Telchar's message in: the whole turn is Telchar's reply,
+        // and its reports Telchar's turn's.
         Dest::Fold => {
-            let held = s.router.take_held();
-            if let Some(t) = s.turn.as_mut().filter(|t| !t.finished) {
-                t.messages.extend(held);
+            if let Some(t) = pop_running(&mut s.own) {
+                s.carried.extend(t.reports);
+                if let Some(turn) = s.turn.as_mut().filter(|t| !t.finished) {
+                    turn.messages.extend(t.messages);
+                }
+            }
+        }
+        // A frame naming Telchar's message ended it: Telchar's turn from
+        // here, with its reports.
+        Dest::Turn if was_own && !s.router.own => {
+            if let Some(t) = pop_running(&mut s.own) {
+                s.carried.extend(t.reports);
             }
         }
         _ => {}
@@ -477,6 +663,13 @@ fn take(s: &mut State, board: &Board, m: Value) {
             t.messages.push_back(m);
             if kind == "result" {
                 t.finished = true;
+                // What ended before it is told in it (D109).
+                let pending = std::mem::take(&mut s.pending_reports);
+                s.carried.extend(pending);
+                if s.carried.len() > report::MAX_REPORTS {
+                    let excess = s.carried.len() - report::MAX_REPORTS;
+                    s.carried.drain(..excess);
+                }
             }
         }
     }
@@ -487,6 +680,15 @@ fn take(s: &mut State, board: &Board, m: Value) {
     let open = s.turn_open();
     if board.turn_open.swap(open, Ordering::SeqCst) != open {
         changed = true;
+    }
+    {
+        let mut e = board.expecting.lock().unwrap();
+        let expecting = !s.pending_reports.is_empty() && !open && !s.router.own;
+        match (expecting, e.is_some()) {
+            (true, false) => *e = Some(std::time::Instant::now()),
+            (false, true) => *e = None,
+            _ => {}
+        }
     }
     if changed {
         board.bump();
@@ -515,7 +717,10 @@ impl Session {
             handler,
             guard,
         )?);
-        let state = Arc::new(Mutex::new(State::default()));
+        let state = Arc::new(Mutex::new(State {
+            claude_id: id.clone(),
+            ..State::default()
+        }));
         let wake = Arc::new(Notify::new());
         let (ready_tx, ready) = watch::channel(None);
         {
@@ -560,6 +765,7 @@ impl Session {
                 }
                 // Nothing the process ran outlives it.
                 s.router.own = false;
+                s.adopted_running = false;
                 board.tasks.lock().unwrap().end_all("stopped");
                 board.own_turn.store(false, Ordering::SeqCst);
                 board.turn_open.store(false, Ordering::SeqCst);
@@ -588,6 +794,41 @@ impl Session {
     /// ended.
     pub fn busy(&self) -> bool {
         !self.ended() && self.board.busy()
+    }
+
+    /// The reports of the turn Claude Code started by itself that is next
+    /// to be shown (D109), when one waits and no turn of Telchar's (or one
+    /// being shown) runs.
+    pub fn adoptable(&self) -> Option<Vec<Report>> {
+        self.state.lock().unwrap().adoptable()
+    }
+
+    /// Show the next turn Claude Code started by itself: [`Session::read_step`]
+    /// then reads it, from its first message, as Telchar's own (the rest as
+    /// it comes, when it still runs). Its reports, or `None` when none
+    /// waits or a turn runs.
+    pub fn adopt(&self) -> Option<Vec<Report>> {
+        let mut s = self.state.lock().unwrap();
+        let reports = s.adopt()?;
+        let open = s.turn_open();
+        drop(s);
+        self.board.turn_open.store(open, Ordering::SeqCst);
+        self.board.bump();
+        self.wake.notify_waiters();
+        Some(reports)
+    }
+
+    /// The finished turns Claude Code started by itself not shown yet, for
+    /// keeping past this process (it is being stopped).
+    pub fn take_own_turns(&self) -> Vec<OwnTurn> {
+        let mut s = self.state.lock().unwrap();
+        let all: Vec<OwnTurn> = s.own.drain(..).collect();
+        all.into_iter().filter(|t| t.finished).collect()
+    }
+
+    /// The reports Telchar's last turn took, once.
+    pub fn take_carried(&self) -> Vec<Report> {
+        std::mem::take(&mut self.state.lock().unwrap().carried)
     }
 
     /// How many turns Claude Code started by itself have ended.

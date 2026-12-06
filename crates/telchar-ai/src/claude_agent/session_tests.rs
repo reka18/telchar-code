@@ -491,3 +491,278 @@ fn random_interleavings_never_misfile_a_claude_started_turn() {
         assert!(!r.own);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Stage 2: the turn Claude Code starts by itself, shown, and the reports
+
+fn started(id: &str, background: bool, parent: Option<&str>) -> Value {
+    let mut m = json!({"type": "system", "subtype": "task_started", "task_id": id,
+        "task_type": "local_agent", "is_backgrounded": background,
+        "description": format!("Agent {id}"), "tool_use_id": format!("toolu_{id}")});
+    if let Some(p) = parent {
+        m["parent_task_id"] = json!(p);
+    }
+    m
+}
+
+fn notified(id: &str) -> Value {
+    json!({"type": "system", "subtype": "task_notification", "task_id": id,
+        "status": "completed", "summary": format!("{id} done")})
+}
+
+fn ids(r: &[Report]) -> Vec<String> {
+    r.iter().map(|r| r.task_id.clone()).collect()
+}
+
+fn feed(s: &mut State, board: &Board, ms: impl IntoIterator<Item = Value>) {
+    for m in ms {
+        take(s, board, m);
+    }
+}
+
+/// A background agent's end the main conversation started is a report for
+/// the next turn; a waiting note, a nested agent's end and a foreground
+/// agent's are not. A Claude-started turn takes the waiting reports; one
+/// arriving while Telchar's turn runs is that turn's, at its result.
+#[test]
+fn reports_go_to_the_turn_that_takes_them() {
+    let board = Board::default();
+    let mut s = State::default();
+    feed(
+        &mut s,
+        &board,
+        [
+            started("a", true, None),
+            started("n", true, Some("a")),
+            started("f", false, None),
+            started("b", true, None),
+        ],
+    );
+    let mut waiting = notified("a");
+    waiting["summary_ends_in_waiting_note"] = json!(true);
+    feed(&mut s, &board, [waiting, notified("n"), notified("f")]);
+    assert!(s.pending_reports.is_empty(), "{:?}", s.pending_reports);
+    feed(&mut s, &board, [notified("a")]);
+    assert_eq!(ids(&s.pending_reports), ["a"]);
+    assert_eq!(s.pending_reports[0].description, "Agent a");
+    // Claude Code starts its own turn: it takes the report.
+    feed(&mut s, &board, own_turn());
+    assert!(s.pending_reports.is_empty());
+    assert_eq!(s.own.len(), 1);
+    assert!(s.own[0].finished);
+    assert_eq!(ids(&s.own[0].reports), ["a"]);
+    assert_eq!(s.adoptable().map(|r| ids(&r)), Some(vec!["a".to_string()]));
+    // Telchar's turn: b ends while it runs, and is its report at its result.
+    s.turn = Some(Turn {
+        uuid: Some("u1".into()),
+        ..Turn::default()
+    });
+    assert_eq!(s.adoptable(), None, "not while Telchar's turn runs");
+    assert_eq!(s.adopt(), None);
+    feed(&mut s, &board, [start(Some("u1")), notified("b")]);
+    assert!(s.carried.is_empty(), "only at the result");
+    feed(&mut s, &board, [result(Some("u1"))]);
+    assert_eq!(ids(&s.carried), ["b"]);
+    assert_eq!(s.own.len(), 1, "the earlier own turn still waits");
+}
+
+/// A Claude-started turn folding Telchar's message hands its reports to
+/// Telchar's turn, and leaves the queue.
+#[test]
+fn a_folded_turns_reports_are_telchars() {
+    let board = Board::default();
+    let mut s = State::default();
+    // A Claude Code that stamps (an earlier turn said so).
+    feed(&mut s, &board, [start(Some("u0")), result(Some("u0"))]);
+    s.own.clear();
+    feed(&mut s, &board, [started("a", true, None), notified("a")]);
+    s.turn = Some(Turn {
+        uuid: Some("u1".into()),
+        ..Turn::default()
+    });
+    feed(&mut s, &board, [start(None), assistant(None)]);
+    assert_eq!(s.own.len(), 1);
+    let mut end = result(Some("u1"));
+    end["user_message_uuids"] = json!(["u1"]);
+    feed(&mut s, &board, [end]);
+    assert!(s.own.is_empty(), "folded, so never shown apart");
+    assert_eq!(ids(&s.carried), ["a"]);
+    assert!(s.turn.as_ref().unwrap().finished);
+}
+
+/// Showing a finished turn reads all of it; showing a running one reads
+/// what came and then the rest as it comes. While shown, Telchar's turn
+/// isn't the one running: Telchar's tools are refused and its prompts are
+/// Claude Code's own turn's.
+#[test]
+fn an_adopted_turn_is_read_from_its_first_message_to_its_result() {
+    let board = Board::default();
+    let mut s = State::default();
+    feed(&mut s, &board, own_turn());
+    let reports = s.adopt().unwrap();
+    assert!(reports.is_empty());
+    let t = s.turn.as_ref().unwrap();
+    assert!(t.finished && t.bound && t.uuid.is_none());
+    assert_eq!(t.messages.len(), 4, "{:?}", t.messages);
+    assert_eq!(t.messages.back().unwrap()["type"], "result");
+    assert!(s.own.is_empty());
+    assert_eq!(s.adopt(), None);
+
+    // A running one.
+    let board = Board::default();
+    let mut s = State::default();
+    feed(&mut s, &board, [started("a", true, None), notified("a")]);
+    feed(&mut s, &board, [start(None), delta()]);
+    assert_eq!(ids(&s.adopt().unwrap()), ["a"]);
+    board.turn_open.store(s.turn_open(), Ordering::SeqCst);
+    assert!(s.adopted_running);
+    assert_eq!(board.by(None), By::Own);
+    assert!(!board.turn_bound());
+    let call = json!({"type": "assistant", "parent_tool_use_id": null,
+        "message": {"content": [{"type": "tool_use", "id": "toolu_x", "name": "mcp__telchar__bus_send"}]}});
+    feed(&mut s, &board, [call]);
+    assert_eq!(board.call("toolu_x"), Some(false), "not Telchar's turn");
+    assert_eq!(s.turn.as_ref().unwrap().messages.len(), 3);
+    feed(&mut s, &board, [subagent(), result(None)]);
+    let t = s.turn.as_ref().unwrap();
+    assert!(t.finished);
+    assert_eq!(t.messages.back().unwrap()["type"], "result");
+    assert!(!s.adopted_running);
+    assert!(s.own.is_empty(), "nothing queued for it");
+    assert!(!board.busy());
+}
+
+/// A huge Claude-started turn stays bounded: past the bound its stream
+/// events go (its whole messages say the same), and its result is kept.
+#[test]
+fn a_huge_claude_started_turn_stays_bounded() {
+    let board = Board::default();
+    let mut s = State::default();
+    feed(&mut s, &board, [start(None)]);
+    for _ in 0..(MAX_HELD + 50) {
+        take(&mut s, &board, delta());
+    }
+    for _ in 0..(2 * MAX_HELD + 50) {
+        take(&mut s, &board, assistant(None));
+    }
+    take(&mut s, &board, result(None));
+    let t = &s.own[0];
+    assert!(t.finished);
+    assert!(t.messages.len() <= 2 * MAX_HELD + 1, "{}", t.messages.len());
+    assert!(t.messages.iter().all(|m| m["type"] != "stream_event"));
+    assert_eq!(t.messages.back().unwrap()["type"], "result");
+}
+
+/// Bounded property: background agents end, Claude Code starts turns of
+/// its own and Telchar runs turns, at random, and the front end shows
+/// Claude-started turns whenever it can. Then every report is in exactly
+/// one place (waiting, a queued turn's, Telchar's turn's or shown), in the
+/// order the agents ended; the queue never passes its bound; and a shown
+/// turn is exactly that turn's messages up to its result.
+#[test]
+fn random_runs_never_lose_or_repeat_a_report() {
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _round in 0..300 {
+        let board = Board::default();
+        let mut s = State::default();
+        let mut ended: Vec<String> = Vec::new();
+        let mut shown: Vec<String> = Vec::new();
+        let mut telchar: Vec<String> = Vec::new();
+        let mut dropped = 0usize;
+        let mut agent = 0usize;
+        let mut turn = 0usize;
+        for _step in 0..(5 + next() % 25) {
+            match next() % 5 {
+                // An agent starts and ends.
+                0 | 1 => {
+                    let id = format!("a{agent}");
+                    agent += 1;
+                    feed(&mut s, &board, [started(&id, true, None), notified(&id)]);
+                    ended.push(id);
+                }
+                // Claude Code runs a turn by itself.
+                2 => {
+                    if s.own.len() == MAX_OWN_TURNS {
+                        dropped += s.own[0].reports.len();
+                    }
+                    feed(&mut s, &board, own_turn());
+                }
+                // Telchar runs a turn.
+                3 => {
+                    let u = format!("u{turn}");
+                    turn += 1;
+                    s.turn = Some(Turn {
+                        uuid: Some(u.clone()),
+                        ..Turn::default()
+                    });
+                    feed(&mut s, &board, telchar_turn(&u));
+                    assert!(s.turn.as_ref().unwrap().finished);
+                    telchar.extend(ids(&std::mem::take(&mut s.carried)));
+                }
+                // The front end shows what waits.
+                _ => {
+                    while let Some(r) = s.adopt() {
+                        let t = s.turn.as_ref().unwrap();
+                        assert!(t.finished);
+                        assert_eq!(t.messages.len(), 4);
+                        assert_eq!(t.messages.back().unwrap()["type"], "result");
+                        shown.extend(ids(&r));
+                    }
+                }
+            }
+            assert!(s.own.len() <= MAX_OWN_TURNS);
+        }
+        let queued: Vec<String> = s.own.iter().flat_map(|t| ids(&t.reports)).collect();
+        let waiting = ids(&s.pending_reports);
+        let mut all: Vec<String> = shown
+            .iter()
+            .chain(&telchar)
+            .chain(&queued)
+            .chain(&waiting)
+            .cloned()
+            .collect();
+        assert_eq!(all.len() + dropped, ended.len(), "lost or repeated");
+        let unique: std::collections::HashSet<&String> = all.iter().collect();
+        assert_eq!(unique.len(), all.len(), "repeated: {all:?}");
+        all.sort();
+        for id in &all {
+            assert!(ended.contains(id));
+        }
+        // Waiting reports are the latest ends, in order.
+        assert!(ended.ends_with(&waiting), "{ended:?} {waiting:?}");
+    }
+}
+
+/// A report waiting with no turn running makes the turn it starts
+/// expected (a front end keeps watching); the turn taking it, or Telchar's
+/// turn carrying it, ends the wait.
+#[test]
+fn a_waiting_report_keeps_the_front_end_watching() {
+    let board = Board::default();
+    let mut s = State::default();
+    feed(&mut s, &board, [started("a", true, None)]);
+    assert!(board.wakeful() && !board.expecting_report());
+    feed(&mut s, &board, [notified("a")]);
+    assert!(board.expecting_report());
+    assert!(board.wakeful(), "the agent ended, its turn is expected");
+    feed(&mut s, &board, [start(None)]);
+    assert!(!board.expecting_report(), "taken by the turn");
+    feed(&mut s, &board, [result(None)]);
+    assert!(!board.wakeful());
+    // Telchar's turn running takes it instead.
+    feed(&mut s, &board, [started("b", true, None)]);
+    s.turn = Some(Turn {
+        uuid: Some("u1".into()),
+        ..Turn::default()
+    });
+    feed(&mut s, &board, [start(Some("u1")), notified("b")]);
+    assert!(!board.expecting_report());
+    feed(&mut s, &board, [result(Some("u1"))]);
+    assert!(!board.expecting_report() && !board.wakeful());
+}

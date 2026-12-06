@@ -497,8 +497,9 @@ them, such as its MCP servers).
   | In the terminal UI (any tab, or a [background session](background-sessions.md)) | The usual dialog waits for you; a phone with control may answer too, and its prompt is refused after `remote.prompt_timeout` |
   | In `telchar serve` | A client following the session, within the usual 30 seconds |
   | In an editor (ACP) | The editor, as `session/request_permission`; refused when it can't take it |
-  | In `telchar run` | As its turn's prompts: on the terminal, or `--auto` |
-  | A headless agent's, or anywhere else | Nobody: refused |
+  | In `telchar run` | As its turn's prompts: on the terminal, or `--auto`; `run` waits for its agents |
+  | A headless agent's | As the request's prompts, to its sender: the request stays open until its agents end |
+  | Anywhere else | Nobody: refused |
 
   With nobody to answer, the prompt is refused saying "Nobody can
   approve this now" and what to do instead, without interrupting, so the

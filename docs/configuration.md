@@ -1524,10 +1524,20 @@ With Claude Code's own tools (`"tools": "claude"`, the default):
   up between turns, headed with the agent (`Background agent "Review the
   parser" asks: …`; see [permissions](permissions.md#claude-codes-own-tools)).
   Refusing one never interrupts it: the agent is told no and carries on.
-  For now the turn Claude Code starts by itself with an agent's report
-  isn't shown: a prompt you send meanwhile waits for it to end (Esc calls
-  that prompt off unsent), and it is never taken for the reply to yours,
-  unless that turn took your prompt in, when its whole reply is yours.
+  When an agent ends, Claude Code answers its report in a turn of its
+  own; Telchar shows that turn live as a resumed turn, headed
+  `background agent "Review the parser" finished`, wherever the session
+  is open (the terminal UI, `serve`, an editor, the phone), or the next
+  time it's opened, and records the report (Claude Code's own copy, from
+  its transcript) in the session's history just before the turn's reply,
+  so the next request continues Claude Code's session. **Esc** interrupts
+  that turn and spares the other agents. A prompt you send while it waits
+  shows it first; one Claude Code takes in with the report has the report
+  recorded after its reply. That turn is never taken for the reply to
+  yours, and Telchar's own tools are refused in it. `telchar run` and a
+  headless agent's request wait for the agents with the request open
+  (`waiting for 1 background agent: "…"`), so their prompts reach you or
+  the sender, and end with the turn the last report starts.
   Only background agents and workflows count, not Claude Code's
   background shells or monitors. Closing the session (its tab, `telchar
   run` ending, an editor or `serve` letting it go) stops its agents with

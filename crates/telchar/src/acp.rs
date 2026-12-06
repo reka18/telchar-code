@@ -3011,7 +3011,9 @@ impl Agent {
     /// resume it as a turn of its own, streamed as `session/update`s with
     /// no request to answer (OpenCode wakes an idle session with each
     /// finished command's notice); if one still runs, wait for it and come
-    /// back here.
+    /// back here. On Claude Code's own tools a turn Claude Code started by
+    /// itself (a background agent's report) is streamed the same way, and
+    /// its background tasks are waited for (D109).
     fn wake(self: Arc<Self>, slot: Arc<Slot>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
             let mut g = slot.session.lock().await;
@@ -3025,7 +3027,10 @@ impl Agent {
                 .lock()
                 .unwrap()
                 .filter(|t| *t > tokio::time::Instant::now());
-            if let (true, Some(until)) = (s.background_finished() > held, backoff) {
+            // A turn Claude Code started by itself resumes it too, held or
+            // not (D109).
+            let due = s.background_finished() > held || s.claude_turn_waiting();
+            if let (true, Some(until)) = (due, backoff) {
                 // The last resumed turn failed: try again later.
                 let slot2 = slot.clone();
                 let waiter = tokio::spawn(async move {
@@ -3036,12 +3041,12 @@ impl Agent {
                 if let Some(old) = slot.waiter.lock().unwrap().replace(waiter) {
                     old.abort();
                 }
-            } else if s.background_finished() > held {
+            } else if due {
                 let s = g.take().unwrap();
                 *slot.running.lock().unwrap() = Some(Running::Resumed);
                 let task = tokio::spawn(self.clone().resumed(slot.clone(), s));
                 *slot.task.lock().unwrap() = Some(task);
-            } else if s.background_running() > 0 {
+            } else if s.background_running() > 0 || s.claude_wakeful() {
                 let (reaper, slot2) = (s.reaper(), slot.clone());
                 let waiter = tokio::spawn(async move {
                     reaper.wait_more(held).await;

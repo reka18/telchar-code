@@ -338,10 +338,29 @@ pub struct Jobs {
     _owner: Arc<Owner>,
 }
 
+/// How often a wait on Claude Code's background tasks looks again with
+/// no change: what it waits for can lapse by itself (D109's grace for the
+/// turn a report starts).
+const CLAUDE_RECHECK: Duration = Duration::from_secs(5);
+
+/// What a front end waiting on an idle session's commands also wakes for
+/// (D109): Claude Code starting a turn by itself, with a background agent's
+/// report, which the front end shows as a resumed turn.
+pub trait ClaudeWatch: Send + Sync {
+    /// A signal bumped whenever what Claude Code runs changes.
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<u64>;
+    /// Such a turn waits to be shown.
+    fn due(&self) -> bool;
+    /// Claude Code may yet start one: a background task of its runs.
+    fn wakeful(&self) -> bool;
+}
+
 #[derive(Default)]
 struct Shared {
     jobs: Mutex<Vec<Job>>,
     wake: tokio::sync::Notify,
+    /// See [`ClaudeWatch`]; set on Claude Code's own tools.
+    claude: Mutex<Option<Arc<dyn ClaudeWatch>>>,
     /// The foreground commands now running.
     foreground: Mutex<Vec<Running>>,
     /// How to reach each running command, background or foreground.
@@ -492,9 +511,44 @@ impl Reaper {
     }
 
     /// Wait until another command finishes: more than `seen` finished
-    /// commands are unreported (or none runs).
+    /// commands are unreported (or none runs). On Claude Code's own tools
+    /// it also returns once a turn Claude Code started by itself waits to
+    /// be shown (D109), and goes on waiting for one while Claude Code's
+    /// background tasks run, commands or not.
     pub async fn wait_more(&self, seen: usize) {
-        self.0.wait_more(seen).await;
+        let claude = self.0.claude.lock().unwrap().clone();
+        let Some(c) = claude else {
+            return self.0.wait_more(seen).await;
+        };
+        loop {
+            // Subscribed before looking, so no change goes unseen.
+            let mut changed = c.subscribe();
+            changed.mark_unchanged();
+            if c.due() {
+                return;
+            }
+            let commands = self
+                .0
+                .jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|j| j.ending.is_none());
+            if !commands && !c.wakeful() {
+                return;
+            }
+            if commands {
+                tokio::select! {
+                    _ = self.0.wait_more(seen) => return,
+                    r = changed.changed() => if r.is_err() {
+                        return self.0.wait_more(seen).await;
+                    },
+                }
+            } else if let Ok(Err(_)) = tokio::time::timeout(CLAUDE_RECHECK, changed.changed()).await
+            {
+                return;
+            }
+        }
     }
 }
 
@@ -784,6 +838,12 @@ impl Jobs {
         // Dropped after the new one is in place, so the session is never
         // left without a relay.
         drop(old);
+    }
+
+    /// Wake the front end's waits for Claude Code too (see
+    /// [`Reaper::wait_more`]).
+    pub fn set_claude_watch(&self, watch: Arc<dyn ClaudeWatch>) {
+        *self.shared.claude.lock().unwrap() = Some(watch);
     }
 
     /// Whether a relay of Claude Code's prompts is held.
@@ -6623,5 +6683,86 @@ mod person_only_tests {
             .unwrap_err();
         assert!(err.contains("Permission denied"), "{err}");
         assert!(rec.actions().is_empty());
+    }
+}
+
+/// D109: a front end's wait on an idle session wakes for Claude Code's own
+/// turn too, keeps waiting while Claude Code's background tasks run (with
+/// no command running), and returns at once with nothing to wait for.
+#[cfg(test)]
+mod claude_watch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Watch {
+        tx: tokio::sync::watch::Sender<u64>,
+        due: AtomicBool,
+        wakeful: AtomicBool,
+    }
+
+    impl ClaudeWatch for Watch {
+        fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+            self.tx.subscribe()
+        }
+        fn due(&self) -> bool {
+            self.due.load(Ordering::SeqCst)
+        }
+        fn wakeful(&self) -> bool {
+            self.wakeful.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Watch {
+        fn bump(&self) {
+            self.tx.send_modify(|g| *g += 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wait_wakes_for_claudes_own_turn() {
+        let jobs = Jobs::default();
+        let w = Arc::new(Watch {
+            tx: tokio::sync::watch::channel(0).0,
+            due: AtomicBool::new(false),
+            wakeful: AtomicBool::new(false),
+        });
+        let reaper = jobs.reaper();
+        // No command, nothing of Claude Code's: nothing to wait for.
+        tokio::time::timeout(Duration::from_secs(5), reaper.wait_more(0))
+            .await
+            .expect("returns at once without the watch");
+        jobs.set_claude_watch(w.clone());
+        tokio::time::timeout(Duration::from_secs(5), reaper.wait_more(0))
+            .await
+            .expect("returns at once with nothing running");
+        // A background task of Claude Code's runs: it waits, through
+        // changes that start nothing (progress), until a turn is due.
+        w.wakeful.store(true, Ordering::SeqCst);
+        let r = reaper.clone();
+        let waiting = tokio::spawn(async move { r.wait_more(0).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for _ in 0..20 {
+            w.bump();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "progress alone doesn't wake it");
+        w.due.store(true, Ordering::SeqCst);
+        w.bump();
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("woken for the turn")
+            .unwrap();
+        // The tasks end with no turn: it returns too, so the front end
+        // goes idle.
+        w.due.store(false, Ordering::SeqCst);
+        let r = reaper.clone();
+        let waiting = tokio::spawn(async move { r.wait_more(0).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        w.wakeful.store(false, Ordering::SeqCst);
+        w.bump();
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("returns once nothing runs")
+            .unwrap();
     }
 }

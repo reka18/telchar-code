@@ -303,19 +303,20 @@ pub fn record_side_call(
 /// A stored session being continued: its row and its history with sequence numbers.
 type Resumed = (Info, Vec<(Option<i64>, Message)>);
 
-/// Holds a flag set while it lives (a session's `claude_turn`).
-struct TurnFlag(Arc<std::sync::atomic::AtomicBool>);
+/// Holds a flag set while it lives (a session's `claude_turn`), and puts
+/// back what it was, so holds nest (a turn inside a wait that holds it).
+struct TurnFlag(Arc<std::sync::atomic::AtomicBool>, bool);
 
 impl TurnFlag {
     fn on(flag: &Arc<std::sync::atomic::AtomicBool>) -> TurnFlag {
-        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        TurnFlag(flag.clone())
+        let was = flag.swap(true, std::sync::atomic::Ordering::SeqCst);
+        TurnFlag(flag.clone(), was)
     }
 }
 
 impl Drop for TurnFlag {
     fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.0.store(self.1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -492,6 +493,9 @@ pub struct Session {
     /// Set while a turn runs, for the relay of Claude Code's prompts, which
     /// stays registered between turns (D109).
     claude_turn: Arc<std::sync::atomic::AtomicBool>,
+    /// The next step shows the turn Claude Code started by itself (D109)
+    /// instead of sending the conversation.
+    claude_adopt: bool,
     /// The provider search assumed instead of detecting it from the base
     /// URL ([`Session::set_provider_search`]).
     provider_search: Option<Option<&'static str>>,
@@ -543,6 +547,21 @@ struct Turn {
     /// parent's, so a fan-out can't search past the budget; a user's next
     /// message starts a fresh one.
     searches: Arc<AtomicU32>,
+}
+
+/// [`tool::shell::ClaudeWatch`] for a session on Claude Code's own tools.
+struct ClaudeWatchFor(String);
+
+impl tool::shell::ClaudeWatch for ClaudeWatchFor {
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        telchar_ai::claude_agent::global().wake(&self.0)
+    }
+    fn due(&self) -> bool {
+        telchar_ai::claude_agent::global().turn_waiting(&self.0)
+    }
+    fn wakeful(&self) -> bool {
+        telchar_ai::claude_agent::global().wakeful(&self.0)
+    }
 }
 
 /// What a front end does for an idle session's background commands, from
@@ -1008,6 +1027,7 @@ impl Session {
             search_fallback: None,
             claude_fell_back: Default::default(),
             claude_turn: Arc::default(),
+            claude_adopt: false,
             provider_search: None,
         })
     }
@@ -1186,7 +1206,26 @@ impl Session {
         let text = crate::bus::framed(m);
         self.bus_turn = Some(m.clone());
         self.gate.set_origin(Some(m.from_name.clone()));
-        let r = self.prompt_from(Origin::Engine, &text, vec![], sink).await;
+        let mut r = self.prompt_from(Origin::Engine, &text, vec![], sink).await;
+        // Claude Code's background agents the turn started keep the request
+        // open until they end, so their asks still reach its sender and the
+        // answer is what the turn their reports start says (D109, Q2). The
+        // sender is told why it waits.
+        if r.is_ok() && m.kind == crate::bus::Kind::Request {
+            let (bus, id, hop) = (self.bus.clone(), m.id.clone(), m.hop);
+            let mut waiting = move |n: usize| {
+                let Some(bus) = bus.clone() else {
+                    return;
+                };
+                let (id, note) = (id.clone(), crate::bus::waiting_note(n));
+                tokio::spawn(async move {
+                    let _ = bus
+                        .send("", crate::bus::Kind::Progress, &note, Some(&id), hop)
+                        .await;
+                });
+            };
+            r = self.settle_claude(sink, &mut waiting).await;
+        }
         self.gate.set_origin(None);
         self.bus_turn = None;
         if m.kind == crate::bus::Kind::Request && !self.bus_answered.contains(&m.id) {
@@ -2059,6 +2098,9 @@ impl Session {
                 ca::READ_ONLY_OPTION,
                 crate::providers::claude_agent::read_only_run().into(),
             );
+            if self.claude_adopt {
+                o.set(ca::ADOPT_OPTION, true.into());
+            }
         }
     }
 
@@ -2803,6 +2845,11 @@ impl Session {
         let as_typed = self.typed.take();
         let _lease = self.take_turn(sink).await?;
         self.take_interrupted()?;
+        // A turn Claude Code started by itself that nobody showed yet comes
+        // first, in the order things happened (D109).
+        if self.claude_turn_waiting() {
+            self.adopt_claude_turns(sink).await?;
+        }
         let plugins = crate::plugin::active();
         // Plugins check permissions for this session through the host
         // while the turn runs.
@@ -3053,7 +3100,11 @@ impl Session {
             let before = self.messages.len();
             // A background summary never runs beside a local server's step.
             self.postpone_held();
-            let stepped = self.step(sink, final_step).await;
+            // Only the first step shows Claude Code's own turn (D109); any
+            // step after it is Telchar's.
+            let adopted = self.claude_adopt;
+            let stepped = self.step(sink, final_step && !adopted).await;
+            self.claude_adopt = false;
             self.warm_end();
             // The turn's first response is in: a deferred title may run.
             self.start_pending_title();
@@ -3158,6 +3209,10 @@ impl Session {
                 role: Role::Assistant,
                 parts,
             })?;
+            // What background tasks Claude Code reported in this turn come
+            // right after its reply, as the record of Claude's session has
+            // them (D109).
+            self.record_claude_reports(sink)?;
             for (call, paths) in hosted {
                 for c in self.note_files(&paths, &call) {
                     sink.artifact(&c);
@@ -3198,7 +3253,7 @@ impl Session {
                 // The turn would end with no reply: ask for one, once, as
                 // a note the user doesn't see as theirs ([D90]). A forced
                 // final step, a stop and an error never get here.
-                if no_reply && !nudged && self.turn.stopped.is_none() {
+                if no_reply && !nudged && !adopted && self.turn.stopped.is_none() {
                     nudged = true;
                     self.push(Message::user(runner::NO_REPLY_NUDGE))?;
                     continue;
@@ -3636,6 +3691,10 @@ impl Session {
                 &self.id,
                 Arc::new(relay),
             ));
+        // A front end waiting on the idle session wakes when Claude Code
+        // starts a turn by itself (D109).
+        self.jobs
+            .set_claude_watch(Arc::new(ClaudeWatchFor(self.id.clone())));
     }
 
     /// Claude Code's background agents running for this session now
@@ -3700,25 +3759,103 @@ impl Session {
     /// are not resumed for until another one finishes, so an interrupt is
     /// not followed by a turn the user did not ask for. The hold lowers as
     /// commands are reported and ends when one more finishes.
+    ///
+    /// On Claude Code's own tools a turn Claude Code started by itself (a
+    /// background agent's report, D109) resumes the session too, hold or
+    /// not: Claude Code doesn't hold it. While its background tasks run,
+    /// the front end waits ([`IdleWake::Finish`], whose
+    /// [`tool::shell::Reaper::wait_more`] also wakes for them).
     pub fn idle_wake(&self, held: &mut Option<usize>) -> IdleWake {
         let finished = self.background_finished();
         if let Some(h) = *held {
             *held = (finished <= h).then_some(finished);
         }
-        if finished > 0 && held.is_none() {
+        if (finished > 0 && held.is_none()) || self.claude_turn_waiting() {
             return match self.resume_due() {
                 Some(due) => IdleWake::At(due),
                 None => IdleWake::Resume,
             };
         }
-        if self.background_running() > 0 {
+        if self.background_running() > 0 || self.claude_wakeful() {
             IdleWake::Finish(finished)
         } else {
             IdleWake::Idle
         }
     }
 
+    /// Whether a turn Claude Code started by itself waits to be shown
+    /// (D109): [`Session::resume_background`] shows it.
+    pub fn claude_turn_waiting(&self) -> bool {
+        self.claude_own_tools() && telchar_ai::claude_agent::global().turn_waiting(&self.id)
+    }
+
+    /// Whether Claude Code may yet start a turn by itself for this
+    /// session: one of its background tasks runs, or such a turn does.
+    pub fn claude_wakeful(&self) -> bool {
+        self.claude_own_tools() && telchar_ai::claude_agent::global().wakeful(&self.id)
+    }
+
+    /// Show every turn Claude Code started by itself that waits (D109), each
+    /// as a turn of its own: headed with the background tasks it reports
+    /// (`background agent "Review the parser" finished`), their reports
+    /// recorded in the history before its reply (so the next request
+    /// continues Claude's session), its reply read as Claude Code writes
+    /// it. The turn is held already.
+    async fn adopt_claude_turns(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        // Bounded: Claude Code can't start turns faster than they are read,
+        // and the registry keeps a few at most.
+        for _ in 0..telchar_ai::claude_agent::registry::MAX_SHOWN {
+            if !self.claude_own_tools() {
+                return Ok(());
+            }
+            let Some(reports) = telchar_ai::claude_agent::global().adoptable(&self.id) else {
+                return Ok(());
+            };
+            if let Some(results) = runner::unsettled(&self.messages) {
+                self.push(results)?;
+            }
+            for r in &reports {
+                sink.notice(&r.heading());
+            }
+            if reports.is_empty() {
+                sink.notice("Claude Code continued on its own");
+            } else {
+                self.push(telchar_ai::claude_agent::report::message(&reports))?;
+            }
+            self.turn.stopped = None;
+            self.turn.refusals.clear();
+            self.claude_adopt = true;
+            let r = self.run_steps(sink).await;
+            self.claude_adopt = false;
+            r?;
+            if self.turn.stopped.is_some() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Record the reports Claude Code folded into the turn that just
+    /// replied (D109), right after its reply, as the record of Claude's
+    /// session has them.
+    fn record_claude_reports(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        if self.model.provider.protocol != telchar_ai::Protocol::ClaudeAgent {
+            return Ok(());
+        }
+        let reports = telchar_ai::claude_agent::global().take_carried(&self.id);
+        if reports.is_empty() {
+            return Ok(());
+        }
+        for r in &reports {
+            sink.notice(&r.heading());
+        }
+        self.push(telchar_ai::claude_agent::report::message(&reports))
+    }
+
     async fn resume_inner(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        if self.claude_turn_waiting() {
+            return self.resume_claude(sink).await;
+        }
         let finished = self.jobs.finished();
         if finished.is_empty() {
             return Ok(());
@@ -3781,6 +3918,42 @@ impl Session {
         result
     }
 
+    /// Show the turns Claude Code started by itself as resumed turns (D109),
+    /// backing off as a failed resume of commands does.
+    async fn resume_claude(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        if let Some(due) = self.resume_due() {
+            tokio::time::sleep_until(due.into()).await;
+        }
+        let result = async {
+            let _lease = self.take_turn(sink).await?;
+            self.note_effort_switch()?;
+            let result = self.adopt_claude_turns(sink).await;
+            if result.is_ok() {
+                self.precompute_idle();
+            }
+            if let (Some(st), true) = (&self.store, self.stored) {
+                let outcome = if result.is_ok() {
+                    "succeeded"
+                } else {
+                    "failed"
+                };
+                let _ = st.set_idle(&self.id, outcome);
+                self.save_usage(st);
+            }
+            result
+        }
+        .await;
+        if result.is_err() && self.claude_turn_waiting() {
+            self.turn.resume_failures = self.turn.resume_failures.saturating_add(1);
+            let wait = resume_backoff(self.turn.resume_failures).mul_f64(self.turn.retry_scale);
+            self.turn.resume_due = Some(std::time::Instant::now() + wait);
+        } else {
+            self.turn.resume_failures = 0;
+            self.turn.resume_due = None;
+        }
+        result
+    }
+
     /// Run a turn on the prompt already stored at the end of this session
     /// (an automation's admitted handoff): nothing is appended before the
     /// model runs, so a retry after a restart continues from the last saved
@@ -3831,6 +4004,7 @@ impl Session {
         sink: &'a mut dyn Sink,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            self.settle_claude(sink, &mut |_| {}).await?;
             while self.jobs.running_or_unreported() > 0 {
                 if self.turn.stopped.is_some() {
                     return Ok(());
@@ -3850,8 +4024,72 @@ impl Session {
                     self.jobs.wait_any().await;
                 }
                 self.resume_inner(sink).await?;
+                self.settle_claude(sink, &mut |_| {}).await?;
             }
             Ok(())
+        })
+    }
+
+    /// Wait for Claude Code's background agents and workflows (D109),
+    /// showing each turn Claude Code starts by itself with their reports,
+    /// until none runs and none waits: what a one-shot caller (`telchar
+    /// run`, a headless agent's request) does after its turn, so the
+    /// request stays open while they work and their prompts still reach
+    /// whoever sent it (they are asked as the turn's). `waiting` is told
+    /// how many agents run each time that changes, beside the notice.
+    /// Background shells and monitors aren't waited for (Q4): they need
+    /// not end.
+    pub fn settle_claude<'a>(
+        &'a mut self,
+        sink: &'a mut dyn Sink,
+        waiting: &'a mut (dyn FnMut(usize) + Send),
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if !self.claude_own_tools() {
+                return Ok(());
+            }
+            let registry = telchar_ai::claude_agent::global();
+            let flag = self.claude_turn.clone();
+            let mut told: Option<usize> = None;
+            loop {
+                if self.turn.stopped.is_some() {
+                    return Ok(());
+                }
+                let mut wake = registry.wake(&self.id);
+                wake.mark_unchanged();
+                if registry.turn_waiting(&self.id) {
+                    // Asked as the turn's while the request stays open.
+                    let _open = TurnFlag::on(&flag);
+                    self.resume_claude(sink).await?;
+                    continue;
+                }
+                let agents = registry.agents(&self.id);
+                // An agent's end is followed by the turn its report starts:
+                // waited for a while too (REPORT_GRACE).
+                if !registry.wakeful(&self.id) {
+                    return Ok(());
+                }
+                if told != Some(agents.len()) && !agents.is_empty() {
+                    told = Some(agents.len());
+                    let names: Vec<String> = agents
+                        .iter()
+                        .map(|a| format!("\"{}\"", a.description))
+                        .collect();
+                    sink.notice(&format!(
+                        "waiting for {} background agent{}: {}",
+                        agents.len(),
+                        if agents.len() == 1 { "" } else { "s" },
+                        names.join(", ")
+                    ));
+                    waiting(agents.len());
+                }
+                let _open = TurnFlag::on(&flag);
+                // Bounded, so a turn that never came is given up on.
+                let grace = telchar_ai::claude_agent::REPORT_GRACE;
+                if let Ok(Err(_)) = tokio::time::timeout(grace, wake.changed()).await {
+                    return Ok(());
+                }
+            }
         })
     }
 
@@ -5669,7 +5907,11 @@ impl Session {
             self.turn.renamed = renamed;
             // The budget is spent (D89): the model is told to answer with
             // what it found. Sent with this request only, never stored.
-            if !final_step && self.searches_left() == Some(0) && self.search_offered() {
+            if !final_step
+                && !self.claude_adopt
+                && self.searches_left() == Some(0)
+                && self.search_offered()
+            {
                 let max = self.search_max().unwrap_or_default();
                 req.messages
                     .push(Message::system(tool::websearch::limit_reached(max)));

@@ -256,6 +256,30 @@ fn visible(m: &Msg) -> Vec<Value> {
 /// when another user message follows, since the input Claude was given
 /// stays a boundary.
 pub fn groups(prompt: &[Msg], prefix: &[Checkpoint]) -> Vec<Group> {
+    grouped(prompt, prefix, true)
+}
+
+/// Whether `m` is a background task's report Telchar recorded (D109).
+fn is_report(m: &Msg) -> bool {
+    if m.who != Who::User {
+        return false;
+    }
+    let text: Vec<&str> = m
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            Piece::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    !text.is_empty() && super::report::is_report(&text.join("\n"))
+}
+
+/// [`groups`], splitting at `prefix`'s checkpoints only where `all` says,
+/// or after the reports a turn took, which Telchar records right after its
+/// reply and which Claude was given as input of their own (D109): the
+/// user's next message then doesn't merge into their group.
+fn grouped(prompt: &[Msg], prefix: &[Checkpoint], all: bool) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     let mut i = 0;
     while i < prompt.len() {
@@ -268,8 +292,9 @@ pub fn groups(prompt: &[Msg], prefix: &[Checkpoint]) -> Vec<Group> {
         }
         let mut members = vec![hash(&Value::Array(parts))];
         if m.who == Who::User {
+            let split = all || is_report(m);
             while i < prompt.len() {
-                if let Some(checkpoint) = prefix.get(groups.len()) {
+                if let Some(checkpoint) = prefix.get(groups.len()).filter(|_| split) {
                     let mut sorted = members.clone();
                     sorted.sort();
                     if hash(&json!({"role": "user", "members": sorted})) == checkpoint.hash {
@@ -323,7 +348,7 @@ impl Decision {
 pub fn decide(prompt: &[Msg], record: Option<&Record>) -> Decision {
     let saved: &[Checkpoint] = record.and_then(|r| r.history.as_deref()).unwrap_or(&[]);
     let interrupted = record.is_some_and(|r| r.interrupted.unwrap_or(false));
-    let gs = groups(prompt, if interrupted { saved } else { &[] });
+    let gs = grouped(prompt, saved, interrupted);
     if saved.is_empty() {
         return Decision::Fresh;
     }
@@ -371,8 +396,8 @@ pub struct Boundary {
 }
 
 pub fn boundary(prompt: &[Msg], record: Option<&Record>) -> Option<Boundary> {
-    let gs = groups(prompt, &[]);
     let history: &[Checkpoint] = record.and_then(|r| r.history.as_deref()).unwrap_or(&[]);
+    let gs = grouped(prompt, history, false);
     let mut pending = std::collections::HashSet::new();
     let mut found = None;
     for (i, g) in gs.iter().enumerate() {
@@ -433,7 +458,11 @@ pub struct Checkpoints<'a> {
 /// The checkpoints after a turn: one per group of the prompt, with the
 /// Claude message it maps to where one is known, then the reply.
 pub fn checkpoints(input: Checkpoints) -> Vec<Checkpoint> {
-    let gs = groups(input.prompt, &[]);
+    let previous: &[Checkpoint] = input
+        .previous
+        .and_then(|r| r.history.as_deref())
+        .unwrap_or(&[]);
+    let gs = grouped(input.prompt, previous, false);
     let mut history = Vec::new();
     for (i, g) in gs.iter().enumerate() {
         let previous = input
@@ -608,4 +637,87 @@ pub fn catch_up(prompt: &[Msg], start: usize) -> Result<Vec<Value>, String> {
     }
     blocks.extend(content(&missed[end..])?);
     Ok(blocks)
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    fn record(prompt: &[Msg], reply: &str, reports: Option<&Msg>) -> Record {
+        let mut h = checkpoints(Checkpoints {
+            prompt,
+            previous: None,
+            user_id: Some("u-claude"),
+            reply: &[ReplyPart::Text(reply.into())],
+            message_id: Some("a-claude"),
+            tool_messages: &Default::default(),
+        });
+        if let Some(r) = reports {
+            let g = groups(std::slice::from_ref(r), &[]).remove(0);
+            h.push(Checkpoint {
+                hash: g.hash,
+                claude_message_id: Some("r-claude".into()),
+            });
+        }
+        Record {
+            claude_session_id: "c".into(),
+            history: Some(h),
+            interrupted: None,
+        }
+    }
+
+    /// D109: the reports a turn took are recorded right after its reply;
+    /// the user's next message then follows them without merging into one
+    /// group, so the next request continues Claude's session (no branch),
+    /// sending only the new message, and keeps the reports' transcript id.
+    #[test]
+    fn a_report_after_the_reply_stays_its_own_group() {
+        let report = Msg::user("<task-notification>\n<task-id>a</task-id>\n</task-notification>");
+        let first = [Msg::user("start the review")];
+        let rec = record(&first, "started", Some(&report));
+        let prompt = vec![
+            Msg::user("start the review"),
+            Msg::assistant("started"),
+            report.clone(),
+            Msg::user("what did it find?"),
+        ];
+        assert_eq!(decide(&prompt, Some(&rec)), Decision::Continue(3));
+        let sent = catch_up(&prompt, 3).unwrap();
+        assert_eq!(
+            sent,
+            vec![json!({"type": "text", "text": "what did it find?"})]
+        );
+        let next = checkpoints(Checkpoints {
+            prompt: &prompt,
+            previous: Some(&rec),
+            user_id: Some("u2"),
+            reply: &[],
+            message_id: None,
+            tool_messages: &Default::default(),
+        });
+        assert_eq!(next.len(), 4);
+        assert_eq!(next[2].claude_message_id.as_deref(), Some("r-claude"));
+        assert_eq!(next[3].claude_message_id.as_deref(), Some("u2"));
+        // A branch can start right after the report.
+        let b = boundary(&prompt, Some(&rec)).unwrap();
+        assert_eq!(b.message_id, "r-claude");
+        assert_eq!(b.start, 3);
+        // Without the record's boundary the two would merge, and the
+        // history would read as changed.
+        let merged = groups(&prompt, &[]);
+        assert_eq!(merged.len(), 3);
+    }
+
+    /// The same text typed by the user without a record that knows it is
+    /// still sent: nothing about the text itself is special.
+    #[test]
+    fn typed_text_like_a_report_is_sent_as_typed() {
+        let report = Msg::user("<task-notification>x</task-notification>");
+        let first = [Msg::user("hi")];
+        let rec = record(&first, "hello", None);
+        let prompt = vec![Msg::user("hi"), Msg::assistant("hello"), report];
+        assert_eq!(decide(&prompt, Some(&rec)), Decision::Continue(2));
+        let sent = catch_up(&prompt, 2).unwrap();
+        assert_eq!(sent.len(), 1);
+    }
 }
