@@ -3321,7 +3321,11 @@ mod tests {
             s.contains("$ sh src/add.sh") && s.contains("[y] allow once"),
             "{s}"
         );
-        // The parent's own prompts do not name one.
+        // The parent's own prompts do not name one (the subagent's is
+        // answered first: a prompt never replaces an open one).
+        a.on_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Char('n'),
+        ));
         a.on_event(Ev::ChildEnd {
             id: "ses_child".into(),
             status: "completed".into(),

@@ -579,7 +579,9 @@ pub struct App {
     pub turn_tokens: bool,
     /// The session's steps so far, for the turn usage rows.
     pub usage_log: super::usage::Log,
-    /// Question forms that came while a picker or the help was open.
+    /// Prompts waiting their turn, first first: those that came while
+    /// another prompt was open, question forms that came while a picker
+    /// or the help was open, and a prompt a dialog was opened over.
     pub held: Vec<Modal>,
     /// Paste chips (`[Pasted ~4 lines]`) and what each stands for, sent
     /// in their place while the chip is whole in the prompt.
@@ -963,6 +965,37 @@ fn first_line(s: &str) -> String {
         .to_string()
 }
 
+/// Whether prompt `m`'s asker stopped waiting for it (answered elsewhere,
+/// or its turn ended).
+fn abandoned(m: &Modal) -> bool {
+    match m {
+        Modal::Permission { reply: Some(r), .. } => r.is_closed(),
+        Modal::Question {
+            reply: Some(FormReply::Questions(_, r)),
+            ..
+        } => r.is_closed(),
+        Modal::Question {
+            reply: Some(FormReply::Form(r)),
+            ..
+        } => r.is_closed(),
+        _ => false,
+    }
+}
+
+/// Refuse prompt `m` (a dismissal, for a question); any other dialog
+/// just closes.
+fn refuse(m: Modal) {
+    match m {
+        Modal::Permission { reply: Some(r), .. } => {
+            let _ = r.send(Reply::Reject(None));
+        }
+        Modal::Question { reply: Some(r), .. } => {
+            r.send(None);
+        }
+        _ => {}
+    }
+}
+
 impl App {
     pub fn new() -> Self {
         let mut a = App::default();
@@ -1023,7 +1056,7 @@ impl App {
             (Some(b), None) => Some(format!("requested by {b}")),
             (None, f) => f,
         };
-        self.modal = Some(Modal::Permission {
+        self.prompt(Modal::Permission {
             req,
             reply: Some(reply),
             feedback: String::new(),
@@ -1032,7 +1065,56 @@ impl App {
             by,
             scroll: Default::default(),
         });
-        self.guard();
+    }
+
+    /// Whether the open dialog is a prompt someone waits on: a permission
+    /// request or a question.
+    fn prompting(&self) -> bool {
+        matches!(
+            self.modal,
+            Some(Modal::Permission { .. } | Modal::Question { .. })
+        )
+    }
+
+    /// Show prompt `m`, or queue it behind the prompt already open or
+    /// held, in the order they came. A prompt is never replaced: its asker
+    /// would see it dropped, which reads as the user's refusal (and, to
+    /// Claude Code, as an interrupt that stops the subagent asking).
+    /// Claude Code asks several at once: a background subagent beside the
+    /// main turn, or parallel calls.
+    fn prompt(&mut self, m: Modal) {
+        if self.prompting() || !self.held.is_empty() {
+            self.held.push(m);
+            // Held ones may wait with nothing open, when a dialog closed
+            // outside a key (a picker whose background read failed): the
+            // first shows now, not at the next key.
+            self.unhold();
+            return;
+        }
+        match self.modal {
+            // A form waits behind an open picker or help, as OpenCode
+            // keeps one behind an open dialog.
+            Some(Modal::Picker(_) | Modal::Help(_) | Modal::DiffHelp(_))
+                if matches!(m, Modal::Question { .. }) =>
+            {
+                self.held.push(m)
+            }
+            _ => {
+                self.modal = Some(m);
+                self.guard();
+            }
+        }
+    }
+
+    /// Open dialog `m` over whatever is open, keeping an open prompt to
+    /// show again (first) once `m` closes.
+    fn cover(&mut self, m: Modal) {
+        if self.prompting() {
+            if let Some(p) = self.modal.take() {
+                self.held.insert(0, p);
+            }
+        }
+        self.modal = Some(m);
     }
 
     fn guard(&mut self) {
@@ -1042,20 +1124,8 @@ impl App {
     /// A prompt open here was answered elsewhere first (a phone, or
     /// nobody in time): it goes, and so do held ones nobody waits for.
     pub fn prompt_closed(&mut self, by: &str) {
-        let gone = |m: &Modal| match m {
-            Modal::Permission { reply: Some(r), .. } => r.is_closed(),
-            Modal::Question {
-                reply: Some(FormReply::Questions(_, r)),
-                ..
-            } => r.is_closed(),
-            Modal::Question {
-                reply: Some(FormReply::Form(r)),
-                ..
-            } => r.is_closed(),
-            _ => false,
-        };
-        self.held.retain(|m| !gone(m));
-        if self.modal.as_ref().is_some_and(gone) {
+        self.held.retain(|m| !abandoned(m));
+        if self.modal.as_ref().is_some_and(abandoned) {
             self.modal = None;
             self.unhold();
             self.guard();
@@ -1692,22 +1762,14 @@ impl App {
         self.sub_call = None;
     }
 
-    /// Show a question form, or hold it while a picker or the help is
-    /// open (it shows when that closes, as OpenCode keeps a form behind an
-    /// open dialog).
+    /// Show a question form, or hold it while another prompt, a picker or
+    /// the help is open (it shows when that closes).
     fn ask_form(&mut self, form: super::form::Form, reply: FormReply) {
         self.asks += 1;
-        let m = Modal::Question {
+        self.prompt(Modal::Question {
             form: Box::new(form),
             reply: Some(reply),
-        };
-        match self.modal {
-            Some(Modal::Picker(_) | Modal::Help(_) | Modal::DiffHelp(_)) => self.held.push(m),
-            _ => {
-                self.modal = Some(m);
-                self.guard();
-            }
-        }
+        });
     }
 
     /// The form went (answered or dismissed): the next held one shows.
@@ -1716,17 +1778,33 @@ impl App {
         self.unhold();
     }
 
-    /// Show a held form once nothing else is open.
+    /// Show the next held prompt once nothing else is open, skipping any
+    /// nobody waits for any more.
     pub fn unhold(&mut self) {
-        if self.modal.is_none() && !self.held.is_empty() {
-            self.modal = Some(self.held.remove(0));
-            self.guard();
+        if self.modal.is_some() {
+            return;
+        }
+        while !self.held.is_empty() {
+            let m = self.held.remove(0);
+            if !abandoned(&m) {
+                self.modal = Some(m);
+                self.guard();
+                return;
+            }
         }
     }
 
-    /// Whether a question form is open or held behind a dialog.
+    /// Whether a prompt is open, or one is held behind a dialog or
+    /// another prompt.
     pub fn asking(&self) -> bool {
-        matches!(self.modal, Some(Modal::Question { .. })) || !self.held.is_empty()
+        self.prompting() || !self.held.is_empty()
+    }
+
+    /// Whether a permission request waits behind the open dialog.
+    pub fn permission_held(&self) -> bool {
+        self.held
+            .iter()
+            .any(|m| matches!(m, Modal::Permission { .. }))
     }
 
     /// Dismiss the open form (its asker sees a dismissal).
@@ -1737,22 +1815,20 @@ impl App {
         self.close_form();
     }
 
-    /// Cancel an open prompt and any held forms (the session sees a
-    /// rejection or dismissal).
+    /// Cancel an open prompt and every held one, as the turn stops (the
+    /// session sees a rejection or dismissal).
     pub fn cancel_modal(&mut self) {
         for m in std::mem::take(&mut self.held) {
-            if let Modal::Question { reply: Some(r), .. } = m {
-                r.send(None);
-            }
+            refuse(m);
         }
-        match self.modal.take() {
-            Some(Modal::Permission { reply: Some(r), .. }) => {
-                let _ = r.send(Reply::Reject(None));
-            }
-            Some(Modal::Question { reply: Some(r), .. }) => {
-                r.send(None);
-            }
-            _ => {}
+        self.cancel_open();
+    }
+
+    /// Cancel the open dialog only: a prompt in it is refused or
+    /// dismissed, and held prompts stay to show next.
+    fn cancel_open(&mut self) {
+        if let Some(m) = self.modal.take() {
+            refuse(m);
         }
     }
 
@@ -2968,11 +3044,8 @@ impl App {
                 self.dismiss_form();
                 return self.busy.then_some(Action::Interrupt);
             }
-            let was_prompt = matches!(
-                self.modal,
-                Some(Modal::Permission { .. } | Modal::Question { .. })
-            );
-            self.cancel_modal();
+            let was_prompt = self.prompting();
+            self.cancel_open();
             return if self.busy && was_prompt {
                 Some(Action::Interrupt)
             } else {
@@ -3389,7 +3462,8 @@ impl App {
         });
         let mut p = Picker::new(Pick::DiffSource, "Diff source", items);
         p.filterable = false;
-        self.modal = Some(Modal::Picker(p));
+        // Over a waiting prompt, which shows again once the picker closes.
+        self.cover(Modal::Picker(p));
     }
 
     /// A choice in one of the viewer's pickers.
@@ -3448,7 +3522,7 @@ impl App {
         match out {
             super::diff_view::Outcome::Close => self.diff = None,
             super::diff_view::Outcome::Source => self.open_diff_source(),
-            super::diff_view::Outcome::Help => self.modal = Some(Modal::DiffHelp(0)),
+            super::diff_view::Outcome::Help => self.cover(Modal::DiffHelp(0)),
             super::diff_view::Outcome::FocusPrompt | super::diff_view::Outcome::None => {}
         }
         None
@@ -4370,6 +4444,10 @@ fn replay_ends(messages: &[telchar_ai::Message]) -> (Vec<Entry>, Vec<usize>) {
     }
     (out, ends)
 }
+
+#[cfg(test)]
+#[path = "app_prompt_tests.rs"]
+mod prompt_tests;
 
 #[cfg(test)]
 mod replay_tests {
