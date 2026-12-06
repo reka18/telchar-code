@@ -2123,6 +2123,11 @@ Design: [docs/design/background-sessions.md](docs/design/background-sessions.md)
 <a id="d96"></a>
 ### D96. Claude Code's own tools on the Claude Code route (2026-12-03)
 
+> **Partly superseded by [D108](docs/decisions/d108.md) (2026-12-05):**
+> every relayed prompt offers "always". When Claude Code suggests no rule,
+> "always" has it save the narrowest rule for the call in the user's Claude
+> settings, and the prompt says what and where.
+
 Approved, being built. The maintainer's decision, 2026-12-03, after
 tailbus said it's removing its Claude Code bridge for 1.0.
 

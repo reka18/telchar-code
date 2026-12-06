@@ -1198,9 +1198,13 @@ POST /v1/sessions/{id}/permissions/{pid}
 
 `always`, which saves a rule, is only given at the terminal: it's 400
 `bad_request`, as is any other reply. When the `permission` event's `save` is
-empty there's nothing to remember (Claude Code suggested no rule, say):
-offer only `once` and `reject`, as the terminal does; `session` then
-allows just this request. 200 `{"ok": true}` when this answer
+empty there's nothing to remember (a Claude Code call no rule can be
+written for, say): offer only `once` and `reject`, as the terminal does;
+`session` then allows just this request. For a prompt Claude Code asks
+(its `title` starts `Claude Code asks: `), each `save` line says what the
+rule allows and where, such as `allow mcp__github__get_issue in every
+folder`: show them as they are; `session` adds those rules for the rest
+of Claude Code's session only ([D108](decisions/d108.md)). 200 `{"ok": true}` when this answer
 won. Requests the secret-file guards always ask about (reading a `.env`,
 say) are answered the same way.
 

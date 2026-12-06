@@ -86,8 +86,30 @@ the control protocol). Telchar answers that request by showing it:
   - "Always" sends Claude Code's own suggestion (`updatedPermissions`), so
     Claude Code saves the rule in the user's Claude settings where it
     suggested.
+  - **When Claude Code suggests nothing to save** (most MCP tools), "always"
+    sends the narrowest rule for the call instead, as `addRules` with
+    `behavior: allow` and `destination: userSettings`, so Claude Code saves
+    it in `~/.claude/settings.json` for every folder ([D108](../decisions/d108.md)).
+    The rule: an MCP tool's or any other tool's bare name; the exact
+    command for Bash and PowerShell; `Edit(//abs/path)` for Edit, Write,
+    MultiEdit and NotebookEdit; `Read(//abs/path)` for Read and
+    `Read(//abs/folder/**)` for Grep, Glob and LS; `WebFetch(domain:host)`
+    for WebFetch. Where none would match only this call (a `*` in a
+    command, a relative path, `..` or a gitignore wildcard in a path, a URL
+    that isn't plain http(s), AskUserQuestion and the plan-mode tools),
+    there is no rule and only once or no are offered. "For this session"
+    sends the same rule with destination `session`.
+  - **The prompt says what "always" allows and where,** one line per rule
+    (`always: allow Bash(npm test:*) in this project`, `always: allow
+    mcp__… in every folder`), wrapped in the terminal, never cut. The
+    lines are the request's `save`, so a phone's `permission` event and a
+    bus ask to a headless agent's sender carry them too.
   - **On the phone, never "always":** a phone answers once, session (sent
-    as a `session` rule) or no. This is today's rule for phones, kept.
+    as a `session` rule) or no. This is today's rule for phones, kept. A
+    bus ask's sender likewise answers once, for this session or no.
+  - **Guards still win:** a call Telchar's hook refuses is refused before
+    the dialog, so no rule is ever sent for it, and the hook runs before
+    Claude Code's rules on every later call.
 - **AskUserQuestion** arrives the same way. Telchar shows its questions
   (1–4, with 2–4 options each, multi-select, free text) and answers with
   the input plus `answers`.
