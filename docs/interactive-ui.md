@@ -203,10 +203,10 @@ printing escape codes when the mouse moves: run `reset`.
 | **ctrl+o** | Expand or collapse all tool output, subagent activity and [groups](#verbosity) (Telchar's). |
 | **ctrl+x ↑** | Select the latest [tool group](#tool-groups), to open or close it from the keyboard (Telchar's). |
 | **ctrl+t** | Next model [variant](configuration.md#provider-options-and-variants) (as `/variant`). |
-| **pgup/pgdn**, **ctrl+alt+b/f** | Scroll the transcript a page. |
-| **ctrl+alt+u/d**, **ctrl+alt+y/e** | Scroll half a page, or a line. |
+| **pgup/pgdn** | Scroll the transcript a page. |
+| **ctrl+alt+↑/↓** | Scroll the transcript a line (Telchar's; some Linux desktops take it for switching workspaces and never pass it on: rebind `session.line.up/down` there). |
 | **home**, **ctrl+g** | Scroll to the top. |
-| **end**, **ctrl+end**, **ctrl+alt+g** | Follow the bottom again. |
+| **end**, **ctrl+end** | Follow the bottom again. |
 | **alt+end** | Jump to your last prompt. |
 | **ctrl+b** while a command runs | Move the running commands to the background. |
 | **ctrl+z** | Suspend to the shell (Unix); `fg` returns. |
@@ -215,10 +215,15 @@ printing escape codes when the mouse moves: run `reset`.
 | **ctrl+shift+t**, **ctrl+x shift+t** | Reopen the last closed tab (the second is Telchar's: most terminals send ctrl+shift+t as ctrl+t). |
 | **ctrl+x**, then a key | Leader keys: **m** models, **a** agents, **l** sessions, **n** new session (in a new tab), Telchar's **o** [open menu](#projects-worktrees-and-other-folders), **w** close the tab, **1**…**9**, **0** go to tab 1 to 10, **c** compact, **u** undo, **r** redo, **q** quit, and Telchar's **h** help, **b** background, **↑** select a [tool group](#tool-groups) and **shift+←/→** move the tab. The input box's title shows `ctrl+x …` while it waits (2 seconds). |
 
+In macOS Terminal, pgup, pgdn, home and end scroll Terminal's own window
+by default; hold Shift with them (Shift+Fn+↑ on a laptop) to send them to
+Telchar, or use the wheel.
+
 Reasoning has no key by default (`session.toggle.thinking`);
 `/thinking` shows or hides it. Nor have the verbosity and grouping
 commands (`session.verbosity.cycle`, `session.toggle.exploration_grouping`);
-`/verbosity` cycles the level. Jumping between messages
+`/verbosity` cycles the level. Nor has half-page scrolling
+(`session.half.page.up/down`): pgup/pgdn and the wheel cover it. Jumping between messages
 is unbound by default: `session.message.next` and `.previous` move to the
 next or previous prompt or answer, `session.message.user.next` and
 `.previous` to prompts only, scrolling it to the top of the transcript
@@ -251,6 +256,13 @@ list of them. Keys are written `ctrl+`, `alt+` (or `meta+`), `shift+` and
 …); `<leader>m` is the leader key then `m`, and `gg` or `ctrl+x ctrl+s` are
 sequences. OpenCode's first-format names (`session_list`,
 `messages_page_up`, …) are accepted too.
+
+Ctrl+Alt with a letter or symbol can't be bound: terminals send it as Esc
+then the Ctrl key, and Telchar reads those as the two keys, so Esc followed
+quickly by Ctrl+D still quits ([D107](decisions/d107.md)). Such a binding is
+ignored with a warning at start; the command keeps its other keys, or its
+default when none is left. Ctrl+Alt with an arrow, PgUp/PgDn, Home or End
+is sent distinctly and can be bound.
 
 The commands Telchar runs, by where they apply:
 
