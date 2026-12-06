@@ -1205,11 +1205,13 @@ open, as is any other reply. The one exception is a prompt Claude Code
 asks in the session's own turn ([D108](decisions/d108.md)): its event
 carries `"always": true` (on a machine with `claude_always` in
 `features`), and `always` has Claude Code save the rules its `save` lines
-name, each line saying what and where, such as `allow
-mcp__github__get_issue in every folder` (Claude Code's suggestion, or the
-narrowest rule for the call in the user's Claude settings). Show the lines
-as they are next to the `always` button; offer `always` only when the
-event says so.
+name, each line saying where, then what, such as `in every folder: allow
+mcp__github__get_issue` (Claude Code's suggestion, or the narrowest rule
+for the call in the user's Claude settings). Show every line, whole or
+with only its middle cut, next to the `always` button; offer `always` only
+when the event says so, and not when the lines can't all be shown. In a
+turn another session started, the lines already read `for this session:
+allow …`.
 
 When the `permission` event's `save` is empty there's nothing to remember
 (a Claude Code call no rule can be written for, say): offer only `once`

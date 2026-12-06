@@ -481,8 +481,10 @@ them, such as its MCP servers).
   session*. An unanswered phone prompt is refused after
   `remote.prompt_timeout`.
 - **What *always* saves** ([D108](decisions/d108.md)) is shown in the
-  prompt, with where it applies: `always: allow mcp__github__get_issue in
-  every folder`. When Claude Code suggests a rule, it's Claude Code's
+  prompt, every rule with where it applies, first: `in every folder: allow
+  mcp__github__get_issue`. A long rule keeps its start and end and loses
+  its middle to "…"; if the rules can't all fit in the window, *always*
+  isn't offered for that prompt. When Claude Code suggests a rule, it's Claude Code's
   suggestion, saved where it suggested (usually this project's
   `.claude/settings.local.json`). When it suggests none, as for most MCP
   tools, it's the narrowest rule for the call, saved in your user settings
@@ -490,19 +492,22 @@ them, such as its MCP servers).
 
   | The call | The rule |
   |---|---|
-  | An MCP tool, or any other tool | its name: `mcp__plugin_tailbus_tailbus__msg_send` |
+  | An MCP tool | its name: `mcp__plugin_tailbus_tailbus__msg_send` |
+  | WebSearch, TodoWrite, TodoRead, Agent, Task | its name |
   | Bash, PowerShell | the exact command: `Bash(cargo test -p app)` |
   | Edit, Write, MultiEdit, NotebookEdit | the file: `Edit(//Users/me/app/notes.md)` |
   | Read | the file: `Read(//etc/hosts)` |
-  | Grep, Glob, LS | under the folder: `Read(//opt/lib/**)` |
+  | Grep, Glob, LS | everything in the folder: `Read(//opt/lib/**)` (never `/`, your home folder or above it) |
   | WebFetch | the domain: `WebFetch(domain:docs.rs)` |
 
   Claude Code writes the rule (Telchar never edits Claude's settings
   files), and you can remove it with Claude Code's `/permissions`. Where
   no rule would match only this call (a command with a `*`, which Claude
-  Code reads as a wildcard; a relative path or one with `..` or a
-  wildcard; AskUserQuestion and the plan-mode tools), only *once* and
-  *no* are offered. A rule saved this way never gets past the guard
+  Code reads as a wildcard; a folder, a relative path or one with `..`, an
+  empty step or a wildcard; a URL whose host isn't certain; any other
+  built-in tool), only *once* and *no* are offered. Where you can only
+  answer *for this session*, the prompt shows each rule as `for this
+  session: allow …`. A rule saved this way never gets past the guard
   below or `--read-only` (which denies every MCP tool, below).
 - **The host's files stay protected:** Telchar's own hook, which Claude
   Code runs before any rule and in every mode, denies a call that would
