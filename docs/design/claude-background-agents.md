@@ -1,9 +1,9 @@
 # Claude Code's background agents outlive their turn (D109)
 
 Status: proposed, 2026-12-05. That background agents keep running is the
-maintainer's decision of 2026-12-05 ("Keep them alive"); the rest of this
-design waits for his answers to the [open questions](#open-questions) and
-his approval to build.
+maintainer's decision of 2026-12-05 ("Keep them alive"), and so are the
+answers to this design's questions ([Decided](#decided-2026-12-05)); it
+waits for his approval to build.
 
 ## Why
 
@@ -157,7 +157,9 @@ the same way.
 - **A change that needs a new process** (another agent's system prompt,
   a different tool list, the folder after a worktree move, the output
   limit; the model and effort change on the running process) would end
-  the agents. Telchar asks first ([Q6](#q6-a-change-that-needs-a-new-process)).
+  the agents. The terminal asks first; the phone, `serve` and headless
+  keep the current process and apply the change once the agents end
+  ([Q6](#q6-a-change-that-needs-a-new-process)).
 - **The guard is unchanged.** Claude Code calls Telchar's PreToolUse and
   PreSkillShellCommand hooks for every call, a background agent's
   included, and the handler answers them whether a turn runs or not. The
@@ -214,8 +216,8 @@ progress note (`waiting for 2 background agents`) so the sender sees why.
 ## When an agent ends between turns
 
 Claude Code runs a turn of its own with the report. Telchar can't stop it
-from doing so, only choose how to show it ([Q1](#q1-the-turn-a-finished-agent-starts)).
-The recommendation is to **adopt it as a resumed turn**, as Telchar already
+from doing so, only choose how to show it. It **adopts it as a resumed
+turn** ([Q1](#q1-the-turn-a-finished-agent-starts)), as Telchar already
 resumes an idle session when one of its own background commands finishes:
 
 - The reader notices messages arriving with no Telchar turn open and marks
@@ -253,9 +255,9 @@ outlive it.
   extended): `2 background agents are running. Quit anyway?` with Quit
   ("Stop them and go") or Stay. `/upgrade` asks the same.
 - **Closing a tab** with background agents running asks too: `Close this
-  tab? 1 background agent is running in it.` (Closing a tab stops its
-  background commands without asking today; [Q3](#q3-leaving-with-agents-running)
-  asks whether those join.)
+  tab? 1 background agent is running in it.` It asks for the tab's
+  background commands too, which it didn't before
+  ([Q3](#q3-leaving-with-agents-running)).
 - **What stopping does:** Telchar stops each agent with `stop_task`, then
   the process as today, and records in the session that they were stopped
   ("Stopped: Telchar closed the session"), so the cards and the phone say
@@ -286,70 +288,57 @@ outlive it.
 - **`tools: "telchar"`:** Telchar's own tools, where subagents run inside
   the call. Nothing changes.
 
-## Open questions
+## Decided (2026-12-05)
 
-Each has a recommended option.
+The maintainer answered each question with the recommended option.
 
 ### Q1. The turn a finished agent starts
 
-Claude Code starts it by itself; Telchar decides only how it's shown.
-
-- **A (recommended): adopt it as a resumed turn,** shown live and
-  interruptible, as Telchar's own background commands already resume an
-  idle session (TUI, `serve`'s `resumed: true`, ACP).
-- B: hide it and show its reply when the person next looks or sends a
-  prompt. The tokens are spent anyway, and its own prompts would arrive
-  with nothing on screen to explain them.
+**Adopted as a resumed turn,** shown live and interruptible, as Telchar's
+own background commands already resume an idle session (TUI, `serve`'s
+`resumed: true`, ACP). Not chosen: hiding it until the person looks or
+sends a prompt (the tokens are spent anyway, and its prompts would arrive
+with nothing on screen to explain them).
 
 ### Q2. Who answers between turns
 
-- **A (recommended): the table above.** The terminal waits as Claude
-  Code's terminal does; the phone and `serve` use their prompt timeouts;
-  headless and `run` keep the request open so the sender can answer;
-  nobody to answer is `Nobody can approve this now` with `interrupt:
-  false`.
-- B: the same, except headless and `run` answer at once, and their
-  agents' later prompts are refused and their reports dropped. Simpler,
-  but a tailbus caller would get an answer that says work is still going
-  and never hear the end of it.
+**The table above.** The terminal waits, as Claude Code's terminal does;
+the phone and `serve` refuse after their usual prompt timeouts; headless
+agents and `telchar run` keep the request open until their agents end, so
+the sender can answer; anything else is refused with `Nobody can approve
+this now` and `interrupt: false`. Not chosen: headless and `run` answering
+at once, with their agents' later prompts refused and reports dropped.
 
 ### Q3. Leaving with agents running
 
-- **A (recommended): ask before quitting, upgrading or closing a tab
-  that has background agents; stop them with a clear record.** Closing a
-  tab also asks for its background commands, which it doesn't today, so
-  the two agree.
-- B: as A, but closing a tab asks only for agents (background commands
-  keep today's behaviour).
-- C: never ask; stop them with the record.
+**Ask first before quitting, upgrading or closing a tab** that has
+background agents. Closing a tab also asks for its background commands,
+which it didn't before, so the two agree. Going ahead stops each agent
+with `stop_task` and records why. Not chosen: asking on tab close for
+agents only, or never asking.
 
 ### Q4. Which tasks keep the process alive
 
-- **A (recommended): background agents and workflows,** work that ends.
-- B: also Claude Code's background shells and monitors. A dev server or a
-  watcher never ends, so the process (and its slot) would be held for as
-  long as the session is open.
+**Background agents and workflows only,** work that ends. Not Claude
+Code's background shells and monitors: a dev server or a watcher never
+ends, and would hold the process and its slot for as long as the session
+is open.
 
 ### Q5. A cap
 
-- **A (recommended): none beyond `max_processes`.** A process with agents
-  holds its slot like a running turn; a request that can't get one waits
-  2 minutes and then fails naming the sessions to stop. Claude Code itself
-  has no limit, and checks on quiet work on its own.
-- B: at most `max_processes - 1` processes held by background agents
-  alone, so a new turn always finds a slot. Telchar can't refuse an agent
-  Claude Code starts inside a running process, so going over would mean
-  stopping the oldest agent.
-- C: a time limit (say 2 hours without progress), after which the idle
-  timer applies again.
+**None beyond `max_processes`.** A process with agents holds its slot like
+a running turn; a request that can't get one waits 2 minutes and then
+fails, naming the sessions to stop. Not chosen: reserving a slot (Telchar
+can't refuse an agent Claude Code starts inside a running process, so
+going over would mean stopping one), or a time limit.
 
 ### Q6. A change that needs a new process
 
-- **A (recommended): ask first in the terminal** ("This restarts Claude
-  Code, which stops 2 background agents. Switch anyway?"); on the phone,
-  in `serve` and headless, keep the current process and apply the change
-  once the agents end, saying so.
-- B: apply it at once everywhere and stop the agents, with the record.
+**Ask first in the terminal** ("This restarts Claude Code, which stops 2
+background agents. Switch anyway?"); on the phone, in `serve` and
+headless, keep the current process and apply the change once the agents
+end, saying so. Not chosen: applying it at once everywhere and stopping
+the agents.
 
 ## Tests
 
@@ -367,7 +356,7 @@ recordings come from the pinned version.
 - **Task table:** started, progress, moved to the background by a patch,
   each way of ending (`completed`, `failed`, `stopped`, `killed`), the
   waiting note not ending it, foreground agents not counted, shells and
-  monitors listed but not keeping it alive (per Q4), events between turns
+  monitors listed but not keeping it alive, events between turns
   and during one.
 - **Idle timer and eviction:** a process with an agent survives the idle
   time and `make_room`; the agent's end re-arms the timer and the process
@@ -415,7 +404,7 @@ recordings come from the pinned version.
 
 ## Building it
 
-After the maintainer's answers, in three PRs, each with docs (interactive
+Once approved, in three PRs, each with docs (interactive
 UI, providers, remote protocol, headless, sessions) and a changelog
 fragment:
 
