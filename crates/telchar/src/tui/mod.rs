@@ -2831,10 +2831,17 @@ fn spawn_input(tx: UnboundedSender<Ev>) {
         // Late terminal replies (a color answer after the query stopped
         // waiting) are dropped here, never typed into the prompt.
         let mut replies = replies::Filter::default();
+        // Tests: every key the UI gets, as shown, a line each.
+        let key_log = std::env::var_os("TELCHAR_KEY_LOG");
         let send = |events: Vec<Event>| {
             for e in events {
                 let ev = match e {
-                    Event::Key(k) if k.kind != KeyEventKind::Release => Ev::Key(k),
+                    Event::Key(k) if k.kind != KeyEventKind::Release => {
+                        if let Some(path) = &key_log {
+                            log_key(path, &k);
+                        }
+                        Ev::Key(k)
+                    }
                     Event::Paste(s) => Ev::Paste(s),
                     // The wheel, and the left button for selecting (D95);
                     // moves without a button are dropped here, so a moving
@@ -2876,11 +2883,35 @@ fn spawn_input(tx: UnboundedSender<Ev>) {
                 continue;
             }
             match event::read() {
-                Ok(e) => send(replies.push(e, std::time::Instant::now())),
+                Ok(e) => send(deliver(&mut replies, e, std::time::Instant::now())),
                 Err(_) => break,
             }
         }
     });
+}
+
+/// What the input thread delivers for an event crossterm read at `now`:
+/// the keys it is (Esc then a control key is two, D107), past the reply
+/// filter, which so sees the keys the user pressed.
+fn deliver(replies: &mut replies::Filter, e: Event, now: std::time::Instant) -> Vec<Event> {
+    let mut out = Vec::new();
+    for e in keymap::split_event(e) {
+        out.extend(replies.push(e, now));
+    }
+    out
+}
+
+/// Append `k` as shown (`ctrl+d`, `alt+b`, `esc`) to the file at `path`.
+fn log_key(path: &std::ffi::OsStr, k: &ratatui::crossterm::event::KeyEvent) {
+    use std::io::Write;
+    let shown = keymap::stroke(k).map(|s| keymap::show(&s));
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{}", shown.unwrap_or_else(|| format!("{:?}", k.code)));
+    }
 }
 
 /// The event a wheel notch is: up or down (with any modifier held, as
