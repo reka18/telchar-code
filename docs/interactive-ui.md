@@ -597,8 +597,11 @@ the files a phone [shared](remote.md#what-a-phone-can-and-cant-do-yet).
   **PgUp/PgDn**, **Home/End** scroll, **Esc** (or **q**) closes. HTML, SVG
   and Mermaid are shown as source, and **o** opens them in the browser (the
   system's viewer) from a file, never served. PDFs, spreadsheets and
-  images open in the system's viewer. Opening one counts as using the
-  session.
+  images open in the system's viewer. What the viewer opens is always a
+  copy, made at that moment in a folder of Telchar's that no agent can
+  write to, named for the item's type, and deleted soon after; a file
+  with any other extension is never handed to the viewer. Opening one
+  counts as using the session.
 - **Keeping one.** Artifacts and shared files are kept until 30 days
   after you last use the session (any prompt, opening it, opening or
   saving an item). `/artifacts save ID [PATH]` copies one into the

@@ -318,17 +318,38 @@ not only inside the session.
     transcript, and `/artifacts open ID` opens one directly. The viewer
     reads at most 4 MiB of an item and says when it left the rest out.
   - **HTML, SVG and Mermaid** open with the system's opener (`open`,
-    `xdg-open`), so in the browser for HTML and SVG; a tool artifact is
-    copied for that into an owner-only folder under Telchar's `tmp/`,
-    named for its type. A Mermaid file opens in whatever the system has
-    for it: no diagram is drawn in the terminal.
+    `xdg-open`), so in the browser for HTML and SVG; a Mermaid file opens
+    in whatever the system has for it (no diagram is drawn in the
+    terminal). PDFs, spreadsheets and images open the same way.
+    - **Only a copy is opened,** made when it's opened (`o`, or opening a
+      PDF, spreadsheet or image), never when the item is shown: in a new
+      owner-only folder in `sessions/.viewer/<session>/`, inside the
+      buckets' folder, which no agent may write or read (the protected and
+      private entries, the sandbox's whole folder, the D96 hook). A
+      written file is copied only while it's still the file indexed.
+    - **Its name** is the item's name reduced to letters, digits, spaces,
+      `-` and `_`, with an extension fixed by the item: a tool artifact's
+      from its type (`html`, `svg`, `mmd`, `csv`, `tsv`), never from the
+      model's `name`; a file's own only when it's one of `html`, `htm`,
+      `svg`, `mmd`, `pdf`, `xlsx`, `csv`, `tsv`, `png`, `jpg`, `jpeg`,
+      `gif`, `webp`, `heic`. Anything else is never handed to the opener
+      (no `o`).
+    - **Checked right before the launch:** each folder on the way a real
+      folder, the copy a regular file, never a link; a changed copy is
+      deleted and nothing is opened.
+    - **Deleted** a minute after the launch (the viewer may still be
+      reading it), by housekeeping after a day, and with the session's
+      bucket when it expires or the session is deleted.
   - **`/artifacts save ID [PATH]`** saves the latest version into the
     project: `PATH` from the session's folder (`~/` from home), checked
     to be inside the project with stage 1's `save_target`. A file in the
     way asks Keep or Replace, as `/shared save` does ("never overwrites a
-    file without asking"); Replace writes the copy beside it and renames
-    it over it, replacing a link there rather than following it, never a
-    folder. The phone's route still never replaces (409 `exists`). The
+    file without asking"). Replace opens the destination's folder once
+    (never through a link), checks it's inside the project as opened,
+    writes the copy there under a short name (`.telchar-save-…`) and
+    renames it over the file in that same open folder, so a folder
+    swapped meanwhile changes nothing; a link there is replaced, never
+    followed, and a folder there is never replaced. The phone's route still never replaces (409 `exists`). The
     phone's protected and secret path checks aren't applied: the person
     at the terminal chose the path.
   - **`/shared`** lists the bucket's `shared` items, each with its id and
