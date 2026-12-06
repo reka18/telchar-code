@@ -327,7 +327,7 @@
           "const": 1
         },
         "features": {
-          "description": "What this machine supports; a client hides what isn't listed. \"watch\": the read routes and event streams (a feature, not a grant: every grant may use every feature listed); \"control\": abort, prompt answers and config; \"session_reply\": sending messages and slash commands; \"attachments\": photos with a message. \"undo\", \"diff\", \"jobs\", \"read_state\": undo and redo, a session's changes, its commands, and the device's read state. \"media_meta\": ?media=meta on the snapshot and messages routes, and GET /v1/sessions/{id}/media/{ref}. \"detail_low\": ?detail=low on the event streams, the snapshot and the messages route; \"tool_output\": GET /v1/sessions/{id}/tools/{call_id}/output; \"snapshot_limit\": ?limit=N on the snapshot. \"compression\": event streams as frames with each event compressed on its own (Accept: application/x-telchar-events-1), and Accept-Encoding on the two output routes. \"session_files\": HEAD and GET /v1/sessions/{id}/files/open, opening the session's files (D105); \"share_upload\": POST /v1/sessions/{id}/uploads and its pieces, sharing a file into the session's shared folder, and \"shared\" on a message (D105). \"artifacts\": the session's bucket, GET /v1/sessions/{id}/artifacts and its routes, the artifact event, the snapshot's artifacts and bucket in session lists (D106). Later ones include terminal and push.",
+          "description": "What this machine supports; a client hides what isn't listed. \"watch\": the read routes and event streams (a feature, not a grant: every grant may use every feature listed); \"control\": abort, prompt answers and config; \"session_reply\": sending messages and slash commands; \"attachments\": photos with a message. \"undo\", \"diff\", \"jobs\", \"read_state\": undo and redo, a session's changes, its commands, and the device's read state. \"media_meta\": ?media=meta on the snapshot and messages routes, and GET /v1/sessions/{id}/media/{ref}. \"detail_low\": ?detail=low on the event streams, the snapshot and the messages route; \"tool_output\": GET /v1/sessions/{id}/tools/{call_id}/output; \"snapshot_limit\": ?limit=N on the snapshot. \"compression\": event streams as frames with each event compressed on its own (Accept: application/x-telchar-events-1), and Accept-Encoding on the two output routes. \"session_files\": HEAD and GET /v1/sessions/{id}/files/open, opening the session's files (D105); \"share_upload\": POST /v1/sessions/{id}/uploads and its pieces, sharing a file into the session's shared folder, and \"shared\" on a message (D105). \"artifacts\": the session's bucket, GET /v1/sessions/{id}/artifacts and its routes, the artifact event, the snapshot's artifacts and bucket in session lists (D106). \"claude_always\": a permission event with \"always\": true (a prompt Claude Code asks) may be answered \"always\" (D108). Later ones include terminal and push.",
           "type": "array",
           "items": {
             "type": "string"
@@ -1166,9 +1166,11 @@
       ],
       "properties": {
         "reply": {
+          "description": "always only for a permission event with \"always\": true (a prompt Claude Code asks, D108); otherwise it's 400 bad_request.",
           "enum": [
             "once",
             "session",
+            "always",
             "reject"
           ]
         },
@@ -1610,6 +1612,10 @@
                 "type": "string"
               }
             },
+            "always": {
+              "description": "Present and true for a prompt Claude Code asks in the session's own turn with a rule to save: the phone may answer always, and Claude Code saves the save lines' rules (D108). Absent otherwise.",
+              "type": "boolean"
+            },
             "origin": {
               "description": "Who started the turn that asks, as turn_start has it.",
               "$ref": "#/$defs/origin"
@@ -1664,7 +1670,7 @@
               ]
             },
             "reply": {
-              "description": "once, session, always or reject for a permission (always only from the terminal); the answers (or null, dismissed) for a question. On a timeout: reject for a permission (the model is told \"Nobody answered within <time>.\"), null for a question."
+              "description": "once, session, always or reject for a permission (always from the terminal, or from a device for a permission event with always: true); the answers (or null, dismissed) for a question. On a timeout: reject for a permission (the model is told \"Nobody answered within <time>.\"), null for a question."
             },
             "by": {
               "description": "Who answered: kind terminal, device (name is the device's) or timeout (remote.prompt_timeout ran out).",

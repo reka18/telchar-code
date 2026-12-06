@@ -474,9 +474,12 @@ them, such as its MCP servers).
   agent has nobody to ask and refuses it. *Once* allows the
   call; *for this session* adds the rule below for the rest of Claude
   Code's session; *always* has Claude Code save it; *no* refuses it, and
-  stops the turn unless you say why. A phone, or a turn another session
-  started, never answers *always*, and an unanswered phone prompt is
-  refused after `remote.prompt_timeout`.
+  stops the turn unless you say why. A phone with control of the session
+  may answer *always* too, saving the same rule (for Telchar's own
+  prompts a phone still can't). A turn another session started, such as a
+  headless agent's ask, never answers *always*, only *once* or *for this
+  session*. An unanswered phone prompt is refused after
+  `remote.prompt_timeout`.
 - **What *always* saves** ([D108](decisions/d108.md)) is shown in the
   prompt, with where it applies: `always: allow mcp__github__get_issue in
   every folder`. When Claude Code suggests a rule, it's Claude Code's
@@ -500,7 +503,7 @@ them, such as its MCP servers).
   Code reads as a wildcard; a relative path or one with `..` or a
   wildcard; AskUserQuestion and the plan-mode tools), only *once* and
   *no* are offered. A rule saved this way never gets past the guard
-  below or `--read-only`.
+  below or `--read-only` (which denies every MCP tool, below).
 - **The host's files stay protected:** Telchar's own hook, which Claude
   Code runs before any rule and in every mode, denies a call that would
   change [the host's files](#the-hosts-files): file tools by their path,
@@ -516,7 +519,9 @@ them, such as its MCP servers).
 - **`--read-only`:** Claude Code runs in its own plan mode with only its
   reading tools (Read, Grep, Glob, WebFetch, WebSearch, TodoWrite), and
   none of Telchar's tools are offered beside them
-  ([D97](../DECISIONLOG.md#d97)).
+  ([D97](../DECISIONLOG.md#d97)). Every MCP tool is denied too, with a
+  `mcp__*` deny rule Telchar passes in `--settings`, so no allow rule in
+  your Claude settings lets one act ([D108](decisions/d108.md)).
 - **Untrusted folders:** Claude Code ignores a project's allow rules in a
   folder you never trusted in Claude Code, so more requests come to
   Telchar there. Telchar doesn't mark folders trusted for you.

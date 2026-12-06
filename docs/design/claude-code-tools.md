@@ -104,9 +104,13 @@ the control protocol). Telchar answers that request by showing it:
     mcp__… in every folder`), wrapped in the terminal, never cut. The
     lines are the request's `save`, so a phone's `permission` event and a
     bus ask to a headless agent's sender carry them too.
-  - **On the phone, never "always":** a phone answers once, session (sent
-    as a `session` rule) or no. This is today's rule for phones, kept. A
-    bus ask's sender likewise answers once, for this session or no.
+  - **On the phone, "always" for these prompts only** (D108, 2026-12-05):
+    the `permission` event carries `"always": true`, and the phone's
+    `always` saves the same rule as the terminal's. Telchar's own prompts
+    keep D42's rule (once, session or no on a phone). The relay marks the
+    prompts it asks (a thread-local scope around the ask), so a prompt
+    only titled like Claude Code's can't claim it. A bus ask's sender
+    still answers once, for this session or no (D24).
   - **Guards still win:** a call Telchar's hook refuses is refused before
     the dialog, so no rule is ever sent for it, and the hook runs before
     Claude Code's rules on every later call.
@@ -232,6 +236,11 @@ flag that holds on every provider, D96's mode included.
   (`--tools Read,Grep,Glob,WebFetch,WebSearch,TodoWrite`). Telchar's hook
   adds no read-only checks of its own; it still guards only the hosting
   files.
+  - **One exception (D108, 2026-12-05):** `--tools` limits only Claude
+    Code's built-in tools, and its docs don't say that plan mode stops an
+    MCP tool an allow rule covers. So a read-only run's `--settings` also
+    denies `mcp__*`, every MCP tool, which removes them from Claude's
+    context and outranks any allow rule, such as one "always" saved.
 - **`-m` and `--agent` with `--headless`:** both already work; their help
   text says so.
 
