@@ -942,10 +942,19 @@ async fn the_session_shows_claudes_own_turn_as_a_resumed_turn() {
         !sent.contains("conversation-checkpoint"),
         "branched: {sent}"
     );
+    // One chat process ran the whole session. The global registry may also
+    // start its one model check (a login check, no prompt) after the chat's
+    // start reports models without a context window, at its own pace: it's
+    // not a chat, so it isn't counted (#214).
+    let runs = e.fake.runs();
+    let chats: Vec<_> = runs.iter().filter(|r| !r.is_probe()).collect();
     assert_eq!(
-        e.fake.runs().iter().filter(|r| !r.args.is_empty()).count(),
-        1
+        chats.len(),
+        1,
+        "{:?}",
+        chats.iter().map(|r| &r.args).collect::<Vec<_>>()
     );
+    assert!(runs.iter().all(|r| !r.is_probe() || r.users().is_empty()));
     drop(s);
     close_global().await;
     check(&e.fake);
