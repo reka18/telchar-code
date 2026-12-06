@@ -256,6 +256,10 @@ impl Launch {
                 "PostToolUse": [{"hookCallbackIds": [HOOK_AFTER]}],
                 "PreSkillShellCommand": [{"hookCallbackIds": [HOOK_SKILL], "onFailure": "block"}],
             });
+            // Telchar can stop one task (`stop_task`), so an interrupt (Esc)
+            // stops only the turn and spares background agents (D109).
+            // Without it Claude Code kills them with the turn.
+            r["perTaskStopAffordance"] = Value::Bool(true);
         } else if self.chat {
             r["hooks"] = json!({
                 "PreToolUse": [{"hookCallbackIds": [HOOK_BEFORE]}],
@@ -484,6 +488,10 @@ mod tests {
         assert!(a
             .iter()
             .any(|x| x == "--tools=Read,Grep,Glob,WebFetch,WebSearch,TodoWrite"));
+        // So no agent, background or not, can be started (D109).
+        for t in READ_ONLY_TOOLS.split(',') {
+            assert!(!["Agent", "Task"].contains(&t), "{t}");
+        }
         let a = chat(Some(own(false))).args();
         assert!(!a.iter().any(|x| x.starts_with("--permission-mode")));
         assert!(!a.iter().any(|x| x.starts_with("--tools")));
@@ -515,6 +523,27 @@ mod tests {
         assert!(!env.contains_key("TELCHAR_SERVER_TOKEN"));
         assert_eq!(env["MAX_MCP_OUTPUT_TOKENS"], "200000");
         assert_eq!(env["CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK"], "1");
+    }
+
+    /// D109: only a chat on Claude Code's own tools declares that Telchar
+    /// stops tasks one by one, so Esc spares its background agents; a
+    /// chat on Telchar's tools (no Claude Code agents) and a login check
+    /// never do.
+    #[test]
+    fn only_own_tools_chats_declare_the_per_task_stop() {
+        for read_only in [false, true] {
+            let init = chat(Some(own(read_only))).initialize();
+            assert_eq!(init["perTaskStopAffordance"], json!(true), "{init}");
+        }
+        assert!(chat(None)
+            .initialize()
+            .get("perTaskStopAffordance")
+            .is_none());
+        let check = Launch {
+            chat: false,
+            ..chat(Some(own(false)))
+        };
+        assert!(check.initialize().get("perTaskStopAffordance").is_none());
     }
 
     #[test]

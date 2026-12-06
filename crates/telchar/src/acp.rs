@@ -1205,8 +1205,19 @@ impl AcpAsker {
             ) {
                 (Some("selected"), Some("once")) => Reply::Once,
                 (Some("selected"), Some("always")) => Reply::Always,
+                (Some("selected"), _) => Reply::Reject(None),
+                // Cancelled with no turn to cancel: the editor couldn't
+                // take it (D109).
+                _ if telchar_core::permission::asked_between_turns() => {
+                    Reply::Reject(Some(telchar_core::permission::NO_CLIENT.into()))
+                }
                 _ => Reply::Reject(None),
             },
+            // The editor can't take it: between turns that is nobody to
+            // answer, not a person's refusal (D109).
+            _ if telchar_core::permission::asked_between_turns() => {
+                Reply::Reject(Some(telchar_core::permission::NO_CLIENT.into()))
+            }
             _ => Reply::Reject(None),
         })
     }
@@ -2277,6 +2288,9 @@ impl Agent {
         s.set_id(slot.id.clone());
         s.share_approvals(slot.approvals.clone());
         s.adopt_jobs(slot.jobs.clone());
+        // The editor answers a background agent's prompt between turns, or
+        // it is refused when it can't (D109, Q2).
+        s.answer_claude_between_turns();
         #[cfg(test)]
         let hub = tests::hub_for(&slot.cwd).unwrap_or_else(|| self.hub.clone());
         #[cfg(not(test))]
