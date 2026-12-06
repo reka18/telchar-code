@@ -125,7 +125,11 @@ once:
   one that opens it while Telchar runs: it is kept in memory only (at most
   16 per session), so quitting Telchar first loses it from Telchar's
   history, though it stays in Claude Code's. One-shot runs wait for the
-  agents too, not for background shells or monitors.
+  agents too, not for background shells or monitors. `telchar session
+  list` shows a session's running agents (`· 2 background agents
+  running`, and `background_agents` in `--json`), as the process holding
+  the session records them in the session database; the rows of a process
+  that crashed aren't counted, and are cleared when next read.
 
 A session's commands last as long as the session: they keep
 running when a later turn is interrupted, cancelled or aborted, when you

@@ -136,12 +136,14 @@ impl Runner {
                 let out = self.device_undo(&r.device, undo);
                 let _ = r.reply.send(out);
             }
-            // The hub answers these itself: from the session's jobs, and
-            // from its events.
+            // The hub answers these itself: from the session's jobs, its
+            // Claude Code's background agents, and its events.
             Command::Jobs
             | Command::JobOutput { .. }
             | Command::CancelJob(_)
             | Command::Background
+            | Command::Agents
+            | Command::StopAgent(_)
             | Command::ToolOutput { .. } => {
                 let _ = r
                     .reply

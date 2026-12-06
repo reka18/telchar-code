@@ -98,6 +98,8 @@ pub mod watchdog;
 #[cfg(all(test, feature = "remote"))]
 mod addrs_tests;
 #[cfg(all(test, unix, feature = "remote"))]
+mod agents_tests;
+#[cfg(all(test, unix, feature = "remote"))]
 mod artifacts_tests;
 #[cfg(all(test, unix, feature = "remote"))]
 mod compression_tests;

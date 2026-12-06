@@ -13,6 +13,7 @@ pub mod blob;
 pub mod bus;
 pub mod catalog;
 pub mod child_env;
+pub mod claude_agents;
 pub mod codemode;
 pub mod codemode_catalog;
 pub mod command;

@@ -404,6 +404,39 @@ const CONTEXT_TABLE: &str = "CREATE TABLE IF NOT EXISTS session_context (
     session_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT, removed INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session_id, key));";
 
+/// Claude Code's background agents running now, recorded by the process
+/// holding each session (D109) so `telchar session list` can say so: each
+/// row with its holder's pid and start time, so a row a crashed holder
+/// left is told apart (and cleared when read).
+const AGENTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS session_agents (
+    session_id TEXT NOT NULL, task_id TEXT NOT NULL, description TEXT NOT NULL,
+    started INTEGER NOT NULL, pid INTEGER NOT NULL, pid_start INTEGER NOT NULL,
+    PRIMARY KEY (session_id, task_id));";
+
+/// The most background agents recorded per session: past it the newest
+/// are left out (the count stays right up to it).
+pub const MAX_AGENT_ROWS: usize = 256;
+
+/// The process holding a session, as its background agents' rows name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Holder {
+    pub pid: u32,
+    /// When it started (a platform clock; 0 when unknown), so a reused pid
+    /// is not taken for it.
+    pub start: i64,
+}
+
+/// One of Claude Code's background agents a process recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRow {
+    pub session_id: String,
+    pub task_id: String,
+    pub description: String,
+    /// When it started, in ms since the epoch.
+    pub started: i64,
+    pub holder: Holder,
+}
+
 /// Whether the database has table `name`.
 fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row(
@@ -1002,6 +1035,84 @@ impl Store {
             tx.commit()?;
             Ok(h == holder)
         })
+    }
+
+    /// Record `agents` (task id, description, start) as the background
+    /// agents `holder` runs for session `id` now, replacing what it
+    /// recorded before (D109). An empty list clears them.
+    pub fn set_agents(
+        &self,
+        id: &str,
+        holder: Holder,
+        agents: &[(String, String, i64)],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        retry_busy(|| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(AGENTS_TABLE)?;
+            tx.execute(
+                "DELETE FROM session_agents WHERE session_id = ?1 AND pid = ?2 AND pid_start = ?3",
+                params![id, holder.pid, holder.start],
+            )?;
+            for (task, description, started) in agents.iter().take(MAX_AGENT_ROWS) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO session_agents
+                     (session_id, task_id, description, started, pid, pid_start)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, task, description, started, holder.pid, holder.start],
+                )?;
+            }
+            tx.commit()
+        })?;
+        Ok(())
+    }
+
+    /// The background agents recorded for every session (D109), those
+    /// whose holder `alive` says is gone left out and deleted.
+    pub fn agents(&self, alive: &dyn Fn(Holder) -> bool) -> Result<Vec<AgentRow>> {
+        let conn = self.conn.lock().unwrap();
+        if !has_table(&conn, "session_agents")? {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<AgentRow> = {
+            let mut q = conn.prepare(
+                "SELECT session_id, task_id, description, started, pid, pid_start
+                 FROM session_agents ORDER BY started, task_id",
+            )?;
+            let it = q.query_map([], |r| {
+                Ok(AgentRow {
+                    session_id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    description: r.get(2)?,
+                    started: r.get(3)?,
+                    holder: Holder {
+                        pid: r.get(4)?,
+                        start: r.get(5)?,
+                    },
+                })
+            })?;
+            it.collect::<rusqlite::Result<_>>()?
+        };
+        let mut keep = Vec::new();
+        let mut gone: Vec<Holder> = Vec::new();
+        for r in rows {
+            if gone.contains(&r.holder) {
+                continue;
+            }
+            if alive(r.holder) {
+                keep.push(r);
+            } else {
+                gone.push(r.holder);
+            }
+        }
+        for h in gone {
+            // Best effort: a read-only database still lists the live ones.
+            let _ = conn.execute(
+                "DELETE FROM session_agents WHERE pid = ?1 AND pid_start = ?2",
+                params![h.pid, h.start],
+            );
+        }
+        Ok(keep)
     }
 
     /// Give up the turn lease if `holder` has it.

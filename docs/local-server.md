@@ -172,7 +172,11 @@ ends is resumed the same way ([D109](decisions/d109.md)), with a
 `background agent "…" finished` notice and `resumed: true`. In
 `GET /sessions/{id}` the agent's report is the user message before that
 turn's reply whose text part carries `report`, the heading to show in its
-place.
+place. On the events stream, the `notice` for a recorded report carries
+the heading in `message` and the report itself in `report`. A change
+that needs a new Claude Code process (another agent's prompt, say) while
+background agents run doesn't stop them: Claude Code goes on as it was,
+a `notice` says the change applies once they end, and it does.
 
 A message posted before the command finishes runs as usual and reports the
 command itself, so the session is not resumed for it again. While a resumed

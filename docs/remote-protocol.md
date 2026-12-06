@@ -351,7 +351,7 @@ a grant on the session may use all of them: every grant is control.
 {"id": "<node id>", "name": "my-mac", "version": "0.8.0", "protocol": 1,
  "features": ["watch", "control", "session_reply", "attachments", "undo", "diff", "jobs", "read_state",
               "media_meta", "detail_low", "tool_output", "snapshot_limit", "compression",
-              "session_files", "share_upload", "artifacts", "claude_always"],
+              "session_files", "share_upload", "artifacts", "claude_always", "agents"],
  "relay": "https://relay.example.com/",
  "addrs": ["192.168.1.20:61823", "100.64.0.7:61823"]}
 ```
@@ -394,6 +394,7 @@ listed:
 | `share_upload` | Sharing a document or image from the phone into the session, in resumable pieces, and `shared` on a message ([Sharing a file](#sharing-a-file)). |
 | `artifacts` | The session's bucket: its artifacts, the renderable files it wrote and the files shared into it, the `artifact` event, the snapshot's `artifacts`, the session list's `bucket`, and saving an item into the session's folder ([A session's artifacts](#a-sessions-artifacts)). |
 | `claude_always` | Answering `always` to a prompt Claude Code asks, one whose `permission` event has `"always": true` ([Answering prompts](#answering-prompts), [D108](decisions/d108.md)). |
+| `agents` | Claude Code's background agents ([D109](decisions/d109.md)): `agents` on each session, the [agents routes](#background-agents), the `agent_started`, `agent_progress` and `agent_ended` events, and `report` on a recorded report's `notice`. |
 | `sessions_host` | Starting, reopening and stopping background sessions ([Background sessions](#background-sessions)). Listed only while the host can start them. |
 
 With `sessions_host`, the machine also says what a phone may start
@@ -435,7 +436,10 @@ the session's stored history (`null` with none: it rises with each
 message, each turn's start and end, an undo) and `read_seq` the newest one
 this device marked read (`null` before it marked any): see
 [Read state](#read-state). A session whose bucket has items has `bucket:
-{items, expires_at, unsaved}` ([Expiry](#expiry)).
+{items, expires_at, unsaved}` ([Expiry](#expiry)). `agents` is how many
+of Claude Code's background agents run in it ([Background
+agents](#background-agents)): 0 for a closed session and on other
+providers, so the list can say a session is still working.
 
 `GET /v1/sessions/{id}` adds:
 
@@ -613,7 +617,10 @@ Every event has an envelope:
 | `permission` | `id`, `action`, `resources`, `title`, `save`, `origin` (who started the turn asking, as `turn_start` has it), `always: true` when a phone may answer `always` (a prompt Claude Code asks, [D108](decisions/d108.md)), and for an edit, write or patch `diff`. See [Answering prompts](#answering-prompts). |
 | `question` | `id`, `prompts`, `origin`. |
 | `prompt_resolved` | `id` (the permission's or question's), `kind`, `reply`, `by: {kind, name}`: `terminal`, `device` (with its name) or `timeout`. |
-| `notice` | `message`. |
+| `notice` | `message`. A background agent's report Telchar recorded ([D109](decisions/d109.md)) also has `report`, the report as the model reads it, with its heading (`background agent "…" finished`) in `message`. |
+| `agent_started` | `id`, `description`, `agent_type`, `started` (milliseconds since the Unix epoch): one of Claude Code's [background agents](#background-agents) started. Like the two below, it can come between turns, with `turn: null`. |
+| `agent_progress` | `id`, `tokens`, `tool_uses`, `last_tool`, `summary`: at most one every 10 seconds per agent. Not in a [low detail](#low-detail) stream. |
+| `agent_ended` | `id`, `status` (`completed`, `failed`, `killed` or `stopped`), `summary`: Claude Code's, or why Telchar stopped it (`Stopped: Telchar closed the session`, `Stopped: stopped from a paired device`, `Stopped: you stopped it in the terminal`, `Stopped: Claude Code restarted for a change`). |
 | `retry` | `attempt`, `error`, `wait_ms`. |
 | `todos`, `media`, `step_end`, `compacted`, `child_start`, `child_end`, `child_text`, `child_reasoning`, `tool_progress` | As `telchar serve` sends them. |
 | `config` | `agent`, `model`, `effort`: the selection changed. |
@@ -726,7 +733,10 @@ snapshot taken after a turn ends shows its messages, not its permission
 requests and questions. And a stored user message's parts can be longer
 than the turn's `user_message`, when the prompt brought in a skill, a
 command's template or a mentioned file's text; its `text` is the same as
-the `user_message`'s.
+the `user_message`'s. A background agent's report recorded during the
+turn (a `notice` with `report`) rebuilds as the stored history has it: a
+user message whose text parts carry `report`, consecutive reports in one
+message.
 
 ## Low detail
 
@@ -744,8 +754,8 @@ it has in the full stream. So a low stream has holes in seq, and they
 mean nothing. The cursor is still the last id received, and a client
 still applies what's above it.
 
-- **Left out:** `tool_output`, `tool_progress`, `reasoning` and
-  `child_reasoning`.
+- **Left out:** `tool_output`, `tool_progress`, `agent_progress`,
+  `reasoning` and `child_reasoning`.
 - **Thinking.** The first `reasoning` event of a block comes as
 
   ```json
@@ -1016,6 +1026,8 @@ content: the prompt sent, the reply given, the abort, the change.
 | `GET /v1/sessions/{id}/jobs/{jid}/output` | A command's output, a page at a time. |
 | `POST /v1/sessions/{id}/jobs/{jid}/cancel` | Stop one. |
 | `POST /v1/sessions/{id}/background` | Move the running turn's commands to the background. |
+| `GET /v1/sessions/{id}/agents` | Claude Code's background agents running in the session. |
+| `POST /v1/sessions/{id}/agents/{aid}/stop` | Stop one. |
 
 ### Sending a message
 
@@ -1392,6 +1404,46 @@ The running turn's foreground commands move to the background, as the
 terminal's background key does: `{"backgrounded": [{"id": "…", "command": "…"}]}`
 (empty when none ran). The model is told, and goes on. Audited as
 `backgrounded`.
+
+### Background agents
+
+On Claude Code's own tools, an agent the model starts in the background
+keeps running after its turn ([D109](decisions/d109.md)), until it ends
+or the session closes. On a machine with the `agents` feature, the
+process holding the session answers for them, from what its Claude Code
+runs; a closed session has none (409 `closed`). Background commands are
+in `jobs`, and a subagent running inside a turn isn't listed.
+
+```
+GET /v1/sessions/{id}/agents
+```
+
+```json
+[{"id": "a7f3c2e9b1d4e6f8", "description": "Review the parser", "type": "general-purpose",
+  "started": 1764300000000, "tokens": 9800, "tool_uses": 7, "last_tool": "Bash",
+  "summary": null}]
+```
+
+The running agents (and workflows), oldest first. `description` is what
+the model asked it to do: show it as text. `last_tool` and `summary` are
+`null` until Claude Code says. The `agent_*` events keep a list up to
+date, and each session's `agents` says how many run.
+
+```
+POST /v1/sessions/{id}/agents/{aid}/stop
+```
+
+`{"stopped": true}` when Claude Code was asked to stop it (its
+`agent_ended` follows, `summary` `Stopped: stopped from a paired
+device`), `false` when it had already ended. The turn, if one runs, goes
+on. 404 `not_found` for an id that isn't one of this session's
+background agents: unknown, a background command's, a subagent inside a
+turn, or another session's. 409 `unavailable` when the stop couldn't be
+sent. Audited as `agent_stopped`.
+
+A change of agent from `PUT /config` that needs Claude Code restarted
+(another agent's prompt) doesn't stop the agents: Claude Code goes on as
+it was, a `notice` says so, and the change applies once they end.
 
 ### Read state
 

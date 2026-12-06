@@ -662,6 +662,7 @@ mod footer {
             usage: vec!["$1.00".into()],
             session: true,
             show_details: true,
+            agents: 0,
         };
         let (left, right) = prompt_footer(&f, &keys);
         assert_eq!(left, "ctrl+j 1 subagent · 1 shell · $1.00");
@@ -679,6 +680,7 @@ mod footer {
             usage: vec!["1K (10%)".into(), "$1.00".into()],
             session: true,
             show_details: true,
+            agents: 0,
         };
         let (left, right) = prompt_footer(&f, &keys);
         assert_eq!(

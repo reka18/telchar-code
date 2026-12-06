@@ -204,6 +204,29 @@ pub(crate) fn flag(b: &telchar_core::artifact::Summary, now: i64, colour: bool) 
     })
 }
 
+/// How many of Claude Code's background agents run in each session, as
+/// the processes holding them recorded (D109); a crashed holder's rows
+/// aren't counted, and are cleared.
+pub(crate) fn agent_counts(db: &Store) -> HashMap<String, usize> {
+    let mut out: HashMap<String, usize> = HashMap::new();
+    for r in telchar_core::claude_agents::recorded(db) {
+        *out.entry(r.session_id).or_default() += 1;
+    }
+    out
+}
+
+/// What a `session list` line adds for a session with background agents
+/// running (D109): `  · 2 background agents running`; nothing for none.
+pub(crate) fn agents_flag(n: usize) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    format!(
+        "  · {} running",
+        telchar_core::claude_agents::count_words(n)
+    )
+}
+
 #[cfg(test)]
 #[path = "sessionctl_tests.rs"]
 mod tests;

@@ -75,6 +75,27 @@ pub struct Tool {
     /// The tool calls an `execute` call's program made, as its progress
     /// reported them (counted in low verbosity's activity summary).
     pub calls: Vec<super::group::Call>,
+    /// The background agent a Claude Code `Agent` call started, as its
+    /// task events last showed it (D109): the card says it runs in the
+    /// background, and how it ended.
+    pub bg: Option<BgCard>,
+}
+
+/// A background agent, as the card of the call that started it shows it
+/// (D109).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BgCard {
+    pub description: String,
+    pub running: bool,
+    /// How it ended: `completed`, `failed`, `stopped`, `killed`.
+    pub status: Option<String>,
+    pub summary: Option<String>,
+    /// Why Telchar stopped it, when it did.
+    pub why: Option<String>,
+    pub tokens: u64,
+    /// When it started and (once seen ended) ended, in ms since the epoch.
+    pub started: u64,
+    pub ended: Option<u64>,
 }
 
 /// Most bytes of a running command's output kept for its row.
@@ -408,6 +429,12 @@ pub enum Action {
     Investigate(String),
     /// Stop the background command (the shell panel's kill).
     KillShell(String),
+    /// Stop Claude Code's background agent `id` after asking (the
+    /// subagent panel's ctrl+d, D109).
+    StopAgent {
+        id: String,
+        description: String,
+    },
     /// Open the URL in the browser (a form's external link).
     OpenUrl(String),
     /// Open a session or a folder from the open menu (the UI restarts
@@ -523,6 +550,15 @@ pub struct App {
     pub cwd: std::path::PathBuf,
     /// The session's background commands still running.
     pub background: usize,
+    /// Claude Code's background agents running in the session (D109),
+    /// oldest first.
+    pub agents: Vec<telchar_ai::claude_agent::tasks::Task>,
+    /// The time of the frame drawn, in ms since the epoch: the panel's
+    /// elapsed times (0 in tests, which set it).
+    pub clock_ms: u64,
+    /// How many entries the transcript had when the cards last took the
+    /// task table, so a rebuilt transcript takes it again.
+    cards_at: usize,
     /// The subagents running now, outermost first.
     children: Vec<Child>,
     /// The call running the outermost of them, whose row shows them.
@@ -1742,6 +1778,9 @@ impl App {
             | Ev::Focus(_)
             | Ev::Hangup
             | Ev::Leave(_)
+            | Ev::StopAgent { .. }
+            | Ev::Restart(_)
+            | Ev::CloseTab(_)
             | Ev::Select { .. }
             | Ev::UpgradeChecked(..)
             | Ev::Files(_)
@@ -2490,7 +2529,10 @@ impl App {
             // Down opens the panel only when it has something to show;
             // the palette's command always does.
             "session.child.first"
-                if !via_leader && self.background == 0 && self.subagents().is_empty() =>
+                if !via_leader
+                    && self.background == 0
+                    && self.agents.is_empty()
+                    && self.subagents().is_empty() =>
             {
                 return None
             }
@@ -2851,6 +2893,49 @@ impl App {
         self.toast(t);
     }
 
+    /// Bring the cards of Claude Code's `Agent` calls up to date with what
+    /// its task table says of the background agents they started (D109),
+    /// at `now` (ms since the epoch). A card keeps what it last showed
+    /// once its process is gone.
+    pub fn apply_tasks(&mut self, tasks: &[telchar_ai::claude_agent::tasks::Task], now: u64) {
+        use telchar_ai::claude_agent::tasks::HOLDING_KINDS;
+        self.cards_at = self.entries.len();
+        for e in &mut self.entries {
+            let Entry::Tool(t) = e else { continue };
+            let Some(task) = tasks.iter().find(|k| {
+                k.tool_use_id.as_deref() == Some(t.id.as_str())
+                    && k.background
+                    && k.parent.is_none()
+                    && HOLDING_KINDS.contains(&k.kind.as_str())
+            }) else {
+                continue;
+            };
+            let ended = match &t.bg {
+                _ if task.running => None,
+                Some(BgCard {
+                    ended: Some(at), ..
+                }) => Some(*at),
+                _ => Some(now),
+            };
+            t.bg = Some(BgCard {
+                description: task.description.clone(),
+                running: task.running,
+                status: task.status.clone(),
+                summary: task.summary.clone(),
+                why: task.why.clone(),
+                tokens: task.tokens,
+                started: task.started,
+                ended,
+            });
+        }
+    }
+
+    /// Whether the transcript changed since the cards last took the task
+    /// table (a call was added, or the transcript rebuilt).
+    pub fn cards_stale(&self) -> bool {
+        self.entries.len() != self.cards_at
+    }
+
     /// The session's subagents, from its transcript: those the session
     /// ran and, under each, the ones it ran.
     pub fn subagents(&self) -> Vec<super::panel::Subagent> {
@@ -2904,13 +2989,34 @@ impl App {
                 .is_some_and(|s| !km.lookup(&[id], std::slice::from_ref(s)).exact.is_empty())
         };
         let subs = self.subagents();
+        let agents = self.agents.clone();
         let Some(Modal::Panel(p)) = self.modal.as_mut() else {
             return None;
         };
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // A background agent's progress (D109): its stop, or back.
+        if let Some(id) = p.detail.clone() {
+            let Some(t) = agents.iter().find(|t| t.id == id) else {
+                // It ended: back to the list.
+                p.detail = None;
+                return None;
+            };
+            if hit("composer.subagent.interrupt") {
+                return Some(Action::StopAgent {
+                    id: t.id.clone(),
+                    description: t.description.clone(),
+                });
+            }
+            if k.code == KeyCode::Esc || k.code == KeyCode::Left {
+                p.detail = None;
+            }
+            return None;
+        }
         match p.tab {
             Tab::Subagents => {
                 let rows = subagent_rows(&subs, p.active);
+                let bg = super::panel::bg_rows(&agents, p.active);
+                let total = bg.len() + rows.len();
                 if hit("composer.subagent.up") {
                     if p.sel == 0 {
                         self.modal = None;
@@ -2920,19 +3026,34 @@ impl App {
                     return None;
                 }
                 if hit("composer.subagent.down") {
-                    if !rows.is_empty() {
-                        p.sel = (p.sel + 1) % rows.len();
+                    if total > 0 {
+                        p.sel = (p.sel + 1) % total;
                     }
                     return None;
                 }
+                // Claude Code's background agents come first (D109).
+                if let Some(t) = bg.get(p.sel) {
+                    if hit("composer.subagent.select") {
+                        p.detail = Some(t.id.clone());
+                        return None;
+                    }
+                    if hit("composer.subagent.interrupt") {
+                        // Its own stop: the turn goes on.
+                        return Some(Action::StopAgent {
+                            id: t.id.clone(),
+                            description: t.description.clone(),
+                        });
+                    }
+                }
+                let at = p.sel.checked_sub(bg.len());
                 if hit("composer.subagent.select") {
-                    let id = rows.get(p.sel).map(|(s, _)| s.id.clone())?;
+                    let id = at.and_then(|i| rows.get(i)).map(|(s, _)| s.id.clone())?;
                     self.modal = None;
                     return Some(Action::Picked(Pick::Session, id));
                 }
                 if hit("composer.subagent.interrupt") {
                     // A subagent runs inside the turn: stopping it stops the turn.
-                    let running = rows.get(p.sel).is_some_and(|(s, _)| s.running);
+                    let running = at.and_then(|i| rows.get(i)).is_some_and(|(s, _)| s.running);
                     return (running && self.busy).then_some(Action::Interrupt);
                 }
                 if ctrl && k.code == KeyCode::Char('a') {

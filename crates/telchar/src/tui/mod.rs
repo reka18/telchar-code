@@ -11,6 +11,7 @@
 //! the same way), so the model acts on the result without a prompt. A
 //! prompt sent first reports the finished command itself.
 
+mod agents_host;
 mod app;
 mod artifacts;
 mod artifacts_host;
@@ -41,6 +42,8 @@ mod tailbus_host;
 pub(crate) fn effort_spec(base: &str, variants: &[String], level: &str) -> Result<String, String> {
     effort::choose(base, &effort::levels(variants), level)
 }
+#[cfg(test)]
+mod bg_agents_tests;
 mod export_view;
 mod external;
 mod fit;
@@ -733,6 +736,7 @@ impl Runner {
     /// finished, or wait for one that still runs. Called before every
     /// redraw; a turn in progress reports finished commands itself.
     fn watch_background(&mut self) {
+        self.watch_agents();
         let Some(s) = &self.session else {
             // The session is on a turn's task: keep the last count.
             self.stop_waiting();
@@ -1090,7 +1094,16 @@ impl Runner {
         Ok(())
     }
 
+    /// Switch to agent `id`. On Claude Code its system prompt needs a new
+    /// process: with background agents running, it asks first (D109, Q6).
     fn set_agent(&mut self, id: &str) -> Result<()> {
+        if id != self.current_agent() && self.ask_restart(agents_host::Restart::Agent(id.into())) {
+            return Ok(());
+        }
+        self.apply_agent(id)
+    }
+
+    fn apply_agent(&mut self, id: &str) -> Result<()> {
         let prev = self.agent.replace(id.to_string());
         // The agent's model in this session, else its configured one.
         let configured =
@@ -2443,6 +2456,10 @@ impl Runner {
                         Ok(())
                     }
                     Some(Action::CycleAgent(d)) => self.cycle_agent(d),
+                    Some(Action::StopAgent { id, description }) => {
+                        self.ask_stop_agent(id, description);
+                        Ok(())
+                    }
                     Some(Action::Favorite(id)) => {
                         self.toggle_favorite(&id);
                         Ok(())
@@ -2475,6 +2492,13 @@ impl Runner {
             }
             Ev::Hangup => self.app.quit = true,
             Ev::Leave(why) => self.leave_now(why),
+            Ev::StopAgent {
+                session,
+                id,
+                description,
+            } => self.stop_agent(session, id, description),
+            Ev::Restart(what) => self.restart_now(*what),
+            Ev::CloseTab(session) => self.close_tab_confirmed(&session),
             Ev::Select { kind, col, row } => {
                 self.app
                     .select_event(kind, col, row, std::time::Instant::now())
@@ -3404,7 +3428,9 @@ async fn run_in(
             // The forge hammer swings while a turn runs, even when no events
             // arrive; the shell poll and toasts tick alongside it.
             let anim = r.app.animating().then_some(view::FORGE_FRAME);
-            let tick = [following.then_some(SHELL_POLL), toast, anim]
+            // Background agents' elapsed times and ends between turns.
+            let agents = (r.agents_running() > 0).then_some(agents_host::AGENT_POLL);
+            let tick = [following.then_some(SHELL_POLL), toast, anim, agents]
                 .into_iter()
                 .flatten()
                 .min();
@@ -3443,6 +3469,8 @@ async fn run_in(
         Ok(())
     }
     .await;
+    // Background agents stop with Telchar, each noted why (D109).
+    r.stop_agents_on_exit().await;
     r.close_tabs().await;
     r.stop_waiting();
     if let Some(mut t) = r.task.take() {

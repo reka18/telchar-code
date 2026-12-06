@@ -11,8 +11,8 @@
 //! the same in both details, since the replay comes through the same
 //! filter.
 //!
-//! - **Left out:** `tool_output`, `tool_progress`, `reasoning` and
-//!   `child_reasoning`.
+//! - **Left out:** `tool_output`, `tool_progress`, `agent_progress`
+//!   (D109), `reasoning` and `child_reasoning`.
 //! - **Thinking:** the first reasoning event of a block goes as
 //!   `reasoning_start` (`child_reasoning_start`), with its seq and no text.
 //! - **Text** is held up to [`TEXT_WINDOW`] per block and sent as one
@@ -205,7 +205,7 @@ impl Filter {
         let (kind, session, child) = (s("type"), s("session"), s("child"));
         let agent = (session.clone(), child.clone());
         match kind.as_str() {
-            "tool_output" | "tool_progress" => vec![],
+            "tool_output" | "tool_progress" | "agent_progress" => vec![],
             "reasoning" | "child_reasoning" => {
                 if !self.thinking.insert(agent) {
                     return vec![];

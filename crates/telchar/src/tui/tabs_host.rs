@@ -554,7 +554,7 @@ impl Runner {
                 Item {
                     title: super::display_safe(title),
                     status: Status {
-                        busy: app.is_some_and(|a| a.busy) || stopping,
+                        busy: strip_busy(app, stopping),
                         attention: app.and_then(attention),
                         unread: if i == self.tabs.shown { None } else { e.unread },
                     },
@@ -699,11 +699,65 @@ impl Runner {
         }
     }
 
-    /// Close the shown tab (`session.tab.close`): its turn and background
-    /// commands stop, and the tab selected before it (else its right, else
+    /// Close the shown tab (`session.tab.close`), asking first when a turn,
+    /// background commands or background agents run in it (D109, Q3): they
+    /// stop, and the tab selected before it (else its right, else
     /// its left neighbour) is shown. The last tab gives way to a new
     /// session; a new session with nothing in it is the last thing open.
     fn close_shown(&mut self) {
+        let fresh = self.fresh();
+        if fresh && self.tabs.entries.len() == 1 {
+            return;
+        }
+        // Background commands or agents it would stop: ask first, saying
+        // a running turn stops too (D109, Q3). A turn alone doesn't ask,
+        // as before.
+        let turn = usize::from(self.app.busy || self.stopping);
+        let commands = self.jobs.running_jobs().len();
+        let agents = self.app.agents.len();
+        let what = (commands + agents > 0)
+            .then(|| super::leave::in_tab(turn, commands, agents))
+            .flatten();
+        if let Some(what) = what {
+            let prompts = super::agents_host::yes_no(
+                "Close tab",
+                format!("Close this tab? {what}"),
+                "Close",
+                "Stop them and close it",
+            );
+            let session = self.session_id.clone();
+            self.confirm(prompts, "Close", super::bridge::Ev::CloseTab(session));
+            return;
+        }
+        self.close_shown_now();
+    }
+
+    /// The tab of `session` was agreed to close: its background agents
+    /// stop, each noted why, and the tab closes (shown first, if another
+    /// was meanwhile).
+    pub(super) fn close_tab_confirmed(&mut self, session: &str) {
+        let Some(i) = self.tabs.index_of(session) else {
+            return;
+        };
+        if i != self.tabs.shown {
+            self.select(i, false);
+        }
+        if self.session_id != session {
+            return;
+        }
+        let id = session.to_string();
+        tokio::spawn(async move {
+            telchar_core::claude_agents::stop_all(
+                &id,
+                telchar_ai::claude_agent::registry::CLOSED_SESSION,
+            )
+            .await;
+        });
+        self.close_shown_now();
+    }
+
+    /// Close the shown tab, without asking.
+    fn close_shown_now(&mut self) {
         let i = self.tabs.shown;
         let fresh = self.fresh();
         if fresh && self.tabs.entries.len() == 1 {
@@ -872,6 +926,19 @@ impl Runner {
     /// Each open tab's session, what it waits for and whether a turn runs
     /// in it (the shown one's from the runner).
     /// Background commands running in the tabs not shown.
+    /// Claude Code's background agents running in the tabs not shown
+    /// (D109).
+    pub(super) fn tab_agents_running(&self) -> usize {
+        self.tabs
+            .entries
+            .iter()
+            .map(|e| match &e.state {
+                State::Live(s) => s.app.agents.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
     pub(super) fn tab_jobs_running(&self) -> usize {
         self.tabs
             .entries
@@ -928,4 +995,11 @@ impl Runner {
             }
         }
     }
+}
+
+/// Whether a tab shows as busy in the strip: a running turn, a stop under
+/// way, or background agents running (D109), so a tab not shown still
+/// says so.
+pub(super) fn strip_busy(app: Option<&super::app::App>, stopping: bool) -> bool {
+    app.is_some_and(|a| a.busy || !a.agents.is_empty()) || stopping
 }

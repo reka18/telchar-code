@@ -4,8 +4,10 @@
 //!   case, spaces around ignored) is `/exit` or `/upgrade`; with anything
 //!   else it's a message like any other.
 //! - **Leaving asks only when something would be cut off:** a turn running
-//!   (and the subagents in it) or background commands, in any tab.
-//!   Otherwise it quits at once.
+//!   (and the subagents in it), background commands or Claude Code's
+//!   background agents (D109), in any tab. Otherwise it quits at once.
+//!   Going ahead stops the agents, each noted "Stopped: Telchar closed the
+//!   session".
 //! - **`/upgrade`** checks for a newer release, then closes the UI, runs
 //!   the upgrade the way this copy was installed (its own replacement from
 //!   a release, `brew upgrade`, or `cargo install`), and starts the new
@@ -29,9 +31,10 @@ pub(super) fn reserved(text: &str) -> Option<&'static str> {
     }
 }
 
-/// What leaving would cut off, in words: `turns` tabs with a turn running
-/// and `commands` background commands.
-pub(super) fn cut_off(turns: usize, commands: usize) -> Option<String> {
+/// What leaving would cut off, in words: `turns` tabs with a turn
+/// running, `commands` background commands and `agents` of Claude Code's
+/// background agents (D109).
+pub(super) fn cut_off(turns: usize, commands: usize, agents: usize) -> Option<String> {
     let turn = match turns {
         0 => None,
         1 => Some("a turn is running".to_string()),
@@ -42,12 +45,45 @@ pub(super) fn cut_off(turns: usize, commands: usize) -> Option<String> {
         1 => Some("1 background command is running".to_string()),
         n => Some(format!("{n} background commands are running")),
     };
-    match (turn, cmd) {
-        (None, None) => None,
-        (Some(t), None) => Some(capital(&t)),
-        (None, Some(c)) => Some(capital(&c)),
-        (Some(t), Some(c)) => Some(capital(&format!("{t} and {c}"))),
+    let agent = match agents {
+        0 => None,
+        1 => Some("1 background agent is running".to_string()),
+        n => Some(format!("{n} background agents are running")),
+    };
+    joined([turn, cmd, agent].into_iter().flatten().collect())
+}
+
+/// What closing a tab would stop, in words (D109, Q3): its turn, its
+/// background commands and its background agents, `1 background agent is
+/// running in it.`
+pub(super) fn in_tab(turn: usize, commands: usize, agents: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if turn > 0 {
+        parts.push("a turn".to_string());
     }
+    let plural = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    if commands > 0 {
+        parts.push(plural(commands, "background command"));
+    }
+    if agents > 0 {
+        parts.push(plural(agents, "background agent"));
+    }
+    let single = parts.len() == 1 && (turn > 0 || commands + agents == 1);
+    let list = joined(parts)?;
+    Some(format!(
+        "{list} {} running in it.",
+        if single { "is" } else { "are" }
+    ))
+}
+
+/// `a`, `a and b`, `a, b and c`, capitalized.
+fn joined(parts: Vec<String>) -> Option<String> {
+    let s = match parts.as_slice() {
+        [] => return None,
+        [a] => a.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    Some(capital(&s))
 }
 
 fn capital(s: &str) -> String {
@@ -128,7 +164,7 @@ impl Runner {
             .iter()
             .filter(|(_, _, busy)| *busy)
             .count();
-        let Some(what) = cut_off(turns, self.commands_running()) else {
+        let Some(what) = cut_off(turns, self.commands_running(), self.agents_running()) else {
             self.leave_now(why);
             return;
         };

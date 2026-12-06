@@ -1563,3 +1563,371 @@ async fn closing_the_session_stops_its_agents() {
     close_global().await;
     check(&e.fake);
 }
+
+// ---------------------------------------------------------------------------
+// Stage 3: showing agents, stopping them, the leaving questions and Q6
+
+impl Test {
+    /// A request like [`Test::request`] with system prompt `system`: another
+    /// agent's, which needs a new process (Q6).
+    fn request_sys(
+        &self,
+        session: &str,
+        messages: Vec<Message>,
+        system: &str,
+    ) -> registry::Request {
+        let mut options = serde_json::Map::new();
+        options.insert(
+            agent::DIRECTORY_OPTION.into(),
+            json!(self.dir.path().join("work")),
+        );
+        options.insert(agent::TOOLS_OPTION.into(), json!(agent::OWN_TOOLS));
+        options.insert(agent::PROTECTED_OPTION.into(), json!([self.hosting()]));
+        // The agent's role is part of Claude Code's system prompt.
+        options.insert(agent::AGENT_OPTION.into(), json!(system));
+        let req = Request {
+            model: "haiku".into(),
+            system: "You are a concise test assistant.".into(),
+            messages,
+            options: telchar_ai::Options::from_map(options),
+            headers: vec![
+                (agent::SESSION_HEADER.to_string(), session.to_string()),
+                (agent::KIND_HEADER.to_string(), "primary".to_string()),
+            ],
+            ..Default::default()
+        };
+        let p = Provider {
+            protocol: Protocol::ClaudeAgent,
+            name: agent::ID.into(),
+            ..Default::default()
+        };
+        agent::agent_request(&p, &req).unwrap()
+    }
+}
+
+/// A background shell's `task_started`: listed, never an agent.
+fn shell_started(id: &str) -> Value {
+    json!({"type": "system", "subtype": "task_started", "task_id": id,
+           "description": "npm run dev", "task_type": "local_bash",
+           "is_backgrounded": true, "session_id": "s", "uuid": format!("u-{id}")})
+}
+
+// The panel's ctrl+d and a device's stop (`stop_agent`): a running agent is
+// stopped with `stop_task` and the reason recorded; an id that's unknown,
+// a background shell's, or another session's agent is refused without
+// asking Claude Code; once ended, it says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_one_agent_records_why_and_refuses_anything_else() {
+    use registry::AgentStop;
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            exchange_part(REC, "stop"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-s3-stop").await;
+    run.push(&shell_started("bash-1")).await;
+    until("the shell is listed", || {
+        t.registry.tasks("bg-s3-stop").len() == 2
+    })
+    .await;
+    for (session, id) in [
+        ("bg-s3-stop", "no-such-task"),
+        ("bg-s3-stop", "bash-1"),
+        ("bg-s3-other", AGENT),
+        ("bg-s3-stop", "../../etc"),
+        ("bg-s3-stop", ""),
+    ] {
+        let r = t.registry.stop_agent(session, id, "x").await;
+        assert_eq!(r, Ok(AgentStop::Unknown), "{session} {id}");
+    }
+    assert!(run.requests("stop_task").is_empty());
+    let r = within(
+        "stopped",
+        t.registry
+            .stop_agent("bg-s3-stop", AGENT, registry::STOPPED_HERE),
+    )
+    .await;
+    assert_eq!(r, Ok(AgentStop::Stopped));
+    assert_eq!(run.requests("stop_task")[0]["request"]["task_id"], AGENT);
+    until("the agent ended", || {
+        t.registry.agents("bg-s3-stop").is_empty()
+    })
+    .await;
+    let task = t
+        .registry
+        .tasks("bg-s3-stop")
+        .into_iter()
+        .find(|k| k.id == AGENT)
+        .unwrap();
+    assert_eq!(task.why.as_deref(), Some(registry::STOPPED_HERE));
+    assert_eq!(
+        t.registry.stop_agent("bg-s3-stop", AGENT, "x").await,
+        Ok(AgentStop::Ended)
+    );
+    assert_eq!(run.requests("stop_task").len(), 1);
+    t.close().await;
+    check(&t.fake);
+}
+
+// Q3: going ahead with leaving stops every agent with `stop_task`, each
+// noted why first; a session with none asks Claude Code nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_stops_each_agent_noting_why() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            exchange_part(REC, "stop"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-s3-leave").await;
+    assert_eq!(t.registry.stop_agents("bg-s3-none", "x").await, 0);
+    t.registry
+        .note_agents("bg-s3-leave", registry::CLOSED_SESSION);
+    assert_eq!(
+        t.registry.agents("bg-s3-leave")[0].why.as_deref(),
+        Some(registry::CLOSED_SESSION),
+        "noted before the stop is even sent"
+    );
+    let n = within(
+        "stopped",
+        t.registry
+            .stop_agents("bg-s3-leave", registry::CLOSED_SESSION),
+    )
+    .await;
+    assert_eq!(n, 1);
+    until("the agent ended", || {
+        t.registry.agents("bg-s3-leave").is_empty()
+    })
+    .await;
+    assert_eq!(run.requests("stop_task").len(), 1);
+    assert_eq!(
+        t.registry.tasks("bg-s3-leave")[0].status.as_deref(),
+        Some("stopped")
+    );
+    t.close().await;
+    check(&t.fake);
+}
+
+// Q6, elsewhere than the terminal: a change that needs a new process (the
+// system prompt of another agent) keeps the current process while a
+// background agent runs, saying so once; the reply comes from that same
+// process, and the agent goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_waits_for_the_agents() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-s3-q6").await;
+    assert_eq!(t.registry.take_deferred("bg-s3-q6"), None);
+    let r = t.request_sys("bg-s3-q6", followup(), "You are the plan agent.");
+    let parts = within(
+        "the reply finished",
+        collect(agent::stream_with(&t.registry, r)),
+    )
+    .await;
+    assert_eq!(error(&parts), None);
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    assert_eq!(t.fake.runs().len(), 1, "the process was kept");
+    assert!(!run.closed.is_open());
+    assert_eq!(t.registry.agents("bg-s3-q6").len(), 1, "the agent goes on");
+    let n = t.registry.take_deferred("bg-s3-q6").expect("said why");
+    assert!(
+        n.contains("1 background agent") && n.contains("once they end"),
+        "{n}"
+    );
+    assert_eq!(t.registry.take_deferred("bg-s3-q6"), None, "said once");
+    assert!(run.requests("stop_task").is_empty());
+    t.close().await;
+    check(&t.fake);
+}
+
+// Q6 in the terminal, agreed: the agents stop (noted why) and the change
+// restarts Claude Code at the next request, though the stop's end may not
+// have been read yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agreed_restart_stops_the_agents_and_restarts() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            exchange_part(REC, "stop"),
+            expect_interrupt(),
+            guarded_startup(),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-s3-q6b").await;
+    within("agreed", t.registry.allow_restart("bg-s3-q6b")).await;
+    assert_eq!(run.requests("stop_task").len(), 1);
+    let r = t.request_sys("bg-s3-q6b", followup(), "You are the plan agent.");
+    let parts = within(
+        "the reply finished",
+        collect(agent::stream_with(&t.registry, r)),
+    )
+    .await;
+    assert_eq!(error(&parts), None);
+    assert_eq!(t.fake.runs().len(), 2, "a new process");
+    within("the old one stopped", run.closed.wait()).await;
+    assert_eq!(t.registry.take_deferred("bg-s3-q6b"), None);
+    t.close().await;
+    check(&t.fake);
+}
+
+// `telchar session list` reads what runs from the session database: the
+// process holding the session records each running agent there, removes
+// it when it ends, and clears them all when the session is let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_agents_are_recorded_for_session_list() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let db = Arc::new(telchar_core::store::Store::open(&t.dir.path().join("t.db")).unwrap());
+    let rec = telchar_core::claude_agents::Recorder::start_in(
+        "bg-s3-rows",
+        db.clone(),
+        t.registry.clone(),
+    )
+    .unwrap();
+    let rows = |db: &telchar_core::store::Store| telchar_core::claude_agents::recorded(db);
+    assert!(rows(&db).is_empty());
+    let run = t.launch("bg-s3-rows").await;
+    until("the agent is recorded", || rows(&db).len() == 1).await;
+    let r = &rows(&db)[0];
+    assert_eq!(
+        (r.session_id.as_str(), r.task_id.as_str()),
+        ("bg-s3-rows", AGENT)
+    );
+    assert_eq!(r.description, "Review the parser");
+    assert_eq!(r.holder, telchar_core::claude_agents::this_holder());
+    run.push(&shell_started("bash-2")).await;
+    run.push_all(&part_replies(REC, "end")).await;
+    until("its row is gone", || rows(&db).is_empty()).await;
+    drop(rec);
+    assert!(rows(&db).is_empty());
+    t.close().await;
+    check(&t.fake);
+}
+
+/// A device's view of the test registry.
+struct Source(Registry);
+
+impl telchar_core::remote::tap::AgentSource for Source {
+    fn tasks(&self, session: &str) -> Vec<agent::tasks::Task> {
+        self.0.tasks(session)
+    }
+    fn changes(&self, session: &str) -> tokio::sync::watch::Receiver<u64> {
+        self.0.wake(session)
+    }
+    fn stop<'a>(
+        &'a self,
+        session: &'a str,
+        id: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<registry::AgentStop, String>> + Send + 'a>,
+    > {
+        Box::pin(self.0.stop_agent(session, id, registry::STOPPED_REMOTE))
+    }
+}
+
+// The phone's list and stop, answered from the registry over the fake: the
+// running agent with its progress, not the background shell; another
+// session lists nothing; an unknown or shell id is 404; a stop of the
+// agent asks Claude Code and records a device stopped it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_phone_lists_and_stops_agents_from_the_registry() {
+    use telchar_core::remote::tap::{agents_answer, Command};
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            exchange_part(REC, "stop"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-s3-phone").await;
+    run.push(&shell_started("bash-3")).await;
+    run.push_all(&part_replies(REC, "progress")).await;
+    until("progress", || {
+        t.registry.agents("bg-s3-phone")[0].tokens == 9800
+    })
+    .await;
+    let src = Source(t.registry.clone());
+    let list = agents_answer(&src, "bg-s3-phone", &Command::Agents)
+        .await
+        .unwrap();
+    let a = list.as_array().unwrap();
+    assert_eq!(a.len(), 1, "{list}");
+    assert_eq!(a[0]["id"], AGENT);
+    assert_eq!(a[0]["description"], "Review the parser");
+    assert_eq!(a[0]["type"], "general-purpose");
+    assert_eq!(a[0]["tokens"], 9800);
+    assert_eq!(a[0]["tool_uses"], 7);
+    assert_eq!(a[0]["last_tool"], "Bash");
+    assert!(a[0]["started"].as_u64().unwrap() > 0);
+    let other = agents_answer(&src, "bg-s3-elsewhere", &Command::Agents)
+        .await
+        .unwrap();
+    assert_eq!(other, json!([]));
+    for id in ["bash-3", "nope"] {
+        let e = agents_answer(&src, "bg-s3-phone", &Command::StopAgent(id.into()))
+            .await
+            .unwrap_err();
+        assert_eq!(e.status, 404, "{id}");
+    }
+    let e = agents_answer(&src, "bg-s3-elsewhere", &Command::StopAgent(AGENT.into()))
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, 404);
+    assert!(run.requests("stop_task").is_empty());
+    let ok = agents_answer(&src, "bg-s3-phone", &Command::StopAgent(AGENT.into()))
+        .await
+        .unwrap();
+    assert_eq!(ok, json!({"stopped": true}));
+    until("the agent ended", || {
+        t.registry.agents("bg-s3-phone").is_empty()
+    })
+    .await;
+    assert_eq!(
+        t.registry.tasks("bg-s3-phone")[0].why.as_deref(),
+        Some(registry::STOPPED_REMOTE)
+    );
+    let again = agents_answer(&src, "bg-s3-phone", &Command::StopAgent(AGENT.into()))
+        .await
+        .unwrap();
+    assert_eq!(again, json!({"stopped": false}));
+    t.close().await;
+    check(&t.fake);
+}

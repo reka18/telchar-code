@@ -103,6 +103,12 @@ pub trait Sink: Send {
     fn artifact(&mut self, _change: &crate::artifact::Change) {}
     /// Something worth telling the user that is not part of the answer.
     fn notice(&mut self, _message: &str) {}
+    /// A background task's report Telchar records in the history (D109):
+    /// `heading` is how views show it, `text` what the model gets. Views
+    /// that only show it give the heading as a notice.
+    fn report(&mut self, heading: &str, _text: &str) {
+        self.notice(heading);
+    }
     /// Instruction files a step's reads brought in (see [`crate::nearby`]),
     /// given to the model in a message of their own: their paths, nearest
     /// first. A subagent's are its own and are not reported.
@@ -3695,6 +3701,10 @@ impl Session {
         // starts a turn by itself (D109).
         self.jobs
             .set_claude_watch(Arc::new(ClaudeWatchFor(self.id.clone())));
+        // `telchar session list` reads what runs from the database (D109).
+        if let Some(db) = &self.store {
+            self.jobs.hold_claude_rows(&self.id, db.clone());
+        }
     }
 
     /// Claude Code's background agents running for this session now
@@ -3815,7 +3825,7 @@ impl Session {
                 self.push(results)?;
             }
             for r in &reports {
-                sink.notice(&r.heading());
+                sink.report(&r.heading(), &r.text());
             }
             if reports.is_empty() {
                 sink.notice("Claude Code continued on its own");
@@ -3852,7 +3862,7 @@ impl Session {
             return Ok(());
         }
         for r in &reports {
-            sink.notice(&r.heading());
+            sink.report(&r.heading(), &r.text());
         }
         self.push(telchar_ai::claude_agent::report::message(&reports))
     }
@@ -6054,6 +6064,11 @@ impl Session {
                 // Claude Code no longer reads in Telchar's instructions.
                 self.claude_fell_back
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+                sink.notice(&n);
+            }
+            // A change that needs a new process waits for the background
+            // agents (D109, Q6).
+            if let Some(n) = telchar_ai::claude_agent::global().take_deferred(&self.id) {
                 sink.notice(&n);
             }
         }

@@ -150,6 +150,11 @@ impl<F: FnMut(Value) + Send> Sink for JsonEvents<F> {
     fn notice(&mut self, message: &str) {
         self.send(json!({"type": "notice", "message": message}));
     }
+    /// A recorded report (D109): its heading as a notice, with the text the
+    /// history keeps under it in `report`, so a rebuilt turn has it.
+    fn report(&mut self, heading: &str, text: &str) {
+        self.send(json!({"type": "notice", "message": heading, "report": text}));
+    }
     fn tool_progress(&mut self, id: &str, metadata: &Value) {
         self.send_tool(json!({"type": "tool_progress", "id": id, "metadata": metadata}));
     }
@@ -258,6 +263,10 @@ impl<A: Sink, B: Sink> Sink for Tee<A, B> {
         self.first.notice(m);
         self.second.notice(m);
     }
+    fn report(&mut self, heading: &str, text: &str) {
+        self.first.report(heading, text);
+        self.second.report(heading, text);
+    }
     fn instructions(&mut self, paths: &[std::path::PathBuf]) {
         self.first.instructions(paths);
         self.second.instructions(paths);
@@ -346,6 +355,9 @@ impl Sink for Borrowed<'_> {
     }
     fn notice(&mut self, m: &str) {
         self.0.notice(m);
+    }
+    fn report(&mut self, heading: &str, text: &str) {
+        self.0.report(heading, text);
     }
     fn instructions(&mut self, paths: &[std::path::PathBuf]) {
         self.0.instructions(paths);

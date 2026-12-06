@@ -567,15 +567,22 @@ struct Held {
     /// Claude Code's prompts between turns are asked as the turn's are;
     /// without it, they are refused as nobody can answer now.
     claude_between_turns: bool,
+    /// The session's background agents recorded in the session database
+    /// for as long as the session is held (D109); cleared when let go.
+    claude_rows: Option<crate::claude_agents::Recorder>,
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
         terminate_groups(self.0.groups());
         // The last front end holding the session let it go: Claude Code's
-        // background agents stop, each noted why (D109; stage 3 asks
-        // first). Not when a rebuild already holds the session's relay.
-        let held = self.1.get_mut().map(|h| h.claude_relay.take());
+        // background agents stop, each noted why (D109; the terminal UI
+        // asked first). Not when a rebuild already holds the session's
+        // relay. Its rows in the session database go first.
+        let held = self.1.get_mut().map(|h| {
+            h.claude_rows.take();
+            h.claude_relay.take()
+        });
         if let Ok(Some(relay)) = held {
             let id = relay.session().to_string();
             drop(relay);
@@ -838,6 +845,16 @@ impl Jobs {
         // Dropped after the new one is in place, so the session is never
         // left without a relay.
         drop(old);
+    }
+
+    /// Record the session's background agents in `db` while the session
+    /// is held (D109), unless they already are.
+    pub fn hold_claude_rows(&self, id: &str, db: Arc<crate::store::Store>) {
+        let mut held = self._owner.1.lock().unwrap();
+        if held.claude_rows.as_ref().is_some_and(|r| r.session() == id) {
+            return;
+        }
+        held.claude_rows = crate::claude_agents::Recorder::start(id, db);
     }
 
     /// Wake the front end's waits for Claude Code too (see

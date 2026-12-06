@@ -1,0 +1,315 @@
+//! Claude Code's background agents in the terminal UI (D109, stage 3).
+//!
+//! - **Shown:** each tab's running agents are read before every redraw
+//!   (the status line, the tab strip, the subagent panel), and the cards
+//!   of the `Agent` calls that started them follow their task events.
+//! - **Stopped one at a time:** the panel's ctrl+d asks, then stops the
+//!   agent with Claude Code's `stop_task`, noted in the transcript; the
+//!   turn goes on.
+//! - **Asked about before leaving (Q3):** quitting, `/upgrade` and closing
+//!   a tab say how many agents would stop (see `leave.rs` and
+//!   `tabs_host.rs`); going ahead stops each with the reason recorded.
+//! - **Asked about before a restart (Q6):** a change that needs a new
+//!   Claude Code process (switching agent, opening the session in another
+//!   folder) asks while agents run; going ahead stops them first. Other
+//!   front ends (and changes made from a phone) wait for the agents
+//!   instead (the registry keeps the process until they end).
+
+use super::bridge::Ev;
+use super::Runner;
+use std::path::PathBuf;
+use std::time::Duration;
+use telchar_ai::claude_agent::registry::{AgentStop, CLOSED_SESSION, STOPPED_HERE};
+use telchar_core::claude_agents::{self, count_words};
+use telchar_core::question::{Choice, Prompt};
+
+/// How often the UI redraws while background agents run, for their
+/// elapsed times and for an end between turns.
+pub(super) const AGENT_POLL: Duration = Duration::from_secs(1);
+
+/// How long quitting waits for Claude Code to take the agents' stops.
+const EXIT_STOP_WAIT: Duration = Duration::from_secs(3);
+
+/// A change that needs a new Claude Code process (Q6), held while the
+/// terminal asks.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Restart {
+    /// Switch to this agent (its system prompt differs).
+    Agent(String),
+    /// Start again in `dir`, continuing `resume` (a worktree move, or
+    /// another folder opened): Telchar closes, and every tab's agents
+    /// with it.
+    Relaunch {
+        dir: PathBuf,
+        resume: Option<String>,
+    },
+}
+
+/// What the terminal asks before `what` restarts Claude Code with `n`
+/// background agents running (Q6).
+pub(crate) fn restart_question(n: usize, what: &Restart) -> String {
+    let go = match what {
+        Restart::Agent(_) => "Switch anyway?",
+        Restart::Relaunch {
+            resume: Some(_), ..
+        } => "Move anyway?",
+        Restart::Relaunch { resume: None, .. } => "Open it anyway?",
+    };
+    format!(
+        "This restarts Claude Code, which stops {}. {go}",
+        count_words(n)
+    )
+}
+
+/// The panel's ctrl+d question for background agent `description`.
+pub(crate) fn stop_question(description: &str) -> String {
+    let name = super::view::display_safe(&description.replace(['\n', '\r'], " "));
+    format!(
+        "Stop background agent \"{name}\"? The turn goes on; the agent's work so far is reported."
+    )
+}
+
+/// What the transcript says once a stop was asked for.
+pub(crate) fn stopped_notice(description: &str, how: &Result<AgentStop, String>) -> String {
+    let name = super::view::display_safe(&description.replace(['\n', '\r'], " "));
+    match how {
+        Ok(AgentStop::Stopped) => format!("Stopped background agent \"{name}\""),
+        Ok(AgentStop::Ended) | Ok(AgentStop::Unknown) => {
+            format!("Background agent \"{name}\" had already ended")
+        }
+        Err(e) => format!("Couldn't stop background agent \"{name}\": {e}"),
+    }
+}
+
+/// The question for leaving, with the answer that goes ahead first.
+pub(crate) fn yes_no(header: &str, question: String, go: &str, go_says: &str) -> Vec<Prompt> {
+    vec![Prompt {
+        question,
+        header: header.into(),
+        options: vec![
+            Choice {
+                label: go.into(),
+                description: go_says.into(),
+            },
+            Choice {
+                label: "Stay".into(),
+                description: "Keep them running".into(),
+            },
+        ],
+        multiple: false,
+    }]
+}
+
+impl Runner {
+    /// Read the shown tab's background agents for the next frame, and
+    /// bring its cards up to date when they changed (or the transcript
+    /// was rebuilt). Called for each tab before every redraw.
+    pub(super) fn watch_agents(&mut self) {
+        let id = self.session_id.clone();
+        let agents = claude_agents::running(&id);
+        let changed = agents != self.app.agents;
+        self.app.agents = agents;
+        let now = now_ms();
+        self.app.clock_ms = now;
+        if changed || self.app.cards_stale() {
+            let tasks = claude_agents::tasks(&id);
+            self.app.apply_tasks(&tasks, now);
+        }
+    }
+
+    /// Background agents running in every tab.
+    pub(super) fn agents_running(&self) -> usize {
+        self.app.agents.len() + self.tab_agents_running()
+    }
+
+    /// Ask `prompts`; when the first answer is `go`, send `then`.
+    pub(super) fn confirm(&self, prompts: Vec<Prompt>, go: &'static str, then: Ev) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let (otx, orx) = tokio::sync::oneshot::channel();
+            if tx.send(Ev::Question(prompts, otx)).is_err() {
+                return;
+            }
+            let yes = orx
+                .await
+                .ok()
+                .flatten()
+                .and_then(|a| a.into_iter().next())
+                .is_some_and(|a| a.first().is_some_and(|l| l == go));
+            if yes {
+                let _ = tx.send(then);
+            }
+        });
+    }
+
+    /// The panel's ctrl+d on a background agent: ask, then stop it.
+    pub(super) fn ask_stop_agent(&mut self, id: String, description: String) {
+        let prompts = vec![Prompt {
+            question: stop_question(&description),
+            header: "Background agent".into(),
+            options: vec![
+                Choice {
+                    label: "Stop".into(),
+                    description: "Stop this agent".into(),
+                },
+                Choice {
+                    label: "Keep".into(),
+                    description: "Let it run".into(),
+                },
+            ],
+            multiple: false,
+        }];
+        let session = self.session_id.clone();
+        self.confirm(
+            prompts,
+            "Stop",
+            Ev::StopAgent {
+                session,
+                id,
+                description,
+            },
+        );
+    }
+
+    /// Stop background agent `id` of `session` (confirmed), and say so in
+    /// the transcript.
+    pub(super) fn stop_agent(&mut self, session: String, id: String, description: String) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let how = claude_agents::stop(&session, &id, STOPPED_HERE).await;
+            let _ = tx.send(Ev::Notice(stopped_notice(&description, &how)));
+        });
+    }
+
+    /// Before `what` restarts Claude Code: ask when background agents run
+    /// (true: asked, and `what` waits for the answer). Without agents, or
+    /// off Claude Code, it goes ahead (false).
+    pub(super) fn ask_restart(&mut self, what: Restart) -> bool {
+        let n = match &what {
+            Restart::Agent(_) => self.app.agents.len(),
+            Restart::Relaunch { .. } => self.agents_running(),
+        };
+        if n == 0 {
+            return false;
+        }
+        let (go, says) = match &what {
+            Restart::Agent(_) => ("Switch", "Stop them and switch"),
+            Restart::Relaunch { .. } => ("Go", "Stop them and go"),
+        };
+        let prompts = yes_no("Background agents", restart_question(n, &what), go, says);
+        self.confirm(prompts, go, Ev::Restart(Box::new(what)));
+        true
+    }
+
+    /// The restart was agreed: stop the agents (the next request restarts
+    /// Claude Code at once), then make the change.
+    pub(super) fn restart_now(&mut self, what: Restart) {
+        match what {
+            Restart::Agent(agent) => {
+                claude_agents::allow_restart_now(&self.session_id);
+                if let Err(e) = self.apply_agent(&agent) {
+                    self.app.error(format!("{e:#}"));
+                }
+            }
+            Restart::Relaunch { dir, resume } => {
+                // Every tab closes: their agents stop as on quitting.
+                self.relaunch_confirmed(dir, resume);
+            }
+        }
+    }
+
+    /// The sessions of every tab with background agents running.
+    fn agent_sessions(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .tab_states()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .chain(std::iter::once(self.session_id.clone()))
+            .filter(|id| !claude_agents::running(id).is_empty())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Telchar is closing (quit, `/upgrade`, another folder): every tab's
+    /// background agents stop, each noted "Stopped: Telchar closed the
+    /// session" first, waiting a little for Claude Code to take the stops.
+    pub(super) async fn stop_agents_on_exit(&mut self) {
+        let sessions = self.agent_sessions();
+        if sessions.is_empty() {
+            return;
+        }
+        for id in &sessions {
+            claude_agents::note_all(id, CLOSED_SESSION);
+        }
+        let stops = futures_util::future::join_all(
+            sessions
+                .iter()
+                .map(|id| claude_agents::stop_all(id, CLOSED_SESSION)),
+        );
+        let _ = tokio::time::timeout(EXIT_STOP_WAIT, stops).await;
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_restart_question_counts_and_names_the_change() {
+        assert_eq!(
+            restart_question(2, &Restart::Agent("plan".into())),
+            "This restarts Claude Code, which stops 2 background agents. Switch anyway?"
+        );
+        assert_eq!(
+            restart_question(
+                1,
+                &Restart::Relaunch {
+                    dir: "/w".into(),
+                    resume: Some("ses_1".into())
+                }
+            ),
+            "This restarts Claude Code, which stops 1 background agent. Move anyway?"
+        );
+        assert!(restart_question(
+            3,
+            &Restart::Relaunch {
+                dir: "/w".into(),
+                resume: None
+            }
+        )
+        .ends_with("Open it anyway?"));
+    }
+
+    /// An agent's description, which Claude Code's model wrote, can't
+    /// break the question or the notice: controls are shown escaped and
+    /// newlines become spaces.
+    #[test]
+    fn a_hostile_description_stays_on_one_line() {
+        let evil = "Review\n\x1b[2Jthe\rparser";
+        for s in [
+            stop_question(evil),
+            stopped_notice(evil, &Ok(AgentStop::Stopped)),
+            stopped_notice(evil, &Ok(AgentStop::Ended)),
+            stopped_notice(evil, &Err("gone".into())),
+        ] {
+            assert!(
+                !s.contains('\n') && !s.contains('\r') && !s.contains('\x1b'),
+                "{s:?}"
+            );
+        }
+        assert_eq!(
+            stopped_notice("Lint", &Ok(AgentStop::Stopped)),
+            "Stopped background agent \"Lint\""
+        );
+        assert!(stopped_notice("Lint", &Err("no process".into())).contains("no process"));
+    }
+}
