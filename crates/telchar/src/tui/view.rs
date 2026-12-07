@@ -301,7 +301,8 @@ const PERMISSION_FEEDBACK: &str =
 /// Who asks a permission prompt, for its dialog.
 #[derive(Clone, Copy, Default)]
 struct Asked<'a> {
-    /// The subagent asking, when one is.
+    /// Who asks, worded whole (`requested by worker`, `asked by the
+    /// explore subagent · Find the adder`), when the dialog names anyone.
     from: Option<&'a str>,
     /// Claude Code asks it, relayed by Telchar (D96).
     relayed: bool,
@@ -396,7 +397,11 @@ fn permission_lines(
             fits.set(false);
             keys = once_permission_keys_text(&keys);
             vec![cut(
-                "\"always\" isn't offered: the window is too small to show what it saves",
+                if asked.peer {
+                    "\"for this session\" isn't offered: the window is too small to show what it saves"
+                } else {
+                    "\"always\" isn't offered: the window is too small to show what it saves"
+                },
                 width,
             )]
         }
@@ -418,11 +423,18 @@ fn permission_lines(
     };
     // A Claude Code prompt's rules are never shed (D108); other prompts
     // show their action and what "always" saves on one row, shed first.
+    // In a turn another session started "always" isn't offered (D24), so
+    // the row says nothing of what it would save (#236).
     let must = hints.len() + fb.len() + rules.len();
     let action_rows: Vec<String> = if asked.relayed {
         vec![]
+    } else if asked.peer {
+        vec![cut(
+            &display_safe(&format!("action: {}", req.action)),
+            width,
+        )]
     } else {
-        let summary = telchar_core::permission::summary(req, false, asked.peer);
+        let summary = telchar_core::permission::summary(req, false, false);
         vec![cut(
             &display_safe(&format!("action: {} · {summary}", req.action)),
             width,
@@ -458,7 +470,7 @@ fn permission_lines(
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(from) = from.filter(|_| source) {
         lines.push(Line::from(Span::styled(
-            cut(&display_safe(&format!("asked by the {from}")), width),
+            cut(&display_safe(from), width),
             fg(theme::current().accent),
         )));
     }
@@ -3770,6 +3782,135 @@ mod tests {
         assert!(s.contains("always allow"), "{s}");
         a.on_key(KeyEvent::from(KeyCode::Char('y')));
         assert!(joined(t).is_ok());
+    }
+
+    /// #236: who asks is worded once ("requested by worker", "asked by the
+    /// explore subagent · …"), never "asked by the requested by …", for
+    /// Telchar's own prompts and Claude Code's, in a turn another session
+    /// started and in the session's own, with and without a subagent
+    /// asking. What "always" saves shows only where "always" is offered.
+    #[test]
+    fn a_prompt_words_who_asks_once_and_shows_always_only_when_offered() {
+        use crate::tui::bridge::Ev;
+        let own = || telchar_core::permission::Request {
+            action: "shell".into(),
+            resources: vec!["make test".into()],
+            save: vec!["make test".into()],
+            title: "$ make test".into(),
+            access: None,
+        };
+        let claude = serde_json::json!({"tool_name": "Bash",
+            "input": {"command": "make test"}});
+        const SUB: &str = "asked by the explore subagent · Find the adder";
+        for relayed_prompt in [false, true] {
+            for by in [Some("worker"), None] {
+                for sub in [false, true] {
+                    let case = format!("relayed {relayed_prompt}, by {by:?}, subagent {sub}");
+                    let mut a = App::new();
+                    if sub {
+                        subagent_running(&mut a);
+                    }
+                    if relayed_prompt {
+                        relayed(&mut a, claude.clone(), by);
+                    } else {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        std::mem::forget(rx);
+                        a.on_event(match by {
+                            Some(b) => Ev::PermissionBy(own(), b.into(), tx),
+                            None => Ev::Permission(own(), tx),
+                        });
+                    }
+                    let rows = screen(&a, 140, 30);
+                    let s = rows.join("\n");
+                    let body: Vec<&String> = rows
+                        .iter()
+                        .filter(|r| !r.contains("Permission required"))
+                        .collect();
+                    let label = match (by, sub) {
+                        (Some(b), true) => Some(format!("requested by {b} · {SUB}")),
+                        (Some(b), false) => Some(format!("requested by {b}")),
+                        (None, true) => Some(SUB.to_string()),
+                        (None, false) => None,
+                    };
+                    match &label {
+                        Some(l) => assert!(
+                            body.iter().any(|r| r.trim_matches(['│', ' ']) == l),
+                            "{case}: no row reads {l:?}\n{s}"
+                        ),
+                        None => {
+                            assert!(!s.contains("requested by"), "{case}\n{s}");
+                            assert!(!s.contains("asked by"), "{case}\n{s}");
+                        }
+                    }
+                    assert!(!s.contains("asked by the requested"), "{case}\n{s}");
+                    // Named once in the body; the border's title says it too.
+                    let named = body.iter().filter(|r| r.contains("requested by")).count();
+                    assert_eq!(named, by.is_some() as usize, "{case}\n{s}");
+                    if let Some(b) = by {
+                        assert!(
+                            s.contains(&format!("Permission required · requested by {b}")),
+                            "{case}\n{s}"
+                        );
+                        // "always" is neither offered nor described.
+                        assert!(!s.contains("always"), "{case}\n{s}");
+                        assert!(s.contains("allow for this session"), "{case}\n{s}");
+                        if relayed_prompt {
+                            assert!(
+                                has(&dialog_text(&rows), "for this session saves:"),
+                                "{case}\n{s}"
+                            );
+                        } else {
+                            assert!(
+                                body.iter()
+                                    .any(|r| r.trim_matches(['│', ' ']) == "action: shell"),
+                                "{case}\n{s}"
+                            );
+                        }
+                    } else {
+                        assert!(s.contains("always allow"), "{case}\n{s}");
+                        if relayed_prompt {
+                            assert!(has(&dialog_text(&rows), "always saves:"), "{case}\n{s}");
+                        } else {
+                            assert!(
+                                s.contains("action: shell · always saves shell: make test"),
+                                "{case}\n{s}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// #236: when the window is too small to show what Claude Code's
+    /// prompt's answer saves, the note names the answer that isn't offered:
+    /// "for this session" in a turn another session started, where "always"
+    /// never is.
+    #[test]
+    fn a_too_small_window_names_the_answer_it_leaves_out() {
+        let request = serde_json::json!({"tool_name": "Bash", "input": {"command": "npm test"},
+        "permission_suggestions": [
+            {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+             "rules": [{"toolName": "Bash", "ruleContent": "npm test"},
+                       {"toolName": "Bash", "ruleContent": "make test"}]},
+            {"type": "addDirectories", "directories": ["/opt/data"], "destination": "session"},
+        ]});
+        for (by, offered) in [(Some("worker"), "for this session"), (None, "always")] {
+            let mut a = App::new();
+            relayed(&mut a, request.clone(), by);
+            let s = screen(&a, 60, 9).join("\n");
+            assert!(!fits(&a), "{by:?}: {s}");
+            assert!(
+                s.contains(&format!("\"{offered}\" isn't offered")),
+                "{by:?}: {s}"
+            );
+            assert!(!s.contains(&format!("allow {offered}")), "{by:?}: {s}");
+            assert!(!s.contains("always allow"), "{by:?}: {s}");
+            assert!(s.contains("allow once"), "{by:?}: {s}");
+            if by.is_some() {
+                assert!(!s.contains("always"), "{by:?}: {s}");
+            }
+        }
     }
 
     /// A Telchar prompt only titled like Claude Code's keeps Telchar's
