@@ -1227,6 +1227,72 @@ mod tests {
         assert!(modal_title(&app).unwrap().starts_with("Import"));
     }
 
+    /// Regression (review of #204): the loading picker is swapped for the
+    /// finished one in place while a question waits behind it, for the
+    /// sessions read and the session read alike; queued, the empty
+    /// "Reading…" picker stayed up until Esc. The question stays held.
+    #[test]
+    fn a_read_finishing_over_a_held_question_replaces_the_loading_picker() {
+        let home = Path::new("/home/u");
+        for sessions in [true, false] {
+            let mut f = Flow::default();
+            f.start("ses", 10);
+            let seq = f.step();
+            let mut app = App::new();
+            let kind = if sessions {
+                Pick::ContextSession
+            } else {
+                Pick::ContextMode
+            };
+            app.open(Modal::Picker(Picker::new(kind, "Reading…", vec![])));
+            let (qtx, mut qrx) = tokio::sync::oneshot::channel();
+            app.on_event(Ev::Question(
+                vec![telchar_core::question::Prompt {
+                    question: "Q?".into(),
+                    header: String::new(),
+                    options: vec![telchar_core::question::Choice {
+                        label: "Yes".into(),
+                        description: String::new(),
+                    }],
+                    multiple: false,
+                }],
+                qtx,
+            ));
+            assert_eq!(
+                modal_title(&app).as_deref(),
+                Some("Reading…"),
+                "held behind it"
+            );
+            let l = if sessions {
+                Loaded::Sessions {
+                    seq,
+                    store: "claude-code",
+                    result: Ok(vec![(Place::Root, sref("claude-code", "s1", None))]),
+                }
+            } else {
+                preview(seq, None)
+            };
+            take_loaded(&mut f, &mut app, "ses", home, &[], l);
+            let title = modal_title(&app).unwrap();
+            assert!(
+                if sessions {
+                    title == "Claude Code sessions"
+                } else {
+                    title.starts_with("Import")
+                },
+                "the loaded picker shows: {title}"
+            );
+            assert_eq!(app.held().len(), 1, "the question stays held");
+            assert!(qrx.try_recv().is_err(), "not dismissed");
+            app.on_key(ratatui::crossterm::event::KeyEvent::from(
+                ratatui::crossterm::event::KeyCode::Esc,
+            ));
+            assert!(matches!(app.modal(), Some(Modal::Question { .. })));
+            app.on_key(enter('1'));
+            assert_eq!(qrx.try_recv().unwrap(), Some(vec![vec!["Yes".to_string()]]));
+        }
+    }
+
     /// Negative (#204): a read that fails under a prompt closes no prompt.
     #[test]
     fn a_read_failing_under_a_prompt_keeps_it() {

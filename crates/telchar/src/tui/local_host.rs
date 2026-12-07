@@ -46,6 +46,40 @@ pub fn port_of(base: &str) -> String {
         .unwrap_or_else(|| base.to_string())
 }
 
+/// Open the port dialog for `pid` a server check asked for, saying why.
+/// The check answers in the background, so a prompt that shows meanwhile
+/// keeps its keys: the dialog waits behind it (#204).
+pub(super) fn show_port(app: &mut super::app::App, pid: &str, name: &str, reason: &str) {
+    app.open_after_prompts(Modal::Port(Box::new(port_view::PortView::new(
+        pid, name, reason,
+    ))));
+}
+
+/// Open the sign-in picker on `pid`'s key entry a server check asked for,
+/// saying why: behind a prompt that shows, like [`show_port`], so the
+/// prompt's keys never go into the masked key field (#204).
+pub(super) fn show_key_entry(
+    app: &mut super::app::App,
+    choices: Vec<telchar_core::providers::signin::Choice>,
+    help: std::collections::BTreeMap<String, String>,
+    pid: &str,
+    why: &str,
+) {
+    app.notice(why.to_string());
+    let mut v = super::login_view::LoginView::new(choices, help);
+    v.ask_key(pid);
+    app.open_after_prompts(Modal::Login(Box::new(v)));
+}
+
+/// Hand over what was pasted while a server check ran: to the dialog its
+/// answer opened, also one waiting behind a prompt, never into the
+/// prompt's feedback (#204).
+pub(super) fn hand_over_pastes(app: &mut super::app::App, pastes: Vec<String>) {
+    for s in pastes {
+        app.paste_held(&s);
+    }
+}
+
 impl Runner {
     /// Whether `pid` is a local provider (a built-in one, or one with
     /// `settings.discovery`).
@@ -127,18 +161,17 @@ impl Runner {
     /// Open the port dialog for `pid`, saying why.
     fn ask_port(&mut self, pid: &str, reason: &str) {
         let name = self.provider_name(pid);
-        self.app.open(Modal::Port(Box::new(port_view::PortView::new(
-            pid, &name, reason,
-        ))));
+        show_port(&mut self.app, pid, &name, reason);
     }
 
     /// Open the sign-in picker on `pid`'s key entry, saying why.
     fn ask_key(&mut self, pid: &str, why: &str) {
-        self.app.notice(why.to_string());
-        self.open_login();
-        if let Some(Modal::Login(v)) = self.app.modal_mut() {
-            v.ask_key(pid);
-        }
+        let (choices, help) = super::login_view::load(
+            &self.loaded.config,
+            &telchar_core::paths::auth_file(),
+            &telchar_core::providers::process_env(),
+        );
+        show_key_entry(&mut self.app, choices, help, pid, why);
     }
 
     /// Carry out what the port dialog asked for.
@@ -195,12 +228,10 @@ impl Runner {
     pub(super) fn connected(&mut self, c: Connected) {
         self.connecting = self.connecting.saturating_sub(1);
         self.answered(c);
-        // What was pasted meanwhile goes where a paste goes now: the key
-        // entry this answer opened, else the prompt as usual.
+        // What was pasted meanwhile goes to the key entry this answer
+        // opened, also one waiting behind a prompt, else to the composer.
         if self.connecting == 0 {
-            for s in std::mem::take(&mut self.held_pastes) {
-                self.app.on_paste(&s);
-            }
+            hand_over_pastes(&mut self.app, std::mem::take(&mut self.held_pastes));
         }
     }
 
@@ -293,5 +324,151 @@ impl Runner {
         if let Some(base) = self.local_base(pid) {
             self.connect_at(pid, &base, Why::Login);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! A server check answering while a prompt is open (#204). The runner
+    //! has no test constructor (it needs the session store, MCP and the
+    //! tabs), so these drive the openers [`Runner::connected`] calls.
+
+    use super::super::app::App;
+    use super::*;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    use telchar_core::permission::{Reply, Request};
+    use tokio::sync::oneshot;
+
+    fn ask(app: &mut App) -> oneshot::Receiver<Reply> {
+        let (tx, rx) = oneshot::channel();
+        app.on_event(Ev::Permission(
+            Request {
+                action: "WebFetch".into(),
+                resources: vec!["WebFetch: https://a".into()],
+                save: vec![],
+                title: "Claude Code asks: WebFetch: https://a".into(),
+                access: None,
+            },
+            tx,
+        ));
+        rx
+    }
+
+    fn type_keys(app: &mut App, s: &str) {
+        for c in s.chars() {
+            app.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+    }
+
+    fn feedback(app: &App) -> String {
+        match app.modal() {
+            Some(Modal::Permission { feedback, .. }) => feedback.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// The sign-in choices of an empty home: a temp auth file, no
+    /// environment, and a provider among them that takes a key.
+    fn key_choices() -> (
+        Vec<telchar_core::providers::signin::Choice>,
+        std::collections::BTreeMap<String, String>,
+        String,
+    ) {
+        let d = tempfile::tempdir().unwrap();
+        let env: telchar_core::providers::Env = std::sync::Arc::new(|_| None);
+        let (choices, help) = super::super::login_view::load(
+            &telchar_core::config::Config::default(),
+            &d.path().join("auth.json"),
+            &env,
+        );
+        let pid = choices
+            .iter()
+            .map(|c| c.id.clone())
+            .find(|id| {
+                super::super::login_view::LoginView::new(choices.clone(), help.clone()).ask_key(id)
+            })
+            .expect("a provider that takes a key");
+        (choices, help, pid)
+    }
+
+    fn key_typed(app: &App) -> Option<String> {
+        use super::super::login_view::Stage;
+        match app.modal() {
+            Some(Modal::Login(v)) => match &v.stage {
+                Stage::Ask { inputs, at, .. } => inputs.get(*at).map(|i| i.value.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Regression (review of #204): a server that isn't answering, found
+    /// while a prompt is open, doesn't jump over it with the port dialog:
+    /// the person's keys go to the prompt, and the dialog shows once it is
+    /// answered.
+    #[test]
+    fn the_port_dialog_waits_behind_an_open_prompt() {
+        let mut app = App::new();
+        let mut rx = ask(&mut app);
+        show_port(
+            &mut app,
+            "omlx",
+            "oMLX",
+            "oMLX isn't answering on port 8000.",
+        );
+        assert!(matches!(app.modal(), Some(Modal::Permission { .. })));
+        app.on_key(KeyEvent::from(KeyCode::Char('y')));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+        assert!(matches!(app.modal(), Some(Modal::Port(v)) if v.provider == "omlx"));
+        // Without a prompt it opens at once.
+        let mut app = App::new();
+        show_port(&mut app, "omlx", "oMLX", "why");
+        assert!(matches!(app.modal(), Some(Modal::Port(_))));
+    }
+
+    /// Regression (review of #204): a server that wants a key, found while
+    /// a prompt is open: what the person types goes to the prompt, not
+    /// into the masked key field, and Enter answers the prompt instead of
+    /// submitting it as a key. The key entry shows once the prompt is
+    /// answered, with the key pasted meanwhile in it, not in the prompt's
+    /// feedback.
+    #[test]
+    fn the_key_entry_waits_behind_an_open_prompt_and_gets_the_paste() {
+        let (choices, help, pid) = key_choices();
+        let mut app = App::new();
+        let mut rx = ask(&mut app);
+        show_key_entry(&mut app, choices, help, &pid, "it wants a key");
+        hand_over_pastes(&mut app, vec!["sk-pasted-key".into()]);
+        assert!(matches!(app.modal(), Some(Modal::Permission { .. })));
+        assert_eq!(feedback(&app), "", "the paste isn't the prompt's feedback");
+        // What is typed goes to the prompt's feedback, and Enter sends it.
+        type_keys(&mut app, "zz");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(feedback(&app), "zz");
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Reject(Some("zz".into())));
+        assert_eq!(key_typed(&app).as_deref(), Some("sk-pasted-key"));
+    }
+
+    /// Edge: with no prompt open the key entry opens at once and the paste
+    /// lands in it, as before.
+    #[test]
+    fn without_a_prompt_the_key_entry_opens_at_once() {
+        let (choices, help, pid) = key_choices();
+        let mut app = App::new();
+        show_key_entry(&mut app, choices, help, &pid, "it wants a key");
+        hand_over_pastes(&mut app, vec!["sk-now".into()]);
+        assert_eq!(key_typed(&app).as_deref(), Some("sk-now"));
+    }
+
+    /// Edge: a paste held while a check ran that opened nothing, with a
+    /// prompt open, goes to the composer, not the prompt's feedback.
+    #[test]
+    fn a_held_paste_with_nothing_opened_goes_to_the_composer() {
+        let mut app = App::new();
+        let _rx = ask(&mut app);
+        hand_over_pastes(&mut app, vec!["hello".into()]);
+        assert_eq!(feedback(&app), "");
+        assert!(app.input.text().contains("hello"));
     }
 }

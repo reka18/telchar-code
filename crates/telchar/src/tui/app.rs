@@ -510,11 +510,10 @@ pub struct App {
     pub spend: telchar_core::stats::Spend,
     /// Tokens the last model call used (prompt plus reply): the context in use.
     pub context: u64,
-    /// The open dialog. Private (#204): it changes only through
-    /// [`App::open`], [`App::open_after_prompts`], [`App::close_dialog`]
-    /// and the prompt functions here, so no dialog can replace an open
-    /// permission request or question, which its asker would see refused.
-    modal: Option<Modal>,
+    /// The open dialog and what waits behind it (#204). Its insides are
+    /// private to [`slot`], so nothing can replace an open permission
+    /// request or question, which its asker would see refused.
+    slot: slot::Slot,
     pub show_reasoning: bool,
     /// Show tool output and diffs in full rather than collapsed, and
     /// every group open.
@@ -637,12 +636,6 @@ pub struct App {
     pub turn_tokens: bool,
     /// The session's steps so far, for the turn usage rows.
     pub usage_log: super::usage::Log,
-    /// Prompts waiting their turn, first first: those that came while
-    /// another prompt was open, question forms that came while a picker
-    /// or the help was open, and a prompt a dialog was opened over. After
-    /// the prompts, dialogs a background load finished while one was
-    /// open or held ([`App::open_after_prompts`]).
-    held: Vec<Modal>,
     /// The asker's id for the prompt being shown or held now, while its
     /// tagged event is applied ([`Ev::Tagged`]).
     tag: Option<u64>,
@@ -1038,6 +1031,9 @@ fn tag_of(m: &Modal) -> Option<u64> {
     }
 }
 
+#[path = "app_slot.rs"]
+mod slot;
+
 /// Whether `m` is a prompt someone waits on: a permission request or a
 /// question.
 fn is_prompt(m: &Modal) -> bool {
@@ -1151,28 +1147,22 @@ impl App {
     /// Whether the open dialog is a prompt someone waits on: a permission
     /// request or a question.
     fn prompting(&self) -> bool {
-        self.modal.as_ref().is_some_and(is_prompt)
+        self.slot.prompting()
     }
 
     /// The open dialog, if any.
     pub fn modal(&self) -> Option<&Modal> {
-        self.modal.as_ref()
+        self.slot.get()
     }
 
     /// The open dialog, to change in place.
     pub fn modal_mut(&mut self) -> Option<&mut Modal> {
-        self.modal.as_mut()
+        self.slot.get_mut()
     }
 
-    /// Hold prompt `m` after the held prompts, before any dialog queued
-    /// behind them.
-    fn hold_prompt(&mut self, m: Modal) {
-        let at = self
-            .held
-            .iter()
-            .position(|h| !is_prompt(h))
-            .unwrap_or(self.held.len());
-        self.held.insert(at, m);
+    /// What waits behind the open dialog, first first.
+    pub fn held(&self) -> &[Modal] {
+        self.slot.held()
     }
 
     /// Show prompt `m`, or queue it behind the prompt already open or
@@ -1182,58 +1172,33 @@ impl App {
     /// Claude Code asks several at once: a background subagent beside the
     /// main turn, or parallel calls.
     fn prompt(&mut self, m: Modal) {
-        if self.asking() {
-            self.hold_prompt(m);
-            // Held ones may wait with nothing open, when a dialog closed
-            // outside a key (a picker whose background read failed): the
-            // first shows now, not at the next key.
-            self.unhold();
-            return;
-        }
-        match self.modal {
-            // A form waits behind an open picker or help, as OpenCode
-            // keeps one behind an open dialog.
-            Some(Modal::Picker(_) | Modal::Help(_) | Modal::DiffHelp(_))
-                if matches!(m, Modal::Question { .. }) =>
-            {
-                self.hold_prompt(m)
-            }
-            _ => {
-                self.modal = Some(m);
-                self.guard();
-            }
+        if self.slot.prompt(m) {
+            self.guard();
         }
     }
 
     /// Open dialog `m` over whatever is open, keeping an open prompt to
     /// show again (first) once `m` closes.
     fn cover(&mut self, m: Modal) {
-        if self.prompting() {
-            if let Some(p) = self.modal.take() {
-                self.held.insert(0, p);
-            }
-        }
-        self.modal = Some(m);
+        self.slot.cover(m);
     }
 
     /// Open dialog `m`, a person's doing (a command, a key, a choice):
     /// over whatever is open, an open prompt kept to show again once `m`
     /// closes (#204). Prompts go through [`App::prompt`] instead.
     pub fn open(&mut self, m: Modal) {
-        debug_assert!(!is_prompt(&m), "a prompt opens through prompt()");
         self.cover(m);
     }
 
-    /// Open dialog `m` that a background load finished: at once when no
-    /// prompt is open or held, or else queued behind them, to show once
-    /// they are answered (#204). Covering a prompt someone reads would
-    /// take the key meant for it (an Enter picks in a picker).
+    /// Open dialog `m` that something in the background finished (a read,
+    /// a server's answer): queued behind a prompt that shows, to show once
+    /// the prompts are answered, since covering a prompt someone reads
+    /// would take the keys meant for it (#204). With no prompt showing it
+    /// shows at once, in place of the open dialog (the loading picker it
+    /// replaces), and prompts held behind that stay held.
     pub fn open_after_prompts(&mut self, m: Modal) {
-        debug_assert!(!is_prompt(&m), "a prompt opens through prompt()");
-        if self.asking() {
-            self.held.push(m);
-        } else {
-            self.modal = Some(m);
+        if self.slot.open_after_prompts(m) {
+            self.guard();
         }
     }
 
@@ -1241,9 +1206,7 @@ impl App {
     /// refused or withdrawn, never just closed (#204). Whatever is held
     /// shows next.
     pub fn close_dialog(&mut self) {
-        if !self.prompting() {
-            self.modal = None;
-        }
+        self.slot.close_unless_prompt();
         self.unhold();
     }
 
@@ -1251,7 +1214,7 @@ impl App {
     /// screen. Code opens dialogs with [`App::open`] and the like.
     #[cfg(test)]
     pub fn set_modal(&mut self, m: Option<Modal>) {
-        self.modal = m;
+        self.slot.set(m);
     }
 
     fn guard(&mut self) {
@@ -1261,9 +1224,8 @@ impl App {
     /// A prompt open here was answered elsewhere first (a phone, or
     /// nobody in time): it goes, and so do held ones nobody waits for.
     pub fn prompt_closed(&mut self, by: &str) {
-        self.held.retain(|m| !abandoned(m));
-        if self.modal.as_ref().is_some_and(abandoned) {
-            self.modal = None;
+        self.slot.retain_held(|m| !abandoned(m));
+        if self.slot.drop_open_if(abandoned) {
             self.unhold();
             self.guard();
             self.notice(if by.is_empty() {
@@ -1280,9 +1242,8 @@ impl App {
     /// Only one on screen says so.
     pub fn prompt_withdrawn(&mut self, id: u64, by: &str) {
         let it = |m: &Modal| tag_of(m) == Some(id);
-        self.held.retain(|m| !it(m));
-        if self.modal.as_ref().is_some_and(it) {
-            self.modal = None;
+        self.slot.retain_held(|m| !it(m));
+        if self.slot.drop_open_if(it) {
             self.unhold();
             self.guard();
             self.notice(format!("{by} withdrew the prompt: nothing was answered."));
@@ -1865,7 +1826,7 @@ impl App {
                 self.ask_form(form, FormReply::Questions(prompts.len(), reply));
             }
             Ev::McpSignedIn { server, result } => {
-                if let Some(Modal::Mcp(v)) = self.modal.as_mut() {
+                if let Some(Modal::Mcp(v)) = self.slot.get_mut() {
                     v.signed_in(&server, result.is_ok());
                 }
                 let t = match result {
@@ -1940,81 +1901,84 @@ impl App {
 
     /// The form went (answered or dismissed): the next held one shows.
     fn close_form(&mut self) {
-        self.modal = None;
+        self.slot.close();
         self.unhold();
     }
 
     /// Show the next held prompt once nothing else is open, skipping any
     /// nobody waits for any more.
     pub fn unhold(&mut self) {
-        if self.modal.is_some() {
-            return;
-        }
-        while !self.held.is_empty() {
-            let m = self.held.remove(0);
-            if !abandoned(&m) {
-                self.modal = Some(m);
-                self.guard();
-                return;
-            }
+        if self.slot.unhold() {
+            self.guard();
         }
     }
 
     /// Whether a prompt is open, or one is held behind a dialog or
     /// another prompt.
     pub fn asking(&self) -> bool {
-        self.prompting() || self.held.iter().any(is_prompt)
+        self.slot.asking()
     }
 
     /// Whether a permission request waits behind the open dialog.
     pub fn permission_held(&self) -> bool {
-        self.held
+        self.held()
             .iter()
             .any(|m| matches!(m, Modal::Permission { .. }))
     }
 
     /// Dismiss the open form (its asker sees a dismissal).
     fn dismiss_form(&mut self) {
-        if let Some(Modal::Question { reply: Some(r), .. }) = self.modal.take() {
+        if let Some(Modal::Question { reply: Some(r), .. }) = self.slot.take() {
             r.send(None);
         }
         self.close_form();
     }
 
     /// Cancel an open prompt and every held one, as the turn stops (the
-    /// session sees a rejection or dismissal).
+    /// session sees a rejection or dismissal). A dialog queued behind
+    /// them stays, and shows now (#204).
     pub fn cancel_modal(&mut self) {
-        let (prompts, dialogs): (Vec<Modal>, Vec<Modal>) = std::mem::take(&mut self.held)
-            .into_iter()
-            .partition(is_prompt);
-        self.held = dialogs;
-        for m in prompts {
+        for m in self.slot.take_held_prompts() {
             refuse(m);
         }
         self.cancel_open();
-        // A dialog queued behind them shows now (#204).
         self.unhold();
     }
 
     /// Cancel the open dialog only: a prompt in it is refused or
     /// dismissed, and held prompts stay to show next.
     fn cancel_open(&mut self) {
-        if let Some(m) = self.modal.take() {
+        if let Some(m) = self.slot.take() {
             refuse(m);
         }
     }
 
+    /// Hand over a paste made while a server the user chose was asked
+    /// (#204): to the key entry or port dialog its answer opened, also
+    /// while that waits behind a prompt; else where a paste goes, but
+    /// never into a prompt's feedback, which it wasn't meant for.
+    pub fn paste_held(&mut self, s: &str) {
+        if !self.prompting() {
+            return self.on_paste(s);
+        }
+        match self.slot.queued_mut() {
+            Some(Modal::Login(v)) => v.paste(&strip_escapes(s)),
+            Some(Modal::Port(v)) => v.paste(&strip_escapes(s)),
+            _ => self.paste_composer(s),
+        }
+    }
+
     pub fn on_paste(&mut self, s: &str) {
-        if self.modal.is_none() {
+        if self.slot.get().is_none() {
             if let Some(b) = self.browser.as_mut() {
                 b.paste(s);
                 return;
             }
         }
-        if self.diff_focused() && !matches!(self.modal, Some(Modal::Picker(_))) {
+        if self.diff_focused() && !matches!(self.slot.get(), Some(Modal::Picker(_))) {
             return;
         }
-        match &mut self.modal {
+        match self.slot.get_mut() {
             Some(Modal::Permission { feedback, .. }) => {
                 feedback.push_str(s.lines().next().unwrap_or(""))
             }
@@ -2049,24 +2013,27 @@ impl App {
                     typed.extend(line.chars().filter(|c| !c.is_control()));
                 }
             }
-            None => {
-                // A paste replaces the selected text.
-                self.input.delete_selection();
-                if let Some(files) = super::attach::pasted_files(s, &self.cwd) {
-                    for path in files {
-                        let label = super::attach::label(&self.attachments, &path);
-                        self.input.insert_str(&format!("{label} "));
-                        if !self.attachments.iter().any(|a| a.path == path) {
-                            self.attachments
-                                .push(super::attach::Pending { label, path });
-                        }
-                    }
-                } else {
-                    self.paste_text(s);
-                }
-                self.edited();
-            }
+            None => self.paste_composer(s),
         }
+    }
+
+    /// Paste `s` into the composer.
+    fn paste_composer(&mut self, s: &str) {
+        // A paste replaces the selected text.
+        self.input.delete_selection();
+        if let Some(files) = super::attach::pasted_files(s, &self.cwd) {
+            for path in files {
+                let label = super::attach::label(&self.attachments, &path);
+                self.input.insert_str(&format!("{label} "));
+                if !self.attachments.iter().any(|a| a.path == path) {
+                    self.attachments
+                        .push(super::attach::Pending { label, path });
+                }
+            }
+        } else {
+            self.paste_text(s);
+        }
+        self.edited();
     }
 
     /// The project file list arrived (it is listed in the background).
@@ -2289,7 +2256,7 @@ impl App {
         match kind {
             Press::Down => {
                 // Dialogs, menus and the diff viewer keep their own clicks.
-                if self.modal.is_some() || self.diff.is_some() || !in_transcript {
+                if self.slot.get().is_some() || self.diff.is_some() || !in_transcript {
                     self.select = None;
                     self.clicks = None;
                     return;
@@ -2385,7 +2352,7 @@ impl App {
 
     /// The wheel over the open dialog.
     fn wheel_dialog(&mut self, up: bool, max: Option<usize>) -> Option<Action> {
-        match self.modal.as_mut()? {
+        match self.slot.get_mut()? {
             // Scrolls the request's text; never an answer.
             Modal::Permission { scroll, .. } => {
                 scroll.set(super::mouse::step(scroll.get(), up, usize::MAX));
@@ -2733,10 +2700,10 @@ impl App {
         // question waiting beside it (Enter must not answer it).
         let diff = self.diff_focused();
         let asking = matches!(
-            self.modal,
+            self.slot.get(),
             Some(Modal::Permission { .. } | Modal::Question { .. })
         );
-        if self.modal.is_some() && !(diff && asking) {
+        if self.slot.get().is_some() && !(diff && asking) {
             return self.modal_key(k, ctrl);
         }
         if let Some(b) = self.browser.as_mut() {
@@ -3097,7 +3064,7 @@ impl App {
     /// changed (D109): the row highlighted is the one keys act on.
     pub fn resync_panel(&mut self) {
         let subs = self.subagents();
-        let Some(Modal::Panel(p)) = self.modal.as_mut() else {
+        let Some(Modal::Panel(p)) = self.slot.get_mut() else {
             return;
         };
         if p.tab != super::panel::Tab::Subagents {
@@ -3154,11 +3121,11 @@ impl App {
     /// Open the subagent and shell panel, or close it (OpenCode's
     /// `session.child.first`).
     pub fn toggle_panel(&mut self, tab: Option<super::panel::Tab>) {
-        if matches!(self.modal, Some(Modal::Panel(_))) && tab.is_none() {
-            self.modal = None;
+        if matches!(self.slot.get(), Some(Modal::Panel(_))) && tab.is_none() {
+            self.slot.close();
             return;
         }
-        if self.modal.is_none() || matches!(self.modal, Some(Modal::Panel(_))) {
+        if self.slot.get().is_none() || matches!(self.slot.get(), Some(Modal::Panel(_))) {
             self.cover(Modal::Panel(super::panel::Panel {
                 tab: tab.unwrap_or_default(),
                 active: !self.panel_inactive,
@@ -3177,7 +3144,7 @@ impl App {
         };
         let subs = self.subagents();
         let agents = self.agents.clone();
-        let Some(Modal::Panel(p)) = self.modal.as_mut() else {
+        let Some(Modal::Panel(p)) = self.slot.get_mut() else {
             return None;
         };
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -3210,7 +3177,7 @@ impl App {
                 let still = super::panel::resync(&mut p.sel, &mut p.sel_id, &ids);
                 if hit("composer.subagent.up") {
                     if p.sel == 0 {
-                        self.modal = None;
+                        self.slot.close();
                     } else {
                         p.sel -= 1;
                         p.sel_id = ids.get(p.sel).cloned();
@@ -3256,7 +3223,7 @@ impl App {
                     let (s, _) = rows.iter().find(|(s, _)| s.id == session)?;
                     if select {
                         let id = s.id.clone();
-                        self.modal = None;
+                        self.slot.close();
                         return Some(Action::Picked(Pick::Session, id));
                     }
                     // A subagent runs inside the turn: stopping it stops
@@ -3268,7 +3235,7 @@ impl App {
                 let n = self.shells.len();
                 if hit("composer.shell.up") {
                     if p.sel == 0 {
-                        self.modal = None;
+                        self.slot.close();
                     } else {
                         p.sel -= 1;
                     }
@@ -3305,7 +3272,7 @@ impl App {
                 p.sel = 0;
                 p.sel_id = None;
             }
-            KeyCode::Esc => self.modal = None,
+            KeyCode::Esc => self.slot.close(),
             _ => {}
         }
         None
@@ -3361,18 +3328,18 @@ impl App {
     fn modal_key(&mut self, k: KeyEvent, ctrl: bool) -> Option<Action> {
         if ctrl && k.code == KeyCode::Char('c') {
             // Ctrl+C clears a picker's filter before it closes the picker.
-            if let Some(Modal::Picker(p)) = self.modal.as_mut() {
+            if let Some(Modal::Picker(p)) = self.slot.get_mut() {
                 if !p.filter.is_empty() {
                     p.filter.clear();
                     p.refilter();
                     return self.preview(None);
                 }
                 let kind = p.kind;
-                self.modal = None;
+                self.slot.close();
                 return Some(Action::Cancelled(kind));
             }
             // A form clears its answer editor first.
-            if let Some(Modal::Question { form, .. }) = self.modal.as_mut() {
+            if let Some(Modal::Question { form, .. }) = self.slot.get_mut() {
                 let km = self.keymap.clone();
                 if form.key(&k, &km) != super::form::Outcome::Cancel {
                     return None;
@@ -3399,7 +3366,7 @@ impl App {
             KeyCode::Char(c) if !ctrl && !k.modifiers.contains(KeyModifiers::ALT) => Some(c),
             _ => None,
         };
-        match self.modal.as_mut().unwrap() {
+        match self.slot.get_mut().unwrap() {
             Modal::Permission {
                 req,
                 feedback,
@@ -3468,7 +3435,7 @@ impl App {
                     if let Some(r) = reply.take() {
                         let _ = r.send(a);
                     }
-                    self.modal = None;
+                    self.slot.close();
                 }
             }
             Modal::Question { form, reply, .. } => {
@@ -3508,20 +3475,20 @@ impl App {
                     Some("dialog.select.end") => p.sel = last,
                     Some(_) if p.kind == Pick::Command => {
                         let id = p.selected().map(|i| i.id.clone())?;
-                        self.modal = None;
+                        self.slot.close();
                         return self.palette_run(&id);
                     }
                     Some(_) => {
                         let picked = p.selected().map(|i| (p.kind, i.id.clone()));
                         if picked.is_some() {
-                            self.modal = None;
+                            self.slot.close();
                         }
                         return picked.map(|(k, id)| Action::Picked(k, id));
                     }
                     None => match k.code {
                         KeyCode::Esc => {
                             let kind = p.kind;
-                            self.modal = None;
+                            self.slot.close();
                             return Some(Action::Cancelled(kind));
                         }
                         KeyCode::Backspace if p.filterable => {
@@ -3543,7 +3510,7 @@ impl App {
                 use super::port_view::Outcome;
                 match v.key(&k) {
                     Outcome::Nothing => {}
-                    Outcome::Close => self.modal = None,
+                    Outcome::Close => self.slot.close(),
                     out => return Some(Action::Port(out)),
                 }
             }
@@ -3551,7 +3518,7 @@ impl App {
                 use super::export_view::Outcome;
                 match v.key(&k) {
                     Outcome::Nothing => {}
-                    Outcome::Close => self.modal = None,
+                    Outcome::Close => self.slot.close(),
                     Outcome::CopyPath(path) => self.clipboard = Some(path.display().to_string()),
                     out => return Some(Action::Export(out)),
                 }
@@ -3560,10 +3527,10 @@ impl App {
                 use super::mcp_view::Outcome;
                 match v.key(&k, &km) {
                     Outcome::Nothing => {}
-                    Outcome::Close => self.modal = None,
+                    Outcome::Close => self.slot.close(),
                     Outcome::SignIn(name) => return Some(Action::McpSignIn(name)),
                     Outcome::Investigate(prompt) => {
-                        self.modal = None;
+                        self.slot.close();
                         return Some(Action::Investigate(prompt));
                     }
                 }
@@ -3572,7 +3539,7 @@ impl App {
                 use super::login_view::Outcome;
                 match v.key(&k, &km) {
                     Outcome::Nothing => {}
-                    Outcome::Close => self.modal = None,
+                    Outcome::Close => self.slot.close(),
                     out => return Some(Action::Login(out)),
                 }
             }
@@ -3596,7 +3563,7 @@ impl App {
                     }
                     (_, KeyCode::Esc, _) => {
                         let back = v.back.take();
-                        self.modal = None;
+                        self.slot.close();
                         if let Some(b) = back {
                             self.cover(Modal::Panel(b));
                         }
@@ -3619,13 +3586,13 @@ impl App {
                     v.status = Some("Opening it in the browser…".into());
                     return Some(Action::OpenArtifact(v.record.id.clone()));
                 }
-                (KeyCode::Esc | KeyCode::Enter, _) | (_, Some('q')) => self.modal = None,
+                (KeyCode::Esc | KeyCode::Enter, _) | (_, Some('q')) => self.slot.close(),
                 _ => {}
             },
             // The swap goes on when its view closes.
             Modal::Swap(_) => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Enter) {
-                    self.modal = None;
+                    self.slot.close();
                 }
             }
             Modal::Help(scroll) | Modal::DiffHelp(scroll) => match k.code {
@@ -3633,7 +3600,7 @@ impl App {
                 KeyCode::Down => *scroll += 1,
                 KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
                 KeyCode::PageDown => *scroll += 10,
-                _ => self.modal = None,
+                _ => self.slot.close(),
             },
         }
         None
@@ -3689,7 +3656,7 @@ impl App {
 
     /// The theme picker previews the theme it is on, when that changed.
     fn preview(&self, before: Option<String>) -> Option<Action> {
-        let Some(Modal::Picker(p)) = &self.modal else {
+        let Some(Modal::Picker(p)) = self.slot.get() else {
             return None;
         };
         let now = p.selected().map(|i| i.id.clone());
@@ -3739,7 +3706,7 @@ impl App {
     pub fn diff_answer(&mut self, r: super::diff_view::Response) {
         let Some(v) = self.diff.as_mut() else { return };
         let Some(branches) = v.answer(r) else { return };
-        let Some(Modal::Picker(p)) = self.modal.as_mut() else {
+        let Some(Modal::Picker(p)) = self.slot.get_mut() else {
             return;
         };
         if p.kind != Pick::DiffBase {
@@ -3922,9 +3889,9 @@ mod tests {
         assert_eq!(super::super::builtin("EXPORT", ""), Some("export"));
         assert_eq!(super::super::builtin("export", "x"), None);
         assert!(BUILTIN_COMMANDS.iter().any(|(n, _)| *n == "export"));
-        a.modal = Some(Modal::Export(Box::new(
+        a.set_modal(Some(Modal::Export(Box::new(
             super::super::export_view::ExportView::new("ses_1", std::path::Path::new("/w"), false),
-        )));
+        ))));
         typ(&mut a, "abc");
         assert!(
             a.input.is_empty(),
@@ -3941,11 +3908,11 @@ mod tests {
         assert!(!o.json && !o.thinking && o.tools);
         // A paste into the file name drops control characters and lines
         // after the first.
-        if let Some(Modal::Export(v)) = a.modal.as_mut() {
+        if let Some(Modal::Export(v)) = a.modal_mut() {
             v.stage = super::super::export_view::Stage::Path(String::new());
         }
         a.on_paste("na\u{1b}me.md\nsecond line");
-        let Some(Modal::Export(v)) = a.modal.as_ref() else {
+        let Some(Modal::Export(v)) = a.modal().as_ref() else {
             panic!()
         };
         assert_eq!(
@@ -3954,7 +3921,7 @@ mod tests {
         );
         a.on_key(key(KeyCode::Esc));
         a.on_key(key(KeyCode::Esc));
-        assert!(a.modal.is_none());
+        assert!(a.modal().is_none());
     }
 
     #[test]
@@ -4379,7 +4346,7 @@ mod tests {
         a.on_event(Ev::Permission(req(), tx));
         assert!(a.on_key(key(KeyCode::Char('y'))).is_none());
         assert!(
-            matches!(a.modal, Some(Modal::Permission { .. })),
+            matches!(a.modal(), Some(Modal::Permission { .. })),
             "still open"
         );
         assert!(rx.try_recv().is_err(), "not answered");
@@ -4400,7 +4367,7 @@ mod tests {
             title: "Claude Code asks: mcp__a__b".into(),
             access: None,
         };
-        let fits = |a: &App| match &a.modal {
+        let fits = |a: &App| match a.modal() {
             Some(Modal::Permission { fits, .. }) => fits.clone(),
             _ => panic!(),
         };
@@ -4410,9 +4377,9 @@ mod tests {
         a.guard_until = None;
         // Not drawn yet: nothing shown, so no "always".
         a.on_key(key(KeyCode::Char('a')));
-        assert!(a.modal.is_some() && rx.try_recv().is_err());
+        assert!(a.modal().is_some() && rx.try_recv().is_err());
         // Drawn whole.
-        if let Some(Modal::Permission { fits, .. }) = &a.modal {
+        if let Some(Modal::Permission { fits, .. }) = a.modal() {
             fits.set(true);
         }
         assert!(fits(&a).get());
@@ -4422,11 +4389,11 @@ mod tests {
         let (tx, mut rx) = oneshot::channel();
         a.on_event(Ev::Relayed(request(), None, tx));
         a.guard_until = None;
-        if let Some(Modal::Permission { fits, .. }) = &a.modal {
+        if let Some(Modal::Permission { fits, .. }) = a.modal() {
             fits.set(false);
         }
         a.on_key(key(KeyCode::Char('a')));
-        assert!(a.modal.is_some() && rx.try_recv().is_err());
+        assert!(a.modal().is_some() && rx.try_recv().is_err());
         a.on_key(key(KeyCode::Char('y')));
         assert_eq!(rx.try_recv().unwrap(), Reply::Once);
     }
@@ -4440,11 +4407,11 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         a.on_event(Ev::Permission(req(), tx));
         a.prompt_closed("Phone");
-        assert!(a.modal.is_some(), "its asker still waits: it stays");
+        assert!(a.modal().is_some(), "its asker still waits: it stays");
         drop(rx);
         a.prompt_guard = std::time::Duration::from_secs(30);
         a.on_event(Ev::PromptClosed { by: "Phone".into() });
-        assert!(a.modal.is_none());
+        assert!(a.modal().is_none());
         assert!(a
             .entries
             .iter()
@@ -4459,7 +4426,7 @@ mod tests {
         b.on_event(Ev::Question(vec![], qtx));
         drop(qrx);
         b.prompt_closed("");
-        assert!(b.modal.is_none());
+        assert!(b.modal().is_none());
     }
 
     #[test]
@@ -4495,7 +4462,7 @@ mod tests {
             for k in keys {
                 a.on_key(k);
             }
-            assert!(a.modal.is_none());
+            assert!(a.modal().is_none());
             assert_eq!(rx.try_recv().unwrap(), want);
         }
     }
@@ -4521,7 +4488,7 @@ mod tests {
             },
             tx,
         ));
-        assert!(matches!(&a.modal, Some(Modal::Permission { diff: Some(x), .. }) if *x == d));
+        assert!(matches!(a.modal(), Some(Modal::Permission { diff: Some(x), .. }) if *x == d));
     }
 
     #[test]
@@ -4540,14 +4507,14 @@ mod tests {
         a.on_event(Ev::Question(vec![p("A?"), p("B?")], tx));
         // A number picks a choice and moves to the next question.
         typ(&mut a, "1");
-        assert!(a.modal.is_some());
+        assert!(a.modal().is_some());
         // Its custom row takes a typed answer.
         a.on_key(key(KeyCode::Down));
         typ(&mut a, "maybe");
         a.on_key(key(KeyCode::Enter));
-        assert!(a.modal.is_some());
+        assert!(a.modal().is_some());
         a.on_key(key(KeyCode::Enter));
-        assert!(a.modal.is_none());
+        assert!(a.modal().is_none());
         assert_eq!(
             rx.try_recv().unwrap(),
             Some(vec![vec!["Yes".to_string()], vec!["maybe".to_string()]])
@@ -4607,17 +4574,17 @@ mod tests {
     #[test]
     fn pickers_filter_and_choose() {
         let mut a = App::new();
-        a.modal = Some(Modal::Picker(Picker::new(
+        a.set_modal(Some(Modal::Picker(Picker::new(
             Pick::Model,
             "Models",
             items(&["alpha", "beta", "gamma"]),
-        )));
-        let Some(Modal::Picker(p)) = &a.modal else {
+        ))));
+        let Some(Modal::Picker(p)) = a.modal() else {
             unreachable!()
         };
         assert_eq!(p.sel, 1, "starts on the current item");
         typ(&mut a, "gam");
-        let Some(Modal::Picker(p)) = &a.modal else {
+        let Some(Modal::Picker(p)) = a.modal() else {
             unreachable!()
         };
         assert_eq!(p.shown.len(), 1);
@@ -4625,18 +4592,18 @@ mod tests {
             a.on_key(key(KeyCode::Enter)),
             Some(Action::Picked(Pick::Model, "id-gamma".into()))
         );
-        assert!(a.modal.is_none());
-        a.modal = Some(Modal::Picker(Picker::new(
+        assert!(a.modal().is_none());
+        a.set_modal(Some(Modal::Picker(Picker::new(
             Pick::Session,
             "Sessions",
             items(&["alpha"]),
-        )));
+        ))));
         typ(&mut a, "zz");
         assert_eq!(a.on_key(key(KeyCode::Enter)), None, "nothing matches");
         a.on_key(key(KeyCode::Backspace));
         a.on_key(key(KeyCode::Backspace));
         a.on_key(key(KeyCode::Esc));
-        assert!(a.modal.is_none());
+        assert!(a.modal().is_none());
     }
 
     #[test]

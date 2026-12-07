@@ -2,8 +2,9 @@
 //! since a dropped prompt reads to its asker as the user's refusal (and to
 //! Claude Code as an interrupt). A dialog a person opens covers the prompt,
 //! which shows again once the dialog closes; one a background load
-//! finished waits behind the prompt. The dialog slot is private to the app
-//! module, so code elsewhere can only use these ways in.
+//! finished waits behind a prompt that shows, or replaces the loading
+//! dialog it finishes. The slot's insides are private to its own module
+//! (`app_slot.rs`), so the compiler holds all other code to these ways in.
 
 use super::*;
 use ratatui::crossterm::event::{KeyEventKind, KeyEventState};
@@ -205,7 +206,7 @@ fn every_dialog_opened_over_a_permission_keeps_it() {
         );
         a.on_key(key(KeyCode::Char('y')));
         assert_eq!(rx.try_recv().unwrap(), Reply::Once, "{name}");
-        assert!(a.modal().is_none() && a.held.is_empty(), "{name}");
+        assert!(a.modal().is_none() && a.held().is_empty(), "{name}");
     }
 }
 
@@ -239,7 +240,11 @@ fn a_dialog_over_several_prompts_keeps_them_in_order() {
     a.on_event(Ev::Permission(fetch("https://b"), tx2));
     a.open(Modal::Help(0));
     a.open(picker(Pick::Theme, "Themes"));
-    assert_eq!(a.held.len(), 2, "the second dialog replaces the first only");
+    assert_eq!(
+        a.held().len(),
+        2,
+        "the second dialog replaces the first only"
+    );
     a.on_key(key(KeyCode::Esc));
     a.on_key(key(KeyCode::Char('y')));
     assert_eq!(rx1.try_recv().unwrap(), Reply::Once);
@@ -294,20 +299,52 @@ fn a_loaded_dialog_shows_at_once_without_a_prompt() {
     a.open(picker(Pick::ContextSession, "Reading…"));
     a.open_after_prompts(picker(Pick::ContextSession, "sessions"));
     assert!(matches!(a.modal(), Some(Modal::Picker(p)) if p.title == "sessions"));
-    assert!(a.held.is_empty());
+    assert!(a.held().is_empty());
 }
 
-// Edge: a prompt held behind a dialog (a question behind a picker) also
-// keeps a loaded dialog waiting, behind it.
+// Regression (review of #204): the loading picker a read replaces is
+// swapped for the finished one in place, also while a question waits
+// behind it; the question stays held and shows once the picker closes.
+// Queuing the finished picker there left the empty "Reading…" one up.
 #[test]
-fn a_loaded_dialog_waits_behind_a_held_prompt_too() {
+fn a_loaded_dialog_replaces_its_loading_picker_over_a_held_prompt() {
+    for kind in [Pick::ContextSession, Pick::ContextMode] {
+        let mut a = App::new();
+        let (qtx, mut qrx) = oneshot::channel();
+        a.open(picker(kind, "Reading…"));
+        a.on_event(Ev::Question(question("Q?"), qtx));
+        assert!(
+            matches!(a.modal(), Some(Modal::Picker(_))),
+            "held behind it"
+        );
+        a.open_after_prompts(picker(kind, "Loaded"));
+        assert!(
+            matches!(a.modal(), Some(Modal::Picker(p)) if p.title == "Loaded"),
+            "{kind:?}: swapped in place"
+        );
+        assert_eq!(a.held().len(), 1, "{kind:?}: the question stays held");
+        assert!(qrx.try_recv().is_err(), "{kind:?}: not dismissed");
+        a.on_key(key(KeyCode::Esc));
+        assert!(
+            matches!(a.modal(), Some(Modal::Question { .. })),
+            "{kind:?}"
+        );
+        a.on_key(key(KeyCode::Char('1')));
+        assert_eq!(qrx.try_recv().unwrap(), yes(), "{kind:?}");
+        assert!(a.modal().is_none() && a.held().is_empty(), "{kind:?}");
+    }
+}
+
+// Edge: a prompt held with nothing open (a dialog closed outside a key)
+// shows first, and the loaded dialog waits behind it.
+#[test]
+fn a_held_prompt_with_nothing_open_shows_before_a_loaded_dialog() {
     let mut a = App::new();
     let (qtx, mut qrx) = oneshot::channel();
     a.open(Modal::Help(0));
     a.on_event(Ev::Question(question("Q?"), qtx));
+    a.set_modal(None);
     a.open_after_prompts(picker(Pick::ContextMode, "Import"));
-    assert!(matches!(a.modal(), Some(Modal::Help(_))));
-    a.on_key(key(KeyCode::Esc));
     assert!(matches!(a.modal(), Some(Modal::Question { .. })));
     a.on_key(key(KeyCode::Char('1')));
     assert_eq!(qrx.try_recv().unwrap(), yes());
@@ -364,55 +401,28 @@ fn a_withdrawn_prompt_under_a_dialog_goes() {
     assert!(a.modal().is_none());
 }
 
-// The guard (#204): in the app module, only the functions that keep
-// prompts put a dialog in the slot. Everywhere else the slot is private,
-// so the compiler refuses a direct assignment.
+// The guard (#204): the slot's insides are private to its module, so
+// the compiler refuses a direct assignment anywhere else. What is left is
+// a key path closing the open dialog: closing a prompt still waited on
+// that way trips a debug assertion (and in a release build keeps it).
 #[test]
-fn only_the_prompt_keeping_functions_fill_the_dialog_slot() {
-    let src = include_str!("app.rs");
-    let code = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
-    let allowed = [
-        "prompt",
-        "cover",
-        "open_after_prompts",
-        "unhold",
-        "set_modal",
-    ];
-    let mut fns: Vec<(usize, &str)> = Vec::new();
-    for (i, line) in code.lines().enumerate() {
-        if let Some(at) = line.find("fn ") {
-            let rest = &line[at + 3..];
-            let name = rest.split(['(', '<']).next().unwrap_or("").trim();
-            if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                fns.push((i, name));
-            }
-        }
-        let fills = [
-            "self.modal.replace(",
-            "self.modal.insert(",
-            "self.modal.get_or_insert",
-        ]
-        .iter()
-        .any(|p| line.contains(p))
-            || line
-                .split("self.modal = ")
-                .nth(1)
-                .is_some_and(|r| !r.starts_with("None"));
-        if fills {
-            let inside = fns.last().map(|f| f.1).unwrap_or("");
-            assert!(
-                allowed.contains(&inside),
-                "app.rs:{}: `{}` fills the dialog slot in fn {inside}; open dialogs with \
-                 open(), open_after_prompts() or prompt(), which keep an open prompt",
-                i + 1,
-                line.trim()
-            );
-        }
-    }
-    assert!(
-        fns.iter().any(|f| f.1 == "cover"),
-        "the scan sees the functions"
-    );
+#[should_panic(expected = "closing a prompt still waited on")]
+fn closing_a_waiting_prompt_from_a_key_path_is_caught() {
+    let mut a = App::new();
+    let (tx, _rx) = oneshot::channel();
+    a.on_event(Ev::Permission(fetch("https://a"), tx));
+    a.slot.close();
+}
+
+// Closing an answered prompt from a key path is what key paths do.
+#[test]
+fn closing_an_answered_prompt_is_fine() {
+    let mut a = App::new();
+    let (tx, rx) = oneshot::channel();
+    a.on_event(Ev::Permission(fetch("https://a"), tx));
+    drop(rx);
+    a.slot.close();
+    assert!(a.modal().is_none());
 }
 
 struct Rng(u64);
@@ -436,60 +446,113 @@ enum Asked {
     Question(oneshot::Receiver<Option<Vec<Vec<String>>>>),
 }
 
+/// Where a prompt of the property test stands.
+enum Fate {
+    /// Its asker waits: nothing may have reached it.
+    Waiting(Asked),
+    /// Refused by a turn's stop, withdrawn or left by its asker: no more
+    /// checks.
+    Done,
+}
+
 // Bounded property: random interleavings of prompts arriving, dialogs
 // opened by a person or by a background load, dialogs closed from outside
-// a key, Esc and answers. No prompt is ever refused or dismissed without
-// the person's answer, and once the person works through what is open,
-// each prompt got exactly the answer given it.
+// a key, Esc, a turn's stop, prompts withdrawn and prompts their asker
+// left (answered elsewhere). No prompt is ever refused or dismissed but
+// by the stop, which refuses each one waiting; once the person works
+// through what is open, each other prompt got exactly the answer given.
 #[test]
 fn random_dialogs_and_prompts_never_drop_a_prompt() {
+    use oneshot::error::TryRecvError::Empty;
     for seed in 1..=200u64 {
         let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let mut a = App::new();
-        let mut asked: Vec<(usize, Asked)> = Vec::new();
-        let mut n = 0usize;
-        let dialog = |r: &mut Rng| match r.below(4) {
+        let mut asked: Vec<Fate> = Vec::new();
+        let dialog = |r: &mut Rng| match r.below(5) {
             0 => Modal::Help(0),
             1 => picker(Pick::Theme, "Themes"),
             2 => Modal::Swap(super::super::swap::SwapView::new("omlx", "qwen")),
+            3 => Modal::Port(Box::new(super::super::port_view::PortView::new(
+                "omlx", "oMLX", "why",
+            ))),
             _ => Modal::Mcp(super::super::mcp_view::McpView::new(vec![])),
         };
-        for _ in 0..40 {
-            match r.below(7) {
-                0 => {
+        for step in 0..40 {
+            let n = asked.len();
+            match r.below(11) {
+                0 | 1 => {
                     let (tx, rx) = oneshot::channel();
+                    a.tag = Some(n as u64);
                     a.on_event(Ev::Permission(fetch(&format!("https://x/{n}")), tx));
-                    asked.push((n, Asked::Perm(rx)));
-                    n += 1;
+                    a.tag = None;
+                    asked.push(Fate::Waiting(Asked::Perm(rx)));
                 }
-                1 => {
+                2 => {
                     let (tx, rx) = oneshot::channel();
+                    a.tag = Some(n as u64);
                     a.on_event(Ev::Question(question(&format!("q{n}")), tx));
-                    asked.push((n, Asked::Question(rx)));
-                    n += 1;
+                    a.tag = None;
+                    asked.push(Fate::Waiting(Asked::Question(rx)));
                 }
-                2 => a.open(dialog(&mut r)),
-                3 => a.open_after_prompts(dialog(&mut r)),
-                4 => a.close_dialog(),
-                5 if !a.prompting() => {
+                3 => a.open(dialog(&mut r)),
+                4 => a.open_after_prompts(dialog(&mut r)),
+                5 => a.close_dialog(),
+                6 if !a.prompting() => {
                     a.on_key(key(KeyCode::Esc));
+                }
+                7 if r.below(4) == 0 => {
+                    // A turn's stop: every waiting prompt is refused.
+                    a.cancel_modal();
+                    for f in asked.iter_mut() {
+                        if let Fate::Waiting(q) = std::mem::replace(f, Fate::Done) {
+                            match q {
+                                Asked::Perm(mut rx) => assert_eq!(
+                                    rx.try_recv().ok(),
+                                    Some(Reply::Reject(None)),
+                                    "seed {seed} step {step}"
+                                ),
+                                Asked::Question(mut rx) => assert_eq!(
+                                    rx.try_recv().ok(),
+                                    Some(None),
+                                    "seed {seed} step {step}"
+                                ),
+                            }
+                        }
+                    }
+                    assert!(!a.asking(), "seed {seed} step {step}");
+                }
+                8 if n > 0 => {
+                    // Its asker withdrew it.
+                    let id = r.below(n as u64);
+                    a.prompt_withdrawn(id, "Claude Code");
+                    asked[id as usize] = Fate::Done;
+                }
+                9 if n > 0 => {
+                    // Answered elsewhere: its asker no longer waits.
+                    let id = r.below(n as u64) as usize;
+                    asked[id] = Fate::Done;
+                    a.prompt_closed("phone");
                 }
                 _ => {}
             }
             // Nothing was answered: every asker still waits.
-            for (i, q) in asked.iter_mut() {
-                use oneshot::error::TryRecvError::Empty;
-                let waiting = match q {
-                    Asked::Perm(rx) => matches!(rx.try_recv(), Err(Empty)),
-                    Asked::Question(rx) => matches!(rx.try_recv(), Err(Empty)),
-                };
-                assert!(waiting, "seed {seed}: prompt {i} closed unanswered");
+            for (i, f) in asked.iter_mut().enumerate() {
+                if let Fate::Waiting(q) = f {
+                    let waiting = match q {
+                        Asked::Perm(rx) => matches!(rx.try_recv(), Err(Empty)),
+                        Asked::Question(rx) => matches!(rx.try_recv(), Err(Empty)),
+                    };
+                    assert!(
+                        waiting,
+                        "seed {seed} step {step}: prompt {i} closed unanswered"
+                    );
+                }
             }
         }
         // The person works through it: Esc on dialogs, yes to prompts.
-        for _ in 0..(4 * n + 200) {
+        for _ in 0..(4 * asked.len() + 200) {
             match a.modal() {
-                None if a.held.is_empty() => break,
+                None if a.held().is_empty() => break,
                 None => a.unhold(),
                 Some(Modal::Permission { .. }) => {
                     a.on_key(key(KeyCode::Char('y')));
@@ -502,15 +565,16 @@ fn random_dialogs_and_prompts_never_drop_a_prompt() {
                 }
             }
         }
-        assert!(a.modal().is_none() && a.held.is_empty(), "seed {seed}");
-        for (i, q) in asked {
-            match q {
-                Asked::Perm(mut rx) => {
+        assert!(a.modal().is_none() && a.held().is_empty(), "seed {seed}");
+        for (i, f) in asked.into_iter().enumerate() {
+            match f {
+                Fate::Waiting(Asked::Perm(mut rx)) => {
                     assert_eq!(rx.try_recv().ok(), Some(Reply::Once), "seed {seed}: {i}")
                 }
-                Asked::Question(mut rx) => {
+                Fate::Waiting(Asked::Question(mut rx)) => {
                     assert_eq!(rx.try_recv().ok(), Some(yes()), "seed {seed}: {i}")
                 }
+                Fate::Done => {}
             }
         }
     }

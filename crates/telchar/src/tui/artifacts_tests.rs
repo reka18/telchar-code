@@ -402,6 +402,51 @@ fn the_listing_names_each_item_and_when_it_goes() {
     assert!(p.footer.as_deref().unwrap().contains("/artifacts save"));
 }
 
+// Regression (#204): `/artifacts`' picker, a person's doing, opens over
+// an open permission request without refusing it, and the request shows
+// again, still answerable, once the picker closes.
+#[test]
+fn the_artifacts_picker_keeps_an_open_prompt() {
+    let mut a = App::new();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    a.on_event(super::super::bridge::Ev::Permission(
+        telchar_core::permission::Request {
+            action: "WebFetch".into(),
+            resources: vec!["WebFetch: https://a".into()],
+            save: vec![],
+            title: "Claude Code asks: WebFetch: https://a".into(),
+            access: None,
+        },
+        tx,
+    ));
+    let items = vec![rec("a_aaaaaaaa", "tool", "markdown")];
+    super::super::artifacts_host::show_list(&mut a, &items);
+    assert!(matches!(a.modal(), Some(Modal::Picker(p)) if p.kind == Pick::Artifact));
+    assert!(rx.try_recv().is_err(), "not refused");
+    a.on_key(key(KeyCode::Esc));
+    assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
+    a.on_key(key(KeyCode::Char('y')));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        telchar_core::permission::Reply::Once
+    );
+    // An empty list says so, and leaves the prompt as it is.
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    a.on_event(super::super::bridge::Ev::Permission(
+        telchar_core::permission::Request {
+            action: "WebFetch".into(),
+            resources: vec!["WebFetch: https://b".into()],
+            save: vec![],
+            title: "Claude Code asks: WebFetch: https://b".into(),
+            access: None,
+        },
+        tx,
+    ));
+    super::super::artifacts_host::show_list(&mut a, &[]);
+    assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
+    assert!(rx.try_recv().is_err());
+}
+
 #[test]
 fn save_takes_an_id_and_an_optional_path() {
     assert_eq!(parse_save(" a_q3x9abcd"), Some(("a_q3x9abcd", "")));
