@@ -168,23 +168,47 @@ mod tests {
         assert_eq!(mode(&p), 0o755);
     }
 
+    /// Kills the child when dropped, so a failed assert leaves nothing
+    /// running.
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A running program is the busy file itself only when it's a binary
+    /// (a script's running file is its interpreter), so this runs a copy
+    /// of `sleep`.
     #[test]
     fn it_replaces_a_file_even_while_that_one_runs() {
+        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("a sleep binary");
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("tool");
         std::fs::write(&p, "old").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
-        write_executable(&p, "#!/bin/sh\nexec sleep 30\n");
+        write_executable(&p, std::fs::read(sleep).unwrap());
         assert_eq!(mode(&p), 0o755);
-        let mut running = Command::new(&p).spawn().unwrap();
-        // Truncating a running file in place fails on Linux; the rename
-        // doesn't.
+        let running = Kill(Command::new(&p).arg("30").spawn().unwrap());
+        // Writing a running binary in place fails on Linux (and on macOS
+        // may crash it, so it isn't tried there) ...
+        if cfg!(target_os = "linux") {
+            let e = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::ExecutableFileBusy, "{e}");
+        }
+        // ... but replacing it by a rename works.
         write_executable(&p, "#!/bin/sh\necho new\n");
         let o = Command::new(&p).output().unwrap();
-        running.kill().unwrap();
-        running.wait().unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stdout), "new\n");
         assert_eq!(names(d.path()), ["tool"]);
+        drop(running);
     }
 
     #[test]

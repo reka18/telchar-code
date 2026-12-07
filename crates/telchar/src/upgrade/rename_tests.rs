@@ -74,7 +74,6 @@ fn install_sh_replaces_a_codesmith_08_install_and_leaves_no_codesmith_command() 
     if !Path::new("/usr/bin/curl").exists() || !Path::new("/usr/bin/tar").exists() {
         return; // install.sh needs curl and tar from the system.
     }
-    #[cfg(unix)]
     let target = TARGET.unwrap_or(T);
     let server = Server::start();
     server.publish("1.0.0", target, "1.0.0", None);
