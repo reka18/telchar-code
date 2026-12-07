@@ -447,7 +447,7 @@ async fn converse(
                     }),
                     None => {
                         let t = crate::remote::tap::human_duration(timeout.unwrap_or(FOREVER));
-                        withdraw(bus, &id, &format!("nobody answered within {t}")).await;
+                        withdraw(bus, &id, &format!("{NOBODY_ANSWERED}{t}")).await;
                         Err(format!(
                             "Nobody in {name} answered within {t}, so it's refused. {CARRY_ON}"
                         ))
@@ -498,6 +498,10 @@ async fn answer_request(bus: &Bus, turn: &Turn, text: &str) {
         .send("", Kind::Response, text, Some(&turn.request), 0)
         .await;
 }
+
+/// How the reason of an ask withdrawn for want of an answer in time
+/// starts: the sender's prompt says nobody answered in time.
+const NOBODY_ANSWERED: &str = "nobody answered within ";
 
 /// Tell the session asked that ask `id` is no longer waited on.
 async fn withdraw(bus: &Bus, id: &str, why: &str) {
@@ -743,9 +747,16 @@ impl Asked {
         let a: AnswerBody = serde_json::from_str(&m.body).ok()?;
         let why = a.withdrawn?;
         let id = m.reply_to.as_deref()?;
-        // Withdrawn by the agent that asked, which the prompt says (a
-        // phone gets `prompt_resolved` by `withdrawn`).
-        let by = Answerer::withdrawn(&m.from_name);
+        // Nobody answered in time: said as a timeout. Anything else (the
+        // agent stopping, the sender leaving, Claude Code withdrawing the
+        // prompt) was withdrawn by the agent that asked, which the prompt
+        // says (a phone gets `prompt_resolved` by `withdrawn`); why is the
+        // caller's to say.
+        let by = if why.starts_with(NOBODY_ANSWERED) {
+            Answerer::timeout()
+        } else {
+            Answerer::withdrawn(&m.from_name)
+        };
         match self.open.lock().unwrap().get(id) {
             Some(Open::Permission(r)) => {
                 r.settle(Reply::Reject(None), by);
