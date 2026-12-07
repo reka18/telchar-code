@@ -888,7 +888,12 @@ session: switching to an agent with another prompt (`/agent`, **Tab**), or
 moving the session to a worktree or opening it in another folder ("This
 restarts Claude Code, which stops 2 background agents. Switch anyway?",
 Switch or Stay). Going ahead stops them, noted "Stopped: Claude Code
-restarted for a change". Switching back to the agent Claude Code still
+restarted for a change". Telchar starting again in another folder (moving
+or opening a session there, or `/new` when Telchar was launched in another
+folder) asks about every tab's background commands too, which stop with it
+("This restarts Telchar, which stops 1 background command. Move anyway?",
+or, with agents too, "This restarts Telchar and Claude Code, which stops 2
+background agents and 1 background command. …"; #219). Switching back to the agent Claude Code still
 runs asks nothing. A change made from the phone doesn't ask: Claude Code
 goes on as it was, a notice says the change applies once the agents end,
 and it applies at the first request after they end.

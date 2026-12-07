@@ -844,45 +844,92 @@ async fn an_interrupt_does_not_resume_for_commands_already_finished() {
     m.assert_done();
 }
 
+/// A background command that writes its pid to `cmd.pid` in the project
+/// and runs until stopped, longer than any wait (#219).
+fn pid_command() -> serde_json::Value {
+    json!({"command": "echo $$ > cmd.pid; exec sleep 120", "description": "server", "background": true})
+}
+
+/// The pid the background command wrote, once written.
+async fn command_pid(e: &Env) -> u32 {
+    let file = e.project.join("cmd.pid");
+    let read = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(pid) = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    read.expect("the background command never wrote its pid")
+}
+
+/// Whether process `pid` runs (a zombie waiting to be reaped doesn't).
+fn alive(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .map(|o| {
+            let stat = String::from_utf8_lossy(&o.stdout);
+            let stat = stat.trim();
+            !stat.is_empty() && !stat.starts_with('Z')
+        })
+        .unwrap_or(false)
+}
+
+/// Wait until process `pid` is gone, or fail.
+async fn wait_stopped(pid: u32) {
+    let gone = tokio::time::timeout(Duration::from_secs(30), async {
+        while alive(pid) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(gone.is_ok(), "the background command {pid} ran on");
+}
+
+/// A script whose "build it" starts the background command of
+/// [`pid_command`], with `rest` first.
+fn pid_script(rest: Script) -> Script {
+    rest.then(
+        "start",
+        M::tools().and(M::prompt("build it")).and(M::step(0)),
+        Reply::call("shell", pid_command()),
+    )
+    .then(
+        "answer",
+        M::tools().and(M::prompt("build it")).and(M::step(1)),
+        Reply::text("The server is running."),
+    )
+}
+
 // With tabs off, `/new` ends the current session: while its background
 // commands run it asks first, as closing a tab does (D109, Q3, #219); going
-// ahead stops them (the UI shows and wakes one session only) and they are
-// never reported.
+// ahead stops them (the UI shows and wakes one session only).
 #[tokio::test(flavor = "multi_thread")]
 async fn without_tabs_a_new_session_asks_then_stops_the_old_ones_background_commands() {
     let e = Env::new();
-    let m = Model::start(
-        Script::new()
-            .titled("Build")
-            .then(
-                "start",
-                M::tools().and(M::prompt("build it")).and(M::step(0)),
-                Reply::call(
-                    "shell",
-                    json!({"command": "sleep 5; touch ended", "description": "build", "background": true}),
-                ),
-            )
-            .then(
-                "answer",
-                M::tools().and(M::prompt("build it")).and(M::step(1)),
-                Reply::text("The build is running."),
-            ),
-    )
-    .await;
+    let m = Model::start(pid_script(Script::new().titled("Build"))).await;
     e.config(&m.url, json!({"tui": {"tabs": {"mode": "off"}}}));
     let Some(mut ui) = Ui::start(&e, "--auto --prompt 'build it'") else {
         return;
     };
-    ui.wait_for("tab → Plan").await;
+    ui.wait_for("The server is running.").await;
+    ui.wait_idle().await;
+    let pid = command_pid(&e).await;
     ui.send(b"/new\r").await;
     ui.wait_on_screen("Leave this session? 1 background command is running in it.")
         .await;
+    assert!(alive(pid), "asking stopped nothing");
     // New (the first choice): the session is left, its command stopped.
     ui.send(b"\r").await;
     ui.wait_for("new session").await;
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    wait_stopped(pid).await;
     ui.quit().await;
-    assert!(!e.project.join("ended").exists(), "the command ran on");
     assert!(m.unmatched().is_empty(), "{:#?}", m.unmatched());
     m.assert_done();
 }
@@ -891,39 +938,22 @@ async fn without_tabs_a_new_session_asks_then_stops_the_old_ones_background_comm
 // the same tab (`/new`, another session picked, `/fork`) asks while its
 // background commands run, and Stay keeps the session and its command (a
 // fork isn't even made). With nothing running, leaving asks nothing; going
-// ahead with another session opens it.
+// ahead with another session opens it and stops the command.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_tabs_every_way_of_leaving_a_session_asks_and_stay_keeps_it() {
     let e = Env::new();
-    let m = Model::start(
-        Script::new()
-            .titled("Work")
-            .always(
-                "hello",
-                M::tools().and(M::prompt("say hello")),
-                Reply::text("Hello there."),
-            )
-            .then(
-                "start",
-                M::tools().and(M::prompt("build it")).and(M::step(0)),
-                Reply::call(
-                    "shell",
-                    json!({"command": "sleep 30", "description": "server", "background": true}),
-                ),
-            )
-            .then(
-                "answer",
-                M::tools().and(M::prompt("build it")).and(M::step(1)),
-                Reply::text("The server is running."),
-            ),
-    )
+    let m = Model::start(pid_script(Script::new().titled("Work").always(
+        "hello",
+        M::tools().and(M::prompt("say hello")),
+        Reply::text("Hello there."),
+    )))
     .await;
     e.config(&m.url, json!({"tui": {"tabs": {"mode": "off"}}}));
     let Some(mut ui) = Ui::start(&e, "--auto --prompt 'say hello'") else {
         return;
     };
     ui.wait_for("Hello there.").await;
-    ui.wait_for("tab → Plan").await;
+    ui.wait_idle().await;
     // Nothing runs: `/new` leaves at once, as before.
     ui.send(b"/new\r").await;
     ui.wait_for("new session").await;
@@ -931,6 +961,7 @@ async fn without_tabs_every_way_of_leaving_a_session_asks_and_stay_keeps_it() {
     ui.send(b"build it\r").await;
     ui.wait_for("The server is running.").await;
     ui.wait_idle().await;
+    let pid = command_pid(&e).await;
     let question = "Leave this session? 1 background command is running in it.";
     // Stay (the second choice).
     async fn stay(ui: &mut Ui) {
@@ -960,13 +991,15 @@ async fn without_tabs_every_way_of_leaving_a_session_asks_and_stay_keeps_it() {
         shown.contains("The server is running.") && !shown.contains("Hello there."),
         "{shown}"
     );
-    // Going ahead this time: the hello session opens.
+    assert!(alive(pid), "Stay stopped the command");
+    // Going ahead this time: the hello session opens, the command stops.
     ui.send(b"/sessions\r").await;
     ui.wait_on_screen("Sessions").await;
     ui.send(b"\x1b[B\r").await;
     ui.wait_on_screen(question).await;
     ui.send(b"\r").await;
     ui.wait_on_screen("Hello there.").await;
+    wait_stopped(pid).await;
     ui.quit_reading().await;
     assert!(
         !ui.screen.contains("forked the session"),
@@ -981,29 +1014,14 @@ async fn without_tabs_every_way_of_leaving_a_session_asks_and_stay_keeps_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_tabs_a_fork_asks_then_stops_the_old_ones_background_commands() {
     let e = Env::new();
-    let m = Model::start(
-        Script::new()
-            .titled("Build")
-            .then(
-                "start",
-                M::tools().and(M::prompt("build it")).and(M::step(0)),
-                Reply::call(
-                    "shell",
-                    json!({"command": "sleep 5; touch ended", "description": "build", "background": true}),
-                ),
-            )
-            .then(
-                "answer",
-                M::tools().and(M::prompt("build it")).and(M::step(1)),
-                Reply::text("The build is running."),
-            ),
-    )
-    .await;
+    let m = Model::start(pid_script(Script::new().titled("Build"))).await;
     e.config(&m.url, json!({"tui": {"tabs": {"mode": "off"}}}));
     let Some(mut ui) = Ui::start(&e, "--auto --prompt 'build it'") else {
         return;
     };
-    ui.wait_for("tab → Plan").await;
+    ui.wait_for("The server is running.").await;
+    ui.wait_idle().await;
+    let pid = command_pid(&e).await;
     ui.send(b"/fork\r").await;
     ui.wait_on_screen("the whole session").await;
     ui.send(b"\r").await;
@@ -1012,11 +1030,133 @@ async fn without_tabs_a_fork_asks_then_stops_the_old_ones_background_commands() 
     // Fork (the first choice).
     ui.send(b"\r").await;
     ui.wait_for("forked the session").await;
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    wait_stopped(pid).await;
     ui.quit().await;
-    assert!(!e.project.join("ended").exists(), "the command ran on");
     assert!(m.unmatched().is_empty(), "{:#?}", m.unmatched());
     m.assert_done();
+}
+
+// #219: the MCP view's investigation starts a new session with a draft.
+// With tabs off and a background command running, `/new` asks first:
+// Stay keeps the session, and the draft isn't left in its input; going
+// ahead puts the draft in the new session's input.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_tabs_an_investigation_draft_goes_only_to_the_new_session() {
+    let e = Env::new();
+    let m = Model::start(pid_script(Script::new().titled("Build"))).await;
+    e.config(
+        &m.url,
+        json!({
+            "tui": {"tabs": {"mode": "off"}, "keybinds": {"mcp.list": "f6"}},
+            "mcp": {"servers": {"broken": {"type": "local", "command": ["/usr/bin/false"]}}}
+        }),
+    );
+    let Some(mut ui) = Ui::start(&e, "--auto --prompt 'build it'") else {
+        return;
+    };
+    ui.wait_for("The server is running.").await;
+    ui.wait_idle().await;
+    let pid = command_pid(&e).await;
+    let question = "Leave this session? 1 background command is running in it.";
+    // A line of the draft that stays in view in the input (its first
+    // scrolls away); the MCP view itself is closed by then.
+    let draft = "Configuration: mcp.servers.broken";
+    async fn investigate(ui: &mut Ui) {
+        ui.send(b"\x1b[17~").await;
+        ui.wait_on_screen("Failed").await;
+        ui.send(b"\r").await;
+        ui.wait_on_screen("investigate").await;
+        ui.send(b"i").await;
+    }
+    investigate(&mut ui).await;
+    ui.wait_on_screen(question).await;
+    // Stay: no draft in the kept session's input.
+    ui.send(b"\x1b[B\r").await;
+    ui.wait_gone("Leave this session?").await;
+    ui.wait_still(Duration::from_millis(500)).await;
+    let shown = ui.term.screen().contents();
+    assert!(
+        !shown.contains(draft),
+        "the draft was left behind:\n{shown}"
+    );
+    assert!(alive(pid), "Stay stopped the command");
+    // New: the draft is in the new session's input.
+    investigate(&mut ui).await;
+    ui.wait_on_screen(question).await;
+    ui.send(b"\r").await;
+    ui.wait_for("new session").await;
+    ui.wait_on_screen(draft).await;
+    wait_stopped(pid).await;
+    // ctrl+c clears the draft, so the quit keys quit.
+    ui.send(b"\x03").await;
+    ui.wait_on_screen("Ask anything").await;
+    ui.quit().await;
+    assert!(m.unmatched().is_empty(), "{:#?}", m.unmatched());
+}
+
+// #219, the maintainer's decision: Telchar restarting in another folder
+// (the open menu chose a session there) asks about the background commands
+// it would stop, not only agents. Stay keeps them; going ahead stops them
+// and opens the session there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_in_another_folder_asks_about_background_commands() {
+    let e = Env::new();
+    let m = Model::start(pid_script(
+        Script::new()
+            .always(
+                "title-elsewhere",
+                M::title().and(M::prompt("say hi")),
+                Reply::text("Elsewhere Chat"),
+            )
+            .titled("Here Build")
+            .always(
+                "hi",
+                M::tools().and(M::prompt("say hi")),
+                Reply::text("Hi from elsewhere."),
+            ),
+    ))
+    .await;
+    e.config(&m.url, json!({"tui": {"tabs": {"mode": "off"}}}));
+    let other = e.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    e.git_in(&other, &["init", "-q", "-b", "main"]);
+    e.run_in(&other, &["run", "say hi"]).await.ok();
+    let Some(mut ui) = Ui::start(&e, "--auto --prompt 'build it'") else {
+        return;
+    };
+    ui.wait_for("The server is running.").await;
+    ui.wait_idle().await;
+    let pid = command_pid(&e).await;
+    // It continues the session there: a move.
+    let question = "This restarts Telchar, which stops 1 background command. Move anyway?";
+    async fn open_elsewhere(ui: &mut Ui) {
+        ui.send(b"\x18o").await;
+        ui.wait_on_screen("Elsewhere Chat").await;
+        ui.wait_still(Duration::from_millis(300)).await;
+        let shown = ui.term.screen().contents();
+        // The menu lists the newest first: step to the other folder's.
+        let here = shown.find("Here Build");
+        let there = shown.find("Elsewhere Chat");
+        if let (Some(h), Some(t)) = (here, there) {
+            if h < t {
+                ui.send(b"\x1b[B").await;
+            }
+        }
+        ui.send(b"\r").await;
+    }
+    open_elsewhere(&mut ui).await;
+    ui.wait_on_screen(question).await;
+    // Stay: still here, the command still running.
+    ui.send(b"\x1b[B\r").await;
+    ui.wait_gone("Move anyway?").await;
+    assert!(alive(pid), "Stay stopped the command");
+    // Go: Telchar restarts there, and the command stops.
+    open_elsewhere(&mut ui).await;
+    ui.wait_on_screen(question).await;
+    ui.send(b"\r").await;
+    ui.wait_for("Hi from elsewhere.").await;
+    wait_stopped(pid).await;
+    ui.quit().await;
 }
 
 // At the default (low) verbosity a run of tool calls is one tool group's

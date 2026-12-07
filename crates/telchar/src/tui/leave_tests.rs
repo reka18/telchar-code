@@ -226,7 +226,7 @@ fn leaving_the_session_asks_as_closing_a_tab_does() {
 #[test]
 fn each_way_of_leaving_names_its_answer() {
     assert_eq!(
-        away_choice(&Away::New),
+        away_choice(&Away::New(None)),
         ("New", "Stop them and start a new session")
     );
     assert_eq!(
@@ -238,7 +238,7 @@ fn each_way_of_leaving_names_its_answer() {
         ("Fork", "Stop them and fork")
     );
     for away in [
-        Away::New,
+        Away::New(None),
         Away::Open("ses_2".into()),
         Away::Fork("4".into()),
     ] {

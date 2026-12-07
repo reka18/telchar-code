@@ -15,7 +15,9 @@
 //!   Claude Code process (switching agent, opening the session in another
 //!   folder, and an undo, redo or `/compact`, which change the history
 //!   Claude saw, #212) asks while agents run; going ahead stops them
-//!   first, and saying no cancels the change. Other front ends (and
+//!   first, and saying no cancels the change. Telchar restarting in
+//!   another folder asks about every tab's background commands too, and
+//!   stops them with it (#219). Other front ends (and
 //!   changes made from a phone) wait for the agents instead (the registry
 //!   keeps the process, or holds the request, until they end).
 
@@ -147,6 +149,34 @@ pub(crate) fn restart_question(n: usize, what: &Restart) -> String {
         );
     }
     format!("{restarts}, which stops {}. {go}", count_words(n))
+}
+
+/// What the terminal asks before Telchar restarts in another folder
+/// (`what`, a [`Restart::Relaunch`]) with `n` background agents and
+/// `commands` background commands running in its tabs (Q6; commands too,
+/// the maintainer's decision for #219). Without commands, as
+/// [`restart_question`].
+pub(crate) fn relaunch_question(n: usize, commands: usize, what: &Restart) -> String {
+    if commands == 0 {
+        return restart_question(n, what);
+    }
+    let go = match what {
+        Restart::Relaunch {
+            resume: Some(_), ..
+        } => "Move anyway?",
+        _ => "Open it anyway?",
+    };
+    let cmds = format!(
+        "{commands} background command{}",
+        if commands == 1 { "" } else { "s" }
+    );
+    if n == 0 {
+        return format!("This restarts Telchar, which stops {cmds}. {go}");
+    }
+    format!(
+        "This restarts Telchar and Claude Code, which stops {} and {cmds}. {go}",
+        count_words(n)
+    )
 }
 
 /// The history change a slash command makes, if it makes one (#212).
@@ -318,7 +348,13 @@ impl Runner {
         };
         // A history change also cuts a report's turn still to come (#212).
         let reporting = history && claude_agents::settling(&self.session_id);
-        if !history_asks(n, history && reporting, true) {
+        // Telchar restarting elsewhere stops every tab's background
+        // commands too (#219).
+        let commands = match &what {
+            Restart::Relaunch { .. } => self.commands_running(),
+            _ => 0,
+        };
+        if !history_asks(n + commands, history && reporting, true) {
             return false;
         }
         let (go, says) = match &what {
@@ -327,7 +363,11 @@ impl Runner {
             Restart::History { change, .. } => history_choice(*change),
             Restart::Prompt(_) => ("Send", "Stop them, compact and send"),
         };
-        let prompts = yes_no("Background agents", restart_question(n, &what), go, says);
+        let question = match &what {
+            Restart::Relaunch { .. } => relaunch_question(n, commands, &what),
+            _ => restart_question(n, &what),
+        };
+        let prompts = yes_no("Background agents", question, go, says);
         self.confirm(prompts, go, Ev::Restart(Box::new(what)));
         true
     }
@@ -535,6 +575,39 @@ mod tests {
             }
         )
         .ends_with("Open it anyway?"));
+    }
+
+    /// #219, the maintainer's decision: Telchar restarting in another
+    /// folder counts the background commands it stops too, and says so
+    /// only when some run; with agents alone the words are Q6's.
+    #[test]
+    fn a_restart_elsewhere_counts_commands_too() {
+        let open = Restart::Relaunch {
+            dir: "/w".into(),
+            resume: None,
+        };
+        let moved = Restart::Relaunch {
+            dir: "/w".into(),
+            resume: Some("ses_1".into()),
+        };
+        assert_eq!(
+            relaunch_question(0, 1, &open),
+            "This restarts Telchar, which stops 1 background command. Open it anyway?"
+        );
+        assert_eq!(
+            relaunch_question(2, 3, &moved),
+            "This restarts Telchar and Claude Code, which stops 2 background agents and 3 background commands. Move anyway?"
+        );
+        for n in 1..3 {
+            assert_eq!(relaunch_question(n, 0, &open), restart_question(n, &open));
+            assert_eq!(relaunch_question(n, 0, &moved), restart_question(n, &moved));
+        }
+        // Asked whenever either runs; with neither, it goes ahead.
+        for n in 0..3 {
+            for c in 0..3 {
+                assert_eq!(history_asks(n + c, false, true), n + c > 0);
+            }
+        }
     }
 
     /// #212: an undo, a redo and `/compact` ask in the agent switch's

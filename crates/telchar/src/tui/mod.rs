@@ -228,6 +228,10 @@ struct Runner {
     new_inherit: bool,
     /// The next `/new` starts here (the open menu chose this folder).
     new_here: bool,
+    /// A draft for the next new session (the MCP view's investigation):
+    /// put in its input once the session is new, never in the one left
+    /// (#219: with tabs off, `/new` may only have asked).
+    new_draft: Option<String>,
     /// The sign-in picker's running login: its number, its task, and
     /// where redirects pasted into the picker go.
     login: Option<(
@@ -956,8 +960,9 @@ impl Runner {
             // Tabs off: the session is left, so its background commands
             // and agents would stop: asked first (D109, Q3, #219).
             "new" if self.idle_or_say() => {
-                if !self.ask_leave_session(leave::Away::New) {
-                    self.new_session_now()?;
+                let draft = self.new_draft.take();
+                if !self.ask_leave_session(leave::Away::New(draft.clone())) {
+                    self.new_session_now(draft)?;
                 }
             }
             "sessions" if self.tabs.on() || self.idle_or_say() => {
@@ -1558,14 +1563,18 @@ impl Runner {
     }
 
     /// Leave the shown session for a new one in this tab (tabs off),
-    /// without asking: its background commands stop with it.
-    fn new_session_now(&mut self) -> Result<()> {
+    /// without asking: its background commands stop with it. `draft` goes
+    /// in the new session's input.
+    fn new_session_now(&mut self, draft: Option<String>) -> Result<()> {
         self.forget_approvals();
         self.end_jobs();
         let s = self.make(None)?;
         self.app.set_entries(Vec::new());
         self.install(s, false);
         self.app.notice("new session");
+        if let Some(d) = draft {
+            self.app.restore_prompt(&d);
+        }
         Ok(())
     }
 
@@ -2507,9 +2516,17 @@ impl Runner {
                         self.login_action(out);
                         Ok(())
                     }
-                    Some(Action::Investigate(prompt)) => self.slash("new", "").map(|()| {
-                        self.app.restore_prompt(&prompt);
-                    }),
+                    // The draft goes to the new session: with tabs off,
+                    // `/new` takes it along (it may ask first, #219);
+                    // otherwise it's put in the input `/new` leaves shown.
+                    Some(Action::Investigate(prompt)) => {
+                        self.new_draft = Some(prompt);
+                        let r = self.slash("new", "");
+                        if let Some(d) = self.new_draft.take() {
+                            self.app.restore_prompt(&d);
+                        }
+                        r
+                    }
                     Some(Action::KillShell(id)) => {
                         self.jobs.cancel(&id);
                         Ok(())
@@ -3316,6 +3333,7 @@ async fn run_in(
         launch: launch.to_path_buf(),
         new_inherit: tui.new_inherit,
         new_here: false,
+        new_draft: None,
         login: None,
         login_provider: None,
         login_seq: 0,

@@ -114,8 +114,9 @@ pub(super) fn leave_session_question(commands: usize, agents: usize) -> Option<S
 /// (#219), held while the terminal asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Away {
-    /// `/new`: a new session.
-    New,
+    /// `/new`: a new session, with this draft in its input (the MCP
+    /// view's investigation).
+    New(Option<String>),
     /// `/sessions` or the session menu: session `id`.
     Open(String),
     /// `/fork`: a fork of the session, before message `id` (empty: all of
@@ -126,7 +127,7 @@ pub(crate) enum Away {
 /// The answer that goes ahead with leaving for `away`, and what it says.
 pub(super) fn away_choice(away: &Away) -> (&'static str, &'static str) {
     match away {
-        Away::New => ("New", "Stop them and start a new session"),
+        Away::New(_) => ("New", "Stop them and start a new session"),
         Away::Open(_) => ("Open", "Stop them and open it"),
         Away::Fork(_) => ("Fork", "Stop them and fork"),
     }
@@ -305,7 +306,7 @@ impl Runner {
     /// Leave the shown session for `away`, without asking.
     pub(super) fn leave_session_now(&mut self, away: Away) -> anyhow::Result<()> {
         match away {
-            Away::New => self.new_session_now(),
+            Away::New(draft) => self.new_session_now(draft),
             Away::Open(id) => self.open_session_now(id),
             Away::Fork(id) => self.fork_now(id),
         }
