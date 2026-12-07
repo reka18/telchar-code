@@ -16,7 +16,8 @@ mod claude_fake;
 mod plugin_support;
 
 use claude_fake::{
-    expect_interrupt, expect_startup, part_replies, part_transcript, turn_part, Fake, Run, Step,
+    exchange_part, expect_interrupt, expect_startup, part_replies, part_transcript, turn_part,
+    Fake, Run, Step,
 };
 use futures_util::StreamExt;
 use plugin_support::{options, serial};
@@ -835,6 +836,12 @@ impl Sink for Shown {
     fn notice(&mut self, m: &str) {
         self.0.lock().unwrap().push(format!("notice:{m}"));
     }
+    fn compaction_end(&mut self, outcome: Result<&str, &str>) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("compaction:{outcome:?}"));
+    }
 }
 
 fn session(e: &Env, asker: Arc<dyn Asker>) -> Session {
@@ -1456,4 +1463,200 @@ async fn a_copy_beyond_the_transcript_tail_is_never_read() {
     assert!(report::is_report(&reports[0].text()));
     t.close().await;
     check(&t.fake);
+}
+
+// ---------------------------------------------------------------------------
+// A history change while background agents run (#212, D109 Q6)
+
+/// What a compaction leaves: a summary where the history Claude saw was.
+fn compacted(s: &mut Session) {
+    s.messages = vec![Message::user(
+        "<summary>Started a background review of the parser.</summary>",
+    )];
+}
+
+/// The chat processes the fake ran (not the registry's model check).
+fn chats(fake: &Fake) -> usize {
+    fake.runs().iter().filter(|r| !r.is_probe()).count()
+}
+
+// Elsewhere than the terminal (#212): a prompt after a history change
+// (here a compaction's) waits for the background agent, saying so once,
+// with nothing sent and nothing stopped; once the agent and the turn its
+// report started end, it goes on with a new process. The report's turn
+// nobody showed is kept for the front end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_history_change_waits_for_the_agents_elsewhere() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_part(REC, "launch"),
+        expect_interrupt(),
+        guarded_startup(),
+        turn_part(REC, "next"),
+        expect_interrupt(),
+    ]);
+    let mut s = session(&e, Asked::new(Reply::Once));
+    let run = launch_in(&mut s, &e.fake).await;
+    let id = s.id.clone();
+    compacted(&mut s);
+    let shown = Shown::default();
+    let mut sink = shown.clone();
+    let turn = tokio::spawn(async move {
+        let r = s.prompt(FOLLOWUP, &mut sink).await;
+        (s, r)
+    });
+    until("told it waits", || !shown.notices().is_empty()).await;
+    let notice = shown.notices()[0].clone();
+    assert!(
+        notice.starts_with(
+            "waiting for 1 background agent: \"Review the parser\". The history changed"
+        ),
+        "{notice}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!turn.is_finished(), "it waits");
+    assert!(!run.closed.is_open(), "Claude Code goes on");
+    assert_eq!(chats(&e.fake), 1);
+    assert_eq!(run.users().len(), 1, "nothing was sent");
+    assert_eq!(agent::global().agents(&id).len(), 1);
+    agent_ends_and_claude_answers(&run).await;
+    let (s, r) = within("the turn went on", turn).await.unwrap();
+    r.unwrap();
+    assert_eq!(shown.text(), "COPPER-OTTER");
+    assert_eq!(shown.notices(), [notice], "said once");
+    within("the old process stopped", run.closed.wait()).await;
+    assert_eq!(chats(&e.fake), 2, "a new process for the new history");
+    assert!(run.requests("stop_task").is_empty(), "nothing was stopped");
+    assert!(
+        agent::global().turn_waiting(&id),
+        "the report's turn is kept"
+    );
+    drop(s);
+    close_global().await;
+    check(&e.fake);
+}
+
+// Whatever stops the turn (Esc drops it) calls the wait off: the agent and
+// its process go on, and nothing was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_the_turn_calls_the_wait_off() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_part(REC, "launch"),
+        expect_interrupt(),
+    ]);
+    let mut s = session(&e, Asked::new(Reply::Once));
+    let run = launch_in(&mut s, &e.fake).await;
+    let id = s.id.clone();
+    let jobs = s.jobs();
+    compacted(&mut s);
+    let shown = Shown::default();
+    let mut sink = shown.clone();
+    let turn = tokio::spawn(async move {
+        let _ = s.prompt(FOLLOWUP, &mut sink).await;
+    });
+    until("told it waits", || !shown.notices().is_empty()).await;
+    turn.abort();
+    let _ = turn.await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!run.closed.is_open());
+    assert_eq!(agent::global().agents(&id).len(), 1, "the agent goes on");
+    assert_eq!(run.users().len(), 1);
+    assert!(run.requests("stop_task").is_empty());
+    assert_eq!(chats(&e.fake), 1);
+    close_global().await;
+    drop(jobs);
+    check(&e.fake);
+}
+
+/// The recorded turn `name`, saying `text` instead of its marker.
+fn saying(name: &str, text: &str) -> Step {
+    let mut s = turn_part(REC, name);
+    let said = serde_json::to_string(text).unwrap();
+    let said = &said[1..said.len() - 1];
+    s.replies = s
+        .replies
+        .iter()
+        .map(|m| serde_json::from_str(&m.to_string().replace("COPPER-OTTER", said)).unwrap())
+        .collect();
+    s
+}
+
+/// Claude Code's turn that fails as too long for the context window.
+fn too_long() -> Step {
+    let mut s = turn_part(REC, "next");
+    let state = |state: &str| {
+        let mut m = s
+            .replies
+            .iter()
+            .find(|m| m["subtype"] == "session_state_changed")
+            .cloned()
+            .unwrap();
+        m["state"] = json!(state);
+        m
+    };
+    let (running, idle) = (state("running"), state("idle"));
+    // The recorded result, stamped with Telchar's message, failed.
+    let mut result = s
+        .replies
+        .iter()
+        .find(|m| m["type"] == "result")
+        .cloned()
+        .unwrap();
+    result["is_error"] = json!(true);
+    result["result"] = json!("Prompt is too long");
+    s.replies = vec![running, result, idle];
+    s
+}
+
+// A history change that can't wait (#212): the prompt is too long, so the
+// turn compacts to go on. The background agent is stopped, noted "Claude
+// Code restarted for a change", the session is told, and the turn goes on
+// with a new process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automatic_compaction_stops_the_agents_with_the_reason() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_part(REC, "launch"),
+        too_long(),
+        // The summary, in a process of its own.
+        expect_startup(),
+        saying("next", "## Objective\n- Review the parser."),
+        expect_interrupt(),
+        // The agent stopped, then the process.
+        exchange_part(REC, "stop"),
+        expect_interrupt(),
+        guarded_startup(),
+        turn_part(REC, "next"),
+        expect_interrupt(),
+    ]);
+    let mut s = session(&e, Asked::new(Reply::Once));
+    let run = launch_in(&mut s, &e.fake).await;
+    let id = s.id.clone();
+    let mut shown = Shown::default();
+    within("the turn", s.prompt(FOLLOWUP, &mut shown))
+        .await
+        .unwrap();
+    assert_eq!(shown.text(), "COPPER-OTTER");
+    assert!(
+        shown
+            .notices()
+            .contains(&registry::history_stopped_notice(1)),
+        "{:?}",
+        shown.all()
+    );
+    assert_eq!(run.requests("stop_task").len(), 1);
+    within("the old process stopped", run.closed.wait()).await;
+    assert!(agent::global().agents(&id).is_empty());
+    assert!(
+        shown.all().iter().any(|l| l.starts_with("compaction:Ok")),
+        "it compacted: {:?}",
+        shown.all()
+    );
+    drop(s);
+    close_global().await;
+    check(&e.fake);
 }

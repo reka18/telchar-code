@@ -1566,7 +1566,12 @@ With Claude Code's own tools (`"tools": "claude"`, the default):
   runs asks nothing. Anywhere else (a phone, `serve`, a headless
   agent) Claude Code goes on as it was, with a notice saying the change
   applies once the agents end, and the change applies at the first
-  request after that.
+  request after that. An undo, a redo or a compaction changes the history
+  Claude Code saw, which needs a new process too: the terminal UI asks
+  the same way ("… Undo anyway?"), Stay cancelling the change; anywhere
+  else the next request waits until the agents end, with a notice, and
+  an automatic compaction, which the turn needs to go on, stops them
+  instead, noted the same way ([D109](decisions/d109.md)).
 - **Undo** restores the files a turn changed, whichever tool changed
   them, from the snapshots taken at the turn's start and end. Claude
   Code's background shells aren't in `/jobs`, and Telchar's own agents'

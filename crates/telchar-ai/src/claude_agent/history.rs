@@ -729,3 +729,122 @@ mod report_tests {
         assert_eq!(sent.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod hold_tests {
+    //! What holds a request while Claude Code's background agents run
+    //! (D109, Q6; #212): a [`Decision::Fresh`] or [`Decision::Changed`]
+    //! history, which needs a new process. New input after what Claude saw
+    //! never does.
+    use super::*;
+
+    /// A session of `turns` turns as the registry saves it: the prompts
+    /// and replies, and the record after the last.
+    fn saved(turns: usize) -> (Vec<Msg>, Record) {
+        let mut prompt = Vec::new();
+        let mut rec: Option<Record> = None;
+        for i in 0..turns {
+            prompt.push(Msg::user(format!("ask {i}")));
+            let (u, a) = (format!("u{i}"), format!("a{i}"));
+            let history = checkpoints(Checkpoints {
+                prompt: &prompt,
+                previous: rec.as_ref(),
+                user_id: Some(&u),
+                reply: &[ReplyPart::Text(format!("answer {i}"))],
+                message_id: Some(&a),
+                tool_messages: &Default::default(),
+            });
+            prompt.push(Msg::assistant(format!("answer {i}")));
+            rec = Some(Record {
+                claude_session_id: "c".into(),
+                history: Some(history),
+                interrupted: None,
+            });
+        }
+        (prompt, rec.unwrap())
+    }
+
+    fn held(d: Decision) -> bool {
+        matches!(d, Decision::Fresh | Decision::Changed)
+    }
+
+    /// Bounded property: over random sessions (1 to 8 turns) and random
+    /// edits, a request is held exactly when the history Claude saw was
+    /// cut or rewritten (an undo of 1 or more turns, an edited prompt or
+    /// reply, a compaction's summary in front), never for new input after
+    /// it (one or more new prompts, another model's turns).
+    #[test]
+    fn only_a_cut_or_rewritten_history_is_held() {
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _round in 0..400 {
+            let turns = 1 + next(8) as usize;
+            let (mut prompt, rec) = saved(turns);
+            let (expect, what) = match next(6) {
+                0 => {
+                    prompt.push(Msg::user("new"));
+                    (false, "a new prompt")
+                }
+                1 => {
+                    prompt.push(Msg::user("new"));
+                    prompt.push(Msg::user("and more"));
+                    (false, "two new prompts")
+                }
+                2 => {
+                    // Another model's turn Claude missed, then a prompt.
+                    prompt.push(Msg::user("elsewhere"));
+                    prompt.push(Msg::assistant("from another model"));
+                    prompt.push(Msg::user("new"));
+                    (false, "a catch-up")
+                }
+                3 => {
+                    // An undo of `k` turns, then a new prompt.
+                    let k = 1 + next(turns as u64) as usize;
+                    prompt.truncate(2 * (turns - k));
+                    prompt.push(Msg::user("instead"));
+                    (true, "an undo")
+                }
+                4 => {
+                    // An edited prompt or reply somewhere.
+                    let i = next(prompt.len() as u64) as usize;
+                    prompt[i] = if i.is_multiple_of(2) {
+                        Msg::user("edited")
+                    } else {
+                        Msg::assistant("edited")
+                    };
+                    prompt.push(Msg::user("new"));
+                    (true, "an edit")
+                }
+                _ => {
+                    // A compaction: a summary, the last turn kept, a prompt.
+                    let tail = prompt.split_off(prompt.len() - 2);
+                    prompt = vec![Msg::user("<summary>what came before</summary>")];
+                    prompt.extend(tail);
+                    prompt.push(Msg::user("new"));
+                    (true, "a compaction")
+                }
+            };
+            let d = decide(&prompt, Some(&rec));
+            assert_eq!(held(d), expect, "{what} after {turns} turns: {d:?}");
+        }
+    }
+
+    /// Edges: no record (a new session) starts fresh, but holds nothing
+    /// in practice since no process ran it; the same history again, with
+    /// nothing new, is a plain continue from its end.
+    #[test]
+    fn edges_of_the_hold() {
+        let (prompt, rec) = saved(2);
+        assert_eq!(decide(&prompt, None), Decision::Fresh);
+        assert_eq!(
+            decide(&prompt, Some(&rec)),
+            Decision::Continue(prompt.len())
+        );
+        assert!(held(decide(&[], Some(&rec))), "everything undone");
+    }
+}

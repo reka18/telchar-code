@@ -452,6 +452,40 @@ pub const STOPPED_REMOTE: &str = "Stopped: stopped from a paired device";
 /// Q6).
 pub const STOPPED_RESTART: &str = "Stopped: Claude Code restarted for a change";
 
+/// What a request fails with, before anything is sent or stopped, when
+/// its history changed (an undo, a branch, a compaction: a new Claude
+/// session or a branch of the saved one, which needs a new Claude Code
+/// process) while background agents run, unless the terminal's user agreed
+/// to stop them (D109, Q6; #212). Telchar's session then waits for the
+/// agents to end, or stops them first when the change can't wait (an
+/// automatic compaction), and sends the request again.
+pub const HISTORY_HELD: &str = "The history changed while Claude Code's background agents run: a new Claude Code process would stop them";
+
+/// What a session is told while a request held for a history change waits
+/// for `agents` to end ([`HISTORY_HELD`]).
+pub fn history_wait_notice(agents: &[super::tasks::Task]) -> String {
+    let names: Vec<String> = agents
+        .iter()
+        .map(|a| format!("\"{}\"", a.description.replace(['\n', '\r'], " ")))
+        .collect();
+    format!(
+        "waiting for {} background agent{}: {}. The history changed (an undo, a branch or a compaction), which needs a new Claude Code process, and that would stop them; this goes on once they end.",
+        agents.len(),
+        if agents.len() == 1 { "" } else { "s" },
+        names.join(", ")
+    )
+}
+
+/// What a session is told when a history change that can't wait (an
+/// automatic compaction) stopped `n` background agents ([`HISTORY_HELD`]),
+/// each noted [`STOPPED_RESTART`].
+pub fn history_stopped_notice(n: usize) -> String {
+    format!(
+        "stopped {n} background agent{}: the automatic compaction needs a new Claude Code process to go on",
+        if n == 1 { "" } else { "s" }
+    )
+}
+
 /// What a session is told when a change that needs a new Claude Code
 /// process waits for its background agents to end (D109, Q6).
 pub fn deferred_notice(agents: usize) -> String {
@@ -1865,6 +1899,14 @@ impl Registry {
         request: &Request,
         restart: bool,
     ) -> Result<(usize, Option<Continuation>), String> {
+        // A history change (an undo, a branch, a compaction) needs a new
+        // process, which would stop the background agents: never unasked
+        // (D109, Q6; #212). The request is held before anything is
+        // stopped or sent, and Telchar's session waits for them, or stops
+        // them first when the change can't wait, then sends it again.
+        if !restart && self.history_held(st, request) {
+            return Err(HISTORY_HELD.into());
+        }
         // Retire an exited or incompatible process first. A launch change
         // waits for a parked turn to end (stopping it would record its
         // calls as refused), unless this step offers no tools (the step
@@ -1980,6 +2022,30 @@ impl Registry {
             return Ok((start, None));
         }
         Ok((start, Some(continuation)))
+    }
+
+    /// Whether `request` changes the history Claude's session saw (a new
+    /// Claude session or a branch, [`Decision::Fresh`] or
+    /// [`Decision::Changed`]) while the live process may still report to
+    /// it: a background agent or workflow runs, or the turn its report
+    /// starts runs or is expected ([`super::session::Board::settling`]).
+    /// Either change needs a new process: Claude Code's process is bound to
+    /// the Claude session it was started with (`--resume`), and its
+    /// control protocol can't switch or rewind that conversation.
+    fn history_held(&self, st: &mut EntryState, request: &Request) -> bool {
+        let (Some(p), Some(id)) = (&st.process, &request.session_id) else {
+            return false;
+        };
+        if p.session.ended() || !p.session.board().settling() {
+            return false;
+        }
+        if st.record.is_none() {
+            st.record = self.0.records.get(id);
+        }
+        matches!(
+            history::decide(&request.prompt, st.record.as_ref()),
+            Decision::Fresh | Decision::Changed
+        )
     }
 
     /// Copy the settled part of `source`'s transcript into a branch this

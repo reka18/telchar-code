@@ -886,6 +886,17 @@ runs asks nothing. A change made from the phone doesn't ask: Claude Code
 goes on as it was, a notice says the change applies once the agents end,
 and it applies at the first request after they end.
 
+**An undo, a redo or `/compact`** changes the history Claude Code saw, so
+the next prompt needs a new Claude Code process too: while agents run it
+asks the same way ("This restarts Claude Code, which stops 2 background
+agents. Undo anyway?", Undo or Stay). Going ahead stops them, noted
+"Stopped: Claude Code restarted for a change"; Stay leaves the history
+as it was. A history change made elsewhere (an undo from the phone, say)
+doesn't ask: the next prompt waits until the agents end, with a notice
+(`waiting for 1 background agent: …`), and Esc calls the wait off. An
+automatic compaction, which the turn needs to go on, can't wait: it stops
+the agents, noted the same way, and says so ([D109](decisions/d109.md)).
+
 ### The subagent and shell panel
 
 **↓** on an empty prompt (`session.child.first`, also *Toggle subagent
