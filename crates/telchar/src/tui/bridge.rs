@@ -180,6 +180,11 @@ pub enum Ev {
     PromptClosed {
         by: String,
     },
+    /// The asker of a prompt open or held here withdrew it (`by`: who,
+    /// Claude Code cancelling its request, #203).
+    PromptWithdrawn {
+        by: String,
+    },
     /// This UI's place on the bus changed.
     BusStatus(telchar_core::bus::Joined),
     /// A `/context-import` read finished.
@@ -373,6 +378,9 @@ impl ChanPrompter {
             match race {
                 Some(r) => {
                     if let Some((_, by)) = r.wait(POLL) {
+                        if by.is_withdrawn() {
+                            return Waited::Withdrawn(by.name);
+                        }
                         return Waited::Elsewhere(if by.kind == "timeout" {
                             String::new()
                         } else {
@@ -390,6 +398,12 @@ impl ChanPrompter {
     fn closed(&self, by: String) {
         let _ = self.tx.send(Ev::PromptClosed { by });
     }
+
+    /// The prompt's asker withdrew it: its receiver is gone, so the UI
+    /// closes it, shown or held.
+    fn withdrawn(&self, by: String) {
+        let _ = self.tx.send(Ev::PromptWithdrawn { by });
+    }
 }
 
 /// How a prompt's wait ended.
@@ -398,6 +412,8 @@ enum Waited<T> {
     Stopped,
     /// Won elsewhere, by this device (empty: nobody, in time).
     Elsewhere(String),
+    /// Withdrawn by whoever asked (named).
+    Withdrawn(String),
 }
 
 /// The event showing `req`, as asked by `by` when given: a Claude Code
@@ -446,6 +462,10 @@ impl Asker for ChanPrompter {
                 self.closed(by);
                 None
             }
+            Waited::Withdrawn(by) => {
+                self.withdrawn(by);
+                None
+            }
         }
     }
 }
@@ -473,6 +493,10 @@ impl Questioner for ChanPrompter {
             Waited::Stopped => Some(None),
             Waited::Elsewhere(by) => {
                 self.closed(by);
+                None
+            }
+            Waited::Withdrawn(by) => {
+                self.withdrawn(by);
                 None
             }
         }
@@ -610,5 +634,47 @@ mod tests {
         };
         reply.send(Reply::Once).unwrap();
         assert_eq!(asking.join().unwrap(), Some(Reply::Once));
+    }
+
+    // #203: a prompt Claude Code withdrew stops asking, and the UI is told
+    // it was withdrawn (not answered on a phone), for a question too.
+    #[test]
+    fn a_withdrawn_prompt_stops_asking_and_says_so() {
+        use telchar_core::race::Answerer;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let p = Arc::new(ChanPrompter::new(tx));
+        let race: Race<Reply> = Race::new(false);
+        let asking = {
+            let (p, race) = (p.clone(), race.clone());
+            std::thread::spawn(move || Asker::ask_racing(&*p, &req(), None, &race))
+        };
+        let Some(Ev::Permission(_, reply)) = rx.blocking_recv() else {
+            panic!("no permission prompt");
+        };
+        assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+        assert_eq!(asking.join().unwrap(), None);
+        let Some(Ev::PromptWithdrawn { by }) = rx.blocking_recv() else {
+            panic!("not withdrawn");
+        };
+        assert_eq!(by, "Claude Code");
+        assert!(reply.is_closed());
+        // A late answer goes nowhere.
+        assert!(reply.send(Reply::Once).is_err());
+
+        let race: Race<Answers> = Race::new(false);
+        let asking = {
+            let (p, race) = (p.clone(), race.clone());
+            std::thread::spawn(move || Questioner::ask_racing(&*p, &[], &race))
+        };
+        let Some(Ev::Question(_, reply)) = rx.blocking_recv() else {
+            panic!("no question");
+        };
+        assert!(race.settle(None, Answerer::withdrawn("Claude Code")));
+        assert_eq!(asking.join().unwrap(), None);
+        assert!(matches!(
+            rx.blocking_recv(),
+            Some(Ev::PromptWithdrawn { .. })
+        ));
+        assert!(reply.is_closed());
     }
 }

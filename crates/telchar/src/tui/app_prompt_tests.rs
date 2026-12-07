@@ -177,6 +177,55 @@ fn a_held_prompt_nobody_waits_for_is_skipped() {
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://d");
 }
 
+// #203: a prompt Claude Code withdrew goes, shown or held. One shown
+// says so and starts the guard, so a key meant for it can't answer the
+// next; a held one goes silently and the shown one stays; a withdrawal
+// for a prompt nobody shows here changes nothing.
+#[test]
+fn a_withdrawn_prompt_goes_shown_or_held() {
+    let mut a = App::new();
+    let (tx1, rx1) = oneshot::channel();
+    let (tx2, rx2) = oneshot::channel();
+    let (tx3, mut rx3) = oneshot::channel();
+    a.on_event(Ev::Permission(fetch("https://a"), tx1));
+    a.on_event(Ev::Permission(fetch("https://b"), tx2));
+    a.on_event(Ev::Permission(fetch("https://c"), tx3));
+    // Held, not shown: it goes, the shown one stays, nothing is said.
+    drop(rx2);
+    a.on_event(Ev::PromptWithdrawn {
+        by: "Claude Code".into(),
+    });
+    assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://a");
+    assert_eq!(a.held.len(), 1);
+    assert!(!a
+        .entries
+        .iter()
+        .any(|e| matches!(e, Entry::Notice(n) if n.contains("withdrew"))));
+    // Shown: it goes, says so, and the next shows behind the guard.
+    drop(rx1);
+    a.prompt_guard = std::time::Duration::from_secs(30);
+    a.on_event(Ev::PromptWithdrawn {
+        by: "Claude Code".into(),
+    });
+    assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://c");
+    assert!(a.held.is_empty());
+    assert!(a
+        .entries
+        .iter()
+        .any(|e| matches!(e, Entry::Notice(n) if n.contains("Claude Code withdrew the prompt"))));
+    assert!(a.on_key(key(KeyCode::Char('y'))).is_none());
+    assert!(rx3.try_recv().is_err(), "the next prompt wasn't answered");
+    // Unknown here (its asker still waits): nothing changes.
+    a.on_event(Ev::PromptWithdrawn {
+        by: "Claude Code".into(),
+    });
+    assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://c");
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Char('y')));
+    assert_eq!(rx3.try_recv().unwrap(), Reply::Once);
+    assert!(a.modal.is_none());
+}
+
 // Stopping the turn refuses every prompt, held ones too, with an answer
 // rather than by dropping them.
 #[test]

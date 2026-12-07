@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
+use super::relay::Cancel;
+
 /// The most `claude` processes Telchar runs at once.
 pub const MAX_PROCESSES: usize = 32;
 
@@ -28,12 +30,26 @@ static SLOTS: std::sync::LazyLock<Arc<Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(Semaphore::new(MAX_PROCESSES)));
 
 /// Answers the control requests `claude` sends (hook callbacks, the tool
-/// server's MCP messages).
+/// server's MCP messages, its permission prompts). `cancel` fires when
+/// `claude` withdraws the request (`control_cancel_request`, #203): its
+/// answer is then never sent, whatever the handler returns.
 pub(crate) trait Handler: Send + Sync {
     fn handle(
         &self,
         request: Value,
+        cancel: Cancel,
     ) -> futures_util::future::BoxFuture<'static, Option<Result<Value, String>>>;
+}
+
+/// The control requests `claude` sent that are not answered yet, by id.
+type Open = Arc<Mutex<HashMap<String, Cancel>>>;
+
+/// A control request's id as a key (Claude Code's are strings).
+fn request_key(id: &Value) -> String {
+    match id {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
 }
 
 pub(crate) struct Spawn {
@@ -184,6 +200,7 @@ impl Process {
         {
             let controls = controls.clone();
             let stdin = stdin.clone();
+            let open: Open = Arc::default();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout);
                 let mut line = Vec::new();
@@ -219,10 +236,31 @@ impl Process {
                         }
                         Some("control_request") => {
                             let id = msg["request_id"].clone();
-                            let answer = handler.handle(msg["request"].clone());
+                            let key = request_key(&id);
+                            let cancel = Cancel::default();
+                            open.lock().unwrap().insert(key.clone(), cancel.clone());
+                            let answer = handler.handle(msg["request"].clone(), cancel.clone());
                             let stdin = stdin.clone();
+                            let open = open.clone();
                             tokio::spawn(async move {
-                                let Some(result) = answer.await else {
+                                let result = answer.await;
+                                // Whoever takes it off the list first, this
+                                // answer or `claude`'s cancel, decides: a
+                                // request it withdrew is never answered.
+                                let taken = {
+                                    let mut o = open.lock().unwrap();
+                                    match o.get(&key) {
+                                        Some(c) if c.same(&cancel) => {
+                                            o.remove(&key);
+                                            true
+                                        }
+                                        _ => false,
+                                    }
+                                };
+                                if !taken || cancel.is_cancelled() {
+                                    return;
+                                }
+                                let Some(result) = result else {
                                     return;
                                 };
                                 let response = match result {
@@ -240,7 +278,19 @@ impl Process {
                                 .await;
                             });
                         }
-                        Some("control_cancel_request") | Some("keep_alive") => {}
+                        // `claude` withdrew a request it sent (a prompt
+                        // answered in its own UI, an aborted call): whoever
+                        // shows it closes it, and it is never answered. An
+                        // id that is not open (answered already, unknown)
+                        // changes nothing.
+                        Some("control_cancel_request") => {
+                            let key = request_key(&msg["request_id"]);
+                            let withdrawn = open.lock().unwrap().remove(&key);
+                            if let Some(c) = withdrawn {
+                                c.cancel();
+                            }
+                        }
+                        Some("keep_alive") => {}
                         _ => {
                             let _ = tx.send(msg);
                         }

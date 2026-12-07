@@ -118,8 +118,9 @@ can't send them with `bus_send`, and `bus_wait` never returns them.
   user's answer: `{"reply": "once" | "session" | "reject", "message"}`
   for a permission, `{"answers": [[...]]}` for questions, or
   `{"cancelled": "why"}`. From the agent, `{"withdrawn": "why"}` when it
-  stops waiting (no answer in time, the sender left, or it's stopping),
-  which closes the prompt; a withdrawn ask the sender hasn't been given
+  stops waiting (no answer in time, the sender left, it's stopping, or
+  Claude Code withdrew the prompt the ask relays: `Claude Code withdrew
+  it`), which closes the prompt; a withdrawn ask the sender hasn't been given
   yet is dropped instead. Each ask takes one answer: the broker refuses a
   second.
 - **`cancel`**, with `reply_to` a request, from **that request's sender

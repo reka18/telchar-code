@@ -1469,6 +1469,99 @@ mod asks {
         assert!(ab.cancelled.unwrap().contains("couldn't read"));
     }
 
+    /// #203: an ask whose prompt Claude Code withdrew (the relay's race,
+    /// won by `withdrawn`) is withdrawn from the sender, saying so: the
+    /// sender's prompt closes as withdrawn by the agent, the gate gets no
+    /// answer, and the sender's late answer goes nowhere. A question goes
+    /// the same way; one withdrawn before it was sent is never sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ask_claude_code_withdrew_is_withdrawn_from_the_sender() {
+        use crate::race::{Answerer, Race};
+        let w = World::new().await;
+        let mut a = agent(&w, Some(T * 4)).await;
+        let ui = join(&w, "ses_ui", "UI", Some(SessionKind::Interactive)).await;
+        let mut ui_rx = ui.incoming().unwrap();
+        let m = request(&ui, &mut a.rx, "go").await;
+        a.asks.begin(&m);
+        let asked = Asked::new();
+
+        let race: Race<Reply> = Race::new(false);
+        let asking = {
+            let (asks, race) = (a.asks.clone(), race.clone());
+            tokio::task::spawn_blocking(move || Asker::ask_racing(&*asks, &shell("x"), None, &race))
+        };
+        let q = next(&mut ui_rx).await;
+        asked.show(ui.clone(), q.clone(), Arc::new(Waits), None);
+        let start = std::time::Instant::now();
+        while asked.open() == 0 {
+            assert!(start.elapsed() < T);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+        assert_eq!(asking.await.unwrap(), None);
+        let wd = next(&mut ui_rx).await;
+        assert_eq!(
+            (wd.kind, wd.reply_to.as_deref()),
+            (Kind::Answer, Some(q.id.as_str()))
+        );
+        assert_eq!(
+            asked.withdraw(&wd).as_deref(),
+            Some("Claude Code withdrew it")
+        );
+        while asked.open() > 0 {
+            assert!(start.elapsed() < T);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let e = answer(&ui, &q, &AnswerBody::of_reply(&Reply::Once))
+            .await
+            .unwrap_err();
+        assert!(e.contains("already answered"), "{e}");
+
+        // A question.
+        let race: Race<crate::question::Answers> = Race::new(false);
+        let asking = {
+            let (asks, race) = (a.asks.clone(), race.clone());
+            tokio::task::spawn_blocking(move || {
+                Questioner::ask_racing(
+                    &*asks,
+                    &[Prompt {
+                        question: "?".into(),
+                        header: String::new(),
+                        options: vec![],
+                        multiple: false,
+                    }],
+                    &race,
+                )
+            })
+        };
+        let q = next(&mut ui_rx).await;
+        assert_eq!(q.kind, Kind::Ask);
+        assert!(race.settle(None, Answerer::withdrawn("Claude Code")));
+        assert_eq!(asking.await.unwrap(), None);
+        let wd = next(&mut ui_rx).await;
+        assert_eq!(wd.reply_to.as_deref(), Some(q.id.as_str()));
+        assert!(wd.body.contains("Claude Code withdrew it"), "{}", wd.body);
+
+        // Withdrawn already: nothing is sent.
+        let race: Race<Reply> = Race::new(false);
+        race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code"));
+        let asks = a.asks.clone();
+        let r = race.clone();
+        let got =
+            tokio::task::spawn_blocking(move || Asker::ask_racing(&*asks, &shell("y"), None, &r))
+                .await;
+        assert_eq!(got.unwrap(), None);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(ui_rx.try_recv().is_err(), "asked anyway");
+        // Without a race, as before: answered.
+        let asking = ask(&a.asks, shell("z"));
+        let q = next(&mut ui_rx).await;
+        answer(&ui, &q, &AnswerBody::of_reply(&Reply::Once))
+            .await
+            .unwrap();
+        assert_eq!(asking.await.unwrap(), Reply::Once);
+    }
+
     /// Two senders' requests, served one after the other: each one's asks
     /// go to its own sender only. Then a stress round: many senders, each
     /// asked several times, every answer back to the right ask.

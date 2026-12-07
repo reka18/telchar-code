@@ -486,9 +486,10 @@ impl Handler for Arc<ChatHandler> {
     fn handle(
         &self,
         request: Value,
+        cancel: relay::Cancel,
     ) -> futures_util::future::BoxFuture<'static, Option<Result<Value, String>>> {
         let me = self.clone();
-        Box::pin(async move { me.answer(request).await })
+        Box::pin(async move { me.answer(request, cancel).await })
     }
 }
 
@@ -523,12 +524,14 @@ impl ChatHandler {
     /// the session's relay, which blocks until answered. A background
     /// agent's prompt is headed with the agent (D109); with no relay (no
     /// front end holds the session) it is refused as nobody can answer now.
-    async fn permission(&self, request: &Value) -> Value {
+    /// Once Claude Code withdraws it (`cancel`, #203) it closes wherever it
+    /// shows, and `None`: nothing is sent back.
+    async fn permission(&self, request: &Value, cancel: &relay::Cancel) -> Option<Value> {
         let tool = request["tool_name"].as_str().unwrap_or_default();
         // The guard holds whatever is answered.
         let check = json!({"tool_input": request["input"]});
         if let Some(why) = self.guard_denies(tool, &check) {
-            return relay::refusal(request, &why, false);
+            return Some(relay::refusal(request, &why, false));
         }
         let by = self.board.by(request["agent_id"].as_str());
         // Telchar's own turn asking with nobody to show it is refused as
@@ -536,7 +539,7 @@ impl ChatHandler {
         let ours = by.ours();
         let session = self.session.lock().unwrap().clone();
         let Some(r) = session.as_deref().and_then(relay::get) else {
-            return if tool == "AskUserQuestion" {
+            return Some(if tool == "AskUserQuestion" {
                 let why = if ours {
                     relay::NOBODY_QUESTIONS
                 } else {
@@ -550,8 +553,11 @@ impl ChatHandler {
                     relay::NOBODY_NOW
                 };
                 relay::refusal(request, why, false)
-            };
+            });
         };
+        if cancel.is_cancelled() {
+            return None;
+        }
         if tool == "AskUserQuestion" {
             if !r.asks_questions() {
                 let why = if ours {
@@ -559,35 +565,52 @@ impl ChatHandler {
                 } else {
                     relay::NOBODY_NOW_QUESTION
                 };
-                return relay::refusal(request, why, false);
+                return Some(relay::refusal(request, why, false));
             }
             let qs = match relay::questions(&request["input"]) {
                 Ok(q) => q,
-                Err(e) => return relay::refusal(request, &e, false),
+                Err(e) => return Some(relay::refusal(request, &e, false)),
             };
             let asked = qs.clone();
             let who = by.clone();
-            return match tokio::task::spawn_blocking(move || r.questions_for(&who, &asked)).await {
-                Ok(relay::Asked::Answered(a)) => relay::answered(request, &qs, &a),
+            let c = cancel.clone();
+            let shown =
+                tokio::task::spawn_blocking(move || r.questions_until(&who, &asked, &c)).await;
+            // Withdrawn while it showed: answered or not, nothing goes back.
+            if cancel.is_cancelled() {
+                return None;
+            }
+            return Some(match shown {
+                Ok(Some(relay::Asked::Answered(a))) => relay::answered(request, &qs, &a),
                 // Only the turn on screen is stopped by a dismissal.
-                Ok(relay::Asked::Dismissed) => relay::refusal(request, relay::DISMISSED, ours),
-                Ok(relay::Asked::Nobody) => {
+                Ok(Some(relay::Asked::Dismissed)) => {
+                    relay::refusal(request, relay::DISMISSED, ours)
+                }
+                Ok(Some(relay::Asked::Nobody)) => {
                     relay::refusal(request, relay::NOBODY_NOW_QUESTION, false)
                 }
+                // Closed though nobody withdrew it: not a person's answer.
+                Ok(None) => relay::refusal(request, relay::NOBODY_NOW_QUESTION, false),
                 Err(_) => relay::refusal(request, relay::UNSHOWN_QUESTION, false),
-            };
+            });
         }
         let mut ask = relay::ask_of(request);
         ask.by = by.clone();
         // Only a person's refusal stops the turn, and only the turn on
         // screen's: a prompt that failed to show is refused saying so.
-        match tokio::task::spawn_blocking(move || r.permission(&ask)).await {
-            Ok(answer) => relay::reply_by(request, &answer, &by),
-            Err(_) => relay::refusal(request, relay::UNSHOWN, false),
+        let c = cancel.clone();
+        let shown = tokio::task::spawn_blocking(move || r.permission_until(&ask, &c)).await;
+        if cancel.is_cancelled() {
+            return None;
         }
+        Some(match shown {
+            Ok(Some(answer)) => relay::reply_by(request, &answer, &by),
+            Ok(None) => relay::reply_by(request, &relay::Answer::Nobody, &by),
+            Err(_) => relay::refusal(request, relay::UNSHOWN, false),
+        })
     }
 
-    async fn answer(&self, request: Value) -> Option<Result<Value, String>> {
+    async fn answer(&self, request: Value, cancel: relay::Cancel) -> Option<Result<Value, String>> {
         match request["subtype"].as_str() {
             Some("hook_callback") => {
                 let input = &request["input"];
@@ -679,7 +702,9 @@ impl ChatHandler {
                     _ => mcp_error(&id, -32601, format!("Method not found: {method}")),
                 }))
             }
-            Some("can_use_tool") if self.own.is_some() => Some(Ok(self.permission(&request).await)),
+            Some("can_use_tool") if self.own.is_some() => {
+                Some(Ok(self.permission(&request, &cancel).await?))
+            }
             // Claude Code asks nothing with `dontAsk`; refuse if it does.
             Some("can_use_tool") => Some(Ok(json!({
                 "behavior": "deny",

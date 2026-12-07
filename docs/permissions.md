@@ -510,6 +510,15 @@ them, such as its MCP servers).
   nothing else stops. Telchar's own tools (its MCP servers, the bus) work
   only in a turn Telchar started: a background agent's call of one, or
   one from the turn Claude Code starts by itself, is refused at once.
+- **A prompt Claude Code withdraws closes.** Claude Code can take back a
+  prompt it asked (it cancels the request: the call was stopped, or the
+  prompt was settled on its side). Telchar then closes it wherever it
+  waits: the dialog on screen, which says `Claude Code withdrew the
+  prompt: nothing was answered.`, or one still queued behind it, which
+  goes without a word; a phone, `telchar serve` client or editor showing
+  it; and a headless agent's ask, which its sender's prompt closes for.
+  Nothing is sent back to Claude Code for it, and an answer that comes
+  later goes nowhere.
 - **What *always* saves** ([D108](decisions/d108.md)) is shown in the
   prompt, every rule with where it applies, first: `in every folder: allow
   mcp__github__get_issue`. A long rule keeps its start and end and loses

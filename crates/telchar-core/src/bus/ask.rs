@@ -325,8 +325,15 @@ impl Asks {
     }
 
     /// Ask the sender, and wait for its answer; why not, when there's
-    /// none. Called on a blocking section of the session task.
-    fn exchange(&self, body: AskBody) -> Result<(AnswerBody, String), String> {
+    /// none. Called on a blocking section of the session task. With
+    /// `gone`, the ask is withdrawn once it says why (the prompt was
+    /// settled elsewhere: Claude Code withdrew it, #203): `Ok(None)` then,
+    /// and the sender's prompt closes.
+    fn exchange(
+        &self,
+        body: AskBody,
+        gone: Option<Gone>,
+    ) -> Result<Option<(AnswerBody, String)>, String> {
         let turn = self.turn.lock().unwrap().clone();
         let bus = self.bus.lock().unwrap().clone();
         let (Some(turn), Some(bus)) = (turn, bus) else {
@@ -338,15 +345,38 @@ impl Asks {
         let name = turn.name.clone();
         let cancels = self.cancels.clone();
         self.handle.spawn(async move {
-            let _ = tx.send(converse(&bus, &turn, &body, timeout, stop, &cancels).await);
+            let _ = tx.send(converse(&bus, &turn, &body, timeout, stop, &cancels, gone).await);
         });
         rx.recv()
             .unwrap_or_else(|_| Err(format!("Asking {name} stopped. {CARRY_ON}")))
-            .map(|a| (a, name))
+            .map(|a| a.map(|a| (a, name)))
     }
 }
 
-/// Send the ask and wait for its answer.
+/// Says why an ask is no longer needed, once it isn't: its prompt was
+/// settled elsewhere.
+type Gone = Box<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// How often an ask checks [`Gone`].
+const GONE_POLL: Duration = Duration::from_millis(50);
+
+/// Why a prompt settled by `by` withdraws the ask for it.
+fn gone_why(by: &Answerer) -> String {
+    if by.is_withdrawn() {
+        format!("{} withdrew it", by.name)
+    } else {
+        "it was answered elsewhere".to_string()
+    }
+}
+
+/// A [`Gone`] for `race`: once anyone settled it.
+fn gone_for<T: Clone + Send + 'static>(race: &Race<T>) -> Gone {
+    let race = race.clone();
+    Box::new(move || race.won().map(|(_, by)| gone_why(&by)))
+}
+
+/// Send the ask and wait for its answer; `Ok(None)` when `gone` withdrew
+/// it first.
 async fn converse(
     bus: &Bus,
     turn: &Turn,
@@ -354,7 +384,8 @@ async fn converse(
     timeout: Option<Duration>,
     stop: Option<(tokio::sync::watch::Receiver<bool>, String)>,
     cancels: &Cancels,
-) -> Result<AnswerBody, String> {
+    gone: Option<Gone>,
+) -> Result<Option<AnswerBody>, String> {
     let name = &turn.name;
     let (mut stop, stop_answer) = match stop {
         Some((rx, a)) => (Some(rx), a),
@@ -369,6 +400,10 @@ async fn converse(
     let called_off = || format!("{name} called off its request, so this is refused.");
     if cancels.is_cancelled(&turn.request) {
         return Err(called_off());
+    }
+    let gone_now = || gone.as_ref().and_then(|g| g());
+    if gone_now().is_some() {
+        return Ok(None);
     }
     let text = serde_json::to_string(body).map_err(|e| e.to_string())?;
     let sent = bus
@@ -399,12 +434,15 @@ async fn converse(
     let mut tick = tokio::time::interval(POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
+    let mut settled = tokio::time::interval(GONE_POLL);
+    settled.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let watching = gone.is_some();
     let mut missing = 0;
     loop {
         tokio::select! {
             m = &mut wait => {
                 return match m {
-                    Some(m) => serde_json::from_str::<AnswerBody>(&m.body).map_err(|_| {
+                    Some(m) => serde_json::from_str::<AnswerBody>(&m.body).map(Some).map_err(|_| {
                         format!("{name} sent an answer Telchar couldn't read, so it's refused. {CARRY_ON}")
                     }),
                     None => {
@@ -419,6 +457,12 @@ async fn converse(
             _ = cancels.wait(&turn.request) => {
                 withdraw(bus, &id, "the request was called off").await;
                 return Err(called_off());
+            }
+            _ = settled.tick(), if watching => {
+                if let Some(why) = gone_now() {
+                    withdraw(bus, &id, &why).await;
+                    return Ok(None);
+                }
             }
             _ = &mut stopping => {
                 answer_request(bus, turn, &stop_answer).await;
@@ -465,8 +509,9 @@ async fn withdraw(bus: &Bus, id: &str, why: &str) {
     let _ = bus.send("", Kind::Answer, &text, Some(id), 0).await;
 }
 
-impl Asker for Asks {
-    fn ask(&self, req: &Request) -> Reply {
+impl Asks {
+    /// Ask the sender about `req`, until `gone` withdraws it (`None`).
+    fn permission(&self, req: &Request, gone: Option<Gone>) -> Option<Reply> {
         let sender = self
             .turn
             .lock()
@@ -476,12 +521,12 @@ impl Asker for Asks {
         // This sender allowed it for the session before: no need to ask.
         if let Some(s) = &sender {
             if self.granted(s, req) {
-                return Reply::Once;
+                return Some(Reply::Once);
             }
         }
-        match self.exchange(AskBody::permission(req)) {
+        Some(match self.exchange(AskBody::permission(req), gone) {
             // Kept here, for this sender, not in the agent's session.
-            Ok((a, name)) => match a.to_reply(&name) {
+            Ok(Some((a, name))) => match a.to_reply(&name) {
                 Reply::Session | Reply::Always => {
                     if let Some(s) = &sender {
                         self.grant(s, req);
@@ -490,19 +535,43 @@ impl Asker for Asks {
                 }
                 r => r,
             },
+            Ok(None) => return None,
             Err(why) => Reply::Reject(Some(why)),
+        })
+    }
+
+    /// Ask the sender `prompts`, until `gone` withdraws them (`None`).
+    fn questions(&self, prompts: &[Prompt], gone: Option<Gone>) -> Option<Answers> {
+        let body = AskBody::Question {
+            prompts: prompts.to_vec(),
+        };
+        match self.exchange(body, gone) {
+            Ok(Some((a, _))) => Some(a.answers),
+            Ok(None) => None,
+            Err(_) => Some(None),
         }
+    }
+}
+
+impl Asker for Asks {
+    fn ask(&self, req: &Request) -> Reply {
+        self.permission(req, None).unwrap_or(Reply::Reject(None))
+    }
+
+    /// A prompt settled elsewhere first (Claude Code withdrew it, #203)
+    /// withdraws the ask, closing the sender's prompt.
+    fn ask_racing(&self, req: &Request, _by: Option<&str>, race: &Race<Reply>) -> Option<Reply> {
+        self.permission(req, Some(gone_for(race)))
     }
 }
 
 impl Questioner for Asks {
     fn ask(&self, prompts: &[Prompt]) -> Option<Vec<Vec<String>>> {
-        match self.exchange(AskBody::Question {
-            prompts: prompts.to_vec(),
-        }) {
-            Ok((a, _)) => a.answers,
-            Err(_) => None,
-        }
+        self.questions(prompts, None).flatten()
+    }
+
+    fn ask_racing(&self, prompts: &[Prompt], race: &Race<Answers>) -> Option<Answers> {
+        self.questions(prompts, Some(gone_for(race)))
     }
 }
 
@@ -674,12 +743,15 @@ impl Asked {
         let a: AnswerBody = serde_json::from_str(&m.body).ok()?;
         let why = a.withdrawn?;
         let id = m.reply_to.as_deref()?;
+        // Withdrawn by the agent that asked, which the prompt says (a
+        // phone gets `prompt_resolved` by `withdrawn`).
+        let by = Answerer::withdrawn(&m.from_name);
         match self.open.lock().unwrap().get(id) {
             Some(Open::Permission(r)) => {
-                r.settle(Reply::Reject(None), Answerer::timeout());
+                r.settle(Reply::Reject(None), by);
             }
             Some(Open::Question(r)) => {
-                r.settle(None, Answerer::timeout());
+                r.settle(None, by);
             }
             None => {}
         }

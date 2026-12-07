@@ -1190,6 +1190,19 @@ impl App {
         }
     }
 
+    /// A prompt open or held here was withdrawn by whoever asked (Claude
+    /// Code cancelled its request, #203): it goes, wherever it waited, and
+    /// so do others nobody waits for. Only one on screen says so.
+    pub fn prompt_withdrawn(&mut self, by: &str) {
+        self.held.retain(|m| !abandoned(m));
+        if self.modal.as_ref().is_some_and(abandoned) {
+            self.modal = None;
+            self.unhold();
+            self.guard();
+            self.notice(format!("{by} withdrew the prompt: nothing was answered."));
+        }
+    }
+
     /// Set the autocomplete commands: the built-ins plus `extra`.
     pub fn set_commands(&mut self, extra: &[(String, String)]) {
         let mut cmds: Vec<complete::Item> = BUILTIN_COMMANDS
@@ -1755,6 +1768,7 @@ impl App {
                 self.permission(req, reply, by, true);
             }
             Ev::PromptClosed { by } => self.prompt_closed(&by),
+            Ev::PromptWithdrawn { by } => self.prompt_withdrawn(&by),
             Ev::Question(prompts, reply) => {
                 let form = super::form::Form::questions(&prompts);
                 self.ask_form(form, FormReply::Questions(prompts.len(), reply));

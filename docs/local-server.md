@@ -109,6 +109,7 @@ Each Server-Sent Event is a JSON object with a `type`:
 | `notice` | `message` |
 | `permission` | `id`, `action`, `resources`, `save`, `title`, and `session` when a [subagent](#subagents) asks. Answer it with the permissions route. |
 | `question` | `id`, `prompts`. Answer it with the questions route. |
+| `prompt_resolved` | `id`, `kind` (`permission` or `question`), `by`: the open prompt closed without a client's answer, `device` when a paired phone answered it first, `withdrawn` when whoever asked took it back (Claude Code cancelled its request). A later answer to it is 404. |
 | `child_start` | `session`, `parent`, `depth`, `title`, `agent`, `tool`: a [subagent](#subagents) started |
 | `child_text` | `session`, `delta`: text the subagent wrote |
 | `child_reasoning` | `session`, `delta` |
