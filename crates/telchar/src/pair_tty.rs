@@ -110,7 +110,7 @@ impl Tty {
     }
 
     fn fill(&mut self, timeout: Duration) -> io::Result<bool> {
-        if wait_readable(self.file.as_raw_fd(), timeout)? {
+        if crate::cli::wait_readable(self.file.as_raw_fd(), timeout)? {
             let mut buf = [0u8; 256];
             let n = io::Read::read(&mut self.file, &mut buf)?;
             if n == 0 {
@@ -142,42 +142,6 @@ impl Tty {
 impl Drop for Tty {
     fn drop(&mut self) {
         self.restore();
-    }
-}
-
-/// Whether `fd` has input within `timeout`. `select`, not `poll`: macOS's
-/// `poll` doesn't work on terminal devices.
-fn wait_readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {
-    if fd < 0 || fd as usize >= libc::FD_SETSIZE {
-        return Err(io::Error::other(
-            "the terminal's descriptor is out of range",
-        ));
-    }
-    // SAFETY: an fd_set zeroed and filled with one in-range descriptor,
-    // and a timeval, both valid for the call.
-    unsafe {
-        let mut set: libc::fd_set = std::mem::zeroed();
-        libc::FD_ZERO(&mut set);
-        libc::FD_SET(fd, &mut set);
-        let mut tv = libc::timeval {
-            tv_sec: timeout.as_secs() as libc::time_t,
-            tv_usec: timeout.subsec_micros() as libc::suseconds_t,
-        };
-        let r = libc::select(
-            fd + 1,
-            &mut set,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut tv,
-        );
-        if r < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                return Ok(false);
-            }
-            return Err(e);
-        }
-        Ok(r > 0 && libc::FD_ISSET(fd, &set))
     }
 }
 

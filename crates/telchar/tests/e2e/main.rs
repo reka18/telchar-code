@@ -36,6 +36,9 @@
 //! - `run_bridge`: `run` as a headless agent for a bridge: the prompt on
 //!   stdin alone, `--effort`, `--tools`, `--no-tools`, `--no-mcp`,
 //!   `--usage-log`.
+//! - `run_withdrawn`: `run`'s terminal prompt for a request Claude Code
+//!   withdraws (a fake `claude`): closed with a notice, typed keys dropped,
+//!   an answer racing the withdrawal, no terminal.
 //! - `auth_elsewhere`: signing in for another home or a file (`auth login
 //!   --home` and `--to-file`), and `bridge` and `bus relay` as unknown
 //!   commands (D101).
@@ -111,6 +114,7 @@ mod rename;
 mod repo_config;
 mod run_bridge;
 mod run_cli;
+mod run_withdrawn;
 mod sandbox;
 mod select;
 mod serve;
