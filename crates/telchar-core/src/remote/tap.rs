@@ -2674,6 +2674,9 @@ mod tests {
     /// (its decline watch included) saying who asked, and the phone with
     /// the turn's origin and no "always"; a question in that turn reaches
     /// the phone with the same origin. The session's own turn names nobody.
+    /// Only the terminal's assertion (`ask_for("worker")`) guards #222; the
+    /// phone's events take their origin from the turn, not from who asked,
+    /// so their assertions are extra coverage that passed before the fix.
     #[test]
     fn a_telchar_prompt_in_a_bus_started_turn_says_who_asked() {
         let dir = tempfile::tempdir().unwrap();

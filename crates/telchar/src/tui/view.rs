@@ -3718,9 +3718,36 @@ mod tests {
                 r
             })
         };
+        // Bounded waits: a regression fails the test instead of hanging it.
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+        let mut next = || {
+            let until = std::time::Instant::now() + WAIT;
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => return ev,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                        if std::time::Instant::now() < until =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("no prompt: {e:?}"),
+                }
+            }
+        };
+        let joined = |t: std::thread::JoinHandle<_>| {
+            let until = std::time::Instant::now() + WAIT;
+            while !t.is_finished() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the answer never came back"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            t.join().unwrap()
+        };
         let mut a = App::new();
         let t = asking(Some("worker"), "make test");
-        let ev = rx.blocking_recv().expect("no prompt");
+        let ev = next();
         assert!(matches!(&ev, Ev::PermissionBy(_, by, _) if by == "worker"));
         a.on_event(ev);
         let s = screen(&a, 100, 24).join("\n");
@@ -3731,18 +3758,18 @@ mod tests {
         assert!(s.contains("allow for this session"), "{s}");
         assert!(!s.contains("always allow"), "{s}");
         a.on_key(KeyEvent::from(KeyCode::Char('s')));
-        assert!(t.join().unwrap().is_ok());
+        assert!(joined(t).is_ok());
 
         // The session's own turn names nobody.
         let t = asking(None, "cargo build");
-        let ev = rx.blocking_recv().expect("no prompt");
+        let ev = next();
         assert!(matches!(&ev, Ev::Permission(..)));
         a.on_event(ev);
         let s = screen(&a, 100, 24).join("\n");
         assert!(!s.contains("requested by"), "{s}");
         assert!(s.contains("always allow"), "{s}");
         a.on_key(KeyEvent::from(KeyCode::Char('y')));
-        assert!(t.join().unwrap().is_ok());
+        assert!(joined(t).is_ok());
     }
 
     /// A Telchar prompt only titled like Claude Code's keeps Telchar's
