@@ -388,7 +388,7 @@ fn a_waiting_permission_takes_over_the_live_line_until_answered() {
     assert_eq!(text_of(&l), "▖ Waiting for permission: $ rm x ›");
     assert_eq!(l.spans[2].style.fg, Some(theme::current().warning));
     // Answered: the wording is back.
-    a.modal = None;
+    a.set_modal(None);
     assert_eq!(lines(&a)[0], "▖ Reading a file, running a command… ›");
     // A finished group never waits.
     a.entries.push(Entry::Assistant("next".into()));
@@ -433,7 +433,7 @@ fn a_waiting_question_takes_over_the_live_line() {
         }],
         tx,
     ));
-    assert!(matches!(a.modal, Some(Modal::Question { .. })));
+    assert!(matches!(a.modal(), Some(Modal::Question { .. })));
     assert_eq!(
         lines(&a)[0],
         format!(
@@ -660,7 +660,7 @@ fn escape_leaves_without_interrupting_and_typing_leaves_to_the_input() {
     select_group(&mut a);
     a.on_key(ctrl('p'));
     assert_eq!(a.tool_cursor, None);
-    assert!(matches!(a.modal, Some(Modal::Picker(_))));
+    assert!(matches!(a.modal(), Some(Modal::Picker(_))));
 }
 
 #[test]

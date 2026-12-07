@@ -547,12 +547,12 @@ fn the_viewer_scrolls_shows_when_it_goes_and_offers_the_browser() {
     let mut a = App::new();
     let text: String = (0..200).map(|i| format!("line {i}\n")).collect();
     let r = rec("a_aaaaaaaa", "tool", "text");
-    a.modal = Some(Modal::Artifact(Box::new(ArtifactView::new(
+    a.set_modal(Some(Modal::Artifact(Box::new(ArtifactView::new(
         r.clone(),
         text.as_bytes(),
         false,
         false,
-    ))));
+    )))));
     let s = screen(&a, 100, 30);
     assert!(s.contains("line 0"), "{s}");
     assert!(s.contains("kept until"), "{s}");
@@ -568,16 +568,16 @@ fn the_viewer_scrolls_shows_when_it_goes_and_offers_the_browser() {
     // `o` does nothing without a file; Esc closes.
     assert_eq!(a.on_key(key(KeyCode::Char('o'))), None);
     a.on_key(key(KeyCode::Esc));
-    assert!(a.modal.is_none());
+    assert!(a.modal().is_none());
     // HTML: its source, and `o` opens the file.
     let mut h = rec("a_bbbbbbbb", "tool", "html");
     h.title = "Page".into();
-    a.modal = Some(Modal::Artifact(Box::new(ArtifactView::new(
+    a.set_modal(Some(Modal::Artifact(Box::new(ArtifactView::new(
         h,
         b"<h1>Hi</h1><script>x()</script>",
         true,
         true,
-    ))));
+    )))));
     let s = screen(&a, 100, 30);
     assert!(s.contains("<h1>Hi</h1>"), "source: {s}");
     assert!(s.contains("o open in browser"), "{s}");

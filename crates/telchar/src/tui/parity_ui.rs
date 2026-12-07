@@ -560,23 +560,23 @@ fn ctrl_f_in_the_model_picker_toggles_a_favorite() {
     };
     let mut a = App::new();
     let ctrl_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
-    a.modal = Some(Modal::Picker(Picker::new(
+    a.set_modal(Some(Modal::Picker(Picker::new(
         Pick::Model,
         "Models",
         vec![item("openai/gpt-5"), item("anthropic/claude")],
-    )));
+    ))));
     assert_eq!(
         a.on_key(ctrl_f),
         Some(Action::Favorite("openai/gpt-5".into()))
     );
-    assert!(a.modal.is_some());
-    a.modal = Some(Modal::Picker(Picker::new(
+    assert!(a.modal().is_some());
+    a.set_modal(Some(Modal::Picker(Picker::new(
         Pick::Agent,
         "Agents",
         vec![item("build")],
-    )));
+    ))));
     assert_eq!(a.on_key(ctrl_f), None);
-    assert!(a.modal.is_some());
+    assert!(a.modal().is_some());
 }
 
 /// Open the palette with ctrl+p, type `filter`, and press Enter.
@@ -598,7 +598,7 @@ fn oc_copy_session_id_from_ctrl_p() {
     let mut a = App::new();
     a.header.session = "ses_copy_id".into();
     assert_eq!(palette(&mut a, "Copy session ID"), None);
-    assert!(a.modal.is_none(), "the palette closes");
+    assert!(a.modal().is_none(), "the palette closes");
     assert_eq!(a.clipboard.as_deref(), Some("ses_copy_id"));
     assert!(a
         .toasts
@@ -612,7 +612,7 @@ fn oc_copy_session_id_from_ctrl_p() {
     let mut home = App::new();
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     home.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
-    let Some(Modal::Picker(p)) = &home.modal else {
+    let Some(Modal::Picker(p)) = home.modal() else {
         panic!("no palette");
     };
     assert!(!p.items.iter().any(|i| i.id == "session.copy.id"));

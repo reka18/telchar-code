@@ -397,11 +397,11 @@ impl T {
     }
 
     fn source_open(&self) -> bool {
-        matches!(&self.app.modal, Some(Modal::Picker(p)) if p.kind == Pick::DiffSource)
+        matches!(self.app.modal(), Some(Modal::Picker(p)) if p.kind == Pick::DiffSource)
     }
 
     fn base_open(&self) -> bool {
-        matches!(&self.app.modal, Some(Modal::Picker(p)) if p.kind == Pick::DiffBase)
+        matches!(self.app.modal(), Some(Modal::Picker(p)) if p.kind == Pick::DiffBase)
     }
 
     fn count(&self) -> String {
@@ -1648,7 +1648,7 @@ fn oc_compact_help_scrolls_at_a_narrow_size_and_reflects_customized_bindings() {
     assert!(!text.contains("alt+↓"));
     for _ in 0..30 {
         t.code(KeyCode::Down);
-        if !matches!(t.app.modal, Some(Modal::DiffHelp(_))) {
+        if !matches!(t.app.modal(), Some(Modal::DiffHelp(_))) {
             t.press('?');
         }
     }
@@ -2688,7 +2688,7 @@ fn oc_enter_in_the_diff_panel_cannot_approve_a_pending_permission_in_either_pres
     t.code(KeyCode::Enter);
     t.press('y');
     assert!(rx.try_recv().is_err());
-    assert!(matches!(t.app.modal, Some(Modal::Permission { .. })));
+    assert!(matches!(t.app.modal(), Some(Modal::Permission { .. })));
     t.press('f');
     assert_eq!(t.geom().w, t.w);
     t.code(KeyCode::Enter);
@@ -2744,7 +2744,7 @@ fn question_cannot_capture(pending: bool) {
     focus(&mut t, true);
     assert!(!t.app.diff_focused());
     t.press('x');
-    let Some(Modal::Question { form, .. }) = &t.app.modal else {
+    let Some(Modal::Question { form, .. }) = t.app.modal() else {
         panic!("the question is still asked")
     };
     assert_eq!(form.editor.text(), "x");

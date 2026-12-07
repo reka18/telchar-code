@@ -127,7 +127,7 @@ impl Runner {
     /// Open the port dialog for `pid`, saying why.
     fn ask_port(&mut self, pid: &str, reason: &str) {
         let name = self.provider_name(pid);
-        self.app.modal = Some(Modal::Port(Box::new(port_view::PortView::new(
+        self.app.open(Modal::Port(Box::new(port_view::PortView::new(
             pid, &name, reason,
         ))));
     }
@@ -136,7 +136,7 @@ impl Runner {
     fn ask_key(&mut self, pid: &str, why: &str) {
         self.app.notice(why.to_string());
         self.open_login();
-        if let Some(Modal::Login(v)) = self.app.modal.as_mut() {
+        if let Some(Modal::Login(v)) = self.app.modal_mut() {
             v.ask_key(pid);
         }
     }
@@ -144,7 +144,7 @@ impl Runner {
     /// Carry out what the port dialog asked for.
     pub(super) fn port_action(&mut self, out: port_view::Outcome) {
         if let port_view::Outcome::Check { base, port } = out {
-            let pid = match &self.app.modal {
+            let pid = match self.app.modal() {
                 Some(Modal::Port(v)) => v.provider.clone(),
                 _ => return,
             };
@@ -211,7 +211,7 @@ impl Runner {
         let _ = self.tx.send(Ev::LocalModels);
         if let Why::Port(typed) = &c.why {
             // Only while its dialog is still open: Esc cancelled it.
-            let open = matches!(&self.app.modal, Some(Modal::Port(v)) if v.provider == pid);
+            let open = matches!(self.app.modal(), Some(Modal::Port(v)) if v.provider == pid);
             if !open {
                 return;
             }
@@ -222,12 +222,12 @@ impl Runner {
                 Probe::Failed(e) => Some(format!("{typed}: {e}")),
             };
             if let Some(e) = failed {
-                if let Some(Modal::Port(v)) = self.app.modal.as_mut() {
+                if let Some(Modal::Port(v)) = self.app.modal_mut() {
                     v.failed(e);
                 }
                 return;
             }
-            self.app.modal = None;
+            self.app.close_dialog();
             if matches!(c.probe, Probe::Listed(_)) {
                 self.save_base(&pid, &c.base);
             } else {

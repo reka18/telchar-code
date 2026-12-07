@@ -845,14 +845,14 @@ impl Runner {
         match name {
             "exit" | "quit" | "q" => self.leave(leave::Leave::Quit),
             "upgrade" => self.upgrade_command(),
-            "help" => self.app.modal = Some(Modal::Help(0)),
-            "export" => {
-                self.app.modal = Some(Modal::Export(Box::new(export_view::ExportView::new(
+            "help" => self.app.open(Modal::Help(0)),
+            "export" => self
+                .app
+                .open(Modal::Export(Box::new(export_view::ExportView::new(
                     &self.session_id,
                     &self.cwd,
                     self.app.show_reasoning,
-                ))))
-            }
+                )))),
             "themes" | "theme" => self.theme_command(args),
             "login" => self.open_login(),
             "clear" => self.app.set_entries(Vec::new()),
@@ -942,7 +942,8 @@ impl Runner {
                         }
                     })
                     .collect();
-                self.app.modal = Some(Modal::Picker(Picker::new(Pick::Session, "Sessions", items)));
+                self.app
+                    .open(Modal::Picker(Picker::new(Pick::Session, "Sessions", items)));
             }
             "context-import" if self.idle_or_say() => self.context_import(args)?,
             "open" | "projects" | "project" => self.open_browser(),
@@ -973,7 +974,8 @@ impl Runner {
                     detail: format!("before message {seq}"),
                     id: seq.to_string(),
                 }));
-                self.app.modal = Some(Modal::Picker(Picker::new(Pick::Fork, "Fork", items)));
+                self.app
+                    .open(Modal::Picker(Picker::new(Pick::Fork, "Fork", items)));
             }
             "undo" | "redo" if self.idle_or_say() => {
                 let changes = self.undo_redo(name == "undo")?;
@@ -1007,7 +1009,8 @@ impl Runner {
                             id: a.id,
                         })
                         .collect();
-                    self.app.modal = Some(Modal::Picker(Picker::new(Pick::Agent, "Agents", items)));
+                    self.app
+                        .open(Modal::Picker(Picker::new(Pick::Agent, "Agents", items)));
                 } else {
                     self.set_agent(args)?;
                 }
@@ -1232,7 +1235,8 @@ impl Runner {
         }
         let items = self.effort_items();
         let title = format!("Effort · {base}");
-        self.app.modal = Some(Modal::Picker(Picker::new(Pick::Effort, &title, items)));
+        self.app
+            .open(Modal::Picker(Picker::new(Pick::Effort, &title, items)));
     }
 
     /// `/effort LEVEL` (or `default`).
@@ -1262,7 +1266,8 @@ impl Runner {
         let pid = self.current_provider();
         let items = self.model_items();
         let title = format!("Models · {}", self.provider_name(&pid));
-        self.app.modal = Some(Modal::Picker(Picker::new(Pick::Model, &title, items)));
+        self.app
+            .open(Modal::Picker(Picker::new(Pick::Model, &title, items)));
         refresh_local_models(&self.loaded.config, self.tx.clone());
         swap::refresh(&self.loaded.config, self.tx.clone());
         refresh_hosted_models(&self.loaded.config, vec![pid.clone()], self.tx.clone());
@@ -1300,7 +1305,7 @@ impl Runner {
             .filter(|i| i.detail.starts_with("ready"))
             .map(|i| i.id.clone())
             .collect();
-        self.app.modal = Some(Modal::Picker(Picker::new(
+        self.app.open(Modal::Picker(Picker::new(
             Pick::Provider,
             "Providers",
             items,
@@ -1340,7 +1345,7 @@ impl Runner {
         match p.status {
             provider_pick::Status::SignIn => {
                 self.open_login();
-                if let Some(Modal::Login(v)) = self.app.modal.as_mut() {
+                if let Some(Modal::Login(v)) = self.app.modal_mut() {
                     v.focus(&p.id);
                 }
                 return Ok(());
@@ -1441,14 +1446,14 @@ impl Runner {
             return;
         };
         let on = self.models.toggle_favorite(&m);
-        let filter = match &self.app.modal {
+        let filter = match self.app.modal() {
             Some(Modal::Picker(p)) => p.filter.clone(),
             _ => String::new(),
         };
         let mut p = Picker::new(Pick::Model, "Models", self.model_items());
         p.set_filter(&filter);
         p.select(id);
-        self.app.modal = Some(Modal::Picker(p));
+        self.app.open(Modal::Picker(p));
         self.app.notice(format!(
             "{} {}",
             m.key(),
@@ -1584,9 +1589,9 @@ impl Runner {
                 Some(_) if !self.idle_or_say() => {}
                 Some((pid, model)) => {
                     match swap::start(&self.loaded.config, &pid, &model, self.tx.clone()) {
-                        Ok(()) => {
-                            self.app.modal = Some(Modal::Swap(swap::SwapView::new(&pid, &model)))
-                        }
+                        Ok(()) => self
+                            .app
+                            .open(Modal::Swap(swap::SwapView::new(&pid, &model))),
                         Err(e) => self.app.error(e),
                     }
                 }
@@ -1685,7 +1690,8 @@ impl Runner {
                     })
                     .collect();
                 self.theme_before = Some(current);
-                self.app.modal = Some(Modal::Picker(Picker::new(Pick::Theme, "Themes", items)));
+                self.app
+                    .open(Modal::Picker(Picker::new(Pick::Theme, "Themes", items)));
             }
             "dark" | "light" => self.set_mode(theme::doc::Mode::parse(arg).unwrap()),
             "system" => {
@@ -1747,14 +1753,14 @@ impl Runner {
                     "terminal title: off"
                 });
             }
-            "mcp.list" if self.app.modal.is_none() => {
+            "mcp.list" if self.app.modal().is_none() => {
                 let servers = self
                     .mcp
                     .statuses()
                     .iter()
                     .map(|(n, s)| mcp_view::Server::from_core(n, s))
                     .collect();
-                self.app.modal = Some(Modal::Mcp(mcp_view::McpView::new(servers)));
+                self.app.open(Modal::Mcp(mcp_view::McpView::new(servers)));
             }
             id if id.starts_with("session.tab.") => self.tab_command(id),
             _ => {}
@@ -1779,13 +1785,13 @@ impl Runner {
         let content = match self.export_text(options) {
             Ok(c) => c,
             Err(e) => {
-                self.app.modal = None;
+                self.app.close_dialog();
                 self.app.error(e);
                 return;
             }
         };
         let Some((path, overwrite)) = target else {
-            self.app.modal = None;
+            self.app.close_dialog();
             self.app.clipboard = Some(content);
             self.app.toast(toast::Toast::new(
                 toast::Variant::Success,
@@ -1794,7 +1800,7 @@ impl Runner {
             return;
         };
         let result = telchar_core::export::save(&path, &content, overwrite);
-        let Some(Modal::Export(v)) = self.app.modal.as_mut() else {
+        let Some(Modal::Export(v)) = self.app.modal_mut() else {
             return;
         };
         match result {
@@ -1892,14 +1898,15 @@ impl Runner {
             &telchar_core::paths::auth_file(),
             &telchar_core::providers::process_env(),
         );
-        self.app.modal = Some(Modal::Login(Box::new(login_view::LoginView::new(
-            choices, help,
-        ))));
+        self.app
+            .open(Modal::Login(Box::new(login_view::LoginView::new(
+                choices, help,
+            ))));
     }
 
     /// The sign-in picker's states again, after a sign-in or out.
     fn refresh_login(&mut self) {
-        if let Some(Modal::Login(v)) = self.app.modal.as_mut() {
+        if let Some(Modal::Login(v)) = self.app.modal_mut() {
             let (choices, help) = login_view::load(
                 &self.loaded.config,
                 &telchar_core::paths::auth_file(),
@@ -1977,7 +1984,7 @@ impl Runner {
                     tokio::spawn(crate::claude_token::restart_claude_code());
                 }
                 self.refresh_login();
-                if let Some(Modal::Login(v)) = self.app.modal.as_mut() {
+                if let Some(Modal::Login(v)) = self.app.modal_mut() {
                     v.signed_out(r);
                 }
             }
@@ -2081,7 +2088,7 @@ impl Runner {
         match made.map(|t| t.map(|t| crate::claude_token::save(&file, &t))) {
             Ok(Some(Ok(done))) => {
                 crate::claude_token::restart_claude_code().await;
-                self.app.modal = None;
+                self.app.close_dialog();
                 self.refresh_login();
                 self.app.notice(done);
             }
@@ -2174,7 +2181,7 @@ impl Runner {
         let cfg = &self.loaded.config.websearch;
         if args.trim().is_empty() {
             let items = web_search::items(websearch::mode(cfg), cfg.searxng());
-            self.app.modal = Some(Modal::Picker(Picker::new(
+            self.app.open(Modal::Picker(Picker::new(
                 Pick::WebSearch,
                 "Web search",
                 items,
@@ -2227,7 +2234,7 @@ impl Runner {
 
     /// Show the sign-in picker asking for a pasted Claude Code token.
     fn ask_token(&mut self, choice: usize) {
-        if let Some(Modal::Login(v)) = self.app.modal.as_mut() {
+        if let Some(Modal::Login(v)) = self.app.modal_mut() {
             v.ask_token(choice);
         }
     }
@@ -2343,7 +2350,7 @@ impl Runner {
     /// Returns whether the output viewer is open (it is looked at again
     /// after [`SHELL_POLL`]).
     fn sync_shells(&mut self) -> bool {
-        match &mut self.app.modal {
+        match self.app.modal_mut() {
             Some(Modal::Panel(_)) => {}
             Some(Modal::ShellOutput(v)) => {
                 v.status = panel::status(self.jobs.job(&v.id).as_ref());
@@ -2362,7 +2369,7 @@ impl Runner {
                 file: j.file,
             })
             .collect();
-        matches!(self.app.modal, Some(Modal::ShellOutput(_)))
+        matches!(self.app.modal(), Some(Modal::ShellOutput(_)))
     }
 
     async fn handle(&mut self, ev: Ev) {
@@ -2493,7 +2500,7 @@ impl Runner {
             // A key pasted while a server the user chose is asked, before
             // its key entry opens, waits for it rather than landing in
             // the prompt.
-            Ev::Paste(s) if self.connecting > 0 && self.app.modal.is_none() => {
+            Ev::Paste(s) if self.connecting > 0 && self.app.modal().is_none() => {
                 self.held_pastes.push(s)
             }
             Ev::Paste(s) => self.app.on_paste(&s),
@@ -2534,7 +2541,7 @@ impl Runner {
                     if done {
                         self.login = None;
                     }
-                    if let Some(Modal::Login(v)) = self.app.modal.as_mut() {
+                    if let Some(Modal::Login(v)) = self.app.modal_mut() {
                         v.event(e);
                     }
                     if done {
@@ -2548,8 +2555,7 @@ impl Runner {
                         // Signing in selects the provider, unless a model
                         // was chosen.
                         let adopted = provider.filter(|_| ok).and_then(|p| self.adopt_login(&p));
-                        if let (Some(line), Some(Modal::Login(v))) =
-                            (adopted, self.app.modal.as_mut())
+                        if let (Some(line), Some(Modal::Login(v))) = (adopted, self.app.modal_mut())
                         {
                             v.add_note(&line);
                         }
@@ -2558,7 +2564,7 @@ impl Runner {
                 }
             }
             Ev::Swap(swap::Progress::Line(l)) => {
-                if let Some(Modal::Swap(v)) = self.app.modal.as_mut() {
+                if let Some(Modal::Swap(v)) = self.app.modal_mut() {
                     v.push(l);
                 }
             }
@@ -2576,7 +2582,7 @@ impl Runner {
                     }
                     Err(e) => swap::Status::Failed(e),
                 };
-                match (&outcome, self.app.modal.as_mut()) {
+                match (&outcome, self.app.modal_mut()) {
                     (_, Some(Modal::Swap(v))) => v.status = outcome,
                     (swap::Status::Done(spec), _) => {
                         self.app.notice(format!("the server now serves {spec}"))
@@ -2589,7 +2595,7 @@ impl Runner {
             }
             Ev::Connected(c) => self.connected(c),
             Ev::LocalModels => {
-                let kind = match &self.app.modal {
+                let kind = match self.app.modal() {
                     Some(Modal::Picker(p)) => Some(p.kind),
                     _ => None,
                 };
@@ -2600,7 +2606,7 @@ impl Runner {
                     Some(Pick::Effort) => Some(self.effort_items()).filter(|i| !i.is_empty()),
                     _ => None,
                 };
-                if let (Some(items), Some(Modal::Picker(p))) = (items, self.app.modal.as_mut()) {
+                if let (Some(items), Some(Modal::Picker(p))) = (items, self.app.modal_mut()) {
                     p.replace_items(items);
                 }
             }
@@ -2954,7 +2960,7 @@ fn key_log_path() -> Option<std::ffi::OsString> {
 /// or `<secret>` while the login dialog, which takes keys masked, is open.
 #[cfg(any(test, all(debug_assertions, unix)))]
 fn key_log_line(app: &App, k: &ratatui::crossterm::event::KeyEvent) -> String {
-    if matches!(app.modal, Some(Modal::Login(_))) {
+    if matches!(app.modal(), Some(Modal::Login(_))) {
         return "<secret>".into();
     }
     keymap::stroke(k)

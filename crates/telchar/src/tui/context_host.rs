@@ -559,7 +559,7 @@ impl Runner {
         p.footer = Some(
             "Brings another session's conversation into this one, as data for the model.".into(),
         );
-        self.app.modal = Some(Modal::Picker(p));
+        self.app.open(Modal::Picker(p));
         Ok(())
     }
 
@@ -599,7 +599,7 @@ impl Runner {
             vec![],
         );
         p.empty = Some(format!("Reading {}'s sessions…", store.name()));
-        self.app.modal = Some(Modal::Picker(p));
+        self.app.open(Modal::Picker(p));
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
             let env = Env::from_process();
@@ -695,7 +695,7 @@ impl Runner {
         );
         p.empty = Some(format!("Reading the {} session…", store.name()));
         p.filterable = false;
-        self.app.modal = Some(Modal::Picker(p));
+        self.app.open(Modal::Picker(p));
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
             let env = Env::from_process();
@@ -753,7 +753,7 @@ impl Runner {
         );
         picker.filterable = false;
         picker.footer = Some(confirm_note(p, s));
-        self.app.modal = Some(Modal::Picker(picker));
+        self.app.open(Modal::Picker(picker));
         Ok(())
     }
 
@@ -843,10 +843,10 @@ impl Runner {
 /// Close a context picker still open (a read failed).
 fn close_context_picker(app: &mut App) {
     if matches!(
-        &app.modal,
+        app.modal(),
         Some(Modal::Picker(p)) if matches!(p.kind, Pick::ContextSession | Pick::ContextMode)
     ) {
-        app.modal = None;
+        app.close_dialog();
     }
 }
 
@@ -883,7 +883,8 @@ pub(super) fn take_loaded(
                     p.footer = Some(
                         "This folder's sessions first; type to search titles and folders.".into(),
                     );
-                    app.modal = Some(Modal::Picker(p));
+                    // Behind a prompt that came while it was read (#204).
+                    app.open_after_prompts(Modal::Picker(p));
                 }
             }
             None
@@ -921,7 +922,7 @@ pub(super) fn take_loaded(
             picker.empty = Some("Nothing to import: the session holds no turns.".into());
             picker.footer = Some(preview_note(&p, &name));
             flow.prepared = Some(p);
-            app.modal = Some(Modal::Picker(picker));
+            app.open_after_prompts(Modal::Picker(picker));
             None
         }
     }
@@ -1155,9 +1156,112 @@ mod tests {
     }
 
     fn modal_title(app: &App) -> Option<String> {
-        match &app.modal {
+        match app.modal() {
             Some(Modal::Picker(p)) => Some(p.title.clone()),
             _ => None,
+        }
+    }
+
+    fn ask(app: &mut App) -> tokio::sync::oneshot::Receiver<telchar_core::permission::Reply> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.on_event(Ev::Permission(
+            telchar_core::permission::Request {
+                action: "WebFetch".into(),
+                resources: vec!["WebFetch: https://a".into()],
+                save: vec![],
+                title: "Claude Code asks: WebFetch: https://a".into(),
+                access: None,
+            },
+            tx,
+        ));
+        rx
+    }
+
+    fn enter(c: char) -> ratatui::crossterm::event::KeyEvent {
+        ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char(c))
+    }
+
+    /// Regression (#204): a permission request that came while a store's
+    /// sessions (or a session) were read is not dropped when the read
+    /// finishes: the picker waits behind it, and shows once it's answered.
+    #[test]
+    fn a_read_finishing_under_a_prompt_keeps_it() {
+        use telchar_core::permission::Reply;
+        let home = Path::new("/home/u");
+        let mut f = Flow::default();
+        f.start("ses", 10);
+        let seq = f.step();
+        let mut app = App::new();
+        app.open(Modal::Picker(Picker::new(
+            Pick::ContextSession,
+            "Reading…",
+            vec![],
+        )));
+        let mut rx = ask(&mut app);
+        let listed = Loaded::Sessions {
+            seq,
+            store: "claude-code",
+            result: Ok(vec![(Place::Root, sref("claude-code", "s1", None))]),
+        };
+        assert_eq!(
+            take_loaded(&mut f, &mut app, "ses", home, &[], listed),
+            None
+        );
+        assert!(rx.try_recv().is_err(), "not refused");
+        assert!(matches!(app.modal(), Some(Modal::Permission { .. })));
+        app.on_key(enter('y'));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+        assert_eq!(modal_title(&app).as_deref(), Some("Claude Code sessions"));
+
+        // The session read, the same: the mode picker waits its turn.
+        let reading = f.step();
+        let mut rx = ask(&mut app);
+        assert!(matches!(app.modal(), Some(Modal::Permission { .. })));
+        assert_eq!(
+            take_loaded(&mut f, &mut app, "ses", home, &[], preview(reading, None)),
+            None
+        );
+        assert!(rx.try_recv().is_err(), "not refused");
+        app.on_key(enter('y'));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+        assert!(modal_title(&app).unwrap().starts_with("Import"));
+    }
+
+    /// Negative (#204): a read that fails under a prompt closes no prompt.
+    #[test]
+    fn a_read_failing_under_a_prompt_keeps_it() {
+        use telchar_core::permission::Reply;
+        let home = Path::new("/home/u");
+        for failed in [true, false] {
+            let mut f = Flow::default();
+            f.start("ses", 10);
+            let seq = f.step();
+            let mut app = App::new();
+            app.open(Modal::Picker(Picker::new(
+                Pick::ContextMode,
+                "Reading",
+                vec![],
+            )));
+            let mut rx = ask(&mut app);
+            let l = if failed {
+                Loaded::Preview {
+                    seq,
+                    result: Err("boom".into()),
+                    then: None,
+                }
+            } else {
+                Loaded::Sessions {
+                    seq,
+                    store: "claude-code",
+                    result: Err("boom".into()),
+                }
+            };
+            take_loaded(&mut f, &mut app, "ses", home, &[], l);
+            assert!(rx.try_recv().is_err(), "not refused");
+            assert!(matches!(app.modal(), Some(Modal::Permission { .. })));
+            app.on_key(enter('y'));
+            assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+            assert!(app.modal().is_none(), "nothing left open");
         }
     }
 
@@ -1173,11 +1277,11 @@ mod tests {
         let old = f.step();
         let new = f.step();
         let mut app = App::new();
-        app.modal = Some(Modal::Picker(Picker::new(
+        app.set_modal(Some(Modal::Picker(Picker::new(
             Pick::ContextSession,
             "Claude Code sessions",
             vec![],
-        )));
+        ))));
         let before = app.entries.len();
         let late: Vec<Loaded> = vec![
             Loaded::Sessions {

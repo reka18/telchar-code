@@ -241,7 +241,7 @@ impl Host {
 
 /// What a tab's open dialog asks of its user.
 pub(super) fn attention(app: &App) -> Option<Attention> {
-    match app.modal {
+    match app.modal() {
         Some(Modal::Permission { .. }) => Some(Attention::Permission),
         Some(Modal::Question { .. }) => Some(Attention::Question),
         _ if app.permission_held() => Some(Attention::Permission),

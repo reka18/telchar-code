@@ -259,7 +259,7 @@ impl Runner {
                 );
                 picker.filterable = false;
                 self.shared_pending = Some(Pending { name, dest: p });
-                self.app.modal = Some(Modal::Picker(picker));
+                self.app.open(Modal::Picker(picker));
             }
             Err(SaveError::NotFound) => self
                 .app

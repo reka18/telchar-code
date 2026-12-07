@@ -510,7 +510,11 @@ pub struct App {
     pub spend: telchar_core::stats::Spend,
     /// Tokens the last model call used (prompt plus reply): the context in use.
     pub context: u64,
-    pub modal: Option<Modal>,
+    /// The open dialog. Private (#204): it changes only through
+    /// [`App::open`], [`App::open_after_prompts`], [`App::close_dialog`]
+    /// and the prompt functions here, so no dialog can replace an open
+    /// permission request or question, which its asker would see refused.
+    modal: Option<Modal>,
     pub show_reasoning: bool,
     /// Show tool output and diffs in full rather than collapsed, and
     /// every group open.
@@ -635,8 +639,10 @@ pub struct App {
     pub usage_log: super::usage::Log,
     /// Prompts waiting their turn, first first: those that came while
     /// another prompt was open, question forms that came while a picker
-    /// or the help was open, and a prompt a dialog was opened over.
-    pub held: Vec<Modal>,
+    /// or the help was open, and a prompt a dialog was opened over. After
+    /// the prompts, dialogs a background load finished while one was
+    /// open or held ([`App::open_after_prompts`]).
+    held: Vec<Modal>,
     /// The asker's id for the prompt being shown or held now, while its
     /// tagged event is applied ([`Ev::Tagged`]).
     tag: Option<u64>,
@@ -1032,6 +1038,12 @@ fn tag_of(m: &Modal) -> Option<u64> {
     }
 }
 
+/// Whether `m` is a prompt someone waits on: a permission request or a
+/// question.
+fn is_prompt(m: &Modal) -> bool {
+    matches!(m, Modal::Permission { .. } | Modal::Question { .. })
+}
+
 fn abandoned(m: &Modal) -> bool {
     match m {
         Modal::Permission { reply: Some(r), .. } => r.is_closed(),
@@ -1139,10 +1151,28 @@ impl App {
     /// Whether the open dialog is a prompt someone waits on: a permission
     /// request or a question.
     fn prompting(&self) -> bool {
-        matches!(
-            self.modal,
-            Some(Modal::Permission { .. } | Modal::Question { .. })
-        )
+        self.modal.as_ref().is_some_and(is_prompt)
+    }
+
+    /// The open dialog, if any.
+    pub fn modal(&self) -> Option<&Modal> {
+        self.modal.as_ref()
+    }
+
+    /// The open dialog, to change in place.
+    pub fn modal_mut(&mut self) -> Option<&mut Modal> {
+        self.modal.as_mut()
+    }
+
+    /// Hold prompt `m` after the held prompts, before any dialog queued
+    /// behind them.
+    fn hold_prompt(&mut self, m: Modal) {
+        let at = self
+            .held
+            .iter()
+            .position(|h| !is_prompt(h))
+            .unwrap_or(self.held.len());
+        self.held.insert(at, m);
     }
 
     /// Show prompt `m`, or queue it behind the prompt already open or
@@ -1152,8 +1182,8 @@ impl App {
     /// Claude Code asks several at once: a background subagent beside the
     /// main turn, or parallel calls.
     fn prompt(&mut self, m: Modal) {
-        if self.prompting() || !self.held.is_empty() {
-            self.held.push(m);
+        if self.asking() {
+            self.hold_prompt(m);
             // Held ones may wait with nothing open, when a dialog closed
             // outside a key (a picker whose background read failed): the
             // first shows now, not at the next key.
@@ -1166,7 +1196,7 @@ impl App {
             Some(Modal::Picker(_) | Modal::Help(_) | Modal::DiffHelp(_))
                 if matches!(m, Modal::Question { .. }) =>
             {
-                self.held.push(m)
+                self.hold_prompt(m)
             }
             _ => {
                 self.modal = Some(m);
@@ -1184,6 +1214,44 @@ impl App {
             }
         }
         self.modal = Some(m);
+    }
+
+    /// Open dialog `m`, a person's doing (a command, a key, a choice):
+    /// over whatever is open, an open prompt kept to show again once `m`
+    /// closes (#204). Prompts go through [`App::prompt`] instead.
+    pub fn open(&mut self, m: Modal) {
+        debug_assert!(!is_prompt(&m), "a prompt opens through prompt()");
+        self.cover(m);
+    }
+
+    /// Open dialog `m` that a background load finished: at once when no
+    /// prompt is open or held, or else queued behind them, to show once
+    /// they are answered (#204). Covering a prompt someone reads would
+    /// take the key meant for it (an Enter picks in a picker).
+    pub fn open_after_prompts(&mut self, m: Modal) {
+        debug_assert!(!is_prompt(&m), "a prompt opens through prompt()");
+        if self.asking() {
+            self.held.push(m);
+        } else {
+            self.modal = Some(m);
+        }
+    }
+
+    /// Close the open dialog, unless it is a prompt: a prompt is answered,
+    /// refused or withdrawn, never just closed (#204). Whatever is held
+    /// shows next.
+    pub fn close_dialog(&mut self) {
+        if !self.prompting() {
+            self.modal = None;
+        }
+        self.unhold();
+    }
+
+    /// Tests only: put `m` in the dialog slot as it is, to set up a
+    /// screen. Code opens dialogs with [`App::open`] and the like.
+    #[cfg(test)]
+    pub fn set_modal(&mut self, m: Option<Modal>) {
+        self.modal = m;
     }
 
     fn guard(&mut self) {
@@ -1895,7 +1963,7 @@ impl App {
     /// Whether a prompt is open, or one is held behind a dialog or
     /// another prompt.
     pub fn asking(&self) -> bool {
-        self.prompting() || !self.held.is_empty()
+        self.prompting() || self.held.iter().any(is_prompt)
     }
 
     /// Whether a permission request waits behind the open dialog.
@@ -1916,10 +1984,16 @@ impl App {
     /// Cancel an open prompt and every held one, as the turn stops (the
     /// session sees a rejection or dismissal).
     pub fn cancel_modal(&mut self) {
-        for m in std::mem::take(&mut self.held) {
+        let (prompts, dialogs): (Vec<Modal>, Vec<Modal>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(is_prompt);
+        self.held = dialogs;
+        for m in prompts {
             refuse(m);
         }
         self.cancel_open();
+        // A dialog queued behind them shows now (#204).
+        self.unhold();
     }
 
     /// Cancel the open dialog only: a prompt in it is refused or
@@ -2154,7 +2228,7 @@ impl App {
             });
         }
         self.popup = None;
-        self.modal = Some(Modal::Picker(Picker::new(Pick::Command, "Commands", items)));
+        self.cover(Modal::Picker(Picker::new(Pick::Command, "Commands", items)));
     }
 
     /// Run what the palette chose.
@@ -3085,7 +3159,7 @@ impl App {
             return;
         }
         if self.modal.is_none() || matches!(self.modal, Some(Modal::Panel(_))) {
-            self.modal = Some(Modal::Panel(super::panel::Panel {
+            self.cover(Modal::Panel(super::panel::Panel {
                 tab: tab.unwrap_or_default(),
                 active: !self.panel_inactive,
                 ..Default::default()
@@ -3211,7 +3285,7 @@ impl App {
                     let back = Some(p.clone());
                     let mut v = ShellView::new(&shell, back);
                     v.refresh();
-                    self.modal = Some(Modal::ShellOutput(Box::new(v)));
+                    self.cover(Modal::ShellOutput(Box::new(v)));
                     return None;
                 }
                 if hit("composer.shell.kill") {
@@ -3522,7 +3596,10 @@ impl App {
                     }
                     (_, KeyCode::Esc, _) => {
                         let back = v.back.take();
-                        self.modal = back.map(Modal::Panel);
+                        self.modal = None;
+                        if let Some(b) = back {
+                            self.cover(Modal::Panel(b));
+                        }
                     }
                     _ => {}
                 }
@@ -3740,7 +3817,7 @@ impl App {
                 let mut p = Picker::new(Pick::DiffBase, "Base branch", vec![]);
                 p.empty = Some("Loading branches…".into());
                 p.footer = Some("Remembered until the TUI exits".into());
-                self.modal = Some(Modal::Picker(p));
+                self.cover(Modal::Picker(p));
             }
             Pick::DiffSource => {
                 if let Some(s) = super::diff_source::Source::parse(id) {
@@ -4764,6 +4841,10 @@ fn replay_ends(messages: &[telchar_ai::Message]) -> (Vec<Entry>, Vec<usize>) {
 #[cfg(test)]
 #[path = "app_prompt_tests.rs"]
 mod prompt_tests;
+
+#[cfg(test)]
+#[path = "app_cover_tests.rs"]
+mod cover_tests;
 
 #[cfg(test)]
 mod replay_tests {

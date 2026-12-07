@@ -184,7 +184,7 @@ impl Runner {
                 if items.is_empty() {
                     self.app.notice(artifacts::listing(&items));
                 } else {
-                    self.app.modal = Some(Modal::Picker(picker(&items)));
+                    self.app.open(Modal::Picker(picker(&items)));
                 }
             }
             "list" => {
@@ -222,7 +222,7 @@ impl Runner {
             return;
         }
         let openable = artifacts::offers_browser(&rec);
-        self.app.modal = Some(Modal::Artifact(Box::new(ArtifactView::new(
+        self.app.open(Modal::Artifact(Box::new(ArtifactView::new(
             rec, &bytes, cut, openable,
         ))));
     }
@@ -340,7 +340,7 @@ impl Runner {
                     dest: p,
                     root,
                 });
-                self.app.modal = Some(Modal::Picker(picker));
+                self.app.open(Modal::Picker(picker));
             }
             Err(SaveError::Exists(p)) => self
                 .app
