@@ -519,9 +519,10 @@ them, such as its MCP servers).
   it; and a headless agent's ask, which its sender's prompt closes for.
   Nothing is sent back to Claude Code for it, and an answer that comes
   later goes nowhere. A prompt Claude Code asked closes the same way when
-  Claude Code exits while it waits. The one exception is `telchar run`'s
-  terminal prompt, which can't be taken back: it stays until you answer,
-  and that answer goes nowhere
+  Claude Code exits while it waits. `telchar run`'s terminal prompt
+  closes too, with the same notice; what you typed for it is held, not
+  sent (see [Answering a request](#answering-a-request)), so it
+  can't answer the next prompt or reach your shell
   ([#223](https://github.com/reka18/telchar-code/issues/223)).
 - **What *always* saves** ([D108](decisions/d108.md)) is shown in the
   prompt, every rule with where it applies, first: `in every folder: allow
@@ -656,6 +657,18 @@ characters are). `--auto` approves every request that no rule denies, and
 `serve --auto` does the same for the local server, except a model's
 `telchar headless sign`, which only a person approves (see
 [below](#telchar-headless-sign-always-asks)).
+
+**`telchar run` holds what you type ahead.** Like Claude Code's queued
+input, text you type while the model works never answers a prompt. When a
+prompt shows, whatever you typed before it (a whole line or part of one)
+is taken out of the terminal's input and held; the prompt takes only what
+you type after it shows. Text typed into a prompt that is then withdrawn
+is held the same way. `telchar run` has no next turn to send it in, so
+once the turn ends it prints a note quoting what wasn't sent, escaped and
+on one line, cut at 200 characters: `Not sent, typed while Telchar
+worked: "…"`. Run in the background (`&`), `telchar run` leaves the
+terminal's input alone
+([#223](https://github.com/reka18/telchar-code/issues/223)).
 
 "Always" saves rules for the project, so later sessions of it are not
 asked again either (see [saved approvals](#saved-approvals)):
