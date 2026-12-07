@@ -1,0 +1,1 @@
+- **Signing in the sandbox no longer fails now and then with "Text file busy" on Linux.** The wrapper that runs gpg without locks is written by a short-lived child process, so no other process can still have it open for writing when git runs it ([#233](https://github.com/reka18/telchar-code/issues/233)).

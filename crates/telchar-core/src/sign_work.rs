@@ -2239,17 +2239,14 @@ impl LockFree {
             .with_context(|| format!("couldn't make {}", dir.display()))?;
         let wrapper = dir.join("gpg");
         let program = p.program().to_string_lossy().into_owned();
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o700);
-        let mut f = o.open(&wrapper)?;
-        writeln!(
-            f,
-            "#!/bin/sh\nexec {} --lock-never \"$@\"",
-            sh_quote(&program)
+        // Written by a child process, so git can run it at once (#233).
+        crate::paths::create_private_script(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nexec {} --lock-never \"$@\"\n",
+                sh_quote(&program)
+            ),
         )?;
-        drop(f);
         let mut profile = p.clone();
         profile.program = Some(wrapper);
         Ok(LockFree {

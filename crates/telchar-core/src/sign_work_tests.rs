@@ -1817,18 +1817,21 @@ fn the_lock_free_wrapper_adds_lock_never_and_passes_everything_on() {
     let lf = LockFree::new(&p, true).unwrap();
     let wrapper = lf.profile().program.clone().unwrap();
     assert_ne!(wrapper, fake);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&wrapper).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "owner-only");
+    }
     assert_eq!(
         (lf.profile().name.as_str(), lf.profile().key.as_str()),
         (p.name.as_str(), p.key.as_str())
     );
-    // LockFree wrote it in this process, so a concurrent fork may still
-    // hold it open for writing for a moment (#220).
-    let o = telchar_test_support::retry_busy(|| {
-        Command::new(&wrapper)
-            .args(["--status-fd=2", "-bsau", "KEY", "it's"])
-            .output()
-    })
-    .unwrap();
+    // Runnable at once: no retry here, as git makes none (#233).
+    let o = Command::new(&wrapper)
+        .args(["--status-fd=2", "-bsau", "KEY", "it's"])
+        .output()
+        .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
         "--lock-never|--status-fd=2|-bsau|KEY|it's|"
@@ -1863,10 +1866,6 @@ fn in_a_gpg_home_it_cannot_write_it_signs_without_locks() {
     let p = profile(&k);
     let locked = key_fingerprints(&git, &p);
     let lf = LockFree::new(&p, true).unwrap();
-    // Wait until the wrapper LockFree just wrote can run (#220): once one
-    // run gets past the busy check, every later one does.
-    let wrapper = lf.profile().program.clone().unwrap();
-    telchar_test_support::retry_busy(|| Command::new(&wrapper).arg("--version").output()).unwrap();
     assert_eq!(key_fingerprints(&git, lf.profile()).unwrap()[0], k.main);
     let mut req = f.request(p.clone());
     req.mode = Mode::Keep;
