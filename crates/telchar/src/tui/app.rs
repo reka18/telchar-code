@@ -348,11 +348,15 @@ pub enum Modal {
         /// First row of the request text shown when it is too long to fit
         /// (the view clamps it).
         scroll: std::cell::Cell<usize>,
+        /// The asker's id for it, when it may withdraw it (#203).
+        tag: Option<u64>,
     },
     /// A question form (the question tool's, or an MCP server's).
     Question {
         form: Box<super::form::Form>,
         reply: Option<FormReply>,
+        /// The asker's id for it, when it may withdraw it (#203).
+        tag: Option<u64>,
     },
     Picker(Picker),
     /// The subagent and shell panel.
@@ -633,6 +637,9 @@ pub struct App {
     /// another prompt was open, question forms that came while a picker
     /// or the help was open, and a prompt a dialog was opened over.
     pub held: Vec<Modal>,
+    /// The asker's id for the prompt being shown or held now, while its
+    /// tagged event is applied ([`Ev::Tagged`]).
+    tag: Option<u64>,
     /// Paste chips (`[Pasted ~4 lines]`) and what each stands for, sent
     /// in their place while the chip is whole in the prompt.
     pub pasted: Vec<(String, String)>,
@@ -1017,6 +1024,14 @@ fn first_line(s: &str) -> String {
 
 /// Whether prompt `m`'s asker stopped waiting for it (answered elsewhere,
 /// or its turn ended).
+/// The asker's id for prompt `m`, when it has one.
+fn tag_of(m: &Modal) -> Option<u64> {
+    match m {
+        Modal::Permission { tag, .. } | Modal::Question { tag, .. } => *tag,
+        _ => None,
+    }
+}
+
 fn abandoned(m: &Modal) -> bool {
     match m {
         Modal::Permission { reply: Some(r), .. } => r.is_closed(),
@@ -1117,6 +1132,7 @@ impl App {
             relayed,
             fits: std::cell::Cell::new(!relayed),
             scroll: Default::default(),
+            tag: self.tag,
         });
     }
 
@@ -1187,6 +1203,21 @@ impl App {
             } else {
                 format!("📱 Answered on {by}")
             });
+        }
+    }
+
+    /// Prompt `id` was withdrawn by whoever asked (Claude Code cancelled
+    /// its request, #203): it goes, open or held, and only it: another
+    /// closed at the same time (a phone's answer) keeps its own notice.
+    /// Only one on screen says so.
+    pub fn prompt_withdrawn(&mut self, id: u64, by: &str) {
+        let it = |m: &Modal| tag_of(m) == Some(id);
+        self.held.retain(|m| !it(m));
+        if self.modal.as_ref().is_some_and(it) {
+            self.modal = None;
+            self.unhold();
+            self.guard();
+            self.notice(format!("{by} withdrew the prompt: nothing was answered."));
         }
     }
 
@@ -1755,6 +1786,12 @@ impl App {
                 self.permission(req, reply, by, true);
             }
             Ev::PromptClosed { by } => self.prompt_closed(&by),
+            Ev::PromptWithdrawn { id, by } => self.prompt_withdrawn(id, &by),
+            Ev::Tagged(id, ev) => {
+                self.tag = Some(id);
+                self.on_event(*ev);
+                self.tag = None;
+            }
             Ev::Question(prompts, reply) => {
                 let form = super::form::Form::questions(&prompts);
                 self.ask_form(form, FormReply::Questions(prompts.len(), reply));
@@ -1829,6 +1866,7 @@ impl App {
         self.prompt(Modal::Question {
             form: Box::new(form),
             reply: Some(reply),
+            tag: self.tag,
         });
     }
 
@@ -1906,7 +1944,7 @@ impl App {
             Some(Modal::Permission { feedback, .. }) => {
                 feedback.push_str(s.lines().next().unwrap_or(""))
             }
-            Some(Modal::Question { form, reply }) => {
+            Some(Modal::Question { form, reply, .. }) => {
                 if let super::form::Outcome::Reply(a) = form.paste(s) {
                     if let Some(r) = reply.take() {
                         r.send(Some(a));
@@ -3359,7 +3397,7 @@ impl App {
                     self.modal = None;
                 }
             }
-            Modal::Question { form, reply } => {
+            Modal::Question { form, reply, .. } => {
                 use super::form::Outcome;
                 match form.key(&k, &km) {
                     Outcome::Nothing => {}

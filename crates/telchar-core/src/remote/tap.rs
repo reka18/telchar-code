@@ -2614,6 +2614,48 @@ mod tests {
             .starts_with(crate::permission::CLAUDE_CODE_ASKS));
     }
 
+    /// D108, #203: in a turn another session started over the bus, a
+    /// Claude Code prompt reaches the phone carrying the asking session's
+    /// name through the session's own asker (its decline watch included):
+    /// no "always", and every rule line reads "for this session"; the
+    /// answer is at most "for this session".
+    #[test]
+    fn a_relayed_prompt_in_a_bus_started_turn_is_for_this_session_only() {
+        use telchar_ai::claude_agent::relay::{self, Relay};
+        let hub = on();
+        let tap = hub.tap_for("ses_bus", Info::default(), 0);
+        let slot = TapSlot::default();
+        slot.set(tap.clone());
+        let declined = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asker = crate::session::watch(slot.asker(Arc::new(Fixed(Reply::Always))), &declined);
+        let gate = crate::permission::Gate::new(vec![], asker);
+        gate.set_origin(Some("worker".into()));
+        tap.turn_start(&Origin::terminal(), Some("x"));
+        let request = json!({"tool_name": "mcp__plugin_tailbus_tailbus__msg_send",
+            "input": {"to": "peer", "text": "done"}, "tool_use_id": "toolu_bus"});
+        let r = crate::providers::claude_agent::SessionRelay {
+            gate,
+            questioner: None,
+            turn: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            between: false,
+        };
+        assert_eq!(
+            r.permission(&relay::ask_of(&request)),
+            relay::Answer::Session
+        );
+        let evs = tap
+            .mirror()
+            .unwrap()
+            .subscribe(Some((hub.epoch(), 0)))
+            .events;
+        let p = evs.iter().find(|e| e["type"] == "permission").unwrap();
+        assert!(p.get("always").is_none(), "{p}");
+        assert_eq!(
+            p["save"],
+            json!(["for this session: allow mcp__plugin_tailbus_tailbus__msg_send"])
+        );
+    }
+
     /// D109: a background agent's prompt between turns reaches the phone
     /// headed with the agent, still one a phone may answer "always"; one
     /// nobody answers in time is refused as nobody can answer now, which

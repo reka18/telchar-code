@@ -927,6 +927,81 @@ async fn a_prompt_won_by_the_callers_race_closes_everywhere() {
     w.stop().await;
 }
 
+/// #203: a prompt Claude Code withdraws (its relay's race, won by
+/// `withdrawn`) closes on the terminal and the phone, which gets
+/// `prompt_resolved` by `{"kind": "withdrawn", "name": "Claude Code"}`;
+/// the asker gets no answer, and the phone's late answer is 404. A
+/// question goes the same way, dismissed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_claude_code_withdraws_closes_everywhere() {
+    use crate::race::Answerer;
+    let w = W::start(instant()).await;
+    w.stored("ses_a");
+    let tap = w.tap("ses_a").await;
+    let (_p, c) = w.phone(&["ses_a"]).await;
+    let mut e = subscribe(&c, "ses_a").await;
+    let (a, mut terminal) = asker(&tap);
+    tap.turn_start(&Origin::terminal(), Some("x"));
+    let outer: Race<Reply> = Race::new(false);
+    let asking = {
+        let (a, outer) = (a.clone(), outer.clone());
+        std::thread::spawn(move || a.ask_racing(&edit("a.rs"), None, &outer))
+    };
+    let shown = terminal.recv().await.unwrap();
+    let p = until(&mut e, "permission").await;
+    assert!(outer.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+    assert_eq!(asking.join().unwrap(), None);
+    let done = until(&mut e, "prompt_resolved").await;
+    assert_eq!(done["id"], p["id"]);
+    assert_eq!(done["by"]["kind"], "withdrawn");
+    assert_eq!(done["by"]["name"], "Claude Code");
+    assert_eq!(done["reply"], "reject");
+    assert!(shown.is_closed(), "the terminal stopped asking");
+    let r = post(
+        &c,
+        &format!(
+            "/v1/sessions/ses_a/permissions/{}",
+            p["id"].as_str().unwrap()
+        ),
+        json!({"reply": "once"}),
+    )
+    .await;
+    assert_eq!(code(&r), (404, Some("not_found")));
+
+    let slot = TapSlot::default();
+    slot.set(tap.clone());
+    let (tx, mut asked) = mpsc::unbounded_channel();
+    let q = slot.questioner(Some(Arc::new(Asked(tx)))).unwrap();
+    let prompts: Vec<Prompt> =
+        serde_json::from_value(json!([{"question": "Which?", "options": [{"label": "Bun"}]}]))
+            .unwrap();
+    let outer: Race<Answers> = Race::new(false);
+    let asking = {
+        let (q, outer) = (q.clone(), outer.clone());
+        std::thread::spawn(move || q.ask_racing(&prompts, &outer))
+    };
+    let _shown = asked.recv().await.unwrap();
+    let ev = until(&mut e, "question").await;
+    assert!(outer.settle(None, Answerer::withdrawn("Claude Code")));
+    assert_eq!(asking.join().unwrap(), None);
+    let done = until(&mut e, "prompt_resolved").await;
+    assert_eq!(done["id"], ev["id"]);
+    assert_eq!(done["kind"], "question");
+    assert_eq!(done["by"]["kind"], "withdrawn");
+    assert!(done["reply"].is_null());
+    let r = post(
+        &c,
+        &format!(
+            "/v1/sessions/ses_a/questions/{}",
+            ev["id"].as_str().unwrap()
+        ),
+        json!({"answers": [["Bun"]]}),
+    )
+    .await;
+    assert_eq!(code(&r), (404, Some("not_found")));
+    w.stop().await;
+}
+
 /// D62: a remote.db a development build left with `watch` grants opens
 /// with them deleted and audited. The device stays paired but has no
 /// grant there: 404 on every route of the session, never control, and the

@@ -180,10 +180,29 @@ pub enum Ev {
     PromptClosed {
         by: String,
     },
+    /// The asker of prompt `id` (its [`Ev::Tagged`] id), open or held
+    /// here, withdrew it (`by`: who, Claude Code cancelling its request,
+    /// #203).
+    PromptWithdrawn {
+        id: u64,
+        by: String,
+    },
+    /// A prompt event, with the id its asker may withdraw it by.
+    Tagged(u64, Box<Ev>),
     /// This UI's place on the bus changed.
     BusStatus(telchar_core::bus::Joined),
     /// A `/context-import` read finished.
     Context(Box<super::context_host::Loaded>),
+}
+
+impl Ev {
+    /// The event a [`Ev::Tagged`] one carries; any other is itself.
+    pub fn untagged(&self) -> &Ev {
+        match self {
+            Ev::Tagged(_, ev) => ev.untagged(),
+            ev => ev,
+        }
+    }
 }
 
 pub struct ChanSink {
@@ -329,6 +348,8 @@ pub fn turn_sink(
 pub struct ChanPrompter {
     tx: UnboundedSender<Ev>,
     stopping: AtomicBool,
+    /// The next prompt's id (see [`Ev::Tagged`]).
+    next: std::sync::atomic::AtomicU64,
 }
 
 /// How often a waiting prompt checks whether its turn is being stopped.
@@ -339,6 +360,7 @@ impl ChanPrompter {
         ChanPrompter {
             tx,
             stopping: AtomicBool::new(false),
+            next: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -373,6 +395,9 @@ impl ChanPrompter {
             match race {
                 Some(r) => {
                     if let Some((_, by)) = r.wait(POLL) {
+                        if by.is_withdrawn() {
+                            return Waited::Withdrawn(by.name);
+                        }
                         return Waited::Elsewhere(if by.kind == "timeout" {
                             String::new()
                         } else {
@@ -390,6 +415,17 @@ impl ChanPrompter {
     fn closed(&self, by: String) {
         let _ = self.tx.send(Ev::PromptClosed { by });
     }
+
+    /// A new prompt id, for an event its asker may withdraw.
+    fn tag(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Prompt `id`'s asker withdrew it: its receiver is gone, so the UI
+    /// closes it, shown or held.
+    fn withdrawn(&self, id: u64, by: String) {
+        let _ = self.tx.send(Ev::PromptWithdrawn { id, by });
+    }
 }
 
 /// How a prompt's wait ended.
@@ -398,6 +434,8 @@ enum Waited<T> {
     Stopped,
     /// Won elsewhere, by this device (empty: nobody, in time).
     Elsewhere(String),
+    /// Withdrawn by whoever asked (named).
+    Withdrawn(String),
 }
 
 /// The event showing `req`, as asked by `by` when given: a Claude Code
@@ -435,8 +473,9 @@ impl Asker for ChanPrompter {
 
     fn ask_racing(&self, req: &Request, by: Option<&str>, race: &Race<Reply>) -> Option<Reply> {
         let (tx, rx) = oneshot::channel();
-        if self.stopping.load(Ordering::SeqCst) || self.tx.send(permission_ev(req, by, tx)).is_err()
-        {
+        let id = self.tag();
+        let ev = Ev::Tagged(id, Box::new(permission_ev(req, by, tx)));
+        if self.stopping.load(Ordering::SeqCst) || self.tx.send(ev).is_err() {
             return Some(Reply::Reject(None));
         }
         match self.wait_racing(rx, Some(race)) {
@@ -444,6 +483,10 @@ impl Asker for ChanPrompter {
             Waited::Stopped => Some(Reply::Reject(None)),
             Waited::Elsewhere(by) => {
                 self.closed(by);
+                None
+            }
+            Waited::Withdrawn(by) => {
+                self.withdrawn(id, by);
                 None
             }
         }
@@ -463,9 +506,9 @@ impl Questioner for ChanPrompter {
 
     fn ask_racing(&self, prompts: &[Prompt], race: &Race<Answers>) -> Option<Answers> {
         let (tx, rx) = oneshot::channel();
-        if self.stopping.load(Ordering::SeqCst)
-            || self.tx.send(Ev::Question(prompts.to_vec(), tx)).is_err()
-        {
+        let id = self.tag();
+        let ev = Ev::Tagged(id, Box::new(Ev::Question(prompts.to_vec(), tx)));
+        if self.stopping.load(Ordering::SeqCst) || self.tx.send(ev).is_err() {
             return Some(None);
         }
         match self.wait_racing(rx, Some(race)) {
@@ -473,6 +516,10 @@ impl Questioner for ChanPrompter {
             Waited::Stopped => Some(None),
             Waited::Elsewhere(by) => {
                 self.closed(by);
+                None
+            }
+            Waited::Withdrawn(by) => {
+                self.withdrawn(id, by);
                 None
             }
         }
@@ -496,6 +543,14 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    /// The next event, its tag taken off.
+    fn recv(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Ev>) -> Option<Ev> {
+        match rx.blocking_recv()? {
+            Ev::Tagged(_, ev) => Some(*ev),
+            ev => Some(ev),
+        }
+    }
+
     fn req() -> Request {
         Request {
             action: "shell".into(),
@@ -516,7 +571,7 @@ mod tests {
         };
         // The prompt reaches the UI; its reply channel stays open (as when
         // it is still queued behind the key that stops the turn).
-        let Some(Ev::Permission(_, reply)) = rx.blocking_recv() else {
+        let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
             panic!("no permission prompt");
         };
         p.set_stopping(true);
@@ -531,7 +586,7 @@ mod tests {
             let p = p.clone();
             std::thread::spawn(move || Asker::ask(&*p, &req()))
         };
-        let Some(Ev::Permission(_, reply)) = rx.blocking_recv() else {
+        let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
             panic!("no permission prompt");
         };
         reply.send(Reply::Once).unwrap();
@@ -549,7 +604,7 @@ mod tests {
             let p = p.clone();
             std::thread::spawn(move || Asker::ask_for(&*p, &req(), "api (headless agent)"))
         };
-        let Some(Ev::PermissionBy(_, by, reply)) = rx.blocking_recv() else {
+        let Some(Ev::PermissionBy(_, by, reply)) = recv(&mut rx) else {
             panic!("no prompt saying who asks");
         };
         assert_eq!(by, "api (headless agent)");
@@ -560,7 +615,7 @@ mod tests {
             let (p, race) = (p.clone(), race.clone());
             std::thread::spawn(move || Asker::ask_racing(&*p, &req(), Some("worker"), &race))
         };
-        let Some(Ev::PermissionBy(_, by, reply)) = rx.blocking_recv() else {
+        let Some(Ev::PermissionBy(_, by, reply)) = recv(&mut rx) else {
             panic!("no prompt saying who asks");
         };
         assert_eq!(by, "worker");
@@ -570,7 +625,7 @@ mod tests {
             let p = p.clone();
             std::thread::spawn(move || Asker::ask(&*p, &req()))
         };
-        let Some(Ev::Permission(_, reply)) = rx.blocking_recv() else {
+        let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
             panic!("a prompt of its own names nobody");
         };
         reply.send(Reply::Once).unwrap();
@@ -589,12 +644,12 @@ mod tests {
             let (p, race) = (p.clone(), race.clone());
             std::thread::spawn(move || Asker::ask_racing(&*p, &req(), None, &race))
         };
-        let Some(Ev::Permission(_, reply)) = rx.blocking_recv() else {
+        let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
             panic!("no permission prompt");
         };
         assert!(race.settle(Reply::Session, Answerer::device("Phone")));
         assert_eq!(asking.join().unwrap(), None);
-        let Some(Ev::PromptClosed { by }) = rx.blocking_recv() else {
+        let Some(Ev::PromptClosed { by }) = recv(&mut rx) else {
             panic!("not closed");
         };
         assert_eq!(by, "Phone");
@@ -605,10 +660,49 @@ mod tests {
             let (p, race) = (p.clone(), race.clone());
             std::thread::spawn(move || Asker::ask_racing(&*p, &req(), None, &race))
         };
-        let Some(Ev::Permission(_, reply)) = rx.blocking_recv() else {
+        let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
             panic!("no permission prompt");
         };
         reply.send(Reply::Once).unwrap();
         assert_eq!(asking.join().unwrap(), Some(Reply::Once));
+    }
+
+    // #203: a prompt Claude Code withdrew stops asking, and the UI is told
+    // it was withdrawn (not answered on a phone), for a question too.
+    #[test]
+    fn a_withdrawn_prompt_stops_asking_and_says_so() {
+        use telchar_core::race::Answerer;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let p = Arc::new(ChanPrompter::new(tx));
+        let race: Race<Reply> = Race::new(false);
+        let asking = {
+            let (p, race) = (p.clone(), race.clone());
+            std::thread::spawn(move || Asker::ask_racing(&*p, &req(), None, &race))
+        };
+        let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
+            panic!("no permission prompt");
+        };
+        assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+        assert_eq!(asking.join().unwrap(), None);
+        let Some(Ev::PromptWithdrawn { by, .. }) = recv(&mut rx) else {
+            panic!("not withdrawn");
+        };
+        assert_eq!(by, "Claude Code");
+        assert!(reply.is_closed());
+        // A late answer goes nowhere.
+        assert!(reply.send(Reply::Once).is_err());
+
+        let race: Race<Answers> = Race::new(false);
+        let asking = {
+            let (p, race) = (p.clone(), race.clone());
+            std::thread::spawn(move || Questioner::ask_racing(&*p, &[], &race))
+        };
+        let Some(Ev::Question(_, reply)) = recv(&mut rx) else {
+            panic!("no question");
+        };
+        assert!(race.settle(None, Answerer::withdrawn("Claude Code")));
+        assert_eq!(asking.join().unwrap(), None);
+        assert!(matches!(recv(&mut rx), Some(Ev::PromptWithdrawn { .. })));
+        assert!(reply.is_closed());
     }
 }

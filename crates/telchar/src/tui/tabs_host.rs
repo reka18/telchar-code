@@ -413,7 +413,7 @@ impl Runner {
             return;
         };
         let failed = matches!(&*ev, Ev::Done { result: Err(_), .. });
-        let asks = match &*ev {
+        let asks = match ev.untagged() {
             Ev::Permission(..) | Ev::PermissionBy(..) | Ev::Relayed(..) => {
                 Some(Attention::Permission)
             }

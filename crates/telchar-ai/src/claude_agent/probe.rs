@@ -84,6 +84,7 @@ impl Handler for NoRequests {
     fn handle(
         &self,
         _request: Value,
+        _cancel: super::relay::Cancel,
     ) -> futures_util::future::BoxFuture<'static, Option<Result<Value, String>>> {
         Box::pin(async { Some(Err("not supported".to_string())) })
     }
