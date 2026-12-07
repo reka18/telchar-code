@@ -8,6 +8,12 @@
 //!   background agents (D109), in any tab. Otherwise it quits at once.
 //!   Going ahead stops the agents, each noted "Stopped: Telchar closed the
 //!   session".
+//! - **Leaving the session for another in the same tab** (tabs off: `/new`,
+//!   picking another session, `/fork`) asks as closing a tab does while
+//!   the session's background commands or agents run (D109, Q3, #219):
+//!   going ahead stops them, each agent noted "Stopped: Telchar closed the
+//!   session"; Stay keeps the session. With tabs on, each opens a tab of
+//!   its own and the session goes on.
 //! - **`/upgrade`** checks for a newer release, then closes the UI, runs
 //!   the upgrade the way this copy was installed (its own replacement from
 //!   a release, `brew upgrade`, or `cargo install`), and starts the new
@@ -17,6 +23,7 @@
 use super::bridge::Ev;
 use super::Runner;
 use crate::upgrade::{Detected, Method};
+use telchar_ai::claude_agent::registry::CLOSED_SESSION;
 use telchar_core::question::{Choice, Prompt};
 
 /// The UI command a reserved word stands for, when `text` is one alone.
@@ -87,6 +94,43 @@ pub(super) fn close_tab_question(turn: usize, commands: usize, agents: usize) ->
         "Close this tab? {}",
         in_tab(turn, commands, agents)?
     ))
+}
+
+/// What leaving the shown session for another in the same tab asks
+/// (D109, Q3, #219), in closing a tab's words: only when its background
+/// commands or agents would stop. (A turn running refuses the change
+/// before it gets here.)
+pub(super) fn leave_session_question(commands: usize, agents: usize) -> Option<String> {
+    if commands + agents == 0 {
+        return None;
+    }
+    Some(format!(
+        "Leave this session? {}",
+        in_tab(0, commands, agents)?
+    ))
+}
+
+/// Where the shown session is left for in the same tab, with tabs off
+/// (#219), held while the terminal asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Away {
+    /// `/new`: a new session, with this draft in its input (the MCP
+    /// view's investigation).
+    New(Option<String>),
+    /// `/sessions` or the session menu: session `id`.
+    Open(String),
+    /// `/fork`: a fork of the session, before message `id` (empty: all of
+    /// it).
+    Fork(String),
+}
+
+/// The answer that goes ahead with leaving for `away`, and what it says.
+pub(super) fn away_choice(away: &Away) -> (&'static str, &'static str) {
+    match away {
+        Away::New(_) => ("New", "Stop them and start a new session"),
+        Away::Open(_) => ("Open", "Stop them and open it"),
+        Away::Fork(_) => ("Fork", "Stop them and fork"),
+    }
 }
 
 /// `a`, `a and b`, `a, b and c`, capitalized.
@@ -219,6 +263,53 @@ impl Runner {
                 let _ = tx.send(Ev::Leave(why));
             }
         });
+    }
+
+    /// Before leaving the shown session for `away` in this tab (tabs off):
+    /// ask while its background commands or agents run, as closing a tab
+    /// does (true: asked, and `away` waits for the answer). With nothing
+    /// running it goes ahead (false).
+    pub(super) fn ask_leave_session(&mut self, away: Away) -> bool {
+        let commands = self.jobs.running_jobs().len();
+        let agents = self.app.agents.len();
+        let Some(question) = leave_session_question(commands, agents) else {
+            return false;
+        };
+        let (go, says) = away_choice(&away);
+        let prompts = super::agents_host::yes_no("Leave session", question, go, says);
+        let from = self.session_id.clone();
+        self.confirm(prompts, go, Ev::LeaveSession { from, away });
+        true
+    }
+
+    /// Leaving session `from` for `away` was agreed: its background agents
+    /// stop, each noted why, and the tab moves on (its background commands
+    /// stop as it does). Asked about another session, or a turn began
+    /// meanwhile (an agent's report, say): nothing stops and nothing
+    /// changes.
+    pub(super) fn leave_session_confirmed(
+        &mut self,
+        from: String,
+        away: Away,
+    ) -> anyhow::Result<()> {
+        if !super::agents_host::still_applies(&from, &self.session_id, self.app.busy) {
+            self.idle_or_say();
+            return Ok(());
+        }
+        telchar_core::claude_agents::note_all(&from, CLOSED_SESSION);
+        tokio::spawn(async move {
+            telchar_core::claude_agents::stop_all(&from, CLOSED_SESSION).await;
+        });
+        self.leave_session_now(away)
+    }
+
+    /// Leave the shown session for `away`, without asking.
+    pub(super) fn leave_session_now(&mut self, away: Away) -> anyhow::Result<()> {
+        match away {
+            Away::New(draft) => self.new_session_now(draft),
+            Away::Open(id) => self.open_session_now(id),
+            Away::Fork(id) => self.fork_now(id),
+        }
     }
 
     /// Leave now: quit, or close for the upgrade.

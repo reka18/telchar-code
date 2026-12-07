@@ -294,8 +294,8 @@ impl Runner {
     }
 
     /// Close and start again in `dir` (continuing `resume`). Every tab's
-    /// Claude Code background agents would stop: it asks first while some
-    /// run (D109, Q6).
+    /// Claude Code background agents and background commands would stop:
+    /// it asks first while any run (D109, Q6; commands since #219).
     pub(super) fn relaunch(&mut self, dir: PathBuf, resume: Option<String>) {
         if !self.any_turn_running()
             && self.ask_restart(super::agents_host::Restart::Relaunch {

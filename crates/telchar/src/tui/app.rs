@@ -1855,6 +1855,7 @@ impl App {
             | Ev::StopAgent { .. }
             | Ev::Restart(_)
             | Ev::CloseTab(_)
+            | Ev::LeaveSession { .. }
             | Ev::Select { .. }
             | Ev::UpgradeChecked(..)
             | Ev::Files(_)

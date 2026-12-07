@@ -137,8 +137,10 @@ switch agent, mode, model or variant, and across undo and redo (they are not
 file changes), and are reported when they finish. In the UI they keep
 running in a [tab](interactive-ui.md#session-tabs) that is not shown, whose
 session wakes up for them as the shown one does. They stop when the session
-ends: when you close its tab in the UI (or, with tabs off, start or switch
-to another session), delete or close it over the server or ACP, when the
+ends: when you close its tab in the UI (or, with tabs off, start, switch
+to or fork into another session: each asks first while commands or
+Claude Code's background agents run, as closing a tab does), when the UI
+starts again in another folder (it asks first too), delete or close it over the server or ACP, when the
 program exits, and when you stop them explicitly (abort on an idle server
 session, or the server's cancel route for one command). A command's output
 file stays, and is named in the result.

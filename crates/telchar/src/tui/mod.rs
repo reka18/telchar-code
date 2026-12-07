@@ -228,6 +228,10 @@ struct Runner {
     new_inherit: bool,
     /// The next `/new` starts here (the open menu chose this folder).
     new_here: bool,
+    /// A draft for the next new session (the MCP view's investigation):
+    /// put in its input once the session is new, never in the one left
+    /// (#219: with tabs off, `/new` may only have asked).
+    new_draft: Option<String>,
     /// The sign-in picker's running login: its number, its task, and
     /// where redirects pasted into the picker go.
     login: Option<(
@@ -953,13 +957,13 @@ impl Runner {
                 self.relaunch(self.launch.clone(), None)
             }
             "new" if self.tabs.on() => self.new_tab(),
+            // Tabs off: the session is left, so its background commands
+            // and agents would stop: asked first (D109, Q3, #219).
             "new" if self.idle_or_say() => {
-                self.forget_approvals();
-                self.end_jobs();
-                let s = self.make(None)?;
-                self.app.set_entries(Vec::new());
-                self.install(s, false);
-                self.app.notice("new session");
+                let draft = self.new_draft.take();
+                if !self.ask_leave_session(leave::Away::New(draft.clone())) {
+                    self.new_session_now(draft)?;
+                }
             }
             "sessions" if self.tabs.on() || self.idle_or_say() => {
                 let db = open_store();
@@ -1558,45 +1562,83 @@ impl Runner {
         Some(primary[((i + dir) % n + n) as usize % primary.len()].clone())
     }
 
+    /// Leave the shown session for a new one in this tab (tabs off),
+    /// without asking: its background commands stop with it. `draft` goes
+    /// in the new session's input.
+    fn new_session_now(&mut self, draft: Option<String>) -> Result<()> {
+        self.forget_approvals();
+        self.end_jobs();
+        let s = self.make(None)?;
+        self.app.set_entries(Vec::new());
+        self.install(s, false);
+        self.app.notice("new session");
+        if let Some(d) = draft {
+            self.app.restore_prompt(&d);
+        }
+        Ok(())
+    }
+
+    /// Open session `id` in this tab (tabs off), without asking: another
+    /// session's background commands stop as this one is left.
+    fn open_session_now(&mut self, id: String) -> Result<()> {
+        if id != self.session_id {
+            self.forget_approvals();
+            self.end_jobs();
+        }
+        let s = self.make(Some(id))?;
+        self.install(s, true);
+        Ok(())
+    }
+
+    /// Fork the shown session before message `id` (empty: all of it), and
+    /// open the fork: in a tab of its own with tabs on, else in this one,
+    /// without asking.
+    fn fork_now(&mut self, id: String) -> Result<()> {
+        let before = id.parse::<i64>().ok();
+        let mut db = open_store().ok_or_else(|| anyhow!("the session store is unavailable"))?;
+        let to = session::new_id();
+        db.fork_at(&self.session_id, &to, before)?;
+        // As in OpenCode, the prompt forked before is back in the input to edit.
+        let text = before.and_then(|b| {
+            let s = self.session.as_ref()?;
+            let prompts = telchar_core::fork::user_prompts(&s.messages, s.seqs());
+            let (_, m) = prompts.into_iter().find(|(seq, _)| *seq == b)?;
+            prompt_text(m)
+        });
+        if self.tabs.on() {
+            // The fork opens in a tab of its own; this one goes on.
+            self.open_session_tab(to)?;
+        } else {
+            self.forget_approvals();
+            self.end_jobs();
+            let s = self.make(Some(to))?;
+            self.install(s, true);
+        }
+        if let Some(t) = text {
+            self.app.restore_prompt(&t);
+        }
+        self.app.notice("forked the session");
+        Ok(())
+    }
+
     fn picked(&mut self, kind: Pick, id: String) -> Result<()> {
         match kind {
             // Not while a turn (a resumed one may start while the picker
             // is open) holds the session and its commands.
             Pick::Session if self.tabs.on() => self.open_session_tab(id)?,
+            // Tabs off: another session leaves this one, so its background
+            // commands and agents would stop: asked first (D109, Q3, #219).
             Pick::Session if self.idle_or_say() => {
-                if id != self.session_id {
-                    self.forget_approvals();
-                    self.end_jobs();
+                if id == self.session_id || !self.ask_leave_session(leave::Away::Open(id.clone())) {
+                    self.open_session_now(id)?;
                 }
-                let s = self.make(Some(id))?;
-                self.install(s, true);
             }
+            // Tabs off, the fork takes this session's place: asked first
+            // while its background commands or agents run (#219).
             Pick::Fork if self.idle_or_say() => {
-                let before = id.parse::<i64>().ok();
-                let mut db =
-                    open_store().ok_or_else(|| anyhow!("the session store is unavailable"))?;
-                let to = session::new_id();
-                db.fork_at(&self.session_id, &to, before)?;
-                // As in OpenCode, the prompt forked before is back in the input to edit.
-                let text = before.and_then(|b| {
-                    let s = self.session.as_ref()?;
-                    let prompts = telchar_core::fork::user_prompts(&s.messages, s.seqs());
-                    let (_, m) = prompts.into_iter().find(|(seq, _)| *seq == b)?;
-                    prompt_text(m)
-                });
-                if self.tabs.on() {
-                    // The fork opens in a tab of its own; this one goes on.
-                    self.open_session_tab(to)?;
-                } else {
-                    self.forget_approvals();
-                    self.end_jobs();
-                    let s = self.make(Some(to))?;
-                    self.install(s, true);
+                if self.tabs.on() || !self.ask_leave_session(leave::Away::Fork(id.clone())) {
+                    self.fork_now(id)?;
                 }
-                if let Some(t) = text {
-                    self.app.restore_prompt(&t);
-                }
-                self.app.notice("forked the session");
             }
             Pick::Agent if self.idle_or_say() => self.set_agent(&id)?,
             Pick::Theme => {
@@ -2474,9 +2516,17 @@ impl Runner {
                         self.login_action(out);
                         Ok(())
                     }
-                    Some(Action::Investigate(prompt)) => self.slash("new", "").map(|()| {
-                        self.app.restore_prompt(&prompt);
-                    }),
+                    // The draft goes to the new session: with tabs off,
+                    // `/new` takes it along (it may ask first, #219);
+                    // otherwise it's put in the input `/new` leaves shown.
+                    Some(Action::Investigate(prompt)) => {
+                        self.new_draft = Some(prompt);
+                        let r = self.slash("new", "");
+                        if let Some(d) = self.new_draft.take() {
+                            self.app.restore_prompt(&d);
+                        }
+                        r
+                    }
                     Some(Action::KillShell(id)) => {
                         self.jobs.cancel(&id);
                         Ok(())
@@ -2555,6 +2605,11 @@ impl Runner {
             } => self.stop_agent(session, id, description),
             Ev::Restart(what) => self.restart_now(*what),
             Ev::CloseTab(session) => self.close_tab_confirmed(&session),
+            Ev::LeaveSession { from, away } => {
+                if let Err(e) = self.leave_session_confirmed(from, away) {
+                    self.app.error(format!("{e:#}"));
+                }
+            }
             Ev::Select { kind, col, row } => {
                 self.app
                     .select_event(kind, col, row, std::time::Instant::now())
@@ -3278,6 +3333,7 @@ async fn run_in(
         launch: launch.to_path_buf(),
         new_inherit: tui.new_inherit,
         new_here: false,
+        new_draft: None,
         login: None,
         login_provider: None,
         login_seq: 0,
