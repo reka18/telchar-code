@@ -477,7 +477,8 @@ impl Run {
         self.arg("--session-id=").or_else(|| self.arg("--resume="))
     }
 
-    fn is_probe(&self) -> bool {
+    /// A login check (no prompt, no session), not a chat.
+    pub fn is_probe(&self) -> bool {
         !self.args.iter().any(|a| a == "--include-partial-messages")
     }
 
