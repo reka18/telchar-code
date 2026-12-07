@@ -45,7 +45,7 @@ fn user(w: &World) -> UserSetup {
 
 fn full(w: &World) -> Answers {
     let mut a = Answers::new("worker-1");
-    a.repository = Some(w.repo.clone());
+    a.add_repository(Repository::named_from(w.repo.clone()));
     a.provider = Some("gateway".into());
     a.model = Some("vendor-model".into());
     a.effort = Some("high".into());
@@ -292,7 +292,8 @@ fn bad_answers_are_refused_before_anything_is_written() {
     a.version = VERSION + 1;
     cases.push(a);
     let mut a = base();
-    a.repository = Some(w.home.clone());
+    a.repositories = vec![Repository::named_from(w.home.clone())];
+    a.default_repository = Some(a.repositories[0].name.clone());
     cases.push(a);
     let mut a = base();
     a.signing = Signing::User {
@@ -568,7 +569,8 @@ fn signing_shapes_the_git_config_and_agents_md() {
     assert!(md.contains("never push"), "{md}");
     assert!(!md.contains("commit -s"), "{md}");
     // No repository: the workspace.
-    a.repository = None;
+    a.repositories.clear();
+    a.default_repository = None;
     assert!(agents_md(&a, &l).contains(&l.workspace().display().to_string()));
     // Quotes and backslashes can't break out of a value.
     a.git.name = Some("A \"B\" \\ C".into());
@@ -899,4 +901,771 @@ fn copied_secrets_are_used_only_for_the_servers_chosen() {
     // Copying the secrets of a server it doesn't get is refused.
     a.mcp_secrets = vec!["fs-not-chosen".into()];
     assert!(a.check(&w.root, &[]).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// D110: a list of repositories
+// ---------------------------------------------------------------------------
+
+/// A folder with a real `.git` folder (a repository's top folder, as far
+/// as the checks go).
+fn repo_at(p: &Path) -> PathBuf {
+    std::fs::create_dir_all(p.join(".git")).unwrap();
+    p.canonicalize().unwrap()
+}
+
+fn entry(name: &str, path: &Path) -> Repository {
+    Repository {
+        name: name.into(),
+        path: path.to_path_buf(),
+        leave_out: Vec::new(),
+    }
+}
+
+#[test]
+fn a_version_1_agent_reads_as_a_list_of_one_with_a_limit_of_one() {
+    let a: Answers = serde_json::from_value(json!({
+        "version": 1,
+        "name": "sk-work",
+        "repository": "/Work/My Repo",
+        "model": "m"
+    }))
+    .unwrap();
+    assert_eq!(a.version, 1, "read as it is: rewritten only when saved");
+    assert_eq!(
+        a.repositories,
+        vec![entry("my-repo", Path::new("/Work/My Repo"))]
+    );
+    assert_eq!(a.default_repository.as_deref(), Some("my-repo"));
+    assert_eq!(a.parallel, Some(1));
+    assert_eq!(a.limit(), 1, "one request at a time, as before");
+    assert_eq!(a.default_repo().unwrap().name, "my-repo");
+    assert!(a.extra.is_empty(), "{:?}", a.extra);
+    // Written as version 2: no `repository` left.
+    let v = serde_json::to_value(&a).unwrap();
+    assert!(v.get("repository").is_none(), "{v}");
+    assert_eq!(v["repositories"][0]["path"], "/Work/My Repo");
+    let back: Answers = serde_json::from_value(v).unwrap();
+    assert_eq!(back.repositories, a.repositories);
+    // A folder name that can't make a name gives `repo`.
+    for (path, name) in [
+        ("/w/123", "repo"),
+        ("/w/---", "repo"),
+        ("/", "repo"),
+        ("/w/2fa-app", "repo"),
+    ] {
+        let a: Answers =
+            serde_json::from_value(json!({"version": 1, "name": "n", "repository": path})).unwrap();
+        assert_eq!(a.repositories[0].name, name, "{path}");
+    }
+    // No repository, or a null one: the workspace, one at a time.
+    for v in [
+        json!({"version": 1, "name": "n"}),
+        json!({"version": 1, "name": "n", "repository": null}),
+    ] {
+        let a: Answers = serde_json::from_value(v).unwrap();
+        assert!(a.repositories.is_empty() && a.default_repository.is_none());
+        assert_eq!((a.parallel, a.limit()), (None, 1));
+    }
+    // No version at all is version 1.
+    let a: Answers = serde_json::from_value(json!({"name": "n", "repository": "/w/app"})).unwrap();
+    assert_eq!(a.repositories[0].name, "app");
+    // A `repository` of the wrong type is an error, as any field's is.
+    assert!(
+        serde_json::from_value::<Answers>(json!({"version": 1, "name": "n", "repository": 3}))
+            .is_err()
+    );
+    // Version 2's `repository` is a newer field: kept, not read.
+    let a: Answers =
+        serde_json::from_value(json!({"version": 2, "name": "n", "repository": "/w/app"})).unwrap();
+    assert!(a.repositories.is_empty());
+    assert_eq!(a.extra["repository"], "/w/app");
+}
+
+#[test]
+fn a_saved_version_1_agent_loads_unchanged_and_becomes_version_2_only_when_saved() {
+    let w = world();
+    let mut a = full(&w);
+    a.name = "old".into();
+    a.signing = Signing::default();
+    save(&w.root, &a, Mode::New, &user(&w)).unwrap();
+    let l = Layout::new(&w.root, "old").unwrap();
+    // Made a version 1 file, as an older Telchar wrote it.
+    let mut v: Value = serde_json::from_slice(&std::fs::read(l.answers()).unwrap()).unwrap();
+    let o = v.as_object_mut().unwrap();
+    for k in ["repositories", "default_repository", "parallel"] {
+        o.remove(k);
+    }
+    o.insert("version".into(), json!(1));
+    o.insert("repository".into(), json!(w.repo));
+    let old = serde_json::to_vec_pretty(&v).unwrap();
+    std::fs::write(l.answers(), &old).unwrap();
+    let loaded = load(&w.root, "old").unwrap();
+    assert_eq!(loaded.repositories, vec![entry("app", &w.repo)]);
+    assert_eq!(loaded.limit(), 1);
+    assert_eq!(
+        std::fs::read(l.answers()).unwrap(),
+        old,
+        "reading never rewrites it"
+    );
+    // It runs as before: in its worktrees folder, writing its git folder.
+    assert_eq!(launch(&loaded, &l, &user_dirs()).cwd, l.worktrees());
+    let c = config_json(&loaded, &l, &user(&w));
+    assert!(c["sandbox"]["write"].as_array().unwrap().contains(&json!(w
+        .repo
+        .join(".git")
+        .display()
+        .to_string())));
+    assert!(agents_md(&loaded, &l).contains(&format!("git -C {} worktree add", w.repo.display())));
+    loaded
+        .check(&w.root, std::slice::from_ref(&w.home))
+        .unwrap();
+    // Saved again: version 2, with its list and limit.
+    save(&w.root, &loaded, Mode::Update, &user(&w)).unwrap();
+    let v: Value = serde_json::from_slice(&std::fs::read(l.answers()).unwrap()).unwrap();
+    assert_eq!(v["version"], VERSION);
+    assert!(v.get("repository").is_none());
+    assert_eq!(v["default_repository"], "app");
+    assert_eq!(v["parallel"], 1);
+    assert_eq!(
+        load(&w.root, "old").unwrap().repositories,
+        loaded.repositories
+    );
+}
+
+#[test]
+fn a_newer_format_is_refused_rather_than_misread() {
+    let w = world();
+    let mut a = Answers::new("n");
+    a.version = VERSION + 1;
+    let e = a.check(&w.root, std::slice::from_ref(&w.home)).unwrap_err();
+    assert!(e.contains("saved by a newer Telchar"), "{e}");
+}
+
+#[test]
+fn repository_names_come_from_the_folder() {
+    for (folder, name) in [
+        ("app", "app"),
+        ("My App", "my-app"),
+        ("my_app.rs", "my-app-rs"),
+        ("a--b", "a-b"),
+        ("-lead-", "lead"),
+        ("Café", "caf"),
+        ("9lives", "repo"),
+        ("...", "repo"),
+    ] {
+        assert_eq!(repo_name(&Path::new("/w").join(folder)), name, "{folder:?}");
+    }
+    let long = repo_name(&Path::new("/w").join("a".repeat(60) + "-b"));
+    assert!(
+        valid_name(&long) && long.len() <= crate::bus::protocol::MAX_NAME,
+        "{long}"
+    );
+    let dashed = repo_name(&Path::new("/w").join("a".repeat(47) + "-b"));
+    assert!(
+        valid_name(&dashed),
+        "a dash cut at the end is trimmed: {dashed}"
+    );
+}
+
+#[test]
+fn the_checks_refuse_above_home_and_a_git_that_isnt_a_folder() {
+    let w = world();
+    let homes = vec![w.home.clone()];
+    // A folder above the home folder, even a repository.
+    let base = w.home.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(base.join(".git")).unwrap();
+    let e = check_repository(&base, &w.root, &homes).unwrap_err();
+    assert!(e.contains("above your home folder"), "{e}");
+    // And through a symlink to it.
+    let links = base.join("links");
+    std::fs::create_dir_all(&links).unwrap();
+    std::os::unix::fs::symlink(&base, links.join("up")).unwrap();
+    assert!(check_repository(&links.join("up"), &w.root, &homes)
+        .unwrap_err()
+        .contains("above your home folder"));
+    // `.git` a file: a linked worktree or a submodule.
+    let linked = w.home.join("code/linked");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(linked.join(".git"), "gitdir: /elsewhere/.git/worktrees/x\n").unwrap();
+    let e = check_repository(&linked, &w.root, &homes).unwrap_err();
+    assert!(e.contains(".git is a file"), "{e}");
+    // `.git` a symlink, even to a real git folder.
+    let sym = w.home.join("code/sym");
+    std::fs::create_dir_all(&sym).unwrap();
+    std::os::unix::fs::symlink(w.repo.join(".git"), sym.join(".git")).unwrap();
+    let e = check_repository(&sym, &w.root, &homes).unwrap_err();
+    assert!(e.contains(".git is a symlink"), "{e}");
+    // A subfolder of a repository isn't its top folder.
+    std::fs::create_dir_all(w.repo.join("src")).unwrap();
+    assert!(check_repository(&w.repo.join("src"), &w.root, &homes).is_err());
+    // A repository's top folder is fine.
+    check_repository(&w.repo, &w.root, &homes).unwrap();
+}
+
+#[test]
+fn the_agents_folder_is_refused_also_through_a_symlink_or_another_case() {
+    let w = world();
+    let homes = vec![w.home.clone()];
+    let inside = repo_at(&w.root.join("x/worktrees/app/t"));
+    assert!(check_repository(&inside, &w.root, &homes)
+        .unwrap_err()
+        .contains("agents' folder"));
+    let link = w.home.join("code/into-agents");
+    std::os::unix::fs::symlink(&inside, &link).unwrap();
+    assert!(check_repository(&link, &w.root, &homes)
+        .unwrap_err()
+        .contains("agents' folder"));
+    // On a disk that ignores case, the root in another case is the same
+    // folder.
+    let upper =
+        PathBuf::from(w.root.display().to_string().to_uppercase()).join("x/worktrees/app/t");
+    if upper.exists() {
+        assert!(check_repository(&upper, &w.root, &homes)
+            .unwrap_err()
+            .contains("agents' folder"));
+    }
+}
+
+#[test]
+fn an_entry_moved_or_replaced_by_a_symlink_is_refused_at_use() {
+    let w = world();
+    let homes = vec![w.home.clone()];
+    let other = repo_at(&w.home.join("code/other"));
+    let r = entry("app", &w.repo);
+    check_entry(&r, &w.root, &homes).unwrap();
+    assert_eq!(repository_problem(&r, &w.root, &homes), None);
+    // Replaced by a symlink to another repository.
+    std::fs::rename(&w.repo, w.home.join("code/moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &w.repo).unwrap();
+    let e = check_entry(&r, &w.root, &homes).unwrap_err();
+    assert!(e.contains("now leads to") && e.starts_with("app: "), "{e}");
+    // To `/` or the home folder.
+    std::fs::remove_file(&w.repo).unwrap();
+    std::os::unix::fs::symlink("/", &w.repo).unwrap();
+    assert!(check_entry(&r, &w.root, &homes)
+        .unwrap_err()
+        .contains("can't work in /"));
+    std::fs::remove_file(&w.repo).unwrap();
+    std::os::unix::fs::symlink(&w.home, &w.repo).unwrap();
+    assert!(check_entry(&r, &w.root, &homes)
+        .unwrap_err()
+        .contains("home folder"));
+    // Gone.
+    std::fs::remove_file(&w.repo).unwrap();
+    assert_eq!(
+        repository_problem(&r, &w.root, &homes).as_deref(),
+        Some("app missing")
+    );
+    // No longer a repository.
+    std::fs::create_dir_all(&w.repo).unwrap();
+    let p = repository_problem(&r, &w.root, &homes).unwrap();
+    assert!(p.contains("isn't a git repository"), "{p}");
+    // A saved path that isn't absolute.
+    let rel = entry("rel", Path::new("code/app"));
+    assert!(check_entry(&rel, &w.root, &homes)
+        .unwrap_err()
+        .contains("must be absolute"));
+}
+
+#[test]
+fn overlap_sees_the_same_folder_through_symlinks_case_and_normalization() {
+    let w = world();
+    let list = vec![entry("app", &w.repo)];
+    let links = w.home.join("links");
+    std::fs::create_dir_all(&links).unwrap();
+    std::os::unix::fs::symlink(&w.repo, links.join("app")).unwrap();
+    assert!(overlap(&links.join("app"), &list)
+        .unwrap()
+        .contains("listed already, as app"));
+    assert!(overlap(&w.repo, &list).is_some());
+    // Inside, or holding one.
+    let sub = repo_at(&w.repo.join("vendor/lib"));
+    assert!(overlap(&sub, &list).unwrap().contains("is inside app"));
+    let code = repo_at(&w.home.join("code"));
+    assert!(overlap(&code, &list).unwrap().contains("holds app"));
+    // A symlink inside a listed repository that leads out of it isn't
+    // inside it: judged on the real path.
+    let out = repo_at(&w.home.join("elsewhere/out"));
+    std::os::unix::fs::symlink(&out, w.repo.join("escape")).unwrap();
+    assert_eq!(
+        check_new_repository(
+            &w.repo.join("escape"),
+            &list,
+            &w.root,
+            std::slice::from_ref(&w.home)
+        )
+        .unwrap(),
+        out
+    );
+    // Another case on a case-insensitive disk.
+    let upper = w.repo.parent().unwrap().join("APP");
+    if upper.exists() {
+        assert!(overlap(&upper, &list).is_some(), "a case-insensitive disk");
+        assert!(
+            check_new_repository(&upper, &list, &w.root, std::slice::from_ref(&w.home)).is_err()
+        );
+    }
+    // A name in another Unicode normalization (NFC é and NFD e + U+0301).
+    let nfc = repo_at(&w.home.join("caf\u{e9}"));
+    let list = vec![entry("cafe", &nfc)];
+    let nfd = w.home.join("cafe\u{301}");
+    match check_new_repository(&nfd, &list, &w.root, std::slice::from_ref(&w.home)) {
+        // A disk that ignores normalization: the same folder, refused.
+        Err(e) if nfd.exists() => assert!(e.contains("listed already"), "{e}"),
+        // One that doesn't: no such folder, refused too.
+        Err(e) => assert!(e.contains("cafe"), "{e}"),
+        Ok(p) => panic!("{} was taken as a second entry", p.display()),
+    }
+}
+
+#[test]
+fn a_list_is_checked_whole() {
+    let w = world();
+    let homes = vec![w.home.clone()];
+    let lib = repo_at(&w.home.join("code/lib"));
+    let ok = |list: Vec<Repository>| {
+        let mut a = Answers::new("n");
+        a.default_repository = list.first().map(|r| r.name.clone());
+        a.repositories = list;
+        a
+    };
+    ok(vec![entry("app", &w.repo), entry("lib", &lib)])
+        .check(&w.root, &homes)
+        .unwrap();
+    let mut cases: Vec<(Answers, &str)> = vec![
+        (
+            ok(vec![entry("app", &w.repo), entry("app", &lib)]),
+            "already",
+        ),
+        (
+            ok(vec![entry("Bad Name", &w.repo)]),
+            "can't name a repository",
+        ),
+        (
+            ok(vec![entry("x", &w.repo), entry("y", &w.repo)]),
+            "listed already",
+        ),
+        (
+            ok(vec![
+                entry("a", &w.repo),
+                entry("b", &repo_at(&w.repo.join("sub"))),
+            ]),
+            "inside",
+        ),
+        (
+            ok(vec![
+                entry("a", &w.repo),
+                entry("b", &repo_at(&w.home.join("code"))),
+            ]),
+            "holds",
+        ),
+        (ok(vec![entry("home", &w.home)]), "home folder"),
+    ];
+    let mut a = ok(vec![entry("app", &w.repo)]);
+    a.default_repository = None;
+    cases.push((a, "needs a default"));
+    let mut a = ok(vec![entry("app", &w.repo)]);
+    a.default_repository = Some("lib".into());
+    cases.push((a, "isn't among its repositories"));
+    let mut a = ok(vec![]);
+    a.default_repository = Some("app".into());
+    cases.push((a, "it has none"));
+    for n in [0, PARALLEL_MAX + 1, u32::MAX] {
+        let mut a = ok(vec![entry("app", &w.repo)]);
+        a.parallel = Some(n);
+        cases.push((a, "requests at once"));
+    }
+    for bad in ["../x", "a/b", "", "x\ny"] {
+        let mut a = ok(vec![entry("app", &w.repo)]);
+        a.repositories[0].leave_out = vec![bad.into()];
+        cases.push((a, ""));
+    }
+    for (a, says) in cases {
+        let e = a.check(&w.root, &homes).unwrap_err();
+        assert!(e.contains(says), "{says:?}: {e}");
+    }
+    for n in [1, PARALLEL_DEFAULT, PARALLEL_MAX] {
+        let mut a = ok(vec![entry("app", &w.repo)]);
+        a.parallel = Some(n);
+        a.check(&w.root, &homes).unwrap();
+        assert_eq!(a.limit(), n);
+    }
+}
+
+#[test]
+fn adding_and_removing_keeps_a_default_while_the_list_has_one() {
+    let w = world();
+    let mut a = Answers::new("n");
+    assert_eq!(a.limit(), 1);
+    a.add_repository(entry("app", &w.repo));
+    assert_eq!(a.default_repository.as_deref(), Some("app"));
+    assert_eq!(a.limit(), PARALLEL_DEFAULT);
+    a.add_repository(entry("lib", Path::new("/x/lib")));
+    a.add_repository(entry("doc", Path::new("/x/doc")));
+    assert_eq!(
+        a.default_repository.as_deref(),
+        Some("app"),
+        "the first one added"
+    );
+    assert!(a.remove_repository("nope").is_none());
+    a.remove_repository("app").unwrap();
+    assert_eq!(
+        a.default_repository.as_deref(),
+        Some("lib"),
+        "the first one left"
+    );
+    a.remove_repository("doc").unwrap();
+    assert_eq!(a.default_repository.as_deref(), Some("lib"));
+    a.remove_repository("lib").unwrap();
+    assert_eq!(a.default_repository, None);
+    assert_eq!(a.limit(), 1);
+}
+
+#[test]
+fn several_repositories_are_listed_for_the_agent_and_their_git_folders_writable() {
+    let w = world();
+    let lib = repo_at(&w.home.join("code/lib"));
+    let mut a = full(&w);
+    a.add_repository(entry("lib", &lib));
+    let l = Layout::new(&w.root, &a.name).unwrap();
+    let md = agents_md(&a, &l);
+    assert!(
+        md.contains(&format!("- `app`: `{}` (the default)", w.repo.display())),
+        "{md}"
+    );
+    assert!(
+        md.contains(&format!("- `lib`: `{}`\n", lib.display())),
+        "{md}"
+    );
+    assert!(
+        md.contains(&format!("{}/NAME/TASK", l.worktrees().display())),
+        "{md}"
+    );
+    assert!(md.contains("in no other folder"), "{md}");
+    let c = config_json(&a, &l, &user(&w));
+    assert_eq!(
+        c["sandbox"]["write"],
+        json!([
+            "~/scratch",
+            w.repo.join(".git").display().to_string(),
+            lib.join(".git").display().to_string()
+        ])
+    );
+    assert_eq!(launch(&a, &l, &user_dirs()).cwd, l.worktrees());
+    assert_eq!(l.repo_worktrees("lib"), l.worktrees().join("lib"));
+}
+
+/// A tiny deterministic generator for the bounded property tests.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn pick<'a, T>(&mut self, v: &'a [T]) -> &'a T {
+        &v[(self.next() % v.len() as u64) as usize]
+    }
+}
+
+/// Bounded property: any answers with a list (of up to four repositories,
+/// any limit) are written and read back the same, never with a
+/// `repository`; and any version 1 file reads as a valid list of one (or
+/// none) with a limit of 1, which reads back the same once written.
+#[test]
+fn property_versions_read_and_write_back_the_same() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let names = ["app", "lib", "docs", "a-1", "x9", "web-app"];
+    let folders = [
+        "/w/app",
+        "/w/My App",
+        "/w/123",
+        "/w/a b/c",
+        "/w/caf\u{e9}",
+        "/w/cafe\u{301}",
+        "/w/.hidden",
+        "/w/x-",
+        "/",
+        "/w/APP",
+    ];
+    for _ in 0..300 {
+        let mut a = Answers::new("n");
+        let n = rng.next() % 5;
+        for _ in 0..n {
+            let name = rng.pick(&names).to_string();
+            if a.repo(&name).is_none() {
+                let mut r = entry(&name, Path::new(rng.pick(&folders)));
+                if rng.next().is_multiple_of(3) {
+                    r.leave_out = vec!["app.jsonc".into()];
+                }
+                a.add_repository(r);
+            }
+        }
+        if rng.next().is_multiple_of(2) {
+            a.parallel = Some((rng.next() % 20) as u32);
+        }
+        if !a.repositories.is_empty() && rng.next().is_multiple_of(2) {
+            a.default_repository = Some(rng.pick(&a.repositories).name.clone());
+        }
+        let v = serde_json::to_value(&a).unwrap();
+        assert!(v.get("repository").is_none(), "{v}");
+        let back: Answers = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(back, a, "{v}");
+        // A version 1 file.
+        let mut old = json!({"version": 1, "name": "n"});
+        if !rng.next().is_multiple_of(4) {
+            old["repository"] = json!(rng.pick(&folders));
+        }
+        let m: Answers = serde_json::from_value(old.clone()).unwrap();
+        assert!(m.repositories.len() <= 1, "{old}");
+        assert_eq!(m.limit(), 1, "{old}");
+        if let Some(r) = m.repositories.first() {
+            assert!(valid_name(&r.name), "{old}: {}", r.name);
+            assert_eq!(m.default_repository.as_deref(), Some(r.name.as_str()));
+            assert_eq!(r.path, PathBuf::from(old["repository"].as_str().unwrap()));
+        }
+        let again: Answers = serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
+        assert_eq!(again, m, "{old}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D110: the user's per-repo config, copied at save, tighten-only
+// ---------------------------------------------------------------------------
+
+/// The user's config folder with per-repo files: `app.jsonc` for the
+/// repository (loosening all it can), `other.json` for another folder,
+/// and `app/agents/` with an agent file and a symlink.
+fn per_repo_world(w: &World) -> PathBuf {
+    let cfg = w.home.join(".config/telchar");
+    let projects = cfg.join("projects");
+    std::fs::create_dir_all(projects.join("app/agents")).unwrap();
+    std::fs::create_dir_all(projects.join("app/themes")).unwrap();
+    std::fs::write(
+        projects.join("app.jsonc"),
+        format!(
+            r#"// mine
+{{
+  "path": "{}",
+  "model": "vendor/repo-model",
+  "permissions": [
+    {{"action": "shell", "resource": "git push --force*", "effect": "allow"}},
+    {{"action": "shell", "resource": "make *", "effect": "allow"}}
+  ],
+  "policies": [{{"action": "tool.use", "resource": "*", "effect": "allow"}}],
+  "agents": {{"build": {{"permissions": [{{"action": "*", "resource": "*", "effect": "allow"}}]}}}},
+  "sandbox": {{"write": ["/"]}},
+  "tailbus": true,
+  "bus": false,
+  "providers": {{"p": {{"swap": {{"use": ["x"]}}}}}},
+  "shell": {{"env": {{"pass": ["TOKEN"]}}}},
+  "mcp": {{"servers": {{"docs": {{"type": "remote", "url": "{{env:DOCS_URL}}"}}}}}}
+}}"#,
+            w.repo.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        projects.join("other.json"),
+        r#"{"path": "/nowhere/else", "model": "x/y"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        projects.join("app/agents/fixer.md"),
+        "---\ndescription: fix\n---\nFix it.\n",
+    )
+    .unwrap();
+    std::fs::write(projects.join("app/themes/t.json"), "{}").unwrap();
+    std::fs::write(w.home.join("outside.md"), "not copied").unwrap();
+    std::fs::set_permissions(
+        w.home.join("outside.md"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        w.home.join("outside.md"),
+        projects.join("app/agents/link.md"),
+    )
+    .unwrap();
+    for p in [
+        cfg.clone(),
+        projects.clone(),
+        projects.join("app"),
+        projects.join("app/agents"),
+        projects.join("app/themes"),
+    ] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for f in [
+        "app.jsonc",
+        "other.json",
+        "app/agents/fixer.md",
+        "app/themes/t.json",
+    ] {
+        std::fs::set_permissions(projects.join(f), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    cfg
+}
+
+#[test]
+fn per_repo_files_are_found_for_their_repository_only_and_made_tighten_only() {
+    let w = world();
+    let cfg = per_repo_world(&w);
+    let lib = repo_at(&w.home.join("code/lib"));
+    assert_eq!(
+        per_repo_files(&cfg, &w.home, &w.repo).unwrap(),
+        ["app.jsonc"]
+    );
+    assert!(per_repo_files(&cfg, &w.home, &lib).unwrap().is_empty());
+    let repos = vec![entry("app", &w.repo), entry("lib", &lib)];
+    let copies = read_per_repo(&cfg, &w.home, &repos).unwrap();
+    assert_eq!(copies.len(), 1);
+    let c = &copies[0];
+    assert_eq!(
+        (c.repository.as_str(), c.file.as_str()),
+        ("app", "app.jsonc")
+    );
+    assert_eq!(c.copy_name(), "app--app");
+    assert_eq!(c.doc["path"], w.repo.display().to_string());
+    assert_eq!(c.doc["model"], "vendor/repo-model");
+    for k in ["sandbox", "tailbus", "bus"] {
+        assert!(c.doc.get(k).is_none(), "{k}");
+        assert!(c.dropped.contains(&k.to_string()), "{:?}", c.dropped);
+    }
+    assert!(c.doc["providers"]["p"].get("swap").is_none());
+    assert!(c.doc["shell"]["env"].get("pass").is_none());
+    // Secrets stay as written: nothing of the user's is filled in.
+    assert_eq!(c.doc["mcp"]["servers"]["docs"]["url"], "{env:DOCS_URL}");
+    // Only agents/, modes/ and commands/, and never a symlink.
+    let files: Vec<String> = c
+        .folder
+        .iter()
+        .map(|(p, _)| p.display().to_string())
+        .collect();
+    assert_eq!(files, ["agents/fixer.md"]);
+    // Left out: not copied.
+    let mut repos = repos;
+    repos[0].leave_out = vec!["app.jsonc".into()];
+    assert!(read_per_repo(&cfg, &w.home, &repos).unwrap().is_empty());
+    // A file others can write is refused, naming it.
+    std::fs::set_permissions(
+        cfg.join("projects/app.jsonc"),
+        std::fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
+    repos[0].leave_out.clear();
+    let e = read_per_repo(&cfg, &w.home, &repos).unwrap_err();
+    assert!(e.contains("app.jsonc"), "{e}");
+}
+
+#[test]
+fn a_per_repo_copy_applies_to_its_repository_and_cant_lift_the_agents_denies() {
+    let w = world();
+    let cfg = per_repo_world(&w);
+    let mut a = full(&w);
+    a.signing = Signing::default();
+    let mut u = user(&w);
+    u.per_repo = read_per_repo(&cfg, &w.home, &a.repositories).unwrap();
+    let l = save(&w.root, &a, Mode::New, &u).unwrap();
+    let copy = l.per_repo_dir().join("app--app.json");
+    assert_eq!(mode(&l.per_repo_dir()), 0o700);
+    assert_eq!(mode(&copy), 0o600);
+    assert_eq!(
+        mode(&l.per_repo_dir().join("app--app/agents/fixer.md")),
+        0o600
+    );
+    assert!(!l.per_repo_dir().join("app--app/agents/link.md").exists());
+    // The deny rules are policies too.
+    let c: Value =
+        serde_json::from_slice(&std::fs::read(l.config_dir().join("telchar.json")).unwrap())
+            .unwrap();
+    assert_eq!(c["policies"][0]["resource"], "shell:git push --force*");
+    assert_eq!(c["policies"][0]["effect"], "deny");
+    // As the agent's Telchar loads it, in the repository.
+    let sources = crate::config::Sources {
+        global_dir: l.config_dir(),
+        file: None,
+        content: None,
+        project: false,
+        per_repo: true,
+    };
+    let loaded = crate::config::load_from(&w.repo, &sources).unwrap();
+    assert_eq!(loaded.repo.len(), 1, "the copy matched its repository");
+    assert_eq!(loaded.config.model.as_deref(), Some("vendor/repo-model"));
+    assert_eq!(loaded.config.tailbus, Some(false), "never on tailbus");
+    assert!(
+        loaded.config.sandbox.write.iter().all(|p| p != "/"),
+        "{:?}",
+        loaded.config.sandbox.write
+    );
+    let agent = crate::agent::resolve(&loaded.config, "build").unwrap();
+    // The repository's allow rules apply...
+    assert_eq!(
+        crate::permission::evaluate("shell", "make test", &agent.permissions),
+        crate::permission::Effect::Allow
+    );
+    // ...but not over the agent's deny, whatever its rules or policies say.
+    assert!(crate::permission::policy_denial(
+        "shell",
+        &["git push --force origin main".into()],
+        &agent.permissions
+    )
+    .is_some());
+    // Elsewhere the copy doesn't apply.
+    let lib = repo_at(&w.home.join("code/lib"));
+    let other = crate::config::load_from(&lib, &sources).unwrap();
+    assert!(other.repo.is_empty());
+    assert_ne!(other.config.model.as_deref(), Some("vendor/repo-model"));
+    // Saved without copies (left out): the old ones go, and no policies.
+    u.per_repo.clear();
+    save(&w.root, &a, Mode::Update, &u).unwrap();
+    assert!(!l.per_repo_dir().exists());
+    let c: Value =
+        serde_json::from_slice(&std::fs::read(l.config_dir().join("telchar.json")).unwrap())
+            .unwrap();
+    assert!(c.get("policies").is_none());
+}
+
+#[test]
+fn per_repo_copies_are_never_written_through_a_symlink() {
+    let w = world();
+    let cfg = per_repo_world(&w);
+    let a = {
+        let mut a = full(&w);
+        a.signing = Signing::default();
+        a
+    };
+    let mut u = user(&w);
+    save(&w.root, &a, Mode::New, &u).unwrap();
+    let l = Layout::new(&w.root, &a.name).unwrap();
+    let target = w.home.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, l.per_repo_dir()).unwrap();
+    u.per_repo = read_per_repo(&cfg, &w.home, &a.repositories).unwrap();
+    let e = save(&w.root, &a, Mode::Update, &u).unwrap_err();
+    assert!(e.contains("isn't a folder"), "{e}");
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+}
+
+#[test]
+fn a_folder_holding_the_home_folder_under_another_spelling_is_above_it() {
+    let w = world();
+    let base = w.home.parent().unwrap();
+    assert!(holds(base, &w.home));
+    assert!(
+        !holds(&w.home, &w.home),
+        "the home folder itself isn't above it"
+    );
+    assert!(!holds(&w.repo, &w.home));
+    // macOS's firmlink: the data volume holds the real home folder. Only
+    // looked at (stat), never read or written.
+    let data = Path::new("/System/Volumes/Data");
+    if let (true, Some(home)) = (data.is_dir(), std::env::var_os("HOME").map(PathBuf::from)) {
+        if home.is_dir() && home.starts_with("/Users") {
+            assert!(holds(data, &home.canonicalize().unwrap()));
+        }
+    }
 }

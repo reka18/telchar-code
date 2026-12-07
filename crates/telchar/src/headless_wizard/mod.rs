@@ -105,8 +105,8 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
         root: real.root.clone(),
         places: places.clone(),
         runner: &runner,
-        home: real.home.clone(),
         user_dirs: real.user_dirs.clone(),
+        homes: real.user.homes.clone(),
     };
     let mut d = dash::Dash::new(&sys);
     let mut term = ratatui::init();
@@ -154,6 +154,14 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                                         Box::new(wizard::Wizard::new(&real, Some(&name), Some(a))),
                                         true,
                                     )
+                                }
+                                Err(e) => d.note = e,
+                            },
+                            dash::Action::Repos(name) => match agents::load(&real.root, &name) {
+                                Ok(a) => {
+                                    let mut w = wizard::Wizard::new(&real, Some(&name), Some(a));
+                                    w.open_repositories(&real);
+                                    screen = Screen::Wizard(Box::new(w), true)
                                 }
                                 Err(e) => d.note = e,
                             },
@@ -567,6 +575,14 @@ impl Backend for Real {
         telchar_core::auth::entry_in(&telchar_core::home::auth_file(&l.home()), provider).is_some()
     }
 
+    fn worktrees(&self, agent: &str, repo: &Path) -> Vec<wizard::WorktreeRow> {
+        worktree_rows(&self.root, agent, repo)
+    }
+
+    fn repo_config(&self, repo: &Path) -> Result<Vec<String>, String> {
+        agents::per_repo_files(&self.config_dir, &self.home, repo)
+    }
+
     fn secrets_ok(&self, server: &str) -> Result<(), String> {
         secrets_ok(
             &self.user,
@@ -576,6 +592,25 @@ impl Backend for Real {
             &self.config_dir,
         )
     }
+}
+
+/// Agent `agent`'s worktrees (under its `worktrees/`, any depth, so a
+/// version 1 agent's too) of repository `repo`.
+pub(crate) fn worktree_rows(root: &Path, agent: &str, repo: &Path) -> Vec<wizard::WorktreeRow> {
+    let Ok(layout) = agents::Layout::new(root, agent) else {
+        return Vec::new();
+    };
+    let git = save::git();
+    telchar_core::sign_work::worktrees(&git, repo, &layout.worktrees())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| wizard::WorktreeRow {
+            clean: !w.missing && w.dirty.is_empty() && w.leftovers.is_empty(),
+            unsigned: !w.missing && telchar_core::sign_work::tip_unsigned(&git, &w.path),
+            branch: w.branch,
+            path: w.path,
+        })
+        .collect()
 }
 
 fn cli_env() -> telchar_core::providers::Env {

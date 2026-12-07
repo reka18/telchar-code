@@ -253,6 +253,10 @@ repository, the folder of its worktrees and the signing profile, and
 (`"signing": {"by": "agent", ...}`) is refused: there's nothing to
 re-sign. `--repo PATH` and `--worktrees DIR` override the agent's; with
 both, `NAME` may be left out (`--branch BRANCH` then names the branch).
+An agent with several repositories ([D110](decisions/d110.md)) is signed
+one repository at a time: give `--repo PATH`, or it's refused, naming
+them. Its worktrees are found anywhere under its `worktrees/` folder, so
+both `worktrees/REPO/TASK` and an older agent's `worktrees/TASK`.
 Run it yourself in a terminal, or let
 your foreground agent run it: you then approve the plan in its permission
 prompt ([below](#when-a-model-runs-it)).

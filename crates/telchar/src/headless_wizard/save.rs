@@ -1,8 +1,11 @@
 //! What the wizard's last screen does (D101): with the answers settled,
 //! give the agent its key (checked by a signed test commit before
 //! anything of the agent's is written), save its answers and generated
-//! files ([`agents::save`]), its sign-in and the MCP secrets the user
-//! chose to copy, then install and start its login service.
+//! files ([`agents::save`]) with the copies of the user's per-repo config
+//! for its repositories (D110), its sign-in and the MCP secrets the user
+//! chose to copy, remove the clean worktrees of a repository taken off
+//! its list when the user said so, then install and start its login
+//! service.
 //!
 //! Everything it touches comes through [`Ctx`]: the agents' folder, the
 //! service folder and the service manager's [`Runner`], so tests run it in
@@ -65,6 +68,9 @@ pub struct Plan {
     pub answers: Answers,
     pub cred: Cred,
     pub sign: SignPlan,
+    /// Worktrees to remove, with their repositories: the clean ones of a
+    /// repository taken off the list (D110). Their branches stay.
+    pub prune: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Where and how saving works.
@@ -388,6 +394,20 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
         ));
     }
     let secrets = mcp_secrets(ctx, &a)?;
+    // The user's per-repo config for its repositories, read (and made
+    // tighten-only) before anything is written.
+    let mut user = ctx.user.clone();
+    user.per_repo = agents::read_per_repo(&ctx.user_config_dir, &ctx.user_home, &a.repositories)?;
+    for c in &user.per_repo {
+        if !c.dropped.is_empty() {
+            notes.push(format!(
+                "Your per-repo file {} is copied for {} without {}: an agent's repository config can only tighten.",
+                c.file,
+                c.repository,
+                c.dropped.join(", ")
+            ));
+        }
+    }
     if let Some(parent) = ctx.root.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
@@ -404,7 +424,7 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
         _ => {}
     }
     (ctx.say)(&format!("Saving {}…", a.name));
-    let saved = agents::save(&ctx.root, &a, plan.mode, &ctx.user);
+    let saved = agents::save(&ctx.root, &a, plan.mode, &user);
     let layout = match saved {
         Ok(l) => l,
         Err(e) => {
@@ -498,6 +518,27 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
         telchar_core::paths::write_private(&p, value.as_bytes())
             .map_err(|e| format!("{}: {e}", p.display()))?;
     }
+    // The clean worktrees of a repository taken off its list; git refuses
+    // one with changes, and no branch is deleted.
+    let git = git();
+    for (repo, wt) in &plan.prune {
+        let inside = wt
+            .canonicalize()
+            .ok()
+            .zip(layout.worktrees().canonicalize().ok())
+            .is_some_and(|(w, root)| w.starts_with(&root) && w != root);
+        if !inside {
+            notes.push(format!(
+                "Left {} alone: it isn't under the agent's worktrees folder.",
+                wt.display()
+            ));
+            continue;
+        }
+        match telchar_core::sign_work::remove_worktree(&git, repo, wt) {
+            Ok(()) => notes.push(format!("Removed the worktree {}.", wt.display())),
+            Err(e) => notes.push(format!("Kept the worktree {}: {e:#}", wt.display())),
+        }
+    }
     // Its login service, (re)started with the new answers.
     (ctx.say)("Installing and starting its login service…");
     let spec = agent_service::Spec::for_agent(&a, &layout, ctx.user_dirs.clone())?;
@@ -511,6 +552,20 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
         service,
         notes,
     })
+}
+
+/// Git for the wizard's worktree commands (in tests, with the user's git
+/// config kept out).
+pub(crate) fn git() -> telchar_core::sign_work::Git {
+    #[cfg(test)]
+    {
+        telchar_core::sign_work::Git::with_env(vec![
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ])
+    }
+    #[cfg(not(test))]
+    telchar_core::sign_work::Git::new()
 }
 
 /// A login that says nothing and asks nothing (no terminal).

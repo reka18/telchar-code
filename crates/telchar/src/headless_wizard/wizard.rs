@@ -5,7 +5,8 @@
 //! written before that: every screen only changes the wizard's draft.
 //!
 //! Eight steps, one screen each (the provider step has a screen for each
-//! of its questions): name, folder, repository, provider (its URL, how it
+//! of its questions): name, folder, repositories (D110: a list, its
+//! default and how many requests run at once), provider (its URL, how it
 //! signs in, the credential, the model and the effort), agent and mode,
 //! what it may do without asking, identity and signing, and the review.
 //! Esc goes back a screen; Enter checks the screen's answers and goes on.
@@ -21,7 +22,7 @@ use ratatui::Frame;
 use std::path::{Path, PathBuf};
 use telchar_core::agent_service::Places;
 use telchar_core::agents::{
-    self, Answers, Asks, ClaudeTools, Deny, Layout, Mode, Profile, Signing,
+    self, Answers, Asks, ClaudeTools, Deny, Layout, Mode, Profile, Repository, Signing,
 };
 use telchar_core::providers::signin::Kind;
 
@@ -53,6 +54,18 @@ pub struct ModelRow {
     /// Its id at the provider.
     pub id: String,
     pub detail: String,
+}
+
+/// A worktree of a repository under the agent's folder, as the wizard
+/// lists it when the repository is taken off the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeRow {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    /// No changes and no leftover files: `git worktree remove` takes it.
+    pub clean: bool,
+    /// Its commit isn't signed: work the user hasn't signed yet.
+    pub unsigned: bool,
 }
 
 /// What the wizard asks of the system.
@@ -102,6 +115,30 @@ pub trait Backend {
     /// Whether every secret the user's MCP server `server` reads can be
     /// copied now (its variables set, its files readable).
     fn secrets_ok(&self, server: &str) -> Result<(), String>;
+    /// Agent `agent`'s worktrees of repository `repo`.
+    fn worktrees(&self, agent: &str, repo: &Path) -> Vec<WorktreeRow>;
+    /// The user's per-repo config files that match repository `repo`, by
+    /// file name.
+    fn repo_config(&self, repo: &Path) -> Result<Vec<String>, String>;
+}
+
+/// What the keys on the repositories screen go to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoMode {
+    /// The list: `a`, `d`, `*`, `p`, Enter.
+    List,
+    /// Typing a repository's path to add.
+    Path,
+    /// Naming the repository at this real path.
+    Name(PathBuf),
+    /// Typing how many requests run at once.
+    Parallel,
+    /// Removing this repository, which has these worktrees: keep them,
+    /// remove the clean ones, or don't remove it.
+    Remove {
+        name: String,
+        worktrees: Vec<WorktreeRow>,
+    },
 }
 
 /// A screen.
@@ -331,6 +368,16 @@ pub struct Wizard {
     pub steps: String,
     pub sandbox: String,
     pub outcome: Option<Outcome>,
+    pub repo_mode: RepoMode,
+    /// Opened from the dashboard's `r`: the repositories screen goes
+    /// straight to the review.
+    pub to_review: bool,
+    /// Worktrees removed when saving, with their repositories: the clean
+    /// ones of a repository taken off the list.
+    pub prune: Vec<(PathBuf, PathBuf)>,
+    /// The review's per-repo config files: repository, file name, and
+    /// whether it's copied.
+    pub repo_files: Vec<(String, String, bool)>,
 }
 
 fn key_is(k: &KeyEvent, code: KeyCode) -> bool {
@@ -477,6 +524,10 @@ impl Wizard {
             steps,
             sandbox,
             outcome: None,
+            repo_mode: RepoMode::List,
+            to_review: false,
+            prune: Vec::new(),
+            repo_files: Vec::new(),
             a,
         };
         if w.a.path.is_none() {
@@ -484,6 +535,14 @@ impl Wizard {
         }
         w.enter(b, Screen::Name);
         w
+    }
+
+    /// Open on the repositories screen, then straight to the review (the
+    /// dashboard's `r`); Esc there leaves.
+    pub fn open_repositories(&mut self, b: &dyn Backend) {
+        self.to_review = true;
+        self.history.clear();
+        self.enter(b, Screen::Repository);
     }
 
     fn provider(&self) -> Option<&ProviderRow> {
@@ -538,13 +597,10 @@ impl Wizard {
         match s {
             Screen::Name => self.input = self.a.name.clone(),
             Screen::Repository => {
-                self.input = self
-                    .a
-                    .repository
-                    .as_ref()
-                    .map(|r| shown(r, &b.home()))
-                    .unwrap_or_default()
+                self.repo_mode = RepoMode::List;
+                self.input.clear();
             }
+            Screen::Review => self.repo_files = self.find_repo_files(b),
             Screen::BaseUrl => {
                 self.input = self.a.base_url.clone().unwrap_or_else(|| b.bifrost_url())
             }
@@ -682,10 +738,18 @@ impl Wizard {
             };
         }
         if key_is(&k, KeyCode::Esc) {
+            if self.screen == Screen::Repository && self.repo_mode != RepoMode::List {
+                self.repo_mode = RepoMode::List;
+                self.input.clear();
+                self.offered.clear();
+                self.note.clear();
+                return Action::None;
+            }
             return self.back(b);
         }
         match self.screen {
-            Screen::Name | Screen::Repository | Screen::BaseUrl => self.text_key(k, b),
+            Screen::Name | Screen::BaseUrl => self.text_key(k, b),
+            Screen::Repository => self.repo_key(k, b),
             Screen::Folder => {
                 if key_is(&k, KeyCode::Enter) {
                     self.go(b, Screen::Repository);
@@ -699,14 +763,23 @@ impl Wizard {
                 self.form_key(k, b)
             }
             Screen::Review => {
-                if key_is(&k, KeyCode::Enter) {
-                    return match self.plan(b) {
-                        Ok(p) => Action::Save(Box::new(p)),
-                        Err(e) => {
-                            self.note = e;
-                            Action::None
-                        }
-                    };
+                match k.code {
+                    KeyCode::Enter => {
+                        return match self.plan(b) {
+                            Ok(p) => Action::Save(Box::new(p)),
+                            Err(e) => {
+                                self.note = e;
+                                Action::None
+                            }
+                        };
+                    }
+                    // The per-repo config files: one can be left out.
+                    KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
+                    KeyCode::Down => {
+                        self.cursor = (self.cursor + 1).min(self.repo_files.len().saturating_sub(1))
+                    }
+                    KeyCode::Char(' ') => self.toggle_repo_file(),
+                    _ => {}
                 }
                 Action::None
             }
@@ -719,7 +792,9 @@ impl Wizard {
             KeyCode::Enter => {
                 self.commit_text(b);
             }
-            KeyCode::Tab if self.screen == Screen::Repository => {
+            KeyCode::Tab
+                if self.screen == Screen::Repository && self.repo_mode == RepoMode::Path =>
+            {
                 let found = b.complete(&self.input);
                 match found.as_slice() {
                     [] => self.offered.clear(),
@@ -750,6 +825,7 @@ impl Wizard {
 
     fn commit_text(&mut self, b: &dyn Backend) {
         match self.screen {
+            Screen::Repository => self.commit_repo_text(b),
             Screen::Name => {
                 let n = self.input.trim().to_string();
                 if self.mode == Mode::New {
@@ -772,26 +848,6 @@ impl Wizard {
                 }
                 self.go(b, Screen::Folder);
             }
-            Screen::Repository => {
-                let t = self.input.trim();
-                if t.is_empty() {
-                    self.a.repository = None;
-                    self.go(b, Screen::Provider);
-                    return;
-                }
-                let p = expand(t, &b.home());
-                if !p.is_absolute() {
-                    self.note = "give the repository's whole path (or ~/…)".into();
-                    return;
-                }
-                match b.check_repository(&p) {
-                    Ok(real) => {
-                        self.a.repository = Some(real);
-                        self.go(b, Screen::Provider);
-                    }
-                    Err(e) => self.note = e,
-                }
-            }
             Screen::BaseUrl => {
                 let u = telchar_core::providers::bifrost::normalize_root(self.input.trim());
                 let host = u
@@ -808,6 +864,212 @@ impl Wizard {
                 self.after_url(b, p);
             }
             _ => {}
+        }
+    }
+
+    /// A key on the repositories screen.
+    fn repo_key(&mut self, k: KeyEvent, b: &dyn Backend) -> Action {
+        match self.repo_mode.clone() {
+            RepoMode::List => self.repo_list_key(k, b),
+            RepoMode::Path => self.text_key(k, b),
+            RepoMode::Name(_) | RepoMode::Parallel => {
+                if key_is(&k, KeyCode::Enter) {
+                    self.commit_text(b);
+                } else if edit_text(&mut self.input, &k) {
+                    self.note.clear();
+                }
+                Action::None
+            }
+            RepoMode::Remove { name, worktrees } => {
+                match k.code {
+                    KeyCode::Char('k') | KeyCode::Char('K') => {
+                        self.a.remove_repository(&name);
+                        self.note =
+                            format!("{name} is off the list; its worktrees stay where they are.");
+                    }
+                    KeyCode::Char('c') | KeyCode::Char('C') => {
+                        if let Some(r) = self.a.remove_repository(&name) {
+                            let clean: Vec<&WorktreeRow> =
+                                worktrees.iter().filter(|w| w.clean).collect();
+                            for w in &clean {
+                                self.prune.push((r.path.clone(), w.path.clone()));
+                            }
+                            self.note = format!(
+                                "{name} is off the list; {} clean worktree(s) are removed when you save, the others stay. No branch is deleted.",
+                                clean.len()
+                            );
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Enter => {
+                        self.note = format!("{name} stays on the list.");
+                    }
+                    _ => return Action::None,
+                }
+                self.repo_mode = RepoMode::List;
+                self.cursor = self.cursor.min(self.a.repositories.len().saturating_sub(1));
+                Action::None
+            }
+        }
+    }
+
+    fn repo_list_key(&mut self, k: KeyEvent, b: &dyn Backend) -> Action {
+        let n = self.a.repositories.len();
+        let selected = self.a.repositories.get(self.cursor).cloned();
+        match k.code {
+            KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Down => self.cursor = (self.cursor + 1).min(n.saturating_sub(1)),
+            KeyCode::Char('a') => {
+                self.repo_mode = RepoMode::Path;
+                self.input.clear();
+                self.offered.clear();
+                self.note.clear();
+            }
+            KeyCode::Char('d') => {
+                let Some(r) = selected else {
+                    return Action::None;
+                };
+                let mut worktrees = b.worktrees(&self.a.name, &r.path);
+                if worktrees.is_empty() || self.mode == Mode::New {
+                    self.a.remove_repository(&r.name);
+                    self.cursor = self.cursor.min(n.saturating_sub(2));
+                    self.note = format!("{} is off the list.", r.name);
+                } else {
+                    // Unsigned work first.
+                    worktrees.sort_by_key(|w| (!w.unsigned, w.path.clone()));
+                    self.repo_mode = RepoMode::Remove {
+                        name: r.name,
+                        worktrees,
+                    };
+                }
+            }
+            KeyCode::Char('*') => {
+                if let Some(r) = selected {
+                    self.note = format!("{} is the default now.", r.name);
+                    self.a.default_repository = Some(r.name);
+                }
+            }
+            KeyCode::Char('p') => {
+                self.repo_mode = RepoMode::Parallel;
+                self.input = self
+                    .a
+                    .parallel
+                    .unwrap_or(agents::PARALLEL_DEFAULT)
+                    .to_string();
+                self.note.clear();
+            }
+            KeyCode::Enter => {
+                if let Err(e) =
+                    agents::check_repositories(&self.a.repositories, &b.root(), &[b.home()])
+                {
+                    self.note = e;
+                    return Action::None;
+                }
+                if self.to_review {
+                    self.go(b, Screen::Review);
+                } else {
+                    self.go(b, Screen::Provider);
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn commit_repo_text(&mut self, b: &dyn Backend) {
+        match self.repo_mode.clone() {
+            RepoMode::Path => {
+                let t = self.input.trim();
+                if t.is_empty() {
+                    self.repo_mode = RepoMode::List;
+                    return;
+                }
+                let p = expand(t, &b.home());
+                if !p.is_absolute() {
+                    self.note = "give the repository's whole path (or ~/…)".into();
+                    return;
+                }
+                let real = match b.check_repository(&p) {
+                    Ok(real) => real,
+                    Err(e) => {
+                        self.note = e;
+                        return;
+                    }
+                };
+                if let Some(e) = agents::overlap(&real, &self.a.repositories) {
+                    self.note = e;
+                    return;
+                }
+                self.input = agents::repo_name(&real);
+                self.offered.clear();
+                self.note.clear();
+                self.repo_mode = RepoMode::Name(real);
+            }
+            RepoMode::Name(path) => {
+                let name = self.input.trim().to_string();
+                if let Err(e) = agents::check_repo_name(&name, &self.a.repositories) {
+                    self.note = e;
+                    return;
+                }
+                // Back on the list: none of its worktrees are removed.
+                self.prune.retain(|(r, _)| r != &path);
+                self.a.add_repository(Repository {
+                    name: name.clone(),
+                    path,
+                    leave_out: Vec::new(),
+                });
+                self.cursor = self.a.repositories.len() - 1;
+                self.input.clear();
+                self.note = format!("Added {name}.");
+                self.repo_mode = RepoMode::List;
+            }
+            RepoMode::Parallel => match self.input.trim().parse::<u32>() {
+                Ok(n) if (1..=agents::PARALLEL_MAX).contains(&n) => {
+                    self.a.parallel = Some(n);
+                    self.input.clear();
+                    self.note.clear();
+                    self.repo_mode = RepoMode::List;
+                }
+                _ => {
+                    self.note = format!(
+                        "requests at once: a number from 1 to {}",
+                        agents::PARALLEL_MAX
+                    )
+                }
+            },
+            _ => {}
+        }
+    }
+
+    /// The per-repo config files that match each repository, for the
+    /// review, with whether each is copied.
+    fn find_repo_files(&mut self, b: &dyn Backend) -> Vec<(String, String, bool)> {
+        let mut out = Vec::new();
+        for r in &self.a.repositories {
+            match b.repo_config(&r.path) {
+                Ok(files) => {
+                    for f in files {
+                        let on = !r.leave_out.contains(&f);
+                        out.push((r.name.clone(), f, on));
+                    }
+                }
+                Err(e) => self.note = format!("{}'s per-repo config: {e}", r.name),
+            }
+        }
+        self.cursor = 0;
+        out
+    }
+
+    fn toggle_repo_file(&mut self) {
+        let Some((repo, file, on)) = self.repo_files.get_mut(self.cursor) else {
+            return;
+        };
+        *on = !*on;
+        if let Some(r) = self.a.repositories.iter_mut().find(|r| &r.name == repo) {
+            if *on {
+                r.leave_out.retain(|f| f != file);
+            } else if !r.leave_out.contains(file) {
+                r.leave_out.push(file.clone());
+            }
         }
     }
 
@@ -1580,6 +1842,7 @@ impl Wizard {
             answers: a,
             cred: self.cred.clone(),
             sign,
+            prune: self.prune.clone(),
         })
     }
 
@@ -1595,13 +1858,40 @@ impl Wizard {
         let yes = |v: bool| if v { "yes" } else { "no" };
         out.push(format!("Name          {}", a.name));
         out.push(format!("Folder        {}", shown(&layout.dir(), &home)));
-        out.push(format!(
-            "Works in      {}",
-            a.repository
-                .as_ref()
-                .map(|r| format!("worktrees of {}", shown(r, &home)))
-                .unwrap_or_else(|| "its own workspace".into())
-        ));
+        if a.repositories.is_empty() {
+            out.push("Works in      its own workspace, one request at a time".into());
+        } else {
+            out.push("Works in      worktrees of these repositories:".into());
+            for r in &a.repositories {
+                let default = if a.default_repository.as_deref() == Some(r.name.as_str()) {
+                    ", the default"
+                } else {
+                    ""
+                };
+                out.push(format!(
+                    "  {}  {}{default}; worktrees in {}",
+                    r.name,
+                    shown(&r.path, &home),
+                    shown(&layout.repo_worktrees(&r.name), &home)
+                ));
+            }
+            out.push(format!("Requests at once {}", a.limit()));
+            if !self.repo_files.is_empty() {
+                out.push("Per-repo config (yours, copied for it; it can only tighten):".into());
+                for (i, (repo, file, on)) in self.repo_files.iter().enumerate() {
+                    let mark = if *on { "[x]" } else { "[ ]" };
+                    let here = if i == self.cursor { ">" } else { " " };
+                    out.push(format!("{here} {mark} {repo}: {file}"));
+                }
+            }
+            for (repo, wt) in &self.prune {
+                out.push(format!(
+                    "Removed       the clean worktree {} of {}",
+                    shown(wt, &home),
+                    shown(repo, &home)
+                ));
+            }
+        }
         out.push(format!(
             "Model         {}",
             a.model_spec().unwrap_or_else(|| "Telchar's default".into())
@@ -1784,8 +2074,11 @@ impl Wizard {
                             "its HOME: config, auth, sessions, git config, GPG home",
                         ),
                         ("secrets/", "keys kept for it"),
-                        ("workspace/", "where it works with no repository"),
-                        ("worktrees/", "one git worktree of its repository per task"),
+                        ("workspace/", "where it works with no repositories"),
+                        (
+                            "worktrees/",
+                            "git worktrees of its repositories, one per task, in a folder per repository",
+                        ),
                         ("agent.log", "its service's output"),
                     ] {
                         out.push(plain(format!("  {p:<12}{what}")));
@@ -1793,15 +2086,96 @@ impl Wizard {
                 }
             }
             Screen::Repository => {
-                out.push(plain(
-                    "The repository it works in, in a git worktree per task on a branch of its own. Empty: its own workspace.".into(),
+                let home = b.home();
+                out.push(Line::styled(
+                    "Where it works: repositories (each request names one)".to_string(),
+                    bold,
                 ));
-                out.push(Line::from(vec![
-                    Span::styled("Repository: ", bold),
-                    Span::raw(self.input.clone()),
-                ]));
-                if !self.offered.is_empty() {
-                    out.push(Line::styled(self.offered.join("  "), dim));
+                out.push(plain(
+                    "It works in a git worktree per task, on a branch of its own. With none, it works in its own workspace, one request at a time.".into(),
+                ));
+                out.push(Line::from(""));
+                if self.a.repositories.is_empty() {
+                    out.push(Line::styled("  (none: its own workspace)".to_string(), dim));
+                }
+                let width = self
+                    .a
+                    .repositories
+                    .iter()
+                    .map(|r| r.name.chars().count())
+                    .max()
+                    .unwrap_or(0);
+                for (i, r) in self.a.repositories.iter().enumerate() {
+                    let default = self.a.default_repository.as_deref() == Some(r.name.as_str());
+                    let s = format!(
+                        "  {} {:<width$}  {}{}",
+                        if default { "*" } else { " " },
+                        r.name,
+                        shown(&r.path, &home),
+                        if default { "   default" } else { "" },
+                    );
+                    out.push(if i == self.cursor && self.repo_mode == RepoMode::List {
+                        Line::styled(s, rev)
+                    } else {
+                        Line::from(s)
+                    });
+                }
+                if !self.a.repositories.is_empty() {
+                    out.push(Line::from(""));
+                    out.push(plain(format!("  Requests at once: {}", self.a.limit())));
+                }
+                match &self.repo_mode {
+                    RepoMode::List => {}
+                    RepoMode::Path => {
+                        out.push(Line::from(""));
+                        out.push(Line::from(vec![
+                            Span::styled("Add the repository at: ", bold),
+                            Span::raw(self.input.clone()),
+                        ]));
+                        if !self.offered.is_empty() {
+                            out.push(Line::styled(self.offered.join("  "), dim));
+                        }
+                    }
+                    RepoMode::Name(p) => {
+                        out.push(Line::from(""));
+                        out.push(plain(format!(
+                            "Its name, which requests use and its worktrees' folder is called (it can't change later): {}",
+                            shown(p, &home)
+                        )));
+                        out.push(Line::from(vec![
+                            Span::styled("Name: ", bold),
+                            Span::raw(self.input.clone()),
+                        ]));
+                    }
+                    RepoMode::Parallel => {
+                        out.push(Line::from(""));
+                        out.push(Line::from(vec![
+                            Span::styled(
+                                format!("Requests at once (1 to {}): ", agents::PARALLEL_MAX),
+                                bold,
+                            ),
+                            Span::raw(self.input.clone()),
+                        ]));
+                    }
+                    RepoMode::Remove { name, worktrees } => {
+                        out.push(Line::from(""));
+                        out.push(Line::styled(
+                            format!("{name} has worktrees under the agent's folder:"),
+                            bold,
+                        ));
+                        for w in worktrees {
+                            out.push(plain(format!(
+                                "  {}  {}{}{}",
+                                w.branch.clone().unwrap_or_else(|| "(no branch)".into()),
+                                shown(&w.path, &home),
+                                if w.unsigned { ", unsigned" } else { "" },
+                                if w.clean { "" } else { ", has changes" },
+                            )));
+                        }
+                        out.push(plain(
+                            "No branch is ever deleted: they're in your repository.".into(),
+                        ));
+                    }
                 }
             }
             Screen::BaseUrl => {
@@ -1971,12 +2345,24 @@ impl Wizard {
         }
         let keys = match self.screen {
             Screen::Name | Screen::BaseUrl => "Enter next  Esc back",
-            Screen::Repository => "Tab completes  Enter next  Esc back",
+            Screen::Repository => match self.repo_mode {
+                RepoMode::List => {
+                    "a add  d remove  * default  p requests at once  ↑↓ move  Enter next  Esc back"
+                }
+                RepoMode::Path => "Tab completes  Enter next  Esc back to the list",
+                RepoMode::Name(_) | RepoMode::Parallel => "Enter saves it  Esc back to the list",
+                RepoMode::Remove { .. } => {
+                    "k keep the worktrees  c remove the clean ones  n don't remove it"
+                }
+            },
             Screen::Folder => "Enter next  Esc back",
             Screen::Provider | Screen::Model => "type to filter  ↑↓ move  Enter choose  Esc back",
             Screen::Method | Screen::Effort => "↑↓ move  Enter choose  Esc back",
             Screen::Credential | Screen::Mode | Screen::Permissions | Screen::Identity => {
                 "↑↓ move  Space or ← → change  type to edit  Enter next  Esc back"
+            }
+            Screen::Review if !self.repo_files.is_empty() => {
+                "Enter saves it, installs and starts its service  ↑↓ Space leave a per-repo file out  Esc back"
             }
             Screen::Review => "Enter saves it, installs and starts its service  Esc back",
             Screen::Done => "Enter or Esc to go on",

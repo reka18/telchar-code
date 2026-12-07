@@ -10,8 +10,10 @@
 //!   (`home/.gitconfig`), its saved keys and sessions, and its GPG home
 //!   (`home/.gnupg`) when it has a key;
 //! - `secrets/`: keys kept for it;
-//! - `workspace/`: where it works when it has no repository;
-//! - `worktrees/`: one git worktree of the repository per task;
+//! - `workspace/`: where it works when it has no repositories;
+//! - `worktrees/`: git worktrees of its repositories, one per task, under
+//!   `worktrees/<repository>/` (D110; a version 1 agent's are directly in
+//!   it);
 //! - `agent.log`: its login service's output.
 //!
 //! Every folder is 0700 and every file 0600, and nothing is written through
@@ -35,8 +37,15 @@ use std::path::{Component, Path, PathBuf};
 pub const CHILD_ARG: &str = "__agent";
 /// The saved answers' file in an agent's folder.
 pub const FILE: &str = "agent.json";
-/// The answers' format.
-pub const VERSION: u32 = 1;
+/// The answers' format. Version 2 (D110) has a list of repositories
+/// instead of version 1's one `repository`; version 1 is still read
+/// ([`Answers`]'s deserializer turns it into a list of one).
+pub const VERSION: u32 = 2;
+/// How many requests run at once by default, for an agent with
+/// repositories (D110).
+pub const PARALLEL_DEFAULT: u32 = 4;
+/// The most requests that may run at once.
+pub const PARALLEL_MAX: u32 = 16;
 
 /// Set by `telchar __agent` for the agent's own Telchar, whose `HOME` is
 /// the agent's: the user's data folder, where `agents/` and the hosting
@@ -149,10 +158,19 @@ impl Layout {
     pub fn gitconfig(&self) -> PathBuf {
         self.home().join(".gitconfig")
     }
+    /// The folder of repository `repo`'s worktrees (D110).
+    pub fn repo_worktrees(&self, repo: &str) -> PathBuf {
+        self.worktrees().join(repo)
+    }
+    /// Where the agent's per-repo config copies are (D110): `projects/`
+    /// in its config folder, where its Telchar looks for per-repo files.
+    pub fn per_repo_dir(&self) -> PathBuf {
+        self.config_dir().join(crate::per_repo::DIR)
+    }
     /// Where the agent's session runs: the folder of its worktrees when it
-    /// has a repository, else its workspace.
+    /// has repositories, else its workspace.
     pub fn working_folder(&self, a: &Answers) -> PathBuf {
-        if a.repository.is_some() {
+        if !a.repositories.is_empty() {
             self.worktrees()
         } else {
             self.workspace()
@@ -244,19 +262,86 @@ fn version() -> u32 {
     VERSION
 }
 
+/// One of the repositories an agent works in (D110).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repository {
+    /// What requests name it by, and the folder of its worktrees: the
+    /// agent name rule ([`valid_name`]).
+    pub name: String,
+    /// Its top folder's real path, as the wizard checked it.
+    pub path: PathBuf,
+    /// The user's per-repo config files (by file name in `projects/`)
+    /// that match it but are left out of the agent's copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leave_out: Vec<String>,
+}
+
+impl Repository {
+    /// `path`, named after its folder ([`repo_name`]).
+    pub fn named_from(path: PathBuf) -> Repository {
+        Repository {
+            name: repo_name(&path),
+            path,
+            leave_out: Vec::new(),
+        }
+    }
+}
+
+/// A repository's name made from its folder's name: lowercased, every
+/// character but a letter or digit made `-`, dashes collapsed and trimmed,
+/// at most [`crate::bus::protocol::MAX_NAME`] characters; `repo` when that
+/// can't be a name (it starts with a digit, say, or nothing is left).
+pub fn repo_name(path: &Path) -> String {
+    let folder = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mut out = String::new();
+    for c in folder.chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let mut out: String = out.chars().take(crate::bus::protocol::MAX_NAME).collect();
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if valid_name(&out) {
+        out
+    } else {
+        "repo".into()
+    }
+}
+
 /// An agent's saved answers (`agent.json`). Everything but the name is
 /// optional, with Telchar's defaults. Fields this Telchar doesn't know
 /// (from a newer one) are kept as they are when the answers are saved
 /// again.
+///
+/// A version 1 file's `"repository"` is read as a list of one
+/// repository, named from its folder, its default, with a limit of one
+/// request at a time (D110); the file is rewritten (as version 2) only
+/// when the answers are saved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Answers {
     #[serde(default = "version")]
     pub version: u32,
     pub name: String,
-    /// The repository it works in (in worktrees of it); none: its
-    /// workspace.
+    /// The repositories it works in (in worktrees of them, D110); none:
+    /// its workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<Repository>,
+    /// The repository a request that names none works in: one of
+    /// `repositories`' names, required with a list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repository: Option<PathBuf>,
+    pub default_repository: Option<String>,
+    /// How many requests run at once ([`Answers::limit`]), 1 to
+    /// [`PARALLEL_MAX`]; none: [`PARALLEL_DEFAULT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// The provider's URL, for one with no default host (Bifrost's
@@ -313,13 +398,53 @@ pub struct Answers {
     pub extra: BTreeMap<String, Value>,
 }
 
+impl Serialize for Answers {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Answers::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Answers {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Answers, D::Error> {
+        let mut v = Value::deserialize(d)?;
+        migrate_v1(&mut v).map_err(serde::de::Error::custom)?;
+        Answers::deserialize(v).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Turn a version 1 document's `"repository"` into version 2's list of
+/// one, its default, and a limit of 1 (as version 1 ran one request at a
+/// time). A document without `version` is taken as version 1; one of
+/// version 2 or newer is left as it is (a newer one's fields are kept).
+fn migrate_v1(v: &mut Value) -> Result<(), String> {
+    let Some(o) = v.as_object_mut() else {
+        return Ok(());
+    };
+    let version = o.get("version").and_then(Value::as_u64).unwrap_or(1);
+    if version >= 2 {
+        return Ok(());
+    }
+    let path = match o.remove("repository") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::String(p)) => p,
+        Some(other) => return Err(format!("the repository {other} isn't a path")),
+    };
+    let r = Repository::named_from(PathBuf::from(path));
+    o.insert("default_repository".into(), json!(r.name));
+    o.insert("repositories".into(), json!([r]));
+    o.insert("parallel".into(), json!(1));
+    Ok(())
+}
+
 impl Answers {
     /// An agent called `name` with every default.
     pub fn new(name: &str) -> Answers {
         Answers {
             version: VERSION,
             name: name.into(),
-            repository: None,
+            repositories: Vec::new(),
+            default_repository: None,
+            parallel: None,
             provider: None,
             base_url: None,
             model: None,
@@ -356,6 +481,52 @@ impl Answers {
         Some(s)
     }
 
+    /// How many requests run at once: one with no repositories (its
+    /// workspace keeps no two apart), else `parallel` or
+    /// [`PARALLEL_DEFAULT`].
+    pub fn limit(&self) -> u32 {
+        if self.repositories.is_empty() {
+            1
+        } else {
+            self.parallel.unwrap_or(PARALLEL_DEFAULT)
+        }
+    }
+
+    /// The repository a request that names none works in.
+    pub fn default_repo(&self) -> Option<&Repository> {
+        let d = self.default_repository.as_deref()?;
+        self.repositories.iter().find(|r| r.name == d)
+    }
+
+    /// The repository called `name`.
+    pub fn repo(&self, name: &str) -> Option<&Repository> {
+        self.repositories.iter().find(|r| r.name == name)
+    }
+
+    /// Add `r` to the list: the first one added is the default, and the
+    /// limit starts at [`PARALLEL_DEFAULT`]. Not checked: see
+    /// [`check_new_repository`].
+    pub fn add_repository(&mut self, r: Repository) {
+        if self.repositories.is_empty() {
+            self.default_repository = Some(r.name.clone());
+            if self.parallel.is_none() {
+                self.parallel = Some(PARALLEL_DEFAULT);
+            }
+        }
+        self.repositories.push(r);
+    }
+
+    /// Take repository `name` off the list; removing the default makes the
+    /// first one left the default (none when the list is empty).
+    pub fn remove_repository(&mut self, name: &str) -> Option<Repository> {
+        let i = self.repositories.iter().position(|r| r.name == name)?;
+        let r = self.repositories.remove(i);
+        if self.default_repository.as_deref() == Some(name) {
+            self.default_repository = self.repositories.first().map(|r| r.name.clone());
+        }
+        Some(r)
+    }
+
     /// Whether the agent signs with a key of its own.
     pub fn has_key(&self) -> bool {
         matches!(self.signing, Signing::Agent { .. })
@@ -372,8 +543,27 @@ impl Answers {
                 self.name, self.version
             ));
         }
-        if let Some(r) = &self.repository {
-            check_repository(r, root, homes)?;
+        check_repositories(&self.repositories, root, homes)?;
+        match (&self.default_repository, self.repositories.is_empty()) {
+            (None, false) => return Err("an agent with repositories needs a default one".into()),
+            (Some(d), true) => {
+                return Err(format!(
+                    "the default repository {d:?} isn't among its repositories: it has none"
+                ))
+            }
+            (Some(d), false) if self.repo(d).is_none() => {
+                return Err(format!(
+                    "the default repository {d:?} isn't among its repositories"
+                ))
+            }
+            _ => {}
+        }
+        if let Some(n) = self.parallel {
+            if !(1..=PARALLEL_MAX).contains(&n) {
+                return Err(format!(
+                    "requests at once must be 1 to {PARALLEL_MAX}, not {n}"
+                ));
+            }
         }
         for (what, v) in [
             ("provider", &self.provider),
@@ -486,9 +676,60 @@ fn line(what: &str, v: &str) -> Result<(), String> {
     }
 }
 
-/// Whether `repo` can be an agent's repository: an existing git
-/// repository, by its real path neither `/` nor a home folder (as
-/// `telchar run` refuses them), nor in the agents' folder.
+/// The same file or folder (by device and inode, so also through a
+/// symlink, another case on a case-insensitive disk or another Unicode
+/// normalization on a disk that ignores it).
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (a.canonicalize(), b.canonicalize()) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+/// Whether folder `dir` holds `home` in fact, though its path may not say
+/// so (a firmlink such as `/System/Volumes/Data`, a mount, another case
+/// or spelling): `dir` followed by some tail of home's own path is the
+/// same file as `home` (`/System/Volumes/Data` + `Users/me` is
+/// `/Users/me`). Not `home` itself.
+fn holds(dir: &Path, home: &Path) -> bool {
+    let steps: Vec<_> = home
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .collect();
+    (0..steps.len()).any(|i| {
+        let tail: PathBuf = steps[i..].iter().collect();
+        same_file(&dir.join(tail), home)
+    })
+}
+
+/// Whether `inner` is `outer` or inside it, judged on `inner`'s real path
+/// folder by folder (each one compared to `outer` as [`same_file`]), so a
+/// symlink inside `outer` that leads out of it isn't inside.
+fn within(inner: &Path, outer: &Path) -> bool {
+    let Ok(real) = inner.canonicalize() else {
+        return false;
+    };
+    let outer_real = outer.canonicalize().unwrap_or_else(|_| outer.to_path_buf());
+    real.starts_with(&outer_real) || real.ancestors().any(|a| same_file(a, outer))
+}
+
+/// Whether `repo` can be an agent's repository (D101, D110): an existing
+/// git repository's top folder, with `.git` a real folder (not a linked
+/// worktree's or a submodule's `.git` file, nor a symlink: the sandbox
+/// opens it for writing), and by its real path neither `/`, a home folder
+/// nor a folder above one (as `telchar run` refuses them), nor in the
+/// agents' folder.
 pub fn check_repository(repo: &Path, root: &Path, homes: &[PathBuf]) -> Result<(), String> {
     if !repo.is_absolute() {
         return Err(format!(
@@ -499,30 +740,166 @@ pub fn check_repository(repo: &Path, root: &Path, homes: &[PathBuf]) -> Result<(
     let real = repo
         .canonicalize()
         .map_err(|e| format!("the repository {}: {e}", repo.display()))?;
-    let homes_real: Vec<PathBuf> = homes
-        .iter()
-        .flat_map(|h| [h.clone(), h.canonicalize().unwrap_or_else(|_| h.clone())])
-        .collect();
     for p in [repo, real.as_path()] {
         if p.parent().is_none() {
             return Err("an agent can't work in /: pick a repository".into());
         }
-        if homes_real.iter().any(|h| h == p) {
+    }
+    for h in homes {
+        let h_real = h.canonicalize().unwrap_or_else(|_| h.clone());
+        if same_file(h, &real) || [h, &h_real].iter().any(|h| *h == repo || *h == &real) {
             return Err(format!(
                 "an agent can't work in your home folder ({}): pick a repository",
-                p.display()
+                repo.display()
+            ));
+        }
+        let above = [h, &h_real]
+            .iter()
+            .any(|h| h.starts_with(&real) || h.starts_with(repo) || holds(&real, h));
+        if above {
+            return Err(format!(
+                "an agent can't work in {}, a folder above your home folder: pick a repository",
+                repo.display()
             ));
         }
     }
-    let root_real = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    if real.starts_with(&root_real) || repo.starts_with(root) {
+    if repo.starts_with(root) || within(&real, root) {
         return Err("an agent's repository can't be in the agents' folder".into());
     }
     if !real.is_dir() {
         return Err(format!("{} isn't a folder", repo.display()));
     }
-    if std::fs::symlink_metadata(real.join(".git")).is_err() {
-        return Err(format!("{} isn't a git repository", repo.display()));
+    match std::fs::symlink_metadata(real.join(".git")) {
+        Err(_) => Err(format!(
+            "{} isn't a git repository's top folder (it has no .git)",
+            repo.display()
+        )),
+        Ok(m) if m.file_type().is_symlink() => Err(format!(
+            "{}'s .git is a symlink: give the repository it leads to",
+            repo.display()
+        )),
+        Ok(m) if !m.is_dir() => Err(format!(
+            "{}'s .git is a file, so it's a linked worktree or a submodule: give its repository's top folder",
+            repo.display()
+        )),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// [`check_repository`] for a saved entry, and that its path is still its
+/// real path: it wasn't moved, or replaced by a symlink, since it was
+/// checked.
+pub fn check_entry(r: &Repository, root: &Path, homes: &[PathBuf]) -> Result<(), String> {
+    check_repository(&r.path, root, homes).map_err(|e| format!("{}: {e}", r.name))?;
+    let real = r
+        .path
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", r.name))?;
+    if real != r.path {
+        return Err(format!(
+            "{}: {} now leads to {}: it was moved or replaced by a symlink since it was added",
+            r.name,
+            r.path.display(),
+            real.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Why repository `r` can't be used now, for the dashboard: `missing`
+/// when its folder is gone, else what [`check_entry`] says.
+pub fn repository_problem(r: &Repository, root: &Path, homes: &[PathBuf]) -> Option<String> {
+    if std::fs::symlink_metadata(&r.path).is_err() {
+        return Some(format!("{} missing", r.name));
+    }
+    check_entry(r, root, homes).err()
+}
+
+/// Why `path` (a checked repository's real path) can't join `list`: it's
+/// already listed (also through a symlink, or in another case or
+/// normalization the disk ignores), inside a listed one, or holds one.
+pub fn overlap(path: &Path, list: &[Repository]) -> Option<String> {
+    for r in list {
+        if r.path == path || same_file(&r.path, path) {
+            return Some(format!(
+                "{} is listed already, as {}",
+                path.display(),
+                r.name
+            ));
+        }
+        if within(path, &r.path) {
+            return Some(format!(
+                "{} is inside {} ({}): list repositories' top folders",
+                path.display(),
+                r.name,
+                r.path.display()
+            ));
+        }
+        if within(&r.path, path) {
+            return Some(format!(
+                "{} holds {} ({}), which is listed",
+                path.display(),
+                r.name,
+                r.path.display()
+            ));
+        }
+    }
+    None
+}
+
+/// Whether `name` can name a new entry in `list`: the agent name rule,
+/// and not taken.
+pub fn check_repo_name(name: &str, list: &[Repository]) -> Result<(), String> {
+    if !valid_name(name) {
+        return Err(format!(
+            "{name:?} can't name a repository: use lowercase letters, digits and single dashes, starting with a letter (at most {} characters)",
+            crate::bus::protocol::MAX_NAME
+        ));
+    }
+    if list.iter().any(|r| r.name == name) {
+        return Err(format!("there's a repository called {name} already"));
+    }
+    Ok(())
+}
+
+/// Whether `path` can be added to `list` (the wizard's `a`):
+/// [`check_repository`] and [`overlap`]. `Ok` with its real path.
+pub fn check_new_repository(
+    path: &Path,
+    list: &[Repository],
+    root: &Path,
+    homes: &[PathBuf],
+) -> Result<PathBuf, String> {
+    check_repository(path, root, homes)?;
+    let real = path
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    match overlap(&real, list) {
+        Some(e) => Err(e),
+        None => Ok(real),
+    }
+}
+
+/// Whether `list` can be an agent's repositories: each entry by
+/// [`check_entry`], names by the agent name rule and unique, and no entry
+/// the same as, inside or holding another.
+pub fn check_repositories(
+    list: &[Repository],
+    root: &Path,
+    homes: &[PathBuf],
+) -> Result<(), String> {
+    for (i, r) in list.iter().enumerate() {
+        check_repo_name(&r.name, &list[..i])?;
+        for f in &r.leave_out {
+            line("a per-repo file left out", f)?;
+            if f.is_empty() || f.contains(['/', '\\']) || f == ".." {
+                return Err(format!("{f:?} isn't a per-repo file's name"));
+            }
+        }
+        check_entry(r, root, homes)?;
+        if let Some(e) = overlap(&r.path, &list[..i]) {
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -540,6 +917,195 @@ pub struct UserSetup {
     /// The user's own `skills` entries, to pick from.
     pub skills: Vec<String>,
     pub homes: Vec<PathBuf>,
+    /// The user's per-repo config files copied for the agent's
+    /// repositories (D110), read when its answers are saved
+    /// ([`read_per_repo`]).
+    pub per_repo: Vec<RepoConfig>,
+}
+
+/// One of the user's per-repo config files (`projects/*.json[c]`, see
+/// [`crate::per_repo`]), copied for one of an agent's repositories (D110).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoConfig {
+    /// The repository's name in the agent's list.
+    pub repository: String,
+    /// The user's file name in `projects/`.
+    pub file: String,
+    /// Its document, `{env:…}` and `{file:…}` as written, made
+    /// tighten-only ([`tighten_per_repo`]).
+    pub doc: Value,
+    /// What [`tighten_per_repo`] took out of it.
+    pub dropped: Vec<String>,
+    /// The files of its `agents/`, `modes/` and `commands/` folders
+    /// (`projects/<name>/`), by their path in that folder.
+    pub folder: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl RepoConfig {
+    /// The copy's name in the agent's `projects/` (its folder's, without
+    /// `.json`): the repository's name and the file's.
+    pub fn copy_name(&self) -> String {
+        let stem = Path::new(&self.file)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config".into());
+        format!("{}--{stem}", self.repository)
+    }
+}
+
+/// The settings a per-repo copy can't carry, because each could loosen
+/// what the agent may do, or put it on the network (D110): the sandbox
+/// (its write folders), the buses, remote access, the folder warning, and
+/// what only the user's global file may set.
+pub const PER_REPO_DROPPED: &[&str] = &[
+    "sandbox",
+    "bus",
+    "tailbus",
+    "remote",
+    "repo_warning",
+    "update",
+    "autoupdate",
+    "claude_agent",
+];
+
+/// Make per-repo document `doc` a copy for the repository at `repo`:
+/// `path` names that repository, and every setting that could loosen the
+/// agent ([`PER_REPO_DROPPED`], a provider's `swap`, `shell.env.pass`) is
+/// taken out. What was taken out is returned. The agent's deny rules
+/// can't be lifted by its permission rules either: with per-repo copies
+/// they're policy statements as well ([`config_json`]). Read-only, the
+/// asks setting and the protected paths aren't config at all.
+pub fn tighten_per_repo(doc: &mut Value, repo: &Path) -> Vec<String> {
+    let mut dropped = Vec::new();
+    let Some(o) = doc.as_object_mut() else {
+        *doc = json!({"path": repo.display().to_string()});
+        return dropped;
+    };
+    for k in PER_REPO_DROPPED {
+        if o.remove(*k).is_some() {
+            dropped.push(k.to_string());
+        }
+    }
+    if let Some(Value::Object(providers)) = o.get_mut("providers") {
+        for (id, p) in providers.iter_mut() {
+            if let Some(p) = p.as_object_mut() {
+                if p.remove("swap").is_some() {
+                    dropped.push(format!("providers.{id}.swap"));
+                }
+            }
+        }
+    }
+    if let Some(Value::Object(env)) = o.get_mut("shell").and_then(|s| s.get_mut("env")) {
+        if env.remove("pass").is_some() {
+            dropped.push("shell.env.pass".into());
+        }
+    }
+    o.insert("path".into(), json!(repo.display().to_string()));
+    dropped
+}
+
+/// The most bytes of a per-repo file's folder copied for an agent.
+const PER_REPO_FOLDER_MAX: u64 = 4 * 1024 * 1024;
+
+/// The files of `dir`'s `agents/`, `modes/` and `commands/` folders, by
+/// their path in `dir`: regular files only (symlinks are left out), to a
+/// sane depth and size.
+fn per_repo_folder(dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    fn walk(
+        base: &Path,
+        rel: &Path,
+        depth: usize,
+        total: &mut u64,
+        out: &mut Vec<(PathBuf, Vec<u8>)>,
+    ) -> Result<(), String> {
+        let here = base.join(rel);
+        let Ok(rd) = std::fs::read_dir(&here) else {
+            return Ok(());
+        };
+        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let Ok(t) = e.file_type() else { continue };
+            let rel = rel.join(e.file_name());
+            if t.is_dir() && depth > 0 {
+                walk(base, &rel, depth - 1, total, out)?;
+            } else if t.is_file() {
+                let p = base.join(&rel);
+                let bytes = read_nofollow(&p)?;
+                *total += bytes.len() as u64;
+                if *total > PER_REPO_FOLDER_MAX {
+                    return Err(format!(
+                        "{} holds more than {} MiB: too much to copy for an agent",
+                        base.display(),
+                        PER_REPO_FOLDER_MAX / 1024 / 1024
+                    ));
+                }
+                out.push((rel, bytes));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    let mut total = 0;
+    for sub in ["agents", "modes", "commands"] {
+        let m = std::fs::symlink_metadata(dir.join(sub));
+        if m.is_ok_and(|m| m.is_dir()) {
+            walk(dir, Path::new(sub), 5, &mut total, &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The user's per-repo files (in config folder `global_dir`, `~` being
+/// `home`) that match the repository at `path`, by file name, in the
+/// order they apply.
+pub fn per_repo_files(global_dir: &Path, home: &Path, path: &Path) -> Result<Vec<String>, String> {
+    let found = crate::per_repo::find_in(global_dir, path, home).map_err(|e| format!("{e:#}"))?;
+    Ok(found
+        .matches
+        .iter()
+        .filter_map(|m| m.file.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect())
+}
+
+/// Read the user's per-repo files for each of `repos` (but those it
+/// leaves out), as their copies for the agent: see [`RepoConfig`].
+pub fn read_per_repo(
+    global_dir: &Path,
+    home: &Path,
+    repos: &[Repository],
+) -> Result<Vec<RepoConfig>, String> {
+    let mut out = Vec::new();
+    for r in repos {
+        let found =
+            crate::per_repo::find_in(global_dir, &r.path, home).map_err(|e| format!("{e:#}"))?;
+        for m in found.matches {
+            let Some(file) = m.file.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if r.leave_out.contains(&file) {
+                continue;
+            }
+            let text = String::from_utf8(read_nofollow(&m.file)?)
+                .map_err(|e| format!("{}: {e}", m.file.display()))?;
+            let base = m.file.parent().unwrap_or(global_dir);
+            let mut doc = crate::config::parse_as(&text, base, crate::config::Fill::Literal)
+                .map_err(|e| format!("{}: {e:#}", m.file.display()))?;
+            let dropped = tighten_per_repo(&mut doc, &r.path);
+            let folder = match &m.dir {
+                Some(d) => per_repo_folder(d)?,
+                None => Vec::new(),
+            };
+            out.push(RepoConfig {
+                repository: r.name.clone(),
+                file,
+                doc,
+                dropped,
+                folder,
+            });
+        }
+    }
+    Ok(out)
 }
 
 impl UserSetup {
@@ -567,6 +1133,7 @@ impl UserSetup {
                 })
                 .unwrap_or_default(),
             homes,
+            per_repo: Vec::new(),
         }
     }
 }
@@ -737,6 +1304,28 @@ pub fn config_json(a: &Answers, layout: &Layout, user: &UserSetup) -> Value {
                     .collect(),
             ),
         );
+        // With per-repo copies, the deny rules are policy statements too:
+        // a policy deny wins whatever the rules say, and this file's
+        // statements have the final say over a per-repo file's (D110), so
+        // a repository's config can't lift them.
+        if !user.per_repo.is_empty() {
+            c.insert(
+                "policies".into(),
+                Value::Array(
+                    a.deny
+                        .iter()
+                        .map(|d| {
+                            json!({
+                                "action": "tool.use",
+                                "resource": format!("{}:{}", d.action, d.resource),
+                                "effect": "deny",
+                                "message": format!("{} must never do this: a deny rule of the agent's own", a.name),
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+        }
     }
     // The user's own agent it runs as is copied in; a built-in one needs
     // nothing.
@@ -764,8 +1353,8 @@ pub fn config_json(a: &Answers, layout: &Layout, user: &UserSetup) -> Value {
     // Commits in a worktree write the repository's git folder, outside
     // the worktree.
     let mut write = a.sandbox_write.clone();
-    if let Some(r) = &a.repository {
-        let git = r.join(".git").display().to_string();
+    for r in &a.repositories {
+        let git = r.path.join(".git").display().to_string();
         if !write.contains(&git) {
             write.push(git);
         }
@@ -803,17 +1392,33 @@ pub fn agents_md(a: &Answers, layout: &Layout) -> String {
         "# Headless agent {}\n\nWritten by `telchar headless` from this agent's answers; changes here are replaced when they're saved again.\n\nYou are a headless agent: you take requests from the user's own Telchar sessions on this machine, over the local bus. Answer each request with what you did, what you didn't and why.\n",
         a.name
     );
-    match &a.repository {
-        Some(r) => out.push_str(&format!(
-            "\n## Where you work\n\n- The repository is `{repo}`. Never change its own checkout there.\n- For each task, make a git worktree on a new branch, in this folder:\n  `git -C {repo} worktree add {wt}/TASK -b {name}/TASK`\n  and work only in that worktree.\n- Name the branch in your answer.\n",
-            repo = r.display(),
-            wt = layout.worktrees().display(),
-            name = a.name,
-        )),
-        None => out.push_str(&format!(
+    match a.repositories.as_slice() {
+        [] => out.push_str(&format!(
             "\n## Where you work\n\nYou work in `{}`.\n",
             layout.workspace().display()
         )),
+        [r] => out.push_str(&format!(
+            "\n## Where you work\n\n- The repository is `{repo}`. Never change its own checkout there.\n- For each task, make a git worktree on a new branch, in this folder:\n  `git -C {repo} worktree add {wt}/TASK -b {name}/TASK`\n  and work only in that worktree.\n- Name the branch in your answer.\n",
+            repo = r.path.display(),
+            wt = layout.repo_worktrees(&r.name).display(),
+            name = a.name,
+        )),
+        list => {
+            out.push_str("\n## Where you work\n\nYou work in these repositories, and in no other folder:\n\n");
+            for r in list {
+                let default = if a.default_repository.as_deref() == Some(r.name.as_str()) {
+                    " (the default)"
+                } else {
+                    ""
+                };
+                out.push_str(&format!("- `{}`: `{}`{default}\n", r.name, r.path.display()));
+            }
+            out.push_str(&format!(
+                "\n- Work in the default repository unless the request names another of these, by its name or its path (or a folder inside it). If it names one that isn't listed, don't do the task: say which repositories you work in.\n- Never change a repository's own checkout. For each task, make a git worktree of its repository on a new branch, in that repository's folder here:\n  `git -C REPOSITORY worktree add {wt}/NAME/TASK -b {name}/TASK`\n  (NAME is the repository's name above) and work only in that worktree.\n- Name the repository and the branch in your answer.\n",
+                wt = layout.worktrees().display(),
+                name = a.name,
+            ));
+        }
     }
     out.push_str("\n## Commits\n\n");
     if a.git.signoff {
@@ -943,7 +1548,20 @@ pub fn save(root: &Path, a: &Answers, mode: Mode, user: &UserSetup) -> Result<La
     let md = agents_md(a, &layout);
     let cfg =
         serde_json::to_vec_pretty(&config_json(a, &layout, user)).map_err(|e| e.to_string())?;
-    let answers = serde_json::to_vec_pretty(a).map_err(|e| e.to_string())?;
+    // Written in this Telchar's format: a version 1 agent becomes version
+    // 2 only now, when it's saved.
+    let mut current = a.clone();
+    current.version = VERSION;
+    let answers = serde_json::to_vec_pretty(&current).map_err(|e| e.to_string())?;
+    let copies: Vec<(String, Vec<u8>, &RepoConfig)> = user
+        .per_repo
+        .iter()
+        .map(|c| {
+            serde_json::to_vec_pretty(&c.doc)
+                .map(|b| (c.copy_name(), b, c))
+                .map_err(|e| e.to_string())
+        })
+        .collect::<Result<_, _>>()?;
     if let Some(parent) = root.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
@@ -989,11 +1607,59 @@ pub fn save(root: &Path, a: &Answers, mode: Mode, user: &UserSetup) -> Result<La
         private_folder(&layout.gnupg())?;
     }
     touch_private(&layout.log())?;
+    write_per_repo(&layout, &copies)?;
     write_file(&layout.config_dir().join("telchar.json"), &cfg)?;
     write_file(&layout.config_dir().join("AGENTS.md"), md.as_bytes())?;
     write_file(&layout.gitconfig(), text.as_bytes())?;
     write_file(&layout.answers(), &answers)?;
     Ok(layout)
+}
+
+/// Replace the agent's per-repo copies (its config folder's `projects/`)
+/// with `copies`: the old ones go, so a file left out or no longer
+/// matching is gone too. Never through a symlink.
+fn write_per_repo(
+    layout: &Layout,
+    copies: &[(String, Vec<u8>, &RepoConfig)],
+) -> Result<(), String> {
+    let dir = layout.per_repo_dir();
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => {
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?
+        }
+        Ok(_) => {
+            return Err(format!(
+                "{} isn't a folder; Telchar leaves it alone",
+                dir.display()
+            ))
+        }
+        Err(_) => {}
+    }
+    if copies.is_empty() {
+        return Ok(());
+    }
+    private_folder(&dir)?;
+    for (name, bytes, c) in copies {
+        write_file(&dir.join(format!("{name}.json")), bytes)?;
+        if c.folder.is_empty() {
+            continue;
+        }
+        let base = dir.join(name);
+        private_folder(&base)?;
+        for (rel, bytes) in &c.folder {
+            if rel.components().any(|p| !matches!(p, Component::Normal(_))) {
+                return Err(format!("{} isn't a path inside a folder", rel.display()));
+            }
+            let mut at = base.clone();
+            let parts: Vec<_> = rel.components().collect();
+            for p in &parts[..parts.len().saturating_sub(1)] {
+                at.push(p);
+                private_folder(&at)?;
+            }
+            write_file(&base.join(rel), bytes)?;
+        }
+    }
+    Ok(())
 }
 
 /// Agent `name`'s answers in `root`. Refused when its folder or file is a

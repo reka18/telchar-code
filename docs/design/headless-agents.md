@@ -109,6 +109,9 @@ agent. Esc goes back a step, and nothing is written until the last screen.
    user's own repository, apart from the user's checkout, with nothing to
    fetch. With no repository, it works in its own `workspace`. The home
    folder and `/` are refused, as `telchar run` refuses them.
+   [D110](../decisions/d110.md) replaced "a repository" and "one request
+   at a time" with a list of repositories and a limit
+   ([headless-repositories.md](headless-repositories.md)).
 4. **Provider, sign-in, model and effort.** These carry over from `telchar
    bridge init`:
    - providers, with untested ones tagged;

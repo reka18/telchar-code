@@ -1,8 +1,12 @@
 //! The `telchar headless` dashboard (D101): the agents on this machine,
-//! each with whether it runs, its model, its folder and how it signs.
-//! Enter changes one (the wizard, with its answers), `n` makes one, `s`
+//! each with whether it runs, its model, where it works (its default
+//! repository and how many more, D110, with a warning for one that's gone
+//! or no longer passes the checks) and how it signs. Enter changes one
+//! (the wizard, with its answers), `r` changes its repositories (the
+//! wizard's repositories screen, then the review), `n` makes one, `s`
 //! starts or stops one, `l` shows its log, `u` removes one (its service;
-//! its folder too only when the user says so).
+//! its folder too only when the user says so, pruning every listed
+//! repository's worktrees), `R` refreshes.
 //!
 //! What it does to the system goes through [`Sys`]; [`Agents`] is the real
 //! one, over an agents' folder, a service folder and a service manager
@@ -25,8 +29,12 @@ pub struct AgentRow {
     pub running: bool,
     /// `provider/model#effort`, or Telchar's default.
     pub model: String,
-    /// Where it works, as shown (`~/…`).
+    /// Where it works: its default repository and how many more
+    /// (`repo-a +2`), or `workspace`.
     pub folder: String,
+    /// Its repositories that are gone (`repo-c missing`) or no longer pass
+    /// the checks: it still runs, and refuses requests for them.
+    pub warnings: Vec<String>,
     /// "unsigned, you sign", or its key's fingerprint.
     pub signing: String,
     /// Why its answers couldn't be read.
@@ -50,8 +58,21 @@ pub struct Agents<'a> {
     pub root: PathBuf,
     pub places: Places,
     pub runner: &'a dyn Runner,
-    pub home: PathBuf,
     pub user_dirs: UserDirs,
+    /// The home folders a repository may not be (or be above).
+    pub homes: Vec<PathBuf>,
+}
+
+/// Where agent `a` works, as its row shows it: its default repository and
+/// how many more, or `workspace`.
+pub fn works_in(a: &agents::Answers) -> String {
+    match a.default_repo() {
+        Some(d) if a.repositories.len() > 1 => {
+            format!("{} +{}", d.name, a.repositories.len() - 1)
+        }
+        Some(d) => d.name.clone(),
+        None => "workspace".into(),
+    }
 }
 
 /// The lines of an agent's log the dashboard shows.
@@ -69,15 +90,19 @@ impl Sys for Agents<'_> {
                     running: st.running,
                     model: String::new(),
                     folder: String::new(),
+                    warnings: Vec::new(),
                     signing: String::new(),
                     error: None,
                 };
                 match agents::load(&self.root, &name) {
                     Ok(a) => {
                         row.model = a.model_spec().unwrap_or_else(|| "Telchar's default".into());
-                        let l = Layout::new(&self.root, &name).expect("a listed name");
-                        let folder = a.repository.clone().unwrap_or_else(|| l.workspace());
-                        row.folder = super::wizard::shown(&folder, &self.home);
+                        row.folder = works_in(&a);
+                        row.warnings = a
+                            .repositories
+                            .iter()
+                            .filter_map(|r| agents::repository_problem(r, &self.root, &self.homes))
+                            .collect();
                         row.signing = match &a.signing {
                             Signing::User { .. } => "unsigned, you sign".into(),
                             Signing::Agent { subkey } => subkey.clone(),
@@ -125,12 +150,12 @@ impl Sys for Agents<'_> {
                 dir.display()
             ));
         }
-        let repo = agents::load(&self.root, name)
-            .ok()
-            .and_then(|a| a.repository);
+        let repos: Vec<PathBuf> = agents::load(&self.root, name)
+            .map(|a| a.repositories.into_iter().map(|r| r.path).collect())
+            .unwrap_or_default();
         std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        // Its worktrees went with its folder: the repository forgets them.
-        if let Some(r) = repo {
+        // Its worktrees went with its folder: each repository forgets them.
+        for r in repos {
             let _ = telchar_core::git::command(&r)
                 .args(["worktree", "prune"])
                 .stdin(std::process::Stdio::null())
@@ -165,6 +190,8 @@ pub enum Action {
     New,
     /// The wizard for this agent.
     Edit(String),
+    /// The wizard's repositories screen for this agent, then its review.
+    Repos(String),
 }
 
 pub struct Dash {
@@ -232,16 +259,18 @@ impl Dash {
                 self.cursor = (self.cursor + 1).min(self.rows.len().saturating_sub(1))
             }
             Char('n') => return Action::New,
-            Char('r') => {
+            Char('R') => {
                 self.refresh(sys);
                 self.note.clear();
             }
-            Enter => {
+            Enter | Char('r') => {
                 if let Some(r) = self.current() {
                     if let Some(e) = &r.error {
                         self.note = format!("{} can't be changed: {e}", r.name);
-                    } else {
+                    } else if k.code == Enter {
                         return Action::Edit(r.name.clone());
+                    } else {
+                        return Action::Repos(r.name.clone());
                     }
                 }
             }
@@ -379,7 +408,7 @@ impl Dash {
             out.push(Line::styled(
                 format!(
                     "  {:<20}{:<10}{:<36}{:<34}{}",
-                    "NAME", "STATE", "MODEL", "FOLDER", "SIGNING"
+                    "NAME", "STATE", "MODEL", "WORKS IN", "SIGNING"
                 ),
                 dim,
             ));
@@ -390,13 +419,16 @@ impl Dash {
                 (true, false) => "stopped",
                 (false, false) => "no service",
             };
-            let s = match &r.error {
+            let mut s = match &r.error {
                 Some(e) => format!("  {:<20}{state:<10}{e}", r.name),
                 None => format!(
                     "  {:<20}{state:<10}{:<36}{:<34}{}",
                     r.name, r.model, r.folder, r.signing
                 ),
             };
+            if !r.warnings.is_empty() {
+                s.push_str(&format!("  ! {}", r.warnings.join("; ")));
+            }
             out.push(if i == self.cursor && self.mode == Mode::Normal {
                 Line::styled(s, rev)
             } else {
@@ -415,7 +447,7 @@ impl Dash {
                 bold,
             )),
             _ => out.push(Line::styled(
-                "↑↓ move  Enter change  n new  s start/stop  l log  u remove  r refresh  q quit".to_string(),
+                "↑↓ move  Enter change  r repositories  n new  s start/stop  l log  u remove  R refresh  q quit".to_string(),
                 dim,
             )),
         }
@@ -432,4 +464,4 @@ impl Dash {
 
 #[cfg(test)]
 #[path = "dash_tests.rs"]
-mod tests;
+pub(crate) mod tests;

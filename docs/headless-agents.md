@@ -37,18 +37,22 @@ sees and manages only this machine's agents.
 ### The dashboard
 
 Each agent's row shows its name, whether it's running (`running`,
-`stopped`, or `no service`), its model (`provider/model#effort`), the
-folder it works in, and how it signs: "unsigned, you sign", or its key's
-fingerprint. The keys:
+`stopped`, or `no service`), its model (`provider/model#effort`), where
+it works (its default repository and how many more, such as `app +2`, or
+`workspace`), and how it signs: "unsigned, you sign", or its key's
+fingerprint. A listed repository whose folder is gone, or that no longer
+passes the [checks](#its-repositories), is shown on the row as a warning
+(`! lib missing`); the agent keeps running. The keys:
 
 | Key | What it does |
 |---|---|
 | Enter | Opens the wizard on that agent, with its answers. |
+| `r` | Opens the wizard on its repositories (step 3), then goes straight to the review. |
 | `n` | Makes a new agent. |
 | `s` | Starts it, or stops it (it stays stopped until started again). An agent with no service gets one. |
 | `l` | Its log (`agent.log`): ↑↓ and PgUp/PgDn scroll, `g` and `G` go to the top and the end, `r` reloads, Esc goes back. |
-| `u` | Removes it, after asking: `y` removes its service and keeps its folder (`telchar headless NAME` sets it up again); `d` removes its folder too, with its keys, sessions and worktrees; `n` keeps it. |
-| `r`, `q` | Refresh; close. |
+| `u` | Removes it, after asking: `y` removes its service and keeps its folder (`telchar headless NAME` sets it up again); `d` removes its folder too, with its keys, sessions and worktrees (each of its repositories forgets them); `n` keeps it. |
+| `R`, `q` | Refresh (it also refreshes every two seconds); close. |
 
 ### The wizard
 
@@ -61,9 +65,37 @@ agent, each screen shows its answers; its name can't change.
    `sign` is taken by `telchar headless sign`.
 2. **Its folder:** where everything about it lives (see
    [Its folder](#its-folder)); shown, nothing to answer.
-3. **Where it works:** a repository (Tab completes the path), in a git
-   worktree per task. Your home folder and `/` are refused. Left empty, it
-   works in its own `workspace`.
+3. **Where it works:** a list of repositories
+   ([D110](decisions/d110.md)), each worked in through a git worktree per
+   task:
+
+   ```
+     * app   ~/code/app    default
+       lib   ~/code/lib
+
+     Requests at once: 4
+   ```
+
+   - **`a`** adds one: its path (Tab completes it, `~/` is your home),
+     then its name, offered from the folder's name (lowercased, other
+     characters made `-`). The name follows the agent name rule, is unique
+     in this agent, and can't change later: remove the repository and add
+     it again. A path is refused, with the reason, by the
+     [checks](#its-repositories), or when it's listed already (also
+     through a symlink, or in another case on a disk that ignores case),
+     inside a listed one, or holds one.
+   - **`d`** removes the one under the cursor. When it has worktrees under
+     the agent's folder, they're listed, unsigned ones first, and you
+     choose: `k` keeps them where they are, `c` removes the clean ones
+     when you save (git refuses one with changes), `n` keeps the
+     repository on the list. No branch is ever deleted: they're in your
+     repository.
+   - **`*`** makes it the default, used when a request names none. The
+     first one added is the default; removing the default makes the first
+     one left the default.
+   - **`p`** sets how many requests run at once, 1 to 16 (default 4).
+   - With no repositories, it works in its own `workspace`, one request
+     at a time.
 4. **Provider, sign-in, model and effort:**
    - the providers, those not tested with Telchar yet tagged `untested`;
      only sign-ins an agent can use on its own are offered (a key, a
@@ -110,7 +142,10 @@ agent, each screen shows its answers; its name can't change.
    - **Make a subkey of my key**, or **Import a key file**: see
      [Its signing key](#its-signing-key).
    - Changing an agent with a key, "keep its key" is offered.
-8. **Review:** the answers, the files it will write, and the exact
+8. **Review:** the answers (each repository with its worktrees folder,
+   the default and the limit), the files it will write, the
+   [per-repo config](#per-repo-config) that will be copied for each
+   repository (↑↓ and Space leave one out), and the exact
    command its service runs (`telchar __agent NAME`, and the
    `telchar --headless …` flags that amounts to). Enter saves them,
    installs (or reinstalls) its login service and starts it, then sends
@@ -162,8 +197,8 @@ Each agent lives in `agents/NAME` in Telchar's data folder
 | `agent.json` | Its saved answers. |
 | `home/` | Its `HOME`: its Telchar config (`home/.config/telchar/telchar.json` and `AGENTS.md`), its git config (`home/.gitconfig`), its saved keys and sessions, and its GPG home (`home/.gnupg`) when it has a key. |
 | `secrets/` | Keys kept for it. |
-| `workspace/` | Where it works when it has no repository. |
-| `worktrees/` | One git worktree of its repository per task, each on a branch of its own. |
+| `workspace/` | Where it works when it has no repositories. |
+| `worktrees/` | Git worktrees of its repositories, one per task, each on a branch of its own: `worktrees/REPO/TASK`, `REPO` being the repository's name in its list. (An agent saved by an older Telchar made them directly in `worktrees/`; `telchar headless sign` finds both.) |
 | `agent.log` | Its service's output. |
 
 Every folder is readable only by you (0700) and every file too (0600).
@@ -182,9 +217,14 @@ default.
 
 ```jsonc
 {
-  "version": 1,
+  "version": 2,
   "name": "worker",
-  "repository": "/home/me/code/app",   // none: it works in its workspace
+  "repositories": [                    // none: it works in its workspace
+    {"name": "app", "path": "/home/me/code/app"},
+    {"name": "lib", "path": "/home/me/code/lib", "leave_out": ["lib.jsonc"]}
+  ],
+  "default_repository": "app",         // one of the names; required with a list
+  "parallel": 4,                       // requests at once, 1 to 16
   "provider": "provider",
   "base_url": "http://gateway.example.invalid:8080", // for Bifrost: its gateway
   "model": "model",
@@ -207,8 +247,18 @@ default.
 }
 ```
 
-- **`repository`** must be a git repository, and neither your home folder
-  nor `/` (also through a symlink), as `telchar run` refuses them.
+- **`repositories`**: each one's name (the agent name rule, unique) and
+  its real path, as the wizard checked it; see
+  [Its repositories](#its-repositories). `leave_out` names your per-repo
+  files that match it but aren't copied for it.
+- **`default_repository`** is one of the names; **`parallel`** is 1 to 16
+  (default 4). An agent with no repositories runs one request at a time.
+- **Version 1** (an older Telchar's) had one `"repository"`. It's read as
+  a list of one, named from its folder (`repo` when the folder's name
+  can't make one), its default, with a limit of 1, so the agent behaves
+  as before. The file isn't rewritten until the wizard saves it, as
+  version 2; an older Telchar then refuses it ("saved by a newer
+  Telchar") rather than misreading it.
 - **`signing`** is one of:
   - `{"by": "user", "profile": {...}}`, the default: the agent commits
     unsigned, and you sign its work afterwards as the profile (name,
@@ -233,20 +283,65 @@ agent starts. Saving writes, from `agent.json`:
 
 - `home/.config/telchar/telchar.json`: the model (`provider/model#effort`),
   the agent, the deny rules, the step limit, web search, the sandbox's
-  write folders (and the repository's `.git`, which commits in its
+  write folders (and each repository's `.git`, which commits in its
   worktrees write), the chosen MCP servers and provider (copied from your
   own config, with `{env:...}` and `{file:...}` left as written, so no
   secret is copied), skills, Claude Code's tools setting, and `"bus":
   true`, `"tailbus": false`;
-- `home/.config/telchar/AGENTS.md`: work in a worktree per task, name
-  the branch in the answer, sign off when asked, and, when you sign,
-  commit unsigned and never push;
+- `home/.config/telchar/AGENTS.md`: its repositories and the default,
+  work in a worktree per task under `worktrees/REPO/`, never in another
+  folder, name the repository and branch in the answer, sign off when
+  asked, and, when you sign, commit unsigned and never push;
+- `home/.config/telchar/projects/`: copies of your per-repo config for
+  its repositories (see [Per-repo config](#per-repo-config));
 - `home/.gitconfig`: its git name and email, and `commit.gpgsign` and
   `tag.gpgSign`, `false` when you sign and `true` (with `user.signingkey`)
   when it has a key.
 
 These files are rewritten whenever the answers are saved, so change
 `agent.json`, not them.
+
+## Its repositories
+
+A repository is checked when the wizard adds it, again when the answers
+are saved, and on the dashboard: it must exist, still be at the real path
+saved (not moved, nor replaced by a symlink since), and be a git
+repository's top folder with `.git` a real folder (not a linked
+worktree's or a submodule's `.git` file, nor a symlink). It can't be `/`,
+your home folder or a folder above it (such as `/Users`), nor in the
+agents' folder, judged on its real path, so also through a symlink.
+
+How a request names one of them comes with the next stage of
+[D110](decisions/d110.md); until then the agent's `AGENTS.md` lists them,
+and it works in the default unless a request names another listed one.
+
+### Per-repo config
+
+Your [per-repo config](configuration.md#per-repo-config) applies to an
+agent's repositories as it does to your own sessions there: each
+`projects/*.json[c]` file whose `path` matches a repository is copied,
+with its `agents/`, `modes/` and `commands/` folders, into the agent's
+config folder (`home/.config/telchar/projects/`, its `path` set to that
+repository) when you save the agent. The agent never reads your config
+folder, so a change to your file reaches it the next time you save it.
+The review lists which files apply to which repository; you can leave one
+out.
+
+A copy can only tighten what the agent may do:
+
+- the agent's deny rules become policy statements too, which no
+  repository's permission rules or policies can lift;
+- `sandbox` (its write folders), `bus`, `tailbus`, `remote`,
+  `repo_warning`, a provider's `swap`, `shell.env.pass` and the settings
+  only your global file may set are left out of the copy, and saving says
+  so;
+- read-only, "ask the sender" and the protected paths aren't config, so a
+  copy can't change them.
+
+Its permission rules, model, MCP servers, agents and the rest apply. Its
+`{env:…}` and `{file:…}` are copied as written, so they read the agent's
+own environment and files. Git identity and the signing profile stay the
+agent's.
 
 ## What it runs: `telchar __agent`
 
@@ -264,7 +359,7 @@ The service runs `telchar __agent NAME`, a hidden subcommand. It reads
 - runs the headless session, the same code as `telchar --headless --name
   NAME`, in-process, with the model, agent, read-only and asks settings
   its answers give, in its `worktrees` folder, or its `workspace` without
-  a repository (the log shows it as the flags it amounts to);
+  repositories (the log shows it as the flags it amounts to);
 - is on the local bus under its name whatever its config or
   `TELCHAR_BUS` say. That holds for this process only: the commands it
   runs keep the variable as it is. It never joins tailbus.

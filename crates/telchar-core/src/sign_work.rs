@@ -310,6 +310,20 @@ pub fn worktrees(git: &Git, repo: &Path, folder: &Path) -> Result<Vec<Worktree>>
     Ok(found)
 }
 
+/// Whether the commit checked out in `dir` is unsigned (`%G?` is `N`):
+/// work the user hasn't signed yet.
+pub fn tip_unsigned(git: &Git, dir: &Path) -> bool {
+    git.text(dir, &["log", "-1", "--format=%G?"])
+        .is_ok_and(|s| s.trim() == "N")
+}
+
+/// Remove worktree `path` of `repo` with `git worktree remove`, which
+/// refuses one with changes or untracked files. Its branch stays.
+pub fn remove_worktree(git: &Git, repo: &Path, path: &Path) -> Result<()> {
+    let p = path.to_string_lossy();
+    git.out(repo, &["worktree", "remove", &p]).map(|_| ())
+}
+
 /// A worktree's changed tracked files and its leftovers.
 fn status(git: &Git, dir: &Path) -> Result<(Vec<String>, Vec<String>)> {
     let raw = git.out(
@@ -1597,7 +1611,21 @@ impl Args {
                     ),
                 };
                 let layout = crate::agents::Layout::new(agents, n).map_err(|e| anyhow!("{e}"))?;
-                (a.repository.clone(), Some(layout.worktrees()), saved)
+                // With several repositories (D110), `--repo` says whose
+                // work: each is signed on its own.
+                let repo = match a.repositories.as_slice() {
+                    [] => None,
+                    [r] => Some(r.path.clone()),
+                    list if self.repo.is_none() => bail!(
+                        "the agent {n} works in {}: sign one at a time with --repo PATH",
+                        list.iter()
+                            .map(|r| format!("{} ({})", r.name, r.path.display()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    _ => None,
+                };
+                (repo, Some(layout.worktrees()), saved)
             }
             None => (None, None, crate::agents::Profile::default()),
         };
