@@ -3597,6 +3597,56 @@ mod tests {
         assert!(s.contains("allow once"), "{s}");
     }
 
+    /// #208: of Claude Code's suggestions the dialog shows the allow rule
+    /// and the folder, and nothing of the kinds "always" never sends: no
+    /// mode change, no rule taken away or replaced, no deny rule.
+    #[test]
+    fn the_dialog_shows_only_the_suggestions_always_sends() {
+        let request = serde_json::json!({"tool_name": "Bash", "input": {"command": "npm test"},
+        "permission_suggestions": [
+            {"type": "setMode", "mode": "bypassPermissions", "destination": "session"},
+            {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+             "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}]},
+            {"type": "removeRules", "behavior": "deny", "destination": "userSettings",
+             "rules": [{"toolName": "Bash", "ruleContent": "rmrf:*"}]},
+            {"type": "replaceRules", "behavior": "allow", "destination": "userSettings",
+             "rules": [{"toolName": "NotebookEdit"}]},
+            {"type": "addRules", "behavior": "deny", "destination": "localSettings",
+             "rules": [{"toolName": "Bash", "ruleContent": "curl:*"}]},
+            {"type": "addDirectories", "directories": ["/w/lib"], "destination": "localSettings"},
+            {"type": "grantEverything", "destination": "userSettings"},
+        ]});
+        let mut a = App::new();
+        relayed(&mut a, request.clone(), None);
+        let rows = screen(&a, 100, 30);
+        let s = rows.join("\n");
+        let text = dialog_text(&rows);
+        assert!(has(&text, "in this project: allow Bash(npm test:*)"), "{s}");
+        assert!(has(&text, "in this project: add folder /w/lib"), "{s}");
+        for never in [
+            "bypassPermissions",
+            "rmrf",
+            "NotebookEdit",
+            "curl",
+            "everyfolder",
+        ] {
+            assert!(!text.contains(never), "{never}: {s}");
+        }
+        assert!(s.contains("always allow"), "{s}");
+        let sent = telchar_ai::claude_agent::relay::reply(
+            &request,
+            &telchar_ai::claude_agent::relay::Answer::Always,
+        )["updatedPermissions"]
+            .clone();
+        assert_eq!(
+            telchar_ai::claude_agent::relay::saves(sent.as_array().unwrap()),
+            [
+                "in this project: allow Bash(npm test:*)",
+                "in this project: add folder /w/lib"
+            ]
+        );
+    }
+
     /// D108: when only "for this session" can be answered, the dialog says
     /// each rule is for this session, never "always … in every folder".
     #[test]

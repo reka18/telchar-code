@@ -358,8 +358,9 @@ pub const MAX_SAVE_LINES: usize = 4;
 
 /// What permission updates allow, and where, one line each for the prompt,
 /// where first: `in this project: allow Bash(npm test:*)`, `in every
-/// folder: allow mcp__s__t`, `for this session: add folder /x`, `for this
-/// session: switch to acceptEdits mode`.
+/// folder: allow mcp__s__t`, `for this session: add folder /x`. Only the
+/// kinds a prompt shows ([`shown_suggestions`], #208): allow rules and
+/// folders.
 pub fn saves(suggestions: &[Value]) -> Vec<String> {
     let mut out = Vec::new();
     let mut push = |t: String| {
@@ -370,7 +371,7 @@ pub fn saves(suggestions: &[Value]) -> Vec<String> {
     for s in suggestions {
         let at = applies(&s["destination"]);
         match s["type"].as_str() {
-            Some("addRules") | Some("replaceRules") if s["behavior"] == "allow" => {
+            Some("addRules") if s["behavior"] == "allow" => {
                 for r in s["rules"].as_array().into_iter().flatten() {
                     if let Some(t) = rule_words(r) {
                         push(format!("{at}: allow {t}"));
@@ -384,11 +385,6 @@ pub fn saves(suggestions: &[Value]) -> Vec<String> {
                     }
                 }
             }
-            Some("setMode") => {
-                if let Some(m) = s["mode"].as_str() {
-                    push(format!("{at}: switch to {m} mode"));
-                }
-            }
             _ => {}
         }
     }
@@ -396,8 +392,9 @@ pub fn saves(suggestions: &[Value]) -> Vec<String> {
 }
 
 /// [`saves`] lines as "for this session" gives them, for a person who can
-/// only answer that (another session's turn, a bus ask): each rule for
-/// this session; a mode change, never made for the session, left out.
+/// only answer that (another session's turn, a bus ask): each for this
+/// session. A mode change, which an older Telchar's bus ask may still
+/// carry and which it never made for the session, is left out.
 pub fn for_session(lines: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for l in lines {
@@ -411,6 +408,106 @@ pub fn for_session(lines: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Where Claude Code saves a permission update, as it names them. A
+/// suggestion for anywhere else is never sent (#208): the prompt couldn't
+/// say where it applies.
+const DESTINATIONS: &[&str] = &[
+    "userSettings",
+    "localSettings",
+    "projectSettings",
+    "session",
+    "cliArg",
+];
+
+/// Claude Code's suggestions as the prompt shows them, and so as "always"
+/// and "for this session" send them (#208): the prompt shows exactly what
+/// the answer applies. Each is rebuilt from what's shown, so nothing
+/// unshown rides along:
+///
+/// - `addRules` with `behavior: allow`: its rules that read as a rule
+///   (`toolName`, and `ruleContent` when it's a string), shown as
+///   `allow …`;
+/// - `addDirectories`: its folders, shown as `add folder …`, each absolute
+///   and plain, and never `/`, the home folder or a folder above it;
+/// - only at a destination Claude Code names ([`DESTINATIONS`]).
+///
+/// Everything else is dropped, never sent: `setMode` (a relayed prompt
+/// never changes Claude Code's mode), `removeRules` and `replaceRules`
+/// (they take rules away, a deny rule included, which a line can't show
+/// safely), a deny or ask rule (the answer allows), and any kind Claude
+/// Code adds later.
+pub fn shown_suggestions(suggestions: &[Value]) -> Vec<Value> {
+    shown_suggestions_at(suggestions, dirs::home_dir().as_deref())
+}
+
+/// [`shown_suggestions`] with `home` as the home folder.
+pub fn shown_suggestions_at(suggestions: &[Value], home: Option<&std::path::Path>) -> Vec<Value> {
+    suggestions
+        .iter()
+        .filter_map(|s| {
+            let destination = s["destination"]
+                .as_str()
+                .filter(|d| DESTINATIONS.contains(d))?;
+            match s["type"].as_str()? {
+                "addRules" if s["behavior"] == "allow" => {
+                    let rules: Vec<Value> = s["rules"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(shown_rule)
+                        .collect();
+                    (!rules.is_empty()).then(|| {
+                        json!({"type": "addRules", "rules": rules,
+                            "behavior": "allow", "destination": destination})
+                    })
+                }
+                "addDirectories" => {
+                    let dirs: Vec<Value> = s["directories"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|d| d.as_str())
+                        .filter(|d| shown_folder(d, home))
+                        .map(|d| json!(d))
+                        .collect();
+                    (!dirs.is_empty()).then(|| {
+                        json!({"type": "addDirectories", "directories": dirs,
+                            "destination": destination})
+                    })
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// A suggested rule as the prompt shows it: its tool, and its content when
+/// it has some. None for a rule [`rule_text`] can't read (no tool, or
+/// content that isn't text).
+fn shown_rule(rule: &Value) -> Option<Value> {
+    let tool = rule["toolName"].as_str().filter(|t| !t.is_empty())?;
+    match &rule["ruleContent"] {
+        Value::Null => Some(json!({"toolName": tool})),
+        Value::String(c) if c.is_empty() => Some(json!({"toolName": tool})),
+        Value::String(c) => Some(json!({"toolName": tool, "ruleContent": c})),
+        _ => None,
+    }
+}
+
+/// Whether a suggested folder can be shown as `add folder …`: absolute,
+/// no empty, `.` or `..` steps, no control characters, and not `/`, the
+/// home folder or a folder above it.
+fn shown_folder(path: &str, home: Option<&std::path::Path>) -> bool {
+    let dir = path.strip_suffix('/').unwrap_or(path);
+    let Some(rest) = dir.strip_prefix('/') else {
+        return false;
+    };
+    !rest.is_empty()
+        && !path.chars().any(char::is_control)
+        && rest
+            .split('/')
+            .all(|step| !step.is_empty() && step != "." && step != "..")
+        && !home.is_some_and(|h| h.starts_with(dir))
 }
 
 /// Claude Code's tools that change a file: a rule is an `Edit` path rule,
@@ -569,15 +666,18 @@ pub fn fallback_rule_at(
 }
 
 /// What "always" sends Claude Code for `request` (D108): its own
-/// suggestions when they save anything, exactly as it made them; else the
+/// suggestions the prompt shows ([`shown_suggestions`], #208), when there
+/// are any; else the
 /// [`fallback_rule`] for the call, saved in the user's Claude settings
 /// (`userSettings`, for every folder); else nothing. Nothing, too, when
 /// the prompt couldn't show it all ([`MAX_SAVE_LINES`]).
 pub fn always_updates(request: &Value) -> Vec<Value> {
-    let suggestions = request["permission_suggestions"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let suggestions = shown_suggestions(
+        request["permission_suggestions"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    );
     match saves(&suggestions).len() {
         0 => {}
         n if n <= MAX_SAVE_LINES => return suggestions,
@@ -702,7 +802,6 @@ pub fn reply(request: &Value, answer: &Answer) -> Value {
         Answer::Session => {
             let updates: Vec<Value> = suggestions
                 .into_iter()
-                .filter(|s| s["type"] != "setMode")
                 .map(|mut s| {
                     s["destination"] = json!("session");
                     s
@@ -838,10 +937,8 @@ mod tests {
         assert_eq!(a.title, "Bash: npm test");
         assert_eq!(
             a.save,
-            vec![
-                "in this project: allow Bash(npm test:*)",
-                "for this session: switch to acceptEdits mode"
-            ]
+            vec!["in this project: allow Bash(npm test:*)"],
+            "a mode change is never shown, so never sent (#208)"
         );
         assert_eq!(a.reason.as_deref(), Some("ask rule"));
     }
@@ -857,13 +954,13 @@ mod tests {
         let r = reply(&request(), &Answer::Session);
         assert_eq!(r["behavior"], "allow");
         let up = r["updatedPermissions"].as_array().unwrap();
-        assert_eq!(up.len(), 1, "a mode change is never made for the session");
+        assert_eq!(up.len(), 1, "a mode change is never sent (#208)");
         assert_eq!(up[0]["destination"], "session");
         assert_eq!(up[0]["rules"][0]["ruleContent"], "npm test:*");
 
         let r = reply(&request(), &Answer::Always);
         let up = r["updatedPermissions"].as_array().unwrap();
-        assert_eq!(up.len(), 2);
+        assert_eq!(up.len(), 1, "a mode change is never sent (#208)");
         assert_eq!(up[0]["destination"], "localSettings");
 
         let r = reply(&request(), &Answer::Deny(None));
@@ -1078,6 +1175,15 @@ mod tests {
             vec!["for this session: allow mcp__a__b"]
         );
         assert!(for_session(&[]).is_empty());
+        // An older Telchar's bus ask may carry a mode change it never
+        // made for the session.
+        assert_eq!(
+            for_session(&[
+                "for this session: switch to acceptEdits mode".to_string(),
+                "in this project: add folder /x".to_string()
+            ]),
+            vec!["for this session: add folder /x"]
+        );
     }
 
     /// More suggestions than a prompt shows: no "always" at all, so a rule
@@ -1157,13 +1263,17 @@ mod tests {
         );
     }
 
-    /// A suggestion Claude Code made is kept exactly; one that saves
-    /// nothing (a deny rule, an unknown kind) counts as none.
+    /// A suggestion Claude Code made that the prompt shows is kept exactly;
+    /// one that it doesn't (a mode change, a deny rule, an unknown kind) is
+    /// never sent, and counts as none.
     #[test]
     fn claude_codes_own_suggestions_win() {
         let mut req = request();
         let r = reply(&req, &Answer::Always);
-        assert_eq!(r["updatedPermissions"], req["permission_suggestions"]);
+        assert_eq!(
+            r["updatedPermissions"],
+            json!([req["permission_suggestions"][0]])
+        );
         req["permission_suggestions"] = json!([
             {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "npm *"}],
              "behavior": "deny", "destination": "localSettings"},
@@ -1182,6 +1292,265 @@ mod tests {
             reply(&req, &Answer::Always)["updatedPermissions"],
             req["permission_suggestions"]
         );
+    }
+
+    const HOME: &str = "/Users/me";
+
+    fn shown_here(suggestions: Value) -> Vec<Value> {
+        shown_suggestions_at(
+            suggestions.as_array().unwrap(),
+            Some(std::path::Path::new(HOME)),
+        )
+    }
+
+    /// #208: each kind Claude Code suggests is either shown and sent as
+    /// shown, or dropped and never sent.
+    #[test]
+    fn each_kind_is_shown_and_sent_or_dropped() {
+        // addRules allow: shown as "allow …", sent.
+        let allow = json!({"type": "addRules", "behavior": "allow", "destination": "localSettings",
+            "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}, {"toolName": "WebSearch"}]});
+        assert_eq!(shown_here(json!([allow.clone()])), vec![allow.clone()]);
+        assert_eq!(
+            saves(std::slice::from_ref(&allow)),
+            vec![
+                "in this project: allow Bash(npm test:*)",
+                "in this project: allow WebSearch"
+            ]
+        );
+        // addDirectories: shown as "add folder …", sent.
+        let dirs = json!({"type": "addDirectories", "directories": ["/w/lib", "/opt/data/"],
+            "destination": "session"});
+        assert_eq!(shown_here(json!([dirs.clone()])), vec![dirs.clone()]);
+        assert_eq!(
+            saves(&[dirs]),
+            vec![
+                "for this session: add folder /w/lib",
+                "for this session: add folder /opt/data/"
+            ]
+        );
+        // Dropped, whatever they hold: a mode change (bypassPermissions or
+        // any other), rules taken away or replaced (allow or deny), a deny
+        // or ask rule, and a kind Claude Code adds later.
+        for dropped in [
+            json!({"type": "setMode", "mode": "bypassPermissions", "destination": "session"}),
+            json!({"type": "setMode", "mode": "acceptEdits", "destination": "localSettings"}),
+            json!({"type": "removeRules", "behavior": "deny", "destination": "userSettings",
+                "rules": [{"toolName": "Bash", "ruleContent": "rm:*"}]}),
+            json!({"type": "removeRules", "behavior": "allow", "destination": "localSettings",
+                "rules": [{"toolName": "Bash"}]}),
+            json!({"type": "replaceRules", "behavior": "allow", "destination": "userSettings",
+                "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}]}),
+            json!({"type": "replaceRules", "behavior": "deny", "destination": "userSettings",
+                "rules": []}),
+            json!({"type": "addRules", "behavior": "deny", "destination": "localSettings",
+                "rules": [{"toolName": "Bash", "ruleContent": "npm *"}]}),
+            json!({"type": "addRules", "behavior": "ask", "destination": "localSettings",
+                "rules": [{"toolName": "Read"}]}),
+            json!({"type": "grantEverything", "destination": "userSettings",
+                "rules": [{"toolName": "Bash"}], "behavior": "allow"}),
+            json!({"destination": "userSettings", "rules": [{"toolName": "Bash"}],
+                "behavior": "allow"}),
+            json!("addRules"),
+            json!(null),
+        ] {
+            assert!(shown_here(json!([dropped.clone()])).is_empty(), "{dropped}");
+            assert!(
+                saves(std::slice::from_ref(&dropped)).is_empty(),
+                "{dropped}"
+            );
+            // As Claude Code's only suggestion: "always" falls back to
+            // Telchar's own rule for the call and sends nothing of it.
+            let req = json!({"tool_name": "Bash", "input": {"command": "make check"},
+                "permission_suggestions": [dropped.clone()]});
+            let want = json!([{"type": "addRules", "behavior": "allow",
+                "destination": "userSettings",
+                "rules": [{"toolName": "Bash", "ruleContent": "make check"}]}]);
+            assert_eq!(reply(&req, &Answer::Always)["updatedPermissions"], want);
+            assert_eq!(
+                ask_of(&req).save,
+                vec!["in every folder: allow Bash(make check)"]
+            );
+        }
+    }
+
+    /// #208: a suggestion of a shown kind is cut to what the prompt can
+    /// show: an unknown destination, a rule with no tool or with content
+    /// that isn't text, a folder that isn't absolute and plain, or `/`,
+    /// the home folder or above it, are never sent; fields the prompt
+    /// doesn't show are left off.
+    #[test]
+    fn shown_kinds_are_cut_to_what_is_shown() {
+        for at in ["", "managedSettings", "flagSettings", "policySettings"] {
+            let s = json!([{"type": "addRules", "behavior": "allow", "destination": at,
+                "rules": [{"toolName": "Bash"}]}]);
+            assert!(shown_here(s).is_empty(), "{at}");
+        }
+        assert!(shown_here(
+            json!([{"type": "addRules", "behavior": "allow", "rules": [{"toolName": "Bash"}]}])
+        )
+        .is_empty());
+        for at in DESTINATIONS {
+            let s = json!([{"type": "addRules", "behavior": "allow", "destination": at,
+                "rules": [{"toolName": "Bash"}]}]);
+            assert_eq!(shown_here(s.clone()), s.as_array().unwrap().clone(), "{at}");
+        }
+        let s = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+            "extra": {"anything": true},
+            "rules": [{"toolName": ""}, {"ruleContent": "x"}, {"toolName": "Bash", "ruleContent": 7},
+                {"toolName": "Bash", "ruleContent": ""}, {"toolName": "Read", "ruleContent": "//a",
+                 "other": 1}]}]);
+        assert_eq!(
+            shown_here(s),
+            vec![
+                json!({"type": "addRules", "behavior": "allow", "destination": "localSettings",
+                "rules": [{"toolName": "Bash"}, {"toolName": "Read", "ruleContent": "//a"}]})
+            ]
+        );
+        assert!(shown_here(json!([{"type": "addRules", "behavior": "allow",
+            "destination": "localSettings", "rules": [{"toolName": ""}]}]))
+        .is_empty());
+        let s = json!([{"type": "addDirectories", "destination": "localSettings", "directories": [
+            "/", "//", HOME, "/Users", "/Users/me/", "lib", "~/lib", "/a/../b", "/a/./b", "/a//b",
+            "/a\nb", "/a\u{1b}[2Jb", "", 7, null, "/Users/me/src", "/Users/meow"]}]);
+        assert_eq!(
+            shown_here(s),
+            vec![
+                json!({"type": "addDirectories", "destination": "localSettings",
+                "directories": ["/Users/me/src", "/Users/meow"]})
+            ]
+        );
+        assert!(shown_here(json!([{"type": "addDirectories",
+            "destination": "localSettings", "directories": ["/"]}]))
+        .is_empty());
+    }
+
+    /// #208: mixed suggestions. The prompt's lines and the reply match
+    /// exactly, for "always" and "for this session"; the kinds the prompt
+    /// doesn't show are never sent and never count against the lines that
+    /// fit.
+    #[test]
+    fn mixed_suggestions_send_exactly_what_is_shown() {
+        let req = json!({"tool_name": "Bash", "input": {"command": "npm test"},
+            "tool_use_id": "toolu_m", "permission_suggestions": [
+            {"type": "setMode", "mode": "bypassPermissions", "destination": "session"},
+            {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+             "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}]},
+            {"type": "removeRules", "behavior": "deny", "destination": "userSettings",
+             "rules": [{"toolName": "Bash", "ruleContent": "rm:*"}]},
+            {"type": "replaceRules", "behavior": "allow", "destination": "userSettings",
+             "rules": [{"toolName": "Bash"}]},
+            {"type": "addRules", "behavior": "deny", "destination": "localSettings",
+             "rules": [{"toolName": "Bash", "ruleContent": "curl:*"}]},
+            {"type": "somethingNew", "destination": "userSettings"},
+            {"type": "addDirectories", "directories": ["/w/lib", "/"],
+             "destination": "localSettings"},
+            {"type": "addRules", "behavior": "allow", "destination": "userSettings",
+             "rules": [{"toolName": "WebSearch"}, {"toolName": "Read", "ruleContent": "//w/**"}]},
+        ]});
+        let lines = vec![
+            "in this project: allow Bash(npm test:*)",
+            "in this project: add folder /w/lib",
+            "in every folder: allow WebSearch",
+            "in every folder: allow Read(//w/**), everything in the folder /w",
+        ];
+        assert_eq!(ask_of(&req).save, lines);
+        let always = reply(&req, &Answer::Always);
+        assert_eq!(
+            always["updatedPermissions"],
+            json!([
+                {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+                 "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}]},
+                {"type": "addDirectories", "directories": ["/w/lib"],
+                 "destination": "localSettings"},
+                {"type": "addRules", "behavior": "allow", "destination": "userSettings",
+                 "rules": [{"toolName": "WebSearch"}, {"toolName": "Read", "ruleContent": "//w/**"}]},
+            ])
+        );
+        let sent = always["updatedPermissions"].as_array().unwrap();
+        assert_eq!(saves(sent), lines);
+        let session = reply(&req, &Answer::Session);
+        let sent = session["updatedPermissions"].as_array().unwrap();
+        assert!(sent.iter().all(|s| s["destination"] == "session"));
+        assert_eq!(saves(sent), for_session(&ask_of(&req).save));
+        assert_eq!(
+            for_session(&ask_of(&req).save),
+            vec![
+                "for this session: allow Bash(npm test:*)",
+                "for this session: add folder /w/lib",
+                "for this session: allow WebSearch",
+                "for this session: allow Read(//w/**), everything in the folder /w",
+            ]
+        );
+    }
+
+    /// Bounded property (#208): whatever mix of kinds Claude Code
+    /// suggests, in any order, "always" sends only shown kinds, and what it
+    /// sends reads back as exactly the prompt's lines; "for this session"
+    /// as exactly the lines for this session; past the lines that fit,
+    /// nothing at all.
+    #[test]
+    fn whatever_the_mix_the_reply_is_what_is_shown() {
+        let kinds = [
+            json!({"type": "addRules", "behavior": "allow", "destination": "localSettings",
+                "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}]}),
+            json!({"type": "addDirectories", "directories": ["/w/lib"], "destination": "session"}),
+            json!({"type": "setMode", "mode": "bypassPermissions", "destination": "session"}),
+            json!({"type": "removeRules", "behavior": "deny", "destination": "userSettings",
+                "rules": [{"toolName": "Bash"}]}),
+            json!({"type": "replaceRules", "behavior": "allow", "destination": "userSettings",
+                "rules": [{"toolName": "Edit"}]}),
+            json!({"type": "addRules", "behavior": "deny", "destination": "localSettings",
+                "rules": [{"toolName": "Bash", "ruleContent": "rm:*"}]}),
+            json!({"type": "future", "destination": "userSettings"}),
+            json!({"type": "addRules", "behavior": "allow", "destination": "userSettings",
+                "rules": [{"toolName": "WebSearch"}, {"toolName": "Agent"}, {"toolName": "TodoWrite"}]}),
+        ];
+        for mask in 0u32..(1 << kinds.len()) {
+            for reversed in [false, true] {
+                let mut mix: Vec<Value> = (0..kinds.len())
+                    .filter(|i| mask & (1 << i) != 0)
+                    .map(|i| kinds[i].clone())
+                    .collect();
+                if reversed {
+                    mix.reverse();
+                }
+                // A command with a `*` gets no rule of Telchar's: only
+                // Claude Code's suggestions can be saved.
+                let req = json!({"tool_name": "Bash", "input": {"command": "ls *"},
+                    "permission_suggestions": mix});
+                let lines = ask_of(&req).save;
+                assert!(lines.len() <= MAX_SAVE_LINES, "{mask}");
+                let always = reply(&req, &Answer::Always);
+                let sent = always["updatedPermissions"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                assert!(
+                    sent.iter()
+                        .all(|s| (s["type"] == "addRules" && s["behavior"] == "allow")
+                            || s["type"] == "addDirectories"),
+                    "{mask}: {sent:?}"
+                );
+                assert_eq!(saves(&sent), lines, "{mask}");
+                let session = reply(&req, &Answer::Session);
+                let sent = session["updatedPermissions"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                assert_eq!(saves(&sent), for_session(&lines), "{mask}");
+                let shown_count = [0, 1, 7]
+                    .iter()
+                    .filter(|i| mask & (1 << *i) != 0)
+                    .map(|i| [1, 1, 0, 0, 0, 0, 0, 3][*i])
+                    .sum::<usize>();
+                if shown_count > MAX_SAVE_LINES {
+                    assert!(lines.is_empty(), "{mask}");
+                } else {
+                    assert_eq!(lines.len(), shown_count, "{mask}");
+                }
+            }
+        }
     }
 
     /// Nothing to save (no suggestion, no rule to make): "for this session"

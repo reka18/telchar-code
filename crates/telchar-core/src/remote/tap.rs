@@ -2656,6 +2656,77 @@ mod tests {
         );
     }
 
+    /// #208: Claude Code suggests every kind of update at once. The phone
+    /// sees only the allow rule and the folder, and its answer, "always"
+    /// in this session's turn or "for this session" in a turn another
+    /// session started, sends exactly what its `save` lines say.
+    #[test]
+    fn a_phone_answer_sends_only_the_suggestions_it_shows() {
+        use telchar_ai::claude_agent::relay::{self, Relay};
+        let request = json!({"tool_name": "Bash", "input": {"command": "npm test"},
+            "tool_use_id": "toolu_mix", "permission_suggestions": [
+            {"type": "setMode", "mode": "bypassPermissions", "destination": "session"},
+            {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+             "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}]},
+            {"type": "removeRules", "behavior": "deny", "destination": "userSettings",
+             "rules": [{"toolName": "Bash", "ruleContent": "rm:*"}]},
+            {"type": "replaceRules", "behavior": "allow", "destination": "userSettings",
+             "rules": [{"toolName": "Edit"}]},
+            {"type": "addDirectories", "directories": ["/w/lib"], "destination": "localSettings"},
+            {"type": "grantEverything", "destination": "userSettings"},
+        ]});
+        for (origin, reply, answer, lines) in [
+            (
+                None,
+                Reply::Always,
+                relay::Answer::Always,
+                json!([
+                    "in this project: allow Bash(npm test:*)",
+                    "in this project: add folder /w/lib"
+                ]),
+            ),
+            (
+                Some("worker"),
+                Reply::Always,
+                relay::Answer::Session,
+                json!([
+                    "for this session: allow Bash(npm test:*)",
+                    "for this session: add folder /w/lib"
+                ]),
+            ),
+        ] {
+            let hub = on();
+            let tap = hub.tap_for("ses_mix", Info::default(), 0);
+            let slot = TapSlot::default();
+            slot.set(tap.clone());
+            let gate = crate::permission::Gate::new(vec![], slot.asker(Arc::new(Fixed(reply))));
+            gate.set_origin(origin.map(str::to_string));
+            tap.turn_start(&Origin::terminal(), Some("x"));
+            let r = crate::providers::claude_agent::SessionRelay {
+                gate,
+                questioner: None,
+                turn: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                between: false,
+            };
+            assert_eq!(r.permission(&relay::ask_of(&request)), answer);
+            let evs = tap
+                .mirror()
+                .unwrap()
+                .subscribe(Some((hub.epoch(), 0)))
+                .events;
+            let p = evs.iter().find(|e| e["type"] == "permission").unwrap();
+            assert_eq!(p["save"], lines, "{origin:?}");
+            assert_eq!(p.get("always").is_some(), origin.is_none(), "{p}");
+            let sent = relay::reply(&request, &answer)["updatedPermissions"].clone();
+            let sent = sent.as_array().unwrap();
+            assert_eq!(json!(relay::saves(sent)), lines, "{origin:?}");
+            assert!(sent
+                .iter()
+                .all(|s| s["type"] == "addRules" || s["type"] == "addDirectories"));
+            hub.release("ses_mix");
+        }
+    }
+
     /// D109: a background agent's prompt between turns reaches the phone
     /// headed with the agent, still one a phone may answer "always"; one
     /// nobody answers in time is refused as nobody can answer now, which
