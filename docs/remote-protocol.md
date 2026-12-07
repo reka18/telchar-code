@@ -1279,7 +1279,9 @@ is dismissed (`reply` null), as when its dialog is closed. That replaces
 answers it: Claude Code cancelling a request it asked (its own tools,
 [D96](../DECISIONLOG.md#d96), a background agent's prompt included), or a
 headless agent that stopped waiting for its ask
-([D101](../DECISIONLOG.md#d101)). It closes everywhere with
+([D101](../DECISIONLOG.md#d101)) because it is stopping, its sender left
+or Claude Code withdrew the prompt (one nobody answered in time is
+`timeout`). It closes everywhere with
 `prompt_resolved` `by: {"kind": "withdrawn", "name": "Claude Code"}` (or
 the agent's name), `reply` `reject` for a permission and null for a
 question, though nobody refused it: close the prompt, and say it was

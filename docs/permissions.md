@@ -518,7 +518,11 @@ them, such as its MCP servers).
   goes without a word; a phone, `telchar serve` client or editor showing
   it; and a headless agent's ask, which its sender's prompt closes for.
   Nothing is sent back to Claude Code for it, and an answer that comes
-  later goes nowhere.
+  later goes nowhere. A prompt Claude Code asked closes the same way when
+  Claude Code exits while it waits. The one exception is `telchar run`'s
+  terminal prompt, which can't be taken back: it stays until you answer,
+  and that answer goes nowhere
+  ([#223](https://github.com/reka18/telchar-code/issues/223)).
 - **What *always* saves** ([D108](decisions/d108.md)) is shown in the
   prompt, every rule with where it applies, first: `in every folder: allow
   mcp__github__get_issue`. A long rule keeps its start and end and loses
