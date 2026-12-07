@@ -985,47 +985,202 @@ fn permission_answer(line: &str) -> Option<Reply> {
     })
 }
 
-impl Asker for Terminal {
-    fn ask(&self, req: &Request) -> Reply {
-        let tty = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/tty");
-        let Ok(mut tty) = tty else {
-            return Reply::Reject(Some(NO_TERMINAL_REFUSAL.into()));
+/// How often a prompt another place may close (Claude Code withdrawing
+/// it, #223) checks whether it was.
+const TERMINAL_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether `fd` has input within `timeout`. `select`, not `poll`: macOS's
+/// `poll` doesn't work on terminal devices.
+pub(crate) fn wait_readable(
+    fd: std::os::fd::RawFd,
+    timeout: std::time::Duration,
+) -> std::io::Result<bool> {
+    if fd < 0 || fd as usize >= libc::FD_SETSIZE {
+        return Err(std::io::Error::other(
+            "the terminal's descriptor is out of range",
+        ));
+    }
+    // SAFETY: an fd_set zeroed and filled with one in-range descriptor,
+    // and a timeval, both valid for the call.
+    unsafe {
+        let mut set: libc::fd_set = std::mem::zeroed();
+        libc::FD_ZERO(&mut set);
+        libc::FD_SET(fd, &mut set);
+        let mut tv = libc::timeval {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_usec: timeout.subsec_micros() as libc::suseconds_t,
         };
-        let mut full = false;
-        loop {
-            let _ = write!(tty, "{}", permission_prompt(req, full));
-            let _ = tty.flush();
-            let mut line = Vec::new();
-            let mut buf = [0u8; 1];
-            let mut open = false;
-            while let Ok(1) = tty.read(&mut buf) {
+        let r = libc::select(
+            fd + 1,
+            &mut set,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut tv,
+        );
+        if r < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(e);
+        }
+        Ok(r > 0 && libc::FD_ISSET(fd, &set))
+    }
+}
+
+/// How reading an answer on the terminal ended.
+enum Typed {
+    /// A line, without its newline.
+    Line(Vec<u8>),
+    /// The terminal closed before anything was typed.
+    Closed,
+    /// The prompt was settled elsewhere first: by whom.
+    Settled(telchar_core::race::Answerer),
+}
+
+/// Who settled a prompt, once someone did; never, for a prompt only this
+/// terminal answers.
+type Settled<'a> = Option<&'a dyn Fn() -> Option<telchar_core::race::Answerer>>;
+
+/// Read one line from `tty` (in its line discipline: the kernel echoes and
+/// edits it), until `settled` says the prompt was settled elsewhere. A line
+/// typed in full after that is dropped too. Settled, whatever was typed
+/// and not read yet is thrown away, so none of it reaches the next prompt
+/// or the shell.
+fn read_typed(tty: &mut std::fs::File, settled: Settled) -> Typed {
+    use std::os::fd::AsRawFd;
+    let fd = tty.as_raw_fd();
+    let gone = |tty: &std::fs::File| {
+        let by = settled.and_then(|s| s())?;
+        drop_typed_ahead(tty);
+        Some(by)
+    };
+    let mut line = Vec::new();
+    let mut open = false;
+    let mut buf = [0u8; 1];
+    loop {
+        if let Some(by) = gone(tty) {
+            return Typed::Settled(by);
+        }
+        if settled.is_some() {
+            match wait_readable(fd, TERMINAL_POLL) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                // Can't wait on it: read as before, uninterrupted.
+                Err(_) => {}
+            }
+        }
+        match tty.read(&mut buf) {
+            Ok(1) => {
                 open = true;
                 if buf[0] == b'\n' {
                     break;
                 }
                 line.push(buf[0]);
             }
-            if !open {
-                return Reply::Reject(None);
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => break,
+        }
+    }
+    // Settled while the line was being typed: the answer is too late.
+    if let Some(by) = gone(tty) {
+        return Typed::Settled(by);
+    }
+    if open {
+        Typed::Line(line)
+    } else {
+        Typed::Closed
+    }
+}
+
+/// Throw away what was typed on `tty` and not read yet: keys meant for a
+/// prompt that's gone never answer the next one or reach the shell.
+fn drop_typed_ahead(tty: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: tcflush on a terminal descriptor this process owns.
+    unsafe {
+        libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH);
+    }
+}
+
+/// What the terminal says when a prompt it showed was settled elsewhere,
+/// as the TUI does: Claude Code withdrew it (#203), a phone answered it,
+/// or nobody did in time.
+fn settled_notice(by: &telchar_core::race::Answerer) -> String {
+    if by.is_withdrawn() {
+        format!(
+            "{} withdrew the prompt: nothing was answered.",
+            crate::tui::display_safe(&by.name)
+        )
+    } else if by.kind == "timeout" || by.name.is_empty() {
+        "Nobody answered in time: refused.".to_string()
+    } else {
+        format!("Answered on {}.", crate::tui::display_safe(&by.name))
+    }
+}
+
+/// Close the prompt on `tty`: end the line it was typed on and say why.
+fn close_prompt(tty: &mut std::fs::File, by: &telchar_core::race::Answerer) {
+    let _ = write!(tty, "\n\x1b[2m{}\x1b[0m\n", settled_notice(by));
+    let _ = tty.flush();
+}
+
+/// Who settled `race`, once someone did.
+fn settled_by<T: Clone>(
+    race: &telchar_core::race::Race<T>,
+) -> Option<telchar_core::race::Answerer> {
+    race.won().map(|(_, by)| by)
+}
+
+impl Terminal {
+    /// The permission prompt on the terminal; `None` once `settled` says
+    /// it was settled elsewhere (closed with a notice).
+    fn permission(&self, req: &Request, settled: Settled) -> Option<Reply> {
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty");
+        let Ok(mut tty) = tty else {
+            // No terminal (D100): nothing shows, so nothing is closed.
+            return Some(Reply::Reject(Some(NO_TERMINAL_REFUSAL.into())));
+        };
+        // Keys typed before it showed (for a prompt withdrawn meanwhile)
+        // don't answer it.
+        drop_typed_ahead(&tty);
+        let mut full = false;
+        loop {
+            let _ = write!(tty, "{}", permission_prompt(req, full));
+            let _ = tty.flush();
+            let line = match read_typed(&mut tty, settled) {
+                Typed::Line(l) => l,
+                Typed::Closed => return Some(Reply::Reject(None)),
+                Typed::Settled(by) => {
+                    close_prompt(&mut tty, &by);
+                    return None;
+                }
+            };
             match permission_answer(&String::from_utf8_lossy(&line)) {
-                Some(r) => return r,
+                Some(r) => return Some(r),
                 None => full = true,
             }
         }
     }
-}
 
-impl telchar_core::question::Questioner for Terminal {
-    fn ask(&self, prompts: &[telchar_core::question::Prompt]) -> Option<Vec<Vec<String>>> {
-        let mut tty = std::fs::OpenOptions::new()
+    /// The questions on the terminal; `Some(None)` when dismissed (or no
+    /// terminal), `None` once `settled` says they were settled elsewhere.
+    fn questions(
+        &self,
+        prompts: &[telchar_core::question::Prompt],
+        settled: Settled,
+    ) -> Option<telchar_core::question::Answers> {
+        let Ok(mut tty) = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open("/dev/tty")
-            .ok()?;
+        else {
+            return Some(None);
+        };
+        drop_typed_ahead(&tty);
         let mut answers = Vec::new();
         for p in prompts {
             let _ = write!(
@@ -1061,20 +1216,59 @@ impl telchar_core::question::Questioner for Terminal {
                 }
             );
             let _ = tty.flush();
-            let mut line = String::new();
-            let mut buf = [0u8; 1];
-            while let Ok(1) = tty.read(&mut buf) {
-                if buf[0] == b'\n' {
-                    break;
+            let line: String = match read_typed(&mut tty, settled) {
+                // Byte by byte, as before.
+                Typed::Line(l) => l.iter().map(|&b| b as char).collect(),
+                Typed::Closed => String::new(),
+                Typed::Settled(by) => {
+                    close_prompt(&mut tty, &by);
+                    return None;
                 }
-                line.push(buf[0] as char);
-            }
+            };
             if line.trim() == "q" {
-                return None;
+                return Some(None);
             }
             answers.push(telchar_core::question::interpret(&line, p));
         }
-        Some(answers)
+        Some(Some(answers))
+    }
+}
+
+impl Asker for Terminal {
+    fn ask(&self, req: &Request) -> Reply {
+        self.permission(req, None).unwrap_or(Reply::Reject(None))
+    }
+
+    /// Closed with a notice once settled elsewhere (Claude Code withdrew
+    /// it, #223): the read ends, and what was typed goes nowhere.
+    fn ask_racing(
+        &self,
+        req: &Request,
+        _by: Option<&str>,
+        race: &telchar_core::race::Race<Reply>,
+    ) -> Option<Reply> {
+        if race.is_won() {
+            return None;
+        }
+        self.permission(req, Some(&|| settled_by(race)))
+    }
+}
+
+impl telchar_core::question::Questioner for Terminal {
+    fn ask(&self, prompts: &[telchar_core::question::Prompt]) -> Option<Vec<Vec<String>>> {
+        self.questions(prompts, None).flatten()
+    }
+
+    /// As [`Terminal::ask_racing`]: closed once settled elsewhere.
+    fn ask_racing(
+        &self,
+        prompts: &[telchar_core::question::Prompt],
+        race: &telchar_core::race::Race<telchar_core::question::Answers>,
+    ) -> Option<telchar_core::question::Answers> {
+        if race.is_won() {
+            return None;
+        }
+        self.questions(prompts, Some(&|| settled_by(race)))
     }
 }
 

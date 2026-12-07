@@ -1,0 +1,418 @@
+//! `telchar run`'s terminal prompt for a request Claude Code withdraws
+//! (`control_cancel_request`, #203, #223): the prompt closes with a notice
+//! instead of waiting for an answer nobody needs, nothing typed for it
+//! reaches the next prompt, an answer racing the withdrawal answers at most
+//! once, a question closes the same way, and a prompt nobody withdraws is answered as before. With no
+//! terminal, the request is refused at once.
+//!
+//! Claude Code is a fake `claude` (`TELCHAR_CLAUDE_PATH`): a script that
+//! answers Telchar's control requests, sends the permission requests the
+//! test plans, waits for the test's go-ahead files, then replays the text
+//! turn of the `text` recording. It logs everything Telchar sends it. No
+//! real `claude`, config or home.
+
+use crate::harness::{self, Env};
+use crate::tui::Ui;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::time::Duration;
+
+const FAKE: &str = r#"
+import json, os, sys, threading, time
+D = os.environ["FAKE_DIR"]
+lines = [json.loads(l) for l in open(os.environ["FAKE_REC"]) if l.strip()]
+init = next(l["message"]["response"]["response"] for l in lines
+            if l.get("from") == "claude" and l["message"].get("type") == "control_response"
+            and "models" in (l["message"]["response"].get("response") or {}))
+turn, found = [], False
+for l in lines[1:]:
+    if l.get("from") == "sdk":
+        if found:
+            break
+        found = l["message"].get("type") == "user"
+        continue
+    if found and l.get("from") == "claude":
+        m = l["message"]
+        # Telchar's tool server, connected.
+        if m.get("type") == "system" and m.get("subtype") == "init":
+            m["mcp_servers"] = [{"name": "telchar", "status": "connected"}]
+        turn.append(m)
+old = next(m["session_id"] for m in turn if "session_id" in m)
+new = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--session-id=")), None)
+out_lock = threading.Lock()
+answers = {}
+cv = threading.Condition()
+log = open(os.path.join(D, "received.jsonl"), "a")
+
+def send(m):
+    s = json.dumps(m)
+    if new:
+        s = s.replace(old, new)
+    with out_lock:
+        sys.stdout.write(s + "\n")
+        sys.stdout.flush()
+
+def until(f, secs):
+    end = time.time() + secs
+    while not f() and time.time() < end:
+        time.sleep(0.02)
+
+def play(plan):
+    for step in plan:
+        if "ask" in step:
+            i = step["ask"]
+            send({"type": "control_request", "request_id": i, "request": {
+                "subtype": "can_use_tool", "tool_name": "Bash", "display_name": "Bash",
+                "input": {"command": "touch " + i, "description": "mark"},
+                "tool_use_id": "toolu_" + i}})
+        elif "question" in step:
+            i = step["question"]
+            send({"type": "control_request", "request_id": i, "request": {
+                "subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+                "input": {"questions": [{"question": "Review the lexer too?", "header": "Scope",
+                    "options": [{"label": "Yes", "description": "Review it too"},
+                                {"label": "No", "description": "Parser only"}],
+                    "multiSelect": False}]},
+                "tool_use_id": "toolu_" + i}})
+        elif "wait" in step:
+            until(lambda: os.path.exists(os.path.join(D, step["wait"])), 30)
+        elif "cancel" in step:
+            send({"type": "control_cancel_request", "request_id": step["cancel"]})
+        elif "answered" in step:
+            with cv:
+                cv.wait_for(lambda: step["answered"] in answers, step.get("within", 30))
+
+def turn_of(first):
+    if first:
+        play(json.load(open(os.path.join(D, "plan.json"))))
+    for m in turn:
+        send(m)
+    open(os.path.join(D, "done"), "a").close()
+
+for raw in sys.stdin:
+    try:
+        m = json.loads(raw)
+    except ValueError:
+        continue
+    log.write(raw if raw.endswith("\n") else raw + "\n")
+    log.flush()
+    t = m.get("type")
+    if t == "control_request":
+        r = {"subtype": "success", "request_id": m["request_id"]}
+        if m["request"].get("subtype") == "initialize":
+            # Telchar's guard on its hosting files registered: Claude
+            # Code's own tools, whose prompts Telchar relays.
+            r["response"] = dict(init, pid=os.getpid(), hooks_applied=True,
+                                 hook_on_failure_supported=True)
+        send({"type": "control_response", "response": r})
+    elif t == "control_response":
+        with cv:
+            answers[m["response"].get("request_id")] = m
+            cv.notify_all()
+    elif t == "user":
+        # Only the first turn anywhere plays the plan.
+        try:
+            os.close(os.open(os.path.join(D, "planned"), os.O_CREAT | os.O_EXCL))
+            first = True
+        except FileExistsError:
+            first = False
+        threading.Thread(target=turn_of, args=(first,), daemon=True).start()
+"#;
+
+/// What the fake says, as the `text` recording has it.
+const REPLY: &str = "COPPER-OTTER";
+
+struct Fake {
+    dir: PathBuf,
+    vars: Vec<(String, String)>,
+}
+
+impl Fake {
+    /// The fake `claude` in `e`, playing `plan` in its first turn; `None`
+    /// without `python3`.
+    fn new(e: &Env, plan: Value) -> Option<Fake> {
+        let Some(py) = harness::python() else {
+            eprintln!("skipped: python3 is not installed");
+            return None;
+        };
+        let dir = e.root.join("fake-claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fake.py"), FAKE).unwrap();
+        std::fs::write(dir.join("plan.json"), plan.to_string()).unwrap();
+        let bin = dir.join("claude");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nexec '{py}' -I -B '{}' \"$@\"\n",
+                dir.join("fake.py").display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rec = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../telchar-core/tests/fixtures/claude-agent/recordings/text.jsonl");
+        std::fs::write(
+            e.config_dir.join("telchar.json"),
+            json!({"model": "claude-agent/haiku", "permissions": []}).to_string(),
+        )
+        .unwrap();
+        let p = |p: &std::path::Path| p.display().to_string();
+        let vars = vec![
+            ("TELCHAR_CLAUDE_PATH".to_string(), p(&bin)),
+            ("FAKE_DIR".to_string(), p(&dir)),
+            ("FAKE_REC".to_string(), p(&rec)),
+        ];
+        Some(Fake { dir, vars })
+    }
+
+    fn vars(&self) -> Vec<(&str, &str)> {
+        self.vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+
+    /// Let the plan's `wait` for `name` go on.
+    fn go(&self, name: &str) {
+        std::fs::write(self.dir.join(name), "").unwrap();
+    }
+
+    /// Telchar's answers to permission request `id`.
+    fn answers_to(&self, id: &str) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.join("received.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|m| m["type"] == "control_response" && m["response"]["request_id"] == id)
+            .collect()
+    }
+
+    /// Wait (polling, at most 20 s) until `id` has an answer.
+    async fn answered(&self, id: &str) -> Vec<Value> {
+        for _ in 0..400 {
+            let a = self.answers_to(id);
+            if !a.is_empty() {
+                return a;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.answers_to(id)
+    }
+}
+
+fn behavior(answer: &Value) -> &str {
+    answer["response"]["response"]["behavior"]
+        .as_str()
+        .unwrap_or_default()
+}
+
+const RUN: &str = "run --title Marker 'Remember the marker.'";
+const WITHDREW: &str = "Claude Code withdrew the prompt: nothing was answered.";
+
+/// The run in a terminal, with the fake.
+fn start(e: &Env, fake: &Fake) -> Option<Ui> {
+    Ui::start_with(e, RUN, &fake.vars())
+}
+
+/// The run ends with the fake's reply, and well.
+async fn finishes(ui: &mut Ui) {
+    ui.wait_for(REPLY).await;
+    ui.read_to_end().await;
+    assert!(
+        ui.status().await.success(),
+        "{}",
+        crate::tui::plain(&ui.screen)
+    );
+}
+
+// A prompt Claude Code withdraws while it shows closes with a notice, and
+// is never answered. What was typed for it (no Enter yet) goes nowhere:
+// the next prompt's answer is only what's typed for that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_claude_code_withdraws_closes_on_the_terminal() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(
+        &e,
+        json!([
+            {"ask": "w1"}, {"wait": "go"}, {"cancel": "w1"},
+            {"ask": "w2"}, {"answered": "w2"}
+        ]),
+    ) else {
+        return;
+    };
+    let Some(mut ui) = start(&e, &fake) else {
+        return;
+    };
+    ui.wait_for("touch w1").await;
+    ui.wait_for("[y/a/v/N] >").await;
+    // Typed, not sent: a stale `y` would answer the next prompt "zqy".
+    ui.send(b"zq").await;
+    ui.wait_for("> zq").await;
+    fake.go("go");
+    ui.wait_for(WITHDREW).await;
+    ui.wait_for("touch w2").await;
+    ui.send(b"y\n").await;
+    let w2 = fake.answered("w2").await;
+    finishes(&mut ui).await;
+    assert!(
+        fake.answers_to("w1").is_empty(),
+        "{:?}",
+        fake.answers_to("w1")
+    );
+    assert_eq!(w2.len(), 1, "{w2:?}");
+    assert_eq!(behavior(&w2[0]), "allow", "{}", w2[0]);
+    // The notice shows once, for the withdrawn prompt only.
+    assert_eq!(
+        crate::tui::plain(&ui.screen).matches(WITHDREW).count(),
+        1,
+        "{}",
+        crate::tui::plain(&ui.screen)
+    );
+}
+
+// A question Claude Code withdraws while it shows closes the same way,
+// and what was typed for it doesn't answer the prompt after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_claude_code_withdraws_closes_on_the_terminal() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(
+        &e,
+        json!([
+            {"question": "q1"}, {"wait": "go"}, {"cancel": "q1"},
+            {"ask": "w2"}, {"answered": "w2"}
+        ]),
+    ) else {
+        return;
+    };
+    let Some(mut ui) = start(&e, &fake) else {
+        return;
+    };
+    ui.wait_for("Review the lexer too?").await;
+    ui.wait_for("q to dismiss all").await;
+    ui.send(b"zq").await;
+    ui.wait_for("> zq").await;
+    fake.go("go");
+    ui.wait_for(WITHDREW).await;
+    ui.wait_for("touch w2").await;
+    ui.send(b"y\n").await;
+    let w2 = fake.answered("w2").await;
+    finishes(&mut ui).await;
+    assert!(
+        fake.answers_to("q1").is_empty(),
+        "{:?}",
+        fake.answers_to("q1")
+    );
+    assert_eq!(w2.len(), 1, "{w2:?}");
+    assert_eq!(behavior(&w2[0]), "allow", "{}", w2[0]);
+}
+
+// An answer typed as Claude Code withdraws the prompt: answered at most
+// once, and never once the terminal said it was withdrawn. Either way the
+// run goes on: the next prompt is asked and answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_racing_a_withdrawal_answers_at_most_once() {
+    for answer_first in [true, false] {
+        let e = Env::new();
+        let Some(fake) = Fake::new(
+            &e,
+            json!([
+                {"ask": "r1"}, {"wait": "go"}, {"cancel": "r1"},
+                {"ask": "r2"}, {"answered": "r2"}
+            ]),
+        ) else {
+            return;
+        };
+        let Some(mut ui) = start(&e, &fake) else {
+            return;
+        };
+        ui.wait_for("touch r1").await;
+        ui.wait_for("[y/a/v/N] >").await;
+        if answer_first {
+            ui.send(b"y\n").await;
+            fake.go("go");
+        } else {
+            fake.go("go");
+            ui.send(b"y\n").await;
+        }
+        ui.wait_for("touch r2").await;
+        ui.wait_for("[y/a/v/N] >").await;
+        ui.send(b"n\n").await;
+        let r2 = fake.answered("r2").await;
+        finishes(&mut ui).await;
+        let r1 = fake.answers_to("r1");
+        let shown = crate::tui::plain(&ui.screen);
+        assert!(r1.len() <= 1, "{answer_first}: {r1:?}");
+        if shown.contains(WITHDREW) {
+            assert!(
+                r1.is_empty(),
+                "{answer_first}: answered after the notice: {r1:?}"
+            );
+        }
+        if let Some(a) = r1.first() {
+            assert_eq!(behavior(a), "allow", "{answer_first}: {a}");
+            assert!(!shown.contains(WITHDREW), "{answer_first}: {shown}");
+        }
+        assert_eq!(r2.len(), 1, "{answer_first}: {r2:?}");
+        // The `y` answered r1 or nothing; r2 got its own answer.
+        if !r1.is_empty() {
+            assert_eq!(behavior(&r2[0]), "deny", "{answer_first}: {}", r2[0]);
+        }
+    }
+}
+
+// A prompt nobody withdraws is answered as before: `v` shows it in full,
+// then `y` allows it, and no notice shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_nobody_withdraws_is_answered_as_before() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(&e, json!([{"ask": "n1"}, {"answered": "n1"}])) else {
+        return;
+    };
+    let Some(mut ui) = start(&e, &fake) else {
+        return;
+    };
+    ui.wait_for("touch n1").await;
+    ui.wait_for("[y/a/v/N] >").await;
+    ui.send(b"v\n").await;
+    ui.wait_for("[y/a/v/N] >").await;
+    ui.send(b"y\n").await;
+    let n1 = fake.answered("n1").await;
+    finishes(&mut ui).await;
+    assert_eq!(n1.len(), 1, "{n1:?}");
+    assert_eq!(behavior(&n1[0]), "allow", "{}", n1[0]);
+    assert!(
+        !ui.screen.contains("withdrew"),
+        "{}",
+        crate::tui::plain(&ui.screen)
+    );
+}
+
+// With no terminal, Claude Code's request is refused at once (D100) and
+// says why; a withdrawal after that changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_terminal_a_request_is_refused_at_once() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(
+        &e,
+        json!([{"ask": "t1"}, {"answered": "t1"}, {"cancel": "t1"}]),
+    ) else {
+        return;
+    };
+    let mut c = e.command(&[
+        "run",
+        "--format",
+        "json",
+        "--title",
+        "Marker",
+        "Remember the marker.",
+    ]);
+    c.envs(fake.vars());
+    let out = harness::finish(c.spawn().unwrap()).await;
+    out.ok();
+    assert_eq!(out.text(), REPLY, "{}", out.both());
+    let t1 = fake.answers_to("t1");
+    assert_eq!(t1.len(), 1, "{t1:?}");
+    assert_eq!(behavior(&t1[0]), "deny", "{}", t1[0]);
+    assert!(t1[0].to_string().contains("no terminal"), "{}", t1[0]);
+}

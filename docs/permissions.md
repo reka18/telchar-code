@@ -519,9 +519,9 @@ them, such as its MCP servers).
   it; and a headless agent's ask, which its sender's prompt closes for.
   Nothing is sent back to Claude Code for it, and an answer that comes
   later goes nowhere. A prompt Claude Code asked closes the same way when
-  Claude Code exits while it waits. The one exception is `telchar run`'s
-  terminal prompt, which can't be taken back: it stays until you answer,
-  and that answer goes nowhere
+  Claude Code exits while it waits. `telchar run`'s terminal prompt
+  closes too, with the same notice; what you typed for it is thrown away,
+  so it can't answer the next prompt or reach your shell
   ([#223](https://github.com/reka18/telchar-code/issues/223)).
 - **What *always* saves** ([D108](decisions/d108.md)) is shown in the
   prompt, every rule with where it applies, first: `in every folder: allow
