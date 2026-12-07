@@ -69,6 +69,18 @@ struct Inner<T> {
     /// Won by an answer that didn't come through this race (its parent's
     /// own, or another part's).
     inherited: AtomicBool,
+    /// Its answer taken back before it was used (kept at the top).
+    revoked: Mutex<Revoked>,
+}
+
+/// Told who took a race's answer back.
+type Told = Box<dyn FnOnce(&Answerer) + Send>;
+
+/// Who took a race's answer back, and who waits to hear of it.
+#[derive(Default)]
+struct Revoked {
+    by: Option<Answerer>,
+    told: Vec<Told>,
 }
 
 /// One prompt's race. Cheap to clone; clones share it.
@@ -97,6 +109,7 @@ impl<T: Clone> Race<T> {
             parent: None,
             children: Mutex::default(),
             inherited: AtomicBool::new(false),
+            revoked: Mutex::default(),
         }))
     }
 
@@ -114,6 +127,7 @@ impl<T: Clone> Race<T> {
             parent: Some(parent.clone()),
             children: Mutex::default(),
             inherited: AtomicBool::new(false),
+            revoked: Mutex::default(),
         }));
         // Under the deciding lock, so no answer slips between the check
         // and the link.
@@ -223,6 +237,50 @@ impl<T: Clone> Race<T> {
         self.is_won() && self.0.inherited.load(Ordering::SeqCst)
     }
 
+    /// Take back the answer that won (Claude Code withdrew the prompt
+    /// after it was answered, but before the answer was sent, #238): it
+    /// is not used, and whoever gave it is told ([`Race::on_revoked`]).
+    /// False when it isn't won, its winner withdrew it already, or it was
+    /// taken back already. Decided for the whole race, as an answer is.
+    pub fn revoke(&self, by: Answerer) -> bool {
+        let root = self.root();
+        if root.won().is_none_or(|(_, w)| w.is_withdrawn()) {
+            return false;
+        }
+        let told = {
+            let mut r = root.0.revoked.lock().unwrap();
+            if r.by.is_some() {
+                return false;
+            }
+            r.by = Some(by.clone());
+            std::mem::take(&mut r.told)
+        };
+        for f in told {
+            f(&by);
+        }
+        true
+    }
+
+    /// Who took the winning answer back, if anyone did.
+    pub fn revoked(&self) -> Option<Answerer> {
+        self.root().0.revoked.lock().unwrap().by.clone()
+    }
+
+    /// Run `f` with who took the answer back, once anyone does: at once
+    /// if it already was. For whoever showed the answer as given, so it
+    /// can say it went nowhere.
+    pub fn on_revoked(&self, f: impl FnOnce(&Answerer) + Send + 'static) {
+        let root = self.root();
+        let mut r = root.0.revoked.lock().unwrap();
+        match r.by.clone() {
+            Some(by) => {
+                drop(r);
+                f(&by);
+            }
+            None => r.told.push(Box::new(f)),
+        }
+    }
+
     /// Wait up to `timeout` for an answer.
     pub fn wait(&self, timeout: Duration) -> Option<(T, Answerer)> {
         let deadline = Instant::now() + timeout;
@@ -301,7 +359,7 @@ mod tests {
         assert!(!part.inherited(), "answered through it");
         assert!(
             !whole.settle(2, Answerer::withdrawn("Claude Code")),
-            "too late"
+            "already won"
         );
         assert_eq!(part.won(), Some((1, Answerer::terminal())));
 
@@ -389,5 +447,36 @@ mod tests {
             assert_eq!(by.is_withdrawn(), v % 2 == 1, "round {round}");
             assert_eq!(part.inherited(), by.is_withdrawn(), "round {round}");
         }
+    }
+
+    // #238: an answer taken back after it won is used by nobody, and
+    // whoever showed it, through any part, hears of it once, even when
+    // listening only afterwards. Nothing unanswered or withdrawn is taken
+    // back.
+    #[test]
+    fn a_taken_back_answer_tells_whoever_gave_it() {
+        use std::sync::atomic::AtomicUsize;
+        let whole: Race<u32> = Race::new(false);
+        let part = Race::under(&whole, true);
+        assert!(!whole.revoke(Answerer::withdrawn("Claude Code")), "not won");
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let h = heard.clone();
+        part.on_revoked(move |by| h.lock().unwrap().push(by.name.clone()));
+        assert!(part.settle(1, Answerer::terminal()));
+        assert!(whole.revoke(Answerer::withdrawn("Claude Code")));
+        assert!(!whole.revoke(Answerer::withdrawn("Claude Code")), "once");
+        assert_eq!(*heard.lock().unwrap(), vec!["Claude Code".to_string()]);
+        assert_eq!(part.revoked(), Some(Answerer::withdrawn("Claude Code")));
+        let late = Arc::new(AtomicUsize::new(0));
+        let l = late.clone();
+        whole.on_revoked(move |_| {
+            l.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(late.load(Ordering::SeqCst), 1, "told at once");
+
+        let whole: Race<u32> = Race::new(false);
+        assert!(whole.settle(0, Answerer::withdrawn("Claude Code")));
+        assert!(!whole.revoke(Answerer::withdrawn("Claude Code")));
+        assert_eq!(whole.revoked(), None);
     }
 }

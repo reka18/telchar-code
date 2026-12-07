@@ -1286,9 +1286,11 @@ or Claude Code withdrew the prompt (one nobody answered in time is
 the agent's name), `reply` `reject` for a permission and null for a
 question, though nobody refused it: close the prompt, and say it was
 withdrawn rather than answered. An answer to it after that is 404
-`not_found`, as for any prompt no longer open. An answer and a withdrawal
-are decided in one place: once an answer is accepted (200), a withdrawal
-that follows is too late, and that answer is sent. A client that doesn't know
+`not_found`, as for any prompt no longer open. Until an answer is sent back to
+whoever asked, a withdrawal still wins, even over an answer accepted
+(200) a moment before: that answer isn't used, and a second
+`prompt_resolved` for the same `id`, by `withdrawn`, follows the one
+that named its answerer. Say then that the prompt was withdrawn. A client that doesn't know
 `withdrawn` still closes the prompt on `prompt_resolved`.
 
 ### Changing the agent, model and effort

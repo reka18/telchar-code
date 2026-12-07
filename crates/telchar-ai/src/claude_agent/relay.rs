@@ -19,7 +19,8 @@
 //! Claude Code may withdraw a prompt it sent (`control_cancel_request`,
 //! #203): the prompt's [`Cancel`] fires, whoever shows it closes it (the
 //! terminal, its queue, a phone, `serve`, an editor, a headless sender's
-//! ask), and nothing is sent back, whatever is answered later.
+//! ask), and nothing is sent back, whatever is answered later. It wins
+//! until the answer is sent, even over one already given (#238).
 
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -137,30 +138,13 @@ pub struct Question {
 
 /// Fires when Claude Code withdraws the prompt it sent (#203). Cheap to
 /// clone; clones share it.
-///
-/// Whoever shows the prompt may say how it is answered there
-/// ([`Cancel::on_cancel_unless_answered`]): a withdrawal that comes once
-/// it was answered is too late (#238). The prompt is then not withdrawn,
-/// and its answer is sent, so an answer is either sent or the asker was
-/// told it was withdrawn, never dropped unsaid.
 #[derive(Clone, Default)]
 pub struct Cancel(Arc<Mutex<CancelState>>);
 
 #[derive(Default)]
 struct CancelState {
-    phase: Phase,
+    cancelled: bool,
     hooks: Vec<Box<dyn FnOnce() + Send>>,
-    /// Withdraw it where it shows, saying whether that was in time.
-    arbiters: Vec<Box<dyn FnOnce() -> bool + Send>>,
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
-enum Phase {
-    #[default]
-    Open,
-    Withdrawn,
-    /// Withdrawn after it was answered: the answer goes.
-    TooLate,
 }
 
 impl std::fmt::Debug for Cancel {
@@ -170,72 +154,33 @@ impl std::fmt::Debug for Cancel {
 }
 
 impl Cancel {
-    /// Withdraw it: true when it is withdrawn now, which runs what
-    /// [`Cancel::on_cancel`] registered, once. False when it already was,
-    /// or when it was answered first (an arbiter said so): then it is
-    /// never withdrawn, and its answer is sent.
-    pub fn cancel(&self) -> bool {
+    /// Withdraw it: runs what [`Cancel::on_cancel`] registered, once.
+    pub fn cancel(&self) {
         let hooks = {
             let mut s = self.0.lock().unwrap();
-            if s.phase != Phase::Open {
-                return false;
+            if s.cancelled {
+                return;
             }
-            // Decided under the lock, so nobody reads it half decided:
-            // each arbiter settles its prompt's race, or finds it answered.
-            let arbiters = std::mem::take(&mut s.arbiters);
-            let mut answered = false;
-            for a in arbiters {
-                if !a() {
-                    answered = true;
-                }
-            }
-            if answered {
-                s.phase = Phase::TooLate;
-                s.hooks.clear();
-                return false;
-            }
-            s.phase = Phase::Withdrawn;
+            s.cancelled = true;
             std::mem::take(&mut s.hooks)
         };
         for h in hooks {
             h();
         }
-        true
     }
 
-    /// Whether it was withdrawn (in time: one that came too late, after
-    /// the answer, isn't).
     pub fn is_cancelled(&self) -> bool {
-        self.0.lock().unwrap().phase == Phase::Withdrawn
+        self.0.lock().unwrap().cancelled
     }
 
     /// Run `f` when it is withdrawn: at once if it already was.
     pub fn on_cancel(&self, f: impl FnOnce() + Send + 'static) {
         let mut s = self.0.lock().unwrap();
-        match s.phase {
-            Phase::Withdrawn => {
-                drop(s);
-                f();
-            }
-            Phase::Open => s.hooks.push(Box::new(f)),
-            Phase::TooLate => {}
-        }
-    }
-
-    /// When it is withdrawn, `f` withdraws it where it shows and says
-    /// whether that was in time: false when it was answered there first,
-    /// which makes the withdrawal too late (it is then not withdrawn, and
-    /// the answer goes). Run at once if it already was withdrawn. `f`
-    /// runs under this cancel's lock: it must not use the cancel.
-    pub fn on_cancel_unless_answered(&self, f: impl FnOnce() -> bool + Send + 'static) {
-        let mut s = self.0.lock().unwrap();
-        match s.phase {
-            Phase::Withdrawn => {
-                drop(s);
-                f();
-            }
-            Phase::Open => s.arbiters.push(Box::new(f)),
-            Phase::TooLate => {}
+        if s.cancelled {
+            drop(s);
+            f();
+        } else {
+            s.hooks.push(Box::new(f));
         }
     }
 
@@ -1257,62 +1202,6 @@ pub fn refusal(request: &Value, message: &str, interrupt: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // #203, #238: a withdrawal nobody arbitrates always wins and runs its
-    // hooks once; one whose prompt was answered first (its arbiter says
-    // so) is too late: not withdrawn, no hook runs, and nothing later
-    // withdraws it.
-    #[test]
-    fn a_withdrawal_after_the_answer_is_too_late() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let ran = Arc::new(AtomicUsize::new(0));
-        let hook = |ran: &Arc<AtomicUsize>| {
-            let ran = ran.clone();
-            move || {
-                ran.fetch_add(1, Ordering::SeqCst);
-            }
-        };
-
-        let c = Cancel::default();
-        c.on_cancel(hook(&ran));
-        assert!(c.cancel());
-        assert!(c.is_cancelled());
-        assert!(!c.cancel(), "once");
-        assert_eq!(ran.load(Ordering::SeqCst), 1);
-        // Registered after: run at once, arbiters too.
-        c.on_cancel(hook(&ran));
-        let asked = Arc::new(AtomicUsize::new(0));
-        let a = asked.clone();
-        c.on_cancel_unless_answered(move || {
-            a.fetch_add(1, Ordering::SeqCst);
-            true
-        });
-        assert_eq!(
-            (ran.load(Ordering::SeqCst), asked.load(Ordering::SeqCst)),
-            (2, 1)
-        );
-
-        // Withdrawn in time: the arbiter closed it where it showed.
-        let c = Cancel::default();
-        c.on_cancel_unless_answered(|| true);
-        c.on_cancel(hook(&ran));
-        assert!(c.cancel());
-        assert!(c.is_cancelled());
-        assert_eq!(ran.load(Ordering::SeqCst), 3);
-
-        // Answered first: too late.
-        let c = Cancel::default();
-        c.on_cancel_unless_answered(|| false);
-        c.on_cancel(hook(&ran));
-        assert!(!c.cancel());
-        assert!(!c.is_cancelled());
-        assert!(!c.cancel(), "and stays too late");
-        assert!(!c.is_cancelled());
-        assert_eq!(ran.load(Ordering::SeqCst), 3, "no hook ran");
-        c.on_cancel(hook(&ran));
-        c.on_cancel_unless_answered(|| unreachable!("too late already"));
-        assert_eq!(ran.load(Ordering::SeqCst), 3);
-    }
 
     fn request() -> Value {
         json!({

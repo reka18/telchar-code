@@ -518,11 +518,15 @@ them, such as its MCP servers).
   goes without a word; a phone, `telchar serve` client or editor showing
   it; and a headless agent's ask, which its sender's prompt closes for.
   Nothing is sent back to Claude Code for it, and an answer that comes
-  later goes nowhere: where it was answered says so, with the same
-  notice, even if it came a moment too late to beat the withdrawal. A
-  withdrawal that comes once the prompt was answered is too late: the
-  answer is sent ([#238](https://github.com/reka18/telchar-code/issues/238)).
-  A prompt Claude Code asked closes the same way when
+  later goes nowhere. Until the answer is sent back, the withdrawal
+  wins even over an answer already given: it isn't sent, and the TUI and
+  `telchar run` print the same notice after the answer they showed; a
+  phone, or a `telchar serve` client, gets `prompt_resolved` by
+  `withdrawn` after the one for its answer
+  ([#238](https://github.com/reka18/telchar-code/issues/238)). An
+  editor, and a headless agent's ask to its sender, aren't told yet when
+  that happens to an answer they gave. A prompt Claude Code asked closes
+  the same way when
   Claude Code exits while it waits. `telchar run`'s terminal prompt
   closes too, with the same notice; what you typed for it is held, not
   sent (see [Answering a request](#answering-a-request)), so it

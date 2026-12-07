@@ -2752,8 +2752,9 @@ enum Move {
 }
 
 /// One prompt a [`Claiming`] asker shows: its title, its race, and where
-/// the test steers it. `told` gets what the asker told its user once it
-/// claimed: true for "answered", false for the withdrawn notice.
+/// the test steers it. `told` gets what the asker told its user: true for
+/// "answered", false for the withdrawn notice (when its claim lost, or
+/// when its answer was taken back afterwards).
 struct Showing {
     title: String,
     race: telchar_core::race::Race<Reply>,
@@ -2762,9 +2763,10 @@ struct Showing {
 }
 
 /// The terminal's side of a prompt, as `telchar run`'s and the TUI's
-/// are: its answer settles the race itself, and one a withdrawal beat
-/// tells its user so. The test decides when it answers and when the
-/// answer goes back, so each interleaving is exact, not timed.
+/// are: its answer settles the race itself, one a withdrawal beat tells
+/// its user so, and so does one taken back after it was given. The test
+/// decides when it answers and when the answer goes back, so each
+/// interleaving is exact, not timed.
 struct Claiming(Mutex<tokio::sync::mpsc::UnboundedSender<Showing>>);
 
 impl Claiming {
@@ -2801,6 +2803,10 @@ impl Asker for Claiming {
                 Move::Claim => {
                     let won = race.settle(Reply::Once, telchar_core::race::Answerer::terminal());
                     let _ = told_tx.send(won);
+                    let told = told_tx.clone();
+                    race.on_revoked(move |_| {
+                        let _ = told.send(false);
+                    });
                     claimed = Some(won);
                 }
                 Move::Return => return claimed.unwrap_or(false).then_some(Reply::Once),
@@ -2814,7 +2820,13 @@ impl Showing {
     /// Answer it; what the asker told its user.
     async fn claim(&mut self) -> bool {
         self.steps.send(Move::Claim).unwrap();
-        within("the asker claimed", self.told.recv()).await.unwrap()
+        self.told_next().await
+    }
+    /// What the asker told its user next.
+    async fn told_next(&mut self) -> bool {
+        within("the asker told its user", self.told.recv())
+            .await
+            .unwrap()
     }
     /// Let the answer go back.
     fn give_back(&self) {
@@ -2845,14 +2857,17 @@ async fn probe(run: &Run, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Showing>
 
 // #238: Claude Code's `control_cancel_request` against the terminal's
 // answer, in each order, through Telchar's session and the process layer.
+// A cancel read before the answer is sent always wins.
 // - Withdrawn before the answer: the prompt closes (its race won by
 //   "withdrawn"), the late answer loses and the asker says it was
 //   withdrawn, and nothing goes back.
-// - Withdrawn after the asker settled its answer, before it went back:
-//   too late. The asker said "answered", so the answer goes back, once.
-// - Withdrawn after the answer went back: nothing changes.
+// - Withdrawn after the asker settled its answer (and said "answered"),
+//   before it went back: the asker is told afterwards that it was
+//   withdrawn, and nothing goes back.
+// - Withdrawn after the answer went back: nothing changes, and the asker
+//   is told nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_withdrawal_racing_the_answer_is_never_dropped_unsaid() {
+async fn a_withdrawal_before_the_answer_is_sent_always_wins_and_says_so() {
     let _serial = serial();
     let e = start(session_script());
     let (asker, mut shown) = Claiming::new();
@@ -2870,26 +2885,18 @@ async fn a_withdrawal_racing_the_answer_is_never_dropped_unsaid() {
     .await;
     assert!(!p.claim().await, "the asker says it was withdrawn");
     p.give_back();
-    probe(&run, &mut shown, "cr-probe-1").await;
-    never_answered(&run, "cr-before").await;
 
     // Between settling the answer and sending it.
     run.push(&ask_with_id("cr-between")).await;
     let mut p = showing(&mut shown, "cr-between").await;
-    assert!(p.claim().await, "the asker says it was answered");
+    assert!(p.claim().await, "the asker said it was answered");
     run.push(&cancel_of("cr-between")).await;
-    // Read in order: once the probe shows, the cancel was handled.
-    run.push(&ask_with_id("cr-probe-2")).await;
-    let mut q = showing(&mut shown, "cr-probe-2").await;
-    let (_, by) = p.race.won().unwrap();
-    assert_eq!(by.kind, "terminal", "the withdrawal didn't win");
-    assert_eq!(answers_to(&run, "cr-between"), 0, "not sent yet");
+    assert!(!p.told_next().await, "then that it was withdrawn");
+    assert_eq!(
+        p.race.revoked(),
+        Some(telchar_core::race::Answerer::withdrawn("Claude Code"))
+    );
     p.give_back();
-    let a = run.answer("cr-between", DEADLINE).await.expect("answered");
-    assert_eq!(a["response"]["behavior"], "allow", "{a}");
-    assert!(q.claim().await);
-    q.give_back();
-    run.answer("cr-probe-2", DEADLINE).await.expect("answered");
 
     // After the answer went back.
     run.push(&ask_with_id("cr-after")).await;
@@ -2899,9 +2906,13 @@ async fn a_withdrawal_racing_the_answer_is_never_dropped_unsaid() {
     let a = run.answer("cr-after", DEADLINE).await.expect("answered");
     assert_eq!(a["response"]["behavior"], "allow", "{a}");
     run.push(&cancel_of("cr-after")).await;
-    probe(&run, &mut shown, "cr-probe-3").await;
+    // Read in order: once the probe is answered, the cancel was handled,
+    // and both withdrawn prompts were taken off the list long before.
+    probe(&run, &mut shown, "cr-probe").await;
+    assert!(p.told.try_recv().is_err(), "told nothing more");
+    assert_eq!(p.race.revoked(), None);
 
-    for (id, n) in [("cr-before", 0), ("cr-between", 1), ("cr-after", 1)] {
+    for (id, n) in [("cr-before", 0), ("cr-between", 0), ("cr-after", 1)] {
         assert_eq!(answers_to(&run, id), n, "{id}");
     }
     let_go(s, &run).await;

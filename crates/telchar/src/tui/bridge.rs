@@ -193,10 +193,16 @@ pub enum Ev {
         id: u64,
         by: String,
     },
-    /// A prompt answered here was withdrawn by whoever asked (`by`)
-    /// before the answer could be sent (#238): it was not sent, and the
-    /// UI says so.
+    /// A prompt answered here (or elsewhere) was withdrawn by whoever
+    /// asked (`by`) before the answer was sent (#238): it was not sent,
+    /// and the UI says so, even after it showed as answered.
     AnswerWithdrawn {
+        by: String,
+    },
+    /// A prompt answered here had been answered elsewhere a moment
+    /// before (`by`: the device; empty when nobody answered in time):
+    /// that answer stands, and the UI says so.
+    AnswerBeaten {
         by: String,
     },
     /// A prompt event, with the id its asker may withdraw it by.
@@ -430,16 +436,38 @@ impl ChanPrompter {
 
     /// Settle `race` with this UI's answer `value`. One that whoever
     /// asked withdrew first (Claude Code, #238) is not sent, and the UI
-    /// says so; one answered elsewhere first keeps that answer (`None`
-    /// either way).
+    /// says so; one a phone answered first keeps the phone's answer, and
+    /// the UI says that (`None` either way).
     fn claim<T: Clone>(&self, race: &Race<T>, value: T) -> Option<T> {
         if race.settle(value.clone(), telchar_core::race::Answerer::terminal()) {
             return Some(value);
         }
-        if let Some((_, by)) = race.won().filter(|(_, by)| by.is_withdrawn()) {
-            let _ = self.tx.send(Ev::AnswerWithdrawn { by: by.name });
-        }
+        let (_, by) = race.won()?;
+        let _ = self.tx.send(if by.is_withdrawn() {
+            Ev::AnswerWithdrawn { by: by.name }
+        } else {
+            Ev::AnswerBeaten {
+                by: if by.kind == "timeout" {
+                    String::new()
+                } else {
+                    by.name
+                },
+            }
+        });
         None
+    }
+
+    /// Once the prompt ended, whichever answer stands (this UI's, a
+    /// phone's, a timeout's): if whoever asked takes it back before it is
+    /// sent (Claude Code withdrawing the prompt, #238), the UI says the
+    /// prompt was withdrawn. A prompt withdrawn outright never is.
+    fn tell_if_revoked<T: Clone>(&self, race: &Race<T>) {
+        let tx = self.tx.clone();
+        race.on_revoked(move |by| {
+            let _ = tx.send(Ev::AnswerWithdrawn {
+                by: by.name.clone(),
+            });
+        });
     }
 
     /// A new prompt id, for an event its asker may withdraw.
@@ -504,7 +532,7 @@ impl Asker for ChanPrompter {
         if self.stopping.load(Ordering::SeqCst) || self.tx.send(ev).is_err() {
             return Some(Reply::Reject(None));
         }
-        match self.wait_racing(rx, Some(race)) {
+        let r = match self.wait_racing(rx, Some(race)) {
             Waited::Answer(r) => self.claim(race, r),
             Waited::Stopped => Some(Reply::Reject(None)),
             Waited::Elsewhere(by) => {
@@ -515,7 +543,9 @@ impl Asker for ChanPrompter {
                 self.withdrawn(id, by);
                 None
             }
-        }
+        };
+        self.tell_if_revoked(race);
+        r
     }
 }
 
@@ -537,7 +567,7 @@ impl Questioner for ChanPrompter {
         if self.stopping.load(Ordering::SeqCst) || self.tx.send(ev).is_err() {
             return Some(None);
         }
-        match self.wait_racing(rx, Some(race)) {
+        let a = match self.wait_racing(rx, Some(race)) {
             Waited::Answer(a) => self.claim(race, a),
             Waited::Stopped => Some(None),
             Waited::Elsewhere(by) => {
@@ -548,7 +578,9 @@ impl Questioner for ChanPrompter {
                 self.withdrawn(id, by);
                 None
             }
-        }
+        };
+        self.tell_if_revoked(race);
+        a
     }
 
     fn ask_form(
@@ -734,8 +766,7 @@ mod tests {
 
     // #238: the UI's answer settles the race. One Claude Code's withdrawal
     // beat goes nowhere and the UI says so; one a phone beat keeps the
-    // phone's, silently (that answer is the one the asker gets); one that
-    // wins is the answer.
+    // phone's, and the UI says that; one that wins is the answer.
     #[test]
     fn an_answer_the_withdrawal_beat_is_not_sent_and_says_so() {
         use telchar_core::race::Answerer;
@@ -752,11 +783,55 @@ mod tests {
         let race: Race<Answers> = Race::new(true);
         assert!(race.settle(None, Answerer::device("Phone")));
         assert_eq!(p.claim(&race, Some(vec![vec!["a".into()]])), None);
-        assert!(rx.try_recv().is_err(), "nothing to say");
+        let Ok(Ev::AnswerBeaten { by }) = rx.try_recv() else {
+            panic!("not told");
+        };
+        assert_eq!(by, "Phone");
 
         let race: Race<Reply> = Race::new(false);
         assert_eq!(p.claim(&race, Reply::Session), Some(Reply::Session));
         assert_eq!(race.won(), Some((Reply::Session, Answerer::terminal())));
         assert!(rx.try_recv().is_err());
+    }
+
+    // #238: a prompt answered here, then withdrawn by Claude Code before
+    // the answer went: the asker had handed its answer back, and the UI
+    // is told afterwards that it was withdrawn. A prompt withdrawn while
+    // it showed says so once, not twice.
+    #[test]
+    fn an_answer_taken_back_after_it_was_given_says_withdrawn() {
+        use telchar_core::race::Answerer;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let p = Arc::new(ChanPrompter::new(tx));
+        let race: Race<Reply> = Race::new(false);
+        let asking = {
+            let (p, race) = (p.clone(), race.clone());
+            std::thread::spawn(move || Asker::ask_racing(&*p, &req(), None, &race))
+        };
+        let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
+            panic!("no permission prompt");
+        };
+        reply.send(Reply::Once).unwrap();
+        assert_eq!(asking.join().unwrap(), Some(Reply::Once));
+        assert!(rx.try_recv().is_err(), "answered, nothing to say yet");
+        assert!(race.revoke(Answerer::withdrawn("Claude Code")));
+        let Ok(Ev::AnswerWithdrawn { by }) = rx.try_recv() else {
+            panic!("not told");
+        };
+        assert_eq!(by, "Claude Code");
+
+        let race: Race<Reply> = Race::new(false);
+        let asking = {
+            let (p, race) = (p.clone(), race.clone());
+            std::thread::spawn(move || Asker::ask_racing(&*p, &req(), None, &race))
+        };
+        let Some(Ev::Permission(..)) = recv(&mut rx) else {
+            panic!("no permission prompt");
+        };
+        assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+        assert_eq!(asking.join().unwrap(), None);
+        assert!(matches!(recv(&mut rx), Some(Ev::PromptWithdrawn { .. })));
+        assert!(!race.revoke(Answerer::withdrawn("Claude Code")));
+        assert!(rx.try_recv().is_err(), "said once");
     }
 }

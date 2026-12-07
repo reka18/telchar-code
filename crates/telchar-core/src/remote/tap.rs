@@ -1721,6 +1721,30 @@ fn resolve<T: Clone>(race: &Race<T>, mine: Option<T>, none: T) -> (T, Answerer) 
     }
 }
 
+/// Once prompt `id` was resolved, whichever answer stands (the
+/// terminal's, a phone's, a timeout's): if whoever asked takes it back
+/// before it is used (Claude Code withdrew the prompt a moment after the
+/// answer, #238), the phones get `prompt_resolved` by `withdrawn` again,
+/// with `reply` as for any withdrawn prompt. A prompt withdrawn outright
+/// never is.
+fn tell_if_revoked<T: Clone>(
+    race: &Race<T>,
+    tap: &Tap,
+    id: &str,
+    kind: &'static str,
+    reply: Value,
+    child: &Option<String>,
+) {
+    let (tap, id, child) = (tap.clone(), id.to_string(), child.clone());
+    race.on_revoked(move |by| {
+        tap.push(of_child(
+            json!({"type": "prompt_resolved", "id": id, "kind": kind,
+            "reply": reply, "by": answerer_json(by)}),
+            &child,
+        ));
+    });
+}
+
 struct SlotAsker {
     inner: Arc<dyn Asker>,
     slot: TapSlot,
@@ -1790,6 +1814,7 @@ impl SlotAsker {
             "reply": reply_name(&r), "by": answerer_json(&who)}),
             &child,
         ));
+        tell_if_revoked(&race, &tap, &id, "permission", json!("reject"), &child);
         // Won by the caller's own answer (withdrawn), not here.
         if race.inherited() {
             return None;
@@ -1853,6 +1878,7 @@ impl SlotQuestioner {
             "reply": a, "by": answerer_json(&who)}),
             &child,
         ));
+        tell_if_revoked(&race, &tap, &id, "question", Value::Null, &child);
         // Won by the caller's own answer (withdrawn), not here.
         if race.inherited() {
             return None;

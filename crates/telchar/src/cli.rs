@@ -1264,6 +1264,79 @@ fn claim<T: Clone>(race: &telchar_core::race::Race<T>, value: T, typed: &[u8]) -
     None
 }
 
+/// Once a prompt ended, whichever answer stands (the terminal's, a
+/// phone's): if Claude Code takes it back before it is sent (it withdrew
+/// the prompt a moment after the answer, #238), the terminal says the
+/// prompt was withdrawn, after the answer it showed. A prompt withdrawn
+/// outright never is, so its notice shows once.
+fn tell_if_revoked<T: Clone>(race: &telchar_core::race::Race<T>) {
+    tell_if_revoked_on(race, || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/tty")
+            .ok()
+    });
+}
+
+/// [`tell_if_revoked`], writing to what `open` opens.
+fn tell_if_revoked_on<T: Clone, W: Write>(
+    race: &telchar_core::race::Race<T>,
+    open: impl FnOnce() -> Option<W> + Send + 'static,
+) {
+    race.on_revoked(move |by| {
+        if let Some(mut out) = open() {
+            let _ = writeln!(out, "\x1b[2m{}\x1b[0m", settled_notice(by));
+            let _ = out.flush();
+        }
+    });
+}
+
+#[cfg(test)]
+mod revoked_tests {
+    use super::tell_if_revoked_on;
+    use std::sync::{Arc, Mutex};
+    use telchar_core::permission::Reply;
+    use telchar_core::race::{Answerer, Race};
+
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Shared {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // #238: an answer the terminal gave, taken back because Claude Code
+    // withdrew the prompt before it went, is followed by the withdrawn
+    // notice; a prompt withdrawn outright gets no second one.
+    #[test]
+    fn an_answer_taken_back_is_followed_by_the_withdrawn_notice() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let race: Race<Reply> = Race::new(false);
+        assert!(race.settle(Reply::Once, Answerer::terminal()));
+        let o = out.clone();
+        tell_if_revoked_on(&race, move || Some(Shared(o)));
+        assert!(out.lock().unwrap().is_empty());
+        assert!(race.revoke(Answerer::withdrawn("Claude Code")));
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("Claude Code withdrew the prompt: nothing was answered."),
+            "{text:?}"
+        );
+
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let race: Race<Reply> = Race::new(false);
+        assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+        let o = out.clone();
+        tell_if_revoked_on(&race, move || Some(Shared(o)));
+        assert!(!race.revoke(Answerer::withdrawn("Claude Code")));
+        assert!(out.lock().unwrap().is_empty());
+    }
+}
+
 impl Terminal {
     /// The permission prompt on the terminal, and the line that answered
     /// it; `None` once `settled` says it was settled elsewhere (closed with
@@ -1384,7 +1457,8 @@ impl Asker for Terminal {
     /// Closed with a notice once settled elsewhere (Claude Code withdrew
     /// it, #223): the read ends, and what was typed is held, not sent. The
     /// terminal's answer settles `race` itself, so one the withdrawal beat
-    /// says so too.
+    /// says so too, and so does one Claude Code withdrew after it was
+    /// given but before it was sent (#238).
     fn ask_racing(
         &self,
         req: &Request,
@@ -1394,8 +1468,10 @@ impl Asker for Terminal {
         if race.is_won() {
             return None;
         }
-        let (r, typed) = self.permission(req, Some(&|| settled_by(race)))?;
-        claim(race, r, &typed)
+        let asked = self.permission(req, Some(&|| settled_by(race)));
+        let r = asked.and_then(|(r, typed)| claim(race, r, &typed));
+        tell_if_revoked(race);
+        r
     }
 }
 
@@ -1413,8 +1489,10 @@ impl telchar_core::question::Questioner for Terminal {
         if race.is_won() {
             return None;
         }
-        let (a, typed) = self.questions(prompts, Some(&|| settled_by(race)))?;
-        claim(race, a, &typed)
+        let asked = self.questions(prompts, Some(&|| settled_by(race)));
+        let a = asked.and_then(|(a, typed)| claim(race, a, &typed));
+        tell_if_revoked(race);
+        a
     }
 }
 

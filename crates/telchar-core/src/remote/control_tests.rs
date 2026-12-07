@@ -924,7 +924,7 @@ async fn a_prompt_won_by_the_callers_race_closes_everywhere() {
     shown.send(Reply::Session).unwrap();
     assert_eq!(asking.join().unwrap(), Some(Reply::Session));
     // One answer settles both races (#238): the caller's is won by the
-    // terminal, so its withdrawal now comes too late.
+    // terminal, so a withdrawal now takes that answer back instead.
     assert_eq!(
         outer.won(),
         Some((Reply::Session, crate::race::Answerer::terminal()))
@@ -934,10 +934,10 @@ async fn a_prompt_won_by_the_callers_race_closes_everywhere() {
 }
 
 /// #238: a phone's answer and Claude Code's withdrawal are decided under
-/// one lock. Answered on the phone first, the withdrawal that follows is
-/// too late: the caller's race is the phone's, and the answer stands.
-/// Withdrawn first, the phone's answer is 404, and the phone is told it
-/// was withdrawn.
+/// one lock. Answered on the phone first (200, `prompt_resolved` by the
+/// device), a withdrawal before the answer is sent takes it back: the
+/// phones then get `prompt_resolved` by `withdrawn`. Withdrawn first, the
+/// phone's answer is 404, and the phone is told it was withdrawn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_phone_answer_and_a_withdrawal_have_one_winner() {
     use crate::race::Answerer;
@@ -967,13 +967,16 @@ async fn a_phone_answer_and_a_withdrawal_have_one_winner() {
     .await;
     assert_eq!(r.status, 200);
     assert_eq!(outer.won(), Some((Reply::Once, Answerer::device("Phone"))));
-    assert!(
-        !outer.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")),
-        "the withdrawal is too late"
-    );
     assert_eq!(asking.join().unwrap(), Some(Reply::Once));
     let done = until(&mut e, "prompt_resolved").await;
     assert_eq!(done["by"]["kind"], "device");
+    // Claude Code withdrew it before the answer went.
+    assert!(outer.revoke(Answerer::withdrawn("Claude Code")));
+    let again = until(&mut e, "prompt_resolved").await;
+    assert_eq!(again["id"], p["id"]);
+    assert_eq!(again["by"]["kind"], "withdrawn");
+    assert_eq!(again["by"]["name"], "Claude Code");
+    assert_eq!(again["reply"], "reject");
 
     let outer: Race<Reply> = Race::new(false);
     let asking = {

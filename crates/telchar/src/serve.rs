@@ -160,7 +160,41 @@ impl Prompter {
     /// for `race` to be won elsewhere (a phone, remote access). A prompt
     /// a phone may answer isn't refused for being unseen here: it waits
     /// for `remote.prompt_timeout`, which the race carries out (C7).
+    ///
+    /// The client's answer settles the race. If Claude Code withdraws the
+    /// prompt after it was answered, here or on a phone, but before the
+    /// answer went (#238), every client gets `prompt_resolved` by
+    /// `withdrawn` all the same.
     fn open<T: Clone>(
+        &self,
+        id: String,
+        ev: Value,
+        pending: Pending,
+        rx: oneshot::Receiver<T>,
+        race: Option<&Race<T>>,
+    ) -> Shown<T> {
+        let kind = ev["type"].clone();
+        let shown = self.shown(id.clone(), ev, pending, rx, race);
+        if let (Some(r), false) = (race, matches!(shown, Shown::Unseen)) {
+            let client = self.events.lock().unwrap().clone();
+            let watchers = self.watchers.clone();
+            r.on_revoked(move |_| {
+                let v = json!({"type": "prompt_resolved", "id": id, "kind": kind,
+                    "by": telchar_core::race::WITHDRAWN});
+                if let Some(tx) = client {
+                    let _ = tx.send(v.clone());
+                }
+                watchers
+                    .lock()
+                    .unwrap()
+                    .retain(|tx| tx.send(v.clone()).is_ok());
+            });
+        }
+        shown
+    }
+
+    /// [`Prompter::open`], until it is answered or closed.
+    fn shown<T: Clone>(
         &self,
         id: String,
         ev: Value,
@@ -177,33 +211,41 @@ impl Prompter {
             }
             open.insert(id.clone(), (pending, ev.clone()));
         }
+        // The client's answer settles the race, unless it was settled
+        // first (Claude Code withdrew the prompt, #238): then it isn't the
+        // answer, and the clients are told who settled it.
+        let answered = |v: T| match race {
+            Some(r) if !r.settle(v.clone(), telchar_core::race::Answerer::terminal()) => None,
+            _ => Some(Shown::Answered(v)),
+        };
+        let resolved = |who: telchar_core::race::Answerer| {
+            self.pending.lock().unwrap().remove(&id);
+            // Its clients' late answers are 404 from now on. One its
+            // asker withdrew (Claude Code, #203) says so.
+            let by = if who.is_withdrawn() {
+                telchar_core::race::WITHDRAWN
+            } else {
+                "device"
+            };
+            self.send(json!({"type": "prompt_resolved", "id": id,
+                "kind": ev["type"], "by": by}));
+            Shown::Elsewhere
+        };
         let mut unseen = Duration::ZERO;
         let tick = Duration::from_millis(100);
         let patient = race.is_some_and(|r| r.remote());
         loop {
             match rx.try_recv() {
-                // The client's answer settles the race, unless it was
-                // settled first (Claude Code withdrew the prompt, #238):
-                // then that is said below, and the answer isn't sent.
-                Ok(v) => match race {
-                    Some(r) if !r.settle(v.clone(), telchar_core::race::Answerer::terminal()) => {}
-                    _ => return Shown::Answered(v),
-                },
+                Ok(v) => {
+                    if let Some(shown) = answered(v) {
+                        return shown;
+                    }
+                }
                 Err(oneshot::error::TryRecvError::Closed) => return Shown::Dropped,
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
             if let Some((_, who)) = race.and_then(|r| r.won()) {
-                self.pending.lock().unwrap().remove(&id);
-                // Its clients' late answers are 404 from now on. One its
-                // asker withdrew (Claude Code, #203) says so.
-                let by = if who.is_withdrawn() {
-                    telchar_core::race::WITHDRAWN
-                } else {
-                    "device"
-                };
-                self.send(json!({"type": "prompt_resolved", "id": id,
-                    "kind": ev["type"], "by": by}));
-                return Shown::Elsewhere;
+                return resolved(who);
             }
             unseen = if self.seen() || patient {
                 Duration::ZERO
@@ -212,8 +254,14 @@ impl Prompter {
             };
             if unseen >= UNSEEN_WAIT {
                 self.pending.lock().unwrap().remove(&id);
-                // Answered just before it was withdrawn.
-                return rx.try_recv().map_or(Shown::Unseen, Shown::Answered);
+                // Answered just before it went: settled like any answer.
+                return match rx.try_recv() {
+                    Ok(v) => answered(v).unwrap_or_else(|| {
+                        let who = race.and_then(|r| r.won()).map(|(_, w)| w);
+                        resolved(who.unwrap_or_else(telchar_core::race::Answerer::terminal))
+                    }),
+                    Err(_) => Shown::Unseen,
+                };
             }
             match race {
                 // Woken at once when a phone answers.
@@ -2317,7 +2365,8 @@ mod tests {
 
     // #238: a client's answer that reached the prompt after Claude Code
     // withdrew it isn't the answer: every client is told it was withdrawn.
-    // One that comes first settles the race, so a later withdrawal loses.
+    // One that comes first settles the race, and a withdrawal before it is
+    // sent takes it back: every client is told then.
     #[test]
     fn a_client_answer_the_withdrawal_beat_is_resolved_as_withdrawn() {
         use telchar_core::race::Answerer;
@@ -2357,7 +2406,14 @@ mod tests {
         );
         assert!(matches!(shown, Shown::Answered(Reply::Session)));
         assert_eq!(race.won(), Some((Reply::Session, Answerer::terminal())));
-        assert!(!race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+        assert_eq!(rx.try_recv().unwrap()["type"], "permission");
+        assert!(rx.try_recv().is_err(), "answered: nothing more yet");
+        assert!(race.revoke(Answerer::withdrawn("Claude Code")));
+        let resolved = rx.try_recv().unwrap();
+        assert_eq!(resolved["type"], "prompt_resolved");
+        assert_eq!(resolved["id"], "perm_2");
+        assert_eq!(resolved["kind"], "permission");
+        assert_eq!(resolved["by"], "withdrawn");
     }
 
     // Generated media is announced by its metadata only; clients read the
