@@ -294,12 +294,7 @@ pub(crate) fn profile(k: &Keys) -> Profile {
 /// A script in `dir` named `name`, made executable.
 pub(crate) fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    telchar_test_support::write_executable(&p, format!("#!/bin/sh\n{body}"));
     p
 }
 
@@ -1826,10 +1821,14 @@ fn the_lock_free_wrapper_adds_lock_never_and_passes_everything_on() {
         (lf.profile().name.as_str(), lf.profile().key.as_str()),
         (p.name.as_str(), p.key.as_str())
     );
-    let o = Command::new(&wrapper)
-        .args(["--status-fd=2", "-bsau", "KEY", "it's"])
-        .output()
-        .unwrap();
+    // LockFree wrote it in this process, so a concurrent fork may still
+    // hold it open for writing for a moment (#220).
+    let o = telchar_test_support::retry_busy(|| {
+        Command::new(&wrapper)
+            .args(["--status-fd=2", "-bsau", "KEY", "it's"])
+            .output()
+    })
+    .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
         "--lock-never|--status-fd=2|-bsau|KEY|it's|"
@@ -1864,6 +1863,10 @@ fn in_a_gpg_home_it_cannot_write_it_signs_without_locks() {
     let p = profile(&k);
     let locked = key_fingerprints(&git, &p);
     let lf = LockFree::new(&p, true).unwrap();
+    // Wait until the wrapper LockFree just wrote can run (#220): once one
+    // run gets past the busy check, every later one does.
+    let wrapper = lf.profile().program.clone().unwrap();
+    telchar_test_support::retry_busy(|| Command::new(&wrapper).arg("--version").output()).unwrap();
     assert_eq!(key_fingerprints(&git, lf.profile()).unwrap()[0], k.main);
     let mut req = f.request(p.clone());
     req.mode = Mode::Keep;

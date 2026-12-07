@@ -6,11 +6,9 @@ use std::ffi::OsString;
 
 /// A fake `telchar` in `dir` that prints `telchar <version>`.
 fn fake(dir: &Path, version: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).unwrap();
     let p = dir.join("telchar");
-    std::fs::write(&p, format!("#!/bin/sh\necho 'telchar {version}'\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    telchar_test_support::write_executable(&p, format!("#!/bin/sh\necho 'telchar {version}'\n"));
     p.canonicalize().unwrap()
 }
 
@@ -60,11 +58,7 @@ fn another_copy_is_asked_its_version() {
     let q = t.path().join("q");
     std::fs::create_dir_all(&q).unwrap();
     let other = q.join("telchar");
-    std::fs::write(&other, "#!/bin/sh\necho hello\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    telchar_test_support::write_executable(&other, "#!/bin/sh\necho hello\n");
     assert_eq!(version_of(&other), None);
 }
 
@@ -74,11 +68,7 @@ fn a_copy_that_hangs_is_given_up_on() {
     let d = t.path().join("a");
     std::fs::create_dir_all(&d).unwrap();
     let p = d.join("telchar");
-    std::fs::write(&p, "#!/bin/sh\nsleep 30\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    telchar_test_support::write_executable(&p, "#!/bin/sh\nsleep 30\n");
     let t0 = std::time::Instant::now();
     assert_eq!(version_of(&p), None);
     assert!(t0.elapsed() < PROBE_TIMEOUT + Duration::from_secs(2));
@@ -90,15 +80,10 @@ fn the_probe_tells_the_copy_not_to_look_in_turn() {
     let d = t.path().join("a");
     std::fs::create_dir_all(&d).unwrap();
     let p = d.join("telchar");
-    std::fs::write(
+    telchar_test_support::write_executable(
         &p,
         format!("#!/bin/sh\necho \"telchar 1.0.0 (${{{NO_CHECK_VAR}:-unset}})\"\n"),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     assert_eq!(version_of(&p).as_deref(), Some("1.0.0 (1)"));
 }
 
@@ -141,18 +126,13 @@ fn check_runs_nothing_when_path_has_only_this_file() {
     // A script that would leave a mark if it ran.
     let mark = t.path().join("ran");
     let p = d.join("telchar");
-    std::fs::write(
+    telchar_test_support::write_executable(
         &p,
         format!(
             "#!/bin/sh\ntouch '{}'\necho 'telchar 0.1.0'\n",
             mark.display()
         ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     assert_eq!(check(&p, &path_of(&[&d])), None);
     assert!(!mark.exists(), "the only copy was run");
     // Seen as another copy from elsewhere, it's run and differs.

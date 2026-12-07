@@ -771,7 +771,6 @@ fn oc_repository_cache_returns_typed_branch_and_clone_failures() {
 #[cfg(unix)]
 #[test]
 fn a_tampered_checkout_runs_nothing_on_refresh() {
-    use std::os::unix::fs::PermissionsExt;
     if !has_git() {
         return;
     }
@@ -780,18 +779,19 @@ fn a_tampered_checkout_runs_nothing_on_refresh() {
     let marker = |name: &str| f.root.join(format!("ran-{name}"));
     let script = |name: &str| {
         let p = f.root.join(format!("{name}.sh"));
-        std::fs::write(
+        telchar_test_support::write_executable(
             &p,
             format!("#!/bin/sh\ntouch '{}'\n", marker(name).display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         p
     };
     let hooks = checkout.join(".git/hooks");
     std::fs::create_dir_all(&hooks).unwrap();
     for hook in ["post-checkout", "reference-transaction", "post-merge"] {
-        std::fs::copy(script("hook"), hooks.join(hook)).unwrap();
+        telchar_test_support::write_executable(
+            hooks.join(hook),
+            std::fs::read(script("hook")).unwrap(),
+        );
     }
     let fsmonitor = script("fsmonitor");
     git(
@@ -824,7 +824,6 @@ fn a_tampered_checkout_runs_nothing_on_refresh() {
 #[cfg(unix)]
 #[test]
 fn a_checkout_naming_an_uploadpack_is_cloned_again_without_running_it() {
-    use std::os::unix::fs::PermissionsExt;
     if !has_git() {
         return;
     }
@@ -837,12 +836,10 @@ fn a_checkout_naming_an_uploadpack_is_cloned_again_without_running_it() {
         let checkout = f.ensure(None, Refresh::Daily).unwrap().local_path;
         let marker = f.root.join("ran");
         let program = f.root.join("program.sh");
-        std::fs::write(
+        telchar_test_support::write_executable(
             &program,
             format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         git(&checkout, &["config", key, program.to_str().unwrap()]);
         f.commit("two\n", "advance main");
         let refreshed = f.ensure(None, Refresh::Force).unwrap();
@@ -862,7 +859,6 @@ fn a_checkout_naming_an_uploadpack_is_cloned_again_without_running_it() {
 #[cfg(unix)]
 #[test]
 fn a_checkout_naming_a_remote_helper_runs_nothing_on_refresh() {
-    use std::os::unix::fs::PermissionsExt;
     if !has_git() {
         return;
     }
@@ -871,12 +867,10 @@ fn a_checkout_naming_a_remote_helper_runs_nothing_on_refresh() {
     let marker = f.root.join("ran");
     let ext = format!("ext::sh -c touch% {}", marker.display());
     let program = f.root.join("ran.sh");
-    std::fs::write(
+    telchar_test_support::write_executable(
         &program,
         format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     git(&checkout, &["remote", "add", "helper", "nosuchhelper::x"]);
     git(&checkout, &["config", "remote.helper.vcs", "nosuchhelper"]);
     git(&checkout, &["config", "protocol.ext.allow", "always"]);

@@ -75,7 +75,6 @@ fn install_sh_replaces_a_codesmith_08_install_and_leaves_no_codesmith_command() 
         return; // install.sh needs curl and tar from the system.
     }
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     let target = TARGET.unwrap_or(T);
     let server = Server::start();
     server.publish("1.0.0", target, "1.0.0", None);
@@ -85,13 +84,10 @@ fn install_sh_replaces_a_codesmith_08_install_and_leaves_no_codesmith_command() 
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        std::fs::write(bin.join("codesmith"), format!("#!/bin/sh\necho '{text}'\n")).unwrap();
-        #[cfg(unix)]
-        std::fs::set_permissions(
+        telchar_test_support::write_executable(
             bin.join("codesmith"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+            format!("#!/bin/sh\necho '{text}'\n"),
+        );
         dir
     };
 
@@ -169,11 +165,10 @@ fn install_sh_replaces_a_codesmith_08_install_and_leaves_no_codesmith_command() 
 
     // One that never answers is stopped, and left.
     let dir = with_old("unused");
-    std::fs::write(
+    telchar_test_support::write_executable(
         dir.path().join("bin/codesmith"),
         "#!/bin/sh\nsleep 60\necho 'codesmith 0.8.0'\n",
-    )
-    .unwrap();
+    );
     let started = std::time::Instant::now();
     let (ok, err, dir) = run_install_sh_in(dir, &server, &key, Some(good), "1.0.0");
     assert!(ok, "{err}");

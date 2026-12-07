@@ -1711,11 +1711,7 @@ async fn the_external_editor_edits_the_prompt() {
     .await;
     e.config(&m.url, json!({}));
     let script = e.project.join("editor.sh");
-    std::fs::write(&script, "#!/bin/sh\nprintf 'say edited\\n' > \"$1\"\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    telchar_test_support::write_executable(&script, "#!/bin/sh\nprintf 'say edited\\n' > \"$1\"\n");
     let editor = script.to_str().unwrap().to_string();
     let Some(mut ui) = Ui::start_with(&e, "", &[("EDITOR", &editor)]) else {
         return;

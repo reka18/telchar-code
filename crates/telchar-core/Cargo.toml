@@ -59,6 +59,7 @@ seccompiler = "0.5.0"
 
 [dev-dependencies]
 tempfile.workspace = true
+telchar-test-support = { path = "../telchar-test-support" }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 # The trainer, for making a new events dictionary (remote/frames_tests.rs).

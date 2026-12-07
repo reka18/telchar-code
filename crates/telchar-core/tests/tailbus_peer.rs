@@ -96,35 +96,6 @@ struct Rig {
 
 /// A fake `tailbus` binary (a script running the fixture) started the way
 /// Telchar starts the real one ([`peer::server_config`]).
-/// Wait until the just-written fake `tailbus` can run. On Linux, a child
-/// another test thread was forking while the script was open for writing
-/// holds that write descriptor until it execs, and running the script
-/// meanwhile fails with ETXTBSY ("Text file busy"). Once that child execs
-/// nothing writes the script again, so one successful run means every later
-/// one works. The probe exits before the fixture starts.
-fn runnable(program: &std::path::Path) {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match std::process::Command::new(program)
-            .env("FAKE_TAILBUS_PROBE", "1")
-            .status()
-        {
-            Ok(s) => {
-                assert!(s.success(), "the fake tailbus's probe failed: {s}");
-                return;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                assert!(
-                    std::time::Instant::now() < until,
-                    "the fake tailbus stayed busy: {e}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(e) => panic!("can't run the fake tailbus: {e}"),
-        }
-    }
-}
-
 async fn rig(py: &str, text_only: bool) -> Rig {
     rig_with(py, text_only, &[]).await
 }
@@ -138,19 +109,10 @@ async fn rig_with(py: &str, text_only: bool, extra: &[(&str, &str)]) -> Rig {
         env!("CARGO_MANIFEST_DIR")
     );
     let bin = root.join("tailbus");
-    std::fs::write(
+    telchar_test_support::write_executable(
         &bin,
-        format!(
-            "#!/bin/sh\n[ -n \"$FAKE_TAILBUS_PROBE\" ] && exit 0\nexec {py} {fixture} \"$@\"\n"
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    runnable(&bin);
+        format!("#!/bin/sh\nexec {py} {fixture} \"$@\"\n"),
+    );
     let (log, inbox) = (root.join("log.jsonl"), root.join("inbox.json"));
     let mut server = peer::server_config(
         bin.to_str().unwrap(),

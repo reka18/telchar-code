@@ -137,35 +137,6 @@ fn management_page(items: Vec<Value>, next: Option<String>) -> (u16, String) {
     (200, v.to_string())
 }
 
-/// Wait until the just-written `program` can run. On Linux, a child that
-/// another test thread was forking while the script was open for writing
-/// holds that write descriptor until it execs, and running the script
-/// meanwhile fails with ETXTBSY ("Text file busy"). Once that child execs
-/// nothing writes the script again, so one successful run means every later
-/// one works. The probe exits before the stub logs anything.
-fn runnable(program: &std::path::Path) {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match std::process::Command::new(program)
-            .env("FAKE_AZ_PROBE", "1")
-            .status()
-        {
-            Ok(s) => {
-                assert!(s.success(), "the stub's probe failed: {s}");
-                return;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                assert!(
-                    std::time::Instant::now() < until,
-                    "the stub stayed busy: {e}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(e) => panic!("can't run the stub: {e}"),
-        }
-    }
-}
-
 /// A stub `az` that answers `account get-access-token --scope <s>` with
 /// `<s>-token` and logs each call.
 struct FakeCli {
@@ -180,16 +151,10 @@ impl FakeCli {
         let program = dir.path().join("az");
         let log = dir.path().join("calls");
         let script = format!(
-            "#!/bin/sh\n[ -n \"$FAKE_AZ_PROBE\" ] && exit 0\necho \"$*\" >> '{}'\nscope=\"\"\nwhile [ $# -gt 0 ]; do if [ \"$1\" = --scope ]; then scope=\"$2\"; fi; shift; done\nexp=$(( $(date +%s) + 3600 ))\nprintf '{{\"accessToken\":\"%s-token\",\"expires_on\":%s}}' \"$scope\" \"$exp\"\n",
+            "#!/bin/sh\necho \"$*\" >> '{}'\nscope=\"\"\nwhile [ $# -gt 0 ]; do if [ \"$1\" = --scope ]; then scope=\"$2\"; fi; shift; done\nexp=$(( $(date +%s) + 3600 ))\nprintf '{{\"accessToken\":\"%s-token\",\"expires_on\":%s}}' \"$scope\" \"$exp\"\n",
             log.display()
         );
-        std::fs::write(&program, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        runnable(&program);
+        telchar_test_support::write_executable(&program, script);
         FakeCli {
             _dir: dir,
             program,

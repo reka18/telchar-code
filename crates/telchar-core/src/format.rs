@@ -510,12 +510,7 @@ mod tests {
         );
         let bin = root.join("node_modules/.bin/prettier");
         std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        telchar_test_support::write_executable(&bin, "#!/bin/sh\n");
         assert_eq!(
             detect(&prettier.detect, &sub, &root),
             Some(vec![
@@ -568,12 +563,7 @@ mod tests {
         )
         .unwrap();
         let bin = pkg.join("node_modules/.bin/prettier");
-        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        telchar_test_support::write_executable(&bin, "#!/bin/sh\n");
         let f = Formatter::new(Some(&Setting::Enabled(true)), root.clone(), root.clone());
         let p = f.list.iter().find(|i| i.name == "prettier").unwrap();
         assert!(

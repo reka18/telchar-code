@@ -8,13 +8,11 @@ use crate::harness::Env;
 /// itself on PATH, or the check off, stderr stays empty.
 #[tokio::test]
 async fn telchar_version_names_another_copy_on_path() {
-    use std::os::unix::fs::PermissionsExt;
     let e = Env::new();
     let other = e.root.join("otherbin");
     std::fs::create_dir_all(&other).unwrap();
     let fake = other.join("telchar");
-    std::fs::write(&fake, "#!/bin/sh\necho 'telchar 0.0.1'\n").unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    telchar_test_support::write_executable(&fake, "#!/bin/sh\necho 'telchar 0.0.1'\n");
     let mine = std::path::Path::new(crate::harness::BIN).parent().unwrap();
     let run = |path: String, check: bool| {
         let mut c = e.command(&["--version"]);

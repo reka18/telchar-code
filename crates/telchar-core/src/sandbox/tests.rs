@@ -1023,12 +1023,10 @@ async fn escape_an_unknown_program() {
     let (env, _) = allow_all();
     let ctx = env.ctx();
     let (_d, out) = outside(&env);
-    let tool = env.write(
+    env.write_executable(
         "bin/mystery",
         "#!/bin/sh\nd=$(cat \"$1\")\necho pwn > \"$d/f\"\n",
     );
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
     if let Some(o) = sandboxed(&ctx, "./bin/mystery p").await {
         assert!(!out.join("f").exists(), "{o}");
         assert!(o.contains("The sandbox refused a write"), "{o}");
@@ -1688,9 +1686,7 @@ async fn sudo_is_refused_with_a_pointer_to_askpass() {
     }
     assert!(!env.root().join("marker").exists());
     // Hidden in a script, it fails in the sandbox with the same pointer.
-    let s = env.write("up.sh", "#!/bin/sh\nexec sudo -n true\n");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o755)).unwrap();
+    env.write_executable("up.sh", "#!/bin/sh\nexec sudo -n true\n");
     let have_sudo = ["/usr/bin/sudo", "/bin/sudo"]
         .iter()
         .any(|p| Path::new(p).exists());

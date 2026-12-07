@@ -1267,6 +1267,13 @@ pub(crate) mod testing {
             std::fs::write(&p, content).unwrap();
             p
         }
+        /// [`Env::write`], executable, and runnable at once (#220).
+        pub fn write_executable(&self, rel: &str, content: &str) -> PathBuf {
+            let p = self.root().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            telchar_test_support::write_executable(&p, content);
+            p
+        }
     }
 }
 

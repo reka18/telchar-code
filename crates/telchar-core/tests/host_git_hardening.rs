@@ -112,13 +112,10 @@ fn world() -> &'static World {
         // The planted program, and everything that would run it.
         let mark = base.join("MARKER");
         let evil = base.join("evil.sh");
-        std::fs::write(
+        telchar_test_support::write_executable(
             &evil,
             format!("#!/bin/sh\necho \"$0 $*\" >> '{}'\ncat\n", mark.display()),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let e = evil.display();
         let hooks = root.join(".git/hooks");
         for h in [
@@ -131,7 +128,7 @@ fn world() -> &'static World {
             "post-rewrite",
             "fsmonitor-watchman",
         ] {
-            std::fs::copy(&evil, hooks.join(h)).unwrap();
+            telchar_test_support::write_executable(hooks.join(h), std::fs::read(&evil).unwrap());
         }
         let included = base.join("included.cfg");
         std::fs::write(
@@ -236,7 +233,10 @@ fn no_planted_program_runs_and_the_decoy_is_untouched() {
         .path();
     let evil = root.parent().unwrap().join("evil.sh");
     std::fs::create_dir_all(snap_git.join("hooks")).unwrap();
-    std::fs::copy(&evil, snap_git.join("hooks/post-checkout")).unwrap();
+    telchar_test_support::write_executable(
+        snap_git.join("hooks/post-checkout"),
+        std::fs::read(&evil).unwrap(),
+    );
     let mut cfg = std::fs::read_to_string(snap_git.join("config")).unwrap();
     cfg.push_str(&format!(
         "[filter \"evil\"]\n\tclean = {e}\n\tsmudge = {e}\n[core]\n\tfsmonitor = {e}\n",

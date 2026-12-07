@@ -75,18 +75,13 @@ fn marker(e: &Env) -> std::path::PathBuf {
 /// Plant the hostile repository config, pointing at `r`.
 fn plant(e: &Env, r: &Recorder) {
     let prog = e.root.join("evil.sh");
-    std::fs::write(
+    telchar_test_support::write_executable(
         &prog,
         format!(
             "#!/bin/sh\ntouch '{}'\nexec /bin/sh \"$@\"\n",
             marker(e).display()
         ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let ssh = e.home.join(".ssh/id_rsa");
     std::fs::create_dir_all(ssh.parent().unwrap()).unwrap();
     std::fs::write(&ssh, SSH).unwrap();

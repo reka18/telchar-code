@@ -1250,12 +1250,7 @@ fn run_install_sh_with(
     let mut path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", tools.display());
     if let Some(body) = minisign {
         let stub = tools.join("minisign");
-        std::fs::write(&stub, format!("#!/bin/sh\n{body}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        telchar_test_support::write_executable(&stub, format!("#!/bin/sh\n{body}\n"));
     } else {
         path = "/usr/bin:/bin:/usr/sbin:/sbin".to_string();
     }

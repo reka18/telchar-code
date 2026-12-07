@@ -129,11 +129,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn oc_returns_the_edited_prompt_and_resumes_the_renderer() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("editor.sh");
-        std::fs::write(&script, "#!/bin/sh\nprintf edited >> \"$1\"\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        telchar_test_support::write_executable(&script, "#!/bin/sh\nprintf edited >> \"$1\"\n");
         let events = std::cell::RefCell::new(Vec::new());
         let got = open(
             "original ",
@@ -153,19 +151,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_prompt_file_is_in_a_private_folder_of_its_own() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let record = dir.path().join("record");
         let script = dir.path().join("editor.sh");
-        std::fs::write(
+        telchar_test_support::write_executable(
             &script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$1\" \"$(ls -ld \"$(dirname \"$1\")\" | cut -c1-10)\" > '{}'\n",
                 record.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut seen = Vec::new();
         for _ in 0..2 {
             open(

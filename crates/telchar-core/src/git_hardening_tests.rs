@@ -74,9 +74,7 @@ impl Lab {
 }
 
 fn script(p: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(p, format!("#!/bin/sh\n{body}")).unwrap();
-    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    telchar_test_support::write_executable(p, format!("#!/bin/sh\n{body}"));
 }
 
 /// Fixture git: unsigned, a fixed identity.

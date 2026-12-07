@@ -25,16 +25,13 @@ fn have_git() -> bool {
 /// logs each call to `log`.
 fn helper(dir: &Path, name: &str, password: &str, log: &Path) -> PathBuf {
     let p = dir.join(name);
-    std::fs::write(
+    telchar_test_support::write_executable(
         &p,
         format!(
             "#!/bin/sh\necho \"{name} $1\" >> '{}'\n[ \"$1\" = get ] && printf 'username=u\\npassword={password}\\n'\nexit 0\n",
             log.display()
         ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     p
 }
 

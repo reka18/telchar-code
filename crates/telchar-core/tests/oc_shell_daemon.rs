@@ -388,18 +388,13 @@ fn oc_gives_up_at_once_on_a_daemon_binary_that_speaks_another_protocol_and_never
     let spawns = root.join("spawns");
     let binary = root.join("old-telchar");
     // Registers like an older release would, then idles (bounded).
-    std::fs::write(
+    telchar_test_support::write_executable(
         &binary,
         format!(
             "#!/bin/sh\necho spawn >> '{}'\nmkdir -p \"$2/$4\"\nchmod 700 \"$2\" \"$2/$4\"\nprintf '{{\"instance_id\":\"old\",\"pid\":%s,\"protocol\":0,\"socket\":\"none\",\"token\":\"t\",\"features\":[]}}' $$ > \"$2/$4/service.json\"\nchmod 600 \"$2/$4/service.json\"\nexec sleep 10\n",
             spawns.display()
         ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let daemon = Client::new(
         &runtime_root,
         "daemon",
