@@ -494,25 +494,34 @@ fn shown_rule(rule: &Value) -> Option<Value> {
     }
 }
 
-/// A suggested folder as `add folder …` shows it, and as it is sent: the
-/// real folder, with every symlink resolved (`fs::canonicalize`; for one
-/// that doesn't exist yet, its nearest existing parent's, with the rest
-/// added), so the line never names a link to somewhere else. None when the
-/// text isn't absolute and plain (an empty, `.` or `..` step, a control or
-/// [`invisible`] character), and when the real folder is `/`, the home
-/// folder or a folder above it, by its path or in fact ([`holds`]): a link
-/// to `/` (`/Volumes/Macintosh HD`), a firmlink above home
-/// (`/System/Volumes/Data`), or another case or Unicode spelling of home
-/// on a filesystem that ignores them. `home` is resolved the same way.
+/// A suggested folder as `add folder …` shows it, and as it is sent: its
+/// [`real_folder`], so the line never names a link to somewhere else, and
+/// never `/`, the home folder or a folder above it, in fact as well as by
+/// its path. None, too, when the text isn't absolute and plain (an empty,
+/// `.` or `..` step, a control or [`invisible`] character), given or real.
 fn shown_folder(path: &str, home: Option<&std::path::Path>) -> Option<String> {
-    use std::path::{Path, PathBuf};
     if !plain_folder(path) {
         return None;
     }
     let dir = path.strip_suffix('/').unwrap_or(path);
-    let real = real_path(Path::new(dir))?;
+    let real = real_folder(std::path::Path::new(dir), home)?;
+    plain_folder(&real).then_some(real)
+}
+
+/// The real folder `dir` names, as text, with every symlink resolved
+/// ([`real_path`]): none when it is `/`, the home folder or a folder above
+/// it, by its path or in fact ([`holds`]): a link to `/`
+/// (`/Volumes/Macintosh HD`), a firmlink above home
+/// (`/System/Volumes/Data`), or another case or Unicode spelling of home
+/// on a filesystem that ignores them. `home` is resolved the same way.
+/// Shared by `addDirectories` ([`shown_folder`], #208) and the Grep, Glob
+/// and LS rule ([`folder_rule`], #226), which then check the real text as
+/// their own syntax needs.
+fn real_folder(dir: &std::path::Path, home: Option<&std::path::Path>) -> Option<String> {
+    use std::path::{Path, PathBuf};
+    let real = real_path(dir)?;
     let text = real.to_str()?.to_string();
-    if !plain_folder(&text) || text == "/" {
+    if text == "/" || same_file(&real, Path::new("/")) {
         return None;
     }
     if let Some(h) = home {
@@ -520,9 +529,6 @@ fn shown_folder(path: &str, home: Option<&std::path::Path>) -> Option<String> {
         if h.starts_with(&real) || holds(&real, &h) {
             return None;
         }
-    }
-    if same_file(&real, Path::new("/")) {
-        return None;
     }
     Some(text)
 }
@@ -662,8 +668,11 @@ fn file_rule(path: &str) -> Option<String> {
     Some(format!("/{path}"))
 }
 
-/// Everything in a folder (`//abs/folder/**`), for a search of it: never
-/// `/`, the home folder or a folder above it.
+/// Everything in a folder (`//abs/folder/**`), for a search of it: the
+/// [`real_folder`], so the rule, and the prompt line that shows it, name
+/// the folder itself, never a link to it (#226); never `/`, the home
+/// folder or a folder above it, in fact as well as by its path. The path
+/// given and the real one must both be plain ([`plain_path`]).
 fn folder_rule(path: &str, home: Option<&std::path::Path>) -> Option<String> {
     let dir = match path.strip_suffix('/') {
         Some(d) if !d.ends_with('/') => d,
@@ -673,12 +682,8 @@ fn folder_rule(path: &str, home: Option<&std::path::Path>) -> Option<String> {
     if !plain_path(dir) {
         return None;
     }
-    if let Some(h) = home {
-        if h.starts_with(dir) {
-            return None;
-        }
-    }
-    Some(format!("/{dir}/**"))
+    let real = real_folder(std::path::Path::new(dir), home)?;
+    plain_path(&real).then(|| format!("/{real}/**"))
 }
 
 /// A URL's host, for a `WebFetch(domain:…)` rule, when it's certain:
@@ -722,7 +727,7 @@ fn url_host(url: &str) -> Option<String> {
 ///   Claude Code would read as a wildcard).
 /// - A file tool: its file's absolute path, `Edit(//path)` for tools that
 ///   change files, `Read(//path)` for reading one; none for a folder.
-/// - Grep, Glob, LS: everything in the folder searched,
+/// - Grep, Glob, LS: everything in the folder searched, by its real path,
 ///   `Read(//folder/**)`, never for `/`, the home folder or above it.
 /// - WebFetch: the URL's domain, `WebFetch(domain:host)`.
 /// - An MCP tool, WebSearch, TodoWrite, TodoRead, Agent or Task: its bare
@@ -1641,6 +1646,200 @@ mod tests {
                 shown_folder(other.to_str().unwrap(), Some(&home)),
                 Some(real.to_str().unwrap().to_string())
             );
+        }
+    }
+
+    /// The Grep, Glob or LS rule "always" saves (D108) for `path`, with
+    /// `home` as the home folder.
+    fn search_rule(tool: &str, path: &str, home: &std::path::Path) -> Option<String> {
+        fallback_rule_at(tool, &json!({"pattern": "x", "path": path}), Some(home))
+            .map(|r| rule_text(&r).unwrap())
+    }
+
+    /// #226: the folder a search rule covers is checked as it really is on
+    /// disk, with a fake home under a temp folder, never the real one. A
+    /// link to home, to a folder above it or to `/` gets no rule; a link to
+    /// a folder inside home gets a rule naming the folder it points to; a
+    /// folder not made yet under a link is named where it would really be.
+    #[cfg(unix)]
+    #[test]
+    fn a_searched_folder_is_checked_as_it_really_is() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("Home");
+        std::fs::create_dir_all(home.join("src")).unwrap();
+        symlink(&home, root.join("to-home")).unwrap();
+        symlink(&root, root.join("to-parent")).unwrap();
+        symlink(home.join("src"), root.join("to-src")).unwrap();
+        symlink("/", root.join("to-root")).unwrap();
+        let at = |p: std::path::PathBuf| p.to_str().unwrap().to_string();
+        let all = |p: std::path::PathBuf| Some(format!("Read(/{}/**)", at(p)));
+        for tool in SEARCHES {
+            let rule = |d: String| search_rule(tool, &d, &home);
+            // Home, above it, and `/`, by any link.
+            for d in [
+                "to-home",
+                "to-home/",
+                "to-parent",
+                "to-parent/",
+                "to-parent/Home",
+                "to-root",
+                "to-root/",
+            ] {
+                assert_eq!(rule(at(root.join(d))), None, "{tool} {d}");
+            }
+            assert_eq!(rule(at(home.clone())), None, "{tool}");
+            assert_eq!(rule(at(root.clone())), None, "{tool}");
+            // A link inside home: the real folder, never the link's text.
+            assert_eq!(rule(at(root.join("to-src"))), all(home.join("src")));
+            assert_eq!(rule(at(root.join("to-src/"))), all(home.join("src")));
+            assert_eq!(rule(at(root.join("to-home/src"))), all(home.join("src")));
+            // Not made yet: its nearest existing parent's real path, then
+            // the rest; still never home or above.
+            assert_eq!(
+                rule(at(root.join("to-home/new/deeper"))),
+                all(home.join("new/deeper"))
+            );
+            assert_eq!(
+                rule(at(root.join("elsewhere"))),
+                all(root.join("elsewhere"))
+            );
+        }
+        // Home itself given through a link is resolved too.
+        let linked_home = root.join("to-home");
+        assert_eq!(
+            search_rule("Grep", &at(home.join("src")), &linked_home),
+            all(home.join("src"))
+        );
+        assert_eq!(search_rule("Grep", &at(root.clone()), &linked_home), None);
+        assert_eq!(search_rule("Grep", &at(home.clone()), &linked_home), None);
+        // A real folder whose path would read as a wildcard to Claude
+        // Code gets no rule, though the link's text is plain.
+        let starry = root.join("st*r");
+        std::fs::create_dir(&starry).unwrap();
+        symlink(&starry, root.join("to-star")).unwrap();
+        assert_eq!(search_rule("LS", &at(root.join("to-star")), &home), None);
+    }
+
+    /// #226: a folder that holds home in fact though its path doesn't say
+    /// so (a firmlink like `/System/Volumes/Data`, a mount) gets no rule:
+    /// home is that folder plus home's own tail. `/` holds every home.
+    #[cfg(unix)]
+    #[test]
+    fn a_firmlink_above_home_gets_no_search_rule() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("Home");
+        std::fs::create_dir_all(home.join("src")).unwrap();
+        let data = root.join("Data");
+        let tail = home.strip_prefix("/").unwrap().parent().unwrap();
+        std::fs::create_dir_all(data.join(tail)).unwrap();
+        symlink(&home, data.join(tail).join("Home")).unwrap();
+        let at = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        for tool in SEARCHES {
+            assert_eq!(search_rule(tool, &at(&data), &home), None, "{tool}");
+            assert_eq!(search_rule(tool, &format!("{}/", at(&data)), &home), None);
+            // Inside the firmlink's copy, below home's parent but not
+            // holding it: home's sibling is a folder like any other.
+            let sibling = data.join(tail).join("Other");
+            std::fs::create_dir_all(&sibling).unwrap();
+            assert_eq!(
+                search_rule(tool, &at(&sibling), &home),
+                Some(format!("Read(/{}/**)", at(&sibling)))
+            );
+        }
+        // The real `/`, whatever home is.
+        assert_eq!(search_rule("Glob", "/", &home), None);
+    }
+
+    /// #226: another spelling of home, by case or by Unicode form, is home
+    /// on a filesystem that ignores them (APFS, by default), and gets no
+    /// search rule; where the temp folder's filesystem tells them apart
+    /// they are other folders, with a rule of their own.
+    #[cfg(unix)]
+    #[test]
+    fn another_spelling_of_home_gets_no_search_rule_where_the_filesystem_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("Caf\u{e9}");
+        std::fs::create_dir(&home).unwrap();
+        let spellings = ["caf\u{e9}", "CAF\u{c9}", "Cafe\u{301}", "CAFE\u{301}"];
+        for other in spellings {
+            let d = root.join(other);
+            let same = same_file(&d, &home);
+            let text = d.to_str().unwrap().to_string();
+            let rule = search_rule("Grep", &text, &home);
+            if same {
+                assert_eq!(rule, None, "{other:?} is home here");
+            } else {
+                assert_eq!(rule, Some(format!("Read(/{text}/**)")), "{other:?}");
+            }
+        }
+        // A folder inside home by another spelling: the rule names the
+        // real path where the filesystem resolves the spelling.
+        std::fs::create_dir(home.join("src")).unwrap();
+        for other in spellings {
+            let given = root.join(other).join("src");
+            if same_file(&given, &home.join("src")) {
+                let real = std::fs::canonicalize(&given).unwrap();
+                assert_eq!(
+                    search_rule("LS", given.to_str().unwrap(), &home),
+                    Some(format!("Read(/{}/**)", real.to_str().unwrap()))
+                );
+            }
+        }
+    }
+
+    /// #226: the rule a search's prompt shows is the rule its answer sends,
+    /// both naming the real folder: the prompt's line reads back from what
+    /// "always" and "for this session" send. The folders are under a temp
+    /// folder, away from any home.
+    #[cfg(unix)]
+    #[test]
+    fn the_search_rule_shown_is_the_rule_sent() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let real = root.join("work/lib");
+        std::fs::create_dir_all(&real).unwrap();
+        symlink(&real, root.join("link")).unwrap();
+        let real = real.to_str().unwrap();
+        for given in ["link", "link/", "link/new"] {
+            let path = root.join(given).to_str().unwrap().to_string();
+            let want = if given == "link/new" {
+                format!("{real}/new")
+            } else {
+                real.to_string()
+            };
+            let req = json!({"tool_name": "Glob", "tool_use_id": "toolu_g",
+                "input": {"pattern": "*.rs", "path": path}});
+            let lines = ask_of(&req).save;
+            assert_eq!(
+                lines,
+                vec![format!(
+                    "in every folder: allow Read(/{want}/**), everything in the folder {want}"
+                )],
+                "{given}"
+            );
+            let always = reply(&req, &Answer::Always);
+            let sent = always["updatedPermissions"].as_array().unwrap();
+            assert_eq!(
+                sent,
+                &vec![json!({"type": "addRules", "behavior": "allow",
+                    "destination": "userSettings",
+                    "rules": [{"toolName": "Read", "ruleContent": format!("/{want}/**")}]})]
+            );
+            assert_eq!(saves(sent), lines);
+            assert_eq!(
+                always["updatedInput"]["path"],
+                json!(path),
+                "input as it was"
+            );
+            let session = reply(&req, &Answer::Session);
+            let sent = session["updatedPermissions"].as_array().unwrap();
+            assert_eq!(saves(sent), for_session(&lines));
         }
     }
 
