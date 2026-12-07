@@ -103,14 +103,15 @@ the control protocol). Telchar answers that request by showing it:
     TodoWrite, TodoRead, Agent and Task; the exact command for Bash and
     PowerShell; `Edit(//abs/path)` for Edit, Write, MultiEdit and
     NotebookEdit and `Read(//abs/path)` for Read, one file, never a folder;
-    `Read(//abs/folder/**)` for Grep, Glob and LS, never `/`, the home
-    folder or above; `WebFetch(domain:host)` when the `url` crate's WHATWG
-    parse and the URL as written agree on the host. Where none would match
-    only this call (a `*` in a command; a folder, a relative path, `..`,
-    `.`, an empty step or a gitignore wildcard in a path; an uncertain
-    host; any other built-in tool), there is no rule and only once or no
-    are offered. "For this session" sends the same rule with destination
-    `session`.
+    `Read(//abs/folder/**)` for Grep, Glob and LS, naming the real folder
+    (symlinks resolved, as for a suggested folder), never `/`, the home
+    folder or above, by path or in fact as far as Telchar can tell; `WebFetch(domain:host)` when the
+    `url` crate's WHATWG parse and the URL as written agree on the host.
+    Where none would match only this call (a `*` in a command; a folder, a
+    relative path, `..`, `.`, an empty step or a gitignore wildcard in a
+    path; an uncertain host; any other built-in tool), there is no rule
+    and only once or no are offered. "For this session" sends the same
+    rule with destination `session`.
   - **The prompt shows every rule, where first,** one line each
     (`in this project: allow Bash(npm test:*)`, `in every folder: allow
     mcp__…`). The terminal never sheds these rows; a long rule keeps its
