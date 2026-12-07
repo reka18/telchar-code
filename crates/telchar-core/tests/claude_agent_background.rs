@@ -2233,9 +2233,55 @@ async fn a_prompt_claude_code_withdraws_is_closed_and_never_answered() {
     check(&t.fake);
 }
 
-// A cancel racing the answer: Claude Code hears at most one answer per
-// request, never two, whichever comes first; prompts it didn't withdraw
-// are all answered.
+/// A relay that answers `once` after `delay`, noting for each prompt (by
+/// its command) whether Claude Code had withdrawn it by then.
+struct Noting {
+    delay: Duration,
+    seen: Mutex<Vec<(String, bool)>>,
+}
+
+impl Noting {
+    fn new(delay: Duration) -> Arc<Noting> {
+        Arc::new(Noting {
+            delay,
+            seen: Mutex::default(),
+        })
+    }
+    fn seen(&self) -> Vec<(String, bool)> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl relay::Relay for Noting {
+    fn permission(&self, _: &relay::Ask) -> relay::Answer {
+        relay::Answer::Once
+    }
+    fn question(&self, _: &[relay::Question]) -> Option<Vec<Vec<String>>> {
+        None
+    }
+    fn permission_until(&self, ask: &relay::Ask, cancel: &relay::Cancel) -> Option<relay::Answer> {
+        std::thread::sleep(self.delay);
+        let id = ask.input["command"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        self.seen.lock().unwrap().push((id, cancel.is_cancelled()));
+        Some(relay::Answer::Once)
+    }
+}
+
+/// A background agent's prompt with its own request id, its command the
+/// id too, so a relay can tell them apart.
+fn ask_with_id(id: &str) -> Value {
+    let mut m = request_in("ask", id);
+    m["request"]["input"]["command"] = json!(id);
+    m
+}
+
+// A cancel racing the answer: a request whose cancel won (the relay saw it
+// withdrawn) is never answered, and none is answered twice. Withdrawn
+// before the relay answers, it's never answered at all; prompts nobody
+// withdrew are all answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_racing_an_answer_answers_at_most_once() {
     let _serial = serial();
@@ -2249,25 +2295,64 @@ async fn a_cancel_racing_an_answer_answers_at_most_once() {
         Timing::default(),
     );
     let run = t.launch("bg-race").await;
-    let r = Recorder::new(relay::Answer::Once);
-    let _reg = relay::register("bg-race", r.clone());
-    let ids: Vec<String> = (0..24).map(|i| format!("race-{i}")).collect();
-    for (i, id) in ids.iter().enumerate() {
-        run.push(&request_in("ask", id)).await;
-        // Every other one withdrawn at once, racing the relay's answer.
-        if i % 2 == 0 {
-            run.push(&cancel_of(id)).await;
+    for (round, delay) in [(0, Duration::ZERO), (1, Duration::from_millis(300))] {
+        let r = Noting::new(delay);
+        let reg = relay::register("bg-race", r.clone());
+        let ids: Vec<String> = (0..24).map(|i| format!("race-{round}-{i}")).collect();
+        for (i, id) in ids.iter().enumerate() {
+            run.push(&ask_with_id(id)).await;
+            // Every other one withdrawn at once, racing the relay's answer.
+            if i % 2 == 0 {
+                run.push(&cancel_of(id)).await;
+            }
         }
-    }
-    for (i, id) in ids.iter().enumerate() {
-        if i % 2 == 1 {
-            assert!(run.answer(id, DEADLINE).await.is_some(), "{id}");
+        for (i, id) in ids.iter().enumerate() {
+            if i % 2 == 1 {
+                assert!(run.answer(id, DEADLINE).await.is_some(), "{id}");
+            }
         }
+        // A prompt withdrawn before it reached the relay never shows;
+        // the rest have answered (or not) after the relay's delay.
+        tokio::time::sleep(delay + Duration::from_millis(300)).await;
+        assert!(r.seen().len() >= ids.len() / 2);
+        for (id, cancelled) in r.seen() {
+            let n = answers_to(&run, &id);
+            assert!(n <= 1, "{id} answered twice");
+            if cancelled {
+                assert_eq!(n, 0, "{id}: its cancel won, yet it was answered");
+            }
+        }
+        if delay > Duration::ZERO {
+            for (i, id) in ids.iter().enumerate() {
+                if i % 2 == 0 {
+                    assert_eq!(answers_to(&run, id), 0, "{id} withdrawn, yet answered");
+                }
+            }
+        }
+        drop(reg);
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    for id in &ids {
-        assert!(answers_to(&run, id) <= 1, "{id} answered twice");
-    }
+    t.close().await;
+    check(&t.fake);
+}
+
+// Claude Code exiting while its prompt shows: nobody is left to answer it,
+// so it closes wherever it shows, as if withdrawn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_closes_when_claude_code_exits() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![guarded_startup(), turn_part(REC, "launch")],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-exit").await;
+    let r = Holding::new(false);
+    let _reg = relay::register("bg-exit", r.clone());
+    run.push(&request_in("ask", "exit-1")).await;
+    until("the prompt shows", || r.shown() == 1).await;
+    assert_eq!(r.withdrawn(), 0);
+    run.exit(1).await;
+    until("the prompt closed", || r.withdrawn() == 1).await;
     t.close().await;
     check(&t.fake);
 }

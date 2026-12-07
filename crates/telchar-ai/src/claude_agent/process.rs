@@ -306,6 +306,13 @@ impl Process {
                 for (_, w) in controls.lock().unwrap().drain() {
                     let _ = w.send(Err(error.clone()));
                 }
+                // Nobody is left to answer: the prompts it asked close
+                // wherever they show, as if it withdrew them.
+                let unanswered: Vec<Cancel> =
+                    open.lock().unwrap().drain().map(|(_, c)| c).collect();
+                for c in unanswered {
+                    c.cancel();
+                }
                 let _ = exit_tx.send(Some(exit));
             });
         }
