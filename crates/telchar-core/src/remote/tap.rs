@@ -1726,22 +1726,6 @@ struct SlotAsker {
     slot: TapSlot,
 }
 
-/// Settle `inner` with `outer`'s answer when `outer` is won first (the
-/// prompt was answered somewhere else again, such as an ask withdrawn by
-/// the agent that sent it), until either is.
-fn follow<T: Clone + Send + 'static>(outer: &Race<T>, inner: &Race<T>) {
-    let (outer, inner) = (outer.clone(), inner.clone());
-    std::thread::spawn(move || loop {
-        if inner.is_won() {
-            return;
-        }
-        if let Some((v, by)) = outer.wait(Duration::from_millis(50)) {
-            inner.settle(v, by);
-            return;
-        }
-    });
-}
-
 impl SlotAsker {
     /// Show `req` here and to the phones; the first answer wins (S9).
     /// With `outer`, a race of the caller's own: `None` when it was won
@@ -1757,7 +1741,13 @@ impl SlotAsker {
         }
         let id = format!("perm_{}", crate::paths::random_token(16));
         let child = tap.child();
-        let race: Race<Reply> = Race::new(tap.controlled());
+        // Part of the caller's race when it has one: an answer here and
+        // one there (Claude Code withdrawing the prompt) are decided under
+        // one lock, so only one ever wins (#238).
+        let race: Race<Reply> = match outer {
+            Some(o) => Race::under(o, tap.controlled()),
+            None => Race::new(tap.controlled()),
+        };
         // A phone may answer "always" only to a prompt Claude Code asks in
         // this session's own turn, with a rule to save (D108); never to
         // Telchar's own prompts, nor in a turn another session started.
@@ -1792,9 +1782,6 @@ impl SlotAsker {
         tap.push(of_child(ev, &child));
         let timeout = tap.prompt_timeout();
         time_out(&race, timeout, Reply::Reject(timeout.map(timeout_reason)));
-        if let Some(o) = outer {
-            follow(o, &race);
-        }
         let mine = self.inner.ask_racing(req, by, &race);
         let (r, who) = resolve(&race, mine, Reply::Reject(None));
         drop(open);
@@ -1803,7 +1790,8 @@ impl SlotAsker {
             "reply": reply_name(&r), "by": answerer_json(&who)}),
             &child,
         ));
-        if outer.and_then(Race::won).is_some_and(|(_, ow)| ow == who) {
+        // Won by the caller's own answer (withdrawn), not here.
+        if race.inherited() {
             return None;
         }
         Some(r)
@@ -1840,7 +1828,10 @@ impl SlotQuestioner {
         }
         let id = format!("q_{}", crate::paths::random_token(16));
         let child = tap.child();
-        let race: Race<Answers> = Race::new(tap.controlled());
+        let race: Race<Answers> = match outer {
+            Some(o) => Race::under(o, tap.controlled()),
+            None => Race::new(tap.controlled()),
+        };
         let open = tap.open(
             &id,
             Open::Question {
@@ -1854,9 +1845,6 @@ impl SlotQuestioner {
             &child,
         ));
         time_out(&race, tap.prompt_timeout(), None);
-        if let Some(o) = outer {
-            follow(o, &race);
-        }
         let mine = self.inner.ask_racing(prompts, &race);
         let (a, who) = resolve(&race, mine, None);
         drop(open);
@@ -1865,7 +1853,8 @@ impl SlotQuestioner {
             "reply": a, "by": answerer_json(&who)}),
             &child,
         ));
-        if outer.and_then(Race::won).is_some_and(|(_, ow)| ow == who) {
+        // Won by the caller's own answer (withdrawn), not here.
+        if race.inherited() {
             return None;
         }
         Some(a)

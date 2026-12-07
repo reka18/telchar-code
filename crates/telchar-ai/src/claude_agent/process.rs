@@ -33,6 +33,10 @@ static SLOTS: std::sync::LazyLock<Arc<Semaphore>> =
 /// server's MCP messages, its permission prompts). `cancel` fires when
 /// `claude` withdraws the request (`control_cancel_request`, #203): its
 /// answer is then never sent, whatever the handler returns.
+///
+/// A handler that shows a prompt may make a withdrawal that comes once
+/// it was answered too late ([`Cancel::on_cancel_unless_answered`]): that
+/// answer is then sent all the same (#238).
 pub(crate) trait Handler: Send + Sync {
     fn handle(
         &self,
@@ -282,12 +286,17 @@ impl Process {
                         // answered in its own UI, an aborted call): whoever
                         // shows it closes it, and it is never answered. An
                         // id that is not open (answered already, unknown)
-                        // changes nothing.
+                        // changes nothing, nor does one answered where it
+                        // showed before this came (#238): that answer is
+                        // still sent, as its asker said it was.
                         Some("control_cancel_request") => {
+                            // Under the list's lock, so the answer can't be
+                            // taken off it meanwhile: whichever goes first
+                            // decides, as before.
                             let key = request_key(&msg["request_id"]);
-                            let withdrawn = open.lock().unwrap().remove(&key);
-                            if let Some(c) = withdrawn {
-                                c.cancel();
+                            let mut o = open.lock().unwrap();
+                            if o.get(&key).is_some_and(Cancel::cancel) {
+                                o.remove(&key);
                             }
                         }
                         Some("keep_alive") => {}

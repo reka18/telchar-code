@@ -182,7 +182,13 @@ impl Prompter {
         let patient = race.is_some_and(|r| r.remote());
         loop {
             match rx.try_recv() {
-                Ok(v) => return Shown::Answered(v),
+                // The client's answer settles the race, unless it was
+                // settled first (Claude Code withdrew the prompt, #238):
+                // then that is said below, and the answer isn't sent.
+                Ok(v) => match race {
+                    Some(r) if !r.settle(v.clone(), telchar_core::race::Answerer::terminal()) => {}
+                    _ => return Shown::Answered(v),
+                },
                 Err(oneshot::error::TryRecvError::Closed) => return Shown::Dropped,
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
@@ -2307,6 +2313,51 @@ mod tests {
             assert_eq!(resolved["by"], want);
             assert!(p.pending.lock().unwrap().is_empty(), "late answers are 404");
         }
+    }
+
+    // #238: a client's answer that reached the prompt after Claude Code
+    // withdrew it isn't the answer: every client is told it was withdrawn.
+    // One that comes first settles the race, so a later withdrawal loses.
+    #[test]
+    fn a_client_answer_the_withdrawal_beat_is_resolved_as_withdrawn() {
+        use telchar_core::race::Answerer;
+        let p = Arc::new(Prompter::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        p.follow(tx);
+        let race: Race<Reply> = Race::new(false);
+        assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+        let (answer, answered) = oneshot::channel();
+        answer.send(Reply::Once).unwrap();
+        let (unused, _) = oneshot::channel();
+        let shown = p.open(
+            "perm_1".into(),
+            json!({"type": "permission", "id": "perm_1"}),
+            Pending::Permission(unused),
+            answered,
+            Some(&race),
+        );
+        assert!(matches!(shown, Shown::Elsewhere));
+        assert_eq!(rx.try_recv().unwrap()["type"], "permission");
+        let resolved = rx.try_recv().unwrap();
+        assert_eq!(resolved["type"], "prompt_resolved");
+        assert_eq!(resolved["id"], "perm_1");
+        assert_eq!(resolved["by"], "withdrawn");
+        assert!(p.pending.lock().unwrap().is_empty());
+
+        let race: Race<Reply> = Race::new(false);
+        let (answer, answered) = oneshot::channel();
+        answer.send(Reply::Session).unwrap();
+        let (unused, _) = oneshot::channel();
+        let shown = p.open(
+            "perm_2".into(),
+            json!({"type": "permission", "id": "perm_2"}),
+            Pending::Permission(unused),
+            answered,
+            Some(&race),
+        );
+        assert!(matches!(shown, Shown::Answered(Reply::Session)));
+        assert_eq!(race.won(), Some((Reply::Session, Answerer::terminal())));
+        assert!(!race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
     }
 
     // Generated media is announced by its metadata only; clients read the

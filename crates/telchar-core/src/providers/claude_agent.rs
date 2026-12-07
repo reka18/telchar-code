@@ -346,7 +346,9 @@ pub fn heading(by: &telchar_ai::claude_agent::relay::By) -> String {
 pub const WITHDRAWN_BY: &str = "Claude Code";
 
 /// A race that Claude Code's withdrawal of the prompt (`cancel`, #203)
-/// wins with `value`, so it closes wherever it shows.
+/// wins with `value`, so it closes wherever it shows. The race decides
+/// the withdrawal too (#238): one that comes once the prompt was answered
+/// (the race won by an answer) is too late, so the answer is sent.
 fn withdrawn_race<T: Clone + Send + 'static>(
     cancel: Option<&telchar_ai::claude_agent::relay::Cancel>,
     value: T,
@@ -354,11 +356,21 @@ fn withdrawn_race<T: Clone + Send + 'static>(
     let race = crate::race::Race::new(false);
     if let Some(c) = cancel {
         let r = race.clone();
-        c.on_cancel(move || {
-            r.settle(value, crate::race::Answerer::withdrawn(WITHDRAWN_BY));
+        c.on_cancel_unless_answered(move || {
+            r.settle(value, crate::race::Answerer::withdrawn(WITHDRAWN_BY))
+                || r.won().is_some_and(|(_, by)| by.is_withdrawn())
         });
     }
     race
+}
+
+/// Settle `race` with the answer `value` that came back, unless it was
+/// settled already (an asker that answers through the race does so
+/// itself): true when it stands, false when Claude Code withdrew the
+/// prompt first. From here on its withdrawal is too late (#238).
+fn claim<T: Clone>(race: &crate::race::Race<T>, value: &T) -> bool {
+    race.settle(value.clone(), crate::race::Answerer::terminal());
+    !race.won().is_some_and(|(_, by)| by.is_withdrawn())
 }
 
 impl SessionRelay {
@@ -400,7 +412,11 @@ impl SessionRelay {
         if race.won().is_some_and(|(_, by)| by.is_withdrawn()) {
             return None;
         }
-        Some(match reply? {
+        let reply = reply?;
+        if !claim(&race, &reply) {
+            return None;
+        }
+        Some(match reply {
             Reply::Once => Answer::Once,
             Reply::Session => Answer::Session,
             Reply::Always => Answer::Always,
@@ -461,7 +477,11 @@ impl SessionRelay {
         if race.won().is_some_and(|(_, by)| by.is_withdrawn()) {
             return None;
         }
-        Some(match answer? {
+        let answer = answer?;
+        if !claim(&race, &answer) {
+            return None;
+        }
+        Some(match answer {
             Some(a) => Asked::Answered(a),
             // A questioner says no answer the same way for a dismissal and
             // for nobody there in time; between turns, the agent goes on.

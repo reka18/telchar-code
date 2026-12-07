@@ -1250,6 +1250,13 @@ impl App {
         }
     }
 
+    /// A prompt answered here was withdrawn by whoever asked before the
+    /// answer could be sent (#238): it's gone already, so only the notice
+    /// says the answer went nowhere.
+    pub fn answer_withdrawn(&mut self, by: &str) {
+        self.notice(format!("{by} withdrew the prompt: nothing was answered."));
+    }
+
     /// Set the autocomplete commands: the built-ins plus `extra`.
     pub fn set_commands(&mut self, extra: &[(String, String)]) {
         let mut cmds: Vec<complete::Item> = BUILTIN_COMMANDS
@@ -1816,6 +1823,7 @@ impl App {
             }
             Ev::PromptClosed { by } => self.prompt_closed(&by),
             Ev::PromptWithdrawn { id, by } => self.prompt_withdrawn(id, &by),
+            Ev::AnswerWithdrawn { by } => self.answer_withdrawn(&by),
             Ev::Tagged(id, ev) => {
                 self.tag = Some(id);
                 self.on_event(*ev);

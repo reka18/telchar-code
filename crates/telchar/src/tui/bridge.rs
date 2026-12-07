@@ -193,6 +193,12 @@ pub enum Ev {
         id: u64,
         by: String,
     },
+    /// A prompt answered here was withdrawn by whoever asked (`by`)
+    /// before the answer could be sent (#238): it was not sent, and the
+    /// UI says so.
+    AnswerWithdrawn {
+        by: String,
+    },
     /// A prompt event, with the id its asker may withdraw it by.
     Tagged(u64, Box<Ev>),
     /// This UI's place on the bus changed.
@@ -422,6 +428,20 @@ impl ChanPrompter {
         let _ = self.tx.send(Ev::PromptClosed { by });
     }
 
+    /// Settle `race` with this UI's answer `value`. One that whoever
+    /// asked withdrew first (Claude Code, #238) is not sent, and the UI
+    /// says so; one answered elsewhere first keeps that answer (`None`
+    /// either way).
+    fn claim<T: Clone>(&self, race: &Race<T>, value: T) -> Option<T> {
+        if race.settle(value.clone(), telchar_core::race::Answerer::terminal()) {
+            return Some(value);
+        }
+        if let Some((_, by)) = race.won().filter(|(_, by)| by.is_withdrawn()) {
+            let _ = self.tx.send(Ev::AnswerWithdrawn { by: by.name });
+        }
+        None
+    }
+
     /// A new prompt id, for an event its asker may withdraw.
     fn tag(&self) -> u64 {
         self.next.fetch_add(1, Ordering::SeqCst)
@@ -485,7 +505,7 @@ impl Asker for ChanPrompter {
             return Some(Reply::Reject(None));
         }
         match self.wait_racing(rx, Some(race)) {
-            Waited::Answer(r) => Some(r),
+            Waited::Answer(r) => self.claim(race, r),
             Waited::Stopped => Some(Reply::Reject(None)),
             Waited::Elsewhere(by) => {
                 self.closed(by);
@@ -518,7 +538,7 @@ impl Questioner for ChanPrompter {
             return Some(None);
         }
         match self.wait_racing(rx, Some(race)) {
-            Waited::Answer(a) => Some(a),
+            Waited::Answer(a) => self.claim(race, a),
             Waited::Stopped => Some(None),
             Waited::Elsewhere(by) => {
                 self.closed(by);
@@ -710,5 +730,33 @@ mod tests {
         assert_eq!(asking.join().unwrap(), None);
         assert!(matches!(recv(&mut rx), Some(Ev::PromptWithdrawn { .. })));
         assert!(reply.is_closed());
+    }
+
+    // #238: the UI's answer settles the race. One Claude Code's withdrawal
+    // beat goes nowhere and the UI says so; one a phone beat keeps the
+    // phone's, silently (that answer is the one the asker gets); one that
+    // wins is the answer.
+    #[test]
+    fn an_answer_the_withdrawal_beat_is_not_sent_and_says_so() {
+        use telchar_core::race::Answerer;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let p = ChanPrompter::new(tx);
+        let race: Race<Reply> = Race::new(false);
+        assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+        assert_eq!(p.claim(&race, Reply::Once), None);
+        let Ok(Ev::AnswerWithdrawn { by }) = rx.try_recv() else {
+            panic!("not told");
+        };
+        assert_eq!(by, "Claude Code");
+
+        let race: Race<Answers> = Race::new(true);
+        assert!(race.settle(None, Answerer::device("Phone")));
+        assert_eq!(p.claim(&race, Some(vec![vec!["a".into()]])), None);
+        assert!(rx.try_recv().is_err(), "nothing to say");
+
+        let race: Race<Reply> = Race::new(false);
+        assert_eq!(p.claim(&race, Reply::Session), Some(Reply::Session));
+        assert_eq!(race.won(), Some((Reply::Session, Answerer::terminal())));
+        assert!(rx.try_recv().is_err());
     }
 }
