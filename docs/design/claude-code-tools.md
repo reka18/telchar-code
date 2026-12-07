@@ -105,7 +105,7 @@ the control protocol). Telchar answers that request by showing it:
     NotebookEdit and `Read(//abs/path)` for Read, one file, never a folder;
     `Read(//abs/folder/**)` for Grep, Glob and LS, naming the real folder
     (symlinks resolved, as for a suggested folder), never `/`, the home
-    folder or above, by path or in fact; `WebFetch(domain:host)` when the
+    folder or above, by path or in fact as far as Telchar can tell; `WebFetch(domain:host)` when the
     `url` crate's WHATWG parse and the URL as written agree on the host.
     Where none would match only this call (a `*` in a command; a folder, a
     relative path, `..`, `.`, an empty step or a gitignore wildcard in a

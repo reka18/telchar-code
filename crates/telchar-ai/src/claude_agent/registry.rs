@@ -675,14 +675,17 @@ impl ChatHandler {
         ask.by = by.clone();
         // Only a person's refusal stops the turn, and only the turn on
         // screen's: a prompt that failed to show is refused saying so.
+        // The reply sends the updates this prompt shows, worked out once
+        // here (#228).
         let c = cancel.clone();
-        let shown = tokio::task::spawn_blocking(move || r.permission_until(&ask, &c)).await;
+        let asked = ask.clone();
+        let shown = tokio::task::spawn_blocking(move || r.permission_until(&asked, &c)).await;
         if cancel.is_cancelled() {
             return None;
         }
         Some(match shown {
-            Ok(Some(answer)) => relay::reply_by(request, &answer, &by),
-            Ok(None) => relay::reply_by(request, &relay::Answer::Nobody, &by),
+            Ok(Some(answer)) => relay::reply_to(&ask, request, &answer),
+            Ok(None) => relay::reply_to(&ask, request, &relay::Answer::Nobody),
             Err(_) => relay::refusal(request, relay::UNSHOWN, false),
         })
     }
