@@ -704,7 +704,7 @@ impl Asker for DeclineWatch {
     }
 }
 
-fn watch(asker: Arc<dyn Asker>, declined: &Arc<AtomicBool>) -> Arc<dyn Asker> {
+pub(crate) fn watch(asker: Arc<dyn Asker>, declined: &Arc<AtomicBool>) -> Arc<dyn Asker> {
     Arc::new(DeclineWatch {
         inner: asker,
         declined: declined.clone(),
