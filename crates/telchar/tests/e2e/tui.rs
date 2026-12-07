@@ -66,8 +66,8 @@ async fn the_ui_answers_a_prompt_and_quits() {
         plain(&screen)
     );
     assert!(plain(&screen).contains("› say hello"));
-    // Quit with Ctrl+D on the empty prompt.
-    stdin.write_all(b"\x04").await.unwrap();
+    // Quit with Ctrl+D on the empty prompt, pressed twice (D109).
+    stdin.write_all(b"\x04\x04").await.unwrap();
     stdin.flush().await.unwrap();
     let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
         .await
@@ -380,7 +380,7 @@ impl Ui {
         let _ = tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await;
     }
 
-    /// Quit with Ctrl+D on the empty prompt.
+    /// Quit with Ctrl+D on the empty prompt, pressed twice (D109).
     pub(crate) async fn quit(mut self) {
         self.quit_reading().await;
     }
@@ -388,7 +388,8 @@ impl Ui {
     /// Quit, reading (into `screen` and `term`) all the UI writes until it
     /// exits.
     pub(crate) async fn quit_reading(&mut self) {
-        self.quit_sending(b"\x04").await;
+        // Two presses: the first only says a second quits (D109).
+        self.quit_sending(b"\x04\x04").await;
     }
 
     /// Send `bytes`, which make the UI quit, in one write, then read all
@@ -2075,10 +2076,10 @@ async fn an_artifact_is_a_card_saved_into_the_project_and_opened() {
     ui.send(format!("/artifacts open {aid}\r").as_bytes()).await;
     ui.wait_on_screen("Big heading").await;
     ui.wait_on_screen("esc close").await;
-    // Esc closes it and Ctrl+D quits, sent in one write: the two bytes are
+    // Esc closes it and Ctrl+D quits (pressed twice, D109), sent in one write: the two bytes are
     // also what a terminal sends for Ctrl+Alt+D, and they are two keys
     // (D107, issue #196).
-    ui.quit_sending(b"\x1b\x04").await;
+    ui.quit_sending(b"\x1b\x04\x04").await;
     m.assert_done();
     let (rec, _) = telchar::core::artifact::get(&store, &buckets, &id, &aid).unwrap();
     assert_eq!(rec.saved.len(), 2, "{:?}", rec.saved);
@@ -2135,10 +2136,11 @@ async fn esc_then_a_control_byte_in_one_write_is_two_keys() {
             ui.wait_still(Duration::from_millis(50)).await;
         }
     }
-    // Esc clears the prompt and Ctrl+D quits, though sent together (#196).
-    ui.quit_sending(b"\x1b\x04").await;
+    // Esc clears the prompt and Ctrl+D quits (pressed twice, D109),
+    // though sent together (#196).
+    ui.quit_sending(b"\x1b\x04\x04").await;
     let got = std::fs::read_to_string(&log).unwrap();
-    want.extend(["esc", "ctrl+d"]);
+    want.extend(["esc", "ctrl+d", "ctrl+d"]);
     assert_eq!(got.lines().collect::<Vec<_>>(), want);
 }
 
@@ -2191,7 +2193,7 @@ async fn sessions_whose_artifacts_expire_soon_are_listed_once_a_day() {
     ui.wait_on_screen("type to filter").await;
     ui.wait_on_screen(&format!("{id} · 1 artifact expires on"))
         .await;
-    ui.quit_sending(b"\x1b\x04").await;
+    ui.quit_sending(b"\x1b\x04\x04").await;
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     assert_eq!(
         std::fs::read_to_string(e.data.join("telchar/artifacts-warned")).unwrap(),

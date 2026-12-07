@@ -35,8 +35,9 @@ use tokio::sync::mpsc;
 /// control, sending messages, photos with them, undo, changes, commands,
 /// read state, light loading (`?media=meta` and the media route, D61),
 /// low data mode's parts (`?detail=low`, a tool's output on demand, and
-/// `?limit=` on the snapshot, D63), and compression (framed event streams
-/// and coded output pages, D64); no `terminal` or `push` yet.
+/// `?limit=` on the snapshot, D63), compression (framed event streams
+/// and coded output pages, D64), and Claude Code's background agents
+/// (`agents`, D109); no `terminal` or `push` yet.
 pub const FEATURES: &[&str] = &[
     "watch",
     "control",
@@ -55,6 +56,7 @@ pub const FEATURES: &[&str] = &[
     "share_upload",
     "artifacts",
     "claude_always",
+    "agents",
 ];
 
 /// The most photos one message may carry.
@@ -277,6 +279,7 @@ pub async fn route_with(ctx: Arc<Ctx>, req: &Request, ticket: Option<Ticket>) ->
                 (false, ["read"]) if req.method == "PUT" => mark_read(ctx, &id, &req.body).await,
                 (true, ["diff"]) => diff(ctx, &id, req).await,
                 (true, ["jobs"]) => drive(ctx, &id, Drive::Read(Command::Jobs)).await,
+                (true, ["agents"]) => drive(ctx, &id, Drive::Read(Command::Agents)).await,
                 (true, ["jobs", jid, "output"]) => {
                     let offset = match req.param("offset").map(str::parse::<u64>) {
                         None => 0,
@@ -459,6 +462,15 @@ fn control_request(method: &str, rest: &[&str], body: &[u8]) -> Result<Option<Dr
         ("POST", ["background"]) => Drive::Do(Command::Background, "backgrounded", None),
         ("POST", ["jobs", jid, "cancel"]) => {
             Drive::Do(Command::CancelJob(jid.to_string()), "job_cancelled", None)
+        }
+        ("POST", ["agents", aid, "stop"]) => {
+            // The agent's id as the detail, bounded (it's the device's).
+            let detail: String = aid.chars().filter(|c| !c.is_control()).take(64).collect();
+            Drive::Do(
+                Command::StopAgent(aid.to_string()),
+                "agent_stopped",
+                Some(detail),
+            )
         }
         ("POST", ["permissions", pid]) => {
             let o = o()?;
@@ -917,7 +929,8 @@ async fn delete_upload(ctx: Arc<Ctx>, id: &str, aid: &str) -> Reply {
 pub(super) fn item(id: &str, info: &Value, busy: bool, owner: &str) -> Value {
     json!({"id": id, "title": info["title"], "agent": info["agent"], "model": info["model"],
            "directory": info["directory"], "busy": busy, "owner": owner,
-           "scope": super::store::Control})
+           "scope": super::store::Control,
+           "agents": info["agents"].as_u64().unwrap_or(0)})
 }
 
 fn stored_info(i: &crate::store::Info) -> Value {

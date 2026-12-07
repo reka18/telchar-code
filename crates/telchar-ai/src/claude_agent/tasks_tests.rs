@@ -346,3 +346,30 @@ fn random_orders_of_events_keep_the_count_exact() {
         }
     }
 }
+
+/// D109: why Telchar stopped a task is forgotten when the stop failed and
+/// it still runs, kept once it ended; each end is timed, a resumed task's
+/// time cleared.
+#[test]
+fn a_failed_stop_forgets_why_and_ends_are_timed() {
+    let mut t = Table::default();
+    t.apply(&started("a1", "local_agent", true));
+    assert_eq!(t.get("a1").unwrap().ended, None);
+    t.set_why("a1", "Stopped: you stopped it in the terminal");
+    t.clear_why("a1");
+    assert_eq!(t.get("a1").unwrap().why, None, "the stop failed");
+    t.set_why("a1", "Stopped: you stopped it in the terminal");
+    t.apply(&updated("a1", json!({"status": "killed"})));
+    let ended = t.get("a1").unwrap().ended.expect("timed");
+    assert!(ended >= t.get("a1").unwrap().started);
+    t.clear_why("a1");
+    assert!(t.get("a1").unwrap().why.is_some(), "it did stop: kept");
+    t.apply(&started("a1", "local_agent", true));
+    assert_eq!(t.get("a1").unwrap().ended, None, "running again");
+    t.apply(&notification("a1", "completed"));
+    assert!(t.get("a1").unwrap().ended.is_some());
+    t.apply(&started("a2", "local_agent", true));
+    t.end_all("stopped");
+    assert!(t.get("a2").unwrap().ended.is_some());
+    t.clear_why("nope");
+}

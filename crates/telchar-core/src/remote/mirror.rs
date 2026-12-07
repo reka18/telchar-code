@@ -167,6 +167,8 @@ pub struct Snapshot {
     /// The session store's last record seq that the snapshot covers.
     pub history_seq: i64,
     pub info: Info,
+    /// How many of Claude Code's background agents run (D109).
+    pub agents: usize,
 }
 
 /// What a resume gives a new subscriber, before it joins the live stream.
@@ -258,6 +260,8 @@ struct State {
     pending: Option<Pending>,
     out: Option<Outlet>,
     released: bool,
+    /// How many of Claude Code's background agents run (D109).
+    agents: usize,
 }
 
 pub struct Mirror {
@@ -384,6 +388,7 @@ impl Mirror {
                 pending: None,
                 out: None,
                 released: false,
+                agents: 0,
             }),
         }
     }
@@ -680,6 +685,28 @@ impl Mirror {
         );
     }
 
+    /// How many of Claude Code's background agents run now (D109): the
+    /// session's `agents` in the lists, sent when it changes.
+    pub fn set_agents(&self, n: usize) {
+        let mut st = self.state.lock().unwrap();
+        if st.agents == n {
+            return;
+        }
+        st.agents = n;
+        self.send(
+            &st,
+            Out::Info {
+                info: info_json(&st),
+                busy: st.busy,
+            },
+        );
+    }
+
+    /// How many background agents [`Mirror::set_agents`] said run.
+    pub fn agents(&self) -> usize {
+        self.state.lock().unwrap().agents
+    }
+
     /// The title changed outside a turn's end.
     pub fn title(&self, title: Option<String>) {
         let mut st = self.state.lock().unwrap();
@@ -855,6 +882,7 @@ impl Mirror {
             busy: st.busy,
             history_seq: st.history_seq,
             info: st.info.clone(),
+            agents: st.agents,
         }
     }
 
@@ -1008,6 +1036,7 @@ impl Mirror {
 fn info_json(st: &State) -> Value {
     let mut v = st.info.json();
     v["history_seq"] = json!(st.history_seq);
+    v["agents"] = json!(st.agents);
     v
 }
 

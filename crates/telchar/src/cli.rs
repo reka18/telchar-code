@@ -4015,10 +4015,19 @@ fn session_cmd(cwd: PathBuf, what: SessionCmd) -> Result<()> {
             // flags one whose unsaved items expire within 7 days.
             let buckets = telchar_core::session_bucket::Buckets::beside(&loc.path);
             let bucket_of = |i: &store::Info| sessionctl::bucket(&db, &buckets, i);
+            // Claude Code's background agents running now, as the
+            // processes holding the sessions recorded them (D109).
+            let agents = sessionctl::agent_counts(&db);
+            let agents_of = |i: &store::Info| agents.get(&i.id).copied().unwrap_or(0);
             if json {
                 let flat: Vec<serde_json::Value> = list
                     .iter()
-                    .map(|(_, i)| sessionctl::with_bucket(i, bucket_of(i).as_ref()))
+                    .map(|(_, i)| {
+                        sessionctl::with_bucket(i, bucket_of(i).as_ref()).map(|mut v| {
+                            v["background_agents"] = serde_json::json!(agents_of(i));
+                            v
+                        })
+                    })
                     .collect::<Result<_>>()?;
                 println!("{}", serde_json::to_string_pretty(&flat)?);
                 return Ok(());
@@ -4033,6 +4042,7 @@ fn session_cmd(cwd: PathBuf, what: SessionCmd) -> Result<()> {
             let colour = std::io::stdout().is_terminal();
             for (depth, s) in list {
                 let mut l = sessionctl::line(depth, &s, &chrono_like(s.updated), all);
+                l.push_str(&sessionctl::agents_flag(agents_of(&s)));
                 if let Some(flag) = bucket_of(&s).and_then(|b| sessionctl::flag(&b, now, colour)) {
                     l.push_str(&flag);
                 }

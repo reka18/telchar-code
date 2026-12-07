@@ -1609,12 +1609,14 @@ impl Agent {
             Command::Undo(_) => Err(Refusal::unsupported(
                 "an editor holds this session; undo there",
             )),
-            // The hub answers these itself: from the session's jobs, and
-            // from its events.
+            // The hub answers these itself: from the session's jobs, its
+            // Claude Code's background agents, and its events.
             Command::Jobs
             | Command::JobOutput { .. }
             | Command::CancelJob(_)
             | Command::Background
+            | Command::Agents
+            | Command::StopAgent(_)
             | Command::ToolOutput { .. } => {
                 Err(Refusal::bad("not a command for the editor's agent"))
             }

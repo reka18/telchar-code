@@ -327,7 +327,7 @@
           "const": 1
         },
         "features": {
-          "description": "What this machine supports; a client hides what isn't listed. \"watch\": the read routes and event streams (a feature, not a grant: every grant may use every feature listed); \"control\": abort, prompt answers and config; \"session_reply\": sending messages and slash commands; \"attachments\": photos with a message. \"undo\", \"diff\", \"jobs\", \"read_state\": undo and redo, a session's changes, its commands, and the device's read state. \"media_meta\": ?media=meta on the snapshot and messages routes, and GET /v1/sessions/{id}/media/{ref}. \"detail_low\": ?detail=low on the event streams, the snapshot and the messages route; \"tool_output\": GET /v1/sessions/{id}/tools/{call_id}/output; \"snapshot_limit\": ?limit=N on the snapshot. \"compression\": event streams as frames with each event compressed on its own (Accept: application/x-telchar-events-1), and Accept-Encoding on the two output routes. \"session_files\": HEAD and GET /v1/sessions/{id}/files/open, opening the session's files (D105); \"share_upload\": POST /v1/sessions/{id}/uploads and its pieces, sharing a file into the session's shared folder, and \"shared\" on a message (D105). \"artifacts\": the session's bucket, GET /v1/sessions/{id}/artifacts and its routes, the artifact event, the snapshot's artifacts and bucket in session lists (D106). \"claude_always\": a permission event with \"always\": true (a prompt Claude Code asks) may be answered \"always\" (D108). Later ones include terminal and push.",
+          "description": "What this machine supports; a client hides what isn't listed. \"watch\": the read routes and event streams (a feature, not a grant: every grant may use every feature listed); \"control\": abort, prompt answers and config; \"session_reply\": sending messages and slash commands; \"attachments\": photos with a message. \"undo\", \"diff\", \"jobs\", \"read_state\": undo and redo, a session's changes, its commands, and the device's read state. \"media_meta\": ?media=meta on the snapshot and messages routes, and GET /v1/sessions/{id}/media/{ref}. \"detail_low\": ?detail=low on the event streams, the snapshot and the messages route; \"tool_output\": GET /v1/sessions/{id}/tools/{call_id}/output; \"snapshot_limit\": ?limit=N on the snapshot. \"compression\": event streams as frames with each event compressed on its own (Accept: application/x-telchar-events-1), and Accept-Encoding on the two output routes. \"session_files\": HEAD and GET /v1/sessions/{id}/files/open, opening the session's files (D105); \"share_upload\": POST /v1/sessions/{id}/uploads and its pieces, sharing a file into the session's shared folder, and \"shared\" on a message (D105). \"artifacts\": the session's bucket, GET /v1/sessions/{id}/artifacts and its routes, the artifact event, the snapshot's artifacts and bucket in session lists (D106). \"claude_always\": a permission event with \"always\": true (a prompt Claude Code asks) may be answered \"always\" (D108). \"agents\": Claude Code's background agents (D109): agents in session lists and the snapshot, GET /v1/sessions/{id}/agents, POST /v1/sessions/{id}/agents/{aid}/stop, the agent_started, agent_progress and agent_ended events, and report on a notice. Later ones include terminal and push.",
           "type": "array",
           "items": {
             "type": "string"
@@ -412,6 +412,11 @@
         },
         "bucket": {
           "$ref": "#/$defs/bucket"
+        },
+        "agents": {
+          "description": "How many of Claude Code's background agents run in the session (D109); 0 for a closed session and on other providers. Absent from machines without the agents feature.",
+          "type": "integer",
+          "minimum": 0
         }
       }
     },
@@ -1091,6 +1096,74 @@
         }
       }
     },
+    "agents": {
+      "description": "200 to GET /v1/sessions/{id}/agents: the session's running background agents and workflows (D109), oldest first. Background commands are in jobs; foreground subagents aren't listed.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "description",
+          "type",
+          "started",
+          "tokens",
+          "tool_uses"
+        ],
+        "properties": {
+          "id": {
+            "description": "Claude Code's task id: what the stop route takes.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What the agent was asked to do, as Claude Code's model wrote it: show it as text, never as markup.",
+            "type": "string"
+          },
+          "type": {
+            "description": "The subagent type (general-purpose, Explore, …), or the task's kind when Claude Code gave none.",
+            "type": "string"
+          },
+          "started": {
+            "description": "When it started, in milliseconds since the Unix epoch.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tool_uses": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_tool": {
+            "description": "The tool it last used; null before any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "description": "Claude Code's latest summary of its progress; null without one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "agentStopResponse": {
+      "description": "200 to POST /v1/sessions/{id}/agents/{aid}/stop: true when Claude Code was asked to stop it, false when it had already ended. 404 not_found for an id that isn't a background agent of this session (unknown, a background command's, a foreground subagent's or another session's); 409 closed when no process holds the session; 409 unavailable when the stop couldn't be sent.",
+      "type": "object",
+      "required": [
+        "stopped"
+      ],
+      "properties": {
+        "stopped": {
+          "type": "boolean"
+        }
+      }
+    },
     "backgroundResponse": {
       "description": "200 to POST /v1/sessions/{id}/background.",
       "type": "object",
@@ -1686,6 +1759,107 @@
           "properties": {
             "message": {
               "type": "string"
+            },
+            "report": {
+              "description": "On a background agent's report Telchar recorded (D109): the report as the model reads it; message is then its heading. Absent on other notices. In a low detail stream one over 2048 bytes is cut to its start, with report_truncated and report_bytes; the stored history has it whole.",
+              "type": "string"
+            },
+            "report_truncated": {
+              "description": "Only in a low detail stream: report was cut.",
+              "type": "boolean"
+            },
+            "report_bytes": {
+              "description": "With report_truncated: the report's full size in bytes.",
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "agent_started": {
+          "description": "A background agent started (D109); also sent between turns.",
+          "type": "object",
+          "required": [
+            "id",
+            "description",
+            "agent_type",
+            "started"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "agent_type": {
+              "type": "string"
+            },
+            "started": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "agent_progress": {
+          "description": "A running background agent's progress, at most every 10 seconds per agent; not sent with ?detail=low.",
+          "type": "object",
+          "required": [
+            "id",
+            "tokens",
+            "tool_uses"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "tool_uses": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "last_tool": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "agent_ended": {
+          "description": "A background agent ended (D109). summary says why when Telchar stopped it (\"Stopped: …\"), else Claude Code's summary.",
+          "type": "object",
+          "required": [
+            "id",
+            "status"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "status": {
+              "description": "completed, failed, killed or stopped.",
+              "type": "string",
+              "examples": [
+                "completed",
+                "failed",
+                "killed",
+                "stopped"
+              ]
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           }
         },

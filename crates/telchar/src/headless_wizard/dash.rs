@@ -249,7 +249,12 @@ impl Dash {
                 if let Some(r) = self.current().cloned() {
                     self.note = if r.running {
                         match sys.stop(&r.name) {
-                            Ok(()) => format!("Stopped {}.", r.name),
+                            // Claude Code's background agents can't outlive
+                            // the service's process (D109).
+                            Ok(()) => format!(
+                                "Stopped {}, and any background agents it was running.",
+                                r.name
+                            ),
                             Err(e) => format!("Couldn't stop {}: {e}", r.name),
                         }
                     } else {

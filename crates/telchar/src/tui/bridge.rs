@@ -123,6 +123,16 @@ pub enum Ev {
     Question(Vec<Prompt>, oneshot::Sender<Answers>),
     /// Leave, confirmed (D93).
     Leave(super::leave::Leave),
+    /// Stop a background agent of `session`, confirmed (D109).
+    StopAgent {
+        session: String,
+        id: String,
+        description: String,
+    },
+    /// A change that restarts Claude Code, confirmed (D109, Q6).
+    Restart(Box<super::agents_host::Restart>),
+    /// Close the tab of `session`, confirmed (D109, Q3).
+    CloseTab(String),
     /// A left-button press, drag or release (D95).
     Select {
         kind: super::select::Press,

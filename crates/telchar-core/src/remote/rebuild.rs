@@ -86,6 +86,31 @@ impl Rebuild {
                     })),
                 }
             }
+            // A background task's report Telchar recorded (D109): the user
+            // message the history keeps, its heading marking it; reports
+            // recorded together share one message, as stored.
+            "notice" if ev["report"].is_string() => {
+                let part = Part::Text(telchar_ai::Text {
+                    text: s("report"),
+                    meta: None,
+                    report: Some(s("message")),
+                });
+                match self.messages.last_mut() {
+                    Some(m)
+                        if m.role == Role::User
+                            && !m.parts.is_empty()
+                            && m.parts
+                                .iter()
+                                .all(|p| matches!(p, Part::Text(t) if t.report.is_some())) =>
+                    {
+                        m.parts.push(part)
+                    }
+                    _ => self.messages.push(Message {
+                        role: Role::User,
+                        parts: vec![part],
+                    }),
+                }
+            }
             "tool_start" => {
                 let part = Part::ToolCall {
                     id: s("id"),
@@ -127,6 +152,45 @@ impl Rebuild {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// D109: reports recorded in a turn rebuild as the one user message the
+    /// history stores, each part marked with its heading; a plain notice
+    /// (or one whose report isn't text) adds nothing, and a report after
+    /// the reply starts a message of its own.
+    #[test]
+    fn recorded_reports_rebuild_as_the_stored_message() {
+        use telchar_ai::claude_agent::report::{message, Report};
+        let r = |id: &str, d: &str| Report {
+            task_id: id.into(),
+            description: d.into(),
+            kind: "local_agent".into(),
+            status: "completed".into(),
+            ..Default::default()
+        };
+        let (a, b) = (r("a1", "Review the parser"), r("a2", "Lint"));
+        let mut rb = Rebuild::default();
+        rb.apply(&json!({"type": "notice", "message": "plain"}));
+        rb.apply(&json!({"type": "notice", "message": "x", "report": 7}));
+        for x in [&a, &b] {
+            rb.apply(&json!({"type": "notice", "message": x.heading(), "report": x.text()}));
+        }
+        rb.apply(&json!({"type": "text", "delta": "Both done."}));
+        rb.apply(&json!({"type": "notice", "message": a.heading(), "report": a.text()}));
+        let m = rb.messages();
+        assert_eq!(m.len(), 3, "{m:?}");
+        assert_eq!(m[0], message(&[a.clone(), b.clone()]));
+        assert_eq!(m[1].role, Role::Assistant);
+        assert_eq!(m[2], message(std::slice::from_ref(&a)));
+        // In serve's format the heading rides with the text.
+        let v = messages_json(m);
+        let part = &v[0]["parts"][0];
+        assert_eq!(part, &serde_json::to_value(&m[0].parts[0]).unwrap(), "{v}");
+        assert!(part.to_string().contains("report"), "{part}");
+        // A subagent's notice is its own session's.
+        let mut rb = Rebuild::default();
+        rb.apply(&json!({"type": "notice", "message": "h", "report": "t", "child": "ses_c"}));
+        assert!(rb.messages().is_empty());
+    }
 
     // Photos sent without text rebuild as a prompt with no parts, shown
     // with an empty `text`: never an invented or empty text part, and a

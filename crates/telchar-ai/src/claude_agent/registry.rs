@@ -246,6 +246,13 @@ struct Entry {
     /// Claude Code's copies of reports found in its transcript, by task id,
     /// so each is read once (bounded: see [`MAX_RESOLVED`]).
     resolved: Mutex<HashMap<String, (String, Option<String>)>>,
+    /// The terminal asked and its user agreed (D109, Q6): the next change
+    /// that needs a new process restarts it even while background agents
+    /// run, instead of waiting for them to end.
+    restart: std::sync::atomic::AtomicBool,
+    /// A change that needs a new process waits for the background agents
+    /// (Q6): said once, until a request applies a change again.
+    deferred_said: std::sync::atomic::AtomicBool,
 }
 
 /// The most copies [`Entry::resolved`] keeps before it starts over.
@@ -273,6 +280,8 @@ impl Default for Entry {
             wake: Arc::new(watch::channel(0).0),
             carried: Mutex::default(),
             resolved: Mutex::default(),
+            restart: Default::default(),
+            deferred_said: Default::default(),
         }
     }
 }
@@ -317,6 +326,9 @@ struct Inner {
     /// Notices for sessions, taken by Telchar's session (the guard's
     /// fallback).
     notices: Mutex<HashMap<String, String>>,
+    /// Notices that a change waits for background agents to end (D109,
+    /// Q6), taken by Telchar's session.
+    deferred: Mutex<HashMap<String, String>>,
 }
 
 /// The registry of running sessions.
@@ -424,8 +436,43 @@ pub const MAIN_ONLY: &str = "Telchar's own tools work only in a turn Telchar sta
 const CLASSIFY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Why Telchar stops a session's background agents when the last front
-/// end holding the session lets it go (D109, Q3 until stage 3 asks first).
+/// end holding the session lets it go, or the person agreed to leave
+/// (D109, Q3).
 pub const CLOSED_SESSION: &str = "Stopped: Telchar closed the session";
+
+/// Why Telchar stops a background agent its user stopped from the
+/// terminal's subagent panel (D109).
+pub const STOPPED_HERE: &str = "Stopped: you stopped it in the terminal";
+
+/// Why Telchar stops a background agent a device stopped (D109).
+pub const STOPPED_REMOTE: &str = "Stopped: stopped from a paired device";
+
+/// Why Telchar stops the background agents a change that needs a new
+/// Claude Code process ends, once its user agreed in the terminal (D109,
+/// Q6).
+pub const STOPPED_RESTART: &str = "Stopped: Claude Code restarted for a change";
+
+/// What a session is told when a change that needs a new Claude Code
+/// process waits for its background agents to end (D109, Q6).
+pub fn deferred_notice(agents: usize) -> String {
+    format!(
+        "This change needs a new Claude Code process, which would stop {agents} background agent{}: it applies once they end. Until then Claude Code goes on as it was.",
+        if agents == 1 { "" } else { "s" }
+    )
+}
+
+/// How a stop of one background agent went (D109).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentStop {
+    /// It was running; Claude Code was asked to stop it.
+    Stopped,
+    /// It is a background agent of this session's, but it had ended.
+    Ended,
+    /// No background agent or workflow of this session's has the id: an
+    /// unknown id, a foreground subagent's, a background shell's or
+    /// monitor's.
+    Unknown,
+}
 
 fn mcp(id: &Value, result: Value) -> Value {
     json!({"mcp_response": {"jsonrpc": "2.0", "id": id, "result": result}})
@@ -681,6 +728,7 @@ impl Registry {
             prewarmed: AtomicUsize::new(0),
             queued: watch::channel(0).0,
             notices: Mutex::default(),
+            deferred: Mutex::default(),
         }))
     }
 
@@ -1329,7 +1377,9 @@ impl Registry {
                 if st.fallback {
                     request = request.telchar();
                 }
-                let (start, continuation) = self.prepare(&mut st, &request).await?;
+                let restart = entry.restart.swap(false, Ordering::SeqCst);
+                let (start, continuation) =
+                    self.prepare(&entry, &mut st, &request, restart).await?;
                 match self
                     .turn(
                         &entry,
@@ -1370,6 +1420,29 @@ impl Registry {
     /// Telchar's tools.
     pub fn take_notice(&self, session_id: &str) -> Option<String> {
         self.0.notices.lock().unwrap().remove(session_id)
+    }
+
+    /// A notice for `session_id`'s user, once: a change that needs a new
+    /// Claude Code process waits for its background agents (D109, Q6).
+    pub fn take_deferred(&self, session_id: &str) -> Option<String> {
+        self.0.deferred.lock().unwrap().remove(session_id)
+    }
+
+    /// The terminal's user agreed to restart `session_id`'s Claude Code
+    /// for a change that needs a new process (D109, Q6): its background
+    /// agents stop, each noted [`STOPPED_RESTART`], and the next request
+    /// that changes the launch restarts the process instead of waiting.
+    pub async fn allow_restart(&self, session_id: &str) {
+        self.permit_restart(session_id);
+        self.stop_agents(session_id, STOPPED_RESTART).await;
+    }
+
+    /// The first half of [`Registry::allow_restart`], at once: the next
+    /// request that changes the launch restarts the process.
+    pub fn permit_restart(&self, session_id: &str) {
+        if let Some(e) = self.0.entries.lock().unwrap().get(session_id) {
+            e.restart.store(true, Ordering::SeqCst);
+        }
     }
 
     fn forget(&self, entry: &Arc<Entry>, request: &Request) {
@@ -1544,15 +1617,83 @@ impl Registry {
 
     /// The last front end holding `session_id` let it go (D109): stop its
     /// background agents and workflows with `stop_task`, each noted as
-    /// [`CLOSED_SESSION`]. The process then idles out as usual. (Stage 3
-    /// asks first, Q3.)
+    /// [`CLOSED_SESSION`]. The process then idles out as usual. (The
+    /// terminal UI asks first, Q3.)
     pub async fn session_closed(&self, session_id: &str) {
+        self.stop_agents(session_id, CLOSED_SESSION).await;
+    }
+
+    /// Stop every running background agent and workflow of `session_id`'s
+    /// process with `stop_task`, each noted `why` first (D109): how many
+    /// were asked to stop.
+    pub async fn stop_agents(&self, session_id: &str, why: &str) -> usize {
         let Some(s) = self.current(session_id) else {
-            return;
+            return 0;
         };
+        let mut n = 0;
         for t in s.board().agents() {
-            s.board().set_why(&t.id, CLOSED_SESSION);
-            let _ = s.stop_task(&t.id).await;
+            s.board().set_why(&t.id, why);
+            if s.stop_task(&t.id).await.is_ok() {
+                n += 1;
+            } else {
+                // Not stopped: the reason isn't true (unless it ended).
+                s.board().clear_why(&t.id);
+            }
+        }
+        n
+    }
+
+    /// Note `why` on every running background agent of `session_id`'s
+    /// process, without waiting: for a process about to be stopped with
+    /// them (quitting), so whatever shows them says why.
+    pub fn note_agents(&self, session_id: &str, why: &str) {
+        if let Some(s) = self.current(session_id) {
+            for t in s.board().agents() {
+                s.board().set_why(&t.id, why);
+            }
+        }
+    }
+
+    /// Stop the background agent or workflow `task_id` of `session_id`'s
+    /// process, noted `why` (D109): the panel's ctrl+d and a device's
+    /// stop. Never a foreground subagent, a background shell or monitor,
+    /// or another session's task.
+    pub async fn stop_agent(
+        &self,
+        session_id: &str,
+        task_id: &str,
+        why: &str,
+    ) -> Result<AgentStop, String> {
+        let Some(s) = self.current(session_id) else {
+            return Ok(AgentStop::Unknown);
+        };
+        let Some(t) = s.board().tasks().into_iter().find(|t| t.id == task_id) else {
+            return Ok(AgentStop::Unknown);
+        };
+        if !(t.background && super::tasks::HOLDING_KINDS.contains(&t.kind.as_str())) {
+            return Ok(AgentStop::Unknown);
+        }
+        if !t.running {
+            return Ok(AgentStop::Ended);
+        }
+        s.board().set_why(task_id, why);
+        match s.stop_task(task_id).await {
+            Ok(()) => Ok(AgentStop::Stopped),
+            // It ended meanwhile.
+            Err(_)
+                if !s
+                    .board()
+                    .tasks()
+                    .iter()
+                    .any(|t| t.id == task_id && t.running) =>
+            {
+                Ok(AgentStop::Ended)
+            }
+            Err(e) => {
+                // Still running: it wasn't stopped, so not for `why`.
+                s.board().clear_why(task_id);
+                Err(e)
+            }
         }
     }
 
@@ -1719,16 +1860,44 @@ impl Registry {
 
     async fn prepare(
         &self,
+        entry: &Entry,
         st: &mut EntryState,
         request: &Request,
+        restart: bool,
     ) -> Result<(usize, Option<Continuation>), String> {
         // Retire an exited or incompatible process first. A launch change
         // waits for a parked turn to end (stopping it would record its
         // calls as refused), unless this step offers no tools (the step
-        // limit), since the old process still offers them.
+        // limit), since the old process still offers them. It waits for
+        // running background agents too (D109, Q6), unless the terminal's
+        // user agreed to stop them.
+        let mut held = false;
         if let Some(p) = &st.process {
             let parked = p.waiting.is_some() && p.session.running() && !request.tools.is_empty();
-            if p.session.ended() || (p.launch != request.launch() && !parked) {
+            let changed = p.launch != request.launch();
+            let agents = p.session.board().agents().len();
+            held = changed && !p.session.ended() && agents > 0 && !restart;
+            if held {
+                if !entry.deferred_said.swap(true, Ordering::SeqCst) {
+                    if let Some(id) = &request.session_id {
+                        self.0
+                            .deferred
+                            .lock()
+                            .unwrap()
+                            .insert(id.clone(), deferred_notice(agents));
+                    }
+                }
+            } else {
+                // Applied, or taken back (the request matches the process
+                // again): a later held change says so again, and a notice
+                // not yet shown for this one is dropped.
+                if entry.deferred_said.swap(false, Ordering::SeqCst) {
+                    if let Some(id) = &request.session_id {
+                        self.0.deferred.lock().unwrap().remove(id);
+                    }
+                }
+            }
+            if p.session.ended() || (changed && !parked && !held) {
                 stop(st).await;
             }
         }
@@ -1780,7 +1949,7 @@ impl Registry {
         let Some(live) = st.process.as_ref() else {
             return Ok((start, None));
         };
-        let same_launch = live.launch == request.launch();
+        let same_launch = held || live.launch == request.launch();
         let Some(waiting) = live.waiting.clone().filter(|_| live.session.running()) else {
             return Ok((start, None));
         };

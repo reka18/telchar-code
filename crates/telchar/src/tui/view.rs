@@ -1,7 +1,7 @@
 //! Drawing the UI: transcript, input box, autocomplete, status line and
 //! dialogs.
 
-use super::app::{help_text, App, Entry, Modal, Picker, Sub, SubStatus, Tool};
+use super::app::{help_text, App, BgCard, Entry, Modal, Picker, Sub, SubStatus, Tool};
 use super::complete::Kind;
 use super::diff::{self, Diff};
 use super::editor;
@@ -748,8 +748,47 @@ fn marked_tool_lines(
         return sub_lines(t, sub, expand, w, hint, mark);
     }
     let mut out = tool_body(t, expand, w, hint, mark);
+    if let Some(bg) = &t.bg {
+        out.push(bg_line(bg, w));
+    }
     out.extend(t.media.iter().map(|m| media_line(m, w)));
     out
+}
+
+/// The row under a Claude Code `Agent` call's card for the background
+/// agent it started (D109): `running in the background · Review the
+/// parser`, then how it ended: `✓ background agent completed · 2m 05s ·
+/// 12.3K tokens · Found 2 bugs`, `✗ … failed`, `■ … stopped`, with why
+/// Telchar stopped it when it did.
+pub fn bg_line(c: &BgCard, w: usize) -> Line<'static> {
+    let p = theme::current();
+    let safe = |s: &str| display_safe(&s.replace(['\n', '\r'], " "));
+    if c.running {
+        let text = format!("  ⋯ running in the background · {}", safe(&c.description));
+        return Line::from(Span::styled(cut(&text, w), fg(p.primary)));
+    }
+    let status = c.status.as_deref().unwrap_or("completed");
+    let (mark, color, word) = match status {
+        "completed" => ("✓", p.success, "completed"),
+        "failed" => ("✗", p.error, "failed"),
+        _ => ("■", p.warning, "stopped"),
+    };
+    let mut text = format!("  {mark} background agent {word}");
+    if let Some(end) = c.ended.filter(|e| *e >= c.started && c.started > 0) {
+        text.push_str(&format!(" · {}", duration(end - c.started)));
+    }
+    if c.tokens > 0 {
+        text.push_str(&format!(" · {} tokens", tokens(c.tokens)));
+    }
+    if let Some(s) = c
+        .why
+        .as_deref()
+        .or(c.summary.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        text.push_str(&format!(" · {}", safe(s)));
+    }
+    Line::from(Span::styled(cut(&text, w), fg(color)))
 }
 
 /// A subagent's latest tool calls shown while it runs (and when expanded,
@@ -1321,11 +1360,14 @@ impl<'a> Rows<'a> {
     }
 
     /// A running call with something live to show (a command's output, a
-    /// subagent's activity) stays in view below its collapsed group.
+    /// subagent's activity) stays in view below its collapsed group, and so
+    /// does a background agent's card (D109), running or ended.
     fn live(&self, leaves: &[usize], out: &mut Vec<Line<'static>>) {
         for t in leaves.iter().filter_map(|&i| self.tool(i)) {
             if t.result.is_none() && !t.forming && (t.sub.is_some() || !t.live.is_empty()) {
                 self.call_lines(t, false, out);
+            } else if let Some(bg) = &t.bg {
+                out.push(bg_line(bg, self.w));
             }
         }
     }
@@ -1782,6 +1824,7 @@ pub fn status_text(app: &App, scrolled: usize) -> String {
             usage: Vec::new(),
             session: true,
             show_details: false,
+            agents: app.agents.len(),
         },
         &|id| app.keymap.hint(id),
     );
@@ -2124,6 +2167,8 @@ pub struct Footer {
     pub session: bool,
     /// Room for the details: usage and the command palette's key.
     pub show_details: bool,
+    /// Claude Code's background agents running (D109).
+    pub agents: usize,
 }
 
 /// OpenCode's prompt footer: on the left what runs beside the turn
@@ -2139,7 +2184,15 @@ pub fn prompt_footer(f: &Footer, hint: &dyn Fn(&str) -> String) -> (String, Stri
     if f.subagents > 0 {
         live.push(plural(f.subagents, "subagent"));
     }
-    if f.shells > 0 {
+    // Claude Code's background agents (D109): `2 background agents and 1
+    // background command running`.
+    if f.agents > 0 {
+        let mut a = plural(f.agents, "background agent");
+        if f.shells > 0 {
+            a.push_str(&format!(" and {}", plural(f.shells, "background command")));
+        }
+        live.push(format!("{a} running"));
+    } else if f.shells > 0 {
         live.push(plural(f.shells, "shell"));
     }
     let mut left = String::new();
@@ -2177,6 +2230,13 @@ fn input_hint(app: &App, p: &theme::Palette) -> Line<'static> {
         return Line::from(Span::styled(
             format!(" {} … ", typed.join(" ")),
             fg(p.muted),
+        ));
+    }
+    // A first press of a quit key, while a second one would quit (D109).
+    if let Some(h) = app.quit_hint_shown() {
+        return Line::from(Span::styled(
+            format!(" {} ", display_safe(h)),
+            fg(p.warning),
         ));
     }
     if app.busy {
@@ -2779,7 +2839,14 @@ fn draw_modal(f: &mut Frame, area: Rect, m: &Modal, app: &App) {
                 .min(area.width.saturating_sub(2))
                 .saturating_sub(4);
             let subs = app.subagents();
-            let lines = panel.lines(&subs, &app.shells, width as usize, &app.keymap);
+            let lines = panel.lines_with(
+                &subs,
+                &app.agents,
+                &app.shells,
+                width as usize,
+                &app.keymap,
+                app.clock_ms,
+            );
             ("Subagents and shells".into(), lines, p.primary)
         }
         Modal::Mcp(v) => (v.title(), v.lines(&app.keymap), p.primary),

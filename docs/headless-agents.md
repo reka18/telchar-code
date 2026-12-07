@@ -367,7 +367,9 @@ the request**, over the local bus, and its user answers it:
   The request stays open until they end: the sender gets a progress note,
   `waiting for 1 background agent`, their prompts and questions go to the
   sender as the request's own, and the turn Claude Code starts with their
-  reports is the answer.
+  reports is the answer. Stopping the agent's service (in `telchar
+  headless`'s dashboard) stops its background agents too, and says so. A
+  change that needs a new Claude Code process waits until they end.
 
 The agent's own rules come first: what they deny is never asked. The bus
 messages are described in [the bus's docs](bus.md#a-headless-agents-asks).

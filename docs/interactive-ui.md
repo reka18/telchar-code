@@ -198,8 +198,9 @@ printing escape codes when the mouse moves: run `reset`.
 |---|---|
 | **tab** / **shift+tab** | Next or previous primary agent (`build`, `plan`, your own). |
 | **esc** | Interrupt the running turn; when idle, clear the prompt. |
-| **ctrl+c** | Interrupt a running turn; on an empty prompt, quit; otherwise clear the prompt. |
-| **ctrl+d** on an empty prompt, **ctrl+x q** | Quit. |
+| **ctrl+c** | Interrupt a running turn; on an empty prompt, quit (pressed twice, below); otherwise clear the prompt. |
+| **ctrl+d** on an empty prompt | Quit (pressed twice, below). |
+| **ctrl+x q** | Quit, asking first when something runs, as `/exit` does. |
 | **ctrl+o** | Expand or collapse all tool output, subagent activity and [groups](#verbosity) (Telchar's). |
 | **ctrl+x ↑** | Select the latest [tool group](#tool-groups), to open or close it from the keyboard (Telchar's). |
 | **ctrl+t** | Next model [variant](configuration.md#provider-options-and-variants) (as `/variant`). |
@@ -574,7 +575,7 @@ and `opencode` is used.
 `/upgrade`; with anything else (`exit the loop early`) they're a message
 like any other.
 
-| `/exit` (`/quit`, `/q`, or `exit` alone) | Quit. When a turn or background commands are running, in any tab, it asks first (Quit or Stay); otherwise it quits at once. In a [background session](tailbus.md) you've attached to, it stops the session. |
+| `/exit` (`/quit`, `/q`, or `exit` alone) | Quit. When a turn, background commands or Claude Code's background agents are running, in any tab, it asks first (Quit or Stay); otherwise it quits at once. In a [background session](tailbus.md) you've attached to, it stops the session. |
 | `/upgrade` (or `upgrade` alone) | Upgrade Telchar and come back to this session: it looks for a newer release first (and says so if there's none), then closes, runs the upgrade the way Telchar was installed (its own update from a release, `brew upgrade reka18/tap/telchar`, or `cargo install`) in the terminal, and starts the new Telchar on the same session. A failed upgrade waits for Enter, then goes back to the session. Asks first, as `/exit` does, when something is running. A copy built from source, or one a system package manager installed, says how to upgrade it instead. Other tabs aren't reopened: find them with `/sessions`. |
 | `/init` | Write or improve `AGENTS.md` for the project. |
 | `/automation [request]` | Ask the model to schedule or change [automations](automations.md) ("every morning at 9 check CI"). |
@@ -829,7 +830,7 @@ running), so each result reaches the model once. The commands keep running
 when you interrupt a later turn, switch with `/agent`, `/model`, `/variant`
 or **Tab**, and across `/undo` and `/redo`; the reloaded session reports
 them. They keep running in a tab that is not shown, which resumes by itself
-when one finishes; closing the tab stops them, and so does quitting. With
+when one finishes; closing the tab stops them (it asks first), and so does quitting. With
 tabs off, leaving the session with `/new` or `/sessions` (for a different
 one) stops them. See [background commands](sessions.md#background-commands).
 
@@ -837,6 +838,53 @@ On Claude Code's own tools, a background agent's end wakes the session the
 same way ([D109](decisions/d109.md)): the turn Claude Code starts with its
 report is shown live, headed `background agent "Review the parser"
 finished`, and **Esc** interrupts it without stopping the other agents.
+
+### Claude Code's background agents
+
+On Claude Code's own tools, an `Agent` call with `run_in_background`
+returns at once and the agent works on after the turn
+([D109](decisions/d109.md)). Telchar shows what runs:
+
+- **The call's card** says `⋯ running in the background · Review the
+  parser`, and once it ends how: `✓ background agent completed · 1m 05s
+  · 12.4K tokens · Found 3 bugs` (`✗` failed, `■` stopped, with why when
+  Telchar stopped it). The card stays in view under a collapsed tool
+  group.
+- **The status line** says `1 background agent running`, beside the
+  background commands (`2 background agents and 1 background command
+  running`).
+- **The tab strip** shows a tab with background agents as running (`⠋`),
+  so a tab that isn't shown still says so.
+- **The [subagent panel](#the-subagent-and-shell-panel)** lists them
+  first.
+
+**The quit keys need two presses** ([D109](decisions/d109.md), the
+maintainer's decision): on an empty prompt, the first **ctrl+c** or
+**ctrl+d** only shows `Press ctrl+c again to quit` in the prompt's title,
+naming what would stop (`… it stops 2 background agents and 1 command`).
+A second press of either key within a second quits at once, with no
+question, stopping every tab's background agents (each noted "Stopped:
+Telchar closed the session") and background commands. After a second,
+or after any other key, the next press starts over. **ctrl+c** still
+clears a prompt with text and interrupts a running turn first, and
+**ctrl+d** in the subagent panel stays its stop key.
+
+**Leaving asks first** while background agents run: `/exit`, `/upgrade`
+and closing a tab say how many would stop (`Close this tab? 1 background
+agent is running in it.`, Close or Stay), and closing a tab asks about its
+background commands too. Going ahead stops each agent with Claude Code's
+own stop, noted "Stopped: Telchar closed the session" on its card and on
+the phone.
+
+**A change that restarts Claude Code** asks first while agents run in the
+session: switching to an agent with another prompt (`/agent`, **Tab**), or
+moving the session to a worktree or opening it in another folder ("This
+restarts Claude Code, which stops 2 background agents. Switch anyway?",
+Switch or Stay). Going ahead stops them, noted "Stopped: Claude Code
+restarted for a change". Switching back to the agent Claude Code still
+runs asks nothing. A change made from the phone doesn't ask: Claude Code
+goes on as it was, a notice says the change applies once the agents end,
+and it applies at the first request after they end.
 
 ### The subagent and shell panel
 
@@ -852,6 +900,13 @@ subagents and background commands; **←**/**→** switch between its
   panel), **Enter** (`composer.subagent.select`) opens the subagent's
   session, and **ctrl+d** (`composer.subagent.interrupt`) interrupts it: a
   subagent runs inside its turn, so this interrupts the turn.
+  [Claude Code's background agents](#claude-codes-background-agents) come
+  first, marked `background`, with how long they've run and their last
+  tool. **Enter** shows one's progress (its type, running time, tokens,
+  tool uses, last tool and summary; **Esc** or **←** go back), and
+  **ctrl+d**, there or on its row, stops it after asking (Stop or Keep),
+  with Claude Code's own stop: the turn goes on, and the transcript says
+  it was stopped.
 - **Shell** lists the running background commands, one line each.
   **Enter** (`composer.shell.select`) opens a command's output and
   **ctrl+d** (`composer.shell.kill`) stops it.
@@ -878,7 +933,7 @@ The strip along the top shows each tab's title after an indicator:
 
 | Indicator | Meaning |
 |---|---|
-| `⠋` | A turn is running. |
+| `⠋` | A turn is running, or Claude Code's background agents are. |
 | `!` | A permission request waits for you. |
 | `?` | A question waits for you. |
 | `•` | Its turn ended since you last looked (red when it failed). |
@@ -893,8 +948,9 @@ with `‹3` and `2›` counting the tabs hidden either side.
 
 **alt+↓**/**alt+↑** (or **ctrl+tab**, in terminals that send it) cycle the
 tabs, **ctrl+x 1** to **0** go to tab 1 to 10, and **ctrl+x shift+←/→**
-move the shown tab. **ctrl+x w** closes it, stopping its turn and its
-background commands; the tab shown before it comes back (else its right or
+move the shown tab. **ctrl+x w** closes it, stopping its turn, its
+background commands and Claude Code's background agents (with background
+commands or agents running, it asks first); the tab shown before it comes back (else its right or
 left neighbour), and closing the last one leaves a new session.
 **ctrl+x shift+t** (or **ctrl+shift+t**) reopens closed tabs, newest
 first, where they were. A new

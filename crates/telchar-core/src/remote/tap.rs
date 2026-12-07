@@ -84,6 +84,11 @@ pub enum Command {
     CancelJob(String),
     /// Move the running turn's commands to the background.
     Background,
+    /// Claude Code's background agents running in the session (D109; the
+    /// hub answers it itself, from the registry).
+    Agents,
+    /// Stop background agent `id` (D109).
+    StopAgent(String),
     /// Up to [`JOB_PAGE`] bytes, from `offset`, of what call `id` of the
     /// running turn has put out (D63): a subagent's call with `child` its
     /// session. The hub answers it itself, from the session's
@@ -99,6 +104,12 @@ pub enum Command {
 pub const JOB_PAGE: usize = 64 * 1024;
 
 impl Command {
+    /// Whether the hub answers it itself, from Claude Code's background
+    /// agents (D109), with no owner involved.
+    pub fn is_agents(&self) -> bool {
+        matches!(self, Command::Agents | Command::StopAgent(_))
+    }
+
     /// Whether the hub answers it itself, from the session's jobs, with
     /// no owner involved.
     pub fn is_jobs(&self) -> bool {
@@ -427,6 +438,15 @@ struct HubInner {
     prompt_timeout: Mutex<Option<Duration>>,
     /// Each session's commands, as its owner last gave them.
     jobs: Mutex<HashMap<String, crate::tool::shell::Jobs>>,
+    /// Where Claude Code's background agents are read from (D109): the
+    /// global registry unless a test sets another.
+    agent_source: Mutex<Option<Arc<dyn AgentSource>>>,
+    /// The watch over each held Claude Code session's background agents,
+    /// which sends their events and count (D109).
+    agent_watches: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// At most one `agent_progress` per agent this often
+    /// ([`AGENT_PROGRESS_EVERY`]; tests shorten it).
+    agent_every: Mutex<Duration>,
     #[cfg(all(unix, feature = "remote"))]
     link: link::Link,
     /// Where the hub's notices for the user go (the TUI's transcript).
@@ -491,6 +511,9 @@ impl Hub {
         let info = info_of(s);
         let t = self.tap_for(&s.id, info.clone(), s.stored_seq());
         self.set_jobs(&s.id, s.jobs());
+        if s.model.provider.protocol == telchar_ai::Protocol::ClaudeAgent {
+            self.watch_agents(&s.id);
+        }
         t.config(&info.agent, &info.model, info.effort.as_deref());
         t.title(info.title);
         // A session rebuilt after a stopped turn (an abort, a cancel, an
@@ -536,6 +559,50 @@ impl Hub {
         if let Some(h) = &self.0 {
             h.jobs.lock().unwrap().insert(id.to_string(), jobs);
         }
+    }
+
+    /// Read Claude Code's background agents from `source` instead of the
+    /// global registry (tests).
+    pub fn set_agent_source(&self, source: Arc<dyn AgentSource>) {
+        if let Some(h) = &self.0 {
+            *h.agent_source.lock().unwrap() = Some(source);
+        }
+    }
+
+    /// Send at most one `agent_progress` per agent every `every` (tests).
+    pub fn set_agent_progress_every(&self, every: Duration) {
+        if let Some(h) = &self.0 {
+            *h.agent_every.lock().unwrap() = every;
+        }
+    }
+
+    /// Send session `id`'s background agents' events and count to the
+    /// phones while this process holds it (D109): `agent_started`,
+    /// `agent_progress` (at most every [`AGENT_PROGRESS_EVERY`] per
+    /// agent) and `agent_ended`. Once per session; it ends when the
+    /// session is let go.
+    pub fn watch_agents(&self, id: &str) {
+        let Some(h) = &self.0 else {
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut watches = h.agent_watches.lock().unwrap();
+        watches.retain(|_, t| !t.is_finished());
+        if watches.contains_key(id) {
+            return;
+        }
+        let Some(mirror) = h.mirror(id) else {
+            return;
+        };
+        let source = h.agent_source();
+        let every = *h.agent_every.lock().unwrap();
+        let sid = id.to_string();
+        watches.insert(
+            id.to_string(),
+            rt.spawn(async move { agent_watch(source, sid, mirror, every).await }),
+        );
     }
 
     /// Run devices' [`Command`]s on this process's sessions with `c`.
@@ -611,6 +678,9 @@ impl Hub {
                 "no process holds this session; open it on the machine first",
             ));
         }
+        if command.is_agents() {
+            return agents_answer(h.agent_source().as_ref(), session, &command).await;
+        }
         if let Some(r) = h.own_answer(session, &command) {
             return r;
         }
@@ -642,6 +712,9 @@ impl Hub {
     /// UI moved to another): the gateway shows it as closed.
     pub fn release(&self, id: &str) {
         if let Some(h) = &self.0 {
+            if let Some(t) = h.agent_watches.lock().unwrap().remove(id) {
+                t.abort();
+            }
             if let Some(m) = h.mirrors.lock().unwrap().remove(id) {
                 m.release();
             }
@@ -672,6 +745,9 @@ impl HubInner {
             grants: Mutex::new(ControlGrants::default()),
             prompt_timeout: Mutex::new(Some(super::settings::PROMPT_TIMEOUT)),
             jobs: Mutex::new(HashMap::new()),
+            agent_source: Mutex::new(None),
+            agent_watches: Mutex::new(HashMap::new()),
+            agent_every: Mutex::new(AGENT_PROGRESS_EVERY),
             #[cfg(all(unix, feature = "remote"))]
             link: link::Link::new(kind),
             notices: Mutex::new(None),
@@ -685,6 +761,14 @@ impl HubInner {
         if let Some(f) = f {
             f(message.to_string());
         }
+    }
+
+    fn agent_source(&self) -> Arc<dyn AgentSource> {
+        self.agent_source
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Arc::new(Global))
     }
 
     /// A device's command on `session`'s jobs, answered here.
@@ -808,6 +892,8 @@ impl Command {
             }
             Command::CancelJob(id) => json!({"kind": "cancel_job", "id": id}),
             Command::Background => json!({"kind": "background"}),
+            Command::Agents => json!({"kind": "agents"}),
+            Command::StopAgent(id) => json!({"kind": "stop_agent", "id": id}),
             Command::ToolOutput { id, child, offset } => {
                 json!({"kind": "tool_output", "id": id, "child": child, "offset": offset})
             }
@@ -854,6 +940,8 @@ impl Command {
             },
             "cancel_job" => Command::CancelJob(s("id")?),
             "background" => Command::Background,
+            "agents" => Command::Agents,
+            "stop_agent" => Command::StopAgent(s("id")?),
             "tool_output" => Command::ToolOutput {
                 id: s("id")?,
                 child: s("child"),
@@ -900,6 +988,249 @@ fn exit_of(e: &crate::tool::shell::Ending) -> Option<i32> {
     match e {
         crate::tool::shell::Ending::Exited(c) => Some(*c),
         _ => None,
+    }
+}
+
+/// Where Claude Code's background agents are read from and stopped
+/// (D109): the global registry, or a test's.
+pub trait AgentSource: Send + Sync {
+    /// Every task `session`'s Claude Code process ran, oldest first.
+    fn tasks(&self, session: &str) -> Vec<telchar_ai::claude_agent::tasks::Task>;
+    /// Bumped whenever what `session`'s Claude Code runs changes.
+    fn changes(&self, session: &str) -> tokio::sync::watch::Receiver<u64>;
+    /// Stop background agent `id` of `session`, noted as a device's stop.
+    fn stop<'a>(
+        &'a self,
+        session: &'a str,
+        id: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<telchar_ai::claude_agent::registry::AgentStop, String>>
+                + Send
+                + 'a,
+        >,
+    >;
+}
+
+/// The global registry, as an [`AgentSource`].
+struct Global;
+
+impl AgentSource for Global {
+    fn tasks(&self, session: &str) -> Vec<telchar_ai::claude_agent::tasks::Task> {
+        crate::claude_agents::tasks(session)
+    }
+    fn changes(&self, session: &str) -> tokio::sync::watch::Receiver<u64> {
+        crate::claude_agents::changes(session)
+    }
+    fn stop<'a>(
+        &'a self,
+        session: &'a str,
+        id: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<telchar_ai::claude_agent::registry::AgentStop, String>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(crate::claude_agents::stop(
+            session,
+            id,
+            telchar_ai::claude_agent::registry::STOPPED_REMOTE,
+        ))
+    }
+}
+
+/// At most one `agent_progress` per agent this often (D109).
+pub const AGENT_PROGRESS_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether `t` is a background agent or workflow (running or not): what
+/// the phone lists and may stop.
+fn is_background_agent(t: &telchar_ai::claude_agent::tasks::Task) -> bool {
+    t.background && telchar_ai::claude_agent::tasks::HOLDING_KINDS.contains(&t.kind.as_str())
+}
+
+/// A background agent as `GET /v1/sessions/{id}/agents` lists it.
+pub fn agent_json(t: &telchar_ai::claude_agent::tasks::Task) -> Value {
+    json!({
+        "id": t.id,
+        "description": t.description,
+        "type": t.subagent_type.clone().unwrap_or_else(|| t.kind.clone()),
+        "started": t.started,
+        "tokens": t.tokens,
+        "tool_uses": t.tool_uses,
+        "last_tool": t.last_tool,
+        "summary": t.summary,
+    })
+}
+
+/// The `agent_started` event of `t`: `id`, `description`, `agent_type`
+/// and `started`.
+fn agent_started(t: &telchar_ai::claude_agent::tasks::Task) -> Value {
+    let mut ev = agent_json(t);
+    for k in ["tokens", "tool_uses", "last_tool", "summary"] {
+        ev.as_object_mut().map(|o| o.remove(k));
+    }
+    ev["agent_type"] = ev["type"].take();
+    ev["type"] = json!("agent_started");
+    ev
+}
+
+/// The `agent_progress` event of `t`: `id`, `tokens`, `tool_uses`,
+/// `last_tool` and `summary`.
+fn agent_progress(t: &telchar_ai::claude_agent::tasks::Task) -> Value {
+    json!({"type": "agent_progress", "id": t.id, "tokens": t.tokens,
+           "tool_uses": t.tool_uses, "last_tool": t.last_tool, "summary": t.summary})
+}
+
+/// The `agent_ended` event of `t`, whose end the watch saw (`gone`: its
+/// process stopped before it said how it ended).
+fn agent_ended(id: &str, t: Option<&telchar_ai::claude_agent::tasks::Task>) -> Value {
+    let status = t
+        .and_then(|t| t.status.clone())
+        .unwrap_or_else(|| "stopped".into());
+    let summary = t.and_then(|t| t.why.clone().or_else(|| t.summary.clone()));
+    json!({"type": "agent_ended", "id": id, "status": status, "summary": summary})
+}
+
+/// What progress an agent showed last, to send only what changed.
+#[derive(PartialEq, Clone)]
+struct Shown {
+    tokens: u64,
+    tool_uses: u64,
+    last_tool: Option<String>,
+    summary: Option<String>,
+}
+
+impl Shown {
+    fn of(t: &telchar_ai::claude_agent::tasks::Task) -> Shown {
+        Shown {
+            tokens: t.tokens,
+            tool_uses: t.tool_uses,
+            last_tool: t.last_tool.clone(),
+            summary: t.summary.clone(),
+        }
+    }
+}
+
+/// The background agents' events of `session` into `mirror`, and their
+/// count, until the session is let go.
+async fn agent_watch(
+    source: Arc<dyn AgentSource>,
+    session: String,
+    mirror: Arc<Mirror>,
+    every: Duration,
+) {
+    use std::time::Instant;
+    let mut changed = source.changes(&session);
+    // Running agents: what was last sent and when.
+    let mut running: HashMap<String, (Shown, Instant)> = HashMap::new();
+    // Progress held back by the rate limit, to send when it allows.
+    let mut held: HashSet<String> = HashSet::new();
+    // Agents already ended, so one that started and ended between two
+    // looks is still told (and one ended before the watch began isn't).
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut first = true;
+    loop {
+        changed.mark_unchanged();
+        if mirror.is_released() {
+            return;
+        }
+        let tasks: Vec<_> = source
+            .tasks(&session)
+            .into_iter()
+            .filter(is_background_agent)
+            .collect();
+        let now = Instant::now();
+        seen.retain(|id| tasks.iter().any(|t| &t.id == id));
+        for t in tasks.iter().filter(|t| !t.running) {
+            if seen.insert(t.id.clone()) && !first && !running.contains_key(&t.id) {
+                mirror.push(agent_started(t));
+                mirror.push(agent_ended(&t.id, Some(t)));
+            }
+        }
+        first = false;
+        for t in tasks.iter().filter(|t| t.running) {
+            seen.remove(&t.id);
+            match running.get_mut(&t.id) {
+                None => {
+                    mirror.push(agent_started(t));
+                    running.insert(t.id.clone(), (Shown::of(t), now));
+                }
+                Some((shown, at)) => {
+                    let s = Shown::of(t);
+                    if s == *shown {
+                        continue;
+                    }
+                    if now.duration_since(*at) >= every {
+                        mirror.push(agent_progress(t));
+                        *shown = s;
+                        *at = now;
+                        held.remove(&t.id);
+                    } else {
+                        held.insert(t.id.clone());
+                    }
+                }
+            }
+        }
+        let ended: Vec<String> = running
+            .keys()
+            .filter(|id| !tasks.iter().any(|t| t.running && &t.id == *id))
+            .cloned()
+            .collect();
+        for id in ended {
+            running.remove(&id);
+            held.remove(&id);
+            mirror.push(agent_ended(&id, tasks.iter().find(|t| t.id == id)));
+        }
+        mirror.set_agents(running.len());
+        // Held progress goes once the limit allows; else wait for a change.
+        let next = held
+            .iter()
+            .filter_map(|id| running.get(id))
+            .map(|(_, at)| *at + every)
+            .min();
+        match next {
+            Some(when) => {
+                tokio::select! {
+                    r = changed.changed() => if r.is_err() { return },
+                    _ = tokio::time::sleep_until(when.into()) => {}
+                }
+            }
+            None => {
+                if changed.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The answer to a device's [`Command::is_agents`] command on `session`.
+pub async fn agents_answer(
+    source: &dyn AgentSource,
+    session: &str,
+    command: &Command,
+) -> Result<Value, Refusal> {
+    use telchar_ai::claude_agent::registry::AgentStop;
+    match command {
+        Command::Agents => Ok(Value::Array(
+            source
+                .tasks(session)
+                .iter()
+                .filter(|t| t.running && is_background_agent(t))
+                .map(agent_json)
+                .collect(),
+        )),
+        Command::StopAgent(id) => match source.stop(session, id).await {
+            Ok(AgentStop::Stopped) => Ok(json!({"stopped": true})),
+            Ok(AgentStop::Ended) => Ok(json!({"stopped": false})),
+            Ok(AgentStop::Unknown) => Err(Refusal::not_found(
+                "no such background agent in this session",
+            )),
+            Err(e) => Err(Refusal::new(409, "unavailable", e)),
+        },
+        _ => Err(Refusal::bad("not an agents command")),
     }
 }
 
@@ -2011,9 +2342,11 @@ mod link {
                 let body = match h.mirror(session) {
                     Some(m) => {
                         let s = m.snapshot();
+                        let mut info = s.info.json();
+                        info["agents"] = json!(s.agents);
                         json!({"op": "snapshot", "req": req, "snapshot": {
                             "epoch": s.epoch, "events_seq": s.events_seq, "turn": s.turn,
-                            "busy": s.busy, "history_seq": s.history_seq, "info": s.info.json()}})
+                            "busy": s.busy, "history_seq": s.history_seq, "info": info}})
                     }
                     None => json!({"op": "snapshot", "req": req, "error": "not held"}),
                 };
@@ -2098,6 +2431,16 @@ mod link {
         let Some(cmd) = Command::from_json(&v["command"]) else {
             return send(Err(Refusal::bad("an unknown command")), 200);
         };
+        // Claude Code's background agents (D109): answered here, from the
+        // registry, with no owner involved.
+        if cmd.is_agents() {
+            let (tx, session, source) = (tx.clone(), session.to_string(), h.agent_source());
+            tokio::spawn(async move {
+                let r = super::agents_answer(source.as_ref(), &session, &cmd).await;
+                let _ = tx.send(controlled(&req, r, 200));
+            });
+            return;
+        }
         if let Some(r) = h.own_answer(session, &cmd) {
             return send(r, 200);
         }

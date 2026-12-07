@@ -285,3 +285,43 @@ fn the_list_shows_a_bucket_and_flags_one_about_to_expire() {
     let saved = Summary { unsaved: 0, ..b };
     assert_eq!(flag(&saved, exp - 1, true), None);
 }
+
+/// D109: `session list` counts each session's background agents from the
+/// rows their holders recorded: a live holder's count, a crashed holder's
+/// left out (and cleared), and the line's flag only with some running.
+#[test]
+fn the_list_counts_recorded_background_agents() {
+    use telchar_core::store::Holder;
+    let t = tempfile::tempdir().unwrap();
+    let db = Store::open(&t.path().join("telchar.db")).unwrap();
+    assert!(agent_counts(&db).is_empty(), "no table yet");
+    let me = telchar_core::claude_agents::this_holder();
+    let rows = |n: usize| {
+        (0..n)
+            .map(|i| (format!("a{i}"), format!("Agent {i}"), i as i64))
+            .collect::<Vec<_>>()
+    };
+    db.set_agents("ses_a", me, &rows(2)).unwrap();
+    db.set_agents("ses_b", me, &rows(1)).unwrap();
+    let crashed = Holder {
+        pid: u32::MAX - 3,
+        start: 9,
+    };
+    db.set_agents("ses_c", crashed, &rows(4)).unwrap();
+    let n = agent_counts(&db);
+    assert_eq!(n.get("ses_a"), Some(&2));
+    assert_eq!(n.get("ses_b"), Some(&1));
+    assert_eq!(n.get("ses_c"), None, "a crashed holder's aren't counted");
+    assert!(db
+        .agents(&|_| true)
+        .unwrap()
+        .iter()
+        .all(|r| r.session_id != "ses_c"));
+    assert_eq!(agents_flag(0), "");
+    assert_eq!(agents_flag(1), "  · 1 background agent running");
+    assert_eq!(agents_flag(2), "  · 2 background agents running");
+    // A description can't break the line: only the count is shown.
+    db.set_agents("ses_a", me, &[("x".into(), "evil\n\x1b[2Jline".into(), 0)])
+        .unwrap();
+    assert_eq!(agent_counts(&db).get("ses_a"), Some(&1));
+}

@@ -15,6 +15,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use telchar_ai::claude_agent::tasks::Task;
 
 /// The viewer keeps this much of a command's latest output, as OpenCode's.
 pub const PAGE_BYTES: usize = 64 * 1024;
@@ -53,6 +54,62 @@ pub struct Panel {
     pub sel: usize,
     /// Running subagents (the default), or the others.
     pub active: bool,
+    /// The background agent whose progress is shown (Enter on its row,
+    /// D109), by task id.
+    pub detail: Option<String>,
+    /// The selected Subagents row by identity ([`row_ids`]), since its
+    /// lists refresh under the selection: a key acts on this row or on
+    /// none, never on whichever row now has its index.
+    pub sel_id: Option<String>,
+}
+
+/// The Subagents tab's rows by identity, in order: each background agent
+/// (`bg:<task id>`), then each subagent (`sub:<session id>`).
+pub fn row_ids(bg: &[Task], rows: &[(&Subagent, String)]) -> Vec<String> {
+    bg.iter()
+        .map(|t| format!("bg:{}", t.id))
+        .chain(rows.iter().map(|(s, _)| format!("sub:{}", s.id)))
+        .collect()
+}
+
+/// Find the selected row in `ids` again: `true` when it's still there
+/// (`sel` follows it), `false` when it went (`sel` moves to the row now
+/// in its place, or the last, and keys acting on a row do nothing this
+/// time). With no row chosen yet, `sel`'s row is taken.
+pub fn resync(sel: &mut usize, sel_id: &mut Option<String>, ids: &[String]) -> bool {
+    if let Some(id) = sel_id.as_ref() {
+        if let Some(i) = ids.iter().position(|x| x == id) {
+            *sel = i;
+            return true;
+        }
+        *sel = (*sel).min(ids.len().saturating_sub(1));
+        *sel_id = ids.get(*sel).cloned();
+        return false;
+    }
+    *sel = (*sel).min(ids.len().saturating_sub(1));
+    *sel_id = ids.get(*sel).cloned();
+    true
+}
+
+/// Claude Code's background agents as the Subagents tab lists them: before
+/// the subagents, in the running view only (D109).
+pub fn bg_rows(agents: &[Task], active: bool) -> &[Task] {
+    if active {
+        agents
+    } else {
+        &[]
+    }
+}
+
+/// How long ago `started` (ms since the epoch) was at `now`: `4m 05s`.
+fn elapsed(started: u64, now: u64) -> String {
+    let ms = now.saturating_sub(started);
+    let s = ms / 1000;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {:02}s", s / 60, s % 60),
+        _ => format!("{}h {:02}m", s / 3600, s / 60 % 60),
+    }
 }
 
 /// The sessions of `id`'s family below its root, depth first, each with
@@ -121,13 +178,81 @@ pub fn subagent_rows(all: &[Subagent], active: bool) -> Vec<(&Subagent, String)>
 }
 
 impl Panel {
-    pub fn lines(
+    /// The background agent's progress (Enter on its row, D109): what it
+    /// does, how long and how much it ran, its last tool and summary.
+    fn detail_lines(&self, t: &Task, width: usize, km: &Keymap, now: u64) -> Vec<Line<'static>> {
+        let p = theme::current();
+        let fg = |c| Style::default().fg(c);
+        let safe = |s: &str| super::view::display_safe(&first_line(s));
+        let row = |text: String, c| {
+            let mut t: String = text.chars().take(width.max(4)).collect();
+            if t.chars().count() < text.chars().count() {
+                t.pop();
+                t.push('…');
+            }
+            Line::from(Span::styled(format!(" {t} "), fg(c)))
+        };
+        let kind = t.subagent_type.clone().unwrap_or_else(|| t.kind.clone());
+        let mut out = vec![
+            row(
+                format!("Background agent: {}", safe(&t.description)),
+                p.dialog_text,
+            ),
+            Line::default(),
+            row(
+                format!("{} · running {}", safe(&kind), elapsed(t.started, now)),
+                p.dialog_muted,
+            ),
+            row(
+                format!(
+                    "{} tokens · {} tool use{}{}",
+                    super::view::tokens(t.tokens),
+                    t.tool_uses,
+                    if t.tool_uses == 1 { "" } else { "s" },
+                    t.last_tool
+                        .as_deref()
+                        .map(|l| format!(" · last: {}", safe(l)))
+                        .unwrap_or_default()
+                ),
+                p.dialog_muted,
+            ),
+        ];
+        if let Some(s) = t.summary.as_deref().filter(|s| !s.is_empty()) {
+            out.push(Line::default());
+            out.push(row(safe(s), p.dialog_text));
+        }
+        out.push(Line::default());
+        let mut spans = Vec::new();
+        let stop = km.hint("composer.subagent.interrupt");
+        if !stop.is_empty() {
+            spans.push(Span::styled("stop", fg(p.dialog_text)));
+            spans.push(Span::styled(format!(" {stop}   "), fg(p.dialog_muted)));
+        }
+        spans.push(Span::styled("esc", fg(p.dialog_text)));
+        spans.push(Span::styled(" back", fg(p.dialog_muted)));
+        out.push(Line::from(spans));
+        out
+    }
+
+    /// The panel's rows, with Claude Code's background agents `bg` listed
+    /// first in the Subagents tab (D109), their elapsed time at `now` (ms
+    /// since the epoch).
+    pub fn lines_with(
         &self,
         subagents: &[Subagent],
+        bg: &[Task],
         shells: &[Shell],
         width: usize,
         km: &Keymap,
+        now: u64,
     ) -> Vec<Line<'static>> {
+        if let Some(t) = self
+            .detail
+            .as_ref()
+            .and_then(|id| bg.iter().find(|t| &t.id == id))
+        {
+            return self.detail_lines(t, width, km, now);
+        }
         let p = theme::current();
         let fg = |c| Style::default().fg(c);
         let safe = |s: &str| super::view::display_safe(s);
@@ -168,7 +293,24 @@ impl Panel {
         match self.tab {
             Tab::Subagents => {
                 let rows = subagent_rows(subagents, self.active);
-                if rows.is_empty() {
+                let bg = bg_rows(bg, self.active);
+                for (i, t) in bg.iter().enumerate() {
+                    let mut text = format!(
+                        "{} · background · {}",
+                        safe(&first_line(&t.description)),
+                        elapsed(t.started, now)
+                    );
+                    if let Some(l) = &t.last_tool {
+                        text.push_str(&format!(" · {}", safe(&first_line(l))));
+                    }
+                    out.push(row(text, i == self.sel));
+                }
+                if !bg.is_empty() && self.sel < bg.len() {
+                    hints.push(("progress".into(), km.hint("composer.subagent.select")));
+                    hints.push(("stop".into(), km.hint("composer.subagent.interrupt")));
+                }
+                let rows: Vec<_> = rows;
+                if rows.is_empty() && bg.is_empty() {
                     out.push(Line::from(Span::styled(
                         format!(
                             " No {} subagents",
@@ -185,10 +327,15 @@ impl Panel {
                             safe(&titlecase(&s.agent)),
                             safe(&first_line(&s.title))
                         ),
-                        i == self.sel,
+                        i + bg.len() == self.sel,
                     ));
                 }
-                if rows.get(self.sel).is_some_and(|(s, _)| s.running) {
+                if self
+                    .sel
+                    .checked_sub(bg.len())
+                    .and_then(|i| rows.get(i))
+                    .is_some_and(|(s, _)| s.running)
+                {
                     hints.push(("interrupt".into(), km.hint("composer.subagent.interrupt")));
                 }
                 hints.push((
