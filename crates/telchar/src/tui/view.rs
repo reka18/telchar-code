@@ -148,28 +148,10 @@ fn take(s: &str, n: usize) -> String {
 
 /// Characters that draw nothing (or reorder text) but could change what a
 /// reader thinks a command says: zero-width and bidi controls, tags, etc.
+/// The relay's list, which keeps them out of the folders a Claude Code
+/// prompt shows (#208).
 pub(crate) fn invisible(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x00AD
-            | 0x034F
-            | 0x061C
-            | 0x115F
-            | 0x1160
-            | 0x17B4
-            | 0x17B5
-            | 0x180B..=0x180F
-            | 0x200B..=0x200F
-            | 0x2028..=0x202F
-            | 0x205F..=0x206F
-            | 0x3164
-            | 0xFE00..=0xFE0F
-            | 0xFEFF
-            | 0xFFA0
-            | 0xFFF9..=0xFFFB
-            | 0x1D173..=0x1D17A
-            | 0xE0000..=0xE0FFF
-    ) || (c.is_whitespace() && !matches!(c, ' ' | '\n'))
+    telchar_ai::claude_agent::relay::invisible(c)
 }
 
 /// `s` with control characters (ANSI escapes, `\r`, …), tabs and invisible
@@ -3628,7 +3610,7 @@ mod tests {
             "rmrf",
             "NotebookEdit",
             "curl",
-            "everyfolder",
+            "grantEverything",
         ] {
             assert!(!text.contains(never), "{never}: {s}");
         }

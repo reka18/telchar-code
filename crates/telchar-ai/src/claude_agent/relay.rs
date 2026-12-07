@@ -467,7 +467,7 @@ pub fn shown_suggestions_at(suggestions: &[Value], home: Option<&std::path::Path
                         .as_array()?
                         .iter()
                         .filter_map(|d| d.as_str())
-                        .filter(|d| shown_folder(d, home))
+                        .filter_map(|d| shown_folder(d, home))
                         .map(|d| json!(d))
                         .collect();
                     (!dirs.is_empty()).then(|| {
@@ -494,20 +494,128 @@ fn shown_rule(rule: &Value) -> Option<Value> {
     }
 }
 
-/// Whether a suggested folder can be shown as `add folder …`: absolute,
-/// no empty, `.` or `..` steps, no control characters, and not `/`, the
-/// home folder or a folder above it.
-fn shown_folder(path: &str, home: Option<&std::path::Path>) -> bool {
+/// A suggested folder as `add folder …` shows it, and as it is sent: the
+/// real folder, with every symlink resolved (`fs::canonicalize`; for one
+/// that doesn't exist yet, its nearest existing parent's, with the rest
+/// added), so the line never names a link to somewhere else. None when the
+/// text isn't absolute and plain (an empty, `.` or `..` step, a control or
+/// [`invisible`] character), and when the real folder is `/`, the home
+/// folder or a folder above it, by its path or in fact ([`holds`]): a link
+/// to `/` (`/Volumes/Macintosh HD`), a firmlink above home
+/// (`/System/Volumes/Data`), or another case or Unicode spelling of home
+/// on a filesystem that ignores them. `home` is resolved the same way.
+fn shown_folder(path: &str, home: Option<&std::path::Path>) -> Option<String> {
+    use std::path::{Path, PathBuf};
+    if !plain_folder(path) {
+        return None;
+    }
+    let dir = path.strip_suffix('/').unwrap_or(path);
+    let real = real_path(Path::new(dir))?;
+    let text = real.to_str()?.to_string();
+    if !plain_folder(&text) || text == "/" {
+        return None;
+    }
+    if let Some(h) = home {
+        let h: PathBuf = std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
+        if h.starts_with(&real) || holds(&real, &h) {
+            return None;
+        }
+    }
+    if same_file(&real, Path::new("/")) {
+        return None;
+    }
+    Some(text)
+}
+
+/// Whether a folder's text is absolute and plain, for a line: no empty,
+/// `.` or `..` step (a trailing `/` aside), and no control or
+/// [`invisible`] character, so a phone's raw `save` line can't mislead.
+fn plain_folder(path: &str) -> bool {
     let dir = path.strip_suffix('/').unwrap_or(path);
     let Some(rest) = dir.strip_prefix('/') else {
         return false;
     };
     !rest.is_empty()
-        && !path.chars().any(char::is_control)
+        && !path.chars().any(|c| c.is_control() || invisible(c))
         && rest
             .split('/')
             .all(|step| !step.is_empty() && step != "." && step != "..")
-        && !home.is_some_and(|h| h.starts_with(dir))
+}
+
+/// `dir` with every symlink resolved: canonical when it exists; else its
+/// nearest existing parent's canonical path with the rest added.
+fn real_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(dir) {
+        return Some(real);
+    }
+    let mut rest = Vec::new();
+    let mut at = dir;
+    loop {
+        rest.push(at.file_name()?);
+        at = at.parent()?;
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return Some(rest.iter().rev().fold(real, |p, step| p.join(step)));
+        }
+    }
+}
+
+/// Whether `dir` holds `home` in fact, though its path doesn't say so (a
+/// firmlink, a mount, a link to a parent, another spelling): `home` is the
+/// same file as `dir` followed by the tail of home's own path, for some
+/// tail (`/System/Volumes/Data` + `Users/me` is `/Users/me`).
+fn holds(dir: &std::path::Path, home: &std::path::Path) -> bool {
+    let steps: Vec<_> = home
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .collect();
+    (0..=steps.len()).any(|i| {
+        let tail: std::path::PathBuf = steps[i..].iter().collect();
+        same_file(&dir.join(tail), home)
+    })
+}
+
+/// Whether two paths are the same file on disk (device and inode); false
+/// when either can't be read.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+/// Characters that draw nothing (or reorder text) but could change what a
+/// reader thinks a line says: zero-width and bidi controls, tags, etc.
+pub fn invisible(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x034F
+            | 0x061C
+            | 0x115F
+            | 0x1160
+            | 0x17B4
+            | 0x17B5
+            | 0x180B..=0x180F
+            | 0x200B..=0x200F
+            | 0x2028..=0x202F
+            | 0x205F..=0x206F
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFA0
+            | 0xFFF9..=0xFFFB
+            | 0x1D173..=0x1D17A
+            | 0xE0000..=0xE0FFF
+    ) || (c.is_whitespace() && !matches!(c, ' ' | '\n'))
 }
 
 /// Claude Code's tools that change a file: a rule is an `Edit` path rule,
@@ -1319,14 +1427,17 @@ mod tests {
             ]
         );
         // addDirectories: shown as "add folder …", sent.
-        let dirs = json!({"type": "addDirectories", "directories": ["/w/lib", "/opt/data/"],
+        // A trailing `/` is left off: the line names the folder itself.
+        let dirs = json!({"type": "addDirectories", "directories": ["/w/lib", "/w/data/"],
             "destination": "session"});
-        assert_eq!(shown_here(json!([dirs.clone()])), vec![dirs.clone()]);
+        let sent = json!({"type": "addDirectories", "directories": ["/w/lib", "/w/data"],
+            "destination": "session"});
+        assert_eq!(shown_here(json!([dirs.clone()])), vec![sent.clone()]);
         assert_eq!(
-            saves(&[dirs]),
+            saves(&[sent]),
             vec![
                 "for this session: add folder /w/lib",
-                "for this session: add folder /opt/data/"
+                "for this session: add folder /w/data"
             ]
         );
         // Dropped, whatever they hold: a mode change (bypassPermissions or
@@ -1412,7 +1523,7 @@ mod tests {
         .is_empty());
         let s = json!([{"type": "addDirectories", "destination": "localSettings", "directories": [
             "/", "//", HOME, "/Users", "/Users/me/", "lib", "~/lib", "/a/../b", "/a/./b", "/a//b",
-            "/a\nb", "/a\u{1b}[2Jb", "", 7, null, "/Users/me/src", "/Users/meow"]}]);
+            "/a\nb", "/a\u{1b}[2Jb", "/a\u{202e}b", "/a\u{200b}b", "/a\u{feff}b", "/a\u{a0}b", "", 7, null, "/Users/me/src", "/Users/meow"]}]);
         assert_eq!(
             shown_here(s),
             vec![
@@ -1423,6 +1534,114 @@ mod tests {
         assert!(shown_here(json!([{"type": "addDirectories",
             "destination": "localSettings", "directories": ["/"]}]))
         .is_empty());
+    }
+
+    /// #208: a folder is checked as it really is on disk, with a fake
+    /// home under a temp folder, never the real one. A link to the home
+    /// folder or to a folder above it is dropped; a link to a folder
+    /// inside home is shown and sent as the folder it points to; a folder
+    /// not made yet under a link is shown where it would really be.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_checked_as_it_really_is() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("Home");
+        std::fs::create_dir_all(home.join("src")).unwrap();
+        symlink(&home, root.join("to-home")).unwrap();
+        symlink(&root, root.join("to-parent")).unwrap();
+        symlink(home.join("src"), root.join("to-src")).unwrap();
+        symlink("/", root.join("to-root")).unwrap();
+        let at = |p: std::path::PathBuf| p.to_str().unwrap().to_string();
+        let shown = |d: String| shown_folder(&d, Some(&home));
+        // Home, above it, and `/`, by any link.
+        for d in [
+            "to-home",
+            "to-parent",
+            "to-root",
+            "to-parent/Home",
+            "to-home/",
+        ] {
+            assert_eq!(shown(at(root.join(d))), None, "{d}");
+        }
+        assert_eq!(shown(at(home.clone())), None);
+        assert_eq!(shown(at(root.clone())), None);
+        // A link inside home: the real folder, never the link's text.
+        assert_eq!(shown(at(root.join("to-src"))), Some(at(home.join("src"))));
+        assert_eq!(
+            shown(at(root.join("to-home/src"))),
+            Some(at(home.join("src")))
+        );
+        // Not made yet: its nearest existing parent's real path, then the
+        // rest; still never home or above.
+        assert_eq!(
+            shown(at(root.join("to-home/new/deeper"))),
+            Some(at(home.join("new/deeper")))
+        );
+        assert_eq!(
+            shown(at(root.join("elsewhere"))),
+            Some(at(root.join("elsewhere")))
+        );
+        // Home itself given through a link is resolved too.
+        assert_eq!(
+            shown_folder(&at(home.join("src")), Some(&root.join("to-home"))),
+            Some(at(home.join("src")))
+        );
+        assert_eq!(
+            shown_folder(&at(root.clone()), Some(&root.join("to-home"))),
+            None
+        );
+        // A folder that holds home in fact though its path doesn't say so
+        // (a firmlink, a mount): home is that folder plus home's own tail.
+        let data = root.join("Data");
+        std::fs::create_dir(&data).unwrap();
+        let tail = home.strip_prefix("/").unwrap().parent().unwrap();
+        std::fs::create_dir_all(data.join(tail)).unwrap();
+        symlink(&home, data.join(tail).join("Home")).unwrap();
+        assert!(holds(&data, &home));
+        assert_eq!(shown(at(data.clone())), None);
+        assert!(!holds(&home.join("src"), &home));
+        assert!(holds(std::path::Path::new("/"), &home));
+    }
+
+    /// #208: another spelling of home, by case or by Unicode form, is home
+    /// on a filesystem that ignores them (APFS, by default). Where the
+    /// temp folder's filesystem tells them apart they are other folders,
+    /// and that is checked instead.
+    #[cfg(unix)]
+    #[test]
+    fn another_spelling_of_home_is_home_where_the_filesystem_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let nfc = "Caf\u{e9}";
+        let nfd = "Cafe\u{301}";
+        let home = root.join(nfc);
+        std::fs::create_dir(&home).unwrap();
+        for other in ["caf\u{e9}", "CAF\u{c9}", nfd] {
+            let d = root.join(other);
+            let same = same_file(&d, &home);
+            let text = d.to_str().unwrap().to_string();
+            assert_eq!(
+                shown_folder(&text, Some(&home)).is_none(),
+                same,
+                "{other:?}: the same folder as home: {same}"
+            );
+            if !same {
+                assert_eq!(shown_folder(&text, Some(&home)), Some(text));
+            }
+        }
+        // A folder inside home given by another spelling is shown as its
+        // real path where the filesystem resolves the spelling.
+        std::fs::create_dir(home.join("src")).unwrap();
+        let other = root.join("CAF\u{c9}").join("src");
+        if same_file(&other, &home.join("src")) {
+            let real = std::fs::canonicalize(&other).unwrap();
+            assert_eq!(
+                shown_folder(other.to_str().unwrap(), Some(&home)),
+                Some(real.to_str().unwrap().to_string())
+            );
+        }
     }
 
     /// #208: mixed suggestions. The prompt's lines and the reply match

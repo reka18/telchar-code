@@ -530,8 +530,9 @@ them, such as its MCP servers).
   isn't offered for that prompt. When Claude Code suggests a rule, it's Claude Code's
   suggestion, saved where it suggested (usually this project's
   `.claude/settings.local.json`). Only what the prompt shows is sent:
-  allow rules, and folders Claude Code may work in (`add folder /x`, never
-  `/`, your home folder or above it). Anything else Claude Code suggests,
+  allow rules, and folders Claude Code may work in (`add folder /x`,
+  shown as the real folder with any symlink resolved, and never `/`, your
+  home folder or above it, whatever link leads there). Anything else Claude Code suggests,
   such as switching its permission mode or removing or replacing rules,
   is neither shown nor applied. When it suggests none, as for most MCP
   tools, it's the narrowest rule for the call, saved in your user settings

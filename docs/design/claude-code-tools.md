@@ -86,9 +86,12 @@ the control protocol). Telchar answers that request by showing it:
   - "Always" sends Claude Code's own suggestion (`updatedPermissions`), so
     Claude Code saves the rule in the user's Claude settings where it
     suggested, but only the kinds the prompt shows (#208): allow rules
-    (`addRules`, `behavior: allow`) and folders (`addDirectories`, absolute
-    and plain, never `/`, home or above), each rebuilt from what its lines
-    show. A mode change (`setMode`), rules taken away or replaced
+    (`addRules`, `behavior: allow`) and folders (`addDirectories`:
+    absolute, with no empty, `.` or `..` step and no control or invisible
+    character; shown and sent as the real folder, symlinks resolved; never
+    `/`, home or above, by path or in fact, so a link, a firmlink or
+    another spelling of home is dropped too), each rebuilt from what its
+    lines show. A mode change (`setMode`), rules taken away or replaced
     (`removeRules`, `replaceRules`), a deny or ask rule, a destination
     Claude Code doesn't name, and any kind it adds later are never sent
     ([D108](../decisions/d108.md)).

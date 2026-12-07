@@ -2722,7 +2722,8 @@ mod tests {
             assert_eq!(json!(relay::saves(sent)), lines, "{origin:?}");
             assert!(sent
                 .iter()
-                .all(|s| s["type"] == "addRules" || s["type"] == "addDirectories"));
+                .all(|s| (s["type"] == "addRules" && s["behavior"] == "allow")
+                    || s["type"] == "addDirectories"));
             hub.release("ses_mix");
         }
     }
