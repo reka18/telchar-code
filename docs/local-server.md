@@ -178,7 +178,13 @@ the heading in `message` and the report itself in `report`. A change
 that needs a new Claude Code process (another agent's prompt, say) while
 background agents run doesn't stop them: Claude Code goes on as it was,
 a `notice` says the change applies once they end, and it applies at the
-first request after they end.
+first request after they end. A history change (an undo, a compaction)
+needs a new process too: the next message's turn waits until the agents
+end, with a `notice` (`waiting for 1 background agent: …`), and abort
+calls the wait off; a compaction at the limit waits too. Only the
+compaction after Claude Code rejected a prompt as too long, mid-turn,
+stops them instead, each noted "Stopped: Claude Code restarted for a
+change", and says so in a `notice`.
 
 A message posted before the command finishes runs as usual and reports the
 command itself, so the session is not resumed for it again. While a resumed

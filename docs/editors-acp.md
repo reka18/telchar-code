@@ -101,7 +101,11 @@ Claude Code provider with its own tools, Claude Code's background agents
 do ([D109](decisions/d109.md)), and their permission requests come as
 `session/request_permission` between turns too, titled `Background agent
 "…" asks: …`; one the editor can't take is refused without stopping the
-agent.
+agent. A `/compact` (or any other change of the history Claude Code saw)
+while they run doesn't stop them: the next prompt waits until they end,
+with a notice, and `session/cancel` calls the wait off; only the
+compaction after Claude Code rejected a prompt as too long, mid-turn,
+stops them, noting why.
 
 ## Background commands
 

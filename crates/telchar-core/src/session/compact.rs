@@ -284,6 +284,24 @@ impl Session {
         }
     }
 
+    /// Whether a prompt of `text` would make the turn compact before it
+    /// sends anything (the prompt passes the ceiling, as
+    /// [`Session::due_for_compaction`] checks once it's added): the
+    /// terminal asks about it first while Claude Code's background agents
+    /// run, as that compaction needs a new Claude Code process (D109, Q6;
+    /// #212). An estimate: the turn decides.
+    pub fn compacts_before(&self, text: &str) -> bool {
+        let settings = &self.loaded.config.compaction;
+        if self.messages.is_empty() || !settings.auto() {
+            return false;
+        }
+        let Some(window) = self.model.context.filter(|w| *w > 0) else {
+            return false;
+        };
+        let prompt = compaction::estimate(&[Message::user(text)]);
+        self.prompt_size() + prompt > settings.ceiling(window) && self.worth_compacting()
+    }
+
     pub(super) fn due_for_compaction(&self) -> bool {
         // Only a checkpoint (or nothing) left: compacting again cannot help.
         let settings = &self.loaded.config.compaction;

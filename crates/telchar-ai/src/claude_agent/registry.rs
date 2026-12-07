@@ -248,8 +248,12 @@ struct Entry {
     resolved: Mutex<HashMap<String, (String, Option<String>)>>,
     /// The terminal asked and its user agreed (D109, Q6): the next change
     /// that needs a new process restarts it even while background agents
-    /// run, instead of waiting for them to end.
-    restart: std::sync::atomic::AtomicBool,
+    /// run, instead of waiting for them to end. It holds the agents that
+    /// ran when the user agreed: one started since (Claude Code's report
+    /// turn may start one again) wasn't agreed to, so it is held or asked
+    /// about again (#212). Taken by the next request; dropped when a turn
+    /// Claude Code started by itself is shown.
+    restart: Mutex<Option<HashSet<String>>>,
     /// A change that needs a new process waits for the background agents
     /// (Q6): said once, until a request applies a change again.
     deferred_said: std::sync::atomic::AtomicBool,
@@ -376,6 +380,33 @@ impl Drop for Counted {
     }
 }
 
+/// Whether the terminal's agreement `permit` covers what `live` runs now:
+/// every background agent running was running when its user agreed
+/// (#212).
+fn permits(live: Option<&Live>, permit: Option<&HashSet<String>>) -> bool {
+    let Some(agreed) = permit else {
+        return false;
+    };
+    live.is_none_or(|l| {
+        l.session
+            .board()
+            .agents()
+            .iter()
+            .all(|t| agreed.contains(&t.id))
+    })
+}
+
+/// Note [`STOPPED_RESTART`] on each background agent still running on the
+/// process about to be stopped for a change the terminal's user agreed to
+/// (D109, Q6), so whatever shows them says why.
+fn note_restart(st: &EntryState) {
+    if let Some(live) = &st.process {
+        for t in live.session.board().agents() {
+            live.session.board().set_why(&t.id, STOPPED_RESTART);
+        }
+    }
+}
+
 async fn stop(st: &mut EntryState) {
     if let Some(live) = st.process.take() {
         live.session.stop().await;
@@ -451,6 +482,52 @@ pub const STOPPED_REMOTE: &str = "Stopped: stopped from a paired device";
 /// Claude Code process ends, once its user agreed in the terminal (D109,
 /// Q6).
 pub const STOPPED_RESTART: &str = "Stopped: Claude Code restarted for a change";
+
+/// What a request fails with, before anything is sent or stopped, when
+/// its history changed (an undo, a branch, a compaction: a new Claude
+/// session or a branch of the saved one, which needs a new Claude Code
+/// process) while background agents run, unless the terminal's user agreed
+/// to stop them (D109, Q6; #212). Telchar's session then waits for the
+/// agents to end, or stops them first when the change can't wait (the
+/// compaction after Claude Code rejected the prompt as too long,
+/// mid-turn), and sends the request again.
+pub const HISTORY_HELD: &str = "The history changed while Claude Code's background agents run: a new Claude Code process would stop them";
+
+/// What a session is told while a request held for a history change waits
+/// for `agents` to end ([`HISTORY_HELD`]).
+pub fn history_wait_notice(agents: &[super::tasks::Task]) -> String {
+    let names: Vec<String> = agents
+        .iter()
+        .map(|a| format!("\"{}\"", super::tasks::one_line(&a.description, 60)))
+        .collect();
+    format!(
+        "waiting for {} background agent{}: {}. The history changed (an undo, a branch or a compaction), which needs a new Claude Code process, and that would stop them; this goes on once they end.",
+        agents.len(),
+        if agents.len() == 1 { "" } else { "s" },
+        names.join(", ")
+    )
+}
+
+/// What a session is told while a request held for a history change waits
+/// for the turn Claude Code starts with a finished background agent's
+/// report ([`HISTORY_HELD`]): expected for up to
+/// [`super::session::REPORT_GRACE`], or running.
+pub const HISTORY_REPORT_NOTICE: &str = "waiting for Claude Code's report on a finished background agent: the history changed, which needs a new Claude Code process, and that would cut it short";
+
+/// What a session is told when a history change that can't wait (Claude
+/// Code rejected the prompt as too long, mid-turn) stopped `n` background
+/// agents ([`HISTORY_HELD`]), each noted [`STOPPED_RESTART`].
+pub fn history_stopped_notice(n: usize) -> String {
+    format!(
+        "stopped {n} background agent{}: the compaction after Claude Code rejected the prompt as too long needs a new Claude Code process to go on",
+        if n == 1 { "" } else { "s" }
+    )
+}
+
+/// What a session is told when such a change also cuts short the turn
+/// Claude Code started (or was about to start) with a background agent's
+/// report: what it got to is kept, and shown after the reply.
+pub const HISTORY_CUT_NOTICE: &str = "Claude Code's turn on a finished background agent's report is cut short by the restart; what it got to is kept";
 
 /// What a session is told when a change that needs a new Claude Code
 /// process waits for its background agents to end (D109, Q6).
@@ -1388,6 +1465,9 @@ impl Registry {
         // step failed after them) are stale now.
         entry.carried.lock().unwrap().clear();
         if request.adopt {
+            // The user agreed to stop what ran then; what this turn starts
+            // is another matter (#212).
+            entry.restart.lock().unwrap().take();
             let r = self
                 .adopt(&entry, &mut st, &request, emit, &mut cancel)
                 .await;
@@ -1402,7 +1482,8 @@ impl Registry {
                 if st.fallback {
                     request = request.telchar();
                 }
-                let restart = entry.restart.swap(false, Ordering::SeqCst);
+                let permit = entry.restart.lock().unwrap().take();
+                let restart = permits(st.process.as_ref(), permit.as_ref());
                 let (start, continuation) =
                     self.prepare(&entry, &mut st, &request, restart).await?;
                 match self
@@ -1457,16 +1538,20 @@ impl Registry {
     /// for a change that needs a new process (D109, Q6): its background
     /// agents stop, each noted [`STOPPED_RESTART`], and the next request
     /// that changes the launch restarts the process instead of waiting.
-    pub async fn allow_restart(&self, session_id: &str) {
+    pub async fn allow_restart(&self, session_id: &str) -> usize {
         self.permit_restart(session_id);
-        self.stop_agents(session_id, STOPPED_RESTART).await;
+        self.stop_agents(session_id, STOPPED_RESTART).await
     }
 
     /// The first half of [`Registry::allow_restart`], at once: the next
     /// request that changes the launch restarts the process.
     pub fn permit_restart(&self, session_id: &str) {
+        let agreed: HashSet<String> = self
+            .current(session_id)
+            .map(|s| s.board().agents().into_iter().map(|t| t.id).collect())
+            .unwrap_or_default();
         if let Some(e) = self.0.entries.lock().unwrap().get(session_id) {
-            e.restart.store(true, Ordering::SeqCst);
+            *e.restart.lock().unwrap() = Some(agreed);
         }
     }
 
@@ -1890,6 +1975,14 @@ impl Registry {
         request: &Request,
         restart: bool,
     ) -> Result<(usize, Option<Continuation>), String> {
+        // A history change (an undo, a branch, a compaction) needs a new
+        // process, which would stop the background agents: never unasked
+        // (D109, Q6; #212). The request is held before anything is
+        // stopped or sent, and Telchar's session waits for them, or stops
+        // them first when the change can't wait, then sends it again.
+        if !restart && self.history_held(st, request) {
+            return Err(HISTORY_HELD.into());
+        }
         // Retire an exited or incompatible process first. A launch change
         // waits for a parked turn to end (stopping it would record its
         // calls as refused), unless this step offers no tools (the step
@@ -1923,6 +2016,9 @@ impl Registry {
                 }
             }
             if p.session.ended() || (changed && !parked && !held) {
+                if restart {
+                    note_restart(st);
+                }
                 stop(st).await;
             }
         }
@@ -1942,6 +2038,9 @@ impl Registry {
                     Some(p) if p.fresh && !p.session.used() => st.process.take(),
                     _ => None,
                 };
+                if restart {
+                    note_restart(st);
+                }
                 stop(st).await;
                 let previous = st.record.take();
                 let start = if decision == Decision::Changed {
@@ -2005,6 +2104,30 @@ impl Registry {
             return Ok((start, None));
         }
         Ok((start, Some(continuation)))
+    }
+
+    /// Whether `request` changes the history Claude's session saw (a new
+    /// Claude session or a branch, [`Decision::Fresh`] or
+    /// [`Decision::Changed`]) while the live process may still report to
+    /// it: a background agent or workflow runs, or the turn its report
+    /// starts runs or is expected ([`super::session::Board::settling`]).
+    /// Either change needs a new process: Claude Code's process is bound to
+    /// the Claude session it was started with (`--resume`), and its
+    /// control protocol can't switch or rewind that conversation.
+    fn history_held(&self, st: &mut EntryState, request: &Request) -> bool {
+        let (Some(p), Some(id)) = (&st.process, &request.session_id) else {
+            return false;
+        };
+        if p.session.ended() || !p.session.board().settling() {
+            return false;
+        }
+        if st.record.is_none() {
+            st.record = self.0.records.get(id);
+        }
+        matches!(
+            history::decide(&request.prompt, st.record.as_ref()),
+            Decision::Fresh | Decision::Changed
+        )
     }
 
     /// Copy the settled part of `source`'s transcript into a branch this
