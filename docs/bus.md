@@ -157,8 +157,13 @@ by `name`** and offers:
 | **n**, **Esc** or **Enter** | Reject. |
 
 "Always allow" isn't offered, so another session can never be the reason a
-rule is saved to your project. (Pressing the "always" key answers "for this
-session".) A deny is a deny, and secret-file guards ask every time.
+rule is saved to your project. The dialog says what "for this session"
+allows instead (`action: shell · for this session saves shell: make
+test`), and nothing of what "always" would save. (Pressing the "always"
+key answers "for this session".) The dialog's title and first line say
+who asked, **requested by `name`**, the first line followed by the
+subagent when one asks (`requested by worker · asked by the explore
+subagent · …`). A deny is a deny, and secret-file guards ask every time.
 
 An automation run refuses anything that would ask, and `telchar run`
 without a terminal does too. `telchar serve --auto` approves what no rule
