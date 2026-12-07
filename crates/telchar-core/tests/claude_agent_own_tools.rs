@@ -1141,3 +1141,192 @@ async fn a_question_nobody_can_answer_is_refused_without_an_interrupt() {
     close().await;
     check(&e.fake);
 }
+
+/// #208: Claude Code suggests every kind of permission update at once, a
+/// kind it may add later included.
+fn mixed_suggestions() -> Value {
+    json!([
+        {"type": "setMode", "mode": "bypassPermissions", "destination": "session"},
+        {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+         "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}]},
+        {"type": "removeRules", "behavior": "deny", "destination": "userSettings",
+         "rules": [{"toolName": "Bash", "ruleContent": "rm:*"}]},
+        {"type": "replaceRules", "behavior": "allow", "destination": "userSettings",
+         "rules": [{"toolName": "Edit"}]},
+        {"type": "addRules", "behavior": "deny", "destination": "localSettings",
+         "rules": [{"toolName": "Bash", "ruleContent": "curl:*"}]},
+        {"type": "addDirectories", "directories": ["/w/lib"], "destination": "localSettings"},
+        {"type": "grantEverything", "destination": "userSettings"},
+    ])
+}
+
+/// What the prompt shows for [`mixed_suggestions`]: only the allow rule
+/// and the folder.
+const MIXED_LINES: [&str; 2] = [
+    "in this project: allow Bash(npm test:*)",
+    "in this project: add folder /w/lib",
+];
+
+/// A turn in which Claude Code asks to run `npm test` with
+/// [`mixed_suggestions`], then answers DONE.
+fn mixed_script() -> Vec<Step> {
+    let mut script = permission_script();
+    let mut ask = can_use_bash();
+    ask["request"]["permission_suggestions"] = mixed_suggestions();
+    script[1].replies[2] = ask;
+    script
+}
+
+/// Runs [`mixed_script`] answering `reply`, from another session's turn
+/// when `origin` is set: what Telchar answered Claude Code, and what the
+/// session's asker was asked.
+async fn mixed_with(reply: Reply, origin: Option<&str>) -> (Value, Request) {
+    let e = start(mixed_script());
+    let l = loaded(e.dir.path());
+    let asker = Arc::new(Recording {
+        reply,
+        asked: Mutex::default(),
+    });
+    let mut s = Session::new(
+        &l,
+        e.dir.path().to_path_buf(),
+        options(),
+        asker.clone(),
+        None,
+    )
+    .unwrap();
+    s.gate_for_bus().set_origin(origin.map(str::to_string));
+    assert_eq!(prompt(&mut s, "Run the tests.").await.text, "DONE");
+    let answer = answer_to(&e.fake.run(0), "perm-1");
+    close().await;
+    check(&e.fake);
+    let asked = asker.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    (answer, asked[0].clone())
+}
+
+/// The permission updates `answer` sends, each with `destination`.
+fn mixed_updates(destination: &str) -> Value {
+    json!([
+        {"type": "addRules", "behavior": "allow", "destination": destination,
+         "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}]},
+        {"type": "addDirectories", "directories": ["/w/lib"], "destination": destination},
+    ])
+}
+
+/// #208: "always" sends exactly what the terminal's prompt shows: the
+/// allow rule and the folder, where Claude Code suggested them; never a
+/// mode change, rules taken away or replaced, a deny rule or an unknown
+/// kind. The phone and the bus get the same lines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn always_sends_only_the_suggestions_the_prompt_shows() {
+    let _serial = serial();
+    let (answer, asked) = mixed_with(Reply::Always, None).await;
+    assert_eq!(asked.save, MIXED_LINES);
+    assert_eq!(
+        telchar_core::permission::summary(&asked, true, false),
+        format!("always, {}", MIXED_LINES.join("; "))
+    );
+    assert_eq!(answer["behavior"], "allow");
+    assert_eq!(answer["updatedPermissions"], mixed_updates("localSettings"));
+    let sent = answer["updatedPermissions"].as_array().unwrap();
+    assert_eq!(telchar_ai::claude_agent::relay::saves(sent), MIXED_LINES);
+    // The lines a bus ask carries to its sender are the same.
+    let telchar_core::bus::ask::AskBody::Permission { save, .. } =
+        telchar_core::bus::ask::AskBody::permission(&asked)
+    else {
+        panic!("not a permission ask")
+    };
+    assert_eq!(save, MIXED_LINES);
+}
+
+/// #208: "for this session" sends the same two, for the session only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn for_this_session_sends_only_the_suggestions_the_prompt_shows() {
+    let _serial = serial();
+    let (answer, asked) = mixed_with(Reply::Session, None).await;
+    assert_eq!(asked.save, MIXED_LINES);
+    assert_eq!(answer["updatedPermissions"], mixed_updates("session"));
+    let sent = answer["updatedPermissions"].as_array().unwrap();
+    assert_eq!(
+        telchar_ai::claude_agent::relay::saves(sent),
+        telchar_ai::claude_agent::relay::for_session(&asked.save)
+    );
+}
+
+/// #208: over the bus (another session's turn), the sender's dialog shows
+/// the lines for this session, and the answer, "always" or not, sends
+/// exactly those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bus_answer_sends_only_the_suggestions_its_sender_sees() {
+    let _serial = serial();
+    let (answer, asked) = mixed_with(Reply::Always, Some("other-session")).await;
+    let telchar_core::bus::ask::AskBody::Permission { save, .. } =
+        telchar_core::bus::ask::AskBody::permission(&asked)
+    else {
+        panic!("not a permission ask")
+    };
+    let seen = telchar_ai::claude_agent::relay::for_session(&save);
+    assert_eq!(
+        seen,
+        [
+            "for this session: allow Bash(npm test:*)",
+            "for this session: add folder /w/lib"
+        ]
+    );
+    assert_eq!(
+        telchar_core::permission::summary(&asked, true, true),
+        seen.join("; ")
+    );
+    assert_eq!(answer["updatedPermissions"], mixed_updates("session"));
+    let sent = answer["updatedPermissions"].as_array().unwrap();
+    assert_eq!(telchar_ai::claude_agent::relay::saves(sent), seen);
+}
+
+/// #208: suggestions of only kinds the prompt doesn't show save none of
+/// them: "always" saves Telchar's own rule for the call instead (D108),
+/// and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unshown_suggestions_alone_fall_back_to_the_calls_rule() {
+    let _serial = serial();
+    let mut script = permission_script();
+    let mut ask = can_use_bash();
+    // Every kind in the mix but the allow rule and the folder.
+    let unshown: Vec<Value> = mixed_suggestions()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| {
+            !(s["type"] == "addDirectories" || s["type"] == "addRules" && s["behavior"] == "allow")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(unshown.len(), 5);
+    ask["request"]["permission_suggestions"] = json!(unshown);
+    script[1].replies[2] = ask;
+    let e = start(script);
+    let l = loaded(e.dir.path());
+    let asker = Arc::new(Recording {
+        reply: Reply::Always,
+        asked: Mutex::default(),
+    });
+    let mut s = Session::new(
+        &l,
+        e.dir.path().to_path_buf(),
+        options(),
+        asker.clone(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(prompt(&mut s, "Run the tests.").await.text, "DONE");
+    let answer = answer_to(&e.fake.run(0), "perm-1");
+    close().await;
+    check(&e.fake);
+    let asked = asker.asked.lock().unwrap().clone();
+    assert_eq!(asked[0].save, ["in every folder: allow Bash(npm test)"]);
+    assert_eq!(
+        answer["updatedPermissions"],
+        json!([{"type": "addRules", "behavior": "allow", "destination": "userSettings",
+            "rules": [{"toolName": "Bash", "ruleContent": "npm test"}]}])
+    );
+}

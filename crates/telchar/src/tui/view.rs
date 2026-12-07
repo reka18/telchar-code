@@ -148,28 +148,10 @@ fn take(s: &str, n: usize) -> String {
 
 /// Characters that draw nothing (or reorder text) but could change what a
 /// reader thinks a command says: zero-width and bidi controls, tags, etc.
+/// The relay's list, which keeps them out of the folders a Claude Code
+/// prompt shows (#208).
 pub(crate) fn invisible(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x00AD
-            | 0x034F
-            | 0x061C
-            | 0x115F
-            | 0x1160
-            | 0x17B4
-            | 0x17B5
-            | 0x180B..=0x180F
-            | 0x200B..=0x200F
-            | 0x2028..=0x202F
-            | 0x205F..=0x206F
-            | 0x3164
-            | 0xFE00..=0xFE0F
-            | 0xFEFF
-            | 0xFFA0
-            | 0xFFF9..=0xFFFB
-            | 0x1D173..=0x1D17A
-            | 0xE0000..=0xE0FFF
-    ) || (c.is_whitespace() && !matches!(c, ' ' | '\n'))
+    telchar_ai::claude_agent::relay::invisible(c)
 }
 
 /// `s` with control characters (ANSI escapes, `\r`, …), tabs and invisible
@@ -3596,6 +3578,56 @@ mod tests {
         assert!(s.contains("isn't offered"), "{s}");
         assert!(!s.contains("always allow"), "{s}");
         assert!(s.contains("allow once"), "{s}");
+    }
+
+    /// #208: of Claude Code's suggestions the dialog shows the allow rule
+    /// and the folder, and nothing of the kinds "always" never sends: no
+    /// mode change, no rule taken away or replaced, no deny rule.
+    #[test]
+    fn the_dialog_shows_only_the_suggestions_always_sends() {
+        let request = serde_json::json!({"tool_name": "Bash", "input": {"command": "npm test"},
+        "permission_suggestions": [
+            {"type": "setMode", "mode": "bypassPermissions", "destination": "session"},
+            {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+             "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}]},
+            {"type": "removeRules", "behavior": "deny", "destination": "userSettings",
+             "rules": [{"toolName": "Bash", "ruleContent": "rmrf:*"}]},
+            {"type": "replaceRules", "behavior": "allow", "destination": "userSettings",
+             "rules": [{"toolName": "NotebookEdit"}]},
+            {"type": "addRules", "behavior": "deny", "destination": "localSettings",
+             "rules": [{"toolName": "Bash", "ruleContent": "curl:*"}]},
+            {"type": "addDirectories", "directories": ["/w/lib"], "destination": "localSettings"},
+            {"type": "grantEverything", "destination": "userSettings"},
+        ]});
+        let mut a = App::new();
+        relayed(&mut a, request.clone(), None);
+        let rows = screen(&a, 100, 30);
+        let s = rows.join("\n");
+        let text = dialog_text(&rows);
+        assert!(has(&text, "in this project: allow Bash(npm test:*)"), "{s}");
+        assert!(has(&text, "in this project: add folder /w/lib"), "{s}");
+        for never in [
+            "bypassPermissions",
+            "rmrf",
+            "NotebookEdit",
+            "curl",
+            "grantEverything",
+        ] {
+            assert!(!text.contains(never), "{never}: {s}");
+        }
+        assert!(s.contains("always allow"), "{s}");
+        let sent = telchar_ai::claude_agent::relay::reply(
+            &request,
+            &telchar_ai::claude_agent::relay::Answer::Always,
+        )["updatedPermissions"]
+            .clone();
+        assert_eq!(
+            telchar_ai::claude_agent::relay::saves(sent.as_array().unwrap()),
+            [
+                "in this project: allow Bash(npm test:*)",
+                "in this project: add folder /w/lib"
+            ]
+        );
     }
 
     /// D108: when only "for this session" can be answered, the dialog says
