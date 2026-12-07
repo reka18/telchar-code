@@ -11,9 +11,11 @@
 //!   `tabs_host.rs`); going ahead stops each with the reason recorded.
 //! - **Asked about before a restart (Q6):** a change that needs a new
 //!   Claude Code process (switching agent, opening the session in another
-//!   folder) asks while agents run; going ahead stops them first. Other
-//!   front ends (and changes made from a phone) wait for the agents
-//!   instead (the registry keeps the process until they end).
+//!   folder, and an undo, redo or `/compact`, which change the history
+//!   Claude saw, #212) asks while agents run; going ahead stops them
+//!   first, and saying no cancels the change. Other front ends (and
+//!   changes made from a phone) wait for the agents instead (the registry
+//!   keeps the process, or holds the request, until they end).
 
 use super::bridge::Ev;
 use super::Runner;
@@ -43,6 +45,45 @@ pub(crate) enum Restart {
         dir: PathBuf,
         resume: Option<String>,
     },
+    /// Change session `session`'s history (#212): the next request needs a
+    /// new Claude session, so a new process.
+    History { change: History, session: String },
+    /// Send a typed prompt that compacts the session before anything is
+    /// sent, which needs a new process too (#212).
+    Prompt(Box<HeldPrompt>),
+}
+
+/// A typed prompt held while the terminal asks (#212): it's back in the
+/// input meanwhile, so Stay leaves it there to send later.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HeldPrompt {
+    pub session: String,
+    pub shown: String,
+    pub text: String,
+    pub media: Vec<telchar_ai::Media>,
+    pub attachments: Vec<super::attach::Pending>,
+}
+
+/// Whether a history change (or a prompt that compacts first) asks in the
+/// terminal (#212): with `agents` background agents running, or none but
+/// a report's turn still to come (`reporting`), which the restart would
+/// cut short; never when the change would do nothing (`possible`).
+pub(crate) fn history_asks(agents: usize, reporting: bool, possible: bool) -> bool {
+    possible && (agents > 0 || reporting)
+}
+
+/// Whether an agreed change still goes ahead when the answer comes: the
+/// session asked about is still shown, and no turn began meanwhile.
+pub(crate) fn still_applies(asked: &str, shown: &str, busy: bool) -> bool {
+    asked == shown && !busy
+}
+
+/// A change of the history Claude saw, made in the terminal (#212).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum History {
+    Undo,
+    Redo,
+    Compact,
 }
 
 /// What switching from agent `current` to `target` does in the terminal
@@ -78,11 +119,51 @@ pub(crate) fn restart_question(n: usize, what: &Restart) -> String {
             resume: Some(_), ..
         } => "Move anyway?",
         Restart::Relaunch { resume: None, .. } => "Open it anyway?",
+        Restart::History {
+            change: History::Undo,
+            ..
+        } => "Undo anyway?",
+        Restart::History {
+            change: History::Redo,
+            ..
+        } => "Redo anyway?",
+        Restart::History {
+            change: History::Compact,
+            ..
+        } => "Compact anyway?",
+        Restart::Prompt(_) => "Send anyway?",
     };
-    format!(
-        "This restarts Claude Code, which stops {}. {go}",
-        count_words(n)
-    )
+    let restarts = if matches!(what, Restart::Prompt(_)) {
+        "This compacts and restarts Claude Code"
+    } else {
+        "This restarts Claude Code"
+    };
+    // None running: a finished agent's report is still to come.
+    if n == 0 {
+        return format!(
+            "{restarts}, which cuts short its report on a finished background agent. {go}"
+        );
+    }
+    format!("{restarts}, which stops {}. {go}", count_words(n))
+}
+
+/// The history change a slash command makes, if it makes one (#212).
+pub(crate) fn history_slash(name: &str) -> Option<History> {
+    match name {
+        "undo" => Some(History::Undo),
+        "redo" => Some(History::Redo),
+        "compact" => Some(History::Compact),
+        _ => None,
+    }
+}
+
+/// The answer that goes ahead with a history change, and what it says.
+fn history_choice(change: History) -> (&'static str, &'static str) {
+    match change {
+        History::Undo => ("Undo", "Stop them and undo"),
+        History::Redo => ("Redo", "Stop them and redo"),
+        History::Compact => ("Compact", "Stop them and compact"),
+    }
 }
 
 /// The panel's ctrl+d question for background agent `description`.
@@ -226,16 +307,23 @@ impl Runner {
     /// (true: asked, and `what` waits for the answer). Without agents, or
     /// off Claude Code, it goes ahead (false).
     pub(super) fn ask_restart(&mut self, what: Restart) -> bool {
+        let history = matches!(what, Restart::History { .. } | Restart::Prompt(_));
         let n = match &what {
-            Restart::Agent(_) => self.app.agents.len(),
+            Restart::Agent(_) | Restart::History { .. } | Restart::Prompt(_) => {
+                self.app.agents.len()
+            }
             Restart::Relaunch { .. } => self.agents_running(),
         };
-        if n == 0 {
+        // A history change also cuts a report's turn still to come (#212).
+        let reporting = history && claude_agents::settling(&self.session_id);
+        if !history_asks(n, history && reporting, true) {
             return false;
         }
         let (go, says) = match &what {
             Restart::Agent(_) => ("Switch", "Stop them and switch"),
             Restart::Relaunch { .. } => ("Go", "Stop them and go"),
+            Restart::History { change, .. } => history_choice(*change),
+            Restart::Prompt(_) => ("Send", "Stop them, compact and send"),
         };
         let prompts = yes_no("Background agents", restart_question(n, &what), go, says);
         self.confirm(prompts, go, Ev::Restart(Box::new(what)));
@@ -257,7 +345,108 @@ impl Runner {
                 // Every tab closes: their agents stop as on quitting.
                 self.relaunch_confirmed(dir, resume);
             }
+            Restart::History { change, session } => {
+                // Asked about another session, or a turn began meanwhile:
+                // nothing is stopped, and nothing changes.
+                if !still_applies(&session, &self.session_id, self.app.busy) {
+                    self.idle_or_say();
+                    return;
+                }
+                claude_agents::allow_restart_now(&self.session_id);
+                let r = match change {
+                    History::Undo => self.undo_redo_said(true),
+                    History::Redo => self.undo_redo_said(false),
+                    History::Compact => {
+                        self.compact_now();
+                        Ok(())
+                    }
+                };
+                if let Err(e) = r {
+                    self.app.error(format!("{e:#}"));
+                }
+            }
+            Restart::Prompt(held) => {
+                if !still_applies(&held.session, &self.session_id, self.app.busy) {
+                    self.idle_or_say();
+                    return;
+                }
+                claude_agents::allow_restart_now(&self.session_id);
+                // It waited in the input: it goes now, from there.
+                if self.app.input.text() == held.shown {
+                    self.app.input.set(String::new());
+                    self.app.attachments.clear();
+                }
+                let HeldPrompt {
+                    shown, text, media, ..
+                } = *held;
+                self.submit(shown, text, media);
+            }
         }
+    }
+
+    /// A typed prompt: when it would compact the session before anything
+    /// is sent while background agents run, ask first (#212), the prompt
+    /// back in the input meanwhile; otherwise send it.
+    pub(super) fn submit_typed(
+        &mut self,
+        shown: String,
+        text: String,
+        media: Vec<telchar_ai::Media>,
+        attachments: Vec<super::attach::Pending>,
+    ) {
+        let compacts = !self.app.busy
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.compacts_before(&text));
+        if compacts {
+            let held = HeldPrompt {
+                session: self.session_id.clone(),
+                shown: shown.clone(),
+                text: text.clone(),
+                media: media.clone(),
+                attachments: attachments.clone(),
+            };
+            if self.ask_restart(Restart::Prompt(Box::new(held))) {
+                self.app.input.set(shown);
+                self.app.attachments = attachments;
+                return;
+            }
+        }
+        self.submit(shown, text, media);
+    }
+
+    /// `/undo`, `/redo` or `/compact` in the terminal: asked about first
+    /// while background agents run or a report's turn is still to come
+    /// (#212), never when an undo or redo would do nothing; otherwise made
+    /// at once.
+    pub(super) fn history_command(&mut self, change: History) -> anyhow::Result<()> {
+        let possible = match change {
+            History::Undo => self.history_possible(true),
+            History::Redo => self.history_possible(false),
+            History::Compact => true,
+        };
+        if possible && self.ask_history(change) {
+            return Ok(());
+        }
+        match change {
+            History::Undo => self.undo_redo_said(true),
+            History::Redo => self.undo_redo_said(false),
+            History::Compact => {
+                self.compact_now();
+                Ok(())
+            }
+        }
+    }
+
+    /// Before `change` alters the shown session's history: ask when its
+    /// background agents run (true: asked, and the change waits for the
+    /// answer), as the change needs a new Claude Code process (#212).
+    pub(super) fn ask_history(&mut self, change: History) -> bool {
+        self.ask_restart(Restart::History {
+            change,
+            session: self.session_id.clone(),
+        })
     }
 
     /// The sessions of every tab with background agents running.
@@ -344,6 +533,95 @@ mod tests {
             }
         )
         .ends_with("Open it anyway?"));
+    }
+
+    /// #212: an undo, a redo and `/compact` ask in the agent switch's
+    /// words, and the answer that goes ahead names the change.
+    #[test]
+    fn a_history_change_asks_like_a_switch() {
+        let q = |change, n| {
+            restart_question(
+                n,
+                &Restart::History {
+                    change,
+                    session: "ses_1".into(),
+                },
+            )
+        };
+        assert_eq!(
+            q(History::Undo, 2),
+            "This restarts Claude Code, which stops 2 background agents. Undo anyway?"
+        );
+        assert_eq!(
+            q(History::Redo, 1),
+            "This restarts Claude Code, which stops 1 background agent. Redo anyway?"
+        );
+        assert_eq!(
+            q(History::Compact, 3),
+            "This restarts Claude Code, which stops 3 background agents. Compact anyway?"
+        );
+        assert_eq!(
+            history_choice(History::Undo),
+            ("Undo", "Stop them and undo")
+        );
+        assert_eq!(history_choice(History::Redo).0, "Redo");
+        assert_eq!(
+            history_choice(History::Compact),
+            ("Compact", "Stop them and compact")
+        );
+        // The question's first answer goes ahead; the other cancels.
+        let (go, says) = history_choice(History::Undo);
+        let p = yes_no("Background agents", q(History::Undo, 1), go, says);
+        assert_eq!(p[0].options[0].label, "Undo");
+        assert_eq!(p[0].options[1].label, "Stay");
+    }
+
+    /// #212 in the terminal: `/undo`, `/redo` and `/compact` are the
+    /// history changes the slash commands route through the question;
+    /// they ask with agents running or a report's turn to come, never for
+    /// nothing; an answer applies only to the session still shown, with
+    /// no turn begun meanwhile (else nothing stops and nothing changes).
+    #[test]
+    fn a_history_change_asks_only_when_it_would_stop_something() {
+        assert_eq!(history_slash("undo"), Some(History::Undo));
+        assert_eq!(history_slash("redo"), Some(History::Redo));
+        assert_eq!(history_slash("compact"), Some(History::Compact));
+        assert_eq!(history_slash("fork"), None);
+        assert!(history_asks(2, false, true));
+        assert!(history_asks(0, true, true), "a report's turn to come");
+        assert!(!history_asks(0, false, true), "nothing to stop: applied");
+        assert!(
+            !history_asks(3, true, false),
+            "nothing to undo: no question"
+        );
+        assert!(still_applies("ses_1", "ses_1", false));
+        assert!(!still_applies("ses_1", "ses_2", false), "another tab");
+        assert!(!still_applies("ses_1", "ses_1", true), "a turn began");
+    }
+
+    /// The question for a report's turn still to come, and for a typed
+    /// prompt that compacts first (the maintainer, 2026-12-07).
+    #[test]
+    fn a_report_and_a_compacting_prompt_are_asked_about() {
+        let undo = Restart::History {
+            change: History::Undo,
+            session: "ses_1".into(),
+        };
+        assert_eq!(
+            restart_question(0, &undo),
+            "This restarts Claude Code, which cuts short its report on a finished background agent. Undo anyway?"
+        );
+        let prompt = Restart::Prompt(Box::new(HeldPrompt {
+            session: "ses_1".into(),
+            shown: "go on".into(),
+            text: "go on".into(),
+            media: vec![],
+            attachments: vec![],
+        }));
+        assert_eq!(
+            restart_question(2, &prompt),
+            "This compacts and restarts Claude Code, which stops 2 background agents. Send anyway?"
+        );
     }
 
     /// An agent's description, which Claude Code's model wrote, can't

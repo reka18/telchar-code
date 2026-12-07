@@ -502,6 +502,12 @@ pub struct Session {
     /// The next step shows the turn Claude Code started by itself (D109)
     /// instead of sending the conversation.
     claude_adopt: bool,
+    /// The history changed in this turn in a way that can't wait for
+    /// Claude Code's background agents (the compaction after Claude Code
+    /// rejected the prompt as too long, mid-turn, needed to go on): a
+    /// request held for them stops them instead (D109, Q6; #212). A
+    /// compaction at the ceiling waits, as `/compact` does.
+    claude_history_urgent: bool,
     /// The provider search assumed instead of detecting it from the base
     /// URL ([`Session::set_provider_search`]).
     provider_search: Option<Option<&'static str>>,
@@ -588,6 +594,11 @@ pub enum IdleWake {
 /// The longest wait between resumes that keep failing (see
 /// [`Session::resume_due`]).
 const RESUME_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// How often a request held for Claude Code's background agents looks
+/// again when nothing it watches changed (see
+/// [`Session::hold_for_claude_agents`]).
+const CLAUDE_HOLD_POLL: Duration = Duration::from_secs(1);
 
 /// The wait after `failures` resumes failed in a row: 1 s, doubling, at
 /// most [`RESUME_BACKOFF_MAX`].
@@ -1049,6 +1060,7 @@ impl Session {
             claude_fell_back: Default::default(),
             claude_turn: Arc::default(),
             claude_adopt: false,
+            claude_history_urgent: false,
             provider_search: None,
         })
     }
@@ -3080,6 +3092,7 @@ impl Session {
         let mut truncated = 0u32;
         // The no-reply nudge was sent this turn: at most once ([D90]).
         let mut nudged = false;
+        self.claude_history_urgent = false;
         loop {
             // A deferred title finishes before this session's next request.
             self.settle_title().await;
@@ -3126,6 +3139,9 @@ impl Session {
             let adopted = self.claude_adopt;
             let stepped = self.step(sink, final_step && !adopted).await;
             self.claude_adopt = false;
+            if stepped.is_ok() {
+                self.claude_history_urgent = false;
+            }
             self.warm_end();
             // The turn's first response is in: a deferred title may run.
             self.start_pending_title();
@@ -3151,6 +3167,9 @@ impl Session {
                     {
                         return Err(e);
                     }
+                    // Needed to go on: it doesn't wait for Claude Code's
+                    // background agents (#212).
+                    self.claude_history_urgent = true;
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -4123,6 +4142,68 @@ impl Session {
                 }
             }
         })
+    }
+
+    /// A request Claude Code's registry held because the history changed
+    /// (an undo, a branch, a compaction: a new Claude Code process) while
+    /// background agents run, or the turn Claude Code starts with one's
+    /// report runs or is expected (D109, Q6; #212). Nothing was sent or
+    /// stopped.
+    ///
+    /// - **The change can wait** (anything but the compaction after Claude
+    ///   Code rejected the prompt as too long, mid-turn): wait until the
+    ///   agents end, and the turn their reports start, saying so once per
+    ///   count of agents, or once for a report still to come. Whatever
+    ///   stops the turn (Esc, a device's stop) calls the wait off with it.
+    /// - **It can't:** stop them, each noted [`registry::STOPPED_RESTART`],
+    ///   and say how many stopped, and that a report's turn was cut short
+    ///   when one ran or was expected.
+    ///
+    /// The caller then sends the request again.
+    async fn hold_for_claude_agents(&mut self, sink: &mut dyn Sink) {
+        use telchar_ai::claude_agent::registry;
+        let claude = telchar_ai::claude_agent::global();
+        if self.claude_history_urgent {
+            // A report's turn beside the agents: the restart cuts it.
+            let reporting = claude.own_turn_running(&self.id)
+                || (claude.settling(&self.id) && claude.agents(&self.id).is_empty());
+            let n = claude.allow_restart(&self.id).await;
+            if n > 0 {
+                sink.notice(&registry::history_stopped_notice(n));
+            }
+            if reporting {
+                sink.notice(registry::HISTORY_CUT_NOTICE);
+            }
+            return;
+        }
+        let mut told: Option<usize> = None;
+        let mut waited = false;
+        loop {
+            let mut wake = claude.wake(&self.id);
+            wake.mark_unchanged();
+            if !claude.settling(&self.id) {
+                break;
+            }
+            let agents = claude.agents(&self.id);
+            // A report still to come is said only when nothing else was:
+            // after the agents' notice, it is part of their end.
+            if told.is_none() || (!agents.is_empty() && told != Some(agents.len())) {
+                told = Some(agents.len());
+                if agents.is_empty() {
+                    sink.notice(registry::HISTORY_REPORT_NOTICE);
+                } else {
+                    sink.notice(&registry::history_wait_notice(&agents));
+                }
+            }
+            waited = true;
+            // Bounded: the end of a report's grace period bumps nothing.
+            let _ = tokio::time::timeout(CLAUDE_HOLD_POLL, wake.changed()).await;
+        }
+        if !waited {
+            // It settled between the registry's look and this one: a
+            // moment before the request goes again, never a tight loop.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     fn jobs_pending(&self) -> usize {
@@ -5979,6 +6060,21 @@ impl Session {
                         self.model.provider_id
                     ));
                         continue 'build;
+                    }
+                    // The history changed while Claude Code's background
+                    // agents run (D109, Q6; #212): nothing was sent or
+                    // stopped. Wait for them, or stop them when the change
+                    // can't wait, and send the request again.
+                    Err(telchar_ai::Failure { error: e, .. })
+                        if self
+                            .model_for(crate::plugin::RequestKind::Primary)
+                            .provider
+                            .protocol
+                            == telchar_ai::Protocol::ClaudeAgent
+                            && e.to_string()
+                                .contains(telchar_ai::claude_agent::registry::HISTORY_HELD) =>
+                    {
+                        self.hold_for_claude_agents(sink).await;
                     }
                     Err(telchar_ai::Failure { error: e, partial }) => {
                         // A ChatGPT sign-in's failures that retrying cannot fix.

@@ -492,6 +492,56 @@ impl Runner {
         Ok(changes)
     }
 
+    /// Undo (or redo) the shown session's latest turn and say what it did.
+    pub(super) fn undo_redo_said(&mut self, undo: bool) -> Result<()> {
+        let name = if undo { "undo" } else { "redo" };
+        match self.undo_redo(undo)? {
+            Some(ch) => {
+                let files: Vec<String> = ch.iter().map(|c| c.path.clone()).collect();
+                self.app.notice(format!(
+                    "{} the latest turn; {} file(s): {}",
+                    if undo { "undid" } else { "redid" },
+                    ch.len(),
+                    files.join(", ")
+                ));
+            }
+            None => self.app.notice(format!("nothing to {name}")),
+        }
+        Ok(())
+    }
+
+    /// Whether an undo (or redo) of the shown session would change
+    /// anything, so its question is never asked for nothing; when the
+    /// store can't tell, it may.
+    pub(super) fn history_possible(&self, undo: bool) -> bool {
+        let Some(db) = open_store() else {
+            return true;
+        };
+        match db.entries(&self.session_id) {
+            Ok(entries) if undo => telchar_core::store::undo_target(&entries).is_some(),
+            Ok(entries) => telchar_core::store::redo_target(&entries).is_some(),
+            Err(_) => true,
+        }
+    }
+
+    /// Compact the shown session on a task of its own.
+    pub(super) fn compact_now(&mut self) {
+        let Some(mut s) = self.session.take() else {
+            return;
+        };
+        self.app.busy = true;
+        let tx = self.tx.clone();
+        let cwd = s.cwd.clone();
+        self.task = Some(tokio::spawn(async move {
+            let mut sink = ChanSink::new(tx.clone(), cwd);
+            let result = s.compact(&mut sink).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Ev::Done {
+                result,
+                session: Box::new(s),
+            });
+        }));
+    }
+
     /// Run a custom or MCP command: its prompt (an MCP prompt fetched
     /// first, `` !`cmd` `` output filled in) sent, or run in a child session.
     fn submit_command(&mut self, shown: String, c: command::Command, args: String) {
@@ -975,19 +1025,11 @@ impl Runner {
                 }));
                 self.app.modal = Some(Modal::Picker(Picker::new(Pick::Fork, "Fork", items)));
             }
-            "undo" | "redo" if self.idle_or_say() => {
-                let changes = self.undo_redo(name == "undo")?;
-                match changes {
-                    Some(ch) => {
-                        let files: Vec<String> = ch.iter().map(|c| c.path.clone()).collect();
-                        self.app.notice(format!(
-                            "{} the latest turn; {} file(s): {}",
-                            if name == "undo" { "undid" } else { "redid" },
-                            ch.len(),
-                            files.join(", ")
-                        ));
-                    }
-                    None => self.app.notice(format!("nothing to {name}")),
+            // With background agents running, the new history needs a new
+            // Claude Code process: asked first (#212).
+            "undo" | "redo" | "compact" if self.idle_or_say() => {
+                if let Some(change) = agents_host::history_slash(name) {
+                    self.history_command(change)?;
                 }
             }
             "agent" if self.idle_or_say() => {
@@ -1035,22 +1077,6 @@ impl Runner {
                 } else {
                     self.set_effort(args);
                 }
-            }
-            "compact" if self.idle_or_say() => {
-                let Some(mut s) = self.session.take() else {
-                    return Ok(());
-                };
-                self.app.busy = true;
-                let tx = self.tx.clone();
-                let cwd = s.cwd.clone();
-                self.task = Some(tokio::spawn(async move {
-                    let mut sink = ChanSink::new(tx.clone(), cwd);
-                    let result = s.compact(&mut sink).await.map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(Ev::Done {
-                        result,
-                        session: Box::new(s),
-                    });
-                }));
             }
             _ => {}
         }
@@ -2381,6 +2407,7 @@ impl Runner {
                         let pending = std::mem::take(&mut self.app.attachments);
                         match attach::load(&pending, &t, &limits) {
                             Ok(pasted) => {
+                                let held = pending.clone();
                                 let mut e = attach::expand(&t, &self.cwd, &limits);
                                 e.media.extend(pasted);
                                 let mut names = e.files;
@@ -2390,7 +2417,9 @@ impl Runner {
                                         .filter(|p| t.contains(&p.label))
                                         .map(|p| p.label.clone()),
                                 );
-                                self.submit(t, e.text, e.media);
+                                // A prompt that compacts first under
+                                // background agents asks (#212).
+                                self.submit_typed(t, e.text, e.media, held);
                                 if !names.is_empty() {
                                     self.app.notice(format!("attached {}", names.join(", ")));
                                 }

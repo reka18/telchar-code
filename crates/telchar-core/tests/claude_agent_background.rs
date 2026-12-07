@@ -2089,6 +2089,307 @@ async fn a_held_change_taken_back_is_said_again_next_time() {
 }
 
 // ---------------------------------------------------------------------------
+// A history change while background agents run (#212, D109 Q6)
+
+/// What an undo or a compaction leaves: a history Claude's saved session
+/// doesn't start with, so the request would start a new Claude session.
+fn rewritten() -> Vec<Message> {
+    vec![Message::user(FOLLOWUP)]
+}
+
+// #212: a request whose history changed (here a compaction's, which starts
+// a new Claude session) while a background agent runs neither stops Claude
+// Code nor the agent: the registry says it's held, and the process, the
+// agent and nothing else go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_history_change_never_stops_running_agents_unasked() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-212").await;
+    let parts = t.reply("bg-212", rewritten()).await;
+    assert!(
+        error(&parts).is_some_and(|e| e.contains(registry::HISTORY_HELD)),
+        "{parts:?}"
+    );
+    assert_eq!(t.fake.runs().len(), 1, "no new process");
+    assert!(!run.closed.is_open(), "Claude Code was stopped");
+    assert_eq!(t.registry.agents("bg-212").len(), 1, "the agent goes on");
+    assert!(run.requests("stop_task").is_empty());
+    assert_eq!(run.users().len(), 1, "nothing was sent");
+    t.close().await;
+    check(&t.fake);
+}
+
+fn held(parts: &Parts) -> bool {
+    error(parts).is_some_and(|e| e.contains(registry::HISTORY_HELD))
+}
+
+// #212: an undo (Telchar's history drops the last turn, so Claude's saved
+// session must be branched) is held too while the agent runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_is_held_while_agents_run() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-212u").await;
+    let parts = t.reply("bg-212u", followup()).await;
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    // The last turn undone, another prompt instead.
+    let mut undone = followup();
+    undone.pop();
+    undone.push(Message::user("Something else instead."));
+    let parts = t.reply("bg-212u", undone).await;
+    assert!(held(&parts), "{parts:?}");
+    assert!(!run.closed.is_open());
+    assert_eq!(t.fake.runs().len(), 1);
+    assert_eq!(t.registry.agents("bg-212u").len(), 1);
+    assert_eq!(run.users().len(), 2, "nothing more was sent");
+    t.close().await;
+    check(&t.fake);
+}
+
+// #212 in the terminal, agreed: the agents stop, each noted "Claude Code
+// restarted for a change", and the history change then takes a new
+// process at once, though the stop's report is still expected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agreed_history_change_stops_the_agents_with_the_reason() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            exchange_part(REC, "stop"),
+            expect_interrupt(),
+            guarded_startup(),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-212a").await;
+    within("agreed", t.registry.allow_restart("bg-212a")).await;
+    until("the agent stopped", || {
+        t.registry.agents("bg-212a").is_empty()
+    })
+    .await;
+    let task = &t.registry.tasks("bg-212a")[0];
+    assert_eq!(task.why.as_deref(), Some(registry::STOPPED_RESTART));
+    assert!(t.registry.settling("bg-212a"), "its report is expected");
+    let parts = t.reply("bg-212a", rewritten()).await;
+    assert_eq!(error(&parts), None);
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    assert_eq!(t.fake.runs().len(), 2, "a new process");
+    within("the old one stopped", run.closed.wait()).await;
+    t.close().await;
+    check(&t.fake);
+}
+
+// Once the agent ended and Claude Code's own turn with its report did too,
+// a history change takes a new process as before #212.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_history_change_after_the_agents_end_goes_ahead() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            expect_interrupt(),
+            guarded_startup(),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-212e").await;
+    run.push_all(&part_replies(REC, "end")).await;
+    // Between the agent's end and the turn its report starts: still held.
+    until("the agent ended", || {
+        t.registry.agents("bg-212e").is_empty()
+    })
+    .await;
+    let parts = t.reply("bg-212e", rewritten()).await;
+    assert!(held(&parts), "the report's turn is expected: {parts:?}");
+    run.push_all(&part_replies(REC, "own-turn")).await;
+    until("Claude Code's own turn ended", || {
+        t.registry.own_turns("bg-212e") == 1
+    })
+    .await;
+    assert!(!t.registry.settling("bg-212e"));
+    let parts = t.reply("bg-212e", rewritten()).await;
+    assert_eq!(error(&parts), None);
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    assert_eq!(t.fake.runs().len(), 2);
+    t.close().await;
+    check(&t.fake);
+}
+
+// Only background agents and workflows hold a history change: a background
+// shell (a dev server, which may never end) doesn't, as for the idle timer
+// and `telchar run` (D109).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_background_shell_never_holds_a_history_change() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            expect_interrupt(),
+            guarded_startup(),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-212s").await;
+    run.push_all(&part_replies(REC, "end")).await;
+    run.push_all(&part_replies(REC, "own-turn")).await;
+    run.push(
+        &json!({"type": "system", "subtype": "task_started", "task_id": "sh1",
+        "description": "npm run dev", "task_type": "local_bash",
+        "tool_use_id": "toolu_sh1", "is_backgrounded": true}),
+    )
+    .await;
+    until("the shell is listed", || {
+        t.registry
+            .tasks("bg-212s")
+            .iter()
+            .any(|t| t.id == "sh1" && t.running)
+    })
+    .await;
+    until("settled", || !t.registry.settling("bg-212s")).await;
+    let parts = t.reply("bg-212s", rewritten()).await;
+    assert_eq!(error(&parts), None);
+    assert_eq!(t.fake.runs().len(), 2);
+    t.close().await;
+    check(&t.fake);
+}
+
+// New input after what Claude saw is never held: the agent's process
+// answers it, and the agent goes on (the regression guard on the hold).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_input_is_never_held_by_running_agents() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            turn_part(REC, "next"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-212n").await;
+    let parts = t.reply("bg-212n", followup()).await;
+    assert_eq!(error(&parts), None);
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    assert_eq!(t.fake.runs().len(), 1);
+    assert!(!run.closed.is_open());
+    assert_eq!(t.registry.agents("bg-212n").len(), 1);
+    t.close().await;
+    check(&t.fake);
+}
+
+// What a held history change says: the agents counted and named, a name
+// Claude Code's model wrote kept to one line; and what a change that
+// couldn't wait says it stopped.
+#[test]
+fn the_history_notices_count_and_stay_on_one_line() {
+    let mut table = agent::tasks::Table::default();
+    for (id, d) in [("a", "Review\nthe parser"), ("b", "Check the lexer")] {
+        table.apply(
+            &json!({"type": "system", "subtype": "task_started", "task_id": id,
+            "description": d, "task_type": "local_agent", "tool_use_id": format!("toolu_{id}"),
+            "is_backgrounded": true}),
+        );
+    }
+    let agents: Vec<_> = table.all().into_iter().filter(|t| t.holds()).collect();
+    let n = registry::history_wait_notice(&agents);
+    assert!(
+        n.starts_with(
+            "waiting for 2 background agents: \"Review the parser\", \"Check the lexer\". "
+        ),
+        "{n}"
+    );
+    assert!(!n.contains('\n'));
+    assert!(
+        registry::history_wait_notice(&agents[..1]).starts_with("waiting for 1 background agent: ")
+    );
+    assert_eq!(
+        registry::history_stopped_notice(1),
+        "stopped 1 background agent: the compaction after Claude Code rejected the prompt as too long needs a new Claude Code process to go on"
+    );
+    assert!(registry::history_stopped_notice(2).starts_with("stopped 2 background agents: "));
+    // A long name is cut to 60 characters, controls never pass.
+    let mut long = agents[0].clone();
+    long.description = format!("{}\x1b[2J", "x".repeat(200));
+    let n = registry::history_wait_notice(&[long]);
+    assert!(n.contains(&format!("\"{}…\"", "x".repeat(60))), "{n}");
+    assert!(!n.contains('\x1b'));
+}
+
+// #212: an agent started after the terminal's user agreed (before any
+// shown turn) isn't covered either: the next history change is held, and
+// the stop's notes stay on the agreed agent only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agreement_covers_only_the_agents_it_saw() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            exchange_part(REC, "stop"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-212p").await;
+    within("agreed", t.registry.allow_restart("bg-212p")).await;
+    run.push(
+        &json!({"type": "system", "subtype": "task_started", "task_id": "late",
+        "description": "Started later", "task_type": "local_agent",
+        "tool_use_id": "toolu_late", "is_backgrounded": true}),
+    )
+    .await;
+    until("the late agent runs", || {
+        t.registry.agents("bg-212p").iter().any(|a| a.id == "late")
+    })
+    .await;
+    let parts = t.reply("bg-212p", rewritten()).await;
+    assert!(held(&parts), "{parts:?}");
+    assert!(!run.closed.is_open());
+    let late = t
+        .registry
+        .tasks("bg-212p")
+        .into_iter()
+        .find(|t| t.id == "late")
+        .unwrap();
+    assert!(late.running && late.why.is_none(), "{late:?}");
+    t.close().await;
+    check(&t.fake);
+}
+
+// ---------------------------------------------------------------------------
 // Prompts Claude Code withdraws (#203)
 
 /// Claude Code withdrawing control request `id`.
