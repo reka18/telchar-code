@@ -185,3 +185,88 @@ fn closing_a_tab_asks_only_for_commands_or_agents() {
         }
     }
 }
+
+/// #219: leaving the session for another in the same tab (tabs off:
+/// `/new`, another session picked, `/fork`) asks in closing a tab's words,
+/// only while background commands or agents would stop.
+#[test]
+fn leaving_the_session_asks_as_closing_a_tab_does() {
+    assert_eq!(leave_session_question(0, 0), None, "nothing runs");
+    assert_eq!(
+        leave_session_question(0, 1).as_deref(),
+        Some("Leave this session? 1 background agent is running in it.")
+    );
+    assert_eq!(
+        leave_session_question(1, 0).as_deref(),
+        Some("Leave this session? 1 background command is running in it.")
+    );
+    assert_eq!(
+        leave_session_question(2, 3).as_deref(),
+        Some(
+            "Leave this session? 2 background commands and 3 background agents are running in it."
+        )
+    );
+    for c in 0..3 {
+        for a in 0..3 {
+            let q = leave_session_question(c, a);
+            assert_eq!(q.is_some(), c + a > 0, "{c} {a}");
+            // The same words as closing the tab, with no turn running.
+            let tab = close_tab_question(0, c, a);
+            assert_eq!(
+                q.as_deref()
+                    .map(|q| q.trim_start_matches("Leave this session? ")),
+                tab.as_deref()
+                    .map(|q| q.trim_start_matches("Close this tab? ")),
+            );
+        }
+    }
+}
+
+/// Each way of leaving goes ahead with its own answer; the other is Stay.
+#[test]
+fn each_way_of_leaving_names_its_answer() {
+    assert_eq!(
+        away_choice(&Away::New),
+        ("New", "Stop them and start a new session")
+    );
+    assert_eq!(
+        away_choice(&Away::Open("ses_2".into())),
+        ("Open", "Stop them and open it")
+    );
+    assert_eq!(
+        away_choice(&Away::Fork(String::new())),
+        ("Fork", "Stop them and fork")
+    );
+    for away in [
+        Away::New,
+        Away::Open("ses_2".into()),
+        Away::Fork("4".into()),
+    ] {
+        let (go, says) = away_choice(&away);
+        let q = leave_session_question(1, 1).unwrap();
+        let p = super::super::agents_host::yes_no("Leave session", q, go, says);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].header, "Leave session");
+        assert_eq!(p[0].options.len(), 2);
+        assert_eq!(p[0].options[0].label, go);
+        assert_eq!(p[0].options[1].label, "Stay");
+        assert!(!p[0].multiple);
+    }
+}
+
+/// An agreement to leave applies only to the session asked about, with no
+/// turn begun meanwhile (an agent that ended starts its report's turn):
+/// otherwise nothing stops and nothing changes.
+#[test]
+fn an_agreement_to_leave_applies_only_while_nothing_changed() {
+    use super::super::agents_host::still_applies;
+    assert!(still_applies("ses_1", "ses_1", false));
+    assert!(
+        !still_applies("ses_1", "ses_1", true),
+        "a report's turn began"
+    );
+    assert!(
+        !still_applies("ses_1", "ses_2", false),
+        "another session shown"
+    );
+}

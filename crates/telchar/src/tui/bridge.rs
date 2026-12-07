@@ -133,6 +133,12 @@ pub enum Ev {
     Restart(Box<super::agents_host::Restart>),
     /// Close the tab of `session`, confirmed (D109, Q3).
     CloseTab(String),
+    /// Leave session `from` for another in the same tab, confirmed (D109,
+    /// Q3, #219).
+    LeaveSession {
+        from: String,
+        away: super::leave::Away,
+    },
     /// A left-button press, drag or release (D95).
     Select {
         kind: super::select::Press,

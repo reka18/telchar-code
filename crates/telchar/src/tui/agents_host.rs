@@ -6,9 +6,11 @@
 //! - **Stopped one at a time:** the panel's ctrl+d asks, then stops the
 //!   agent with Claude Code's `stop_task`, noted in the transcript; the
 //!   turn goes on.
-//! - **Asked about before leaving (Q3):** quitting, `/upgrade` and closing
-//!   a tab say how many agents would stop (see `leave.rs` and
-//!   `tabs_host.rs`); going ahead stops each with the reason recorded.
+//! - **Asked about before leaving (Q3):** quitting, `/upgrade`, closing
+//!   a tab and, with tabs off, leaving the session for another in the same
+//!   tab (`/new`, another session picked, `/fork`, #219) say how many
+//!   agents would stop (see `leave.rs` and `tabs_host.rs`); going ahead
+//!   stops each with the reason recorded.
 //! - **Asked about before a restart (Q6):** a change that needs a new
 //!   Claude Code process (switching agent, opening the session in another
 //!   folder, and an undo, redo or `/compact`, which change the history

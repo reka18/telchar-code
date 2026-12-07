@@ -831,8 +831,9 @@ when you interrupt a later turn, switch with `/agent`, `/model`, `/variant`
 or **Tab**, and across `/undo` and `/redo`; the reloaded session reports
 them. They keep running in a tab that is not shown, which resumes by itself
 when one finishes; closing the tab stops them (it asks first), and so does quitting. With
-tabs off, leaving the session with `/new` or `/sessions` (for a different
-one) stops them. See [background commands](sessions.md#background-commands).
+tabs off, leaving the session with `/new`, `/sessions` (for a different
+one) or `/fork` stops them, after asking (`Leave this session? 1
+background command is running in it.`). See [background commands](sessions.md#background-commands).
 
 On Claude Code's own tools, a background agent's end wakes the session the
 same way ([D109](decisions/d109.md)): the turn Claude Code starts with its
@@ -872,9 +873,15 @@ clears a prompt with text and interrupts a running turn first, and
 **Leaving asks first** while background agents run: `/exit`, `/upgrade`
 and closing a tab say how many would stop (`Close this tab? 1 background
 agent is running in it.`, Close or Stay), and closing a tab asks about its
-background commands too. Going ahead stops each agent with Claude Code's
-own stop, noted "Stopped: Telchar closed the session" on its card and on
-the phone.
+background commands too. With tabs off, leaving the session for another
+in the same tab asks the same way, about its background agents and
+commands (#219): `/new`, picking a different session in `/sessions` or
+the session menu, and `/fork` (`Leave this session? 2 background agents
+are running in it.`, with New, Open or Fork, or Stay; Stay keeps the
+session, and no fork is made). Going ahead stops each agent with Claude
+Code's own stop, noted "Stopped: Telchar closed the session" on its card
+and on the phone. With tabs on, these open a tab of their own and the
+session goes on.
 
 **A change that restarts Claude Code** asks first while agents run in the
 session: switching to an agent with another prompt (`/agent`, **Tab**), or

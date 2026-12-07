@@ -844,11 +844,12 @@ async fn an_interrupt_does_not_resume_for_commands_already_finished() {
     m.assert_done();
 }
 
-// With tabs off, `/new` ends the current session: its background
-// commands are stopped (the UI shows and wakes one session only) and never
-// reported.
+// With tabs off, `/new` ends the current session: while its background
+// commands run it asks first, as closing a tab does (D109, Q3, #219); going
+// ahead stops them (the UI shows and wakes one session only) and they are
+// never reported.
 #[tokio::test(flavor = "multi_thread")]
-async fn without_tabs_a_new_session_stops_the_old_ones_background_commands() {
+async fn without_tabs_a_new_session_asks_then_stops_the_old_ones_background_commands() {
     let e = Env::new();
     let m = Model::start(
         Script::new()
@@ -858,7 +859,7 @@ async fn without_tabs_a_new_session_stops_the_old_ones_background_commands() {
                 M::tools().and(M::prompt("build it")).and(M::step(0)),
                 Reply::call(
                     "shell",
-                    json!({"command": "sleep 2; touch ended", "description": "build", "background": true}),
+                    json!({"command": "sleep 5; touch ended", "description": "build", "background": true}),
                 ),
             )
             .then(
@@ -874,8 +875,144 @@ async fn without_tabs_a_new_session_stops_the_old_ones_background_commands() {
     };
     ui.wait_for("tab → Plan").await;
     ui.send(b"/new\r").await;
+    ui.wait_on_screen("Leave this session? 1 background command is running in it.")
+        .await;
+    // New (the first choice): the session is left, its command stopped.
+    ui.send(b"\r").await;
     ui.wait_for("new session").await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    ui.quit().await;
+    assert!(!e.project.join("ended").exists(), "the command ran on");
+    assert!(m.unmatched().is_empty(), "{:#?}", m.unmatched());
+    m.assert_done();
+}
+
+// #219: with tabs off, every way of leaving the session for another in
+// the same tab (`/new`, another session picked, `/fork`) asks while its
+// background commands run, and Stay keeps the session and its command (a
+// fork isn't even made). With nothing running, leaving asks nothing; going
+// ahead with another session opens it.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_tabs_every_way_of_leaving_a_session_asks_and_stay_keeps_it() {
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("Work")
+            .always(
+                "hello",
+                M::tools().and(M::prompt("say hello")),
+                Reply::text("Hello there."),
+            )
+            .then(
+                "start",
+                M::tools().and(M::prompt("build it")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "sleep 30", "description": "server", "background": true}),
+                ),
+            )
+            .then(
+                "answer",
+                M::tools().and(M::prompt("build it")).and(M::step(1)),
+                Reply::text("The server is running."),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({"tui": {"tabs": {"mode": "off"}}}));
+    let Some(mut ui) = Ui::start(&e, "--auto --prompt 'say hello'") else {
+        return;
+    };
+    ui.wait_for("Hello there.").await;
+    ui.wait_for("tab → Plan").await;
+    // Nothing runs: `/new` leaves at once, as before.
+    ui.send(b"/new\r").await;
+    ui.wait_for("new session").await;
+    assert!(!ui.term.screen().contents().contains("Leave this session?"));
+    ui.send(b"build it\r").await;
+    ui.wait_for("The server is running.").await;
+    ui.wait_idle().await;
+    let question = "Leave this session? 1 background command is running in it.";
+    // Stay (the second choice).
+    async fn stay(ui: &mut Ui) {
+        ui.send(b"\x1b[B\r").await;
+        ui.wait_gone("Leave this session?").await;
+    }
+    // `/new`.
+    ui.send(b"/new\r").await;
+    ui.wait_on_screen(question).await;
+    stay(&mut ui).await;
+    // Another session picked (the list is newest first: this one, then
+    // the hello one).
+    ui.send(b"/sessions\r").await;
+    ui.wait_on_screen("Sessions").await;
+    ui.send(b"\x1b[B\r").await;
+    ui.wait_on_screen(question).await;
+    stay(&mut ui).await;
+    // `/fork`, the whole session.
+    ui.send(b"/fork\r").await;
+    ui.wait_on_screen("the whole session").await;
+    ui.send(b"\r").await;
+    ui.wait_on_screen(question).await;
+    stay(&mut ui).await;
+    // Still this session, its command still running.
+    let shown = ui.term.screen().contents();
+    assert!(
+        shown.contains("The server is running.") && !shown.contains("Hello there."),
+        "{shown}"
+    );
+    // Going ahead this time: the hello session opens.
+    ui.send(b"/sessions\r").await;
+    ui.wait_on_screen("Sessions").await;
+    ui.send(b"\x1b[B\r").await;
+    ui.wait_on_screen(question).await;
+    ui.send(b"\r").await;
+    ui.wait_on_screen("Hello there.").await;
+    ui.quit_reading().await;
+    assert!(
+        !ui.screen.contains("forked the session"),
+        "Stay made a fork"
+    );
+    assert!(m.unmatched().is_empty(), "{:#?}", m.unmatched());
+    m.assert_done();
+}
+
+// #219: with tabs off, `/fork` going ahead while a background command
+// runs forks, opens the fork and stops the command.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_tabs_a_fork_asks_then_stops_the_old_ones_background_commands() {
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("Build")
+            .then(
+                "start",
+                M::tools().and(M::prompt("build it")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "sleep 5; touch ended", "description": "build", "background": true}),
+                ),
+            )
+            .then(
+                "answer",
+                M::tools().and(M::prompt("build it")).and(M::step(1)),
+                Reply::text("The build is running."),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({"tui": {"tabs": {"mode": "off"}}}));
+    let Some(mut ui) = Ui::start(&e, "--auto --prompt 'build it'") else {
+        return;
+    };
+    ui.wait_for("tab → Plan").await;
+    ui.send(b"/fork\r").await;
+    ui.wait_on_screen("the whole session").await;
+    ui.send(b"\r").await;
+    ui.wait_on_screen("Leave this session? 1 background command is running in it.")
+        .await;
+    // Fork (the first choice).
+    ui.send(b"\r").await;
+    ui.wait_for("forked the session").await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
     ui.quit().await;
     assert!(!e.project.join("ended").exists(), "the command ran on");
     assert!(m.unmatched().is_empty(), "{:#?}", m.unmatched());
