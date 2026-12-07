@@ -10,7 +10,6 @@
 
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 struct Call {
@@ -61,7 +60,7 @@ fn setup() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     std::fs::create_dir_all(&bin).unwrap();
     let log = base.join("calls");
     let fake = bin.join("hg");
-    std::fs::write(
+    telchar_test_support::write_executable(
         &fake,
         format!(
             r#"#!/bin/sh
@@ -79,9 +78,7 @@ exit 0
 "#,
             log = log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let root = base.join("proj");
     std::fs::create_dir_all(root.join(".hg")).unwrap();
     let path = format!("{}:/usr/bin:/bin", bin.display());

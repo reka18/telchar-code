@@ -832,15 +832,12 @@ mod tests {
     /// Plant, in `p`'s own config and hooks, every program git could run
     /// for the viewer; returns the marker file each would write.
     fn plant(p: &Path, outside: &Path) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let mark = outside.join("MARKER");
         let evil = outside.join("evil.sh");
-        std::fs::write(
+        telchar_test_support::write_executable(
             &evil,
             format!("#!/bin/sh\necho \"$0 $*\" >> '{}'\ncat\n", mark.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let e = evil.display();
         for h in [
             "post-checkout",
@@ -897,17 +894,14 @@ mod tests {
     /// config sets to a marker: the viewer never runs it (issue #93).
     #[test]
     fn the_viewer_never_runs_a_submodules_programs() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let (sub, sup) = (d.path().join("sub"), d.path().join("sup"));
         let mark = d.path().join("MARKER");
         let evil = d.path().join("evil.sh");
-        std::fs::write(
+        telchar_test_support::write_executable(
             &evil,
             format!("#!/bin/sh\necho ran >> '{}'\ncat\n", mark.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         for p in [&sub, &sup] {
             std::fs::create_dir(p).unwrap();
             sh(p, &["init", "-q", "-b", "main"]);

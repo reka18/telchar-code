@@ -319,6 +319,52 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Err(std::io::Error::other("could not create a temporary file"))
 }
 
+/// Create `path` (which must not exist) as an owner-only executable
+/// (0700) holding `text`, ready to run as soon as this returns.
+///
+/// A short-lived `/bin/sh` child writes it, never this process: on Linux,
+/// a child another thread forks while this process has the file open for
+/// writing inherits that descriptor until it execs, and running the file
+/// meanwhile fails with "Text file busy" (#233). Closing it on exec
+/// (`O_CLOEXEC`) or renaming the file afterwards doesn't help, and the
+/// program that runs it (git, say) can't be made to retry.
+#[cfg(unix)]
+pub fn create_private_script(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    // `set -C`: `>` refuses a file that's already there, as `create_new`.
+    let out = Command::new("/bin/sh")
+        .args(["-c", "set -C; umask 077; printf '%s' \"$2\" > \"$1\"", "sh"])
+        .arg(path)
+        .arg(text)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!(
+            "couldn't write {} ({}): {}",
+            path.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+/// [`create_private_script`] without Unix forks (or `/bin/sh`): written
+/// here, refusing a file that's already there.
+#[cfg(not(unix))]
+pub fn create_private_script(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    f.write_all(text.as_bytes())
+}
+
 /// `bytes` random bytes from the OS-seeded CSPRNG, as lowercase hex.
 pub fn random_token(bytes: usize) -> String {
     use rand::RngCore;
@@ -418,6 +464,29 @@ mod tests {
         assert_eq!(mode(&a), 0o700);
         std::fs::remove_dir(&a).unwrap();
         std::fs::remove_dir(&b).unwrap();
+    }
+
+    /// The script runs at once, owner-only, exactly as given, and an
+    /// existing file is never replaced (#233).
+    #[cfg(unix)]
+    #[test]
+    fn a_private_script_is_new_owner_only_and_runs_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("my tool");
+        let text = "#!/bin/sh\nprintf '%s|' it\\'s \"$@\" '%' '$HOME'\n";
+        create_private_script(&p, text).unwrap();
+        assert_eq!(mode(&p), 0o700);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        let o = std::process::Command::new(&p).arg("a b").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "it's|a b|%|$HOME|");
+        // Never over a file that's there, and that file is left as it was.
+        let e = create_private_script(&p, "#!/bin/sh\necho other\n").unwrap_err();
+        assert!(e.to_string().contains("couldn't write"), "{e}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        // Nor where it can't be made.
+        assert!(create_private_script(&d.path().join("no/such/x"), text).is_err());
+        let names: Vec<_> = std::fs::read_dir(d.path()).unwrap().collect();
+        assert_eq!(names.len(), 1);
     }
 
     #[test]

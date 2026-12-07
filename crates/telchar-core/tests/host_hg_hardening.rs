@@ -111,9 +111,10 @@ fn no_planted_mercurial_config_runs() {
     std::fs::write(base.join("evil_ext.py"), &evil_ext).unwrap();
     std::fs::write(root.join(".hg/evil_rel.py"), &evil_ext).unwrap();
     let evil_sh = base.join("evil.sh");
-    std::fs::write(&evil_sh, format!("#!/bin/sh\necho program >> '{m}'\ncat\n")).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&evil_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    telchar_test_support::write_executable(
+        &evil_sh,
+        format!("#!/bin/sh\necho program >> '{m}'\ncat\n"),
+    );
     let e = evil_sh.display();
     std::fs::write(
         base.join("included.rc"),

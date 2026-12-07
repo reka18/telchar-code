@@ -35,12 +35,7 @@ fn t() -> T {
     let tmux_dir = root.join("bin");
     std::fs::create_dir_all(&tmux_dir).unwrap();
     let program = tmux_dir.join("tmux");
-    std::fs::write(&program, FAKE_TMUX).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    telchar_test_support::write_executable(&program, FAKE_TMUX);
     let tmux = host::Tmux::in_dir(program, &root.join("h")).unwrap();
     let host = Host {
         tmux,

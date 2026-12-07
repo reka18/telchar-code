@@ -4,6 +4,7 @@ members = [
     "crates/telchar-ai",
     "crates/telchar-core",
     "crates/telchar",
+    "crates/telchar-test-support",
     "examples/plugin-example",
 ]
 

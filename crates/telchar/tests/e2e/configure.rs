@@ -22,9 +22,7 @@ async fn configure_installs_the_host_adds_a_folder_and_uninstalls() {
     // A stand-in for Telchar's tmux: the install only checks it's there
     // and Telchar's own; nothing here runs a session.
     let tmux = short.path().join("tmux");
-    std::fs::write(&tmux, "#!/bin/sh\nexit 0\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+    telchar_test_support::write_executable(&tmux, "#!/bin/sh\nexit 0\n");
     let log = short.path().join("service.log");
     std::fs::create_dir_all(e.home.join("code/app")).unwrap();
     let vars = [

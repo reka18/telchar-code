@@ -96,7 +96,7 @@ pub(crate) fn fake_tailbus(e: &Env, py: &str) -> Bus {
         e.root.join("inbox.json"),
         e.root.join("tailbus"),
     );
-    std::fs::write(
+    telchar_test_support::write_executable(
         &bin,
         format!(
             "#!/bin/sh\nFAKE_TAILBUS_LOG='{}' FAKE_TAILBUS_INBOX='{}' FAKE_TAILBUS_LATER='{}' exec {py} {fixture} \"$@\"\n",
@@ -104,10 +104,7 @@ pub(crate) fn fake_tailbus(e: &Env, py: &str) -> Bus {
             inbox.display(),
             e.root.join("later.json").display()
         ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     Bus { log, inbox, bin }
 }
 

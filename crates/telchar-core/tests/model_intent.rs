@@ -46,12 +46,7 @@ fn signed_in(guard: MutexGuard<'static, ()>) -> (MutexGuard<'static, ()>, PathBu
                 std::env::remove_var(v);
             }
             let stub = base.join("claude-stub");
-            std::fs::write(&stub, "#!/bin/sh\nexit 1\n").unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            telchar_test_support::write_executable(&stub, "#!/bin/sh\nexit 1\n");
             std::env::set_var(telchar_ai::claude_agent::PATH_VAR, &stub);
             let storage = telchar_core::providers::claude_agent::storage();
             std::fs::create_dir_all(&storage).unwrap();

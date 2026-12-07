@@ -107,13 +107,10 @@ fn sessions_start_list_and_stop_on_the_private_socket_only() {
     std::fs::create_dir_all(&work).unwrap();
     // A stand-in UI: records where it ran and what it was told, then waits.
     let ui = d.path().join("ui.sh");
-    std::fs::write(
+    telchar_test_support::write_executable(
         &ui,
         "#!/bin/sh\necho \"$PWD $TELCHAR_BACKGROUND $*\" > \"$(dirname \"$0\")/ran\"\nexec sleep 30\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     t.start("ses_a1", &work, &ui, &ui_args("ses_a1")).unwrap();
     let ran = d.path().join("ran");
     wait("the UI ran", || ran.exists());
@@ -153,9 +150,7 @@ fn the_host_keeps_its_list_in_step_and_reopens_after_a_restart() {
     let d = tempfile::tempdir_in("/tmp").unwrap();
     let t = Tmux::in_dir(program, &d.path().join("host")).unwrap();
     let ui = d.path().join("ui.sh");
-    std::fs::write(&ui, "#!/bin/sh\nexec sleep 60\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o755)).unwrap();
+    telchar_test_support::write_executable(&ui, "#!/bin/sh\nexec sleep 60\n");
     let work = d.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let h = Host {

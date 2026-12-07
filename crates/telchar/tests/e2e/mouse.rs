@@ -52,17 +52,14 @@ fn waiting_editor(e: &Env, text: &str) -> (String, std::path::PathBuf, std::path
     let started = e.root.join("editor-started");
     let release = e.root.join("editor-release");
     let script = e.root.join("editor.sh");
-    std::fs::write(
+    telchar_test_support::write_executable(
         &script,
         format!(
             "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\nprintf '{text}' > \"$1\"\n",
             started.display(),
             release.display()
         ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     (script.display().to_string(), started, release)
 }
 

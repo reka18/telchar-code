@@ -50,9 +50,7 @@ async fn attach_says_when_nothing_runs_and_lists_what_does() {
     // Start one on the host's socket, as the host does.
     let t = telchar::core::host::Tmux::in_dir(tmux.clone(), &hostdir).unwrap();
     let ui = short.path().join("ui.sh");
-    std::fs::write(&ui, "#!/bin/sh\nexec sleep 60\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&ui, std::fs::Permissions::from_mode(0o755)).unwrap();
+    telchar_test_support::write_executable(&ui, "#!/bin/sh\nexec sleep 60\n");
     t.start("ses_test1", &e.project, &ui, &[]).unwrap();
     // No terminal: the list, and no prompt.
     let out = run(&["attach"]);
@@ -122,9 +120,7 @@ async fn the_host_answers_the_gateway_on_its_socket() {
     let bin = short.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let tmux = bin.join("tmux");
-    std::fs::write(&tmux, FAKE_TMUX).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+    telchar_test_support::write_executable(&tmux, FAKE_TMUX);
     let hostdir = short.path().join("h");
     std::fs::create_dir_all(e.home.join("code/app")).unwrap();
     let vars = host_env(&e, &tmux, &hostdir);

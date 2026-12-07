@@ -182,12 +182,7 @@ impl World {
         let bin = self.path("bin");
         fs::create_dir_all(&bin).unwrap();
         let file = bin.join(name);
-        fs::write(&file, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        telchar_test_support::write_executable(&file, body);
     }
 
     /// Four tarballs on the draft, and a SHA256SUMS that matches them.
@@ -1575,8 +1570,7 @@ fn release_sh_install_check_verifies_a_throwaway_signature() {
         fs::create_dir_all(dist.join(name)).unwrap();
         fs::copy(repo_root().join("install.sh"), repo.join("install.sh")).unwrap();
         let bin = dist.join(name).join("telchar");
-        fs::write(&bin, "#!/bin/sh\necho 'telchar 2.0.0'\n").unwrap();
-        fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        telchar_test_support::write_executable(&bin, "#!/bin/sh\necho 'telchar 2.0.0'\n");
         let tarball = format!("{name}.tar.gz");
         let ok = Command::new("/usr/bin/tar")
             .args(["-czf", &tarball, name])
@@ -1995,9 +1989,7 @@ done
         git(&w.repo(), &["tag", TAG]);
         let apt = w.path("apt/scripts");
         fs::create_dir_all(&apt).unwrap();
-        fs::write(apt.join("publish.sh"), PUBLISH).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(apt.join("publish.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        telchar_test_support::write_executable(apt.join("publish.sh"), PUBLISH);
         Some(w)
     }
 
@@ -2428,7 +2420,6 @@ exec "$STUB_REAL_GIT" "$@"
             return None;
         }
         let w = World::new("ship-release.sh");
-        use std::os::unix::fs::PermissionsExt;
         for (name, body) in [
             (
                 "update-homebrew.sh",
@@ -2440,8 +2431,7 @@ exec "$STUB_REAL_GIT" "$@"
             ),
         ] {
             let f = w.repo().join("scripts").join(name);
-            fs::write(&f, body).unwrap();
-            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+            telchar_test_support::write_executable(&f, body);
         }
         for args in [
             &["init", "-q"][..],
@@ -2481,8 +2471,7 @@ exec "$STUB_REAL_GIT" "$@"
             ("rm", "#!/bin/sh\nexec /bin/rm \"$@\"\n".to_string()),
         ] {
             let f = only.join(name);
-            fs::write(&f, body).unwrap();
-            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+            telchar_test_support::write_executable(&f, body);
         }
         Some((w, only, git))
     }

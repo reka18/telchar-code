@@ -89,6 +89,7 @@ assets = [
 [dev-dependencies]
 vt100 = "0.15"
 tempfile.workspace = true
+telchar-test-support = { path = "../telchar-test-support" }
 rusqlite.workspace = true
 # Test-only minisign signer (ring Ed25519 over a BLAKE2b-512 prehash).
 ring.workspace = true
