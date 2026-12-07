@@ -1241,15 +1241,22 @@ pub fn always_summary(req: &Request) -> String {
 /// prompt Claude Code asks (`claude`, D108), each rule with where it
 /// applies (`always, in every folder: allow mcp__s__t`); when the person
 /// can only answer "for this session" (`peer`: another session's turn, a
-/// bus ask), the rules for this session only.
+/// bus ask), the rules for this session only; for Telchar's own prompt,
+/// what "for this session" allows until the session closes (#236).
 pub fn summary(req: &Request, claude: bool, peer: bool) -> String {
     let saves = always_saves(req);
-    if claude && peer {
-        let lines = telchar_ai::claude_agent::relay::for_session(&saves);
-        return if lines.is_empty() {
-            "for this session: saves nothing (same as once)".into()
+    if peer {
+        if saves.is_empty() {
+            return "for this session: saves nothing (same as once)".into();
+        }
+        return if claude {
+            telchar_ai::claude_agent::relay::for_session(&saves).join("; ")
         } else {
-            lines.join("; ")
+            format!(
+                "for this session saves {}: {}",
+                req.action,
+                saves.join(", ")
+            )
         };
     }
     if saves.is_empty() {

@@ -333,7 +333,10 @@ pub enum Modal {
         feedback: String,
         /// The edit being asked about, when known.
         diff: Option<Diff>,
-        /// The subagent asking, when one is: `explore subagent · Find the adder`.
+        /// Who asks, as the dialog words it, when it names anyone: the
+        /// session that started the turn and the subagent asking, such as
+        /// `requested by worker · asked by the explore subagent · Find the
+        /// adder` (#236).
         from: Option<String>,
         /// The session whose bus request started this turn, when another
         /// session's did: the dialog says so and offers "allow for this
@@ -1104,7 +1107,7 @@ impl App {
             } else {
                 format!("{} subagent", c.agent)
             };
-            format!("{agent} · {}", c.title)
+            format!("asked by the {agent} · {}", c.title)
         });
         // The asking tool is the latest one still running.
         let diff = if req.action != "edit" {
