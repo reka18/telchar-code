@@ -423,18 +423,19 @@ fn permission_lines(
     };
     // A Claude Code prompt's rules are never shed (D108); other prompts
     // show their action and what "always" saves on one row, shed first.
-    // In a turn another session started "always" isn't offered (D24), so
-    // the row says nothing of what it would save (#236).
+    // In a turn another session started "always" isn't offered (D24): the
+    // row says what "for this session" allows instead, and nothing when
+    // only once or no is offered (#236).
     let must = hints.len() + fb.len() + rules.len();
     let action_rows: Vec<String> = if asked.relayed {
         vec![]
-    } else if asked.peer {
+    } else if asked.peer && req.save.is_empty() {
         vec![cut(
             &display_safe(&format!("action: {}", req.action)),
             width,
         )]
     } else {
-        let summary = telchar_core::permission::summary(req, false, false);
+        let summary = telchar_core::permission::summary(req, false, asked.peer);
         vec![cut(
             &display_safe(&format!("action: {} · {summary}", req.action)),
             width,
@@ -3860,9 +3861,10 @@ mod tests {
                                 "{case}\n{s}"
                             );
                         } else {
+                            // What "for this session" allows is shown.
                             assert!(
-                                body.iter()
-                                    .any(|r| r.trim_matches(['│', ' ']) == "action: shell"),
+                                body.iter().any(|r| r.trim_matches(['│', ' '])
+                                    == "action: shell · for this session saves shell: make test"),
                                 "{case}\n{s}"
                             );
                         }
@@ -3880,6 +3882,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #236: in a turn another session started, Telchar's own prompt says
+    /// what "for this session" allows; "saves nothing" when it would allow
+    /// no more than once yet is offered; only the action when nothing but
+    /// once or no is offered. Never "always".
+    #[test]
+    fn a_bus_started_prompt_says_what_for_this_session_allows() {
+        use crate::tui::bridge::Ev;
+        let ask = |action: &str, save: &[&str]| {
+            let mut a = App::new();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::mem::forget(rx);
+            a.on_event(Ev::PermissionBy(
+                telchar_core::permission::Request {
+                    action: action.into(),
+                    resources: vec!["https://*.example.com/x".into()],
+                    save: save.iter().map(|s| s.to_string()).collect(),
+                    title: "Fetch it".into(),
+                    access: None,
+                },
+                "worker".into(),
+                tx,
+            ));
+            let rows = screen(&a, 140, 24);
+            let row = |want: &str| rows.iter().any(|r| r.trim_matches(['│', ' ']) == want);
+            (
+                rows.join("\n"),
+                row("action: webfetch"),
+                row("action: webfetch · for this session: saves nothing (same as once)"),
+                row("action: webfetch · for this session saves webfetch: https://a.example.com"),
+            )
+        };
+        // A rule to save: listed.
+        let (s, plain, nothing, listed) = ask("webfetch", &["https://a.example.com"]);
+        assert!(listed && !plain && !nothing, "{s}");
+        assert!(s.contains("allow for this session"), "{s}");
+        assert!(!s.contains("always"), "{s}");
+        // Only a pattern "for this session" never saves: offered, saves nothing.
+        let (s, plain, nothing, listed) = ask("webfetch", &["https://*.example.com"]);
+        assert!(nothing && !plain && !listed, "{s}");
+        assert!(s.contains("allow for this session"), "{s}");
+        assert!(!s.contains("always"), "{s}");
+        // Nothing to save: only once or no, and the action alone.
+        let (s, plain, nothing, listed) = ask("webfetch", &[]);
+        assert!(plain && !nothing && !listed, "{s}");
+        assert!(!s.contains("for this session"), "{s}");
+        assert!(!s.contains("always"), "{s}");
+        assert!(s.contains("allow once"), "{s}");
     }
 
     /// #236: when the window is too small to show what Claude Code's
