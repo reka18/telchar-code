@@ -699,6 +699,16 @@ impl Asker for DeclineWatch {
         reply
     }
 
+    /// Passed on, so a prompt in a turn another session started says who
+    /// asked (#222).
+    fn ask_for(&self, req: &crate::permission::Request, by: &str) -> crate::permission::Reply {
+        let reply = self.inner.ask_for(req, by);
+        if matches!(reply, crate::permission::Reply::Reject(None)) {
+            self.declined.store(true, Ordering::SeqCst);
+        }
+        reply
+    }
+
     /// Passed on, so a prompt Claude Code withdraws closes (#203); one
     /// closed that way was declined by nobody.
     fn ask_racing(
@@ -7031,6 +7041,94 @@ mod tests {
         assert!(s.gate.allows("external_directory", &output("ses_hosted")));
         assert!(!s.gate.allows("external_directory", &output(&generated)));
         assert!(!s.gate.allows("external_directory", &output("ses_other")));
+    }
+
+    /// Who each permission prompt was asked for, answered with its reply.
+    struct AskedFor(
+        std::sync::Mutex<Vec<Option<String>>>,
+        crate::permission::Reply,
+    );
+    impl Asker for AskedFor {
+        fn ask(&self, _: &crate::permission::Request) -> crate::permission::Reply {
+            self.0.lock().unwrap().push(None);
+            self.1.clone()
+        }
+        fn ask_for(&self, _: &crate::permission::Request, by: &str) -> crate::permission::Reply {
+            self.0.lock().unwrap().push(Some(by.to_string()));
+            self.1.clone()
+        }
+    }
+
+    /// #222: in a turn another session started, the session's asker (its
+    /// decline watch) passes on who asked, as made and after `set_asker`,
+    /// and a plain decline still ends the turn; one with feedback doesn't.
+    #[test]
+    fn the_decline_watch_passes_on_who_asked() {
+        use crate::permission::{Reply, Request};
+        let dir = tempfile::tempdir().unwrap();
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "model": "fake/m", "snapshots": false,
+            "permissions": [{"action": "shell", "resource": "*", "effect": "ask"}],
+            "providers": {"fake": {"protocol": "openai-chat",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "x"}}}
+        }))
+        .unwrap();
+        let loaded = Loaded {
+            config,
+            files: vec![],
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let first = Arc::new(AskedFor(Default::default(), Reply::Reject(None)));
+        let mut s = Session::new(
+            &loaded,
+            dir.path().to_path_buf(),
+            Options {
+                agent: None,
+                model: None,
+                resume: None,
+                title: Some("t".into()),
+                parent: None,
+                id: None,
+                questioner: None,
+                mcp: None,
+            },
+            first.clone(),
+            None,
+        )
+        .unwrap();
+        let shell = |cmd: &str| Request {
+            action: "shell".into(),
+            resources: vec![cmd.into()],
+            save: vec![cmd.into()],
+            title: cmd.into(),
+            access: None,
+        };
+        s.gate.set_origin(Some("worker".into()));
+        assert!(s.gate.assert(&shell("make test")).is_err());
+        assert_eq!(*first.0.lock().unwrap(), vec![Some("worker".to_string())]);
+        assert!(
+            s.turn.declined.swap(false, Ordering::SeqCst),
+            "a plain decline ends the turn"
+        );
+        // The asker set later passes it on too; a decline with feedback
+        // goes to the model and doesn't end the turn.
+        let later = Arc::new(AskedFor(
+            Default::default(),
+            Reply::Reject(Some("not now".into())),
+        ));
+        s.set_asker(later.clone());
+        assert!(s.gate.assert(&shell("make lint")).is_err());
+        assert_eq!(*later.0.lock().unwrap(), vec![Some("worker".to_string())]);
+        assert!(!s.turn.declined.load(Ordering::SeqCst));
+        // The session's own turn names nobody.
+        s.gate.set_origin(None);
+        assert!(s.gate.assert(&shell("make docs")).is_err());
+        assert_eq!(later.0.lock().unwrap().last().unwrap(), &None);
+        assert!(
+            first.0.lock().unwrap().len() == 1,
+            "the old asker isn't asked"
+        );
     }
 
     #[test]
