@@ -1237,7 +1237,9 @@ fn settled_notice(by: &telchar_core::race::Answerer) -> String {
 
 /// Close the prompt on `tty`: end the line it was typed on and say why.
 fn close_prompt(tty: &mut std::fs::File, by: &telchar_core::race::Answerer) {
-    let _ = write!(tty, "\n\x1b[2m{}\x1b[0m\n", settled_notice(by));
+    // One write, so an echo of keys typed meanwhile can't land inside it.
+    let notice = format!("\n\x1b[2m{}\x1b[0m\n", settled_notice(by));
+    let _ = tty.write_all(notice.as_bytes());
     let _ = tty.flush();
 }
 

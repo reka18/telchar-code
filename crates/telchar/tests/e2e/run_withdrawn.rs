@@ -217,6 +217,15 @@ fn not_sent(ui: &Ui) -> Option<String> {
     Some(shown[at + NOT_SENT.len()..].trim().to_string())
 }
 
+/// Wait until the withdrawal notice is drawn to its end, its line ended
+/// (the reset and the newline come in the same write), so keys typed next
+/// echo after it, never inside it (#242).
+async fn notice_drawn(ui: &mut Ui) {
+    let end = format!("{WITHDREW}\x1b[0m");
+    ui.wait_until("the withdrawal notice was drawn", |s| s.contains(&end))
+        .await;
+}
+
 /// The run in a terminal, with the fake.
 fn start(e: &Env, fake: &Fake) -> Option<Ui> {
     Ui::start_with(e, RUN, &fake.vars())
@@ -349,10 +358,15 @@ async fn an_answer_and_a_withdrawal_answer_at_most_once_in_either_order() {
             fake.go("go");
         } else {
             fake.go("go");
-            ui.wait_for(WITHDREW).await;
+            notice_drawn(&mut ui).await;
             ui.send(b"y\n").await;
-            // Echoed: in the terminal's input before the next prompt shows.
-            ui.wait_for("nothing was answered. y").await;
+            // In the terminal's input before the next prompt shows: its
+            // echo, wherever it lands after the notice (#242).
+            ui.wait_until("the y was echoed after the notice", |s| {
+                s.rfind(WITHDREW)
+                    .is_some_and(|i| s[i + WITHDREW.len()..].contains('y'))
+            })
+            .await;
         }
         fake.go("go2");
         ui.wait_for("touch r2").await;
@@ -391,10 +405,18 @@ async fn keys_typed_before_a_prompt_shows_are_held_not_sent() {
     let Some(mut ui) = start(&e, &fake) else {
         return;
     };
-    ui.wait_for("claude-agent/haiku").await;
+    // The start line drawn to its end, so nothing more is written while
+    // the model works (#242).
+    ui.wait_until("the start line was drawn", |s| {
+        s.find("claude-agent/haiku")
+            .is_some_and(|i| s[i..].contains("\x1b[0m"))
+    })
+    .await;
     // A whole line and the start of another.
     ui.send(b"y\nalso fix").await;
-    ui.wait_for("also fix").await;
+    // In the terminal's input: echoed, wherever the echo lands.
+    ui.wait_until("the keys were echoed", |s| s.contains("also fix"))
+        .await;
     fake.go("typed");
     ui.wait_for("touch h1").await;
     ui.wait_for("[y/a/v/N] >").await;
