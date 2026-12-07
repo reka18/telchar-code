@@ -987,10 +987,12 @@ fn permission_answer(line: &str) -> Option<Reply> {
 
 /// How often a prompt another place may close (Claude Code withdrawing
 /// it, #223) checks whether it was.
+#[cfg(unix)]
 const TERMINAL_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Whether `fd` has input within `timeout`. `select`, not `poll`: macOS's
 /// `poll` doesn't work on terminal devices.
+#[cfg(unix)]
 pub(crate) fn wait_readable(
     fd: std::os::fd::RawFd,
     timeout: std::time::Duration,
@@ -1028,13 +1030,134 @@ pub(crate) fn wait_readable(
     }
 }
 
+/// Text typed on the terminal that no prompt took as its answer: typed
+/// before a prompt showed (while the model worked), or into a prompt that
+/// was withdrawn. It's held like Claude Code's queued input, never sent;
+/// `telchar run` has no next turn, so it says so once the turn ends
+/// ([`held_note`]).
+static HELD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Hold `typed`, unless it's only whitespace.
+fn hold_typed(typed: &[u8]) {
+    let text = String::from_utf8_lossy(typed);
+    if !text.trim().is_empty() {
+        HELD.lock().unwrap().push(text.into_owned());
+    }
+}
+
+/// How much of the held text the note quotes.
+const HELD_NOTE_CHARS: usize = 200;
+
+/// The note for held text: on one line, escaped, at most
+/// [`HELD_NOTE_CHARS`] characters of it. `None` with nothing held.
+fn held_text_note(held: &[String]) -> Option<String> {
+    let joined = held
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if joined.is_empty() {
+        return None;
+    }
+    let one_line = crate::tui::display_safe(&joined).replace('\n', " ⏎ ");
+    let n = one_line.chars().count();
+    let quoted = if n > HELD_NOTE_CHARS {
+        format!(
+            "{}…",
+            one_line.chars().take(HELD_NOTE_CHARS).collect::<String>()
+        )
+    } else {
+        one_line
+    };
+    Some(format!(
+        "Not sent, typed while Telchar worked: \"{quoted}\""
+    ))
+}
+
+/// After the turn: say what was typed and held, if anything (on the
+/// terminal, where it was typed).
+fn held_note() {
+    let held = std::mem::take(&mut *HELD.lock().unwrap());
+    let Some(note) = held_text_note(&held) else {
+        return;
+    };
+    match std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        Ok(mut tty) => {
+            let _ = writeln!(tty, "\x1b[2m{note}\x1b[0m");
+            let _ = tty.flush();
+        }
+        Err(_) => eprintln!("{note}"),
+    }
+}
+
+/// Whether this process is in the terminal's foreground: a background job
+/// (`&`) changing the terminal would be stopped (`SIGTTOU`).
+#[cfg(unix)]
+fn foreground(fd: std::os::fd::RawFd) -> bool {
+    // SAFETY: tcgetpgrp and getpgrp take no pointers.
+    unsafe { libc::tcgetpgrp(fd) == libc::getpgrp() }
+}
+
+/// Take what was typed on `tty` and not read yet, the line still being
+/// typed included, out of the terminal's input: it answers no prompt and
+/// never reaches the shell. Nothing in the background (see
+/// [`foreground`]).
+#[cfg(unix)]
+fn take_typed(tty: &std::fs::File) -> Vec<u8> {
+    use std::os::fd::AsRawFd;
+    let fd = tty.as_raw_fd();
+    let mut out = Vec::new();
+    if !foreground(fd) {
+        return out;
+    }
+    // SAFETY: termios calls on a terminal descriptor this process owns,
+    // with a struct tcgetattr filled; reads into a buffer of its length.
+    unsafe {
+        let mut saved: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut saved) != 0 {
+            return out;
+        }
+        // Out of line mode, without waiting: the line being typed can be
+        // read too.
+        let mut t = saved;
+        t.c_lflag &= !libc::ICANON;
+        t.c_cc[libc::VMIN] = 0;
+        t.c_cc[libc::VTIME] = 0;
+        if libc::tcsetattr(fd, libc::TCSANOW, &t) != 0 {
+            return out;
+        }
+        let mut buf = [0u8; 256];
+        while out.len() < 64 * 1024 {
+            let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+            if n <= 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+        libc::tcsetattr(fd, libc::TCSANOW, &saved);
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn take_typed(_tty: &std::fs::File) -> Vec<u8> {
+    Vec::new()
+}
+
+/// Take what was typed ahead on `tty` and hold it.
+fn hold_typed_ahead(tty: &std::fs::File) {
+    hold_typed(&take_typed(tty));
+}
+
 /// How reading an answer on the terminal ended.
 enum Typed {
     /// A line, without its newline.
     Line(Vec<u8>),
     /// The terminal closed before anything was typed.
     Closed,
-    /// The prompt was settled elsewhere first: by whom.
+    /// The prompt was settled elsewhere first: by whom. What was typed
+    /// for it is held.
     Settled(telchar_core::race::Answerer),
 }
 
@@ -1044,26 +1167,29 @@ type Settled<'a> = Option<&'a dyn Fn() -> Option<telchar_core::race::Answerer>>;
 
 /// Read one line from `tty` (in its line discipline: the kernel echoes and
 /// edits it), until `settled` says the prompt was settled elsewhere. A line
-/// typed in full after that is dropped too. Settled, whatever was typed
-/// and not read yet is thrown away, so none of it reaches the next prompt
-/// or the shell.
+/// typed in full after that is too late to answer. Settled, what was typed
+/// for it is taken out of the terminal's input and held, so none of it
+/// answers the next prompt or reaches the shell.
 fn read_typed(tty: &mut std::fs::File, settled: Settled) -> Typed {
-    use std::os::fd::AsRawFd;
-    let fd = tty.as_raw_fd();
-    let gone = |tty: &std::fs::File| {
+    let gone = |tty: &std::fs::File, line: &[u8]| {
         let by = settled.and_then(|s| s())?;
-        drop_typed_ahead(tty);
+        let mut typed = line.to_vec();
+        typed.extend(take_typed(tty));
+        hold_typed(&typed);
         Some(by)
     };
     let mut line = Vec::new();
     let mut open = false;
     let mut buf = [0u8; 1];
     loop {
-        if let Some(by) = gone(tty) {
+        if let Some(by) = gone(tty, &line) {
             return Typed::Settled(by);
         }
+        // Without `select` (not unix), the read can't be interrupted.
+        #[cfg(unix)]
         if settled.is_some() {
-            match wait_readable(fd, TERMINAL_POLL) {
+            use std::os::fd::AsRawFd;
+            match wait_readable(tty.as_raw_fd(), TERMINAL_POLL) {
                 Ok(false) => continue,
                 Ok(true) => {}
                 // Can't wait on it: read as before, uninterrupted.
@@ -1083,23 +1209,13 @@ fn read_typed(tty: &mut std::fs::File, settled: Settled) -> Typed {
         }
     }
     // Settled while the line was being typed: the answer is too late.
-    if let Some(by) = gone(tty) {
+    if let Some(by) = gone(tty, &line) {
         return Typed::Settled(by);
     }
     if open {
         Typed::Line(line)
     } else {
         Typed::Closed
-    }
-}
-
-/// Throw away what was typed on `tty` and not read yet: keys meant for a
-/// prompt that's gone never answer the next one or reach the shell.
-fn drop_typed_ahead(tty: &std::fs::File) {
-    use std::os::fd::AsRawFd;
-    // SAFETY: tcflush on a terminal descriptor this process owns.
-    unsafe {
-        libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH);
     }
 }
 
@@ -1132,56 +1248,75 @@ fn settled_by<T: Clone>(
     race.won().map(|(_, by)| by)
 }
 
+/// Settle `race` with the terminal's answer `value`, typed as `typed`. A
+/// race settled elsewhere between the last check and now (Claude Code
+/// withdrew the prompt) keeps its winner: the answer is held, not sent,
+/// and the terminal says so, so nobody thinks it went (`None`).
+fn claim<T: Clone>(race: &telchar_core::race::Race<T>, value: T, typed: &[u8]) -> Option<T> {
+    if race.settle(value.clone(), telchar_core::race::Answerer::terminal()) {
+        return Some(value);
+    }
+    let by = settled_by(race)?;
+    hold_typed(typed);
+    if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        close_prompt(&mut tty, &by);
+    }
+    None
+}
+
 impl Terminal {
-    /// The permission prompt on the terminal; `None` once `settled` says
-    /// it was settled elsewhere (closed with a notice).
-    fn permission(&self, req: &Request, settled: Settled) -> Option<Reply> {
+    /// The permission prompt on the terminal, and the line that answered
+    /// it; `None` once `settled` says it was settled elsewhere (closed with
+    /// a notice).
+    fn permission(&self, req: &Request, settled: Settled) -> Option<(Reply, Vec<u8>)> {
         let tty = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open("/dev/tty");
         let Ok(mut tty) = tty else {
             // No terminal (D100): nothing shows, so nothing is closed.
-            return Some(Reply::Reject(Some(NO_TERMINAL_REFUSAL.into())));
+            return Some((Reply::Reject(Some(NO_TERMINAL_REFUSAL.into())), Vec::new()));
         };
-        // Keys typed before it showed (for a prompt withdrawn meanwhile)
-        // don't answer it.
-        drop_typed_ahead(&tty);
+        // Keys typed before it showed (while the model worked, or for a
+        // prompt withdrawn meanwhile) don't answer it: they're held.
+        hold_typed_ahead(&tty);
         let mut full = false;
         loop {
             let _ = write!(tty, "{}", permission_prompt(req, full));
             let _ = tty.flush();
             let line = match read_typed(&mut tty, settled) {
                 Typed::Line(l) => l,
-                Typed::Closed => return Some(Reply::Reject(None)),
+                Typed::Closed => return Some((Reply::Reject(None), Vec::new())),
                 Typed::Settled(by) => {
                     close_prompt(&mut tty, &by);
                     return None;
                 }
             };
             match permission_answer(&String::from_utf8_lossy(&line)) {
-                Some(r) => return Some(r),
+                Some(r) => return Some((r, line)),
                 None => full = true,
             }
         }
     }
 
-    /// The questions on the terminal; `Some(None)` when dismissed (or no
-    /// terminal), `None` once `settled` says they were settled elsewhere.
+    /// The questions on the terminal, and the lines that answered them;
+    /// `Some(None)` when dismissed (or no terminal), `None` once `settled`
+    /// says they were settled elsewhere.
     fn questions(
         &self,
         prompts: &[telchar_core::question::Prompt],
         settled: Settled,
-    ) -> Option<telchar_core::question::Answers> {
+    ) -> Option<(telchar_core::question::Answers, Vec<u8>)> {
         let Ok(mut tty) = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open("/dev/tty")
         else {
-            return Some(None);
+            return Some((None, Vec::new()));
         };
-        drop_typed_ahead(&tty);
+        hold_typed_ahead(&tty);
         let mut answers = Vec::new();
+        let mut typed = Vec::new();
         for p in prompts {
             let _ = write!(
                 tty,
@@ -1218,29 +1353,38 @@ impl Terminal {
             let _ = tty.flush();
             let line: String = match read_typed(&mut tty, settled) {
                 // Byte by byte, as before.
-                Typed::Line(l) => l.iter().map(|&b| b as char).collect(),
+                Typed::Line(l) => {
+                    typed.extend_from_slice(&l);
+                    typed.push(b'\n');
+                    l.iter().map(|&b| b as char).collect()
+                }
                 Typed::Closed => String::new(),
                 Typed::Settled(by) => {
+                    // The answers typed for its earlier questions too.
+                    hold_typed(&typed);
                     close_prompt(&mut tty, &by);
                     return None;
                 }
             };
             if line.trim() == "q" {
-                return Some(None);
+                return Some((None, typed));
             }
             answers.push(telchar_core::question::interpret(&line, p));
         }
-        Some(Some(answers))
+        Some((Some(answers), typed))
     }
 }
 
 impl Asker for Terminal {
     fn ask(&self, req: &Request) -> Reply {
-        self.permission(req, None).unwrap_or(Reply::Reject(None))
+        self.permission(req, None)
+            .map_or(Reply::Reject(None), |(r, _)| r)
     }
 
     /// Closed with a notice once settled elsewhere (Claude Code withdrew
-    /// it, #223): the read ends, and what was typed goes nowhere.
+    /// it, #223): the read ends, and what was typed is held, not sent. The
+    /// terminal's answer settles `race` itself, so one the withdrawal beat
+    /// says so too.
     fn ask_racing(
         &self,
         req: &Request,
@@ -1250,13 +1394,14 @@ impl Asker for Terminal {
         if race.is_won() {
             return None;
         }
-        self.permission(req, Some(&|| settled_by(race)))
+        let (r, typed) = self.permission(req, Some(&|| settled_by(race)))?;
+        claim(race, r, &typed)
     }
 }
 
 impl telchar_core::question::Questioner for Terminal {
     fn ask(&self, prompts: &[telchar_core::question::Prompt]) -> Option<Vec<Vec<String>>> {
-        self.questions(prompts, None).flatten()
+        self.questions(prompts, None).and_then(|(a, _)| a)
     }
 
     /// As [`Terminal::ask_racing`]: closed once settled elsewhere.
@@ -1268,7 +1413,26 @@ impl telchar_core::question::Questioner for Terminal {
         if race.is_won() {
             return None;
         }
-        self.questions(prompts, Some(&|| settled_by(race)))
+        let (a, typed) = self.questions(prompts, Some(&|| settled_by(race)))?;
+        claim(race, a, &typed)
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::held_text_note;
+
+    // Held text is quoted on one line, escaped, and cut at 200 characters.
+    #[test]
+    fn the_held_note_is_one_escaped_line_of_at_most_200_characters() {
+        assert_eq!(held_text_note(&[]), None);
+        assert_eq!(held_text_note(&["  \n".into()]), None);
+        let n = held_text_note(&["y\n".into(), "fix it\x1b[2J\n".into()]).unwrap();
+        assert!(n.ends_with("\"y ⏎ fix it\\x1b[2J\""), "{n}");
+        assert!(!n.contains('\n') && !n.contains('\x1b'), "{n}");
+        let long = "a".repeat(500);
+        let n = held_text_note(&[long]).unwrap();
+        assert!(n.contains(&format!("\"{}…\"", "a".repeat(200))), "{n}");
     }
 }
 
@@ -4791,6 +4955,9 @@ async fn run_one(cwd: PathBuf, args: RunArgs) -> Result<()> {
         &session.id,
         session.title.as_deref(),
     );
+    // Typed while the model worked and held: there's no next turn to
+    // send it in.
+    held_note();
     result
 }
 

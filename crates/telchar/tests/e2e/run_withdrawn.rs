@@ -1,9 +1,11 @@
 //! `telchar run`'s terminal prompt for a request Claude Code withdraws
 //! (`control_cancel_request`, #203, #223): the prompt closes with a notice
-//! instead of waiting for an answer nobody needs, nothing typed for it
-//! reaches the next prompt, an answer racing the withdrawal answers at most
-//! once, a question closes the same way, and a prompt nobody withdraws is answered as before. With no
-//! terminal, the request is refused at once.
+//! instead of waiting for an answer nobody needs, what was typed for it is
+//! held and never answers the next prompt, an answer and a withdrawal
+//! answer at most once in either order, keys typed before a prompt shows
+//! are held and never answer it (the end of the turn quotes them), a
+//! question closes the same way, and a prompt nobody withdraws is answered
+//! as before. With no terminal, the request is refused at once.
 //!
 //! Claude Code is a fake `claude` (`TELCHAR_CLAUDE_PATH`): a script that
 //! answers Telchar's control requests, sends the permission requests the
@@ -140,16 +142,13 @@ impl Fake {
         std::fs::write(dir.join("fake.py"), FAKE).unwrap();
         std::fs::write(dir.join("plan.json"), plan.to_string()).unwrap();
         let bin = dir.join("claude");
-        std::fs::write(
+        telchar_test_support::write_executable(
             &bin,
             format!(
                 "#!/bin/sh\nexec '{py}' -I -B '{}' \"$@\"\n",
                 dir.join("fake.py").display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let rec = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../telchar-core/tests/fixtures/claude-agent/recordings/text.jsonl");
         std::fs::write(
@@ -209,6 +208,14 @@ fn behavior(answer: &Value) -> &str {
 
 const RUN: &str = "run --title Marker 'Remember the marker.'";
 const WITHDREW: &str = "Claude Code withdrew the prompt: nothing was answered.";
+const NOT_SENT: &str = "Not sent, typed while Telchar worked:";
+
+/// The note at the end quoting what was held, if any.
+fn not_sent(ui: &Ui) -> Option<String> {
+    let shown = crate::tui::plain(&ui.screen);
+    let at = shown.find(NOT_SENT)?;
+    Some(shown[at + NOT_SENT.len()..].trim().to_string())
+}
 
 /// The run in a terminal, with the fake.
 fn start(e: &Env, fake: &Fake) -> Option<Ui> {
@@ -227,8 +234,9 @@ async fn finishes(ui: &mut Ui) {
 }
 
 // A prompt Claude Code withdraws while it shows closes with a notice, and
-// is never answered. What was typed for it (no Enter yet) goes nowhere:
-// the next prompt's answer is only what's typed for that one.
+// is never answered. What was typed for it (no Enter yet) is held, not
+// sent: the next prompt's answer is only what's typed for that one, and
+// the end of the turn says what wasn't sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_claude_code_withdraws_closes_on_the_terminal() {
     let e = Env::new();
@@ -269,10 +277,11 @@ async fn a_prompt_claude_code_withdraws_closes_on_the_terminal() {
         "{}",
         crate::tui::plain(&ui.screen)
     );
+    assert_eq!(not_sent(&ui).as_deref(), Some("\"zq\""), "{}", ui.screen);
 }
 
 // A question Claude Code withdraws while it shows closes the same way,
-// and what was typed for it doesn't answer the prompt after it.
+// and what was typed for it is held: it doesn't answer the prompt after it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_claude_code_withdraws_closes_on_the_terminal() {
     let e = Env::new();
@@ -305,20 +314,25 @@ async fn a_question_claude_code_withdraws_closes_on_the_terminal() {
     );
     assert_eq!(w2.len(), 1, "{w2:?}");
     assert_eq!(behavior(&w2[0]), "allow", "{}", w2[0]);
+    assert_eq!(not_sent(&ui).as_deref(), Some("\"zq\""), "{}", ui.screen);
 }
 
-// An answer typed as Claude Code withdraws the prompt: answered at most
-// once, and never once the terminal said it was withdrawn. Either way the
-// run goes on: the next prompt is asked and answered.
+// An answer and a withdrawal of the same prompt, in both orders (the
+// test orders them; no timing decides). Answered first: Claude Code gets
+// that answer once, and the later withdrawal changes nothing. Withdrawn
+// first: the notice shows, the `y` typed after it answers nothing (held
+// until the next prompt shows, then quoted at the end), and nothing is
+// ever sent for the withdrawn prompt. Either way the next prompt gets
+// only its own answer.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_answer_racing_a_withdrawal_answers_at_most_once() {
+async fn an_answer_and_a_withdrawal_answer_at_most_once_in_either_order() {
     for answer_first in [true, false] {
         let e = Env::new();
         let Some(fake) = Fake::new(
             &e,
             json!([
                 {"ask": "r1"}, {"wait": "go"}, {"cancel": "r1"},
-                {"ask": "r2"}, {"answered": "r2"}
+                {"wait": "go2"}, {"ask": "r2"}, {"answered": "r2"}
             ]),
         ) else {
             return;
@@ -330,11 +344,17 @@ async fn an_answer_racing_a_withdrawal_answers_at_most_once() {
         ui.wait_for("[y/a/v/N] >").await;
         if answer_first {
             ui.send(b"y\n").await;
+            let r1 = fake.answered("r1").await;
+            assert_eq!(r1.len(), 1, "{r1:?}");
             fake.go("go");
         } else {
             fake.go("go");
+            ui.wait_for(WITHDREW).await;
             ui.send(b"y\n").await;
+            // Echoed: in the terminal's input before the next prompt shows.
+            ui.wait_for("nothing was answered. y").await;
         }
+        fake.go("go2");
         ui.wait_for("touch r2").await;
         ui.wait_for("[y/a/v/N] >").await;
         ui.send(b"n\n").await;
@@ -342,23 +362,55 @@ async fn an_answer_racing_a_withdrawal_answers_at_most_once() {
         finishes(&mut ui).await;
         let r1 = fake.answers_to("r1");
         let shown = crate::tui::plain(&ui.screen);
-        assert!(r1.len() <= 1, "{answer_first}: {r1:?}");
-        if shown.contains(WITHDREW) {
-            assert!(
-                r1.is_empty(),
-                "{answer_first}: answered after the notice: {r1:?}"
-            );
-        }
-        if let Some(a) = r1.first() {
-            assert_eq!(behavior(a), "allow", "{answer_first}: {a}");
-            assert!(!shown.contains(WITHDREW), "{answer_first}: {shown}");
+        if answer_first {
+            assert_eq!(r1.len(), 1, "{r1:?}");
+            assert_eq!(behavior(&r1[0]), "allow", "{}", r1[0]);
+            assert!(!shown.contains(WITHDREW), "{shown}");
+            assert_eq!(not_sent(&ui), None, "{shown}");
+        } else {
+            assert!(r1.is_empty(), "answered after the notice: {r1:?}");
+            assert_eq!(not_sent(&ui).as_deref(), Some("\"y\""), "{shown}");
         }
         assert_eq!(r2.len(), 1, "{answer_first}: {r2:?}");
-        // The `y` answered r1 or nothing; r2 got its own answer.
-        if !r1.is_empty() {
-            assert_eq!(behavior(&r2[0]), "deny", "{answer_first}: {}", r2[0]);
-        }
+        assert_eq!(behavior(&r2[0]), "deny", "{answer_first}: {}", r2[0]);
     }
+}
+
+// Keys typed while the model works, before a prompt shows, never answer
+// it: they're held, the prompt takes only what's typed after it shows, and
+// the end of the turn quotes what wasn't sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_typed_before_a_prompt_shows_are_held_not_sent() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(
+        &e,
+        json!([{"wait": "typed"}, {"ask": "h1"}, {"answered": "h1"}]),
+    ) else {
+        return;
+    };
+    let Some(mut ui) = start(&e, &fake) else {
+        return;
+    };
+    ui.wait_for("claude-agent/haiku").await;
+    // A whole line and the start of another.
+    ui.send(b"y\nalso fix").await;
+    ui.wait_for("also fix").await;
+    fake.go("typed");
+    ui.wait_for("touch h1").await;
+    ui.wait_for("[y/a/v/N] >").await;
+    ui.send(b"n\n").await;
+    let h1 = fake.answered("h1").await;
+    finishes(&mut ui).await;
+    assert_eq!(h1.len(), 1, "{h1:?}");
+    assert_eq!(behavior(&h1[0]), "deny", "{}", h1[0]);
+    // Plain denial: the held text wasn't taken as feedback either.
+    assert!(!h1[0].to_string().contains("also fix"), "{}", h1[0]);
+    assert_eq!(
+        not_sent(&ui).as_deref(),
+        Some("\"y ⏎ also fix\""),
+        "{}",
+        ui.screen
+    );
 }
 
 // A prompt nobody withdraws is answered as before: `v` shows it in full,
@@ -386,6 +438,7 @@ async fn a_prompt_nobody_withdraws_is_answered_as_before() {
         "{}",
         crate::tui::plain(&ui.screen)
     );
+    assert_eq!(not_sent(&ui), None, "{}", ui.screen);
 }
 
 // With no terminal, Claude Code's request is refused at once (D100) and
