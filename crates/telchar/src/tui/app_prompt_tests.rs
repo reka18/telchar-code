@@ -177,24 +177,27 @@ fn a_held_prompt_nobody_waits_for_is_skipped() {
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://d");
 }
 
-// #203: a prompt Claude Code withdrew goes, shown or held. One shown
-// says so and starts the guard, so a key meant for it can't answer the
-// next; a held one goes silently and the shown one stays; a withdrawal
-// for a prompt nobody shows here changes nothing.
+// #203: a prompt Claude Code withdrew goes, shown or held, by its id.
+// One shown says so and starts the guard, so a key meant for it can't
+// answer the next; a held one goes silently and the shown one stays; a
+// withdrawal of an id nobody shows here changes nothing.
 #[test]
 fn a_withdrawn_prompt_goes_shown_or_held() {
+    let withdrawn = |id| Ev::PromptWithdrawn {
+        id,
+        by: "Claude Code".into(),
+    };
+    let tagged = |id, ev| Ev::Tagged(id, Box::new(ev));
     let mut a = App::new();
     let (tx1, rx1) = oneshot::channel();
     let (tx2, rx2) = oneshot::channel();
     let (tx3, mut rx3) = oneshot::channel();
-    a.on_event(Ev::Permission(fetch("https://a"), tx1));
-    a.on_event(Ev::Permission(fetch("https://b"), tx2));
-    a.on_event(Ev::Permission(fetch("https://c"), tx3));
+    a.on_event(tagged(1, Ev::Permission(fetch("https://a"), tx1)));
+    a.on_event(tagged(2, Ev::Permission(fetch("https://b"), tx2)));
+    a.on_event(tagged(3, Ev::Permission(fetch("https://c"), tx3)));
     // Held, not shown: it goes, the shown one stays, nothing is said.
     drop(rx2);
-    a.on_event(Ev::PromptWithdrawn {
-        by: "Claude Code".into(),
-    });
+    a.on_event(withdrawn(2));
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://a");
     assert_eq!(a.held.len(), 1);
     assert!(!a
@@ -204,9 +207,7 @@ fn a_withdrawn_prompt_goes_shown_or_held() {
     // Shown: it goes, says so, and the next shows behind the guard.
     drop(rx1);
     a.prompt_guard = std::time::Duration::from_secs(30);
-    a.on_event(Ev::PromptWithdrawn {
-        by: "Claude Code".into(),
-    });
+    a.on_event(withdrawn(1));
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://c");
     assert!(a.held.is_empty());
     assert!(a
@@ -215,15 +216,59 @@ fn a_withdrawn_prompt_goes_shown_or_held() {
         .any(|e| matches!(e, Entry::Notice(n) if n.contains("Claude Code withdrew the prompt"))));
     assert!(a.on_key(key(KeyCode::Char('y'))).is_none());
     assert!(rx3.try_recv().is_err(), "the next prompt wasn't answered");
-    // Unknown here (its asker still waits): nothing changes.
-    a.on_event(Ev::PromptWithdrawn {
-        by: "Claude Code".into(),
-    });
+    // An id not here (or withdrawn already): nothing changes.
+    a.on_event(withdrawn(9));
+    a.on_event(withdrawn(1));
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://c");
     a.guard_until = None;
     a.on_key(key(KeyCode::Char('y')));
     assert_eq!(rx3.try_recv().unwrap(), Reply::Once);
     assert!(a.modal.is_none());
+}
+
+// A phone answering one prompt while Claude Code withdraws another, both
+// closing at once: each goes with its own notice, the phone's answer still
+// "Answered on <phone>", not taken for a withdrawal.
+#[test]
+fn a_withdrawal_and_a_phone_answer_at_once_keep_their_notices() {
+    let mut a = App::new();
+    let (tx1, rx1) = oneshot::channel();
+    let (tx2, rx2) = oneshot::channel();
+    a.on_event(Ev::Tagged(
+        1,
+        Box::new(Ev::Permission(fetch("https://a"), tx1)),
+    ));
+    a.on_event(Ev::Tagged(
+        2,
+        Box::new(Ev::Permission(fetch("https://b"), tx2)),
+    ));
+    // The phone answered the shown one; Claude Code withdrew the held one.
+    drop(rx1);
+    drop(rx2);
+    a.on_event(Ev::PromptWithdrawn {
+        id: 2,
+        by: "Claude Code".into(),
+    });
+    assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://a");
+    assert!(a.held.is_empty());
+    a.on_event(Ev::PromptClosed { by: "Phone".into() });
+    assert!(a.modal.is_none());
+    let notices: Vec<&String> = a
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Notice(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices.iter().any(|n| n.contains("📱 Answered on Phone")),
+        "{notices:?}"
+    );
+    assert!(
+        !notices.iter().any(|n| n.contains("withdrew")),
+        "{notices:?}"
+    );
 }
 
 // Stopping the turn refuses every prompt, held ones too, with an answer
