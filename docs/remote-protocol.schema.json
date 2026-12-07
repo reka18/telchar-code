@@ -1504,7 +1504,8 @@
             "device",
             "bus",
             "resumed",
-            "timeout"
+            "timeout",
+            "withdrawn"
           ]
         },
         "name": {
@@ -1746,7 +1747,7 @@
               "description": "once, session, always or reject for a permission (always from the terminal, or from a device for a permission event with always: true); the answers (or null, dismissed) for a question. On a timeout: reject for a permission (the model is told \"Nobody answered within <time>.\"), null for a question."
             },
             "by": {
-              "description": "Who answered: kind terminal, device (name is the device's) or timeout (remote.prompt_timeout ran out).",
+              "description": "Who answered: kind terminal, device (name is the device's), timeout (remote.prompt_timeout ran out) or withdrawn (whoever asked took it back before anyone answered: name is Claude Code, or the headless agent; reply is then reject for a permission, null for a question).",
               "$ref": "#/$defs/origin"
             }
           }

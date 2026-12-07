@@ -1109,6 +1109,25 @@ impl Gate {
         self.ask(req)
     }
 
+    /// [`Gate::ask_user`], closed wherever it shows once `race` is won
+    /// elsewhere (Claude Code withdrew the prompt, #203): `None` then.
+    pub fn ask_user_racing(&self, req: &Request, race: &crate::race::Race<Reply>) -> Option<Reply> {
+        let by = self.origin();
+        let plugin = if person_only(&req.action, &req.resources) {
+            None
+        } else {
+            crate::plugin::active().permission(req)
+        };
+        let reply = match plugin {
+            Some(r) => r,
+            None => self.asker.ask_racing(req, by.as_deref(), race)?,
+        };
+        Some(match (reply, by.is_some()) {
+            (Reply::Always, true) => Reply::Session,
+            (r, _) => r,
+        })
+    }
+
     /// Ask about `req`: a plugin first, then the asker, saying who asked
     /// when another session's request started the turn. Another session
     /// can never be why a rule is saved, so "always" counts as "for this

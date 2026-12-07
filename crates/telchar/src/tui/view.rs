@@ -3903,6 +3903,7 @@ mod tests {
             relayed: false,
             fits: std::cell::Cell::new(true),
             scroll: Default::default(),
+            tag: None,
         });
         let s = screen(&a, 80, 24).join("\n");
         assert!(s.contains("Edit a.rs"));
@@ -3928,6 +3929,7 @@ mod tests {
             relayed: false,
             fits: std::cell::Cell::new(true),
             scroll: Default::default(),
+            tag: None,
         }
     }
 

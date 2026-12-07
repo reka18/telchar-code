@@ -141,6 +141,7 @@ fn permission(
         relayed: false,
         fits: std::cell::Cell::new(true),
         scroll: Default::default(),
+        tag: None,
     };
     (m, rx)
 }

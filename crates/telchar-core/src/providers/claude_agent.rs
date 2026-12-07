@@ -342,16 +342,40 @@ pub fn heading(by: &telchar_ai::claude_agent::relay::By) -> String {
         .unwrap_or_else(|| crate::permission::CLAUDE_CODE_ASKS.to_string())
 }
 
-impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
-    fn permission(
+/// Who a prompt Claude Code withdrew is said to be closed by (#203).
+pub const WITHDRAWN_BY: &str = "Claude Code";
+
+/// A race that Claude Code's withdrawal of the prompt (`cancel`, #203)
+/// wins with `value`, so it closes wherever it shows.
+fn withdrawn_race<T: Clone + Send + 'static>(
+    cancel: Option<&telchar_ai::claude_agent::relay::Cancel>,
+    value: T,
+) -> crate::race::Race<T> {
+    let race = crate::race::Race::new(false);
+    if let Some(c) = cancel {
+        let r = race.clone();
+        c.on_cancel(move || {
+            r.settle(value, crate::race::Answerer::withdrawn(WITHDRAWN_BY));
+        });
+    }
+    race
+}
+
+impl SessionRelay {
+    /// Ask `ask`; `None` once Claude Code withdrew it (`cancel`).
+    fn permission_racing(
         &self,
         ask: &telchar_ai::claude_agent::relay::Ask,
-    ) -> telchar_ai::claude_agent::relay::Answer {
+        cancel: Option<&telchar_ai::claude_agent::relay::Cancel>,
+    ) -> Option<telchar_ai::claude_agent::relay::Answer> {
         use crate::permission::Reply;
         use telchar_ai::claude_agent::relay::Answer;
         let between = self.between_turns();
         if between && !self.between {
-            return Answer::Nobody;
+            return Some(Answer::Nobody);
+        }
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return None;
         }
         let asks = heading(&ask.by);
         let title = match &ask.reason {
@@ -368,10 +392,15 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
         // A phone may answer this one "always" (D108).
         let relaying = crate::permission::relaying();
         let marked = between.then(crate::permission::between_turns);
-        let reply = self.gate.ask_user(&req);
+        let race = withdrawn_race(cancel, Reply::Reject(None));
+        let reply = self.gate.ask_user_racing(&req, &race);
         drop(marked);
         drop(relaying);
-        match reply {
+        // Withdrawn: whatever came back answers nothing.
+        if race.won().is_some_and(|(_, by)| by.is_withdrawn()) {
+            return None;
+        }
+        Some(match reply? {
             Reply::Once => Answer::Once,
             Reply::Session => Answer::Session,
             Reply::Always => Answer::Always,
@@ -383,32 +412,27 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
                 Answer::Nobody
             }
             Reply::Reject(f) => Answer::Deny(f),
-        }
+        })
     }
 
-    fn question(
-        &self,
-        questions: &[telchar_ai::claude_agent::relay::Question],
-    ) -> Option<Vec<Vec<String>>> {
-        match self.questions_for(&telchar_ai::claude_agent::relay::By::Turn, questions) {
-            telchar_ai::claude_agent::relay::Asked::Answered(a) => Some(a),
-            _ => None,
-        }
-    }
-
-    fn questions_for(
+    /// Ask `questions` for `by`; `None` once Claude Code withdrew them.
+    fn questions_racing(
         &self,
         by: &telchar_ai::claude_agent::relay::By,
         questions: &[telchar_ai::claude_agent::relay::Question],
-    ) -> telchar_ai::claude_agent::relay::Asked {
+        cancel: Option<&telchar_ai::claude_agent::relay::Cancel>,
+    ) -> Option<telchar_ai::claude_agent::relay::Asked> {
         use telchar_ai::claude_agent::relay::Asked;
         let between = self.between_turns();
         if between && !self.between {
-            return Asked::Nobody;
+            return Some(Asked::Nobody);
         }
         let Some(q) = self.questioner.as_ref() else {
-            return Asked::Nobody;
+            return Some(Asked::Nobody);
         };
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return None;
+        }
         let mut prompts: Vec<crate::question::Prompt> = questions
             .iter()
             .map(|x| crate::question::Prompt {
@@ -431,15 +455,65 @@ impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
             first.question = format!("{h}{}", first.question);
         }
         let marked = between.then(crate::permission::between_turns);
-        let answer = q.ask(&prompts);
+        let race = withdrawn_race(cancel, None);
+        let answer = q.ask_racing(&prompts, &race);
         drop(marked);
-        match answer {
+        if race.won().is_some_and(|(_, by)| by.is_withdrawn()) {
+            return None;
+        }
+        Some(match answer? {
             Some(a) => Asked::Answered(a),
             // A questioner says no answer the same way for a dismissal and
             // for nobody there in time; between turns, the agent goes on.
             None if between || !by.ours() => Asked::Nobody,
             None => Asked::Dismissed,
+        })
+    }
+}
+
+impl telchar_ai::claude_agent::relay::Relay for SessionRelay {
+    fn permission(
+        &self,
+        ask: &telchar_ai::claude_agent::relay::Ask,
+    ) -> telchar_ai::claude_agent::relay::Answer {
+        self.permission_racing(ask, None)
+            .unwrap_or(telchar_ai::claude_agent::relay::Answer::Nobody)
+    }
+
+    fn question(
+        &self,
+        questions: &[telchar_ai::claude_agent::relay::Question],
+    ) -> Option<Vec<Vec<String>>> {
+        match self.questions_for(&telchar_ai::claude_agent::relay::By::Turn, questions) {
+            telchar_ai::claude_agent::relay::Asked::Answered(a) => Some(a),
+            _ => None,
         }
+    }
+
+    fn questions_for(
+        &self,
+        by: &telchar_ai::claude_agent::relay::By,
+        questions: &[telchar_ai::claude_agent::relay::Question],
+    ) -> telchar_ai::claude_agent::relay::Asked {
+        self.questions_racing(by, questions, None)
+            .unwrap_or(telchar_ai::claude_agent::relay::Asked::Nobody)
+    }
+
+    fn permission_until(
+        &self,
+        ask: &telchar_ai::claude_agent::relay::Ask,
+        cancel: &telchar_ai::claude_agent::relay::Cancel,
+    ) -> Option<telchar_ai::claude_agent::relay::Answer> {
+        self.permission_racing(ask, Some(cancel))
+    }
+
+    fn questions_until(
+        &self,
+        by: &telchar_ai::claude_agent::relay::By,
+        questions: &[telchar_ai::claude_agent::relay::Question],
+        cancel: &telchar_ai::claude_agent::relay::Cancel,
+    ) -> Option<telchar_ai::claude_agent::relay::Asked> {
+        self.questions_racing(by, questions, Some(cancel))
     }
 
     fn asks_questions(&self) -> bool {

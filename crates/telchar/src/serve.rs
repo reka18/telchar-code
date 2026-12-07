@@ -186,11 +186,17 @@ impl Prompter {
                 Err(oneshot::error::TryRecvError::Closed) => return Shown::Dropped,
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
-            if race.is_some_and(|r| r.is_won()) {
+            if let Some((_, who)) = race.and_then(|r| r.won()) {
                 self.pending.lock().unwrap().remove(&id);
-                // Its clients' late answers are 404 from now on.
+                // Its clients' late answers are 404 from now on. One its
+                // asker withdrew (Claude Code, #203) says so.
+                let by = if who.is_withdrawn() {
+                    telchar_core::race::WITHDRAWN
+                } else {
+                    "device"
+                };
                 self.send(json!({"type": "prompt_resolved", "id": id,
-                    "kind": ev["type"], "by": "device"}));
+                    "kind": ev["type"], "by": by}));
                 return Shown::Elsewhere;
             }
             unseen = if self.seen() || patient {
@@ -2253,6 +2259,54 @@ mod tests {
             transcript_seqs(&all, &[Some(1), Some(2), Some(3)]),
             vec![Some(1), Some(2)]
         );
+    }
+
+    // #203: a prompt Claude Code withdrew is closed for every client with
+    // `prompt_resolved` by `withdrawn`, and taken off the open ones, so a
+    // late answer is 404; one a phone answered still says `device`.
+    #[test]
+    fn a_withdrawn_prompt_is_resolved_as_withdrawn() {
+        use telchar_core::race::Answerer;
+        let p = Arc::new(Prompter::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        p.follow(tx);
+        for (by, want) in [
+            (Answerer::withdrawn("Claude Code"), "withdrawn"),
+            (Answerer::device("Phone"), "device"),
+        ] {
+            let race: Race<Reply> = Race::new(false);
+            let asking = {
+                let (p, race) = (p.clone(), race.clone());
+                std::thread::spawn(move || {
+                    Asker::ask_racing(
+                        &*p,
+                        &Request {
+                            action: "shell".into(),
+                            resources: vec!["ls".into()],
+                            save: vec![],
+                            title: "ls".into(),
+                            access: None,
+                        },
+                        None,
+                        &race,
+                    )
+                })
+            };
+            let shown = loop {
+                if let Ok(v) = rx.try_recv() {
+                    break v;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(shown["type"], "permission");
+            assert!(race.settle(Reply::Reject(None), by));
+            assert_eq!(asking.join().unwrap(), None);
+            let resolved = rx.try_recv().unwrap();
+            assert_eq!(resolved["type"], "prompt_resolved");
+            assert_eq!(resolved["id"], shown["id"]);
+            assert_eq!(resolved["by"], want);
+            assert!(p.pending.lock().unwrap().is_empty(), "late answers are 404");
+        }
     }
 
     // Generated media is announced by its metadata only; clients read the

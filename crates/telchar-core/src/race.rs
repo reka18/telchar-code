@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 /// Who answered a prompt, as `prompt_resolved.by` names them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answerer {
-    /// `terminal`, `device` or `timeout`.
+    /// `terminal`, `device`, `timeout` or `withdrawn`.
     pub kind: &'static str,
     pub name: String,
 }
@@ -40,7 +40,22 @@ impl Answerer {
             name: String::new(),
         }
     }
+    /// Nobody answered: whoever asked withdrew it (Claude Code cancelled
+    /// its request, #203), named.
+    pub fn withdrawn(by: &str) -> Answerer {
+        Answerer {
+            kind: WITHDRAWN,
+            name: by.to_string(),
+        }
+    }
+    /// Whether whoever asked withdrew it.
+    pub fn is_withdrawn(&self) -> bool {
+        self.kind == WITHDRAWN
+    }
 }
+
+/// `prompt_resolved.by.kind` for a prompt its asker withdrew.
+pub const WITHDRAWN: &str = "withdrawn";
 
 struct Inner<T> {
     won: Mutex<Option<(T, Answerer)>>,

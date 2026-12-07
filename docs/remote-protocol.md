@@ -616,7 +616,7 @@ Every event has an envelope:
 | `tool_end` | `id`, `name`, `output`, `error` (a boolean). In a [low detail](#low-detail) stream a long `output` is cut, with `truncated` and `full_bytes`. |
 | `permission` | `id`, `action`, `resources`, `title`, `save`, `origin` (who started the turn asking, as `turn_start` has it), `always: true` when a phone may answer `always` (a prompt Claude Code asks, [D108](decisions/d108.md)), and for an edit, write or patch `diff`. See [Answering prompts](#answering-prompts). |
 | `question` | `id`, `prompts`, `origin`. |
-| `prompt_resolved` | `id` (the permission's or question's), `kind`, `reply`, `by: {kind, name}`: `terminal`, `device` (with its name) or `timeout`. |
+| `prompt_resolved` | `id` (the permission's or question's), `kind`, `reply`, `by: {kind, name}`: `terminal`, `device` (with its name), `timeout` or `withdrawn` (whoever asked took it back, named: `Claude Code`, or a headless agent; see [Answering prompts](#answering-prompts)). |
 | `notice` | `message`. A background agent's report Telchar recorded ([D109](decisions/d109.md)) also has `report`, the report as the model reads it, with its heading (`background agent "…" finished`) in `message` (cut in a [low detail](#low-detail) stream, with `report_truncated` and `report_bytes`). |
 | `agent_started` | `id`, `description`, `agent_type`, `started` (milliseconds since the Unix epoch): one of Claude Code's [background agents](#background-agents) started. Like the two below, it can come between turns, with `turn: null`. |
 | `agent_progress` | `id`, `tokens`, `tool_uses`, `last_tool`, `summary`: at most one every 10 seconds per agent. Not in a [low detail](#low-detail) stream. |
@@ -1274,6 +1274,20 @@ minutes.` (the configured time in words: `1 hour 30 minutes`, `90
 seconds` as `1 minute 30 seconds`), and `reply` is `reject`. A question
 is dismissed (`reply` null), as when its dialog is closed. That replaces
 `telchar serve`'s 30-second refusal of prompts no client can see.
+
+**A prompt withdrawn.** Whoever asked may take a prompt back before anyone
+answers it: Claude Code cancelling a request it asked (its own tools,
+[D96](../DECISIONLOG.md#d96), a background agent's prompt included), or a
+headless agent that stopped waiting for its ask
+([D101](../DECISIONLOG.md#d101)) because it is stopping, its sender left
+or Claude Code withdrew the prompt (one nobody answered in time is
+`timeout`). It closes everywhere with
+`prompt_resolved` `by: {"kind": "withdrawn", "name": "Claude Code"}` (or
+the agent's name), `reply` `reject` for a permission and null for a
+question, though nobody refused it: close the prompt, and say it was
+withdrawn rather than answered. An answer to it after that is 404
+`not_found`, as for any prompt no longer open. A client that doesn't know
+`withdrawn` still closes the prompt on `prompt_resolved`.
 
 ### Changing the agent, model and effort
 

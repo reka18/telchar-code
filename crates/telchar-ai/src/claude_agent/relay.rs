@@ -15,6 +15,11 @@
 //! nobody to answer it is refused with [`NOBODY_NOW`]. A refusal of any
 //! prompt but the turn on screen's is sent with `interrupt: false`, so the
 //! asker is told no and goes on ([`reply_by`]).
+//!
+//! Claude Code may withdraw a prompt it sent (`control_cancel_request`,
+//! #203): the prompt's [`Cancel`] fires, whoever shows it closes it (the
+//! terminal, its queue, a phone, `serve`, an editor, a headless sender's
+//! ask), and nothing is sent back, whatever is answered later.
 
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -125,6 +130,60 @@ pub struct Question {
     pub multiple: bool,
 }
 
+/// Fires when Claude Code withdraws the prompt it sent (#203). Cheap to
+/// clone; clones share it.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<Mutex<CancelState>>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    hooks: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl std::fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Cancel").field(&self.is_cancelled()).finish()
+    }
+}
+
+impl Cancel {
+    /// Withdraw it: runs what [`Cancel::on_cancel`] registered, once.
+    pub fn cancel(&self) {
+        let hooks = {
+            let mut s = self.0.lock().unwrap();
+            if s.cancelled {
+                return;
+            }
+            s.cancelled = true;
+            std::mem::take(&mut s.hooks)
+        };
+        for h in hooks {
+            h();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.lock().unwrap().cancelled
+    }
+
+    /// Run `f` when it is withdrawn: at once if it already was.
+    pub fn on_cancel(&self, f: impl FnOnce() + Send + 'static) {
+        let mut s = self.0.lock().unwrap();
+        if s.cancelled {
+            drop(s);
+            f();
+        } else {
+            s.hooks.push(Box::new(f));
+        }
+    }
+
+    /// Whether `other` is a clone of this one.
+    pub fn same(&self, other: &Cancel) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Shows Claude Code's prompts to the user. Both calls block until
 /// answered.
 pub trait Relay: Send + Sync {
@@ -146,6 +205,18 @@ pub trait Relay: Send + Sync {
             Some(a) => Asked::Answered(a),
             None => Asked::Dismissed,
         }
+    }
+    /// [`Relay::permission`], closed wherever it shows once `cancel` fires
+    /// (Claude Code withdrew it, #203): `None` then. A relay that can't
+    /// close a prompt just asks; its answer is dropped all the same.
+    fn permission_until(&self, ask: &Ask, cancel: &Cancel) -> Option<Answer> {
+        let _ = cancel;
+        Some(self.permission(ask))
+    }
+    /// [`Relay::questions_for`], closed once `cancel` fires: `None` then.
+    fn questions_until(&self, by: &By, questions: &[Question], cancel: &Cancel) -> Option<Asked> {
+        let _ = cancel;
+        Some(self.questions_for(by, questions))
     }
 }
 

@@ -2388,3 +2388,354 @@ async fn an_agreement_covers_only_the_agents_it_saw() {
     t.close().await;
     check(&t.fake);
 }
+
+// ---------------------------------------------------------------------------
+// Prompts Claude Code withdraws (#203)
+
+/// Claude Code withdrawing control request `id`.
+fn cancel_of(id: &str) -> Value {
+    json!({"type": "control_cancel_request", "request_id": id})
+}
+
+/// Telchar's answers to control request `id` so far.
+fn answers_to(run: &Run, id: &str) -> usize {
+    run.received()
+        .iter()
+        .filter(|m| m["type"] == "control_response" && m["response"]["request_id"] == id)
+        .count()
+}
+
+/// No answer to `id` comes within a while.
+async fn never_answered(run: &Run, id: &str) {
+    assert_eq!(
+        run.answer(id, Duration::from_millis(500)).await,
+        None,
+        "{id} was answered"
+    );
+}
+
+/// A relay that shows each prompt until Claude Code withdraws it, then
+/// answers anyway (a person answering the stale prompt late), or closes it
+/// (`late: false`).
+struct Holding {
+    late: bool,
+    shown: std::sync::atomic::AtomicUsize,
+    withdrawn: std::sync::atomic::AtomicUsize,
+}
+
+impl Holding {
+    fn new(late: bool) -> Arc<Holding> {
+        Arc::new(Holding {
+            late,
+            shown: Default::default(),
+            withdrawn: Default::default(),
+        })
+    }
+    fn shown(&self) -> usize {
+        self.shown.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn withdrawn(&self) -> usize {
+        self.withdrawn.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Wait (blocking) until `cancel` fires; false if it never does.
+    fn hold(&self, cancel: &relay::Cancel) -> bool {
+        use std::sync::atomic::Ordering;
+        self.shown.fetch_add(1, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        while !cancel.is_cancelled() {
+            if start.elapsed() > DEADLINE {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.withdrawn.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+impl relay::Relay for Holding {
+    fn permission(&self, _: &relay::Ask) -> relay::Answer {
+        relay::Answer::Once
+    }
+    fn question(&self, qs: &[relay::Question]) -> Option<Vec<Vec<String>>> {
+        Some(vec![vec![qs[0].options[0].0.clone()]])
+    }
+    fn permission_until(&self, _: &relay::Ask, cancel: &relay::Cancel) -> Option<relay::Answer> {
+        if !self.hold(cancel) {
+            return Some(relay::Answer::Deny(None));
+        }
+        self.late.then_some(relay::Answer::Once)
+    }
+    fn questions_until(
+        &self,
+        _: &relay::By,
+        qs: &[relay::Question],
+        cancel: &relay::Cancel,
+    ) -> Option<relay::Asked> {
+        if !self.hold(cancel) {
+            return Some(relay::Asked::Dismissed);
+        }
+        self.late
+            .then(|| relay::Asked::Answered(vec![vec![qs[0].options[0].0.clone()]]))
+    }
+}
+
+// A background agent's prompt and question that Claude Code withdraws
+// while they show are closed, and never answered: not when the relay
+// closes them, and not when someone answers them late. A cancel for an id
+// that isn't open (unknown, or withdrawn already) changes nothing, and the
+// next prompt is answered as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_claude_code_withdraws_is_closed_and_never_answered() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-withdraw").await;
+    for late in [false, true] {
+        let r = Holding::new(late);
+        let reg = relay::register("bg-withdraw", r.clone());
+        for (n, (part, id)) in [
+            ("ask", format!("w-{late}-1")),
+            ("question", format!("w-{late}-2")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            run.push(&request_in(part, &id)).await;
+            until("the prompt shows", || r.shown() == n + 1).await;
+            run.push(&cancel_of(&id)).await;
+            until("the prompt was withdrawn", || r.withdrawn() == n + 1).await;
+            never_answered(&run, &id).await;
+            // Withdrawn again, or an id never sent: nothing.
+            run.push(&cancel_of(&id)).await;
+            run.push(&cancel_of("no-such-request")).await;
+        }
+        drop(reg);
+    }
+    // Still answering: a prompt nobody withdraws gets its answer.
+    let r = Recorder::new(relay::Answer::Once);
+    let _reg = relay::register("bg-withdraw", r.clone());
+    let a = ask(&run, &request_in("ask", "w-after")).await;
+    assert_eq!(a["response"]["behavior"], "allow", "{a}");
+    assert_eq!(answers_to(&run, "w-after"), 1);
+    // A cancel after the answer changes nothing either.
+    run.push(&cancel_of("w-after")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(answers_to(&run, "w-after"), 1);
+    assert_eq!(t.registry.agents("bg-withdraw").len(), 1);
+    t.close().await;
+    check(&t.fake);
+}
+
+/// A relay that answers `once` after `delay`, noting for each prompt (by
+/// its command) whether Claude Code had withdrawn it by then.
+struct Noting {
+    delay: Duration,
+    seen: Mutex<Vec<(String, bool)>>,
+}
+
+impl Noting {
+    fn new(delay: Duration) -> Arc<Noting> {
+        Arc::new(Noting {
+            delay,
+            seen: Mutex::default(),
+        })
+    }
+    fn seen(&self) -> Vec<(String, bool)> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl relay::Relay for Noting {
+    fn permission(&self, _: &relay::Ask) -> relay::Answer {
+        relay::Answer::Once
+    }
+    fn question(&self, _: &[relay::Question]) -> Option<Vec<Vec<String>>> {
+        None
+    }
+    fn permission_until(&self, ask: &relay::Ask, cancel: &relay::Cancel) -> Option<relay::Answer> {
+        std::thread::sleep(self.delay);
+        let id = ask.input["command"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        self.seen.lock().unwrap().push((id, cancel.is_cancelled()));
+        Some(relay::Answer::Once)
+    }
+}
+
+/// A background agent's prompt with its own request id, its command the
+/// id too, so a relay can tell them apart.
+fn ask_with_id(id: &str) -> Value {
+    let mut m = request_in("ask", id);
+    m["request"]["input"]["command"] = json!(id);
+    m
+}
+
+// A cancel racing the answer: a request whose cancel won (the relay saw it
+// withdrawn) is never answered, and none is answered twice. Withdrawn
+// before the relay answers, it's never answered at all; prompts nobody
+// withdrew are all answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_racing_an_answer_answers_at_most_once() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-race").await;
+    for (round, delay) in [(0, Duration::ZERO), (1, Duration::from_millis(300))] {
+        let r = Noting::new(delay);
+        let reg = relay::register("bg-race", r.clone());
+        let ids: Vec<String> = (0..24).map(|i| format!("race-{round}-{i}")).collect();
+        for (i, id) in ids.iter().enumerate() {
+            run.push(&ask_with_id(id)).await;
+            // Every other one withdrawn at once, racing the relay's answer.
+            if i % 2 == 0 {
+                run.push(&cancel_of(id)).await;
+            }
+        }
+        for (i, id) in ids.iter().enumerate() {
+            if i % 2 == 1 {
+                assert!(run.answer(id, DEADLINE).await.is_some(), "{id}");
+            }
+        }
+        // A prompt withdrawn before it reached the relay never shows;
+        // the rest have answered (or not) after the relay's delay.
+        tokio::time::sleep(delay + Duration::from_millis(300)).await;
+        assert!(r.seen().len() >= ids.len() / 2);
+        for (id, cancelled) in r.seen() {
+            let n = answers_to(&run, &id);
+            assert!(n <= 1, "{id} answered twice");
+            if cancelled {
+                assert_eq!(n, 0, "{id}: its cancel won, yet it was answered");
+            }
+        }
+        if delay > Duration::ZERO {
+            for (i, id) in ids.iter().enumerate() {
+                if i % 2 == 0 {
+                    assert_eq!(answers_to(&run, id), 0, "{id} withdrawn, yet answered");
+                }
+            }
+        }
+        drop(reg);
+    }
+    t.close().await;
+    check(&t.fake);
+}
+
+// Claude Code exiting while its prompt shows: nobody is left to answer it,
+// so it closes wherever it shows, as if withdrawn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_closes_when_claude_code_exits() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![guarded_startup(), turn_part(REC, "launch")],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-exit").await;
+    let r = Holding::new(false);
+    let _reg = relay::register("bg-exit", r.clone());
+    run.push(&request_in("ask", "exit-1")).await;
+    until("the prompt shows", || r.shown() == 1).await;
+    assert_eq!(r.withdrawn(), 0);
+    run.exit(1).await;
+    until("the prompt closed", || r.withdrawn() == 1).await;
+    t.close().await;
+    check(&t.fake);
+}
+
+/// The front end's side of a relayed prompt, as the terminal's is: it
+/// waits for its race, noting who settled it, or until released, then
+/// answers `once`.
+#[derive(Default)]
+struct Racing {
+    shown: Mutex<Vec<String>>,
+    closed_by: Mutex<Vec<telchar_core::race::Answerer>>,
+    release: std::sync::atomic::AtomicBool,
+}
+
+impl Racing {
+    fn shown(&self) -> usize {
+        self.shown.lock().unwrap().len()
+    }
+    fn closed_by(&self) -> Vec<telchar_core::race::Answerer> {
+        self.closed_by.lock().unwrap().clone()
+    }
+    fn release(&self) {
+        self.release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Asker for Racing {
+    fn ask(&self, _: &telchar_core::permission::Request) -> Reply {
+        unreachable!("a relayed prompt is asked racing")
+    }
+    fn ask_racing(
+        &self,
+        req: &telchar_core::permission::Request,
+        _by: Option<&str>,
+        race: &telchar_core::race::Race<Reply>,
+    ) -> Option<Reply> {
+        self.shown.lock().unwrap().push(req.title.clone());
+        let start = std::time::Instant::now();
+        while start.elapsed() < DEADLINE {
+            if let Some((_, by)) = race.wait(Duration::from_millis(5)) {
+                self.closed_by.lock().unwrap().push(by);
+                return None;
+            }
+            if self.release.load(std::sync::atomic::Ordering::SeqCst) {
+                return Some(Reply::Once);
+            }
+        }
+        Some(Reply::Reject(None))
+    }
+}
+
+// Telchar's session: of two background prompts waiting between turns, the
+// one Claude Code withdraws is closed where it shows (its race won by
+// "withdrawn", Claude Code) and nothing goes back for it; the other still
+// waits, and its answer goes back as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_closes_a_prompt_claude_code_withdraws() {
+    let _serial = serial();
+    let e = start(session_script());
+    let asker = Arc::new(Racing::default());
+    let mut s = session(&e, asker.clone());
+    s.answer_claude_between_turns();
+    let run = launch_in(&mut s, &e.fake).await;
+    run.push(&request_in("ask", "sw-1")).await;
+    run.push(&request_in("ask", "sw-2")).await;
+    until("both prompts wait", || asker.shown() == 2).await;
+    run.push(&cancel_of("sw-2")).await;
+    until("the withdrawn prompt closed", || {
+        asker.closed_by().len() == 1
+    })
+    .await;
+    let by = &asker.closed_by()[0];
+    assert!(by.is_withdrawn(), "{by:?}");
+    assert_eq!(by.name, "Claude Code");
+    never_answered(&run, "sw-2").await;
+    assert_eq!(answers_to(&run, "sw-1"), 0, "the other still waits");
+    asker.release();
+    let a = run.answer("sw-1", DEADLINE).await.expect("answered");
+    assert_eq!(a["response"]["behavior"], "allow", "{a}");
+    assert_eq!(answers_to(&run, "sw-2"), 0);
+    let_go(s, &run).await;
+    close_global().await;
+    check(&e.fake);
+}

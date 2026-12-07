@@ -269,3 +269,53 @@ fn only_a_foreground_requests_turn_has_someone_to_ask() {
     assert_eq!(r, Reply::Reject(Some("nobody to ask".into())));
     assert!(Questioner::ask(&*asks, &[]).is_none());
 }
+
+/// #203: the sender's prompt for a withdrawn ask closes as a timeout when
+/// nobody answered in time, and as withdrawn by the agent for anything
+/// else (it stopped, the sender left, Claude Code withdrew the prompt),
+/// the reason handed back for the notice.
+#[test]
+fn a_withdrawn_asks_prompt_says_why_it_closed() {
+    for (why, kind) in [
+        ("nobody answered within 30 minutes", "timeout"),
+        ("the agent is shutting down", "withdrawn"),
+        (
+            "the session that sent the request left the bus",
+            "withdrawn",
+        ),
+        ("Claude Code withdrew it", "withdrawn"),
+    ] {
+        let asked = Asked::new();
+        let race: Race<Reply> = Race::new(false);
+        asked
+            .open
+            .lock()
+            .unwrap()
+            .insert("01REQ".into(), Open::Permission(race.clone()));
+        let body = serde_json::to_string(&AnswerBody {
+            withdrawn: Some(why.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            asked.withdraw(&msg(Kind::Answer, &body, None)).as_deref(),
+            Some(why)
+        );
+        let (_, by) = race.won().expect("closed");
+        assert_eq!(by.kind, kind, "{why}");
+        if kind == "withdrawn" {
+            assert_eq!(by.name, "worker", "{why}");
+        }
+    }
+    // An answer that withdraws nothing closes nothing.
+    let asked = Asked::new();
+    let race: Race<Answers> = Race::new(false);
+    asked
+        .open
+        .lock()
+        .unwrap()
+        .insert("01REQ".into(), Open::Question(race.clone()));
+    let body = serde_json::to_string(&AnswerBody::of_reply(&Reply::Once)).unwrap();
+    assert_eq!(asked.withdraw(&msg(Kind::Answer, &body, None)), None);
+    assert!(!race.is_won());
+}

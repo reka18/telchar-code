@@ -698,9 +698,24 @@ impl Asker for DeclineWatch {
         }
         reply
     }
+
+    /// Passed on, so a prompt Claude Code withdraws closes (#203); one
+    /// closed that way was declined by nobody.
+    fn ask_racing(
+        &self,
+        req: &crate::permission::Request,
+        by: Option<&str>,
+        race: &crate::race::Race<crate::permission::Reply>,
+    ) -> Option<crate::permission::Reply> {
+        let reply = self.inner.ask_racing(req, by, race)?;
+        if matches!(reply, crate::permission::Reply::Reject(None)) {
+            self.declined.store(true, Ordering::SeqCst);
+        }
+        Some(reply)
+    }
 }
 
-fn watch(asker: Arc<dyn Asker>, declined: &Arc<AtomicBool>) -> Arc<dyn Asker> {
+pub(crate) fn watch(asker: Arc<dyn Asker>, declined: &Arc<AtomicBool>) -> Arc<dyn Asker> {
     Arc::new(DeclineWatch {
         inner: asker,
         declined: declined.clone(),
