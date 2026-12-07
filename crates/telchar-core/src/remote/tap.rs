@@ -2656,6 +2656,114 @@ mod tests {
         );
     }
 
+    /// Who each permission prompt reached the terminal for.
+    struct Whom(Mutex<Vec<Option<String>>>);
+    impl Asker for Whom {
+        fn ask(&self, _: &Request) -> Reply {
+            self.0.lock().unwrap().push(None);
+            Reply::Session
+        }
+        fn ask_for(&self, _: &Request, by: &str) -> Reply {
+            self.0.lock().unwrap().push(Some(by.to_string()));
+            Reply::Session
+        }
+    }
+
+    /// #222: in a turn another session started over the bus, Telchar's own
+    /// permission prompt reaches the terminal through the session's asker
+    /// (its decline watch included) saying who asked, and the phone with
+    /// the turn's origin and no "always"; a question in that turn reaches
+    /// the phone with the same origin. The session's own turn names nobody.
+    #[test]
+    fn a_telchar_prompt_in_a_bus_started_turn_says_who_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = on();
+        let tap = hub.tap_for("ses_bus", Info::default(), 0);
+        let slot = TapSlot::default();
+        slot.set(tap.clone());
+        let config: crate::config::Config = serde_json::from_value(json!({
+            "model": "fake/m", "snapshots": false,
+            "permissions": [{"action": "shell", "resource": "*", "effect": "ask"}],
+            "providers": {"fake": {"protocol": "openai-chat",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "x"}}}
+        }))
+        .unwrap();
+        let loaded = crate::config::Loaded {
+            config,
+            files: vec![],
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let terminal = Arc::new(Whom(Mutex::default()));
+        let s = Session::new(
+            &loaded,
+            dir.path().to_path_buf(),
+            crate::session::Options {
+                agent: None,
+                model: None,
+                resume: None,
+                title: Some("t".into()),
+                parent: None,
+                id: None,
+                questioner: None,
+                mcp: None,
+            },
+            slot.asker(terminal.clone()),
+            None,
+        )
+        .unwrap();
+        let shell = |cmd: &str| Request {
+            action: "shell".into(),
+            resources: vec![cmd.into()],
+            save: vec![cmd.into()],
+            title: cmd.into(),
+            access: None,
+        };
+        let gate = s.gate_for_bus();
+        tap.turn_start(&Origin::bus("worker"), Some("run the tests"));
+        gate.set_origin(Some("worker".into()));
+        assert!(gate.assert(&shell("make test")).is_ok());
+        assert_eq!(
+            *terminal.0.lock().unwrap(),
+            vec![Some("worker".to_string())]
+        );
+        let questioner = slot.questioner(Some(Arc::new(Answers))).unwrap();
+        let prompts: Vec<Prompt> =
+            serde_json::from_value(json!([{"question": "Which?", "options": [{"label": "Bun"}]}]))
+                .unwrap();
+        assert_eq!(
+            questioner.ask(&prompts),
+            Some(vec![vec!["Bun".to_string()]])
+        );
+        gate.set_origin(None);
+        tap.end(&s, None);
+
+        // The session's own turn names nobody.
+        tap.turn_start(&Origin::terminal(), Some("build it"));
+        assert!(gate.assert(&shell("cargo build")).is_ok());
+        assert_eq!(terminal.0.lock().unwrap().last().unwrap(), &None);
+
+        let evs = tap
+            .mirror()
+            .unwrap()
+            .subscribe(Some((hub.epoch(), 0)))
+            .events;
+        let asked: Vec<&Value> = evs
+            .iter()
+            .filter(|e| e["type"] == "permission" || e["type"] == "question")
+            .collect();
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        let bus = json!({"kind": "bus", "name": "worker"});
+        assert_eq!(asked[0]["type"], "permission");
+        assert_eq!(asked[0]["resources"], json!(["make test"]));
+        assert_eq!(asked[0]["origin"], bus, "{}", asked[0]);
+        assert!(asked[0].get("always").is_none(), "{}", asked[0]);
+        assert_eq!(asked[1]["type"], "question");
+        assert_eq!(asked[1]["origin"], bus, "{}", asked[1]);
+        assert_eq!(asked[2]["resources"], json!(["cargo build"]));
+        assert_eq!(asked[2]["origin"]["kind"], "terminal", "{}", asked[2]);
+    }
+
     /// #208: Claude Code suggests every kind of update at once. The phone
     /// sees only the allow rule and the folder, and its answer, "always"
     /// in this session's turn or "for this session" in a turn another

@@ -3656,6 +3656,95 @@ mod tests {
         assert!(s.contains("allow for this session"), "{s}");
     }
 
+    /// #222: Telchar's own prompt in a turn another session started, asked
+    /// through a session's gate and asker as the terminal wires them (the
+    /// tap slot and the decline watch around the terminal's prompter), is
+    /// headed with who asked and offers "for this session", never
+    /// "always"; the answer comes back. The session's own turn names
+    /// nobody.
+    #[test]
+    fn a_telchar_prompt_in_a_bus_started_turn_says_who_asked() {
+        use crate::tui::bridge::{ChanPrompter, Ev};
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        use std::sync::Arc;
+        use telchar_core::permission::Request;
+        let dir = tempfile::tempdir().unwrap();
+        let config: telchar_core::config::Config = serde_json::from_value(serde_json::json!({
+            "model": "fake/m", "snapshots": false,
+            "permissions": [{"action": "shell", "resource": "*", "effect": "ask"}],
+            "providers": {"fake": {"protocol": "openai-chat",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "x"}}}
+        }))
+        .unwrap();
+        let loaded = telchar_core::config::Loaded {
+            config,
+            files: vec![],
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let slot = telchar_core::remote::tap::TapSlot::default();
+        let s = telchar_core::session::Session::new(
+            &loaded,
+            dir.path().to_path_buf(),
+            telchar_core::session::Options {
+                agent: None,
+                model: None,
+                resume: None,
+                title: Some("t".into()),
+                parent: None,
+                id: None,
+                questioner: None,
+                mcp: None,
+            },
+            slot.asker(Arc::new(ChanPrompter::new(tx))),
+            None,
+        )
+        .unwrap();
+        let gate = s.gate_for_bus();
+        let shell = |cmd: &str| Request {
+            action: "shell".into(),
+            resources: vec![cmd.into()],
+            save: vec![cmd.into()],
+            title: format!("$ {cmd}"),
+            access: None,
+        };
+        let asking = |by: Option<&str>, cmd: &str| {
+            let (gate, req, by) = (gate.clone(), shell(cmd), by.map(str::to_string));
+            std::thread::spawn(move || {
+                gate.set_origin(by);
+                let r = gate.assert(&req);
+                gate.set_origin(None);
+                r
+            })
+        };
+        let mut a = App::new();
+        let t = asking(Some("worker"), "make test");
+        let ev = rx.blocking_recv().expect("no prompt");
+        assert!(matches!(&ev, Ev::PermissionBy(_, by, _) if by == "worker"));
+        a.on_event(ev);
+        let s = screen(&a, 100, 24).join("\n");
+        assert!(
+            s.contains("Permission required · requested by worker"),
+            "{s}"
+        );
+        assert!(s.contains("allow for this session"), "{s}");
+        assert!(!s.contains("always allow"), "{s}");
+        a.on_key(KeyEvent::from(KeyCode::Char('s')));
+        assert!(t.join().unwrap().is_ok());
+
+        // The session's own turn names nobody.
+        let t = asking(None, "cargo build");
+        let ev = rx.blocking_recv().expect("no prompt");
+        assert!(matches!(&ev, Ev::Permission(..)));
+        a.on_event(ev);
+        let s = screen(&a, 100, 24).join("\n");
+        assert!(!s.contains("requested by"), "{s}");
+        assert!(s.contains("always allow"), "{s}");
+        a.on_key(KeyEvent::from(KeyCode::Char('y')));
+        assert!(t.join().unwrap().is_ok());
+    }
+
     /// A Telchar prompt only titled like Claude Code's keeps Telchar's
     /// layout: the layout goes by the relay's mark (D108).
     #[test]
