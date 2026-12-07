@@ -38,6 +38,11 @@ pub struct Ask {
     /// suggestions, else the rule Telchar makes for the call (D108).
     /// Empty when there's nothing to save: then only once or no.
     pub save: Vec<String>,
+    /// The permission updates `save` reads back as ([`always_updates`]),
+    /// worked out once when the prompt is made: the answer sends exactly
+    /// these (#228), never ones worked out again later from a disk that
+    /// may have changed since (a link re-pointed while the prompt is open).
+    pub updates: Vec<Value>,
     /// Why Claude Code asks, when it says.
     pub reason: Option<String>,
     /// Who asks (D109): the turn on screen, a background agent, or a turn
@@ -494,37 +499,188 @@ fn shown_rule(rule: &Value) -> Option<Value> {
     }
 }
 
-/// A suggested folder as `add folder …` shows it, and as it is sent: the
-/// real folder, with every symlink resolved (`fs::canonicalize`; for one
-/// that doesn't exist yet, its nearest existing parent's, with the rest
-/// added), so the line never names a link to somewhere else. None when the
-/// text isn't absolute and plain (an empty, `.` or `..` step, a control or
-/// [`invisible`] character), and when the real folder is `/`, the home
-/// folder or a folder above it, by its path or in fact ([`holds`]): a link
-/// to `/` (`/Volumes/Macintosh HD`), a firmlink above home
-/// (`/System/Volumes/Data`), or another case or Unicode spelling of home
-/// on a filesystem that ignores them. `home` is resolved the same way.
+/// A suggested folder as `add folder …` shows it, and as it is sent: its
+/// [`real_folder`], so the line never names a link to somewhere else, and
+/// never `/`, the home folder or a folder above it, in fact as well as by
+/// its path. None, too, when the text isn't absolute and plain (an empty,
+/// `.` or `..` step, a control or [`invisible`] character), given or real.
 fn shown_folder(path: &str, home: Option<&std::path::Path>) -> Option<String> {
-    use std::path::{Path, PathBuf};
     if !plain_folder(path) {
         return None;
     }
     let dir = path.strip_suffix('/').unwrap_or(path);
-    let real = real_path(Path::new(dir))?;
+    let real = real_folder(std::path::Path::new(dir), home)?;
+    plain_folder(&real).then_some(real)
+}
+
+/// The real folder `dir` names, as text ([`real_path`]): none when it is
+/// `/`, the home folder or a folder above it, by its path or in fact, or
+/// when that can't be told. Shared by `addDirectories` ([`shown_folder`],
+/// #208) and the Grep, Glob and LS rule ([`folder_rule`], #226), which
+/// then check the real text as their own syntax needs.
+fn real_folder(dir: &std::path::Path, home: Option<&std::path::Path>) -> Option<String> {
+    real_folder_in(dir, home, Volumes::system())
+}
+
+/// [`real_folder`] with `volumes` as macOS's firmlinks. None when the real
+/// folder:
+///
+/// - is `/` (by its text or as the same file: a link to `/` such as
+///   `/Volumes/Macintosh HD`) or `/Volumes`;
+/// - is a step of any spelling of home ([`Volumes::spellings`]): the real
+///   home and, on macOS, its path through the data volume, so
+///   `/System/Volumes` and `/System` are above home too;
+/// - holds home in fact though its path doesn't say so ([`holds`]): a
+///   firmlink, a mount, another case or Unicode spelling of home on a
+///   filesystem that ignores them;
+/// - has a direct entry that is `/`, home or a folder above it (a link, a
+///   bind mount), or entries that can't all be read ([`holds_by_entry`]).
+fn real_folder_in(
+    dir: &std::path::Path,
+    home: Option<&std::path::Path>,
+    volumes: &Volumes,
+) -> Option<String> {
+    use std::path::{Path, PathBuf};
+    let real = real_path(dir)?;
     let text = real.to_str()?.to_string();
-    if !plain_folder(&text) || text == "/" {
+    if text == "/" || text == "/Volumes" || same_file(&real, Path::new("/")) {
         return None;
     }
-    if let Some(h) = home {
-        let h: PathBuf = std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
-        if h.starts_with(&real) || holds(&real, &h) {
+    let home: Option<PathBuf> =
+        home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    if let Some(h) = &home {
+        if volumes.spellings(h).iter().any(|s| s.starts_with(&real)) || holds(&real, h) {
             return None;
         }
     }
-    if same_file(&real, Path::new("/")) {
+    let above: Vec<&Path> = match &home {
+        Some(h) => h.ancestors().collect(),
+        None => vec![Path::new("/")],
+    };
+    if holds_by_entry(&real, &above) {
         return None;
     }
     Some(text)
+}
+
+/// macOS's firmlinks: folders on the system volume that are the same as a
+/// folder on the data volume, so a path has another spelling there
+/// (`/Users/me` is `/System/Volumes/Data/Users/me`).
+#[derive(Debug, Clone, PartialEq)]
+struct Volumes {
+    /// Where the data volume is mounted (`/System/Volumes/Data`).
+    data: std::path::PathBuf,
+    /// Each firmlink: the folder (`/Users`) and its place on the data
+    /// volume (`Users`).
+    firmlinks: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
+/// macOS's data volume.
+const DATA_VOLUME: &str = "/System/Volumes/Data";
+/// macOS's list of firmlinks, read (never written) when it is there.
+const FIRMLINKS: &str = "/usr/share/firmlinks";
+/// The most of [`FIRMLINKS`] that is read, and the most of its lines kept.
+const MAX_FIRMLINKS_BYTES: u64 = 64 * 1024;
+const MAX_FIRMLINKS: usize = 256;
+
+impl Volumes {
+    /// This machine's, read once: [`DATA_VOLUME`] and [`FIRMLINKS`] (none
+    /// when it isn't there, as off macOS).
+    fn system() -> &'static Volumes {
+        static VOLUMES: std::sync::OnceLock<Volumes> = std::sync::OnceLock::new();
+        VOLUMES.get_or_init(|| {
+            use std::io::Read;
+            let mut text = String::new();
+            if let Ok(f) = std::fs::File::open(FIRMLINKS) {
+                let _ = f.take(MAX_FIRMLINKS_BYTES).read_to_string(&mut text);
+            }
+            Volumes::new(std::path::Path::new(DATA_VOLUME), &text)
+        })
+    }
+
+    /// `data` as the data volume and `firmlinks` as [`FIRMLINKS`]' text:
+    /// one firmlink a line, its absolute folder, a tab and its relative
+    /// place on the data volume. A line that doesn't read so is skipped.
+    fn new(data: &std::path::Path, firmlinks: &str) -> Volumes {
+        let plain = |p: &std::path::Path| {
+            p.components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::RootDir
+                )
+            })
+        };
+        let firmlinks = firmlinks
+            .lines()
+            .filter_map(|l| {
+                let (from, to) = l.split_once('\t')?;
+                let (from, to) = (std::path::Path::new(from), std::path::Path::new(to));
+                (from.is_absolute() && to.is_relative() && plain(from) && plain(to))
+                    .then(|| (from.to_path_buf(), to.to_path_buf()))
+            })
+            .take(MAX_FIRMLINKS)
+            .collect();
+        Volumes {
+            data: data.to_path_buf(),
+            firmlinks,
+        }
+    }
+
+    /// The spellings of the (real) folder `home` that can be worked out:
+    /// itself, its path through the data volume, and its path through
+    /// each firmlink above it.
+    fn spellings(&self, home: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = vec![home.to_path_buf()];
+        if let Ok(tail) = home.strip_prefix("/") {
+            out.push(self.data.join(tail));
+        }
+        for (from, to) in &self.firmlinks {
+            if let Ok(tail) = home.strip_prefix(from) {
+                out.push(self.data.join(to).join(tail));
+            }
+        }
+        out
+    }
+}
+
+/// The most entries of a folder [`holds_by_entry`] looks at: past that,
+/// it counts as holding home, and the folder gets no rule.
+const MAX_ENTRIES: usize = 10_000;
+
+/// Whether the real folder `dir` holds one of `above` (home and the
+/// folders above it, `/` among them) as a direct entry: a link or a mount
+/// that is the same file. True, too, when its entries can't all be read,
+/// or there are more than [`MAX_ENTRIES`]; false for a folder not made yet.
+/// Only direct entries, so it stays bounded.
+fn holds_by_entry(dir: &std::path::Path, above: &[&std::path::Path]) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        let above: Vec<(u64, u64)> = above.iter().filter_map(|p| id(p)).collect();
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && missing(dir) => return false,
+            Err(_) => return true,
+        };
+        let mut n = 0;
+        for e in entries {
+            n += 1;
+            let Ok(e) = e else { return true };
+            if n > MAX_ENTRIES {
+                return true;
+            }
+            if id(&e.path()).is_some_and(|i| above.contains(&i)) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, above);
+        false
+    }
 }
 
 /// Whether a folder's text is absolute and plain, for a line: no empty,
@@ -542,21 +698,30 @@ fn plain_folder(path: &str) -> bool {
             .all(|step| !step.is_empty() && step != "." && step != "..")
 }
 
-/// `dir` with every symlink resolved: canonical when it exists; else its
-/// nearest existing parent's canonical path with the rest added.
+/// `dir` with every symlink resolved (`fs::canonicalize`): canonical
+/// when it exists; else, when it isn't there at all, its nearest existing
+/// parent's canonical path with the rest added. None when a step can't be
+/// resolved for any other reason: a broken link (there, but leading
+/// nowhere), a loop of links, a folder that can't be read, a file where a
+/// folder should be.
 fn real_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    if let Ok(real) = std::fs::canonicalize(dir) {
-        return Some(real);
-    }
     let mut rest = Vec::new();
     let mut at = dir;
     loop {
+        match std::fs::canonicalize(at) {
+            Ok(real) => return Some(rest.iter().rev().fold(real, |p, step| p.join(step))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && missing(at) => {}
+            Err(_) => return None,
+        }
         rest.push(at.file_name()?);
         at = at.parent()?;
-        if let Ok(real) = std::fs::canonicalize(at) {
-            return Some(rest.iter().rev().fold(real, |p, step| p.join(step)));
-        }
     }
+}
+
+/// Whether nothing at all is at `path`, not even a broken link.
+fn missing(path: &std::path::Path) -> bool {
+    matches!(std::fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Whether `dir` holds `home` in fact, though its path doesn't say so (a
@@ -662,8 +827,12 @@ fn file_rule(path: &str) -> Option<String> {
     Some(format!("/{path}"))
 }
 
-/// Everything in a folder (`//abs/folder/**`), for a search of it: never
-/// `/`, the home folder or a folder above it.
+/// Everything in a folder (`//abs/folder/**`), for a search of it: the
+/// [`real_folder`], so the rule, and the prompt line that shows it, name
+/// the folder itself, never a link to it (#226); never `/`, the home
+/// folder or a folder above it, in fact as well as by its path. The path
+/// given and the real one must both be plain ([`plain_path`]), and the
+/// real one has no [`invisible`] character.
 fn folder_rule(path: &str, home: Option<&std::path::Path>) -> Option<String> {
     let dir = match path.strip_suffix('/') {
         Some(d) if !d.ends_with('/') => d,
@@ -673,12 +842,8 @@ fn folder_rule(path: &str, home: Option<&std::path::Path>) -> Option<String> {
     if !plain_path(dir) {
         return None;
     }
-    if let Some(h) = home {
-        if h.starts_with(dir) {
-            return None;
-        }
-    }
-    Some(format!("/{dir}/**"))
+    let real = real_folder(std::path::Path::new(dir), home)?;
+    (plain_path(&real) && !real.chars().any(invisible)).then(|| format!("/{real}/**"))
 }
 
 /// A URL's host, for a `WebFetch(domain:…)` rule, when it's certain:
@@ -722,7 +887,7 @@ fn url_host(url: &str) -> Option<String> {
 ///   Claude Code would read as a wildcard).
 /// - A file tool: its file's absolute path, `Edit(//path)` for tools that
 ///   change files, `Read(//path)` for reading one; none for a folder.
-/// - Grep, Glob, LS: everything in the folder searched,
+/// - Grep, Glob, LS: everything in the folder searched, by its real path,
 ///   `Read(//folder/**)`, never for `/`, the home folder or above it.
 /// - WebFetch: the URL's domain, `WebFetch(domain:host)`.
 /// - An MCP tool, WebSearch, TodoWrite, TodoRead, Agent or Task: its bare
@@ -846,9 +1011,11 @@ pub fn ask_of(request: &Value) -> Ask {
         .or(request["description"].as_str())
         .map(strip_ansi)
         .filter(|r| !r.is_empty());
+    let updates = always_updates(request);
     Ask {
         title: title(&tool, &input),
-        save: saves(&always_updates(request)),
+        save: saves(&updates),
+        updates,
         tool,
         input,
         reason,
@@ -856,13 +1023,16 @@ pub fn ask_of(request: &Value) -> Ask {
     }
 }
 
-/// [`reply`] for a prompt from `by`: a refusal of any prompt but the turn
-/// on screen's never interrupts (D109). A background agent, or a turn Claude
-/// Code started by itself, is told no and goes on, rather than risking the
-/// turn or the other agents it runs beside.
-pub fn reply_by(request: &Value, answer: &Answer, by: &By) -> Value {
-    let mut r = reply(request, answer);
-    if !by.ours() && r["interrupt"] == true {
+/// The reply to the prompt `ask` showed for `request`, answered `answer`:
+/// [`reply_with`] its own [`Ask::updates`], so the answer sends exactly
+/// what the prompt showed (#228), never updates worked out again. A
+/// refusal of any prompt but the turn on screen's never interrupts (D109):
+/// a background agent, or a turn Claude Code started by itself, is told no
+/// and goes on, rather than risking the turn or the other agents it runs
+/// beside.
+pub fn reply_to(ask: &Ask, request: &Value, answer: &Answer) -> Value {
+    let mut r = reply_with(request, answer, &ask.updates);
+    if !ask.by.ours() && r["interrupt"] == true {
         r["interrupt"] = json!(false);
     }
     r
@@ -897,9 +1067,18 @@ fn strip_ansi(s: &str) -> String {
 /// suggestions, else the rule Telchar makes for the call) as rules for
 /// "always" (where they say) or, for this session only, for "for this
 /// session"; or deny, stopping the turn unless the user said why.
+///
+/// This works the updates out now, reading the disk; a prompt already
+/// shown is answered with [`reply_to`], which sends the ones it showed.
 pub fn reply(request: &Value, answer: &Answer) -> Value {
+    reply_with(request, answer, &always_updates(request))
+}
+
+/// [`reply`] sending `updates` ([`always_updates`] as the prompt showed
+/// them) for "always", or for this session for "for this session".
+pub fn reply_with(request: &Value, answer: &Answer, updates: &[Value]) -> Value {
     let input = request["input"].clone();
-    let suggestions = always_updates(request);
+    let suggestions = updates.to_vec();
     let id = request["tool_use_id"].clone();
     let mut r = match answer {
         Answer::Once => json!({
@@ -1644,6 +1823,434 @@ mod tests {
         }
     }
 
+    /// The Grep, Glob or LS rule "always" saves (D108) for `path`, with
+    /// `home` as the home folder.
+    fn search_rule(tool: &str, path: &str, home: &std::path::Path) -> Option<String> {
+        fallback_rule_at(tool, &json!({"pattern": "x", "path": path}), Some(home))
+            .map(|r| rule_text(&r).unwrap())
+    }
+
+    /// #226: the folder a search rule covers is checked as it really is on
+    /// disk, with a fake home under a temp folder, never the real one. A
+    /// link to home, to a folder above it or to `/` gets no rule; a link to
+    /// a folder inside home gets a rule naming the folder it points to; a
+    /// folder not made yet under a link is named where it would really be.
+    #[cfg(unix)]
+    #[test]
+    fn a_searched_folder_is_checked_as_it_really_is() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("Home");
+        std::fs::create_dir_all(home.join("src")).unwrap();
+        symlink(&home, root.join("to-home")).unwrap();
+        symlink(&root, root.join("to-parent")).unwrap();
+        symlink(home.join("src"), root.join("to-src")).unwrap();
+        symlink("/", root.join("to-root")).unwrap();
+        let at = |p: std::path::PathBuf| p.to_str().unwrap().to_string();
+        let all = |p: std::path::PathBuf| Some(format!("Read(/{}/**)", at(p)));
+        for tool in SEARCHES {
+            let rule = |d: String| search_rule(tool, &d, &home);
+            // Home, above it, and `/`, by any link.
+            for d in [
+                "to-home",
+                "to-home/",
+                "to-parent",
+                "to-parent/",
+                "to-parent/Home",
+                "to-root",
+                "to-root/",
+            ] {
+                assert_eq!(rule(at(root.join(d))), None, "{tool} {d}");
+            }
+            assert_eq!(rule(at(home.clone())), None, "{tool}");
+            assert_eq!(rule(at(root.clone())), None, "{tool}");
+            // A link inside home: the real folder, never the link's text.
+            assert_eq!(rule(at(root.join("to-src"))), all(home.join("src")));
+            assert_eq!(rule(at(root.join("to-src/"))), all(home.join("src")));
+            assert_eq!(rule(at(root.join("to-home/src"))), all(home.join("src")));
+            // Not made yet: its nearest existing parent's real path, then
+            // the rest; still never home or above.
+            assert_eq!(
+                rule(at(root.join("to-home/new/deeper"))),
+                all(home.join("new/deeper"))
+            );
+            assert_eq!(
+                rule(at(root.join("elsewhere"))),
+                all(root.join("elsewhere"))
+            );
+        }
+        // Home itself given through a link is resolved too.
+        let linked_home = root.join("to-home");
+        assert_eq!(
+            search_rule("Grep", &at(home.join("src")), &linked_home),
+            all(home.join("src"))
+        );
+        assert_eq!(search_rule("Grep", &at(root.clone()), &linked_home), None);
+        assert_eq!(search_rule("Grep", &at(home.clone()), &linked_home), None);
+        // A real folder whose path would read as a wildcard to Claude
+        // Code gets no rule, though the link's text is plain.
+        let starry = root.join("st*r");
+        std::fs::create_dir(&starry).unwrap();
+        symlink(&starry, root.join("to-star")).unwrap();
+        assert_eq!(search_rule("LS", &at(root.join("to-star")), &home), None);
+    }
+
+    /// #226: a folder that holds home in fact though its path doesn't say
+    /// so (a firmlink like `/System/Volumes/Data`, a mount) gets no rule:
+    /// home is that folder plus home's own tail. `/` holds every home.
+    #[cfg(unix)]
+    #[test]
+    fn a_firmlink_above_home_gets_no_search_rule() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("Home");
+        std::fs::create_dir_all(home.join("src")).unwrap();
+        let data = root.join("Data");
+        let tail = home.strip_prefix("/").unwrap().parent().unwrap();
+        std::fs::create_dir_all(data.join(tail)).unwrap();
+        symlink(&home, data.join(tail).join("Home")).unwrap();
+        let at = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        for tool in SEARCHES {
+            assert_eq!(search_rule(tool, &at(&data), &home), None, "{tool}");
+            assert_eq!(search_rule(tool, &format!("{}/", at(&data)), &home), None);
+            // Inside the firmlink's copy, below home's parent but not
+            // holding it: home's sibling is a folder like any other.
+            let sibling = data.join(tail).join("Other");
+            std::fs::create_dir_all(&sibling).unwrap();
+            assert_eq!(
+                search_rule(tool, &at(&sibling), &home),
+                Some(format!("Read(/{}/**)", at(&sibling)))
+            );
+        }
+        // The real `/`, whatever home is.
+        assert_eq!(search_rule("Glob", "/", &home), None);
+    }
+
+    /// #226: another spelling of home, by case or by Unicode form, is home
+    /// on a filesystem that ignores them (APFS, by default), and gets no
+    /// search rule; where the temp folder's filesystem tells them apart
+    /// they are other folders, with a rule of their own.
+    #[cfg(unix)]
+    #[test]
+    fn another_spelling_of_home_gets_no_search_rule_where_the_filesystem_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("Caf\u{e9}");
+        std::fs::create_dir(&home).unwrap();
+        let spellings = ["caf\u{e9}", "CAF\u{c9}", "Cafe\u{301}", "CAFE\u{301}"];
+        for other in spellings {
+            let d = root.join(other);
+            let same = same_file(&d, &home);
+            let text = d.to_str().unwrap().to_string();
+            let rule = search_rule("Grep", &text, &home);
+            if same {
+                assert_eq!(rule, None, "{other:?} is home here");
+            } else {
+                assert_eq!(rule, Some(format!("Read(/{text}/**)")), "{other:?}");
+            }
+        }
+        // A folder inside home by another spelling: the rule names the
+        // real path where the filesystem resolves the spelling.
+        std::fs::create_dir(home.join("src")).unwrap();
+        for other in spellings {
+            let given = root.join(other).join("src");
+            if same_file(&given, &home.join("src")) {
+                let real = std::fs::canonicalize(&given).unwrap();
+                assert_eq!(
+                    search_rule("LS", given.to_str().unwrap(), &home),
+                    Some(format!("Read(/{}/**)", real.to_str().unwrap()))
+                );
+            }
+        }
+    }
+
+    /// #226: the rule a search's prompt shows is the rule its answer sends,
+    /// both naming the real folder: the prompt's line reads back from what
+    /// "always" and "for this session" send. The folders are under a temp
+    /// folder, away from any home.
+    #[cfg(unix)]
+    #[test]
+    fn the_search_rule_shown_is_the_rule_sent() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let real = root.join("work/lib");
+        std::fs::create_dir_all(&real).unwrap();
+        symlink(&real, root.join("link")).unwrap();
+        let real = real.to_str().unwrap();
+        for given in ["link", "link/", "link/new"] {
+            let path = root.join(given).to_str().unwrap().to_string();
+            let want = if given == "link/new" {
+                format!("{real}/new")
+            } else {
+                real.to_string()
+            };
+            let req = json!({"tool_name": "Glob", "tool_use_id": "toolu_g",
+                "input": {"pattern": "*.rs", "path": path}});
+            let lines = ask_of(&req).save;
+            assert_eq!(
+                lines,
+                vec![format!(
+                    "in every folder: allow Read(/{want}/**), everything in the folder {want}"
+                )],
+                "{given}"
+            );
+            let always = reply(&req, &Answer::Always);
+            let sent = always["updatedPermissions"].as_array().unwrap();
+            assert_eq!(
+                sent,
+                &vec![json!({"type": "addRules", "behavior": "allow",
+                    "destination": "userSettings",
+                    "rules": [{"toolName": "Read", "ruleContent": format!("/{want}/**")}]})]
+            );
+            assert_eq!(saves(sent), lines);
+            assert_eq!(
+                always["updatedInput"]["path"],
+                json!(path),
+                "input as it was"
+            );
+            let session = reply(&req, &Answer::Session);
+            let sent = session["updatedPermissions"].as_array().unwrap();
+            assert_eq!(saves(sent), for_session(&lines));
+        }
+    }
+
+    /// #228: the answer sends the updates the prompt showed, worked out
+    /// once when it was made. A link re-pointed while the prompt is open
+    /// (to another folder, here standing in for `~/.ssh`) changes nothing
+    /// the answer sends, for Telchar's own search rule and for Claude
+    /// Code's suggested folders alike; only a fresh [`reply`] would see it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_re_pointed_while_the_prompt_is_open_changes_nothing_sent() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (seen, secret) = (root.join("seen"), root.join("secret"));
+        std::fs::create_dir(&seen).unwrap();
+        std::fs::create_dir(&secret).unwrap();
+        let link = root.join("link");
+        let at = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        let search = json!({"tool_name": "Grep", "tool_use_id": "toolu_s",
+            "input": {"pattern": "x", "path": at(&link)}});
+        let suggested = json!({"tool_name": "Bash", "tool_use_id": "toolu_d",
+            "input": {"command": "ls"}, "permission_suggestions": [
+                {"type": "addDirectories", "directories": [at(&link)],
+                 "destination": "localSettings"}]});
+        for req in [search, suggested] {
+            std::fs::remove_file(&link).ok();
+            symlink(&seen, &link).unwrap();
+            let ask = ask_of(&req);
+            assert_eq!(ask.save.len(), 1, "{req}");
+            assert!(ask.save[0].contains(&at(&seen)), "{:?}", ask.save);
+            // Re-pointed while the prompt is open.
+            std::fs::remove_file(&link).unwrap();
+            symlink(&secret, &link).unwrap();
+            for answer in [Answer::Always, Answer::Session] {
+                let r = reply_to(&ask, &req, &answer);
+                let sent = r["updatedPermissions"].as_array().unwrap();
+                let lines = saves(sent);
+                if answer == Answer::Always {
+                    assert_eq!(lines, ask.save);
+                } else {
+                    assert_eq!(lines, for_session(&ask.save));
+                }
+                assert!(!r.to_string().contains("secret"), "{r}");
+            }
+            // What a reply worked out afresh would have sent instead.
+            assert!(reply(&req, &Answer::Always).to_string().contains("secret"));
+        }
+    }
+
+    /// #226 review: a folder above home through another spelling of it
+    /// gets no rule. A fake firmlink layout under temp: a data volume
+    /// (`System/Volumes/Data`) holding home's copy, and the folders above
+    /// it, which hold home only through the data volume's spelling.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_above_home_through_the_data_volume_gets_no_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("Users/me");
+        std::fs::create_dir_all(home.join("src")).unwrap();
+        let system = root.join("System");
+        let data = system.join("Volumes/Data");
+        let at = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        let firmlinks = format!(
+            "{}\tUsers\nrelative\tx\n{}\t../up\n/no-tab\n",
+            at(&root.join("Users")),
+            at(&root.join("Applications"))
+        );
+        let with = Volumes::new(&data, &firmlinks);
+        assert_eq!(with.firmlinks, vec![(root.join("Users"), "Users".into())]);
+        let without = Volumes::new(&data, "");
+        // Through the firmlink: Data/Users/me, made as a folder here.
+        std::fs::create_dir_all(data.join("Users/me")).unwrap();
+        std::fs::create_dir_all(data.join("Users/other")).unwrap();
+        std::fs::create_dir_all(system.join("Library")).unwrap();
+        let real = |d: &std::path::Path, v: &Volumes| real_folder_in(d, Some(&home), v);
+        for d in [
+            system.clone(),
+            system.join("Volumes"),
+            data.clone(),
+            data.join("Users"),
+            data.join("Users/me"),
+        ] {
+            assert_eq!(real(&d, &with), None, "{d:?}");
+        }
+        assert_eq!(
+            real(&data.join("Users/other"), &with),
+            Some(at(&data.join("Users/other")))
+        );
+        assert_eq!(
+            real(&system.join("Library"), &with),
+            Some(at(&system.join("Library")))
+        );
+        assert_eq!(real(&home.join("src"), &with), Some(at(&home.join("src"))));
+        // With no firmlink list, the data volume's spelling of home's
+        // whole path still puts the folders above that copy above home.
+        let copy = data.join(home.strip_prefix("/").unwrap());
+        std::fs::create_dir_all(&copy).unwrap();
+        for d in [system.clone(), system.join("Volumes"), data.clone()] {
+            assert_eq!(real(&d, &without), None, "{d:?}");
+        }
+        assert_eq!(real(&copy, &without), None);
+        // `/Volumes`, whatever is in it.
+        assert_eq!(
+            real_folder_in(std::path::Path::new("/Volumes"), Some(&home), &without),
+            None
+        );
+        assert_eq!(
+            real_folder_in(std::path::Path::new("/Volumes/"), None, &without),
+            None
+        );
+    }
+
+    /// #226 review: a folder whose own entry is `/`, home or a folder
+    /// above it (a link here, a bind mount on Linux) holds home and gets no
+    /// rule; an entry inside home doesn't count. Only direct entries are
+    /// read, so a link one level further down isn't seen.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_an_entry_that_is_home_or_above_gets_no_rule() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("Home");
+        std::fs::create_dir_all(home.join("src")).unwrap();
+        let at = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        for (name, to) in [
+            ("root", std::path::PathBuf::from("/")),
+            ("home", home.clone()),
+            ("above", root.clone()),
+        ] {
+            let box_ = root.join(format!("box-{name}"));
+            std::fs::create_dir(&box_).unwrap();
+            symlink(&to, box_.join("entry")).unwrap();
+            assert_eq!(shown_folder(&at(&box_), Some(&home)), None, "{name}");
+            for tool in SEARCHES {
+                assert_eq!(search_rule(tool, &at(&box_), &home), None, "{tool} {name}");
+            }
+        }
+        let fine = root.join("box-src");
+        std::fs::create_dir(&fine).unwrap();
+        symlink(home.join("src"), fine.join("entry")).unwrap();
+        std::fs::write(fine.join("file"), "x").unwrap();
+        assert_eq!(
+            search_rule("Grep", &at(&fine), &home),
+            Some(format!("Read(/{}/**)", at(&fine)))
+        );
+        let deep = root.join("deep");
+        std::fs::create_dir_all(deep.join("one")).unwrap();
+        symlink("/", deep.join("one/entry")).unwrap();
+        assert_eq!(
+            search_rule("LS", &at(&deep), &home),
+            Some(format!("Read(/{}/**)", at(&deep)))
+        );
+    }
+
+    /// #226 review: a folder whose real path can't be told gets no rule
+    /// and no `add folder` line: a broken link, a loop of links, a folder
+    /// that can't be read (where the filesystem enforces that), a file
+    /// where a folder should be. A folder that isn't there at all still
+    /// gets one, where it would be.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_resolved_gets_no_rule() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("Home");
+        std::fs::create_dir(&home).unwrap();
+        symlink(root.join("nowhere"), root.join("broken")).unwrap();
+        symlink(root.join("loop-b"), root.join("loop-a")).unwrap();
+        symlink(root.join("loop-a"), root.join("loop-b")).unwrap();
+        std::fs::write(root.join("file"), "x").unwrap();
+        let at = |p: std::path::PathBuf| p.to_str().unwrap().to_string();
+        let no_rule = |d: &str| {
+            let d = at(root.join(d));
+            assert_eq!(shown_folder(&d, Some(&home)), None, "{d}");
+            for tool in SEARCHES {
+                assert_eq!(search_rule(tool, &d, &home), None, "{tool} {d}");
+            }
+        };
+        let none = |d: &str| {
+            let p = root.join(d);
+            assert_eq!(real_path(&p), None, "{d}");
+            no_rule(d);
+        };
+        for d in ["broken", "broken/new", "loop-a", "loop-a/x", "file/x"] {
+            none(d);
+        }
+        assert_eq!(
+            search_rule("Glob", &at(root.join("new/deeper")), &home),
+            Some(format!("Read(/{}/**)", at(root.join("new/deeper"))))
+        );
+        // A folder that can't be searched, or can't be listed.
+        let locked = root.join("locked");
+        std::fs::create_dir_all(locked.join("inner")).unwrap();
+        let unlisted = root.join("unlisted");
+        std::fs::create_dir(&unlisted).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&unlisted, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let enforced = std::fs::read_dir(&locked).is_err();
+        if enforced {
+            none("locked/inner");
+            none("locked/inner/new");
+            // Its path resolves, but its entries can't be checked.
+            assert!(std::fs::read_dir(&unlisted).is_err());
+            no_rule("unlisted");
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&unlisted, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// #226 review: a real path with an invisible character gets no rule,
+    /// though the link that leads there is plain.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_folder_with_an_invisible_character_gets_no_rule() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("Home");
+        std::fs::create_dir(&home).unwrap();
+        for (i, odd) in ["a\u{200b}b", "a\u{202e}b", "a\u{feff}b", "a\u{a0}b"]
+            .into_iter()
+            .enumerate()
+        {
+            let real = root.join(odd);
+            std::fs::create_dir(&real).unwrap();
+            let link = root.join(format!("plain-{i}"));
+            symlink(&real, &link).unwrap();
+            let link = link.to_str().unwrap();
+            assert_eq!(search_rule("Grep", link, &home), None, "{odd:?}");
+            assert_eq!(shown_folder(link, Some(&home)), None, "{odd:?}");
+        }
+    }
+
     /// #208: mixed suggestions. The prompt's lines and the reply match
     /// exactly, for "always" and "for this session"; the kinds the prompt
     /// doesn't show are never sent and never count against the lines that
@@ -1857,17 +2464,22 @@ mod tests {
         // A person's refusal without a reason still stops the turn on
         // screen, but never anyone else (D109).
         assert_eq!(reply(&req, &Answer::Deny(None))["interrupt"], true);
+        let by_ = |by: &By| Ask {
+            by: by.clone(),
+            ..ask_of(&req)
+        };
         assert_eq!(
-            reply_by(&req, &Answer::Deny(None), &By::Turn)["interrupt"],
+            reply_to(&by_(&By::Turn), &req, &Answer::Deny(None))["interrupt"],
             true
         );
         for by in [By::Agent("a".into()), By::Own, By::Other] {
-            let r = reply_by(&req, &Answer::Deny(None), &by);
+            let ask = by_(&by);
+            let r = reply_to(&ask, &req, &Answer::Deny(None));
             assert_eq!(r["behavior"], "deny");
             assert_eq!(r["interrupt"], false, "{by:?}");
-            let r = reply_by(&req, &Answer::Deny(Some("no".into())), &by);
+            let r = reply_to(&ask, &req, &Answer::Deny(Some("no".into())));
             assert_eq!(r["interrupt"], false, "{by:?}");
-            assert_eq!(reply_by(&req, &Answer::Once, &by)["behavior"], "allow");
+            assert_eq!(reply_to(&ask, &req, &Answer::Once)["behavior"], "allow");
         }
         assert_eq!(By::Own.heading().as_deref(), Some(OWN_TURN_HEADING));
         assert_eq!(By::Turn.heading(), None);
