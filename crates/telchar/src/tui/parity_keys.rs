@@ -681,7 +681,7 @@ fn oc_dialog_prompt_submit_wins_when_return_is_also_input_newline() {
     // The text field's Enter moves to the Submit tab; the next submits.
     a.on_key(plain(KeyCode::Enter));
     a.on_key(plain(KeyCode::Enter));
-    assert!(a.modal.is_none());
+    assert!(a.modal().is_none());
     assert_eq!(
         rx.try_recv().unwrap(),
         Some(vec![vec!["draft".to_string()]])
@@ -709,13 +709,13 @@ fn oc_dialog_prompt_submit_can_be_rebound_separately_from_input_submit() {
     } }));
     let mut rx = question(&mut a);
     a.on_key(plain(KeyCode::Enter));
-    assert!(a.modal.is_some());
+    assert!(a.modal().is_some());
     assert!(
-        matches!(&a.modal, Some(Modal::Question { form, .. }) if form.editor.text() == "draft")
+        matches!(a.modal(), Some(Modal::Question { form, .. }) if form.editor.text() == "draft")
     );
     a.on_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
     a.on_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
-    assert!(a.modal.is_none());
+    assert!(a.modal().is_none());
     assert_eq!(
         rx.try_recv().unwrap(),
         Some(vec![vec!["draft".to_string()]])
@@ -732,7 +732,7 @@ fn oc_dialog_prompt_submit_can_be_disabled() {
     let _rx = question(&mut a);
     a.on_key(plain(KeyCode::Enter));
     assert!(
-        matches!(&a.modal, Some(Modal::Question { form, .. }) if form.editor.text() == "draft" && !form.confirm())
+        matches!(a.modal(), Some(Modal::Question { form, .. }) if form.editor.text() == "draft" && !form.confirm())
     );
 }
 

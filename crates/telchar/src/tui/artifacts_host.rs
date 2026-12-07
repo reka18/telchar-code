@@ -149,6 +149,17 @@ pub(crate) fn picker(items: &[Record]) -> Picker {
     p
 }
 
+/// `/artifacts`' list: a picker to open one, or a notice when there are
+/// none. A person asked for it, so it opens over an open prompt, which
+/// shows again once it closes (#204).
+pub(super) fn show_list(app: &mut super::app::App, items: &[Record]) {
+    if items.is_empty() {
+        app.notice(artifacts::listing(items));
+    } else {
+        app.open(Modal::Picker(picker(items)));
+    }
+}
+
 impl Runner {
     /// The session whose bucket this tab's session uses, by `db`: its root
     /// session's (a subagent's session shares it), also while a turn runs.
@@ -181,11 +192,7 @@ impl Runner {
         match sub {
             "" => {
                 let items = core_artifact::list(&db, &buckets, &owner);
-                if items.is_empty() {
-                    self.app.notice(artifacts::listing(&items));
-                } else {
-                    self.app.modal = Some(Modal::Picker(picker(&items)));
-                }
+                show_list(&mut self.app, &items);
             }
             "list" => {
                 let items = core_artifact::list(&db, &buckets, &owner);
@@ -222,7 +229,7 @@ impl Runner {
             return;
         }
         let openable = artifacts::offers_browser(&rec);
-        self.app.modal = Some(Modal::Artifact(Box::new(ArtifactView::new(
+        self.app.open(Modal::Artifact(Box::new(ArtifactView::new(
             rec, &bytes, cut, openable,
         ))));
     }
@@ -340,7 +347,7 @@ impl Runner {
                     dest: p,
                     root,
                 });
-                self.app.modal = Some(Modal::Picker(picker));
+                self.app.open(Modal::Picker(picker));
             }
             Err(SaveError::Exists(p)) => self
                 .app

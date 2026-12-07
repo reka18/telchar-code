@@ -329,7 +329,7 @@ impl T {
         }
     }
     fn form(&self) -> &form::Form {
-        match &self.app.modal {
+        match self.app.modal() {
             Some(Modal::Question { form, .. }) => form,
             _ => panic!("no form open"),
         }
@@ -349,7 +349,7 @@ impl T {
             .map(|a| serde_json::to_value(a).unwrap())
     }
     fn closed(&self) -> bool {
-        self.app.modal.is_none()
+        self.app.modal().is_none()
     }
 }
 
@@ -780,7 +780,11 @@ fn picker(a: &mut App) {
             current: false,
         })
         .collect();
-    a.modal = Some(Modal::Picker(Picker::new(Pick::Session, "Sessions", items)));
+    a.set_modal(Some(Modal::Picker(Picker::new(
+        Pick::Session,
+        "Sessions",
+        items,
+    ))));
 }
 
 fn ask(a: &mut App, q: Value) -> Receiver<Option<Answer>> {
@@ -813,7 +817,7 @@ fn oc_arriving_choice_question_keeps_focus_with_an_open_dialog_until_it_closes()
     for c in " 2".chars() {
         a.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
-    let Some(Modal::Picker(p)) = &a.modal else {
+    let Some(Modal::Picker(p)) = a.modal() else {
         panic!("the picker keeps the keys")
     };
     assert_eq!(p.filter, " 2");
@@ -862,14 +866,14 @@ fn oc_arriving_text_question_does_not_steal_editor_focus_from_an_open_dialog() {
 fn oc_escape_closes_an_open_command_palette_instead_of_cancelling_an_arriving_question() {
     let mut a = App::new();
     a.open_palette();
-    assert!(matches!(&a.modal, Some(Modal::Picker(p)) if p.kind == Pick::Command));
+    assert!(matches!(a.modal(), Some(Modal::Picker(p)) if p.kind == Pick::Command));
     let mut rx = ask(
         &mut a,
         json!({ "key": "approach", "type": "string",
             "options": [{ "value": "a", "label": "Option A" }, { "value": "b", "label": "Option B" }] }),
     );
     a.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(!matches!(&a.modal, Some(Modal::Picker(_))));
+    assert!(!matches!(a.modal(), Some(Modal::Picker(_))));
     assert!(rx.try_recv().is_err());
     assert!(shows(&a, "Option A"));
     a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));

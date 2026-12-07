@@ -91,7 +91,7 @@ fn composer(tab: panel::Tab, keybinds: Value) -> App {
 }
 
 fn open(a: &App) -> bool {
-    matches!(a.modal, Some(Modal::Panel(_)))
+    matches!(a.modal(), Some(Modal::Panel(_)))
 }
 
 // composer-keymap.test.tsx: "disabled subagent bindings have no component fallbacks"
@@ -198,7 +198,7 @@ fn oc_configured_composer_bindings_work_with_a_draft() {
 fn oc_ctrl_c_closes_the_active_composer() {
     let mut a = composer(panel::Tab::Shell, json!({}));
     a.on_key(ctrl('c'));
-    assert!(a.modal.is_none());
+    assert!(a.modal().is_none());
 }
 
 // composer-keymap.test.tsx: "shell output respects a configured binding with a focused textarea"
@@ -212,7 +212,7 @@ fn oc_shell_output_respects_a_configured_binding() {
     assert!(open(&a));
     a.on_key(ctrl('o'));
     assert!(frame(&a, 100, 30).contains("Shell output"));
-    let Some(Modal::ShellOutput(v)) = &a.modal else {
+    let Some(Modal::ShellOutput(v)) = a.modal() else {
         panic!("no viewer")
     };
     assert_eq!(v.id, "sh-a");
@@ -224,7 +224,7 @@ fn oc_shell_output_respects_a_configured_binding() {
 fn down_opens_the_panel_when_it_has_something() {
     let mut a = App::new();
     a.on_key(key(KeyCode::Down));
-    assert!(a.modal.is_none());
+    assert!(a.modal().is_none());
     a.entries.push(sub("child-a", "First", SubStatus::Running));
     a.on_key(key(KeyCode::Down));
     assert!(open(&a));
@@ -305,7 +305,7 @@ fn viewer(output: &str) -> V {
 
 impl V {
     fn view(&mut self) -> &mut panel::ShellView {
-        match &mut self.app.modal {
+        match self.app.modal_mut() {
             Some(Modal::ShellOutput(v)) => v,
             _ => panic!("no viewer"),
         }
@@ -498,12 +498,12 @@ fn split_characters_and_controls_in_output() {
 
 fn mcp(status: super::mcp_view::Status) -> App {
     let mut a = App::new();
-    a.modal = Some(Modal::Mcp(super::mcp_view::McpView::new(vec![
+    a.set_modal(Some(Modal::Mcp(super::mcp_view::McpView::new(vec![
         super::mcp_view::Server {
             name: "linear".into(),
             status,
         },
-    ])));
+    ]))));
     a
 }
 
@@ -560,7 +560,7 @@ fn oc_opens_an_investigation_draft_for_a_failed_mcp_server() {
     let Some(Action::Investigate(prompt)) = a.on_key(key(KeyCode::Char('i'))) else {
         panic!("no investigation")
     };
-    assert!(a.modal.is_none());
+    assert!(a.modal().is_none());
     for s in [
         "OpenCode component failed in the current project",
         "MCP server: linear",
