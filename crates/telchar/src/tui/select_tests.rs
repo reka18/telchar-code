@@ -208,7 +208,7 @@ fn dragging_past_the_edge_scrolls_and_a_click_or_esc_clears() {
     app.select_event(Press::Down, 7, 5, t + std::time::Duration::from_secs(9));
     assert_eq!(app.select.unwrap().mode, Mode::Char);
     // In a dialog, nothing is selected.
-    app.modal = Some(super::super::app::Modal::Help(0));
+    app.set_modal(Some(super::super::app::Modal::Help(0)));
     app.select_event(Press::Down, 7, 5, t + std::time::Duration::from_secs(20));
     assert!(app.select.is_none());
 }

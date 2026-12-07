@@ -1059,19 +1059,19 @@ mod tests {
             &env(&[("ANTHROPIC_API_KEY", "sk-ant-env-secret")]),
         );
         let mut a = App::new();
-        a.modal = Some(Modal::Login(Box::new(LoginView::new(choices, help))));
+        a.set_modal(Some(Modal::Login(Box::new(LoginView::new(choices, help)))));
         (a, d)
     }
 
     fn view(a: &App) -> &LoginView {
-        match &a.modal {
+        match a.modal() {
             Some(Modal::Login(v)) => v,
             _ => panic!("the picker is not open"),
         }
     }
 
     fn view_mut(a: &mut App) -> &mut LoginView {
-        match &mut a.modal {
+        match a.modal_mut() {
             Some(Modal::Login(v)) => v,
             _ => panic!("the picker is not open"),
         }
@@ -1121,7 +1121,7 @@ mod tests {
         }
         assert!(view(&a).filter.is_empty());
         assert_eq!(a.on_key(key(KeyCode::Esc)), None);
-        assert!(a.modal.is_none());
+        assert!(a.modal().is_none());
     }
 
     #[test]
@@ -1207,14 +1207,12 @@ mod tests {
     #[test]
     fn a_paste_into_the_port_dialog_goes_to_its_field() {
         let mut a = App::new();
-        a.modal = Some(Modal::Port(Box::new(crate::tui::port_view::PortView::new(
-            "omlx",
-            "oMLX (local)",
-            "oMLX isn't answering.",
+        a.set_modal(Some(Modal::Port(Box::new(
+            crate::tui::port_view::PortView::new("omlx", "oMLX (local)", "oMLX isn't answering."),
         ))));
         a.on_paste("8001\nsecond line");
         assert!(a.input.is_empty(), "{:?}", a.input.text());
-        let Some(Modal::Port(v)) = &a.modal else {
+        let Some(Modal::Port(v)) = a.modal() else {
             panic!()
         };
         assert_eq!(v.typed, "8001");
@@ -1260,7 +1258,7 @@ mod tests {
         type_text(&mut a, "fireworks");
         let k = key(KeyCode::Char('s'));
         assert_eq!(crate::tui::key_log_line(&a, &k), "<secret>");
-        a.modal = None;
+        a.set_modal(None);
         assert_eq!(crate::tui::key_log_line(&a, &k), "s");
         assert_eq!(
             crate::tui::key_log_line(
@@ -1627,7 +1625,7 @@ mod tests {
         .unwrap();
         let (choices, help) = load(&config, &file, &env(&[]));
         let mut a = App::new();
-        a.modal = Some(Modal::Login(Box::new(LoginView::new(choices, help))));
+        a.set_modal(Some(Modal::Login(Box::new(LoginView::new(choices, help)))));
         type_text(&mut a, "evil");
         let f = frame(&a);
         assert!(!f.contains('\x1b') && !f.contains('\x07'), "{f:?}");

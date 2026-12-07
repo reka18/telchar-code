@@ -151,12 +151,12 @@ fn the_wheel_never_answers_a_permission_prompt() {
     let mut a = long(200);
     let long_title: String = (0..80).map(|i| format!("$ step {i}\n")).collect();
     let (m, mut rx) = permission(&long_title);
-    a.modal = Some(m);
+    a.set_modal(Some(m));
     draw(&a);
     let d = a.areas.get().dialog.expect("the dialog was drawn");
     let (c, r) = (d.x + 3, d.y + 2);
     notch(&mut a, c, r, false);
-    let Some(Modal::Permission { scroll, .. }) = &a.modal else {
+    let Some(Modal::Permission { scroll, .. }) = a.modal() else {
         panic!("the dialog closed")
     };
     assert_eq!(scroll.get(), 3, "the request's text scrolls");
@@ -166,7 +166,7 @@ fn the_wheel_never_answers_a_permission_prompt() {
         assert_eq!(notch(&mut a, c, r, i % 3 == 0), None);
     }
     assert!(
-        matches!(a.modal, Some(Modal::Permission { .. })),
+        matches!(a.modal(), Some(Modal::Permission { .. })),
         "still asking"
     );
     assert!(
@@ -182,7 +182,7 @@ fn the_wheel_never_answers_a_permission_prompt() {
 fn the_wheel_outside_a_permission_prompt_scrolls_the_transcript_behind() {
     let mut a = long(200);
     let (m, _rx) = permission("$ ls");
-    a.modal = Some(m);
+    a.set_modal(Some(m));
     draw(&a);
     let d = a.areas.get().dialog.unwrap();
     let t = a.areas.get().transcript.unwrap();
@@ -190,26 +190,26 @@ fn the_wheel_outside_a_permission_prompt_scrolls_the_transcript_behind() {
     assert!(d.y > t.y + 1, "{d:?} {t:?}");
     notch(&mut a, 5, t.y, true);
     assert_eq!(a.scroll, 3);
-    assert!(matches!(a.modal, Some(Modal::Permission { .. })));
+    assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
 }
 
 #[test]
 fn the_help_scrolls_and_stops_at_its_end() {
     let mut a = long(10);
-    a.modal = Some(Modal::Help(0));
+    a.set_modal(Some(Modal::Help(0)));
     draw(&a);
     let d = a.areas.get().dialog.unwrap();
     let max = a.areas.get().dialog_max.unwrap();
     assert!(max > 3, "the help is taller than the screen: {max}");
     notch(&mut a, d.x + 2, d.y + 2, false);
-    assert!(matches!(a.modal, Some(Modal::Help(3))));
+    assert!(matches!(a.modal(), Some(Modal::Help(3))));
     for _ in 0..500 {
         notch(&mut a, d.x + 2, d.y + 2, false);
     }
-    assert!(matches!(a.modal, Some(Modal::Help(n)) if n == max));
+    assert!(matches!(a.modal(), Some(Modal::Help(n)) if *n == max));
     // Back up at once: nothing piled up past the end.
     notch(&mut a, d.x + 2, d.y + 2, true);
-    assert!(matches!(a.modal, Some(Modal::Help(n)) if n == max - 3));
+    assert!(matches!(a.modal(), Some(Modal::Help(n)) if *n == max - 3));
 }
 
 #[test]
@@ -223,25 +223,29 @@ fn the_wheel_moves_a_pickers_selection_but_never_picks() {
             current: false,
         })
         .collect();
-    a.modal = Some(Modal::Picker(Picker::new(Pick::Model, "Models", items)));
+    a.set_modal(Some(Modal::Picker(Picker::new(
+        Pick::Model,
+        "Models",
+        items,
+    ))));
     draw(&a);
     let d = a.areas.get().dialog.unwrap();
     notch(&mut a, d.x + 2, d.y + 3, false);
-    let Some(Modal::Picker(p)) = &a.modal else {
+    let Some(Modal::Picker(p)) = a.modal() else {
         panic!()
     };
     assert_eq!(p.sel, 3);
     for _ in 0..50 {
         assert_eq!(notch(&mut a, d.x + 2, d.y + 3, false), None);
     }
-    let Some(Modal::Picker(p)) = &a.modal else {
+    let Some(Modal::Picker(p)) = a.modal() else {
         panic!("the picker closed")
     };
     assert_eq!(p.sel, 29, "stops at the last row");
     for _ in 0..50 {
         notch(&mut a, d.x + 2, d.y + 3, true);
     }
-    let Some(Modal::Picker(p)) = &a.modal else {
+    let Some(Modal::Picker(p)) = a.modal() else {
         panic!()
     };
     assert_eq!(p.sel, 0);
@@ -259,7 +263,11 @@ fn a_theme_picker_previews_what_the_wheel_moves_to() {
             current: false,
         })
         .collect();
-    a.modal = Some(Modal::Picker(Picker::new(Pick::Theme, "Themes", items)));
+    a.set_modal(Some(Modal::Picker(Picker::new(
+        Pick::Theme,
+        "Themes",
+        items,
+    ))));
     draw(&a);
     let d = a.areas.get().dialog.unwrap();
     assert_eq!(

@@ -271,7 +271,7 @@ fn with_agents() -> App {
 }
 
 fn panel_open(a: &App) -> Option<&panel::Panel> {
-    match &a.modal {
+    match a.modal() {
         Some(Modal::Panel(p)) => Some(p),
         _ => None,
     }
@@ -439,7 +439,7 @@ fn hinted(a: &mut App, text: &str) {
 fn the_quit_keys_take_two_presses_within_a_second() {
     let (mut a, t) = clocked();
     assert_eq!(a.on_key(ctrl('c')), Some(Action::QuitArmed));
-    assert!(!a.quit && a.modal.is_none(), "no question");
+    assert!(!a.quit && a.modal().is_none(), "no question");
     assert_eq!(a.quit_key, "ctrl+c");
     hinted(&mut a, "Press ctrl+c again to quit");
     let f = frame(&a, 100, 20);

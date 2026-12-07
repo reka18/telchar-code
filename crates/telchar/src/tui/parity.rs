@@ -152,12 +152,12 @@ fn picker(labels: &[&str]) -> App {
             current: false,
         })
         .collect();
-    a.modal = Some(Modal::Picker(Picker::new(Pick::Model, "Pick", items)));
+    a.set_modal(Some(Modal::Picker(Picker::new(Pick::Model, "Pick", items))));
     a
 }
 
 fn filter(a: &App) -> Option<(String, usize)> {
-    match &a.modal {
+    match a.modal() {
         Some(Modal::Picker(p)) => Some((p.filter.clone(), p.shown.len())),
         _ => None,
     }
@@ -173,7 +173,7 @@ fn oc_ctrl_c_clears_a_picker_filter_before_closing_it() {
     assert_eq!(a.on_key(ctrl('c')), None);
     assert_eq!(filter(&a), Some((String::new(), 1)), "still open");
     a.on_key(ctrl('c'));
-    assert!(a.modal.is_none());
+    assert!(a.modal().is_none());
     assert!(!a.quit);
 }
 
@@ -185,9 +185,9 @@ fn oc_a_picker_with_no_matches_still_closes() {
     typ(&mut a, "zzz");
     assert_eq!(filter(&a), Some(("zzz".into(), 0)));
     assert_eq!(a.on_key(key(KeyCode::Enter)), None, "nothing to choose");
-    assert!(a.modal.is_some());
+    assert!(a.modal().is_some());
     a.on_key(key(KeyCode::Esc));
-    assert!(a.modal.is_none());
+    assert!(a.modal().is_none());
 }
 
 // app-lifecycle.test.tsx: "ctrl+c dismisses autocomplete and shell mode

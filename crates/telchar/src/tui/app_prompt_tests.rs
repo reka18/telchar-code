@@ -57,7 +57,7 @@ fn question(q: &str) -> Vec<Prompt> {
 }
 
 fn title(a: &App) -> Option<String> {
-    match &a.modal {
+    match a.modal() {
         Some(Modal::Permission { req, .. }) => Some(req.title.clone()),
         Some(Modal::Question { .. }) => Some("question".into()),
         _ => None,
@@ -77,7 +77,7 @@ fn a_second_permission_waits_behind_the_first() {
     assert!(rx1.try_recv().is_err(), "the first is still asked");
     assert!(!tx_closed(&a), "the first prompt is kept");
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://a");
-    assert_eq!(a.held.len(), 1);
+    assert_eq!(a.held().len(), 1);
     assert!(a.asking());
     a.on_key(key(KeyCode::Char('y')));
     assert_eq!(rx1.try_recv().unwrap(), Reply::Once);
@@ -85,11 +85,11 @@ fn a_second_permission_waits_behind_the_first() {
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://b");
     a.on_key(key(KeyCode::Char('n')));
     assert_eq!(rx2.try_recv().unwrap(), Reply::Reject(None));
-    assert!(a.modal.is_none() && a.held.is_empty());
+    assert!(a.modal().is_none() && a.held().is_empty());
 }
 
 fn tx_closed(a: &App) -> bool {
-    match &a.modal {
+    match a.modal() {
         Some(Modal::Permission { reply: Some(r), .. }) => r.is_closed(),
         _ => true,
     }
@@ -106,10 +106,10 @@ fn a_question_waits_behind_a_permission_and_the_other_way_round() {
     a.on_event(Ev::Permission(fetch("https://census"), ptx));
     a.on_event(Ev::Question(question("Dates?"), qtx));
     assert!(prx.try_recv().is_err());
-    assert!(matches!(a.modal, Some(Modal::Permission { .. })));
+    assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
     a.on_key(key(KeyCode::Char('y')));
     assert_eq!(prx.try_recv().unwrap(), Reply::Once);
-    assert!(matches!(a.modal, Some(Modal::Question { .. })));
+    assert!(matches!(a.modal(), Some(Modal::Question { .. })));
     a.on_key(key(KeyCode::Char('1')));
     assert_eq!(qrx.try_recv().unwrap(), Some(vec![vec!["Yes".to_string()]]));
 
@@ -119,10 +119,10 @@ fn a_question_waits_behind_a_permission_and_the_other_way_round() {
     a.on_event(Ev::Question(question("Dates?"), qtx));
     a.on_event(Ev::Permission(fetch("https://census"), ptx));
     assert!(qrx.try_recv().is_err(), "the question isn't dismissed");
-    assert!(matches!(a.modal, Some(Modal::Question { .. })));
+    assert!(matches!(a.modal(), Some(Modal::Question { .. })));
     a.on_key(key(KeyCode::Char('2')));
     assert_eq!(qrx.try_recv().unwrap(), Some(vec![vec!["No".to_string()]]));
-    assert!(matches!(a.modal, Some(Modal::Permission { .. })));
+    assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
     a.on_key(key(KeyCode::Char('y')));
     assert_eq!(prx.try_recv().unwrap(), Reply::Once);
 }
@@ -173,7 +173,7 @@ fn a_held_prompt_nobody_waits_for_is_skipped() {
     a.on_event(Ev::Permission(fetch("https://e"), tx5));
     drop(rx5);
     a.prompt_closed("Phone");
-    assert!(a.held.is_empty());
+    assert!(a.held().is_empty());
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://d");
 }
 
@@ -199,7 +199,7 @@ fn a_withdrawn_prompt_goes_shown_or_held() {
     drop(rx2);
     a.on_event(withdrawn(2));
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://a");
-    assert_eq!(a.held.len(), 1);
+    assert_eq!(a.held().len(), 1);
     assert!(!a
         .entries
         .iter()
@@ -209,7 +209,7 @@ fn a_withdrawn_prompt_goes_shown_or_held() {
     a.prompt_guard = std::time::Duration::from_secs(30);
     a.on_event(withdrawn(1));
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://c");
-    assert!(a.held.is_empty());
+    assert!(a.held().is_empty());
     assert!(a
         .entries
         .iter()
@@ -223,7 +223,7 @@ fn a_withdrawn_prompt_goes_shown_or_held() {
     a.guard_until = None;
     a.on_key(key(KeyCode::Char('y')));
     assert_eq!(rx3.try_recv().unwrap(), Reply::Once);
-    assert!(a.modal.is_none());
+    assert!(a.modal().is_none());
 }
 
 // A phone answering one prompt while Claude Code withdraws another, both
@@ -250,9 +250,9 @@ fn a_withdrawal_and_a_phone_answer_at_once_keep_their_notices() {
         by: "Claude Code".into(),
     });
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://a");
-    assert!(a.held.is_empty());
+    assert!(a.held().is_empty());
     a.on_event(Ev::PromptClosed { by: "Phone".into() });
-    assert!(a.modal.is_none());
+    assert!(a.modal().is_none());
     let notices: Vec<&String> = a
         .entries
         .iter()
@@ -286,7 +286,7 @@ fn cancelling_refuses_held_prompts_too() {
     assert_eq!(rx1.try_recv().unwrap(), Reply::Reject(None));
     assert_eq!(rx2.try_recv().unwrap(), Reply::Reject(None));
     assert_eq!(qrx.try_recv().unwrap(), None);
-    assert!(a.modal.is_none() && a.held.is_empty());
+    assert!(a.modal().is_none() && a.held().is_empty());
 }
 
 // Ctrl+C closes only the open dialog: a prompt waiting behind help (or
@@ -296,12 +296,12 @@ fn cancelling_refuses_held_prompts_too() {
 fn ctrl_c_closes_only_the_open_dialog() {
     let mut a = App::new();
     let (qtx, mut qrx) = oneshot::channel();
-    a.modal = Some(Modal::Help(0));
+    a.set_modal(Some(Modal::Help(0)));
     a.on_event(Ev::Question(question("Q?"), qtx));
-    assert!(matches!(a.modal, Some(Modal::Help(_))));
+    assert!(matches!(a.modal(), Some(Modal::Help(_))));
     assert_eq!(a.on_key(ctrl_c()), None);
     assert!(qrx.try_recv().is_err(), "the held question isn't dismissed");
-    assert!(matches!(a.modal, Some(Modal::Question { .. })));
+    assert!(matches!(a.modal(), Some(Modal::Question { .. })));
 
     let mut a = App::new();
     let (tx1, mut rx1) = oneshot::channel();
@@ -325,11 +325,11 @@ fn a_dialog_over_a_prompt_keeps_it() {
     let (tx, mut rx) = oneshot::channel();
     a.on_event(Ev::Permission(fetch("https://a"), tx));
     a.cover(Modal::DiffHelp(0));
-    assert!(matches!(a.modal, Some(Modal::DiffHelp(_))));
+    assert!(matches!(a.modal(), Some(Modal::DiffHelp(_))));
     assert!(rx.try_recv().is_err(), "not refused");
     assert!(a.permission_held());
     a.on_key(key(KeyCode::Esc));
-    assert!(matches!(a.modal, Some(Modal::Permission { .. })));
+    assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
     a.on_key(key(KeyCode::Char('y')));
     assert_eq!(rx.try_recv().unwrap(), Reply::Once);
 }
@@ -350,7 +350,7 @@ fn person(
         while let Ok(ev) = rx.try_recv() {
             a.on_event(ev);
         }
-        if a.modal.is_some() {
+        if a.modal().is_some() {
             let k = answer(a);
             a.on_key(key(k));
             answered += 1;
@@ -390,8 +390,8 @@ fn concurrent_asks_through_the_bridge_each_get_the_persons_answer() {
         let ev = rx.blocking_recv().unwrap();
         a.on_event(ev);
     }
-    assert_eq!(a.held.len(), 2);
-    person(&mut a, &mut rx, 3, |a| match &a.modal {
+    assert_eq!(a.held().len(), 2);
+    person(&mut a, &mut rx, 3, |a| match a.modal() {
         Some(Modal::Question { .. }) => KeyCode::Char('1'),
         _ => KeyCode::Char('y'),
     });
@@ -425,7 +425,7 @@ fn many_concurrent_asks_are_each_answered_by_the_person() {
     let mut a = App::new();
     // Odd URLs are allowed once, even ones always; every question gets
     // its second choice.
-    person(&mut a, &mut rx, N, |a| match &a.modal {
+    person(&mut a, &mut rx, N, |a| match a.modal() {
         Some(Modal::Question { .. }) => KeyCode::Char('2'),
         Some(Modal::Permission { req, .. }) => {
             let n: usize = req.title.rsplit('/').next().unwrap().parse().unwrap();
@@ -444,7 +444,7 @@ fn many_concurrent_asks_are_each_answered_by_the_person() {
         };
         assert_eq!(got, want, "ask {i}");
     }
-    assert!(a.modal.is_none() && a.held.is_empty());
+    assert!(a.modal().is_none() && a.held().is_empty());
 }
 
 // A prompt held behind a dialog that closed outside a key (a picker whose
@@ -455,14 +455,14 @@ fn held_prompts_show_at_once_when_nothing_is_open() {
     let mut a = App::new();
     let (qtx, mut qrx) = oneshot::channel();
     let (ptx, mut prx) = oneshot::channel();
-    a.modal = Some(Modal::Help(0));
+    a.set_modal(Some(Modal::Help(0)));
     a.on_event(Ev::Question(question("Q?"), qtx));
-    assert!(matches!(a.modal, Some(Modal::Help(_))));
+    assert!(matches!(a.modal(), Some(Modal::Help(_))));
     // Closed by the runner, not by a key: nothing unholds it yet.
-    a.modal = None;
+    a.set_modal(None);
     a.on_event(Ev::Permission(fetch("https://a"), ptx));
     assert!(
-        matches!(a.modal, Some(Modal::Question { .. })),
+        matches!(a.modal(), Some(Modal::Question { .. })),
         "the held question shows at once"
     );
     assert!(a.permission_held());
@@ -483,11 +483,11 @@ fn the_diff_source_chooser_keeps_a_waiting_prompt() {
     let (tx, mut rx) = oneshot::channel();
     a.on_event(Ev::Permission(fetch("https://a"), tx));
     a.open_diff_source();
-    assert!(matches!(a.modal, Some(Modal::Picker(_))));
+    assert!(matches!(a.modal(), Some(Modal::Picker(_))));
     assert!(rx.try_recv().is_err(), "not refused");
     assert!(!tx_closed_held(&a), "still waited for");
     a.on_key(key(KeyCode::Esc));
-    assert!(matches!(a.modal, Some(Modal::Permission { .. })));
+    assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
     // A focused viewer keeps its keys beside a prompt: close it to answer.
     a.diff = None;
     a.on_key(key(KeyCode::Char('y')));
@@ -495,7 +495,7 @@ fn the_diff_source_chooser_keeps_a_waiting_prompt() {
 }
 
 fn tx_closed_held(a: &App) -> bool {
-    a.held.iter().all(|m| match m {
+    a.held().iter().all(|m| match m {
         Modal::Permission { reply: Some(r), .. } => r.is_closed(),
         _ => true,
     })
