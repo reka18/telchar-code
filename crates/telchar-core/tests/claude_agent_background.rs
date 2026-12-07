@@ -2336,7 +2336,55 @@ fn the_history_notices_count_and_stay_on_one_line() {
     );
     assert_eq!(
         registry::history_stopped_notice(1),
-        "stopped 1 background agent: the automatic compaction needs a new Claude Code process to go on"
+        "stopped 1 background agent: the compaction after Claude Code rejected the prompt as too long needs a new Claude Code process to go on"
     );
     assert!(registry::history_stopped_notice(2).starts_with("stopped 2 background agents: "));
+    // A long name is cut to 60 characters, controls never pass.
+    let mut long = agents[0].clone();
+    long.description = format!("{}\x1b[2J", "x".repeat(200));
+    let n = registry::history_wait_notice(&[long]);
+    assert!(n.contains(&format!("\"{}…\"", "x".repeat(60))), "{n}");
+    assert!(!n.contains('\x1b'));
+}
+
+// #212: an agent started after the terminal's user agreed (before any
+// shown turn) isn't covered either: the next history change is held, and
+// the stop's notes stay on the agreed agent only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agreement_covers_only_the_agents_it_saw() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            exchange_part(REC, "stop"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-212p").await;
+    within("agreed", t.registry.allow_restart("bg-212p")).await;
+    run.push(
+        &json!({"type": "system", "subtype": "task_started", "task_id": "late",
+        "description": "Started later", "task_type": "local_agent",
+        "tool_use_id": "toolu_late", "is_backgrounded": true}),
+    )
+    .await;
+    until("the late agent runs", || {
+        t.registry.agents("bg-212p").iter().any(|a| a.id == "late")
+    })
+    .await;
+    let parts = t.reply("bg-212p", rewritten()).await;
+    assert!(held(&parts), "{parts:?}");
+    assert!(!run.closed.is_open());
+    let late = t
+        .registry
+        .tasks("bg-212p")
+        .into_iter()
+        .find(|t| t.id == "late")
+        .unwrap();
+    assert!(late.running && late.why.is_none(), "{late:?}");
+    t.close().await;
+    check(&t.fake);
 }

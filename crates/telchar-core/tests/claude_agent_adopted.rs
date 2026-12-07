@@ -1660,3 +1660,167 @@ async fn an_automatic_compaction_stops_the_agents_with_the_reason() {
     close_global().await;
     check(&e.fake);
 }
+
+// #212: the terminal's agreement covers the agents that ran when its user
+// agreed. Once their stop's report turn is shown, an agent the model
+// started again in it isn't stopped by the next history change: that is
+// held (asked about again in the terminal).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agreement_never_covers_an_agent_started_after_it() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            exchange_part(REC, "stop"),
+            expect_interrupt(),
+        ],
+        Timing::default(),
+    );
+    let run = t.launch("ad-212p").await;
+    assert_eq!(
+        within("agreed", t.registry.allow_restart("ad-212p")).await,
+        1
+    );
+    // The stop's report turn, shown; in it the model starts another agent.
+    run.note(&transcript_report());
+    run.push_all(&part_replies(REC, "own-turn")).await;
+    until("the turn waits", || t.registry.turn_waiting("ad-212p")).await;
+    let parts = t.adopt("ad-212p", launched()).await;
+    assert_eq!(error(&parts), None);
+    run.push(&second_agent("b2")).await;
+    until("the new agent runs", || {
+        t.registry.agents("ad-212p").iter().any(|a| a.id == "b2")
+    })
+    .await;
+    let parts = t
+        .reply(
+            "ad-212p",
+            vec![
+                Message::user("<summary>s</summary>"),
+                Message::user(FOLLOWUP),
+            ],
+        )
+        .await;
+    assert!(
+        error(&parts).is_some_and(|e| e.contains(registry::HISTORY_HELD)),
+        "{parts:?}"
+    );
+    assert!(!run.closed.is_open(), "not killed");
+    assert_eq!(t.registry.agents("ad-212p").len(), 1);
+    assert_eq!(run.requests("stop_task").len(), 1, "only the agreed stop");
+    assert_eq!(t.fake.runs().len(), 1);
+    t.close().await;
+    check(&t.fake);
+}
+
+/// A session whose every prompt after the first passes the compaction
+/// ceiling (a window of 100 000 tokens, all but one kept free), with no
+/// background summaries.
+fn tight_session(e: &Env) -> Session {
+    let config: Config = serde_json::from_value(json!({
+        "model": "claude-agent/haiku", "snapshots": false,
+        "compaction": {"background": false, "buffer": 99_999}
+    }))
+    .unwrap();
+    let loaded = Loaded {
+        config,
+        files: vec![],
+        root: e.dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let mut s = Session::new(
+        &loaded,
+        e.dir.path().to_path_buf(),
+        options(),
+        Asked::new(Reply::Once),
+        None,
+    )
+    .unwrap();
+    s.model.context = Some(100_000);
+    s
+}
+
+// The maintainer, 2026-12-07: a prompt that passes the ceiling compacts at the turn's
+// start, before anything is sent. Outside the terminal (which asks first,
+// see `compacts_before`) it waits for the agents like `/compact`, saying
+// so, and stops nothing; once they end it goes on with a new process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_compaction_at_the_turns_start_waits_for_the_agents() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_part(REC, "launch"),
+        // The summary, in a process of its own.
+        expect_startup(),
+        saying("next", "## Objective\n- Review the parser."),
+        expect_interrupt(),
+        // After the agent's end: the old process stops, a new one answers.
+        expect_interrupt(),
+        guarded_startup(),
+        turn_part(REC, "next"),
+        expect_interrupt(),
+    ]);
+    let mut s = tight_session(&e);
+    let run = launch_in(&mut s, &e.fake).await;
+    let id = s.id.clone();
+    assert!(s.compacts_before(FOLLOWUP), "the terminal would ask");
+    let shown = Shown::default();
+    let mut sink = shown.clone();
+    let turn = tokio::spawn(async move {
+        let r = s.prompt(FOLLOWUP, &mut sink).await;
+        (s, r)
+    });
+    until("told it waits", || !shown.notices().is_empty()).await;
+    assert!(
+        shown.all().iter().any(|l| l.starts_with("compaction:Ok")),
+        "compacted first: {:?}",
+        shown.all()
+    );
+    assert!(shown.notices()[0].starts_with("waiting for 1 background agent: "));
+    assert!(!run.closed.is_open());
+    assert!(run.requests("stop_task").is_empty());
+    assert_eq!(agent::global().agents(&id).len(), 1);
+    agent_ends_and_claude_answers(&run).await;
+    let (s, r) = within("the turn went on", turn).await.unwrap();
+    r.unwrap();
+    assert_eq!(shown.text(), "COPPER-OTTER");
+    assert!(run.requests("stop_task").is_empty(), "nothing was stopped");
+    drop(s);
+    close_global().await;
+    check(&e.fake);
+}
+
+// The wait for a report's turn that never comes ends with its grace period
+// (REPORT_GRACE), said first so it isn't a silent stall.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_for_a_report_that_never_comes_ends_after_its_grace() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_part(REC, "launch"),
+        expect_interrupt(),
+        guarded_startup(),
+        turn_part(REC, "next"),
+        expect_interrupt(),
+    ]);
+    let mut s = session(&e, Asked::new(Reply::Once));
+    let run = launch_in(&mut s, &e.fake).await;
+    let id = s.id.clone();
+    run.push_all(&part_replies(REC, "end")).await;
+    until("the agent ended", || agent::global().agents(&id).is_empty()).await;
+    compacted(&mut s);
+    let mut shown = Shown::default();
+    let started = std::time::Instant::now();
+    let grace = agent::REPORT_GRACE;
+    tokio::time::timeout(grace + DEADLINE, s.prompt(FOLLOWUP, &mut shown))
+        .await
+        .expect("the wait ended")
+        .unwrap();
+    assert_eq!(shown.notices(), [registry::HISTORY_REPORT_NOTICE]);
+    assert_eq!(shown.text(), "COPPER-OTTER");
+    assert!(started.elapsed() < grace + Duration::from_secs(5));
+    drop(s);
+    close_global().await;
+    check(&e.fake);
+}

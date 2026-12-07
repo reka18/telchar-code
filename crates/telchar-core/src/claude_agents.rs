@@ -38,6 +38,14 @@ pub fn changes(id: &str) -> tokio::sync::watch::Receiver<u64> {
     telchar_ai::claude_agent::global().wake(id)
 }
 
+/// Whether session `id`'s Claude Code may still report to it: a
+/// background agent or workflow runs, or the turn Claude Code starts with
+/// one's report runs or is expected. A history change then needs a new
+/// process that would stop or cut them (#212).
+pub fn settling(id: &str) -> bool {
+    !id.is_empty() && telchar_ai::claude_agent::global().settling(id)
+}
+
 /// Stop background agent `task` of session `id`, recording `why`.
 pub async fn stop(id: &str, task: &str, why: &str) -> Result<AgentStop, String> {
     telchar_ai::claude_agent::global()
@@ -63,8 +71,8 @@ pub fn note_all(id: &str, why: &str) {
 /// The terminal's user agreed to restart session `id`'s Claude Code for a
 /// change that needs a new process (Q6): its agents stop, and the change
 /// applies at the next request.
-pub async fn allow_restart(id: &str) {
-    telchar_ai::claude_agent::global().allow_restart(id).await;
+pub async fn allow_restart(id: &str) -> usize {
+    telchar_ai::claude_agent::global().allow_restart(id).await
 }
 
 /// [`allow_restart`] for a caller that can't wait: the next request

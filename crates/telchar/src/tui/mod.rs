@@ -513,7 +513,7 @@ impl Runner {
     /// Whether an undo (or redo) of the shown session would change
     /// anything, so its question is never asked for nothing; when the
     /// store can't tell, it may.
-    fn history_possible(&self, undo: bool) -> bool {
+    pub(super) fn history_possible(&self, undo: bool) -> bool {
         let Some(db) = open_store() else {
             return true;
         };
@@ -1025,19 +1025,12 @@ impl Runner {
                 }));
                 self.app.modal = Some(Modal::Picker(Picker::new(Pick::Fork, "Fork", items)));
             }
-            "undo" | "redo" if self.idle_or_say() => {
-                let undo = name == "undo";
-                // With background agents running, the new history needs a
-                // new Claude Code process: asked first (#212).
-                let change = if undo {
-                    agents_host::History::Undo
-                } else {
-                    agents_host::History::Redo
-                };
-                if self.history_possible(undo) && self.ask_history(change) {
-                    return Ok(());
+            // With background agents running, the new history needs a new
+            // Claude Code process: asked first (#212).
+            "undo" | "redo" | "compact" if self.idle_or_say() => {
+                if let Some(change) = agents_host::history_slash(name) {
+                    self.history_command(change)?;
                 }
-                self.undo_redo_said(undo)?;
             }
             "agent" if self.idle_or_say() => {
                 if args.is_empty() {
@@ -1084,13 +1077,6 @@ impl Runner {
                 } else {
                     self.set_effort(args);
                 }
-            }
-            "compact" if self.idle_or_say() => {
-                // As for an undo (#212).
-                if self.ask_history(agents_host::History::Compact) {
-                    return Ok(());
-                }
-                self.compact_now();
             }
             _ => {}
         }
@@ -2421,6 +2407,7 @@ impl Runner {
                         let pending = std::mem::take(&mut self.app.attachments);
                         match attach::load(&pending, &t, &limits) {
                             Ok(pasted) => {
+                                let held = pending.clone();
                                 let mut e = attach::expand(&t, &self.cwd, &limits);
                                 e.media.extend(pasted);
                                 let mut names = e.files;
@@ -2430,7 +2417,9 @@ impl Runner {
                                         .filter(|p| t.contains(&p.label))
                                         .map(|p| p.label.clone()),
                                 );
-                                self.submit(t, e.text, e.media);
+                                // A prompt that compacts first under
+                                // background agents asks (#212).
+                                self.submit_typed(t, e.text, e.media, held);
                                 if !names.is_empty() {
                                     self.app.notice(format!("attached {}", names.join(", ")));
                                 }

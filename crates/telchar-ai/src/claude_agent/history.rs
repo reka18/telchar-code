@@ -739,12 +739,35 @@ mod hold_tests {
     use super::*;
 
     /// A session of `turns` turns as the registry saves it: the prompts
-    /// and replies, and the record after the last.
-    fn saved(turns: usize) -> (Vec<Msg>, Record) {
+    /// and replies, and the record after the last. Turns in `tools` ran a
+    /// tool of Telchar's first (a call and its result before the reply);
+    /// an `interrupted` record's last reply was cut short (Claude's drained
+    /// transcript owns it).
+    fn saved_with(turns: usize, tools: &[bool], interrupted: bool) -> (Vec<Msg>, Record) {
         let mut prompt = Vec::new();
         let mut rec: Option<Record> = None;
         for i in 0..turns {
             prompt.push(Msg::user(format!("ask {i}")));
+            if tools.get(i).copied().unwrap_or(false) {
+                prompt.push(Msg {
+                    who: Who::Assistant,
+                    parts: vec![Piece::Call {
+                        id: format!("call{i}"),
+                        name: "read".into(),
+                        input: serde_json::json!({"path": format!("f{i}")}),
+                    }],
+                });
+                prompt.push(Msg {
+                    who: Who::Tool,
+                    parts: vec![Piece::Result {
+                        id: format!("call{i}"),
+                        name: "read".into(),
+                        content: format!("contents {i}"),
+                        is_error: false,
+                        media: vec![],
+                    }],
+                });
+            }
             let (u, a) = (format!("u{i}"), format!("a{i}"));
             let history = checkpoints(Checkpoints {
                 prompt: &prompt,
@@ -758,10 +781,27 @@ mod hold_tests {
             rec = Some(Record {
                 claude_session_id: "c".into(),
                 history: Some(history),
-                interrupted: None,
+                interrupted: (interrupted && i + 1 == turns).then_some(true),
             });
         }
         (prompt, rec.unwrap())
+    }
+
+    fn saved(turns: usize) -> (Vec<Msg>, Record) {
+        saved_with(turns, &[], false)
+    }
+
+    /// Where turn `k` (0-based) starts in a prompt of [`saved_with`].
+    fn turn_start(tools: &[bool], k: usize) -> usize {
+        (0..k)
+            .map(|i| {
+                if tools.get(i).copied().unwrap_or(false) {
+                    4
+                } else {
+                    2
+                }
+            })
+            .sum()
     }
 
     fn held(d: Decision) -> bool {
@@ -782,9 +822,16 @@ mod hold_tests {
             seed ^= seed << 17;
             seed % n
         };
-        for _round in 0..400 {
+        for _round in 0..600 {
             let turns = 1 + next(8) as usize;
-            let (mut prompt, rec) = saved(turns);
+            let tools: Vec<bool> = (0..turns).map(|_| next(3) == 0).collect();
+            let interrupted = next(4) == 0;
+            let (mut prompt, rec) = saved_with(turns, &tools, interrupted);
+            // An interrupted turn's partial reply Telchar kept: Claude's
+            // drained transcript owns it, so it counts as nothing new.
+            if interrupted && next(2) == 0 {
+                prompt.push(Msg::assistant("answer (cut short)"));
+            }
             let (expect, what) = match next(6) {
                 0 => {
                     prompt.push(Msg::user("new"));
@@ -805,24 +852,35 @@ mod hold_tests {
                 3 => {
                     // An undo of `k` turns, then a new prompt.
                     let k = 1 + next(turns as u64) as usize;
-                    prompt.truncate(2 * (turns - k));
+                    prompt.truncate(turn_start(&tools, turns - k));
                     prompt.push(Msg::user("instead"));
                     (true, "an undo")
                 }
                 4 => {
-                    // An edited prompt or reply somewhere.
-                    let i = next(prompt.len() as u64) as usize;
-                    prompt[i] = if i.is_multiple_of(2) {
-                        Msg::user("edited")
-                    } else {
-                        Msg::assistant("edited")
+                    // An edited prompt, reply, call or result somewhere in
+                    // what Claude saw.
+                    let saw = turn_start(&tools, turns);
+                    let i = next(saw as u64) as usize;
+                    prompt[i] = match prompt[i].who {
+                        Who::User => Msg::user("edited"),
+                        Who::Assistant => Msg::assistant("edited"),
+                        Who::Tool => Msg {
+                            who: Who::Tool,
+                            parts: vec![Piece::Result {
+                                id: "edited".into(),
+                                name: "read".into(),
+                                content: "edited".into(),
+                                is_error: false,
+                                media: vec![],
+                            }],
+                        },
                     };
                     prompt.push(Msg::user("new"));
                     (true, "an edit")
                 }
                 _ => {
                     // A compaction: a summary, the last turn kept, a prompt.
-                    let tail = prompt.split_off(prompt.len() - 2);
+                    let tail = prompt.split_off(turn_start(&tools, turns - 1));
                     prompt = vec![Msg::user("<summary>what came before</summary>")];
                     prompt.extend(tail);
                     prompt.push(Msg::user("new"));
@@ -830,7 +888,11 @@ mod hold_tests {
                 }
             };
             let d = decide(&prompt, Some(&rec));
-            assert_eq!(held(d), expect, "{what} after {turns} turns: {d:?}");
+            assert_eq!(
+                held(d),
+                expect,
+                "{what} after {turns} turns (tools {tools:?}, interrupted {interrupted}): {d:?}"
+            );
         }
     }
 
@@ -846,5 +908,12 @@ mod hold_tests {
             Decision::Continue(prompt.len())
         );
         assert!(held(decide(&[], Some(&rec))), "everything undone");
+        // An interrupted turn sent again with nothing new: Claude's turn
+        // must be redone from its branch, so it's held.
+        let (prompt, rec) = saved_with(2, &[true, false], true);
+        assert!(held(decide(&prompt, Some(&rec))));
+        let mut more = prompt.clone();
+        more.push(Msg::user("go on"));
+        assert!(!held(decide(&more, Some(&rec))), "new input after it");
     }
 }
