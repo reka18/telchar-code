@@ -2140,4 +2140,27 @@ fn an_agent_with_several_repositories_is_signed_one_at_a_time_with_repo() {
         .unwrap();
     assert_eq!(r.repo, other);
     assert_eq!(r.worktrees, agents.join("multi").join("worktrees"));
+    // By name, or by a relative path.
+    let r = words(&["multi", "--repo", "other"])
+        .request_in(&git, &f.root, false, &agents)
+        .unwrap();
+    assert_eq!(r.repo, other);
+    let r = words(&["multi", "--repo", "other/"])
+        .request_in(&git, &f.root, false, &agents)
+        .unwrap();
+    assert_eq!(r.repo, other);
+    // Not one of its repositories: refused, by name or path.
+    let stray = f.root.join("stray");
+    std::fs::create_dir_all(stray.join(".git")).unwrap();
+    for what in ["nope".to_string(), stray.display().to_string()] {
+        let e = words(&["multi", "--repo", &what])
+            .request_in(&git, &f.root, false, &agents)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("isn't one of the agent multi's repositories"),
+            "{e}"
+        );
+        assert!(e.contains("other ("), "{e}");
+    }
 }

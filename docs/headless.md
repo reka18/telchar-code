@@ -254,8 +254,10 @@ repository, the folder of its worktrees and the signing profile, and
 re-sign. `--repo PATH` and `--worktrees DIR` override the agent's; with
 both, `NAME` may be left out (`--branch BRANCH` then names the branch).
 An agent with several repositories ([D110](decisions/d110.md)) is signed
-one repository at a time: give `--repo PATH`, or it's refused, naming
-them. Its worktrees are found anywhere under its `worktrees/` folder, so
+one repository at a time: give `--repo NAME` or `--repo PATH` naming
+one of them (a path is matched to the entry's folder, also through a
+symlink), or it's refused, naming them; a repository not in its list is
+refused too. Its worktrees are found anywhere under its `worktrees/` folder, so
 both `worktrees/REPO/TASK` and an older agent's `worktrees/TASK`.
 Run it yourself in a terminal, or let
 your foreground agent run it: you then approve the plan in its permission

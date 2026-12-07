@@ -889,13 +889,27 @@ impl Wizard {
                     }
                     KeyCode::Char('c') | KeyCode::Char('C') => {
                         if let Some(r) = self.a.remove_repository(&name) {
-                            let clean: Vec<&WorktreeRow> =
-                                worktrees.iter().filter(|w| w.clean).collect();
+                            // Clean and signed: a worktree whose tip
+                            // isn't signed holds work still to sign, so
+                            // it stays.
+                            let clean: Vec<&WorktreeRow> = worktrees
+                                .iter()
+                                .filter(|w| w.clean && !w.unsigned)
+                                .collect();
                             for w in &clean {
                                 self.prune.push((r.path.clone(), w.path.clone()));
                             }
+                            let unsigned = worktrees.iter().filter(|w| w.unsigned).count();
+                            let kept = if unsigned > 0 {
+                                format!(
+                                    " {unsigned} with unsigned commits stay, for you to sign (telchar sign {} --repo {name}).",
+                                    self.a.name
+                                )
+                            } else {
+                                String::new()
+                            };
                             self.note = format!(
-                                "{name} is off the list; {} clean worktree(s) are removed when you save, the others stay. No branch is deleted.",
+                                "{name} is off the list; {} clean worktree(s) are removed when you save, the others stay.{kept} No branch is deleted.",
                                 clean.len()
                             );
                         }
@@ -2352,7 +2366,7 @@ impl Wizard {
                 RepoMode::Path => "Tab completes  Enter next  Esc back to the list",
                 RepoMode::Name(_) | RepoMode::Parallel => "Enter saves it  Esc back to the list",
                 RepoMode::Remove { .. } => {
-                    "k keep the worktrees  c remove the clean ones  n don't remove it"
+                    "k keep the worktrees  c remove the clean, signed ones  n don't remove it"
                 }
             },
             Screen::Folder => "Enter next  Esc back",

@@ -87,13 +87,16 @@ agent, each screen shows its answers; its name can't change.
    - **`d`** removes the one under the cursor. When it has worktrees under
      the agent's folder, they're listed, unsigned ones first, and you
      choose: `k` keeps them where they are, `c` removes the clean ones
-     when you save (git refuses one with changes), `n` keeps the
+     whose last commit is signed when you save (git refuses one with
+     changes, and one with unsigned commits stays for you to sign), `n` keeps the
      repository on the list. No branch is ever deleted: they're in your
      repository.
    - **`*`** makes it the default, used when a request names none. The
      first one added is the default; removing the default makes the first
      one left the default.
    - **`p`** sets how many requests run at once, 1 to 16 (default 4).
+     It's saved now and takes effect with the third stage of
+     [D110](decisions/d110.md); until then requests run one at a time.
    - With no repositories, it works in its own `workspace`, one request
      at a time.
 4. **Provider, sign-in, model and effort:**
@@ -252,13 +255,18 @@ default.
   [Its repositories](#its-repositories). `leave_out` names your per-repo
   files that match it but aren't copied for it.
 - **`default_repository`** is one of the names; **`parallel`** is 1 to 16
-  (default 4). An agent with no repositories runs one request at a time.
+  (default 4), and takes effect with D110's third stage (one request at a
+  time until then). An agent with no repositories runs one request at a
+  time.
 - **Version 1** (an older Telchar's) had one `"repository"`. It's read as
   a list of one, named from its folder (`repo` when the folder's name
   can't make one), its default, with a limit of 1, so the agent behaves
   as before. The file isn't rewritten until the wizard saves it, as
-  version 2; an older Telchar then refuses it ("saved by a newer
-  Telchar") rather than misreading it.
+  version 2. Version 2 also writes `"repository"`, as an object saying
+  where it moved, so that an older Telchar (which reads `"repository"` as
+  a path and doesn't check the version) fails to read the file rather
+  than running the agent in its `workspace`; Telchar drops it when
+  reading and writes it again.
 - **`signing`** is one of:
   - `{"by": "user", "profile": {...}}`, the default: the agent commits
     unsigned, and you sign its work afterwards as the profile (name,
@@ -284,7 +292,8 @@ agent starts. Saving writes, from `agent.json`:
 - `home/.config/telchar/telchar.json`: the model (`provider/model#effort`),
   the agent, the deny rules, the step limit, web search, the sandbox's
   write folders (and each repository's `.git`, which commits in its
-  worktrees write), the chosen MCP servers and provider (copied from your
+  worktrees write: for now every listed repository's, from any request,
+  until D110's second stage narrows it to the request's), the chosen MCP servers and provider (copied from your
   own config, with `{env:...}` and `{file:...}` left as written, so no
   secret is copied), skills, Claude Code's tools setting, and `"bus":
   true`, `"tailbus": false`;
@@ -309,7 +318,9 @@ saved (not moved, nor replaced by a symlink since), and be a git
 repository's top folder with `.git` a real folder (not a linked
 worktree's or a submodule's `.git` file, nor a symlink). It can't be `/`,
 your home folder or a folder above it (such as `/Users`), nor in the
-agents' folder, judged on its real path, so also through a symlink.
+agents' folder or a folder that holds it, judged on its real path, so
+also through a symlink. (A symlink inside it that leads to your home
+folder doesn't make it a folder above home.)
 
 How a request names one of them comes with the next stage of
 [D110](decisions/d110.md); until then the agent's `AGENTS.md` lists them,
@@ -321,8 +332,13 @@ Your [per-repo config](configuration.md#per-repo-config) applies to an
 agent's repositories as it does to your own sessions there: each
 `projects/*.json[c]` file whose `path` matches a repository is copied,
 with its `agents/`, `modes/` and `commands/` folders, into the agent's
-config folder (`home/.config/telchar/projects/`, its `path` set to that
-repository) when you save the agent. The agent never reads your config
+config folder (`home/.config/telchar/projects/`, named
+`REPO--FILE`) when you save the agent. The copy's `path` is set to where
+the agent works in that repository: the repository itself, its worktrees
+(`worktrees/REPO/*`) and, for an agent with that repository alone, an
+older Telchar's worktrees (`worktrees/*`). Two files whose copies would
+get the same name (in any case) are refused, never one written over the
+other. The agent never reads your config
 folder, so a change to your file reaches it the next time you save it.
 The review lists which files apply to which repository; you can leave one
 out.
@@ -332,15 +348,20 @@ A copy can only tighten what the agent may do:
 - the agent's deny rules become policy statements too, which no
   repository's permission rules or policies can lift;
 - `sandbox` (its write folders), `bus`, `tailbus`, `remote`,
-  `repo_warning`, a provider's `swap`, `shell.env.pass` and the settings
+  `repo_warning`, `worktree`, a provider's `swap`, `shell.env.pass` and the settings
   only your global file may set are left out of the copy, and saving says
   so;
 - read-only, "ask the sender" and the protected paths aren't config, so a
   copy can't change them.
 
 Its permission rules, model, MCP servers, agents and the rest apply. Its
-`{env:…}` and `{file:…}` are copied as written, so they read the agent's
-own environment and files. Git identity and the signing profile stay the
+`{env:…}` is copied as written, so it reads the agent's own environment;
+so is a `{file:…}` with an absolute or `~/` path (`~` is then the agent's
+home). A relative `{file:…}`, which you'd have read from your `projects/`
+folder, is made absolute against it, so the copy reads the same file,
+and saving says so. The agent's deny rules that start with `~/` are
+written as policies with `~` spelled out as the agent's home, as a
+policy's pattern is matched as written. Git identity and the signing profile stay the
 agent's.
 
 ## What it runs: `telchar __agent`

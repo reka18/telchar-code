@@ -1601,6 +1601,7 @@ impl Args {
                 cwd.join(p)
             }
         };
+        let mut picked = false;
         let (agent_repo, agent_worktrees, saved) = match &self.name {
             Some(n) => {
                 let a = crate::agents::load(agents, n).map_err(|e| anyhow!("{e}"))?;
@@ -1613,23 +1614,36 @@ impl Args {
                 let layout = crate::agents::Layout::new(agents, n).map_err(|e| anyhow!("{e}"))?;
                 // With several repositories (D110), `--repo` says whose
                 // work: each is signed on its own.
-                let repo = match a.repositories.as_slice() {
-                    [] => None,
-                    [r] => Some(r.path.clone()),
-                    list if self.repo.is_none() => bail!(
-                        "the agent {n} works in {}: sign one at a time with --repo PATH",
-                        list.iter()
-                            .map(|r| format!("{} ({})", r.name, r.path.display()))
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                let listed = |list: &[crate::agents::Repository]| {
+                    list.iter()
+                        .map(|r| format!("{} ({})", r.name, r.path.display()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                picked = a.repositories.len() > 1;
+                let repo = match (a.repositories.as_slice(), &self.repo) {
+                    ([], _) => None,
+                    ([r], _) => Some(r.path.clone()),
+                    (list, None) => bail!(
+                        "the agent {n} works in {}: sign one at a time with --repo NAME or --repo PATH",
+                        listed(list)
                     ),
-                    _ => None,
+                    (list, Some(what)) => match crate::agents::find_repository(list, what, cwd) {
+                        Some(r) => Some(r.path.clone()),
+                        None => bail!(
+                            "{} isn't one of the agent {n}'s repositories: {}",
+                            what.display(),
+                            listed(list)
+                        ),
+                    },
                 };
                 (repo, Some(layout.worktrees()), saved)
             }
             None => (None, None, crate::agents::Profile::default()),
         };
         let repo = match (&self.repo, agent_repo, &self.name) {
+            // An agent's repository named by --repo, found in its list.
+            (Some(_), Some(r), _) if picked => r,
             (Some(r), _, _) => at(r),
             (None, Some(r), _) => r,
             (None, None, Some(n)) => bail!(

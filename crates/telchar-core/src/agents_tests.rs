@@ -1521,15 +1521,29 @@ fn per_repo_files_are_found_for_their_repository_only_and_made_tighten_only() {
     );
     assert!(per_repo_files(&cfg, &w.home, &lib).unwrap().is_empty());
     let repos = vec![entry("app", &w.repo), entry("lib", &lib)];
-    let copies = read_per_repo(&cfg, &w.home, &repos).unwrap();
+    let copies = read_per_repo(
+        &cfg,
+        &w.home,
+        &Layout::new(&w.root, "worker-1").unwrap(),
+        &repos,
+    )
+    .unwrap();
     assert_eq!(copies.len(), 1);
     let c = &copies[0];
     assert_eq!(
         (c.repository.as_str(), c.file.as_str()),
         ("app", "app.jsonc")
     );
-    assert_eq!(c.copy_name(), "app--app");
-    assert_eq!(c.doc["path"], w.repo.display().to_string());
+    assert_eq!(c.copy_name(), "app--app_jsonc");
+    let l = Layout::new(&w.root, "worker-1").unwrap();
+    assert_eq!(
+        c.doc["path"],
+        json!([
+            w.repo.display().to_string(),
+            format!("{}/*", l.repo_worktrees("app").display()),
+        ]),
+        "two repositories: no flat worktrees"
+    );
     assert_eq!(c.doc["model"], "vendor/repo-model");
     for k in ["sandbox", "tailbus", "bus"] {
         assert!(c.doc.get(k).is_none(), "{k}");
@@ -1549,7 +1563,14 @@ fn per_repo_files_are_found_for_their_repository_only_and_made_tighten_only() {
     // Left out: not copied.
     let mut repos = repos;
     repos[0].leave_out = vec!["app.jsonc".into()];
-    assert!(read_per_repo(&cfg, &w.home, &repos).unwrap().is_empty());
+    assert!(read_per_repo(
+        &cfg,
+        &w.home,
+        &Layout::new(&w.root, "worker-1").unwrap(),
+        &repos
+    )
+    .unwrap()
+    .is_empty());
     // A file others can write is refused, naming it.
     std::fs::set_permissions(
         cfg.join("projects/app.jsonc"),
@@ -1557,7 +1578,13 @@ fn per_repo_files_are_found_for_their_repository_only_and_made_tighten_only() {
     )
     .unwrap();
     repos[0].leave_out.clear();
-    let e = read_per_repo(&cfg, &w.home, &repos).unwrap_err();
+    let e = read_per_repo(
+        &cfg,
+        &w.home,
+        &Layout::new(&w.root, "worker-1").unwrap(),
+        &repos,
+    )
+    .unwrap_err();
     assert!(e.contains("app.jsonc"), "{e}");
 }
 
@@ -1568,16 +1595,25 @@ fn a_per_repo_copy_applies_to_its_repository_and_cant_lift_the_agents_denies() {
     let mut a = full(&w);
     a.signing = Signing::default();
     let mut u = user(&w);
-    u.per_repo = read_per_repo(&cfg, &w.home, &a.repositories).unwrap();
+    u.per_repo = read_per_repo(
+        &cfg,
+        &w.home,
+        &Layout::new(&w.root, &a.name).unwrap(),
+        &a.repositories,
+    )
+    .unwrap();
     let l = save(&w.root, &a, Mode::New, &u).unwrap();
-    let copy = l.per_repo_dir().join("app--app.json");
+    let copy = l.per_repo_dir().join("app--app_jsonc.json");
     assert_eq!(mode(&l.per_repo_dir()), 0o700);
     assert_eq!(mode(&copy), 0o600);
     assert_eq!(
-        mode(&l.per_repo_dir().join("app--app/agents/fixer.md")),
+        mode(&l.per_repo_dir().join("app--app_jsonc/agents/fixer.md")),
         0o600
     );
-    assert!(!l.per_repo_dir().join("app--app/agents/link.md").exists());
+    assert!(!l
+        .per_repo_dir()
+        .join("app--app_jsonc/agents/link.md")
+        .exists());
     // The deny rules are policies too.
     let c: Value =
         serde_json::from_slice(&std::fs::read(l.config_dir().join("telchar.json")).unwrap())
@@ -1644,7 +1680,13 @@ fn per_repo_copies_are_never_written_through_a_symlink() {
     let target = w.home.join("target");
     std::fs::create_dir_all(&target).unwrap();
     std::os::unix::fs::symlink(&target, l.per_repo_dir()).unwrap();
-    u.per_repo = read_per_repo(&cfg, &w.home, &a.repositories).unwrap();
+    u.per_repo = read_per_repo(
+        &cfg,
+        &w.home,
+        &Layout::new(&w.root, &a.name).unwrap(),
+        &a.repositories,
+    )
+    .unwrap();
     let e = save(&w.root, &a, Mode::Update, &u).unwrap_err();
     assert!(e.contains("isn't a folder"), "{e}");
     assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
@@ -1668,4 +1710,265 @@ fn a_folder_holding_the_home_folder_under_another_spelling_is_above_it() {
             assert!(holds(data, &home.canonicalize().unwrap()));
         }
     }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    // git-guard: test fixture (a throwaway repository, no user config)
+    let o = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "T")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "T")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn a_per_repo_copy_applies_in_the_agents_linked_worktrees_of_its_repository() {
+    let w = world();
+    // A real repository, with real linked worktrees.
+    std::fs::remove_dir_all(w.repo.join(".git")).unwrap();
+    git(&w.repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(w.repo.join("f"), "x").unwrap();
+    git(&w.repo, &["add", "f"]);
+    git(&w.repo, &["commit", "-q", "-m", "one", "--no-gpg-sign"]);
+    let cfg = per_repo_world(&w);
+    let mut a = full(&w);
+    a.signing = Signing::default();
+    let mut u = user(&w);
+    let l = Layout::new(&w.root, &a.name).unwrap();
+    u.per_repo = read_per_repo(&cfg, &w.home, &l, &a.repositories).unwrap();
+    save(&w.root, &a, Mode::New, &u).unwrap();
+    let task = l.repo_worktrees("app").join("task-1");
+    let flat = l.worktrees().join("old-task");
+    for (dir, branch) in [(&task, "task-1"), (&flat, "old-task")] {
+        let d = dir.display().to_string();
+        git(&w.repo, &["worktree", "add", "-q", "-b", branch, &d]);
+        assert!(dir.join(".git").is_file(), "a linked worktree");
+    }
+    let sources = crate::config::Sources {
+        global_dir: l.config_dir(),
+        file: None,
+        content: None,
+        project: false,
+        per_repo: true,
+    };
+    for dir in [&task, &flat, &w.repo] {
+        let start = dir.canonicalize().unwrap();
+        assert_eq!(crate::config::project_root(&start), start);
+        let loaded = crate::config::load_from(&start, &sources).unwrap();
+        assert_eq!(loaded.repo.len(), 1, "the copy applies in {start:?}");
+        assert_eq!(loaded.config.model.as_deref(), Some("vendor/repo-model"));
+        let agent = crate::agent::resolve(&loaded.config, "build").unwrap();
+        assert!(crate::permission::policy_denial(
+            "shell",
+            &["git push --force origin main".into()],
+            &agent.permissions
+        )
+        .is_some());
+    }
+    // Another repository's worktree in the agent's folder isn't this one's.
+    let lib = repo_at(&w.home.join("code/lib"));
+    let other = l.repo_worktrees("lib").join("t");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(
+        other.join(".git"),
+        format!("gitdir: {}/.git\n", lib.display()),
+    )
+    .unwrap();
+    let loaded = crate::config::load_from(&other, &sources).unwrap();
+    assert!(loaded.repo.is_empty(), "{:?}", loaded.repo);
+}
+
+#[test]
+fn a_tilde_deny_is_a_policy_on_the_agents_home_so_a_copys_allow_cant_beat_it() {
+    let w = world();
+    let cfg = w.home.join(".config/telchar");
+    std::fs::create_dir_all(cfg.join("projects")).unwrap();
+    std::fs::write(
+        cfg.join("projects/app.json"),
+        format!(
+            r#"{{"path": "{}", "permissions": [{{"action": "read", "resource": "*", "effect": "allow"}}]}}"#,
+            w.repo.display()
+        ),
+    )
+    .unwrap();
+    let mut a = full(&w);
+    a.signing = Signing::default();
+    a.deny = vec![Deny {
+        action: "read".into(),
+        resource: "~/.ssh/*".into(),
+    }];
+    let mut u = user(&w);
+    let l = Layout::new(&w.root, &a.name).unwrap();
+    u.per_repo = read_per_repo(&cfg, &w.home, &l, &a.repositories).unwrap();
+    save(&w.root, &a, Mode::New, &u).unwrap();
+    let c: Value =
+        serde_json::from_slice(&std::fs::read(l.config_dir().join("telchar.json")).unwrap())
+            .unwrap();
+    let key = format!("{}/.ssh/id_ed25519", l.home().display());
+    assert_eq!(
+        c["policies"][0]["resource"],
+        format!("read:{}/.ssh/*", l.home().display())
+    );
+    let sources = crate::config::Sources {
+        global_dir: l.config_dir(),
+        file: None,
+        content: None,
+        project: false,
+        per_repo: true,
+    };
+    let loaded = crate::config::load_from(&w.repo, &sources).unwrap();
+    assert_eq!(loaded.repo.len(), 1);
+    let agent = crate::agent::resolve(&loaded.config, "build").unwrap();
+    assert_eq!(
+        crate::permission::evaluate("read", "/elsewhere/file", &agent.permissions),
+        crate::permission::Effect::Allow,
+        "the copy's allow applies"
+    );
+    assert!(
+        crate::permission::policy_denial("read", std::slice::from_ref(&key), &agent.permissions)
+            .is_some(),
+        "but not over the agent's ~/ deny"
+    );
+}
+
+#[test]
+fn a_version_2_file_fails_to_parse_in_an_older_telchar() {
+    // The main-branch shape before D110: `repository` a path, no version
+    // check when loading.
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Old {
+        name: String,
+        #[serde(default)]
+        repository: Option<PathBuf>,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, Value>,
+    }
+    let w = world();
+    let a = full(&w);
+    let text = serde_json::to_string_pretty(&a).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert!(v["repository"].is_object(), "{v}");
+    assert!(serde_json::from_str::<Old>(&text).is_err());
+    // Read back, the marker is gone, and it's written again.
+    let back: Answers = serde_json::from_str(&text).unwrap();
+    assert!(!back.extra.contains_key("repository"), "{:?}", back.extra);
+    assert_eq!(back.repositories, a.repositories);
+    let again: Value = serde_json::to_value(&back).unwrap();
+    assert_eq!(again["repository"], moved_marker());
+    // A version 1 file still reads as before.
+    let v1 = json!({"version": 1, "name": "w", "repository": w.repo});
+    let one: Answers = serde_json::from_value(v1).unwrap();
+    assert_eq!(one.repositories.len(), 1);
+}
+
+#[test]
+fn copy_names_are_unique_for_each_file_and_a_clash_is_refused() {
+    let c = |repo: &str, file: &str| RepoConfig {
+        repository: repo.into(),
+        file: file.into(),
+        doc: json!({"path": "/x"}),
+        dropped: vec![],
+        rewritten: vec![],
+        folder: vec![],
+    };
+    assert_ne!(
+        c("app", "app.json").copy_name(),
+        c("app", "app.jsonc").copy_name()
+    );
+    assert_ne!(
+        c("app", "app.json").copy_name(),
+        c("lib", "app.json").copy_name()
+    );
+    let w = world();
+    let mut a = full(&w);
+    a.signing = Signing::default();
+    let mut u = user(&w);
+    u.per_repo = vec![c("app", "x.json"), c("app", "X.json")];
+    let e = save(&w.root, &a, Mode::New, &u).unwrap_err();
+    assert!(
+        e.contains("x.json") && e.contains("X.json") && e.contains("rename"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_link_named_like_a_folder_of_home_doesnt_make_a_repository_hold_it() {
+    let w = world();
+    let homes = vec![w.home.clone()];
+    // home is <base>/home: a repository with a link `home` to it isn't
+    // above home, it only contains a link.
+    let repo = repo_at(&w.home.join("code/web"));
+    std::os::unix::fs::symlink(&w.home, repo.join("home")).unwrap();
+    assert!(!holds(&repo, &w.home));
+    check_repository(&repo, &w.root, &homes).unwrap();
+    // A real folder above home still is.
+    assert!(holds(w.home.parent().unwrap(), &w.home));
+}
+
+#[test]
+fn a_repository_holding_the_agents_folder_is_refused() {
+    let w = world();
+    let homes = vec![w.home.clone()];
+    let repo = repo_at(&w.home.join("code/big"));
+    let root = repo.join("data/agents");
+    for r in [&root, &w.root] {
+        std::fs::create_dir_all(r).unwrap();
+    }
+    let e = check_repository(&repo, &root, &homes).unwrap_err();
+    assert!(e.contains("holds the agents' folder"), "{e}");
+    // Also when the agents' folder is reached through a link into it.
+    let link = w.home.join("agents-link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    let e = check_repository(&repo, &link, &homes).unwrap_err();
+    assert!(e.contains("holds the agents' folder"), "{e}");
+    // A sibling of the agents' folder is fine.
+    check_repository(&repo, &w.root, &homes).unwrap();
+}
+
+#[test]
+fn a_copy_reads_a_relative_file_from_the_projects_folder_and_drops_worktree() {
+    let w = world();
+    let cfg = w.home.join(".config/telchar");
+    let projects = cfg.join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(
+        projects.join("app.json"),
+        format!(
+            r#"{{"path": "{}", "worktree": {{"dir": "/tmp/x"}},
+               "instructions": ["{{file:notes.md}}", "{{file:~/a.md}}", "{{file:/abs/b.md}}"]}}"#,
+            w.repo.display()
+        ),
+    )
+    .unwrap();
+    let l = Layout::new(&w.root, "worker-1").unwrap();
+    let repos = vec![entry("app", &w.repo)];
+    let c = &read_per_repo(&cfg, &w.home, &l, &repos).unwrap()[0];
+    assert!(c.doc.get("worktree").is_none());
+    assert!(
+        c.dropped.contains(&"worktree".to_string()),
+        "{:?}",
+        c.dropped
+    );
+    let notes = projects.join("notes.md").display().to_string();
+    assert_eq!(
+        c.doc["instructions"],
+        json!([
+            format!("{{file:{notes}}}"),
+            "{file:~/a.md}",
+            "{file:/abs/b.md}"
+        ])
+    );
+    assert_eq!(c.rewritten.len(), 1, "{:?}", c.rewritten);
 }

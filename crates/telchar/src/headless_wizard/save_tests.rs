@@ -565,9 +565,9 @@ async fn the_users_per_repo_config_is_copied_when_saved_and_a_file_left_out_goes
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names, ["app--app.json"]);
+    assert_eq!(names, ["app--app_jsonc.json"]);
     let copy: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("app--app.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(dir.join("app--app_jsonc.json")).unwrap()).unwrap();
     assert_eq!(copy["model"], "v/repo");
     assert_eq!(copy["path"], w.repo.display().to_string());
     assert!(copy.get("sandbox").is_none());
@@ -635,6 +635,39 @@ async fn the_clean_worktrees_of_a_removed_repository_go_and_their_branches_stay(
         git(&["worktree", "add", "-q", "-b", b, &wt.display().to_string()]);
     }
     std::fs::write(dirty.join("new.txt"), "work").unwrap();
+    // The clean one's tip carries a signature (one git can't check here:
+    // what counts is that it isn't unsigned), on the same tree.
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let obj = w.home.join("signed-commit");
+    std::fs::write(
+        &obj,
+        format!(
+            "tree {}\nparent {}\nauthor T <t@example.invalid> 1 +0000\ncommitter T <t@example.invalid> 1 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEz\n -----END PGP SIGNATURE-----\n\nsigned\n",
+            tree.trim(),
+            head.trim()
+        ),
+    )
+    .unwrap();
+    let signed = git(&[
+        "hash-object",
+        "-t",
+        "commit",
+        "-w",
+        &obj.display().to_string(),
+    ]);
+    let c = clean.display().to_string();
+    git(&["-C", &c, "reset", "-q", "--hard", signed.trim()]);
+    // A third, clean but unsigned: it stays for you to sign.
+    let unsigned = s.layout.repo_worktrees("real").join("unsigned");
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "worker/unsigned",
+        &unsigned.display().to_string(),
+    ]);
     // Seen as the wizard sees them.
     let rows = super::super::worktree_rows(&w.root, "worker", &repo);
     let state: Vec<(Option<&str>, bool, bool)> = rows
@@ -644,8 +677,9 @@ async fn the_clean_worktrees_of_a_removed_repository_go_and_their_branches_stay(
     assert_eq!(
         state,
         [
-            (Some("worker/clean"), true, true),
-            (Some("worker/dirty"), false, true)
+            (Some("worker/clean"), true, false),
+            (Some("worker/dirty"), false, true),
+            (Some("worker/unsigned"), true, true)
         ]
     );
     // Taken off the list, both asked to go (and one outside the agent's
@@ -656,11 +690,13 @@ async fn the_clean_worktrees_of_a_removed_repository_go_and_their_branches_stay(
     plan.prune = vec![
         (repo.clone(), clean.clone()),
         (repo.clone(), dirty.clone()),
+        (repo.clone(), unsigned.clone()),
         (repo.clone(), repo.clone()),
     ];
     let s = run(&w, &r, no_gpg(), &plan).await.unwrap();
     assert!(!clean.exists());
     assert!(dirty.join("new.txt").is_file());
+    assert!(unsigned.is_dir(), "its last commit isn't signed");
     assert!(
         repo.join("f").is_file(),
         "the repository's own checkout is untouched"
@@ -676,4 +712,5 @@ async fn the_clean_worktrees_of_a_removed_repository_go_and_their_branches_stay(
         "{notes}"
     );
     assert!(notes.contains("Left") && notes.contains("alone"), "{notes}");
+    assert!(notes.contains("last commit isn't signed"), "{notes}");
 }

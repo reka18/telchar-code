@@ -1218,25 +1218,27 @@ fn removing_a_repository_with_worktrees_offers_keep_remove_clean_or_cancel() {
     assert_eq!(k.a.repositories.len(), 1);
     assert_eq!(k.a.default_repository.as_deref(), Some("lib"));
     assert!(k.prune.is_empty());
-    // c: off the list, its clean worktrees removed when saving; never a
-    // branch.
+    // c: off the list, its clean, signed worktrees removed when saving;
+    // never a branch, and never one with unsigned commits.
     press(&mut w, &b, KeyCode::Char('d'));
     press(&mut w, &b, KeyCode::Char('c'));
     assert_eq!(w.a.repositories.len(), 1);
     assert_eq!(
         w.prune,
-        vec![
-            (b.repo.clone(), wt(&b, "tidy", true, true).path),
-            (b.repo.clone(), wt(&b, "done", true, false).path)
-        ]
+        vec![(b.repo.clone(), wt(&b, "done", true, false).path)]
     );
     assert!(w.note.contains("No branch is deleted"), "{}", w.note);
+    assert!(
+        w.note.contains("2 with unsigned commits stay") && w.note.contains("--repo app"),
+        "{}",
+        w.note
+    );
     // Added back before saving: its worktrees aren't removed after all.
     let mut again = Wizard::new(&b, Some("worker"), Some(a2.clone()));
     again.open_repositories(&b);
     press(&mut again, &b, KeyCode::Char('d'));
     press(&mut again, &b, KeyCode::Char('c'));
-    assert_eq!(again.prune.len(), 2);
+    assert_eq!(again.prune.len(), 1);
     add_repo(&mut again, &b, "~/code/app", None);
     assert!(again.prune.is_empty());
     enter(&mut w, &b);

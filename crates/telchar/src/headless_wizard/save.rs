@@ -397,8 +397,21 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
     // The user's per-repo config for its repositories, read (and made
     // tighten-only) before anything is written.
     let mut user = ctx.user.clone();
-    user.per_repo = agents::read_per_repo(&ctx.user_config_dir, &ctx.user_home, &a.repositories)?;
+    user.per_repo = agents::read_per_repo(
+        &ctx.user_config_dir,
+        &ctx.user_home,
+        &layout,
+        &a.repositories,
+    )?;
     for c in &user.per_repo {
+        if !c.rewritten.is_empty() {
+            notes.push(format!(
+                "Your per-repo file {}'s copy for {} reads {} from your projects folder.",
+                c.file,
+                c.repository,
+                c.rewritten.join(", ")
+            ));
+        }
         if !c.dropped.is_empty() {
             notes.push(format!(
                 "Your per-repo file {} is copied for {} without {}: an agent's repository config can only tighten.",
@@ -530,6 +543,15 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
         if !inside {
             notes.push(format!(
                 "Left {} alone: it isn't under the agent's worktrees folder.",
+                wt.display()
+            ));
+            continue;
+        }
+        // Looked at again: work committed since the wizard showed it,
+        // and not signed, keeps it.
+        if telchar_core::sign_work::tip_unsigned(&git, wt) {
+            notes.push(format!(
+                "Kept the worktree {}: its last commit isn't signed.",
                 wt.display()
             ));
             continue;

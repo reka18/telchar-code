@@ -398,9 +398,25 @@ pub struct Answers {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// What version 2 writes as `"repository"`: an object, so that an older
+/// Telchar, which reads `"repository"` as a path and doesn't check the
+/// version when it loads, fails to read the file instead of running the
+/// agent in its workspace. It's taken off again when read.
+pub fn moved_marker() -> Value {
+    json!({"moved_to": "repositories", "by": "D110", "version": VERSION})
+}
+
 impl Serialize for Answers {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        Answers::serialize(self, s)
+        use serde::ser::Error;
+        let mut v =
+            Answers::serialize(self, serde_json::value::Serializer).map_err(S::Error::custom)?;
+        if self.version >= 2 {
+            if let Some(o) = v.as_object_mut() {
+                o.insert("repository".into(), moved_marker());
+            }
+        }
+        v.serialize(s)
     }
 }
 
@@ -422,6 +438,11 @@ fn migrate_v1(v: &mut Value) -> Result<(), String> {
     };
     let version = o.get("version").and_then(Value::as_u64).unwrap_or(1);
     if version >= 2 {
+        // The marker version 2 writes for older Telchars; written again
+        // whenever the answers are.
+        if o.get("repository").is_some_and(Value::is_object) {
+            o.remove("repository");
+        }
         return Ok(());
     }
     let path = match o.remove("repository") {
@@ -708,8 +729,17 @@ fn holds(dir: &Path, home: &Path) -> bool {
         .filter(|c| matches!(c, Component::Normal(_)))
         .collect();
     (0..steps.len()).any(|i| {
-        let tail: PathBuf = steps[i..].iter().collect();
-        same_file(&dir.join(tail), home)
+        // Each step down from `dir` must be a real folder, not a symlink:
+        // a link in `dir` named like a folder of home's path, leading to
+        // home, doesn't make `dir` hold it.
+        let mut at = dir.to_path_buf();
+        for step in &steps[i..] {
+            at.push(step);
+            if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
+                return false;
+            }
+        }
+        same_file(&at, home)
     })
 }
 
@@ -765,6 +795,13 @@ pub fn check_repository(repo: &Path, root: &Path, homes: &[PathBuf]) -> Result<(
     }
     if repo.starts_with(root) || within(&real, root) {
         return Err("an agent's repository can't be in the agents' folder".into());
+    }
+    let root_real = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if root_real.starts_with(&real) || root.starts_with(repo) || within(root, &real) {
+        return Err(format!(
+            "{} holds the agents' folder, so it can't be an agent's repository",
+            repo.display()
+        ));
     }
     if !real.is_dir() {
         return Err(format!("{} isn't a folder", repo.display()));
@@ -845,6 +882,27 @@ pub fn overlap(path: &Path, list: &[Repository]) -> Option<String> {
         }
     }
     None
+}
+
+/// The entry of `list` that `what` names: a name, exactly; else a path
+/// (relative to `cwd`) to an entry's folder, as [`same_file`], so also
+/// through a symlink or in another case on a disk that ignores it.
+pub fn find_repository<'a>(
+    list: &'a [Repository],
+    what: &Path,
+    cwd: &Path,
+) -> Option<&'a Repository> {
+    if let Some(n) = what.to_str() {
+        if let Some(r) = list.iter().find(|r| r.name == n) {
+            return Some(r);
+        }
+    }
+    let p = if what.is_absolute() {
+        what.to_path_buf()
+    } else {
+        cwd.join(what)
+    };
+    list.iter().find(|r| same_file(&r.path, &p))
 }
 
 /// Whether `name` can name a new entry in `list`: the agent name rule,
@@ -936,6 +994,8 @@ pub struct RepoConfig {
     pub doc: Value,
     /// What [`tighten_per_repo`] took out of it.
     pub dropped: Vec<String>,
+    /// The relative `{file:…}` it made absolute.
+    pub rewritten: Vec<String>,
     /// The files of its `agents/`, `modes/` and `commands/` folders
     /// (`projects/<name>/`), by their path in that folder.
     pub folder: Vec<(PathBuf, Vec<u8>)>,
@@ -944,12 +1004,21 @@ pub struct RepoConfig {
 impl RepoConfig {
     /// The copy's name in the agent's `projects/` (its folder's, without
     /// `.json`): the repository's name and the file's.
+    /// Unique for each file, as the files' names are (`app.json` and
+    /// `app.jsonc` give `app--app_json` and `app--app_jsonc`).
     pub fn copy_name(&self) -> String {
-        let stem = Path::new(&self.file)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "config".into());
-        format!("{}--{stem}", self.repository)
+        let file: String = self
+            .file
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        format!("{}--{file}", self.repository)
     }
 }
 
@@ -966,19 +1035,37 @@ pub const PER_REPO_DROPPED: &[&str] = &[
     "update",
     "autoupdate",
     "claude_agent",
+    "worktree",
 ];
 
-/// Make per-repo document `doc` a copy for the repository at `repo`:
-/// `path` names that repository, and every setting that could loosen the
+/// Where a per-repo copy for repository `r` applies: its own folder, its
+/// worktrees' folders (`worktrees/<repo>/*`, where the agent works in it),
+/// and, for an agent with this repository alone (`flat`), the worktrees an
+/// older Telchar's agent made directly in `worktrees/`. A per-repo file is
+/// matched against the project root, which in a linked worktree is the
+/// worktree's folder, not the main checkout.
+pub fn per_repo_paths(r: &Repository, layout: &Layout, flat: bool) -> Vec<String> {
+    let mut out = vec![
+        r.path.display().to_string(),
+        format!("{}/*", layout.repo_worktrees(&r.name).display()),
+    ];
+    if flat {
+        out.push(format!("{}/*", layout.worktrees().display()));
+    }
+    out
+}
+
+/// Make per-repo document `doc` a copy for the agent: `path` becomes
+/// `paths` ([`per_repo_paths`]), and every setting that could loosen the
 /// agent ([`PER_REPO_DROPPED`], a provider's `swap`, `shell.env.pass`) is
 /// taken out. What was taken out is returned. The agent's deny rules
 /// can't be lifted by its permission rules either: with per-repo copies
 /// they're policy statements as well ([`config_json`]). Read-only, the
 /// asks setting and the protected paths aren't config at all.
-pub fn tighten_per_repo(doc: &mut Value, repo: &Path) -> Vec<String> {
+pub fn tighten_per_repo(doc: &mut Value, paths: &[String]) -> Vec<String> {
     let mut dropped = Vec::new();
     let Some(o) = doc.as_object_mut() else {
-        *doc = json!({"path": repo.display().to_string()});
+        *doc = json!({"path": paths});
         return dropped;
     };
     for k in PER_REPO_DROPPED {
@@ -1000,8 +1087,35 @@ pub fn tighten_per_repo(doc: &mut Value, repo: &Path) -> Vec<String> {
             dropped.push("shell.env.pass".into());
         }
     }
-    o.insert("path".into(), json!(repo.display().to_string()));
+    o.insert("path".into(), json!(paths));
     dropped
+}
+
+/// Parse per-repo file text as a copy's: `{env:…}` and `{file:…}` left as
+/// written, except a `{file:…}` relative to `base` (the user's file's
+/// folder, where the user's Telchar reads it from), which is made
+/// absolute, so the copy reads the same file. An absolute or `~/` one
+/// stays (`~` is then the agent's home). Returns the document and the
+/// references made absolute.
+fn parse_per_repo(text: &str, base: &Path) -> anyhow::Result<(Value, Vec<String>)> {
+    let rewritten = std::cell::RefCell::new(Vec::new());
+    let substituted = crate::config::substitute_using(
+        text,
+        base,
+        &|name| format!("{{env:{name}}}"),
+        &|raw, p| {
+            if raw.starts_with("~/") || Path::new(raw).is_absolute() {
+                format!("{{file:{raw}}}")
+            } else {
+                rewritten
+                    .borrow_mut()
+                    .push(format!("{{file:{raw}}} (as {{file:{}}})", p.display()));
+                format!("{{file:{}}}", p.display())
+            }
+        },
+    );
+    let doc = serde_json::from_str(&crate::config::strip_jsonc(&substituted))?;
+    Ok((doc, rewritten.into_inner()))
 }
 
 /// The most bytes of a per-repo file's folder copied for an agent.
@@ -1073,10 +1187,13 @@ pub fn per_repo_files(global_dir: &Path, home: &Path, path: &Path) -> Result<Vec
 pub fn read_per_repo(
     global_dir: &Path,
     home: &Path,
+    layout: &Layout,
     repos: &[Repository],
 ) -> Result<Vec<RepoConfig>, String> {
     let mut out = Vec::new();
+    let flat = repos.len() == 1;
     for r in repos {
+        let paths = per_repo_paths(r, layout, flat);
         let found =
             crate::per_repo::find_in(global_dir, &r.path, home).map_err(|e| format!("{e:#}"))?;
         for m in found.matches {
@@ -1089,9 +1206,9 @@ pub fn read_per_repo(
             let text = String::from_utf8(read_nofollow(&m.file)?)
                 .map_err(|e| format!("{}: {e}", m.file.display()))?;
             let base = m.file.parent().unwrap_or(global_dir);
-            let mut doc = crate::config::parse_as(&text, base, crate::config::Fill::Literal)
-                .map_err(|e| format!("{}: {e:#}", m.file.display()))?;
-            let dropped = tighten_per_repo(&mut doc, &r.path);
+            let (mut doc, rewritten) =
+                parse_per_repo(&text, base).map_err(|e| format!("{}: {e:#}", m.file.display()))?;
+            let dropped = tighten_per_repo(&mut doc, &paths);
             let folder = match &m.dir {
                 Some(d) => per_repo_folder(d)?,
                 None => Vec::new(),
@@ -1101,6 +1218,7 @@ pub fn read_per_repo(
                 file,
                 doc,
                 dropped,
+                rewritten,
                 folder,
             });
         }
@@ -1315,9 +1433,16 @@ pub fn config_json(a: &Answers, layout: &Layout, user: &UserSetup) -> Value {
                     a.deny
                         .iter()
                         .map(|d| {
+                            // A policy's pattern is matched as written, so
+                            // `~` is the agent's home here, as rules have it.
+                            let resource = match d.resource.strip_prefix("~/") {
+                                Some(rest) => format!("{}/{rest}", layout.home().display()),
+                                None if d.resource == "~" => layout.home().display().to_string(),
+                                None => d.resource.clone(),
+                            };
                             json!({
                                 "action": "tool.use",
-                                "resource": format!("{}:{}", d.action, d.resource),
+                                "resource": format!("{}:{resource}", d.action),
                                 "effect": "deny",
                                 "message": format!("{} must never do this: a deny rule of the agent's own", a.name),
                             })
@@ -1562,6 +1687,17 @@ pub fn save(root: &Path, a: &Answers, mode: Mode, user: &UserSetup) -> Result<La
                 .map_err(|e| e.to_string())
         })
         .collect::<Result<_, _>>()?;
+    // Names that would meet (in any case: the disk may ignore it) are
+    // refused, never one copy written over another.
+    let mut seen = std::collections::HashMap::new();
+    for (name, _, c) in &copies {
+        if let Some(first) = seen.insert(name.to_lowercase(), *c) {
+            return Err(format!(
+                "your per-repo files {} (for {}) and {} (for {}) would both be copied as {name}: rename one of them",
+                first.file, first.repository, c.file, c.repository
+            ));
+        }
+    }
     if let Some(parent) = root.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
