@@ -401,26 +401,26 @@ impl ChanPrompter {
         mut rx: oneshot::Receiver<T>,
         race: Option<&Race<R>>,
     ) -> Waited<T> {
+        // A stop (or the UI dropping the prompt) noticed after the race
+        // was already won still ends the way the race did: a withdrawal
+        // always wins, and says so (#238, #249).
+        let stopped = || match race.and_then(Race::won) {
+            Some((_, by)) => Waited::ended_by(by),
+            None => Waited::Stopped,
+        };
         loop {
             if self.stopping.load(Ordering::SeqCst) {
-                return Waited::Stopped;
+                return stopped();
             }
             match rx.try_recv() {
                 Ok(v) => return Waited::Answer(v),
-                Err(oneshot::error::TryRecvError::Closed) => return Waited::Stopped,
+                Err(oneshot::error::TryRecvError::Closed) => return stopped(),
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
             match race {
                 Some(r) => {
                     if let Some((_, by)) = r.wait(POLL) {
-                        if by.is_withdrawn() {
-                            return Waited::Withdrawn(by.name);
-                        }
-                        return Waited::Elsewhere(if by.kind == "timeout" {
-                            String::new()
-                        } else {
-                            by.name
-                        });
+                        return Waited::ended_by(by);
                     }
                 }
                 None => std::thread::sleep(POLL),
@@ -490,6 +490,21 @@ enum Waited<T> {
     Elsewhere(String),
     /// Withdrawn by whoever asked (named).
     Withdrawn(String),
+}
+
+impl<T> Waited<T> {
+    /// How a wait ends once its race was won by `by`.
+    fn ended_by(by: telchar_core::race::Answerer) -> Waited<T> {
+        if by.is_withdrawn() {
+            Waited::Withdrawn(by.name)
+        } else {
+            Waited::Elsewhere(if by.kind == "timeout" {
+                String::new()
+            } else {
+                by.name
+            })
+        }
+    }
 }
 
 /// The event showing `req`, as asked by `by` when given: a Claude Code
@@ -825,7 +840,9 @@ mod tests {
             let (p, race) = (p.clone(), race.clone());
             std::thread::spawn(move || Asker::ask_racing(&*p, &req(), None, &race))
         };
-        let Some(Ev::Permission(..)) = recv(&mut rx) else {
+        // Held while the prompt shows: dropping it here would close the
+        // prompt before the withdrawal, a stop that rightly wins (#249).
+        let Some(Ev::Permission(_, _reply)) = recv(&mut rx) else {
             panic!("no permission prompt");
         };
         assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
@@ -833,5 +850,65 @@ mod tests {
         assert!(matches!(recv(&mut rx), Some(Ev::PromptWithdrawn { .. })));
         assert!(!race.revoke(Answerer::withdrawn("Claude Code")));
         assert!(rx.try_recv().is_err(), "said once");
+    }
+
+    // #249: a withdrawal settled before the asker waits still wins, and
+    // says so, even when the prompt closes or the turn stops before the
+    // asker looks at the race. A stop with the race not won is a stop.
+    #[test]
+    fn a_withdrawal_before_the_asker_waits_always_wins() {
+        use telchar_core::race::Answerer;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let p = ChanPrompter::new(tx);
+
+        // Withdrawn before it is even asked: shown, then closed at once.
+        let race: Race<Reply> = Race::new(false);
+        assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+        assert_eq!(Asker::ask_racing(&p, &req(), None, &race), None);
+        assert!(matches!(recv(&mut rx), Some(Ev::Permission(..))));
+        let Some(Ev::PromptWithdrawn { by, .. }) = recv(&mut rx) else {
+            panic!("not withdrawn");
+        };
+        assert_eq!(by, "Claude Code");
+        assert!(rx.try_recv().is_err(), "said once");
+
+        // Withdrawn, then the prompt closed before the asker looked.
+        let race: Race<Reply> = Race::new(false);
+        assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+        let (reply, waiting) = oneshot::channel::<Reply>();
+        drop(reply);
+        assert!(matches!(
+            p.wait_racing(waiting, Some(&race)),
+            Waited::Withdrawn(by) if by == "Claude Code"
+        ));
+
+        // Withdrawn, then the turn stopping before the asker looked.
+        let (_reply, waiting) = oneshot::channel::<Reply>();
+        p.set_stopping(true);
+        assert!(matches!(
+            p.wait_racing(waiting, Some(&race)),
+            Waited::Withdrawn(by) if by == "Claude Code"
+        ));
+        p.set_stopping(false);
+
+        // Won on a phone, then the prompt closed: the phone's answer.
+        let race: Race<Reply> = Race::new(true);
+        assert!(race.settle(Reply::Once, Answerer::device("Phone")));
+        let (reply, waiting) = oneshot::channel::<Reply>();
+        drop(reply);
+        assert!(matches!(
+            p.wait_racing(waiting, Some(&race)),
+            Waited::Elsewhere(by) if by == "Phone"
+        ));
+
+        // Not won: closing the prompt is still a stop.
+        let race: Race<Reply> = Race::new(false);
+        let (reply, waiting) = oneshot::channel::<Reply>();
+        drop(reply);
+        assert!(matches!(
+            p.wait_racing(waiting, Some(&race)),
+            Waited::Stopped
+        ));
+        assert!(!race.is_won());
     }
 }
