@@ -17,6 +17,5 @@
   moved to `R`). Your per-repo config for each repository is copied into
   the agent's config when it's saved, applies in its worktrees, and can
   only tighten what it may do. `telchar headless sign --repo` takes a
-  listed repository's name or path for an agent with several.
-  How a request names a repository comes in the next stage
+  listed repository's name or path for an agent with several
   ([D110](docs/decisions/d110.md)).

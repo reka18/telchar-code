@@ -801,6 +801,57 @@ impl Store {
             .optional()?)
     }
 
+    /// The most recently updated top-level session with every `key =
+    /// value` of `with` kept ([`Store::set_meta`]) and none of the keys in
+    /// `without` (a headless agent's sessions per repository, D110).
+    pub fn latest_matching(
+        &self,
+        with: &[(&str, &str)],
+        without: &[&str],
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        if !has_table(&conn, "session_meta")? {
+            return Ok(None);
+        }
+        let mut sql = String::from("SELECT s.id FROM session s WHERE s.parent_id IS NULL");
+        let mut args: Vec<&str> = Vec::new();
+        for (k, v) in with {
+            args.push(k);
+            args.push(v);
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM session_meta m WHERE m.session_id = s.id AND m.key = ?{} AND m.value = ?{})",
+                args.len() - 1,
+                args.len()
+            ));
+        }
+        for k in without {
+            args.push(k);
+            sql.push_str(&format!(
+                " AND NOT EXISTS (SELECT 1 FROM session_meta m WHERE m.session_id = s.id AND m.key = ?{})",
+                args.len()
+            ));
+        }
+        sql.push_str(" ORDER BY s.updated DESC LIMIT 1");
+        Ok(conn
+            .query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))
+            .optional()?)
+    }
+
+    /// A session (stored or not) that has `key = value` kept, if any.
+    pub fn meta_owner(&self, key: &str, value: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        if !has_table(&conn, "session_meta")? {
+            return Ok(None);
+        }
+        Ok(conn
+            .query_row(
+                "SELECT session_id FROM session_meta WHERE key = ?1 AND value = ?2 LIMIT 1",
+                params![key, value],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn latest(&self, directory: &str) -> Result<Option<Info>> {
         Ok(self
             .list_archived(Some(directory), false, Some(false))?

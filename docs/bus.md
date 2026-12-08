@@ -72,8 +72,8 @@ A session on the bus has five tools:
 
 | Tool | What it does |
 |---|---|
-| `bus_peers` | Lists the other sessions: name, project folder, agent, model, busy or idle. |
-| `bus_send` | Sends a request, a progress note or a response. `to` is a name, or `*` for every other session in the same project folder (requests only). A response or progress note needs `reply_to`, the request's id. |
+| `bus_peers` | Lists the other sessions: name, project folder, agent, model, busy or idle, and a headless agent's [repositories](#naming-a-repository). |
+| `bus_send` | Sends a request, a progress note or a response. `to` is a name, or `*` for every other session in the same project folder (requests only). A response or progress note needs `reply_to`, the request's id. A request to a headless agent can name one of its repositories (`repo`) and a worktree (`task`): [below](#naming-a-repository). |
 | `bus_inbox` | Lists messages to this session that haven't been handled. |
 | `bus_wait` | Waits up to ten minutes (default five) for a response or progress note, optionally to one request. A headless agent's [asks](#a-headless-agents-asks) never come here. A timeout only means nothing came yet: the request goes on. |
 | `bus_cancel` | Calls off a request this session sent that isn't answered yet (`reply_to`, its id): it won't be answered, and a headless agent serving it stops. Only the request's sender can. It needs the same permission as `bus_send`, on the request's id. |
@@ -99,6 +99,42 @@ you stopped it. After an interrupt, any other waiting messages hold until
 A response to a request this session sent also starts a turn, so the
 session can carry on with the work it handed off. A progress note is shown
 but doesn't start one.
+
+## Naming a repository
+
+A [headless agent](headless-agents.md#its-repositories) can work in a
+list of repositories ([D110](decisions/d110.md)). Its peer entry lists
+them, each with its name and folder and which is the default, in
+`bus_peers`, `/bus` and `telchar bus peers` (`--json`: `repositories`,
+each `name`, `path` and `default`).
+
+A request to it can say where to work, with two optional fields that only
+a request to one session can carry:
+
+- **`repo`**: one of its repositories, by name (exactly as listed) or by
+  path: its folder, or a folder inside it, in which case the work starts
+  there. The sending session resolves `~/` and a relative path (from its
+  project folder) and checks it against the list before sending: a
+  repository the agent doesn't list is refused there, naming the list,
+  and nothing is sent. What it sends is what matched: the entry's name,
+  or the entry's path with the folder inside it. Left out, the agent works in its
+  default repository.
+- **`task`**: a name (the agent name rule) for the worktree: a new one
+  with that name, or the one already there to carry on in (or, when only
+  the agent's branch for it is left, a new worktree on that branch). Left out, the
+  worktree is named from the request's first words.
+
+The agent checks the repository again before anything runs, and refuses
+one it doesn't list, or one that changed since it was added, with
+`Refused:`, the reason and its list: no turn, no worktree. Otherwise its
+first progress note says which repository it works in (and that it's the
+default, when the request named none), in which worktree and on which
+branch. The request is framed for its model with the repository, the
+worktree and where to start. A session that lists no repositories is
+sent no `repo` or `task`, and refuses a request carrying them.
+
+These are fields of the bus's protocol version 1: a broker or session
+from before them ignores them.
 
 ## A headless agent's asks
 

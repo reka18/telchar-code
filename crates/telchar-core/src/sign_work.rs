@@ -186,18 +186,18 @@ impl Git {
         c
     }
 
-    fn out(&self, dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    pub(crate) fn out(&self, dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
         output(self.cmd(dir).args(args), args)
     }
 
-    fn text(&self, dir: &Path, args: &[&str]) -> Result<String> {
+    pub(crate) fn text(&self, dir: &Path, args: &[&str]) -> Result<String> {
         Ok(String::from_utf8_lossy(&self.out(dir, args)?)
             .trim_end()
             .to_string())
     }
 
     /// `git rev-parse --verify -q REV^{commit}`, or `None`.
-    fn commit_id(&self, dir: &Path, rev: &str) -> Option<String> {
+    pub(crate) fn commit_id(&self, dir: &Path, rev: &str) -> Option<String> {
         let spec = format!("{rev}^{{commit}}");
         self.text(
             dir,
@@ -428,6 +428,9 @@ pub enum Skip {
     PartlyPushed,
     /// Merge commits, which re-signing would flatten.
     Merges(Vec<String>),
+    /// It's locked (`git worktree lock`), with this reason: a request of
+    /// the agent works in it, or someone locked it (D110).
+    Locked(String),
 }
 
 impl std::fmt::Display for Skip {
@@ -447,6 +450,14 @@ impl std::fmt::Display for Skip {
                 f,
                 "merge commits ({}): re-signing would flatten them; sign this branch by hand",
                 list(v)
+            ),
+            Skip::Locked(r) if r.is_empty() => write!(
+                f,
+                "it's locked (git worktree lock): sign it once it's unlocked"
+            ),
+            Skip::Locked(r) => write!(
+                f,
+                "it's locked ({r}): a request may be working in it; sign it once it's unlocked"
             ),
         }
     }
@@ -1580,13 +1591,16 @@ impl Args {
         self.request_in(git, cwd, interactive, &crate::agents::root())
     }
 
-    /// [`Args::request`] with the agents in `agents` (tests).
-    ///
-    /// NAME is the agent: its `agent.json` gives the repository, the
-    /// worktrees folder (its `worktrees/`) and the signing profile, where
-    /// flags don't. `--repo` and `--worktrees` override them; with both,
-    /// NAME may be left out. Profile fields left empty everywhere come from
-    /// the user's own git config ([`user_config`]) and `GNUPGHOME`.
+    /// The requests these arguments make (see [`Args::requests_in`]).
+    pub fn requests(&self, git: &Git, cwd: &Path, interactive: bool) -> Result<Vec<Request>> {
+        self.requests_in(git, cwd, interactive, &crate::agents::root())
+    }
+
+    /// [`Args::request`] with the agents in `agents` (tests): exactly one
+    /// repository's request. An agent with several repositories and no
+    /// `--repo` gives the one with work ready to sign, and is refused when
+    /// several have some (a model's approval covers one plan, so one
+    /// repository: D110).
     pub fn request_in(
         &self,
         git: &Git,
@@ -1594,6 +1608,59 @@ impl Args {
         interactive: bool,
         agents: &Path,
     ) -> Result<Request> {
+        let w = self.whose(git, cwd, false, agents)?;
+        let (repo, held) = w
+            .repos
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("no repository to sign in"))?;
+        self.build(git, cwd, interactive, repo, w.worktrees, &w.saved, held)
+    }
+
+    /// The requests these arguments make, one per repository, signed one
+    /// after another: at a terminal (`interactive`), an agent with several
+    /// repositories and no `--repo` (nor a `BRANCH` only one of them has)
+    /// gives each of its repositories in turn (D110); otherwise one, as
+    /// [`Args::request_in`].
+    pub fn requests_in(
+        &self,
+        git: &Git,
+        cwd: &Path,
+        interactive: bool,
+        agents: &Path,
+    ) -> Result<Vec<Request>> {
+        let w = self.whose(git, cwd, interactive, agents)?;
+        w.repos
+            .into_iter()
+            .map(|(repo, held)| {
+                self.build(
+                    git,
+                    cwd,
+                    interactive,
+                    repo,
+                    w.worktrees.clone(),
+                    &w.saved,
+                    held,
+                )
+            })
+            .collect()
+    }
+
+    /// Whose work: the repositories (each with the agent's folder and the
+    /// repository's name, for worktrees a running request holds), the
+    /// worktrees folder and the agent's saved profile.
+    ///
+    /// NAME is the agent: its `agent.json` gives the repositories, the
+    /// worktrees folder (its `worktrees/`, any depth) and the signing
+    /// profile, where flags don't. `--repo NAME|PATH` picks one of its
+    /// repositories, as a request's `repo` is matched; a path that isn't
+    /// one is refused unless `--worktrees` is given too (an override, which
+    /// with `--repo` needs no agent at all). With several repositories and
+    /// no `--repo`: a `BRANCH` picks the one whose worktrees have it (more
+    /// than one is refused); at a terminal each repository comes in turn;
+    /// otherwise the one with work ready to sign (more than one is
+    /// refused).
+    fn whose(&self, git: &Git, cwd: &Path, interactive: bool, agents: &Path) -> Result<Whose> {
         let at = |p: &Path| {
             if p.is_absolute() {
                 p.to_path_buf()
@@ -1601,63 +1668,151 @@ impl Args {
                 cwd.join(p)
             }
         };
-        let mut picked = false;
-        let (agent_repo, agent_worktrees, saved) = match &self.name {
-            Some(n) => {
-                let a = crate::agents::load(agents, n).map_err(|e| anyhow!("{e}"))?;
-                let saved = match &a.signing {
-                    crate::agents::Signing::User { profile } => profile.clone(),
-                    crate::agents::Signing::Agent { subkey } => bail!(
-                        "the agent {n} signs its own commits, with its subkey {subkey}: there's nothing for you to re-sign"
-                    ),
-                };
-                let layout = crate::agents::Layout::new(agents, n).map_err(|e| anyhow!("{e}"))?;
-                // With several repositories (D110), `--repo` says whose
-                // work: each is signed on its own.
-                let listed = |list: &[crate::agents::Repository]| {
-                    list.iter()
-                        .map(|r| format!("{} ({})", r.name, r.path.display()))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                picked = a.repositories.len() > 1;
-                let repo = match (a.repositories.as_slice(), &self.repo) {
-                    ([], _) => None,
-                    ([r], _) => Some(r.path.clone()),
-                    (list, None) => bail!(
-                        "the agent {n} works in {}: sign one at a time with --repo NAME or --repo PATH",
-                        listed(list)
-                    ),
-                    (list, Some(what)) => match crate::agents::find_repository(list, what, cwd) {
-                        Some(r) => Some(r.path.clone()),
-                        None => bail!(
-                            "{} isn't one of the agent {n}'s repositories: {}",
-                            what.display(),
-                            listed(list)
-                        ),
-                    },
-                };
-                (repo, Some(layout.worktrees()), saved)
-            }
-            None => (None, None, crate::agents::Profile::default()),
+        if self.branch.is_some() && self.branch_flag.is_some() {
+            bail!("give the branch once: BRANCH or --branch");
+        }
+        let Some(n) = &self.name else {
+            let Some(repo) = &self.repo else {
+                bail!("say whose work to sign: NAME (an agent), or --repo PATH --worktrees DIR")
+            };
+            let Some(worktrees) = &self.worktrees else {
+                bail!("say where the worktrees are: NAME (an agent), or --worktrees DIR")
+            };
+            return Ok(Whose {
+                repos: vec![(at(repo), None)],
+                worktrees: at(worktrees),
+                saved: crate::agents::Profile::default(),
+            });
         };
-        let repo = match (&self.repo, agent_repo, &self.name) {
-            // An agent's repository named by --repo, found in its list.
-            (Some(_), Some(r), _) if picked => r,
-            (Some(r), _, _) => at(r),
-            (None, Some(r), _) => r,
-            (None, None, Some(n)) => bail!(
+        let a = crate::agents::load(agents, n).map_err(|e| anyhow!("{e}"))?;
+        let saved = match &a.signing {
+            crate::agents::Signing::User { profile } => profile.clone(),
+            crate::agents::Signing::Agent { subkey } => bail!(
+                "the agent {n} signs its own commits, with its subkey {subkey}: there's nothing for you to re-sign"
+            ),
+        };
+        let layout = crate::agents::Layout::new(agents, n).map_err(|e| anyhow!("{e}"))?;
+        let worktrees = self
+            .worktrees
+            .as_deref()
+            .map(at)
+            .unwrap_or_else(|| layout.worktrees());
+        let list = &a.repositories;
+        let listed = || {
+            list.iter()
+                .map(|r| format!("{} ({})", r.name, r.path.display()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let names = |rs: &[&crate::agents::Repository]| {
+            let v: Vec<&str> = rs.iter().map(|r| r.name.as_str()).collect();
+            match v.as_slice() {
+                [] => String::new(),
+                [one] => one.to_string(),
+                [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+            }
+        };
+        let held = |r: &crate::agents::Repository| Some((layout.clone(), r.name.clone()));
+        let one = |r: &crate::agents::Repository| Whose {
+            repos: vec![(r.path.clone(), held(r))],
+            worktrees: worktrees.clone(),
+            saved: saved.clone(),
+        };
+        if let Some(what) = &self.repo {
+            if let Some(r) = crate::agents::find_repository(list, what, cwd) {
+                return Ok(one(r));
+            }
+            // Another repository's worktrees, named outright.
+            if self.worktrees.is_some() {
+                return Ok(Whose {
+                    repos: vec![(at(what), None)],
+                    worktrees,
+                    saved,
+                });
+            }
+            if list.is_empty() {
+                bail!(
+                    "the agent {n} works in its own workspace, not in worktrees of a repository: there's no branch to sign"
+                );
+            }
+            bail!(
+                "{} isn't one of the agent {n}'s repositories: {} (with --worktrees DIR too, it's signed as given)",
+                what.display(),
+                listed()
+            );
+        }
+        match list.as_slice() {
+            [] => bail!(
                 "the agent {n} works in its own workspace, not in worktrees of a repository: there's no branch to sign"
             ),
-            (None, None, None) => {
-                bail!("say whose work to sign: NAME (an agent), or --repo PATH --worktrees DIR")
-            }
-        };
-        let worktrees = match (&self.worktrees, agent_worktrees) {
-            (Some(w), _) => at(w),
-            (None, Some(w)) => w,
-            (None, None) => {
-                bail!("say where the worktrees are: NAME (an agent), or --worktrees DIR")
+            [r] => return Ok(one(r)),
+            _ => {}
+        }
+        let branch = self.branch.as_deref().or(self.branch_flag.as_deref());
+        if let Some(b) = branch {
+            let has: Vec<&crate::agents::Repository> = list
+                .iter()
+                .filter(|r| {
+                    worktrees_of(git, &r.path, &worktrees)
+                        .is_ok_and(|ws| ws.iter().any(|w| w.branch.as_deref() == Some(b)))
+                })
+                .collect();
+            return match has.as_slice() {
+                [] => bail!(
+                    "no worktree of the agent {n}'s repositories ({}) has the branch {b}",
+                    listed()
+                ),
+                [r] => Ok(one(r)),
+                more => bail!(
+                    "the branch {b} is in more than one of the agent {n}'s repositories ({}): name one with --repo",
+                    names(more)
+                ),
+            };
+        }
+        if interactive {
+            return Ok(Whose {
+                repos: list.iter().map(|r| (r.path.clone(), held(r))).collect(),
+                worktrees,
+                saved,
+            });
+        }
+        let ready: Vec<&crate::agents::Repository> = list
+            .iter()
+            .filter(|r| {
+                find_work(git, &r.path, &worktrees, None, self.base.as_deref())
+                    .is_ok_and(|ws| ws.iter().any(|w| w.ready() && !is_locked(git, &r.path, w)))
+            })
+            .collect();
+        match ready.as_slice() {
+            [r] => Ok(one(r)),
+            [] => bail!(
+                "the agent {n} has no work ready to sign in its repositories ({}): sign one at a time with --repo NAME to see why",
+                listed()
+            ),
+            more => bail!(
+                "{n} has work in {}: sign them one at a time with --repo",
+                names(more)
+            ),
+        }
+    }
+
+    /// One repository's request.
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        &self,
+        git: &Git,
+        cwd: &Path,
+        interactive: bool,
+        repo: PathBuf,
+        worktrees: PathBuf,
+        saved: &crate::agents::Profile,
+        held: Option<(crate::agents::Layout, String)>,
+    ) -> Result<Request> {
+        let at = |p: &Path| {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd.join(p)
             }
         };
         if self.branch.is_some() && self.branch_flag.is_some() {
@@ -1735,8 +1890,27 @@ impl Args {
             },
             message,
             interactive,
+            held,
         })
     }
+}
+
+/// Whose work a sign command signs (see [`Args::whose`]).
+struct Whose {
+    repos: Vec<(PathBuf, Option<(crate::agents::Layout, String)>)>,
+    worktrees: PathBuf,
+    saved: crate::agents::Profile,
+}
+
+/// [`worktrees`], for picking a repository: the same listing.
+fn worktrees_of(git: &Git, repo: &Path, folder: &Path) -> Result<Vec<Worktree>> {
+    worktrees(git, repo, folder)
+}
+
+/// Whether worktree `w` of `repo` is locked (`git worktree lock`: a
+/// request working in it, another `sign`, or the user).
+fn is_locked(git: &Git, repo: &Path, w: &Work) -> bool {
+    crate::agent_requests::locked(git, repo, &w.worktree).is_some()
 }
 
 /// The arguments after `telchar headless sign` in a command's words, if
@@ -1815,6 +1989,10 @@ pub struct Request {
     /// editor, and the confirmation is theirs. Otherwise the message must
     /// be given, and only an approval bound to the plan signs.
     pub interactive: bool,
+    /// The agent's folder and this repository's name in its list, when
+    /// it's one of an agent's (D110): the agent named on the locks `sign`
+    /// takes while it re-signs.
+    pub held: Option<(crate::agents::Layout, String)>,
 }
 
 /// What a run would do, worked out without changing anything: the
@@ -1859,13 +2037,28 @@ pub fn plan(git: &Git, req: &Request) -> Result<Plan> {
         .repo
         .canonicalize()
         .with_context(|| format!("no repository at {}", req.repo.display()))?;
-    let works = find_work(
+    let mut works = find_work(
         git,
         &repo,
         &req.worktrees,
         req.branch.as_deref(),
         req.base.as_deref(),
     )?;
+    // A locked worktree (a request working in it, as Claude Code locks a
+    // background session's, or the user's lock) is reported, not signed
+    // (D110).
+    let locks = crate::agent_requests::locks(git, &repo);
+    for w in works.iter_mut() {
+        if w.skip.is_some() {
+            continue;
+        }
+        if let Some((_, reason)) = locks
+            .iter()
+            .find(|(p, _)| *p == w.worktree || crate::agents::same_file(p, &w.worktree))
+        {
+            w.skip = Some(Skip::Locked(reason.clone()));
+        }
+    }
     let ready: Vec<&Work> = works.iter().filter(|w| w.ready()).collect();
     let mut hits = Vec::new();
     let mut summaries = Vec::new();
@@ -2397,7 +2590,26 @@ pub fn sign_with(
         }
         stop_on_hits(io, &hits, req.yes_forbidden)?;
     }
+    // Each worktree locked while it's re-signed, so no request starts in
+    // it and nothing removes it meanwhile (D110).
+    let reason = match &req.held {
+        Some((layout, _)) => crate::agent_requests::lock_reason(&layout.name, "sign"),
+        None => format!("telchar sign {}", std::process::id()),
+    };
+    let mut holding = Vec::new();
+    for w in &ready {
+        match crate::agent_requests::lock_worktree(git, &plan.repo, &w.worktree, &reason)
+            .map_err(|e| anyhow!(e))?
+        {
+            Some(l) => holding.push(l),
+            None => bail!(
+                "{} was locked meanwhile (a request started working in it?): nothing was changed",
+                w.worktree.display()
+            ),
+        }
+    }
     let signed = sign_all(git, &plan.repo, p, &ready, req.mode, &messages)?;
+    drop(holding);
     let mut out = Vec::new();
     io.say("\nSigned and verified. Nothing was pushed; when you're ready:\n");
     for (s, w) in signed.iter().zip(&ready) {

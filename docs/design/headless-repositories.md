@@ -360,7 +360,8 @@ subagents can run at once" by default, a limit set with
 - **Asks** go to each request's own sender, as now; cancels stop only
   their request.
 - **Busy** on the bus means the limit is reached; the peer entry shows
-  `N/LIMIT running`.
+  a running count without the limit (`2 running`), as Claude Code's
+  agent view does (confirmed 2026-12-08, see D110).
 - **An agent with no repositories** runs one request at a time in its
   `workspace`, as today: there is no worktree to keep requests apart, as
   Claude Code's sessions outside git "aren't isolated from each other".
@@ -520,7 +521,7 @@ folders beside the one it starts in.
 - **Parallel:** with a limit of 2 and the scripted model holding turns
   open, two requests (same repository, then two) run at once in
   different worktrees and sessions, a third waits and runs after; asks
-  and cancels reach only their own request; `N/LIMIT running` on the bus.
+  and cancels reach only their own request; `2 running` on the bus.
   Bounded: a few requests, never a stress loop.
 - **Sessions:** a request continues its repository's free session, a
   second at once gets a new one; a restart continues them; a migrated

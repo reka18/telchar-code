@@ -556,6 +556,17 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
             ));
             continue;
         }
+        // A locked worktree (a request working in it, or the user's
+        // lock) is kept, as Claude Code's cleanup keeps one (D110).
+        if let Some(reason) = telchar_core::agent_requests::locked(&git, repo, wt) {
+            let why = if reason.is_empty() {
+                "it's locked".to_string()
+            } else {
+                format!("it's locked ({reason})")
+            };
+            notes.push(format!("Kept the worktree {}: {why}.", wt.display()));
+            continue;
+        }
         match telchar_core::sign_work::remove_worktree(&git, repo, wt) {
             Ok(()) => notes.push(format!("Removed the worktree {}.", wt.display())),
             Err(e) => notes.push(format!("Kept the worktree {}: {e:#}", wt.display())),

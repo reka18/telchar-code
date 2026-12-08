@@ -167,6 +167,7 @@ impl Fixture {
             profile,
             message: None,
             interactive: true,
+            held: None,
         }
     }
 }
@@ -2105,12 +2106,14 @@ fn an_agent_with_its_own_key_or_none_or_no_repository_is_refused() {
 }
 
 #[test]
-fn an_agent_with_several_repositories_is_signed_one_at_a_time_with_repo() {
+fn an_agent_with_several_repositories_is_signed_one_repository_at_a_time() {
     let f = Fixture::new();
     let git = test_git();
     let agents = f.root.join("agents");
     let other = f.root.join("other");
-    std::fs::create_dir_all(other.join(".git")).unwrap();
+    std::fs::create_dir_all(other.join("sub")).unwrap();
+    fx(&other, &["init", "-q", "-b", "main"]);
+    fx(&other, &["commit", "-q", "--allow-empty", "-m", "Start"]);
     let mut a = crate::agents::Answers::new("multi");
     a.add_repository(crate::agents::Repository::named_from(f.repo.clone()));
     a.add_repository(crate::agents::Repository::named_from(other.clone()));
@@ -2122,45 +2125,238 @@ fn an_agent_with_several_repositories_is_signed_one_at_a_time_with_repo() {
             ..Default::default()
         },
     };
-    crate::agents::save(
+    let layout = crate::agents::save(
         &agents,
         &a,
         crate::agents::Mode::New,
         &crate::agents::UserSetup::default(),
     )
     .unwrap();
-    let e = words(&["multi"])
-        .request_in(&git, &f.root, false, &agents)
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("sign one at a time with --repo"), "{e}");
+    let model = |w: &[&str]| words(w).request_in(&git, &f.root, false, &agents);
+    let err = |w: &[&str]| model(w).unwrap_err().to_string();
+    // A worktree of `repo` at agents/multi/worktrees/<repo>/<task>, as a
+    // request makes it.
+    let add = |repo: &Path, name: &str, task: &str, branch: &str| {
+        let p = layout.repo_worktrees(name).join(task);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fx(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                p.to_str().unwrap(),
+                "main",
+            ],
+        );
+        p
+    };
+
+    // Nothing ready anywhere: refused, saying how to see why.
+    let e = err(&["multi"]);
+    assert!(
+        e.contains("no work ready to sign") && e.contains("--repo NAME"),
+        "{e}"
+    );
     assert!(e.contains("repo (") && e.contains("other ("), "{e}");
-    let r = words(&["multi", "--repo", &other.display().to_string()])
-        .request_in(&git, &f.root, false, &agents)
-        .unwrap();
-    assert_eq!(r.repo, other);
+    // Work in one: that one, for a model too.
+    let wt = add(&f.repo, "repo", "fix", "multi/fix");
+    f.commit(&wt, "a.txt", "a", b"Fix it");
+    let r = model(&["multi"]).unwrap();
+    assert_eq!(r.repo, f.repo);
     assert_eq!(r.worktrees, agents.join("multi").join("worktrees"));
-    // By name, or by a relative path.
-    let r = words(&["multi", "--repo", "other"])
-        .request_in(&git, &f.root, false, &agents)
+    assert!(r.held.as_ref().is_some_and(|(_, n)| n == "repo"));
+    // Work in both: a model's approval covers one plan, so it's refused.
+    let wt2 = add(&other, "other", "fix", "multi/fix");
+    f.commit(&wt2, "b.txt", "b", b"Other fix");
+    let e = err(&["multi"]);
+    assert_eq!(
+        e,
+        "multi has work in repo and other: sign them one at a time with --repo"
+    );
+    // The same branch in both: refused naming them; in one: that one.
+    let e = err(&["multi", "multi/fix"]);
+    assert!(
+        e.contains("more than one") && e.contains("repo and other"),
+        "{e}"
+    );
+    let wt3 = add(&other, "other", "only", "multi/only");
+    f.commit(&wt3, "c.txt", "c", b"Only here");
+    assert_eq!(model(&["multi", "multi/only"]).unwrap().repo, other);
+    assert!(err(&["multi", "nowhere"]).contains("has the branch nowhere"));
+    // At a terminal, each in turn, each its own request.
+    let rs = words(&["multi"])
+        .requests_in(&git, &f.root, true, &agents)
         .unwrap();
-    assert_eq!(r.repo, other);
-    let r = words(&["multi", "--repo", "other/"])
-        .request_in(&git, &f.root, false, &agents)
+    let repos: Vec<&PathBuf> = rs.iter().map(|r| &r.repo).collect();
+    assert_eq!(repos, [&f.repo, &other]);
+    assert!(rs.iter().all(|r| r.interactive && r.held.is_some()));
+    // ... and one with --repo, or for a model.
+    let rs = words(&["multi", "--repo", "other"])
+        .requests_in(&git, &f.root, true, &agents)
         .unwrap();
-    assert_eq!(r.repo, other);
-    // Not one of its repositories: refused, by name or path.
+    assert_eq!(rs.len(), 1);
+
+    // --repo by name, path, relative path or a folder inside one.
+    for what in [
+        "other".to_string(),
+        other.display().to_string(),
+        "other/".into(),
+        other.join("sub").display().to_string(),
+    ] {
+        let r = model(&["multi", "--repo", &what]).unwrap();
+        assert_eq!(r.repo, other, "{what}");
+        assert!(r.held.as_ref().is_some_and(|(_, n)| n == "other"));
+    }
+    // Not one of its repositories: refused, by name or path...
     let stray = f.root.join("stray");
     std::fs::create_dir_all(stray.join(".git")).unwrap();
-    for what in ["nope".to_string(), stray.display().to_string()] {
-        let e = words(&["multi", "--repo", &what])
-            .request_in(&git, &f.root, false, &agents)
-            .unwrap_err()
-            .to_string();
+    for what in [
+        "nope".to_string(),
+        stray.display().to_string(),
+        "../other".into(),
+    ] {
+        let e = err(&["multi", "--repo", &what]);
         assert!(
             e.contains("isn't one of the agent multi's repositories"),
             "{e}"
         );
         assert!(e.contains("other ("), "{e}");
     }
+    // ... unless --worktrees names the worktrees outright too.
+    let r = model(&[
+        "multi",
+        "--repo",
+        &stray.display().to_string(),
+        "--worktrees",
+        "w",
+    ])
+    .unwrap();
+    assert_eq!((r.repo, r.worktrees), (stray.clone(), f.root.join("w")));
+    assert!(r.held.is_none());
+
+    // A locked worktree (a request working in it) is reported, not signed.
+    let lock = |task: &str| {
+        crate::agent_requests::lock_worktree(
+            &git,
+            &other,
+            &layout.repo_worktrees("other").join(task),
+            "telchar multi request 1",
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let held = lock("only");
+    let r = model(&["multi", "--repo", "other", "--keep"]).unwrap();
+    let p = plan(&git, &r).unwrap();
+    let only = p
+        .works
+        .iter()
+        .find(|w| w.branch.as_deref() == Some("multi/only"))
+        .unwrap();
+    assert_eq!(
+        only.skip,
+        Some(Skip::Locked("telchar multi request 1".into()))
+    );
+    assert!(
+        p.preview.contains("a request may be working in it"),
+        "{}",
+        p.preview
+    );
+    let fix = p
+        .works
+        .iter()
+        .find(|w| w.branch.as_deref() == Some("multi/fix"))
+        .unwrap();
+    assert!(fix.skip.is_none(), "another worktree is still signed");
+    drop(held);
+    let p = plan(
+        &git,
+        &model(&["multi", "--repo", "other", "--keep"]).unwrap(),
+    )
+    .unwrap();
+    assert!(p.works.iter().all(|w| w.skip.is_none()));
+    // While both of other's are locked, only repo has work a model may sign.
+    let (h1, h2) = (lock("only"), lock("fix"));
+    assert_eq!(model(&["multi"]).unwrap().repo, f.repo);
+    drop((h1, h2));
+}
+
+/// D110: `sign` locks a worktree while it re-signs it; one a request
+/// locked after the plan was made is left alone.
+#[test]
+fn a_worktree_a_request_starts_in_meanwhile_isnt_signed() {
+    let Some(k) = keys() else { return };
+    let f = Fixture::new();
+    let git = test_git();
+    let layout = crate::agents::Layout::new(&f.root.join("agents"), "w").unwrap();
+    let dir = layout.repo_worktrees("repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    let wt = dir.join("t");
+    fx(
+        &f.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "w/t",
+            wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    f.commit(&wt, "a", "a", b"A\n");
+    let before = f.tip("w/t");
+    let mut req = f.request(profile(&k));
+    req.worktrees = layout.worktrees();
+    req.mode = Mode::Keep;
+    req.held = Some((layout.clone(), "repo".into()));
+
+    /// Says yes, and a request takes the worktree as it does.
+    struct Racing {
+        layout: crate::agents::Layout,
+        repo: PathBuf,
+        wt: PathBuf,
+        taken: Option<crate::agent_requests::WorktreeLock>,
+    }
+    impl Io for Racing {
+        fn say(&mut self, _: &str) {}
+        fn show_diff(&mut self, _: &str, _: &[u8]) {}
+        fn confirm(&mut self, _: &str, _: &Plan) -> Result<bool> {
+            let _ = &self.layout;
+            self.taken = crate::agent_requests::lock_worktree(
+                &test_git(),
+                &self.repo,
+                &self.wt,
+                "telchar w request 1",
+            )
+            .unwrap();
+            assert!(self.taken.is_some());
+            Ok(true)
+        }
+        fn edit(&mut self, initial: &[u8]) -> Result<Vec<u8>> {
+            Ok(initial.to_vec())
+        }
+    }
+    let mut io = Racing {
+        layout: layout.clone(),
+        repo: f.repo.clone(),
+        wt: wt.canonicalize().unwrap(),
+        taken: None,
+    };
+    let e = sign(&git, &req, &mut io, false).unwrap_err();
+    assert!(e.to_string().contains("meanwhile"), "{e}");
+    assert_eq!(f.tip("w/t"), before);
+    // Released: signed, and the request can't take it while that runs
+    // (it's free again after).
+    drop(io.taken.take());
+    let mut yes = says_yes();
+    assert!(matches!(
+        sign(&git, &req, &mut yes, false).unwrap(),
+        Outcome::Signed(_)
+    ));
+    assert_ne!(f.tip("w/t"), before);
+    assert!(crate::agent_requests::locked(&git, &f.repo, &wt).is_none());
 }

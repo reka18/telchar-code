@@ -254,10 +254,19 @@ repository, the folder of its worktrees and the signing profile, and
 re-sign. `--repo PATH` and `--worktrees DIR` override the agent's; with
 both, `NAME` may be left out (`--branch BRANCH` then names the branch).
 An agent with several repositories ([D110](decisions/d110.md)) is signed
-one repository at a time: give `--repo NAME` or `--repo PATH` naming
-one of them (a path is matched to the entry's folder, also through a
-symlink), or it's refused, naming them; a repository not in its list is
-refused too. Its worktrees are found anywhere under its `worktrees/` folder, so
+one repository at a time, each with its own plan, scan and question:
+`--repo NAME` or `--repo PATH` picks one of them (a path is matched as a
+request's `repo` is: the entry's folder, also through a symlink, or a
+folder inside it); a repository not in its list is refused, naming them,
+unless `--worktrees DIR` is given too. Without `--repo`, at a terminal,
+each of its repositories comes in turn (a failure in one is reported and
+the next still comes); a `BRANCH` picks the repository whose worktrees
+have it (one in several is refused: name one with `--repo`). When a model
+runs it without `--repo`, the one repository with work ready is signed,
+and work in several is refused: sign them one at a time with `--repo`.
+A locked worktree (`git worktree lock`: a request working in it, or a
+lock you set) is reported, not signed, and each worktree is locked while
+it's re-signed. Its worktrees are found anywhere under its `worktrees/` folder, so
 both `worktrees/REPO/TASK` and an older agent's `worktrees/TASK`.
 Run it yourself in a terminal, or let
 your foreground agent run it: you then approve the plan in its permission

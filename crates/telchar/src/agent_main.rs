@@ -14,7 +14,14 @@
 //! The environment is set before any thread starts ([`prepare`], from
 //! `main`), so it's this process's own; then [`run`] serves.
 
-use telchar_core::agents::{self, Launch};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use telchar_core::agents::{self, Answers, Launch};
+
+/// What [`prepare`] read before the environment became the agent's: its
+/// answers, the agents' folder and the user's home folders (D110: a
+/// request's repository is checked against them).
+static READ: OnceLock<(Answers, PathBuf, Vec<PathBuf>)> = OnceLock::new();
 
 fn log(line: impl AsRef<str>) {
     eprintln!(
@@ -45,8 +52,10 @@ fn prepare_named(name: Option<&str>) -> Result<Launch, String> {
     let name = name.ok_or("usage: telchar __agent NAME")?;
     // The user's folders first, before HOME becomes the agent's.
     let user = agents::UserDirs::here().ok_or("can't find your home folder")?;
+    let homes = telchar_core::folder::homes();
     let root = user.data.join("agents");
     let a = agents::load(&root, name)?;
+    let _ = READ.set((a.clone(), root.clone(), homes));
     let layout = agents::Layout::new(&root, name)?;
     let l = agents::launch(&a, &layout, &user);
     agents::apply(&l);
@@ -83,6 +92,16 @@ pub async fn run(l: Launch) -> i32 {
         any_folder: true,
         auto: l.auto,
         state_home,
+        // Its repositories (D110): each request works in a worktree of
+        // the one it names.
+        repos: READ
+            .get()
+            .filter(|(a, _, _)| !a.repositories.is_empty())
+            .map(|(a, root, homes)| crate::headless::RepoAgent {
+                answers: a.clone(),
+                root: root.clone(),
+                homes: homes.clone(),
+            }),
     };
     // `prepare` went to the folder; its read-only setting is set already.
     let cwd = match l.cwd.canonicalize() {

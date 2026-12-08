@@ -20,7 +20,7 @@ pub const MAX_WAIT: u64 = 600;
 pub fn spec(name: &str) -> (String, Value) {
     match name {
         PEERS => (
-            "List the other Telchar sessions on this machine's local bus: each one's name (its address), project folder, agent, model, and whether it's busy. Use it to find a session to ask for help or to coordinate with.".into(),
+            "List the other Telchar sessions on this machine's local bus: each one's name (its address), project folder, agent, model, and whether it's busy, and for a headless agent the repositories a request may name. Use it to find a session to ask for help or to coordinate with.".into(),
             json!({"type": "object", "properties": {}, "required": []}),
         ),
         SEND => (
@@ -31,7 +31,9 @@ pub fn spec(name: &str) -> (String, Value) {
                     "to": {"type": "string", "description": "The session's name (from bus_peers), or \"*\" for every other session in this project. Ignored for a response or progress note, which go to the request's sender."},
                     "body": {"type": "string", "description": "The message, up to 64 KiB of text."},
                     "kind": {"type": "string", "enum": ["request", "progress", "response"], "description": "Default request."},
-                    "reply_to": {"type": "string", "description": "For a response or progress note: the id of the request it belongs to."}
+                    "reply_to": {"type": "string", "description": "For a response or progress note: the id of the request it belongs to."},
+                    "repo": {"type": "string", "description": "For a headless agent that lists repositories in bus_peers: the one to work in, by its name there, or its path or a folder inside it (~/ and relative paths are taken from your home and project folder). Left out, the agent's default."},
+                    "task": {"type": "string", "description": "For a headless agent that lists repositories: the name of the worktree to work in (lowercase letters, digits and dashes); naming one it made for an earlier request carries on there. Left out, it makes a new one."}
                 },
                 "required": ["body"]
             }),
@@ -72,6 +74,10 @@ pub struct SendInput {
     pub body: String,
     pub kind: Kind,
     pub reply_to: Option<String>,
+    /// A headless agent's repository to work in (D110).
+    pub repo: Option<String>,
+    /// A headless agent's worktree to work in (D110).
+    pub task: Option<String>,
 }
 
 pub fn parse_send(input: &Value) -> Result<SendInput, String> {
@@ -106,12 +112,120 @@ pub fn parse_send(input: &Value) -> Result<SendInput, String> {
             kind.as_str()
         ));
     }
+    let field = |k: &str| {
+        input
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let (repo, task) = (field("repo"), field("task"));
+    if kind != Kind::Request && (repo.is_some() || task.is_some()) {
+        return Err(format!(
+            "only a request names a repo or task, not a {}",
+            kind.as_str()
+        ));
+    }
+    if (repo.is_some() || task.is_some()) && to == "*" {
+        return Err("a repo or task goes to one headless agent, by its name, not to \"*\"".into());
+    }
+    crate::bus::protocol::check_target(kind, repo.as_deref(), task.as_deref())?;
     Ok(SendInput {
         to,
         body,
         kind,
         reply_to,
+        repo,
+        task,
     })
+}
+
+/// `p` with `home` shown as `~`.
+fn shown(p: &str, home: Option<&std::path::Path>) -> String {
+    match home.and_then(|h| std::path::Path::new(p).strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => p.to_string(),
+    }
+}
+
+/// A headless agent's repositories, as `bus_peers` shows them:
+/// `repo-a (default) ~/Work/repo-a, repo-b ~/Work/repo-b`.
+pub fn describe_repos(p: &Peer, home: Option<&std::path::Path>) -> String {
+    p.repositories
+        .iter()
+        .map(|r| {
+            format!(
+                "{}{} {}",
+                r.name,
+                if r.default { " (default)" } else { "" },
+                shown(&r.path, home)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What a request's `repo` names for headless agent `peer` (D110): one of
+/// its repositories by name, else a path (`~/` taken from `home`, a
+/// relative one from `cwd`) that is one of them or a folder inside one,
+/// judged on its real path. `Ok` with what goes on the wire (the name, or
+/// the absolute path) and the repository's name; `Err` says why, and
+/// nothing is sent. The agent checks again: its list is the one that
+/// counts.
+pub fn match_repo(
+    peer: &Peer,
+    repo: &str,
+    cwd: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Result<(String, String), String> {
+    use std::path::{Path, PathBuf};
+    if peer.repositories.is_empty() {
+        return Err(format!(
+            "{} lists no repositories, so a request to it can't name one (it works in its own workspace, or runs an older Telchar): send it without repo or task",
+            peer.name
+        ));
+    }
+    if let Some(r) = peer.repositories.iter().find(|r| r.name == repo) {
+        return Ok((r.name.clone(), r.name.clone()));
+    }
+    let path: PathBuf = if repo == "~" {
+        home.map(Path::to_path_buf)
+            .ok_or("no home folder to expand ~ in")?
+    } else if let Some(rest) = repo.strip_prefix("~/") {
+        home.ok_or("no home folder to expand ~/ in")?.join(rest)
+    } else if Path::new(repo).is_absolute() {
+        PathBuf::from(repo)
+    } else {
+        cwd.join(repo)
+    };
+    let not = || {
+        format!(
+            "{repo} isn't one of {}'s repositories, nor a folder inside one: {}",
+            peer.name,
+            describe_repos(peer, home)
+        )
+    };
+    let real = path.canonicalize().map_err(|_| not())?;
+    // Sent as the entry (its name), or the entry's path with the folder
+    // inside it: what was matched, not the path as typed, which could
+    // change before the agent reads it.
+    for r in &peer.repositories {
+        let listed = Path::new(&r.path);
+        let Some(top) = real
+            .ancestors()
+            .find(|a| *a == listed || crate::agents::same_file(a, listed))
+        else {
+            continue;
+        };
+        let inside = real.strip_prefix(top).unwrap_or(Path::new(""));
+        if inside.as_os_str().is_empty() {
+            return Ok((r.name.clone(), r.name.clone()));
+        }
+        return Ok((listed.join(inside).display().to_string(), r.name.clone()));
+    }
+    Err(not())
 }
 
 pub fn wait_secs(input: &Value) -> u64 {
@@ -123,6 +237,11 @@ pub fn wait_secs(input: &Value) -> u64 {
 }
 
 pub fn describe_peers(me: &str, peers: &[Peer]) -> String {
+    describe_peers_from(me, peers, dirs::home_dir().as_deref())
+}
+
+/// [`describe_peers`], with `home` shown as `~`.
+pub fn describe_peers_from(me: &str, peers: &[Peer], home: Option<&std::path::Path>) -> String {
     let others: Vec<&Peer> = peers.iter().filter(|p| p.session != me).collect();
     if others.is_empty() {
         return "No other session is on the bus.".into();
@@ -144,6 +263,9 @@ pub fn describe_peers(me: &str, peers: &[Peer]) -> String {
                 ""
             }
         ));
+        if !p.repositories.is_empty() {
+            out.push_str(&format!("  repositories: {}\n", describe_repos(p, home)));
+        }
     }
     out.trim_end().to_string()
 }
@@ -154,8 +276,18 @@ pub fn describe_message(m: &Message) -> String {
         .as_deref()
         .map(|r| format!(" re {r}"))
         .unwrap_or_default();
+    let target = match (&m.repo, &m.task) {
+        (None, None) => String::new(),
+        (repo, task) => format!(
+            " (for {}{})",
+            repo.as_deref().unwrap_or("the default repository"),
+            task.as_deref()
+                .map(|t| format!(", worktree {t}"))
+                .unwrap_or_default()
+        ),
+    };
     format!(
-        "[{}] {} from {}{re}:\n{}",
+        "[{}] {} from {}{re}{target}:\n{}",
         m.id,
         m.kind.as_str(),
         m.from_name,
@@ -211,6 +343,144 @@ mod tests {
                 "{kind}: {e}"
             );
         }
+    }
+
+    /// D110: `repo` and `task` go only on a request, to one agent.
+    #[test]
+    fn repo_and_task_go_only_on_a_request_to_one_agent() {
+        let s = parse_send(&json!({"to": "sk", "body": "b", "repo": " repo-a ", "task": "fix"}))
+            .unwrap();
+        assert_eq!(
+            (s.repo.as_deref(), s.task.as_deref()),
+            (Some("repo-a"), Some("fix"))
+        );
+        let s = parse_send(&json!({"to": "sk", "body": "b", "repo": ""})).unwrap();
+        assert_eq!(s.repo, None);
+        for kind in ["response", "progress"] {
+            for field in ["repo", "task"] {
+                let e =
+                    parse_send(&json!({"body": "b", "kind": kind, "reply_to": "01A", field: "x"}))
+                        .unwrap_err();
+                assert!(e.contains("only a request"), "{kind} {field}: {e}");
+            }
+        }
+        let e = parse_send(&json!({"to": "*", "body": "b", "repo": "repo-a"})).unwrap_err();
+        assert!(e.contains("not to \"*\""), "{e}");
+        assert!(parse_send(&json!({"to": "*", "body": "b", "task": "t"})).is_err());
+        assert!(parse_send(&json!({"to": "sk", "body": "b", "repo": "a\nb"})).is_err());
+        let long = "a".repeat(crate::bus::protocol::MAX_TARGET + 1);
+        assert!(parse_send(&json!({"to": "sk", "body": "b", "repo": long})).is_err());
+    }
+
+    fn agent_peer(paths: &[(&str, &std::path::Path, bool)]) -> Peer {
+        Peer {
+            name: "sk-work".into(),
+            session: "s".into(),
+            project: "/p".into(),
+            agent: "build".into(),
+            model: "m".into(),
+            busy: false,
+            accepts: true,
+            paused: false,
+            joined: 0,
+            kind: Some(crate::bus::SessionKind::Headless),
+            repositories: paths
+                .iter()
+                .map(|(n, p, d)| crate::bus::PeerRepo {
+                    name: n.to_string(),
+                    path: p.display().to_string(),
+                    default: *d,
+                })
+                .collect(),
+        }
+    }
+
+    /// D110: the sender matches `repo` against the agent's list before
+    /// sending, resolving `~/` and relative paths itself.
+    #[test]
+    fn the_sender_matches_repo_against_the_agents_list() {
+        let d = tempfile::tempdir().unwrap();
+        let b = d.path().canonicalize().unwrap();
+        let (a, other) = (b.join("work/repo-a"), b.join("work/stray"));
+        std::fs::create_dir_all(a.join("src")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&other, a.join("out")).unwrap();
+        let p = agent_peer(&[("repo-a", &a, true)]);
+        let ok = |v: &str, cwd: &std::path::Path| match_repo(&p, v, cwd, Some(&b));
+        assert_eq!(
+            ok("repo-a", &b).unwrap(),
+            ("repo-a".into(), "repo-a".into())
+        );
+        assert_eq!(
+            ok(&a.display().to_string(), &b).unwrap(),
+            ("repo-a".into(), "repo-a".into())
+        );
+        // Through a link: the entry's own path is sent.
+        std::os::unix::fs::symlink(&a, b.join("link-a")).unwrap();
+        assert_eq!(
+            ok("link-a/src", &b).unwrap(),
+            (a.join("src").display().to_string(), "repo-a".into())
+        );
+        // `~/` from the home, relative from the project folder: sent as
+        // absolute paths.
+        assert_eq!(
+            ok("~/work/repo-a/src", &b).unwrap(),
+            (a.join("src").display().to_string(), "repo-a".into())
+        );
+        assert_eq!(
+            ok("src", &a).unwrap(),
+            (a.join("src").display().to_string(), "repo-a".into())
+        );
+        assert_eq!(ok("../repo-a", &other).unwrap().1, "repo-a");
+        // Not on the list: refused, naming it.
+        for v in ["repo-b", "~/work/stray", "/", "out", "~"] {
+            let e = ok(v, &a).unwrap_err();
+            assert!(
+                e.contains("isn't one of sk-work's repositories"),
+                "{v}: {e}"
+            );
+            assert!(e.contains("repo-a (default) ~/work/repo-a"), "{v}: {e}");
+        }
+        // A peer listing none.
+        let none = agent_peer(&[]);
+        let e = match_repo(&none, "repo-a", &b, None).unwrap_err();
+        assert!(e.contains("lists no repositories"), "{e}");
+    }
+
+    #[test]
+    fn peers_and_messages_show_repositories() {
+        let p = agent_peer(&[
+            ("repo-a", std::path::Path::new("/h/work/a"), true),
+            ("repo-b", std::path::Path::new("/w/b"), false),
+        ]);
+        let t = describe_peers_from("me", &[p], Some(std::path::Path::new("/h")));
+        assert!(t.contains("- sk-work — /p"), "{t}");
+        assert!(
+            t.contains("\n  repositories: repo-a (default) ~/work/a, repo-b /w/b"),
+            "{t}"
+        );
+        let plain = agent_peer(&[]);
+        assert!(!describe_peers_from("me", &[plain], None).contains("repositories"));
+        let m = Message {
+            id: "01A".into(),
+            kind: Kind::Request,
+            from: "s1".into(),
+            from_name: "ui".into(),
+            to: "s2".into(),
+            to_name: "sk-work".into(),
+            reply_to: None,
+            body: "b".into(),
+            sent: 0,
+            hop: 0,
+            project: String::new(),
+            via: None,
+            from_kind: None,
+            repo: Some("repo-b".into()),
+            task: Some("fix".into()),
+        };
+        assert!(
+            describe_message(&m).starts_with("[01A] request from ui (for repo-b, worktree fix):")
+        );
     }
 
     #[test]

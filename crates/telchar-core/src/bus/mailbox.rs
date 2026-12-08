@@ -30,7 +30,9 @@ CREATE TABLE IF NOT EXISTS message (
     relay_key TEXT,
     state TEXT NOT NULL DEFAULT 'queued',
     answered INTEGER NOT NULL DEFAULT 0,
-    from_kind TEXT
+    from_kind TEXT,
+    repo TEXT,
+    task TEXT
 );
 CREATE INDEX IF NOT EXISTS message_to ON message (to_session, state);
 CREATE INDEX IF NOT EXISTS message_reply ON message (reply_to);
@@ -88,17 +90,22 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
             .get::<_, Option<String>>("from_kind")?
             .as_deref()
             .and_then(super::protocol::SessionKind::parse),
+        repo: r.get("repo")?,
+        task: r.get("task")?,
     })
 }
 
-/// A mailbox an older broker made has no `from_kind` column (D101): add
-/// it.
+/// A mailbox an older broker made has no `from_kind` column (D101), nor
+/// `repo` and `task` (D110): add them. An older broker still opens it, as
+/// it names the columns it reads and writes.
 fn add_from_kind(conn: &Connection) -> Result<()> {
-    let has: bool = conn
-        .prepare("SELECT 1 FROM pragma_table_info('message') WHERE name = 'from_kind'")?
-        .exists([])?;
-    if !has {
-        conn.execute_batch("ALTER TABLE message ADD COLUMN from_kind TEXT")?;
+    for col in ["from_kind", "repo", "task"] {
+        let has: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('message') WHERE name = ?1")?
+            .exists([col])?;
+        if !has {
+            conn.execute_batch(&format!("ALTER TABLE message ADD COLUMN {col} TEXT"))?;
+        }
     }
     Ok(())
 }
@@ -133,8 +140,8 @@ impl Mailbox {
     pub fn insert(&self, m: &Message, state: State) -> Result<()> {
         self.conn.execute(
             "INSERT INTO message (id, kind, from_session, from_name, to_session, to_name,
-                reply_to, body, sent, hop, project, via, state, from_kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                reply_to, body, sent, hop, project, via, state, from_kind, repo, task)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 m.id,
                 m.kind.as_str(),
@@ -149,7 +156,9 @@ impl Mailbox {
                 m.project,
                 m.via,
                 state.as_str(),
-                m.from_kind.map(|k| k.as_str())
+                m.from_kind.map(|k| k.as_str()),
+                m.repo,
+                m.task
             ],
         )?;
         Ok(())
@@ -309,6 +318,8 @@ mod tests {
             body: "b".into(),
             sent,
             hop: 0,
+            repo: None,
+            task: None,
             project: "/p".into(),
             via: None,
             from_kind: None,
@@ -448,7 +459,10 @@ mod tests {
         {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let conn = Connection::open(&path).unwrap();
-            let old = SCHEMA.replace(",\n    from_kind TEXT\n", "\n");
+            let old = SCHEMA.replace(
+                ",\n    from_kind TEXT,\n    repo TEXT,\n    task TEXT\n",
+                "\n",
+            );
             assert!(!old.contains("from_kind"));
             conn.execute_batch(&old).unwrap();
             conn.execute(
@@ -475,6 +489,39 @@ mod tests {
             Some(SessionKind::Interactive)
         );
     }
+    /// D110: a request's `repo` and `task` are kept, and a mailbox from
+    /// before them (with `from_kind`) gets both columns, keeping what it
+    /// holds; opening it again changes nothing.
+    #[test]
+    fn a_requests_repo_and_task_are_kept_and_an_older_mailbox_is_upgraded() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("bus/mailbox.db");
+        {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let conn = Connection::open(&path).unwrap();
+            let old = SCHEMA.replace(",\n    repo TEXT,\n    task TEXT\n", "\n");
+            assert!(!old.contains("repo TEXT") && old.contains("from_kind"));
+            conn.execute_batch(&old).unwrap();
+            conn.execute(
+                "INSERT INTO message (id, kind, from_session, from_name, to_session, to_name, body, sent)
+                 VALUES ('01OLD', 'request', 'a', 'a', 'b', 'b', 'x', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        for _ in 0..2 {
+            let mb = Mailbox::open(&path).unwrap();
+            let old = mb.get("01OLD").unwrap().unwrap();
+            assert_eq!((old.repo, old.task), (None, None));
+            let mut m = msg(Kind::Request, "a", "b", 2);
+            m.repo = Some("/w/repo-a/src".into());
+            m.task = Some("fix-date".into());
+            mb.insert(&m, State::Queued).unwrap();
+            let got = mb.get(&m.id).unwrap().unwrap();
+            assert_eq!(got, m);
+        }
+    }
+
     /// Both D101 migrations at once: a mailbox from before either, with
     /// sessions shared to relays, a relayed message and no `from_kind`
     /// column, opens with the `share` table gone, the column added and
@@ -488,7 +535,10 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let conn = Connection::open(&path).unwrap();
             let old = SCHEMA
-                .replace(",\n    from_kind TEXT\n", "\n")
+                .replace(
+                    ",\n    from_kind TEXT,\n    repo TEXT,\n    task TEXT\n",
+                    "\n",
+                )
                 .replace("DROP TABLE IF EXISTS share;", "");
             assert!(!old.contains("from_kind") && !old.contains("TABLE IF EXISTS share"));
             conn.execute_batch(&old).unwrap();

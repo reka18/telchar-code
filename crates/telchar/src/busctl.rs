@@ -38,6 +38,7 @@ fn observer() -> Member {
         busy: false,
         accepts: false,
         kind: None,
+        repositories: Vec::new(),
     }
 }
 
@@ -79,6 +80,16 @@ pub async fn run(cwd: PathBuf, what: BusCmd) -> Result<()> {
                         if p.busy { " · busy" } else { "" },
                         if p.paused { " · paused" } else { "" },
                     );
+                    // A headless agent's repositories (D110).
+                    if !p.repositories.is_empty() {
+                        println!(
+                            "  repositories: {}",
+                            telchar_core::tool::bus::describe_repos(
+                                &p,
+                                std::env::var_os("HOME").map(PathBuf::from).as_deref()
+                            )
+                        );
+                    }
                 }
             }
             Ok(())
