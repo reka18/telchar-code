@@ -194,6 +194,51 @@ impl Bus {
         reply_to: Option<&str>,
         hop: u32,
     ) -> Result<Vec<Value>, String> {
+        self.send_to(to, kind, body, reply_to, hop, None, None)
+            .await
+    }
+
+    /// Send a request to a headless agent naming a repository (`repo`, a
+    /// name from its list or an absolute path) and a worktree (`task`)
+    /// (D110); as [`Bus::send`].
+    pub async fn send_request(
+        &self,
+        to: &str,
+        body: &str,
+        hop: u32,
+        repo: Option<&str>,
+        task: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        self.send_to(to, Kind::Request, body, None, hop, repo, task)
+            .await
+    }
+
+    /// Any send with `repo` and `task`, unchecked here (tests: the broker
+    /// refuses what it must).
+    #[cfg(test)]
+    pub(crate) async fn send_to_raw(
+        &self,
+        to: &str,
+        kind: Kind,
+        body: &str,
+        reply_to: Option<&str>,
+        repo: Option<&str>,
+        task: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        self.send_to(to, kind, body, reply_to, 0, repo, task).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_to(
+        &self,
+        to: &str,
+        kind: Kind,
+        body: &str,
+        reply_to: Option<&str>,
+        hop: u32,
+        repo: Option<&str>,
+        task: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
         let v = self
             .call(Request::Send {
                 to: to.into(),
@@ -201,6 +246,8 @@ impl Bus {
                 body: body.into(),
                 reply_to: reply_to.map(str::to_string),
                 hop,
+                repo: repo.map(str::to_string),
+                task: task.map(str::to_string),
             })
             .await?;
         let sent = v.as_array().cloned().unwrap_or_default();
@@ -780,6 +827,7 @@ pub fn session_member(
         busy: false,
         accepts,
         kind: None,
+        repositories: Vec::new(),
     }
 }
 

@@ -700,7 +700,7 @@ fn line(what: &str, v: &str) -> Result<(), String> {
 /// The same file or folder (by device and inode, so also through a
 /// symlink, another case on a case-insensitive disk or another Unicode
 /// normalization on a disk that ignores it).
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -884,9 +884,11 @@ pub fn overlap(path: &Path, list: &[Repository]) -> Option<String> {
     None
 }
 
-/// The entry of `list` that `what` names: a name, exactly; else a path
-/// (relative to `cwd`) to an entry's folder, as [`same_file`], so also
-/// through a symlink or in another case on a disk that ignores it.
+/// The entry of `list` that `what` names, as a request's `repo` is matched
+/// (D110): a name, exactly; else a path (relative to `cwd`) to an entry's
+/// folder, as [`same_file`] (so also through a symlink or in another case
+/// on a disk that ignores it), or to a folder inside one, judged on its
+/// real path.
 pub fn find_repository<'a>(
     list: &'a [Repository],
     what: &Path,
@@ -902,7 +904,14 @@ pub fn find_repository<'a>(
     } else {
         cwd.join(what)
     };
-    list.iter().find(|r| same_file(&r.path, &p))
+    if let Some(r) = list.iter().find(|r| same_file(&r.path, &p)) {
+        return Some(r);
+    }
+    let real = p.canonicalize().ok()?;
+    list.iter().find(|r| {
+        real.ancestors()
+            .any(|a| a == r.path || same_file(a, &r.path))
+    })
 }
 
 /// Whether `name` can name a new entry in `list`: the agent name rule,
@@ -1475,17 +1484,11 @@ pub fn config_json(a: &Answers, layout: &Layout, user: &UserSetup) -> Value {
     if let Some(w) = &a.websearch {
         c.insert("websearch".into(), json!({"mode": w}));
     }
-    // Commits in a worktree write the repository's git folder, outside
-    // the worktree.
-    let mut write = a.sandbox_write.clone();
-    for r in &a.repositories {
-        let git = r.path.join(".git").display().to_string();
-        if !write.contains(&git) {
-            write.push(git);
-        }
-    }
-    if !write.is_empty() {
-        c.insert("sandbox".into(), json!({"write": write}));
+    // Only the agent's own extra folders: a request's worktree and its
+    // repository's `.git` are given to that request alone, when it's
+    // served, and checked at each command (D110, `agent_requests`).
+    if !a.sandbox_write.is_empty() {
+        c.insert("sandbox".into(), json!({"write": a.sandbox_write}));
     }
     let servers: Map<String, Value> = a
         .mcp
@@ -1517,33 +1520,32 @@ pub fn agents_md(a: &Answers, layout: &Layout) -> String {
         "# Headless agent {}\n\nWritten by `telchar headless` from this agent's answers; changes here are replaced when they're saved again.\n\nYou are a headless agent: you take requests from the user's own Telchar sessions on this machine, over the local bus. Answer each request with what you did, what you didn't and why.\n",
         a.name
     );
-    match a.repositories.as_slice() {
-        [] => out.push_str(&format!(
+    if a.repositories.is_empty() {
+        out.push_str(&format!(
             "\n## Where you work\n\nYou work in `{}`.\n",
             layout.workspace().display()
-        )),
-        [r] => out.push_str(&format!(
-            "\n## Where you work\n\n- The repository is `{repo}`. Never change its own checkout there.\n- For each task, make a git worktree on a new branch, in this folder:\n  `git -C {repo} worktree add {wt}/TASK -b {name}/TASK`\n  and work only in that worktree.\n- Name the branch in your answer.\n",
-            repo = r.path.display(),
-            wt = layout.repo_worktrees(&r.name).display(),
-            name = a.name,
-        )),
-        list => {
-            out.push_str("\n## Where you work\n\nYou work in these repositories, and in no other folder:\n\n");
-            for r in list {
-                let default = if a.default_repository.as_deref() == Some(r.name.as_str()) {
-                    " (the default)"
-                } else {
-                    ""
-                };
-                out.push_str(&format!("- `{}`: `{}`{default}\n", r.name, r.path.display()));
-            }
+        ));
+    } else {
+        out.push_str(
+            "\n## Where you work\n\nYou work in these repositories, and in no other folder:\n\n",
+        );
+        for r in &a.repositories {
+            let default = if a.default_repository.as_deref() == Some(r.name.as_str()) {
+                " (the default)"
+            } else {
+                ""
+            };
             out.push_str(&format!(
-                "\n- Work in the default repository unless the request names another of these, by its name or its path (or a folder inside it). If it names one that isn't listed, don't do the task: say which repositories you work in.\n- Never change a repository's own checkout. For each task, make a git worktree of its repository on a new branch, in that repository's folder here:\n  `git -C REPOSITORY worktree add {wt}/NAME/TASK -b {name}/TASK`\n  (NAME is the repository's name above) and work only in that worktree.\n- Name the repository and the branch in your answer.\n",
-                wt = layout.worktrees().display(),
-                name = a.name,
+                "- `{}`: `{}`{default}\n",
+                r.name,
+                r.path.display()
             ));
         }
+        out.push_str(&format!(
+            "\n- Telchar makes a git worktree for each request, under `{wt}/REPOSITORY/TASK` on a new branch `{name}/TASK`, and starts you in it: the request's first line says which repository, worktree, branch and folder. Work and commit only there. Never change a repository's own checkout, and don't make worktrees yourself.\n- A request names its repository in Telchar's `repo` field, not in its text (no field: the default). If its text asks for another repository, don't do it there: say the request must be sent with `repo`.\n- A worktree you leave with no changes and no commits is removed when you're done.\n- Name the repository and the branch in your answer.\n",
+            wt = layout.worktrees().display(),
+            name = a.name,
+        ));
     }
     out.push_str("\n## Commits\n\n");
     if a.git.signoff {
@@ -1600,12 +1602,12 @@ pub enum Mode {
 /// Make `dir` a private (0700) folder of this user's that isn't a
 /// symlink, creating it; its parent must exist.
 #[cfg(unix)]
-fn private_folder(dir: &Path) -> Result<(), String> {
+pub(crate) fn private_folder(dir: &Path) -> Result<(), String> {
     crate::daemon::fs::secure_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 #[cfg(not(unix))]
-fn private_folder(dir: &Path) -> Result<(), String> {
+pub(crate) fn private_folder(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))
 }
 

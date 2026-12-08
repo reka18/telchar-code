@@ -1640,6 +1640,7 @@ async fn run(cli: Cli) -> Result<()> {
                     any_folder: cli.any_folder,
                     auto: cli.auto,
                     state_home: None,
+                    repos: None,
                 },
             )
             .await

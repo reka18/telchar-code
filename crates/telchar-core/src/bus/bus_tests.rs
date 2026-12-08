@@ -1842,3 +1842,91 @@ mod grants_and_cancels {
         assert!(ui.outstanding().is_empty());
     }
 }
+
+/// D110: a request's `repo` and `task` go through the broker to the
+/// recipient (and stay in the mailbox for one that isn't on the bus yet);
+/// the broker refuses them on anything but a request; a member's
+/// repositories are on its peer entry; messages without them read as
+/// before.
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_and_task_round_trip_and_peers_list_repositories() {
+    let w = World::new().await;
+    let ui = w.session("ses_ui", "UI", "/p").await;
+    let mut m = session_member("ses_agent", Some("Agent"), "/w", "build", "m", true);
+    m.name = Some("sk-work".into());
+    m.repositories = vec![
+        super::PeerRepo {
+            name: "repo-a".into(),
+            path: "/w/repo-a".into(),
+            default: true,
+        },
+        super::PeerRepo {
+            name: "repo-b".into(),
+            path: "/w/repo-b".into(),
+            default: false,
+        },
+    ];
+    let agent = Bus::join(m, w.opts());
+    assert!(matches!(agent.ready(T).await, Joined::On(_)));
+    let peers = ui.peers().await.unwrap();
+    let p = peers.iter().find(|p| p.name == "sk-work").unwrap();
+    assert_eq!(p.repositories.len(), 2);
+    assert!(p.repositories[0].default && p.repositories[1].name == "repo-b");
+    let u = peers.iter().find(|p| p.name == "ui").unwrap();
+    assert!(u.repositories.is_empty());
+
+    let mut rx = agent.incoming().unwrap();
+    ui.send_request("sk-work", "fix it", 0, Some("/w/repo-b/src"), Some("fix"))
+        .await
+        .unwrap();
+    let req = next(&mut rx).await;
+    assert_eq!(req.repo.as_deref(), Some("/w/repo-b/src"));
+    assert_eq!(req.task.as_deref(), Some("fix"));
+    // One without them, as an older sender's.
+    ui.send("sk-work", Kind::Request, "plain", None, 0)
+        .await
+        .unwrap();
+    let plain = next(&mut rx).await;
+    assert_eq!((plain.repo, plain.task), (None, None));
+    // Kept for a session that isn't on the bus yet.
+    let ids = ui
+        .send_request("sk-work", "later", 0, Some("repo-a"), None)
+        .await
+        .unwrap();
+    let id = ids[0]["id"].as_str().unwrap().to_string();
+    let inbox = agent.inbox(None).await.unwrap();
+    let kept = inbox.iter().find(|m| m.id == id).unwrap();
+    assert_eq!(kept.repo.as_deref(), Some("repo-a"));
+
+    // Refused on a response (the broker's own check, whatever a client
+    // sends), and an over-long or control-character one on a request.
+    let reply = agent
+        .send_to_raw(
+            "",
+            Kind::Response,
+            "done",
+            Some(&req.id),
+            Some("repo-a"),
+            None,
+        )
+        .await;
+    assert!(reply.unwrap_err().contains("only a request"));
+    let reply = agent
+        .send_to_raw("", Kind::Progress, "x", Some(&req.id), None, Some("t"))
+        .await;
+    assert!(reply.unwrap_err().contains("only a request"));
+    let long = "a".repeat(super::protocol::MAX_TARGET + 1);
+    assert!(ui
+        .send_request("sk-work", "x", 0, Some(&long), None)
+        .await
+        .is_err());
+    assert!(ui
+        .send_request("sk-work", "x", 0, Some("a\nb"), None)
+        .await
+        .is_err());
+    // The response itself still goes.
+    agent
+        .send("", Kind::Response, "done", Some(&req.id), 0)
+        .await
+        .unwrap();
+}

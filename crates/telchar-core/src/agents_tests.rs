@@ -510,11 +510,10 @@ fn the_generated_config_carries_the_answers() {
     );
     assert_eq!(c["agents"]["build"]["steps"], 400);
     assert_eq!(c["websearch"]["mode"], "off");
-    // The repository's git folder, so commits in worktrees work.
-    assert_eq!(
-        c["sandbox"]["write"],
-        json!(["~/scratch", w.repo.join(".git").display().to_string()])
-    );
+    // Only the agent's own extra folders (D110, stage 2): a request's
+    // worktree and its repository's git folder are given to that request
+    // alone, when it's served.
+    assert_eq!(c["sandbox"]["write"], json!(["~/scratch"]));
     // Only chosen servers the user has.
     assert_eq!(
         c["mcp"]["servers"],
@@ -565,7 +564,11 @@ fn signing_shapes_the_git_config_and_agents_md() {
     assert!(md.contains("git commit -s"), "{md}");
     assert!(md.contains("signed with your own key"), "{md}");
     assert!(
-        md.contains(&format!("git -C {} worktree add", w.repo.display())),
+        md.contains("Telchar makes a git worktree for each request"),
+        "{md}"
+    );
+    assert!(
+        md.contains(&format!("- `app`: `{}` (the default)", w.repo.display())),
         "{md}"
     );
     // You sign (the default): unsigned, never pushed.
@@ -1018,15 +1021,14 @@ fn a_saved_version_1_agent_loads_unchanged_and_becomes_version_2_only_when_saved
         old,
         "reading never rewrites it"
     );
-    // It runs as before: in its worktrees folder, writing its git folder.
+    // It runs as before, in its worktrees folder; its git folder is a
+    // request's to write, not the whole agent's (D110, stage 2).
     assert_eq!(launch(&loaded, &l, &user_dirs()).cwd, l.worktrees());
     let c = config_json(&loaded, &l, &user(&w));
-    assert!(c["sandbox"]["write"].as_array().unwrap().contains(&json!(w
-        .repo
-        .join(".git")
-        .display()
-        .to_string())));
-    assert!(agents_md(&loaded, &l).contains(&format!("git -C {} worktree add", w.repo.display())));
+    assert_eq!(c["sandbox"]["write"], json!(["~/scratch"]), "{c}");
+    assert!(
+        agents_md(&loaded, &l).contains(&format!("- `app`: `{}` (the default)", w.repo.display()))
+    );
     loaded
         .check(&w.root, std::slice::from_ref(&w.home))
         .unwrap();
@@ -1333,7 +1335,7 @@ fn adding_and_removing_keeps_a_default_while_the_list_has_one() {
 }
 
 #[test]
-fn several_repositories_are_listed_for_the_agent_and_their_git_folders_writable() {
+fn several_repositories_are_listed_for_the_agent_and_no_git_folder_is_agent_wide() {
     let w = world();
     let lib = repo_at(&w.home.join("code/lib"));
     let mut a = full(&w);
@@ -1349,19 +1351,15 @@ fn several_repositories_are_listed_for_the_agent_and_their_git_folders_writable(
         "{md}"
     );
     assert!(
-        md.contains(&format!("{}/NAME/TASK", l.worktrees().display())),
+        md.contains(&format!("{}/REPOSITORY/TASK", l.worktrees().display())),
         "{md}"
     );
+    assert!(md.contains("`repo` field"), "{md}");
     assert!(md.contains("in no other folder"), "{md}");
     let c = config_json(&a, &l, &user(&w));
-    assert_eq!(
-        c["sandbox"]["write"],
-        json!([
-            "~/scratch",
-            w.repo.join(".git").display().to_string(),
-            lib.join(".git").display().to_string()
-        ])
-    );
+    // Regression (#240): no repository's git folder is writable from
+    // every request; each request gets its own repository's.
+    assert_eq!(c["sandbox"]["write"], json!(["~/scratch"]));
     assert_eq!(launch(&a, &l, &user_dirs()).cwd, l.worktrees());
     assert_eq!(l.repo_worktrees("lib"), l.worktrees().join("lib"));
 }

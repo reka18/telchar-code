@@ -12,9 +12,12 @@
 //!   or `--message-file`.
 //!
 //! NAME is a `telchar headless` agent: its `agent.json` gives the
-//! repository, its worktrees folder and the signing profile. `--repo`,
+//! repositories, its worktrees folder and the signing profile. `--repo`,
 //! `--worktrees` and the profile flags override them; with `--repo` and
 //! `--worktrees`, NAME may be left out (`--branch` then names the branch).
+//! An agent with several repositories (D110): `--repo NAME|PATH` picks
+//! one; at a terminal without it, each comes in turn; for a model, the one
+//! with work ready (several are refused: sign one at a time).
 
 use anyhow::{anyhow, Context, Result};
 use std::io::{IsTerminal, Read, Write};
@@ -48,8 +51,9 @@ pub(crate) struct SignArgs {
         conflicts_with = "branch"
     )]
     branch_flag: Option<String>,
-    /// The repository (default: the agent's).
-    #[arg(long, value_name = "PATH")]
+    /// The repository: one of the agent's, by name or path (default: each
+    /// of them in turn), or with --worktrees any.
+    #[arg(long, value_name = "NAME|PATH")]
     repo: Option<PathBuf>,
     /// The folder holding the worktrees (default: the agent's).
     #[arg(long, value_name = "DIR")]
@@ -135,10 +139,42 @@ pub(crate) fn run(what: HeadlessCmd) -> Result<()> {
             let person = person_here();
             let cwd = std::env::current_dir()?;
             let a = args.args();
-            let req = a.request(&git, &cwd, person)?;
+            let reqs = a.requests(&git, &cwd, person)?;
             let mut io = Terminal { person };
-            sign_work::sign(&git, &req, &mut io, a.preview).map(|_| ())
+            sign_each(&reqs, &mut io, |req, io| {
+                sign_work::sign(&git, req, io, a.preview).map(|_| ())
+            })
         }
+    }
+}
+
+/// Sign each repository's request in turn (D110: an agent's repositories
+/// one after another at a terminal, each with its own plan, scan and
+/// question). A no, or a failure, in one moves on to the next and changes
+/// nothing in it; the run fails if any failed.
+fn sign_each<I: sign_work::Io>(
+    reqs: &[sign_work::Request],
+    io: &mut I,
+    mut sign: impl FnMut(&sign_work::Request, &mut I) -> Result<()>,
+) -> Result<()> {
+    let several = reqs.len() > 1;
+    let mut failed = Vec::new();
+    for req in reqs {
+        if several {
+            io.say(&format!("\n== {} ==\n", req.repo.display()));
+        }
+        if let Err(e) = sign(req, io) {
+            if !several {
+                return Err(e);
+            }
+            io.say(&format!("{}: {e:#}\n", req.repo.display()));
+            failed.push(req.repo.display().to_string());
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!("nothing was signed in {}", failed.join(", ")))
     }
 }
 
@@ -498,5 +534,69 @@ mod tests {
             h.contains("--message-file") && h.contains("--preview"),
             "{h}"
         );
+    }
+
+    struct Said(String);
+    impl Io for Said {
+        fn say(&mut self, text: &str) {
+            self.0.push_str(text);
+        }
+        fn show_diff(&mut self, _branch: &str, _diff: &[u8]) {}
+        fn confirm(&mut self, _question: &str, _plan: &Plan) -> Result<bool> {
+            Ok(false)
+        }
+        fn edit(&mut self, initial: &[u8]) -> Result<Vec<u8>> {
+            Ok(initial.to_vec())
+        }
+    }
+
+    fn req(repo: &str) -> sign_work::Request {
+        sign_work::Request {
+            repo: PathBuf::from(repo),
+            worktrees: PathBuf::from("/w"),
+            branch: None,
+            base: None,
+            mode: Mode::Keep,
+            forbidden: Vec::new(),
+            yes_forbidden: false,
+            profile: Profile {
+                name: "S".into(),
+                email: "s@example.invalid".into(),
+                key: "0123456789ABCDEF".into(),
+                gnupghome: None,
+                program: None,
+            },
+            message: None,
+            interactive: true,
+            held: None,
+        }
+    }
+
+    /// D110: each repository in turn, under its own heading; a failure in
+    /// one is reported and the next still comes; the run fails naming it.
+    #[test]
+    fn each_repository_is_signed_in_turn_and_a_failure_doesnt_stop_the_rest() {
+        let mut io = Said(String::new());
+        let mut seen = Vec::new();
+        let r = sign_each(&[req("/a"), req("/b"), req("/c")], &mut io, |r, _| {
+            seen.push(r.repo.clone());
+            if r.repo == Path::new("/b") {
+                anyhow::bail!("no key")
+            }
+            Ok(())
+        });
+        assert_eq!(seen, [Path::new("/a"), Path::new("/b"), Path::new("/c")]);
+        assert_eq!(r.unwrap_err().to_string(), "nothing was signed in /b");
+        assert!(
+            io.0.contains("== /a ==") && io.0.contains("== /c =="),
+            "{}",
+            io.0
+        );
+        assert!(io.0.contains("/b: no key"), "{}", io.0);
+        // One repository: as before, no heading, its own error.
+        let mut io = Said(String::new());
+        let r = sign_each(&[req("/a")], &mut io, |_, _| anyhow::bail!("no key"));
+        assert_eq!(r.unwrap_err().to_string(), "no key");
+        assert!(io.0.is_empty());
     }
 }

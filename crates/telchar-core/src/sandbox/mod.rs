@@ -86,6 +86,13 @@ pub struct Settings {
     pub caches: Option<bool>,
     /// `refuse` (the default) or `run`.
     pub unsupported: Option<Unsupported>,
+    /// Folders Telchar itself lets commands write, each the real path it
+    /// checked (a headless agent's request: its worktree and its
+    /// repository's `.git`, D110). Never read from config. Each is checked
+    /// again whenever a command's policy is made ([`still_folder`]) and left
+    /// out if it's no longer that folder.
+    #[serde(skip)]
+    pub checked: Vec<PathBuf>,
 }
 
 impl Settings {
@@ -1180,6 +1187,11 @@ fn write_folders(inp: &Inputs<'_>, tmpdir: &Path) -> Vec<PathBuf> {
             add(p);
         }
     }
+    for c in &inp.settings.checked {
+        if still_folder(c) {
+            add(c.clone());
+        }
+    }
     for d in approved_dirs(inp.rules) {
         add(d);
     }
@@ -1189,12 +1201,33 @@ fn write_folders(inp: &Inputs<'_>, tmpdir: &Path) -> Vec<PathBuf> {
     write
 }
 
+/// Whether `path`, a real path Telchar checked, is still that folder: a
+/// directory, not a symlink, whose real path is still `path` (nothing on
+/// the way was swapped for a link since).
+pub fn still_folder(path: &Path) -> bool {
+    path.is_absolute()
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && path.canonicalize().is_ok_and(|r| r == path)
+}
+
 /// The git folders a linked worktree writes outside itself: its own git
 /// folder (`.git` is a file naming it) and the common one it shares with
 /// the main checkout. A commit in the worktree writes objects and refs
 /// there. Nothing for an ordinary checkout, whose `.git` is inside it.
+///
+/// The `.git` file is the worktree's own, which its commands can change,
+/// so what it names is checked each time, as git made it: the worktree's
+/// git folder is a real folder `COMMON/worktrees/NAME` outside the
+/// worktree, whose `gitdir` file leads back to this worktree's `.git`;
+/// the common folder is a real git folder (`HEAD`, `objects`, `refs`)
+/// outside the worktree, and is that git folder's `commondir`. Anything
+/// else gives nothing.
 pub fn git_dirs(project: &Path) -> Vec<PathBuf> {
     let dotgit = project.join(".git");
+    // The file itself, never through a link.
+    if !std::fs::symlink_metadata(&dotgit).is_ok_and(|m| m.is_file()) {
+        return Vec::new();
+    }
     let Ok(text) = std::fs::read_to_string(&dotgit) else {
         return Vec::new();
     };
@@ -1207,22 +1240,52 @@ pub fn git_dirs(project: &Path) -> Vec<PathBuf> {
     } else {
         project.join(dir)
     };
-    if !gitdir.is_dir() {
+    let real_project = canonical(project);
+    let outside = |p: &Path| !p.starts_with(&real_project) && !real_project.starts_with(p);
+    let real_folder = |p: &Path| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    };
+    if !real_folder(&gitdir) {
         return Vec::new();
     }
-    let mut out = vec![canonical(&gitdir)];
-    if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
-        let c = Path::new(common.trim());
-        let c = if c.is_absolute() {
-            c.to_path_buf()
-        } else {
-            gitdir.join(c)
-        };
-        if c.is_dir() {
-            out.push(canonical(&c));
-        }
+    let gitdir = canonical(&gitdir);
+    if !outside(&gitdir) {
+        return Vec::new();
     }
-    out
+    // It leads back here: git's own record of the worktree, outside it.
+    let back = std::fs::read_to_string(gitdir.join("gitdir")).unwrap_or_default();
+    let back = Path::new(back.trim());
+    if !back.is_absolute() || canonical(back) != canonical(&dotgit) {
+        return Vec::new();
+    }
+    // `COMMON/worktrees/NAME`, and `commondir` says so.
+    let Some(common) = gitdir
+        .parent()
+        .filter(|w| w.file_name().is_some_and(|n| n == "worktrees"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+    else {
+        return Vec::new();
+    };
+    let Ok(named) = std::fs::read_to_string(gitdir.join("commondir")) else {
+        return Vec::new();
+    };
+    let named = Path::new(named.trim());
+    let named = if named.is_absolute() {
+        named.to_path_buf()
+    } else {
+        gitdir.join(named)
+    };
+    if !real_folder(&common)
+        || canonical(&named) != common
+        || !outside(&common)
+        || !common.join("HEAD").is_file()
+        || !real_folder(&common.join("objects"))
+        || !real_folder(&common.join("refs"))
+    {
+        return Vec::new();
+    }
+    vec![gitdir, common]
 }
 
 /// The fewest paths that cover everything under `root` but what a

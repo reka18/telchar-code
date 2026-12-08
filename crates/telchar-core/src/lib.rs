@@ -2,6 +2,7 @@
 //! session loop. Ported from OpenCode (MIT); see LICENSE.
 
 pub mod agent;
+pub mod agent_requests;
 pub mod agent_service;
 pub mod agents;
 pub mod approvals;

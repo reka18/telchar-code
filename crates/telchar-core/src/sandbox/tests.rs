@@ -897,21 +897,173 @@ fn only_narrow_external_directory_allows_become_write_folders() {
     assert_eq!(dirs, vec![b.join("ok")]);
 }
 
+/// A repository with one commit and a linked worktree `wt` of it, made by
+/// git: the repository, the worktree, its git folder and the common one.
+fn linked_worktree(b: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let main = b.join("main");
+    std::fs::create_dir_all(&main).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = crate::git::fixture()
+            .current_dir(dir)
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let wt = b.join("wt");
+    git(
+        &main,
+        &["worktree", "add", "-q", "-b", "t", wt.to_str().unwrap()],
+    );
+    let common = main.join(".git");
+    let own = common.join("worktrees/wt");
+    (main, wt, own, common)
+}
+
 #[test]
 fn a_linked_worktree_may_write_its_git_folders() {
     let d = tempfile::tempdir().unwrap();
     let b = d.path().canonicalize().unwrap();
-    let common = b.join("main/.git");
-    let own = common.join("worktrees/wt");
-    std::fs::create_dir_all(&own).unwrap();
-    std::fs::write(own.join("commondir"), "../..\n").unwrap();
-    let wt = b.join("wt");
-    std::fs::create_dir_all(&wt).unwrap();
-    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
+    let (_main, wt, own, common) = linked_worktree(&b);
     assert_eq!(git_dirs(&wt), vec![own.clone(), common.clone()]);
     // An ordinary checkout: nothing outside.
     std::fs::create_dir_all(b.join("plain/.git")).unwrap();
     assert!(git_dirs(&b.join("plain")).is_empty());
+}
+
+/// Security (#240): a worktree's `.git` file is its own, which its
+/// commands can rewrite; what it names is checked each time a policy is
+/// made, and anything git didn't make for this worktree gives no write
+/// folder.
+#[test]
+fn a_worktrees_git_file_cant_name_another_folder() {
+    let d = tempfile::tempdir().unwrap();
+    let b = d.path().canonicalize().unwrap();
+    let (main, wt, own, common) = linked_worktree(&b);
+    let target = b.join("elsewhere");
+    std::fs::create_dir_all(&target).unwrap();
+    let set = |text: String| std::fs::write(wt.join(".git"), text).unwrap();
+    let original = std::fs::read_to_string(wt.join(".git")).unwrap();
+
+    // Any folder: no record of this worktree there.
+    set(format!("gitdir: {}\n", target.display()));
+    assert!(git_dirs(&wt).is_empty());
+    // A fake git folder for it, with a back-link but a `commondir`
+    // naming another folder.
+    let fake = target.join("worktrees/wt");
+    std::fs::create_dir_all(&fake).unwrap();
+    std::fs::write(
+        fake.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(fake.join("commondir"), format!("{}\n", b.display())).unwrap();
+    set(format!("gitdir: {}\n", fake.display()));
+    assert!(git_dirs(&wt).is_empty(), "{:?}", git_dirs(&wt));
+    // ... and one whose common folder isn't a git folder.
+    std::fs::write(fake.join("commondir"), "../..\n").unwrap();
+    assert!(git_dirs(&wt).is_empty(), "{:?}", git_dirs(&wt));
+    // A git folder inside the worktree itself (as a repository named
+    // `worktrees` would allow: `…/worktrees/<task>` pointing at itself).
+    set("gitdir: .\n".into());
+    assert!(git_dirs(&wt).is_empty());
+    let inner = wt.join("x/worktrees/wt");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(
+        inner.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(inner.join("commondir"), "../..\n").unwrap();
+    set(format!("gitdir: {}\n", inner.display()));
+    assert!(git_dirs(&wt).is_empty());
+    // Another repository's worktree folder: its back-link leads to that
+    // worktree, not this one.
+    let (_m2, _wt2, own2, _c2) = linked_worktree(&b.join("two"));
+    set(format!("gitdir: {}\n", own2.display()));
+    assert!(git_dirs(&wt).is_empty());
+
+    // Back as git made it: allowed again.
+    set(original.clone());
+    assert_eq!(git_dirs(&wt), vec![own.clone(), common.clone()]);
+
+    // Its git folder swapped for a link to another folder.
+    let moved = b.join("moved-own");
+    std::fs::rename(&own, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &own).unwrap();
+    assert!(git_dirs(&wt).is_empty());
+    std::fs::remove_file(&own).unwrap();
+    std::fs::rename(&moved, &own).unwrap();
+    assert_eq!(git_dirs(&wt).len(), 2);
+
+    // `.git` itself a link to the file.
+    let file = b.join("dotgit");
+    std::fs::write(&file, &original).unwrap();
+    std::fs::remove_file(wt.join(".git")).unwrap();
+    std::os::unix::fs::symlink(&file, wt.join(".git")).unwrap();
+    assert!(git_dirs(&wt).is_empty());
+    drop(main);
+}
+
+/// D110, #240: a folder Telchar checked (`checked`) is a write folder only
+/// while it's still that folder: a link, a file or nothing in its place,
+/// or a link on its way, leaves it out. It's never read from config.
+#[test]
+fn checked_write_folders_are_checked_when_used() {
+    let d = tempfile::tempdir().unwrap();
+    let b = d.path().canonicalize().unwrap();
+    let wt = b.join("agents/a/worktrees/repo/task");
+    std::fs::create_dir_all(&wt).unwrap();
+    let other = b.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let settings = Settings {
+        checked: vec![wt.clone()],
+        ..Default::default()
+    };
+    let tmp = b.join("tmp");
+    let inputs = Inputs {
+        project: None,
+        session_id: "ses_checked",
+        settings: &settings,
+        grants: &[],
+        rules: &[],
+        env: None,
+        gpg_homes: &[],
+    };
+    assert!(write_folders(&inputs, &tmp).contains(&wt));
+    // Replaced by a link elsewhere.
+    std::fs::remove_dir(&wt).unwrap();
+    std::os::unix::fs::symlink(&other, &wt).unwrap();
+    let w = write_folders(&inputs, &tmp);
+    assert!(!w.contains(&wt) && !w.contains(&other), "{w:?}");
+    // By a file.
+    std::fs::remove_file(&wt).unwrap();
+    std::fs::write(&wt, "x").unwrap();
+    assert!(!write_folders(&inputs, &tmp).contains(&wt));
+    // Gone.
+    std::fs::remove_file(&wt).unwrap();
+    assert!(!write_folders(&inputs, &tmp).contains(&wt));
+    // A link on the way: the folder is there, its path leads elsewhere.
+    let real = b.join("real/repo/task");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::remove_dir_all(b.join("agents/a/worktrees/repo")).unwrap();
+    std::os::unix::fs::symlink(b.join("real/repo"), b.join("agents/a/worktrees/repo")).unwrap();
+    assert!(wt.is_dir());
+    assert!(!write_folders(&inputs, &tmp).contains(&wt));
+    assert!(!write_folders(&inputs, &tmp).contains(&real));
+    // Never from config.
+    let s: Settings = serde_json::from_value(json!({"checked": ["/"], "write": []})).unwrap();
+    assert!(s.checked.is_empty());
+    assert!(!serde_json::to_string(&settings)
+        .unwrap()
+        .contains("checked"));
 }
 
 #[test]

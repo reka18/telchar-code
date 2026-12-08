@@ -291,15 +291,16 @@ agent starts. Saving writes, from `agent.json`:
 
 - `home/.config/telchar/telchar.json`: the model (`provider/model#effort`),
   the agent, the deny rules, the step limit, web search, the sandbox's
-  write folders (and each repository's `.git`, which commits in its
-  worktrees write: for now every listed repository's, from any request,
-  until D110's second stage narrows it to the request's), the chosen MCP servers and provider (copied from your
+  write folders (a request adds its own worktree and its repository's
+  `.git`: [Its requests](#its-requests)), the chosen MCP servers and provider (copied from your
   own config, with `{env:...}` and `{file:...}` left as written, so no
   secret is copied), skills, Claude Code's tools setting, and `"bus":
   true`, `"tailbus": false`;
 - `home/.config/telchar/AGENTS.md`: its repositories and the default,
-  work in a worktree per task under `worktrees/REPO/`, never in another
-  folder, name the repository and branch in the answer, sign off when
+  that Telchar makes a worktree for each request under
+  `worktrees/REPO/TASK`, on the branch `NAME/TASK`, and removes it when
+  it's left clean, never work in another folder, name the repository and
+  branch in the answer, sign off when
   asked, and, when you sign, commit unsigned and never push;
 - `home/.config/telchar/projects/`: copies of your per-repo config for
   its repositories (see [Per-repo config](#per-repo-config));
@@ -322,9 +323,48 @@ agents' folder or a folder that holds it, judged on its real path, so
 also through a symlink. (A symlink inside it that leads to your home
 folder doesn't make it a folder above home.)
 
-How a request names one of them comes with the next stage of
-[D110](decisions/d110.md); until then the agent's `AGENTS.md` lists them,
-and it works in the default unless a request names another listed one.
+Every entry is checked again, the same way, for each request that uses
+it.
+
+### Its requests
+
+A request names one of its repositories in its `repo` field, by name or
+by path (its folder, or a folder inside it), and can name a worktree in
+`task` ([The local bus](bus.md#naming-a-repository)); with no `repo` it
+works in the default ([D110](decisions/d110.md)). For each request, before
+any turn:
+
+1. **The repository is checked:** a name must match an entry exactly; a
+   path must be an entry's folder (the same folder, also through a
+   symlink) or a real folder inside one, not in its `.git`. Anything else
+   (a repository not on the list, `~/` or a relative path, which the
+   sender resolves) is refused with `Refused:`, the reason and the list,
+   and nothing runs.
+2. **Telchar makes the worktree,** under `worktrees/REPO/TASK`, from the
+   repository's default branch (`origin/HEAD`, else `main` or `master`),
+   on a new branch `NAME/TASK`. `TASK` is the request's `task`, or made
+   from its first words (`fix-the-date-test`, then `-2` and so on when
+   that's taken). A `task` that names a worktree already there carries on
+   in it, on its branch, unless another request is working in it; one
+   that isn't this repository's worktree, or whose branch is taken
+   without one, is refused. A request naming a folder inside the
+   repository starts there.
+3. **The sender is told** in a progress note: the repository (and that
+   it's the default, when the request named none), the worktree and its
+   branch.
+4. **The turn writes only** that worktree and the repository's `.git`
+   (where its commits go), besides the agent's own write folders; each is
+   checked again at every command to still be that folder, not a symlink.
+   It runs in the repository's own session: the most recent one of that
+   repository's, or a new one. (An agent saved with one repository keeps
+   its session, which becomes that repository's.) Your per-repo config
+   for the repository applies.
+5. **Afterwards,** a worktree left clean, with no commits on its branch,
+   is removed with its branch; one with work stays for you to review and
+   [sign](headless.md#signing-an-agents-work-telchar-headless-sign).
+
+Requests still run one at a time; how many at once (`parallel`) comes
+with D110's third stage.
 
 ### Per-repo config
 

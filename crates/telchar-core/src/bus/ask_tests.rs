@@ -19,6 +19,8 @@ fn msg(kind: Kind, body: &str, from_kind: Option<SessionKind>) -> Message {
         project: String::new(),
         via: None,
         from_kind,
+        repo: None,
+        task: None,
     }
 }
 

@@ -475,6 +475,9 @@ pub struct Session {
     bus_tools: Vec<Tool>,
     /// The message the running turn answers, when another session's started it.
     bus_turn: Option<crate::bus::Message>,
+    /// The line a headless agent writes first in a request's frame: where
+    /// it runs (D110).
+    bus_place: Option<String>,
     /// Requests this session answered with `bus_send`.
     bus_answered: std::collections::HashSet<String>,
     /// The tailbus message the current turn answers, if one started it
@@ -1058,6 +1061,7 @@ impl Session {
             bus: None,
             bus_tools,
             bus_turn: None,
+            bus_place: None,
             bus_answered: Default::default(),
             tailbus_turn: None,
             tailbus_answered: Default::default(),
@@ -1090,6 +1094,14 @@ impl Session {
 
     pub fn bus(&self) -> Option<&crate::bus::Bus> {
         self.bus.as_ref()
+    }
+
+    /// The line Telchar writes first in the frame of each request this
+    /// session takes from the bus: where a headless agent's request runs
+    /// (its repository, worktree, branch and folder, D110), so the
+    /// request's own text can't tell the model another.
+    pub fn set_bus_place(&mut self, place: Option<String>) {
+        self.bus_place = place;
     }
 
     /// The session's permission gate (a clone sharing its approvals and
@@ -1246,7 +1258,7 @@ impl Session {
         m: &crate::bus::Message,
         sink: &mut dyn Sink,
     ) -> Result<()> {
-        let text = crate::bus::framed(m);
+        let text = crate::bus::framed_at(m, self.bus_place.as_deref());
         self.bus_turn = Some(m.clone());
         self.gate.set_origin(Some(m.from_name.clone()));
         let mut r = self.prompt_from(Origin::Engine, &text, vec![], sink).await;
@@ -1357,7 +1369,45 @@ impl Session {
                     (_, Some(t)) if Some(&t.id) == s.reply_to.as_ref() => t.from_name.clone(),
                     _ => s.to.clone(),
                 };
-                let title = format!(
+                // A repository or worktree (D110) goes only to a headless
+                // agent that lists repositories, and must be one of its:
+                // checked before anything is sent.
+                let mut repo_wire = None;
+                let mut repo_name = None;
+                if s.repo.is_some() || s.task.is_some() {
+                    let peers = match bus.peers().await {
+                        Ok(p) => p,
+                        Err(e) => return (format!("The bus didn't answer: {e}"), true),
+                    };
+                    let Some(peer) = peers.iter().find(|p| p.name == s.to) else {
+                        return (
+                            format!(
+                                "{} isn't on the bus now, so its repositories can't be checked: nothing was sent. See bus_peers.",
+                                s.to
+                            ),
+                            true,
+                        );
+                    };
+                    if peer.repositories.is_empty() {
+                        return (
+                            format!(
+                                "{} lists no repositories, so a request to it can't name a repo or task (it works in its own workspace, or runs an older Telchar): nothing was sent. Send it without them.",
+                                peer.name
+                            ),
+                            true,
+                        );
+                    }
+                    if let Some(r) = &s.repo {
+                        match tb::match_repo(peer, r, &self.cwd, dirs::home_dir().as_deref()) {
+                            Ok((wire, name)) => {
+                                repo_wire = Some(wire);
+                                repo_name = Some(name);
+                            }
+                            Err(e) => return (format!("{e}. Nothing was sent."), true),
+                        }
+                    }
+                }
+                let mut title = format!(
                     "Send a {} to {}",
                     s.kind.as_str(),
                     if to.is_empty() {
@@ -1366,6 +1416,12 @@ impl Session {
                         to.as_str()
                     }
                 );
+                match (&repo_name, &s.task) {
+                    (Some(r), Some(t)) => title.push_str(&format!(", for {r}, worktree {t}")),
+                    (Some(r), None) => title.push_str(&format!(", for {r}")),
+                    (None, Some(t)) => title.push_str(&format!(", worktree {t}")),
+                    (None, None) => {}
+                }
                 let resource = if to.is_empty() {
                     "*".to_string()
                 } else {
@@ -1381,10 +1437,14 @@ impl Session {
                     Some(t) => t.hop,
                     None => 0,
                 };
-                match bus
-                    .send(&s.to, s.kind, &s.body, s.reply_to.as_deref(), hop)
-                    .await
-                {
+                let sent = if repo_wire.is_some() || s.task.is_some() {
+                    bus.send_request(&s.to, &s.body, hop, repo_wire.as_deref(), s.task.as_deref())
+                        .await
+                } else {
+                    bus.send(&s.to, s.kind, &s.body, s.reply_to.as_deref(), hop)
+                        .await
+                };
+                match sent {
                     Ok(sent) => {
                         if s.kind == Kind::Response {
                             if let Some(r) = &s.reply_to {

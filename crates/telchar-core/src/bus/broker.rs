@@ -668,7 +668,19 @@ fn handle(state: &Shared, id: u64, rid: u64, req: Request) -> Reply {
             body,
             reply_to,
             hop,
-        } => send(&st, &member, &my_name, &to, kind, body, reply_to, hop),
+            repo,
+            task,
+        } => send(
+            &st,
+            &member,
+            &my_name,
+            &to,
+            kind,
+            body,
+            reply_to,
+            hop,
+            Target { repo, task },
+        ),
         Request::Shutdown { .. } => Ok(Value::Null),
     };
     match r {
@@ -693,6 +705,7 @@ fn peers(st: &State) -> Vec<Peer> {
             paused: c.paused,
             joined: c.joined,
             kind: c.member.kind,
+            repositories: c.member.repositories.clone(),
         })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -796,6 +809,12 @@ fn update(
     Ok(json!({"name": current_name}))
 }
 
+/// A request's repository and worktree (D110), as the sender gave them.
+struct Target {
+    repo: Option<String>,
+    task: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send(
     st: &State,
@@ -806,10 +825,14 @@ fn send(
     body: String,
     reply_to: Option<String>,
     hop: u32,
+    target: Target,
 ) -> Result<Value, String> {
     if member.role == Role::Observer {
         return Err("an observer can't send".into());
     }
+    // Only a request names a repository or worktree; the agent checks
+    // what they name.
+    protocol::check_target(kind, target.repo.as_deref(), target.task.as_deref())?;
     if body.len() > MAX_BODY {
         return Err(format!(
             "the message is {} bytes; the most is {MAX_BODY}",
@@ -878,6 +901,8 @@ fn send(
                     project: member.project.clone(),
                     via: None,
                     from_kind: member.kind,
+                    repo: target.repo.clone(),
+                    task: target.task.clone(),
                 };
                 let delivered = store_and_deliver(st, &m)?;
                 // What the recipient is, when it's on the bus: a sender
@@ -929,6 +954,8 @@ fn send(
                 project: member.project.clone(),
                 via: None,
                 from_kind: member.kind,
+                repo: None,
+                task: None,
             };
             let delivered = store_and_deliver(st, &m)?;
             Ok(json!([{"id": m.id, "to": m.to_name, "delivered": delivered}]))
@@ -962,6 +989,8 @@ fn send(
                 project: member.project.clone(),
                 via: None,
                 from_kind: member.kind,
+                repo: None,
+                task: None,
             };
             let delivered = store_and_deliver(st, &m)?;
             Ok(json!([{"id": m.id, "to": m.to_name, "delivered": delivered}]))
@@ -1006,6 +1035,8 @@ fn send(
                 project: member.project.clone(),
                 via: None,
                 from_kind: member.kind,
+                repo: None,
+                task: None,
             };
             let delivered = store_and_deliver(st, &m)?;
             Ok(json!([{"id": m.id, "to": m.to_name, "delivered": delivered}]))
@@ -1056,6 +1087,8 @@ fn send(
                 project: member.project.clone(),
                 via: None,
                 from_kind: member.kind,
+                repo: None,
+                task: None,
             };
             let delivered = store_and_deliver(st, &m)?;
             Ok(json!([{"id": m.id, "to": m.to_name, "delivered": delivered}]))

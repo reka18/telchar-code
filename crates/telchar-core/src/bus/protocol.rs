@@ -21,6 +21,8 @@ pub const MAX_BODY: usize = 64 * 1024;
 pub const MAX_HOPS: u32 = 4;
 /// The longest session name.
 pub const MAX_NAME: usize = 48;
+/// The longest `repo` or `task` on a request (D110).
+pub const MAX_TARGET: usize = 4096;
 
 /// What a broker publishes in its registration file (0600).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +155,23 @@ pub struct Member {
     /// What kind of session it is, when it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<SessionKind>,
+    /// A headless agent's repositories (D110): a request may name one with
+    /// `repo`. Sessions that aren't such agents list none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<PeerRepo>,
+}
+
+/// One of a headless agent's repositories, as it lists them on the bus
+/// (D110).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRepo {
+    /// What a request names it by.
+    pub name: String,
+    /// Its top folder's real path.
+    pub path: String,
+    /// The one a request that names none works in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
 }
 
 /// A live session as peers see it.
@@ -171,6 +190,9 @@ pub struct Peer {
     /// What kind of session it is, when it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<SessionKind>,
+    /// A headless agent's repositories (D110), as its member lists them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<PeerRepo>,
 }
 
 /// One message.
@@ -203,6 +225,15 @@ pub struct Message {
     /// the broker (none for a relay or a member that didn't say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_kind: Option<SessionKind>,
+    /// On a request to a headless agent (D110): the repository to work in,
+    /// a name from its list or an absolute path (the sender resolved `~/`
+    /// and relative ones). None: the agent's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// On a request to a headless agent (D110): the worktree to make, or
+    /// to carry on in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +273,12 @@ pub enum Request {
         reply_to: Option<String>,
         #[serde(default)]
         hop: u32,
+        /// A request's repository (D110); refused on any other kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        /// A request's worktree (D110); refused on any other kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
     },
     Peers,
     /// Messages to this session not yet handled; an observer names one.
@@ -284,9 +321,11 @@ pub struct Reply {
     pub error: Option<String>,
 }
 
-/// What the broker sends.
+/// What the broker sends. (A delivery is most frames, so its message
+/// isn't boxed.)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum Frame {
     Welcome {
         name: String,
@@ -340,6 +379,34 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && !name.ends_with('-')
         && !name.contains("--")
+}
+
+/// Whether a request's `repo` and `task` (D110) can go on the bus: only on
+/// a request, each non-empty, at most [`MAX_TARGET`] bytes, with no control
+/// characters. What they name is the receiving agent's to check.
+pub fn check_target(kind: Kind, repo: Option<&str>, task: Option<&str>) -> Result<(), String> {
+    for (what, v) in [("repo", repo), ("task", task)] {
+        let Some(v) = v else { continue };
+        if kind != Kind::Request {
+            return Err(format!(
+                "only a request can name a {what}, not a {}",
+                kind.as_str()
+            ));
+        }
+        if v.is_empty() {
+            return Err(format!("the {what} is empty"));
+        }
+        if v.len() > MAX_TARGET {
+            return Err(format!(
+                "the {what} is {} bytes; the most is {MAX_TARGET}",
+                v.len()
+            ));
+        }
+        if v.chars().any(char::is_control) {
+            return Err(format!("the {what} has a line break or control character"));
+        }
+    }
+    Ok(())
 }
 
 /// A session name from a title: lowercase words joined by dashes, cut at
@@ -469,6 +536,8 @@ mod tests {
             project: "/p".into(),
             via: Some("tailbus: x@y".into()),
             from_kind: Some(SessionKind::Interactive),
+            repo: Some("repo-a".into()),
+            task: Some("fix-date".into()),
         };
         let f = Frame::Deliver { message: m.clone() };
         let line = serde_json::to_string(&f).unwrap();
@@ -482,9 +551,74 @@ mod tests {
                 body: "ok".into(),
                 reply_to: Some(m.id.clone()),
                 hop: 0,
+                repo: None,
+                task: None,
             },
         };
         let line = serde_json::to_string(&e).unwrap();
         assert_eq!(serde_json::from_str::<Envelope>(&line).unwrap(), e);
+        // Without them, the fields aren't written, so an older side reads
+        // the line as it always did.
+        assert!(!line.contains("repo") && !line.contains("task"), "{line}");
+    }
+
+    /// D110: `repo` and `task` round-trip, and a message or send without
+    /// them (an older Telchar's) still reads.
+    #[test]
+    fn repo_and_task_are_optional_on_the_wire() {
+        let old = r#"{"id":"01A","kind":"request","from":"s1","from_name":"a","to":"s2","to_name":"b","body":"hi","sent":1}"#;
+        let m: Message = serde_json::from_str(old).unwrap();
+        assert_eq!((m.repo, m.task), (None, None));
+        let send = r#"{"rid":1,"op":"send","to":"b","kind":"request","body":"x","repo":"/w/a","task":"t"}"#;
+        match serde_json::from_str::<Envelope>(send).unwrap().request {
+            Request::Send { repo, task, .. } => {
+                assert_eq!(
+                    (repo.as_deref(), task.as_deref()),
+                    (Some("/w/a"), Some("t"))
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        // A member and peer without repositories read, and one with them
+        // round-trips.
+        let p: Peer = serde_json::from_str(
+            r#"{"name":"a","session":"s","project":"","agent":"","model":"","busy":false,"accepts":true,"paused":false,"joined":0}"#,
+        )
+        .unwrap();
+        assert!(p.repositories.is_empty());
+        let mut q = p.clone();
+        q.repositories = vec![PeerRepo {
+            name: "repo-a".into(),
+            path: "/w/a".into(),
+            default: true,
+        }];
+        let line = serde_json::to_string(&q).unwrap();
+        assert_eq!(serde_json::from_str::<Peer>(&line).unwrap(), q);
+        assert!(!serde_json::to_string(&p).unwrap().contains("repositories"));
+    }
+
+    #[test]
+    fn targets_are_checked() {
+        assert!(check_target(Kind::Request, None, None).is_ok());
+        assert!(check_target(Kind::Request, Some("repo-a"), Some("t")).is_ok());
+        for k in [
+            Kind::Response,
+            Kind::Progress,
+            Kind::Cancel,
+            Kind::Ask,
+            Kind::Answer,
+        ] {
+            let e = check_target(k, Some("repo-a"), None).unwrap_err();
+            assert!(e.contains("only a request"), "{e}");
+            assert!(check_target(k, None, Some("t")).is_err());
+            assert!(check_target(k, None, None).is_ok());
+        }
+        assert!(check_target(Kind::Request, Some(""), None).is_err());
+        assert!(check_target(Kind::Request, Some("a\nb"), None).is_err());
+        assert!(check_target(Kind::Request, Some("/a b/é"), None).is_ok());
+        assert!(check_target(Kind::Request, None, Some("t\u{7}")).is_err());
+        let long = "a".repeat(MAX_TARGET + 1);
+        assert!(check_target(Kind::Request, Some(&long), None).is_err());
+        assert!(check_target(Kind::Request, Some(&long[1..]), None).is_ok());
     }
 }
