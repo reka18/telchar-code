@@ -343,13 +343,17 @@ async fn an_agent_with_repositories_works_in_a_worktree_of_the_one_named() {
     let empty =
         |dir: std::path::PathBuf| std::fs::read_dir(dir).map_or(true, |mut d| d.next().is_none());
     let start = Instant::now();
-    while !(empty(wts.join("alpha")) && empty(wts.join("beta"))) {
+    let no_branches = || {
+        !e.git_in(&alpha, &["branch", "--list", "worker/*"])
+            .contains("worker/")
+            && !e
+                .git_in(&beta, &["branch", "--list", "worker/*"])
+                .contains("worker/")
+    };
+    while !(empty(wts.join("alpha")) && empty(wts.join("beta")) && no_branches()) {
         assert!(start.elapsed() < T, "clean worktrees left behind");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(!e
-        .git_in(&beta, &["branch", "--list", "worker/*"])
-        .contains("worker/"));
 
     // Work left in one: kept, under the task's name, on its branch.
     let (_, r) = send(Some("beta".into()), Some("fix"), "Make a file").await;

@@ -9,10 +9,13 @@
 //! Each request then works in a worktree Telchar makes for it
 //! ([`open_worktree`]) under `agents/NAME/worktrees/<repo>/<task>`, on a
 //! new branch `NAME/<task>` from the repository's default branch, or one a
-//! `task` names again. While a request runs, its worktree is held
-//! ([`InUse`]), so `telchar headless sign` reports it instead of signing
-//! it. When the turn ends, a worktree with no changes and no commits of
-//! its own is removed with its branch ([`finish_worktree`]).
+//! `task` names again. While a request runs, its worktree is locked with
+//! `git worktree lock` ([`InUse`]), as Claude Code locks a background
+//! session's, so `telchar headless sign` and cleanup leave it alone; locks
+//! an exited agent left are swept when it starts ([`sweep_locks`]). When
+//! the turn ends, a worktree with no changes and no commits of its own is
+//! removed with its branch ([`finish_worktree`]), unless another request
+//! still works there.
 //!
 //! A request may write only its own worktree and its repository's `.git`
 //! (plus the agent's extra write folders): [`write_folders`] checks both
@@ -239,109 +242,195 @@ fn numbered(stem: &str, n: usize) -> String {
     format!("{}{suffix}", stem[..keep].trim_end_matches('-'))
 }
 
-/// The lock file that says worktree `task` of repository `repo` is in use.
-/// In the agent's own folder, which no agent can write (D101's protected
-/// paths); names can't meet, as neither has `--`.
-pub fn in_use_file(layout: &Layout, repo: &str, task: &str) -> PathBuf {
-    layout.dir().join("in-use").join(format!("{repo}--{task}"))
+// ---------------------------------------------------------------------------
+// Worktree locks, as Claude Code keeps them: `git worktree lock` while a
+// request works in a worktree, so cleanup and `git worktree remove`
+// refuse it; stale locks of exited processes swept on start, never one
+// the user set.
+// ---------------------------------------------------------------------------
+
+/// The reason on a lock Telchar takes for agent `agent` (`what`: `request`
+/// or `sign`), naming this process.
+pub fn lock_reason(agent: &str, what: &str) -> String {
+    format!("telchar {agent} {what} {}", std::process::id())
 }
 
-/// A worktree held by a running request (or by `telchar headless sign`
-/// while it re-signs it): released when dropped (or when the process
-/// ends).
+/// The process id a lock of agent `agent` names, when its reason is one of
+/// Telchar's for that agent ([`lock_reason`]).
+fn lock_pid(agent: &str, reason: &str) -> Option<i32> {
+    let rest = reason.strip_prefix(&format!("telchar {agent} "))?;
+    let pid = rest
+        .strip_prefix("request ")
+        .or_else(|| rest.strip_prefix("sign "))?;
+    pid.parse().ok().filter(|p: &i32| *p > 0)
+}
+
+/// Every locked worktree of `repo`, with its lock's reason (empty when it
+/// has none), from `git worktree list --porcelain`.
+pub fn locks(git: &Git, repo: &Path) -> Vec<(PathBuf, String)> {
+    let Ok(raw) = git.out(repo, &["worktree", "list", "--porcelain", "-z"]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut path: Option<PathBuf> = None;
+    for field in raw.split(|&b| b == 0) {
+        let f = String::from_utf8_lossy(field);
+        if let Some(p) = f.strip_prefix("worktree ") {
+            path = Some(PathBuf::from(p));
+        } else if f == "locked" || f.starts_with("locked ") {
+            if let Some(p) = &path {
+                let reason = f.strip_prefix("locked").unwrap_or("").trim_start();
+                out.push((p.clone(), reason.to_string()));
+            }
+        } else if f.is_empty() {
+            path = None;
+        }
+    }
+    out
+}
+
+/// The reason worktree `dir` of `repo` is locked, if it is.
+pub fn locked(git: &Git, repo: &Path, dir: &Path) -> Option<String> {
+    locks(git, repo)
+        .into_iter()
+        .find(|(p, _)| p == dir || agents::same_file(p, dir))
+        .map(|(_, r)| r)
+}
+
+/// Whether process `pid` is running.
+#[cfg(unix)]
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn alive(_pid: i32) -> bool {
+    true
+}
+
+/// Release the locks agent `agent`'s exited processes left on worktrees
+/// of `repos` (the agent starting again after a crash, say). Locks of a
+/// running process, of anything else, and the user's own are left alone.
+/// A line for each one released.
+pub fn sweep_locks(git: &Git, agent: &str, repos: &[Repository]) -> Vec<String> {
+    let mut said = Vec::new();
+    for r in repos {
+        for (dir, reason) in locks(git, &r.path) {
+            let Some(pid) = lock_pid(agent, &reason) else {
+                continue;
+            };
+            if alive(pid) {
+                continue;
+            }
+            let d = dir.to_string_lossy();
+            if git.out(&r.path, &["worktree", "unlock", "--", &d]).is_ok() {
+                said.push(format!("released the stale lock on {d} ({reason})"));
+            }
+        }
+    }
+    said
+}
+
+/// A `git worktree lock` this process took, released when dropped (when
+/// it's still the one it took).
+#[derive(Debug)]
+pub struct WorktreeLock {
+    git: Git,
+    repo: PathBuf,
+    dir: PathBuf,
+    reason: String,
+}
+
+impl Drop for WorktreeLock {
+    fn drop(&mut self) {
+        if locked(&self.git, &self.repo, &self.dir).as_deref() == Some(self.reason.as_str()) {
+            let d = self.dir.to_string_lossy();
+            let _ = self.git.out(&self.repo, &["worktree", "unlock", "--", &d]);
+        }
+    }
+}
+
+/// Lock worktree `dir` of `repo` with `reason`: `Ok(None)` when it's
+/// locked already (by a request, `sign` or the user).
+pub fn lock_worktree(
+    git: &Git,
+    repo: &Path,
+    dir: &Path,
+    reason: &str,
+) -> Result<Option<WorktreeLock>, String> {
+    let d = dir.to_string_lossy();
+    match git.out(repo, &["worktree", "lock", "--reason", reason, "--", &d]) {
+        Ok(_) => Ok(Some(WorktreeLock {
+            git: git.clone(),
+            repo: repo.to_path_buf(),
+            dir: dir.to_path_buf(),
+            reason: reason.to_string(),
+        })),
+        Err(e) => match locked(git, repo, dir) {
+            Some(_) => Ok(None),
+            None => Err(format!("couldn't lock the worktree {d}: {e:#}")),
+        },
+    }
+}
+
+/// The requests of this process working in each worktree, and the lock
+/// the first of them took.
+static USERS: std::sync::Mutex<Vec<(PathBuf, usize, Option<WorktreeLock>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn users_lock() -> std::sync::MutexGuard<'static, Vec<(PathBuf, usize, Option<WorktreeLock>)>> {
+    USERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How many of this process's requests work in worktree `dir`.
+pub fn users(dir: &Path) -> usize {
+    users_lock()
+        .iter()
+        .find(|(d, _, _)| d == dir)
+        .map_or(0, |(_, n, _)| *n)
+}
+
+/// A request working in a worktree: the worktree is locked (`git worktree
+/// lock`) while any request of this process works there, and unlocked
+/// when the last one ends. Two requests may work in one worktree, as two
+/// Claude Code sessions may.
 #[derive(Debug)]
 pub struct InUse {
-    file: std::fs::File,
-    path: PathBuf,
+    dir: PathBuf,
 }
 
 impl InUse {
-    /// Remove its lock file (the worktree is gone), while still holding
-    /// it: anyone who opened the old file then finds it isn't the one at
-    /// the path any more ([`hold`]). Released when dropped, as ever.
-    pub fn remove_file(&self) {
-        if same_inode(&self.file, &self.path) {
-            let _ = std::fs::remove_file(&self.path);
+    /// Start working in worktree `dir` of `repo` for agent `agent`.
+    pub fn take(git: &Git, repo: &Path, dir: &Path, agent: &str) -> Result<InUse, String> {
+        let mut u = users_lock();
+        if let Some(e) = u.iter_mut().find(|(d, _, _)| d == dir) {
+            e.1 += 1;
+        } else {
+            // Locked already (by `sign`, or by hand): worked in all the
+            // same, and kept at the end while it's locked.
+            let lock = lock_worktree(git, repo, dir, &lock_reason(agent, "request"))?;
+            u.push((dir.to_path_buf(), 1, lock));
         }
+        Ok(InUse {
+            dir: dir.to_path_buf(),
+        })
     }
 }
 
-fn open_lock(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
-    let mut o = std::fs::OpenOptions::new();
-    o.read(true);
-    if create {
-        o.write(true).create(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    o.open(path)
-}
-
-#[cfg(unix)]
-fn try_lock(f: &std::fs::File, exclusive: bool) -> bool {
-    use std::os::fd::AsRawFd;
-    let op = if exclusive {
-        libc::LOCK_EX
-    } else {
-        libc::LOCK_SH
-    };
-    // SAFETY: a valid descriptor; flock has no other preconditions.
-    unsafe { libc::flock(f.as_raw_fd(), op | libc::LOCK_NB) == 0 }
-}
-
-#[cfg(not(unix))]
-fn try_lock(_f: &std::fs::File, _exclusive: bool) -> bool {
-    true
-}
-
-/// Hold worktree `task` of `repo` for a request: `None` when another
-/// request (or `sign`) holds it. A moment's wait rides over [`in_use`]'s
-/// probe, which takes a shared lock for an instant; a lock file removed
-/// meanwhile is opened again.
-pub fn hold(layout: &Layout, repo: &str, task: &str) -> Result<Option<InUse>, String> {
-    let path = in_use_file(layout, repo, task);
-    if let Some(dir) = path.parent() {
-        agents::private_folder(dir)?;
-    }
-    for _ in 0..40 {
-        let f = open_lock(&path, true).map_err(|e| format!("{}: {e}", path.display()))?;
-        if !try_lock(&f, true) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            continue;
+impl Drop for InUse {
+    fn drop(&mut self) {
+        let mut u = users_lock();
+        if let Some(i) = u.iter().position(|(d, _, _)| *d == self.dir) {
+            u[i].1 -= 1;
+            if u[i].1 == 0 {
+                // Its lock, if it took one, is released as it drops.
+                let gone = u.remove(i);
+                drop(u);
+                drop(gone);
+            }
         }
-        if same_inode(&f, &path) {
-            return Ok(Some(InUse { file: f, path }));
-        }
-    }
-    Ok(None)
-}
-
-/// Whether open file `f` is still the file at `path`.
-#[cfg(unix)]
-fn same_inode(f: &std::fs::File, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (f.metadata(), std::fs::symlink_metadata(path)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
-}
-
-#[cfg(not(unix))]
-fn same_inode(_f: &std::fs::File, _path: &Path) -> bool {
-    true
-}
-
-/// Whether a running request (or `sign`) holds worktree `task` of `repo`.
-/// It probes with a shared lock, released at once; [`hold`] waits that
-/// out.
-pub fn in_use(layout: &Layout, repo: &str, task: &str) -> bool {
-    match open_lock(&in_use_file(layout, repo, task), false) {
-        Ok(f) => !try_lock(&f, false),
-        Err(_) => false,
     }
 }
 
@@ -399,20 +488,14 @@ pub fn open_worktree(
         git.commit_id(&repo.path, &format!("refs/heads/{b}"))
             .is_some()
     };
-    let (task, dir, branch, made, in_use) = match task {
+    let (task, dir, branch, made) = match task {
         Some(task) => {
             check_task(task)?;
-            let in_use = hold(layout, &repo.name, task)?.ok_or_else(|| {
-                format!(
-                    "the worktree {task} of {} is in use by another request",
-                    repo.name
-                )
-            })?;
             let dir = folder.join(task);
             match std::fs::symlink_metadata(&dir) {
                 Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
                     let branch = reusable(git, repo, &dir, &branch_of(task))?;
-                    (task.to_string(), dir, branch, false, in_use)
+                    (task.to_string(), dir, branch, false)
                 }
                 Ok(_) => {
                     return Err(format!(
@@ -427,7 +510,7 @@ pub fn open_worktree(
                     let made = !branch_taken(&branch);
                     let from = if made { Some(base.as_str()) } else { None };
                     make(git, repo, &dir, &branch, from)?;
-                    (task.to_string(), dir, branch, made, in_use)
+                    (task.to_string(), dir, branch, made)
                 }
                 Err(e) => return Err(format!("{}: {e}", dir.display())),
             }
@@ -446,13 +529,10 @@ pub fn open_worktree(
                 if std::fs::symlink_metadata(&dir).is_ok() || branch_taken(&branch) {
                     continue;
                 }
-                let Some(in_use) = hold(layout, &repo.name, &task)? else {
-                    continue;
-                };
-                found = Some((task, dir, branch, in_use));
+                found = Some((task, dir, branch));
                 break;
             }
-            let (task, dir, branch, in_use) = found.ok_or_else(|| {
+            let (task, dir, branch) = found.ok_or_else(|| {
                 format!(
                     "every worktree name from {stem} to {} is taken in {}",
                     numbered(&stem, 100),
@@ -460,9 +540,10 @@ pub fn open_worktree(
                 )
             })?;
             make(git, repo, &dir, &branch, Some(&base))?;
-            (task, dir, branch, true, in_use)
+            (task, dir, branch, true)
         }
     };
+    let in_use = InUse::take(git, &repo.path, &dir, &layout.name)?;
     let (start, start_missing) = start_in(&dir, &t.sub);
     Ok(Worktree {
         repo: repo.name.clone(),
@@ -564,14 +645,28 @@ fn start_in(dir: &Path, sub: &Path) -> (PathBuf, bool) {
 /// After the turn: a worktree with no changes (tracked or untracked) and no
 /// commits beyond its base ref is removed with its branch, as Claude Code
 /// removes a clean worktree; one with work stays for `telchar headless
-/// sign`. Whether it was removed.
-pub fn finish_worktree(git: &Git, repo: &Repository, wt: &Worktree) -> Result<bool, String> {
-    if !crate::sandbox::still_folder(&wt.dir) {
+/// sign`, as does one another request still works in, or that's locked.
+/// Whether it was removed.
+pub fn finish_worktree(git: &Git, repo: &Repository, wt: Worktree) -> Result<bool, String> {
+    let Worktree {
+        dir,
+        branch,
+        base_ref,
+        in_use,
+        ..
+    } = wt;
+    // This request is done there; kept while another one still works in
+    // it, or it's locked (by another, by `sign`, or by hand).
+    drop(in_use);
+    if users(&dir) > 0 || locked(git, &repo.path, &dir).is_some() {
+        return Ok(false);
+    }
+    if !crate::sandbox::still_folder(&dir) {
         return Ok(false);
     }
     let status = git
         .out(
-            &wt.dir,
+            &dir,
             &[
                 "status",
                 "--porcelain=v1",
@@ -584,18 +679,17 @@ pub fn finish_worktree(git: &Git, repo: &Repository, wt: &Worktree) -> Result<bo
     if !status.is_empty() {
         return Ok(false);
     }
-    let range = format!("{}..refs/heads/{}", wt.base_ref, wt.branch);
+    let range = format!("{base_ref}..refs/heads/{branch}");
     let ahead = git
         .text(&repo.path, &["rev-list", "--count", &range])
         .map_err(|e| format!("{e:#}"))?;
     if ahead.trim() != "0" {
         return Ok(false);
     }
-    let d = wt.dir.to_string_lossy();
+    let d = dir.to_string_lossy();
     git.out(&repo.path, &["worktree", "remove", &d])
         .map_err(|e| format!("{e:#}"))?;
-    wt.in_use.remove_file();
-    git.out(&repo.path, &["branch", "-D", &wt.branch])
+    git.out(&repo.path, &["branch", "-D", &branch])
         .map_err(|e| format!("{e:#}"))?;
     Ok(true)
 }

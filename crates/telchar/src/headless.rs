@@ -323,6 +323,12 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        // Locks an earlier run of this agent left on its worktrees, as
+        // Claude Code sweeps its exited sessions' (D110).
+        let git = telchar_core::sign_work::Git::new();
+        for line in agent_requests::sweep_locks(&git, &name, &r.answers.repositories) {
+            log(line);
+        }
     }
 
     let mut stop = Shutdown::new()?;
@@ -652,20 +658,21 @@ async fn serve_in_repo(
         }
     };
     // Whatever happens now, a clean worktree is removed at the end.
-    let finish =
-        |wt: &agent_requests::Worktree| match agent_requests::finish_worktree(&git, &t.repo, wt) {
+    let finish = |wt: agent_requests::Worktree| {
+        let (dir, branch) = (wt.dir.clone(), wt.branch.clone());
+        match agent_requests::finish_worktree(&git, &t.repo, wt) {
             Ok(true) => log(format!(
-                "removed the clean worktree {} and its branch {}",
-                wt.dir.display(),
-                wt.branch
+                "removed the clean worktree {} and its branch {branch}",
+                dir.display()
             )),
             Ok(false) => {}
-            Err(e) => log(format!("couldn't tidy {}: {e}", wt.dir.display())),
-        };
+            Err(e) => log(format!("couldn't tidy {}: {e}", dir.display())),
+        }
+    };
     let write = match agent_requests::write_folders(&t.repo, &wt) {
         Ok(w) => w,
         Err(why) => {
-            finish(&wt);
+            finish(wt);
             answer_with(b, &m, &agent_requests::refusal(&r.answers, &why)).await;
             return Served::Done;
         }
@@ -717,7 +724,7 @@ async fn serve_in_repo(
         Ok(s) => s,
         Err(e) => {
             log(format!("{} failed: {e:#}", m.id));
-            finish(&wt);
+            finish(wt);
             answer_with(
                 b,
                 &m,
@@ -731,7 +738,7 @@ async fn serve_in_repo(
     s.set_bus_place(Some(agent_requests::place_line(&t, &wt)));
     let ended = run_turn(&mut s, ctx, &m, stop).await;
     drop(s);
-    finish(&wt);
+    finish(wt);
     match ended {
         Ended::Done(()) | Ended::CalledOff => Served::Done,
         Ended::Stopping => Served::Stopping,

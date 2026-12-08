@@ -2237,10 +2237,18 @@ fn an_agent_with_several_repositories_is_signed_one_repository_at_a_time() {
     assert_eq!((r.repo, r.worktrees), (stray.clone(), f.root.join("w")));
     assert!(r.held.is_none());
 
-    // A worktree a running request holds is reported, not signed.
-    let held = crate::agent_requests::hold(&layout, "other", "only")
+    // A locked worktree (a request working in it) is reported, not signed.
+    let lock = |task: &str| {
+        crate::agent_requests::lock_worktree(
+            &git,
+            &other,
+            &layout.repo_worktrees("other").join(task),
+            "telchar multi request 1",
+        )
         .unwrap()
-        .unwrap();
+        .unwrap()
+    };
+    let held = lock("only");
     let r = model(&["multi", "--repo", "other", "--keep"]).unwrap();
     let p = plan(&git, &r).unwrap();
     let only = p
@@ -2248,9 +2256,12 @@ fn an_agent_with_several_repositories_is_signed_one_repository_at_a_time() {
         .iter()
         .find(|w| w.branch.as_deref() == Some("multi/only"))
         .unwrap();
-    assert_eq!(only.skip, Some(Skip::InUse));
+    assert_eq!(
+        only.skip,
+        Some(Skip::Locked("telchar multi request 1".into()))
+    );
     assert!(
-        p.preview.contains("a running request still works in it"),
+        p.preview.contains("a request may be working in it"),
         "{}",
         p.preview
     );
@@ -2267,19 +2278,14 @@ fn an_agent_with_several_repositories_is_signed_one_repository_at_a_time() {
     )
     .unwrap();
     assert!(p.works.iter().all(|w| w.skip.is_none()));
-    // While both of other's are held, only repo has work a model may sign.
-    let h1 = crate::agent_requests::hold(&layout, "other", "only")
-        .unwrap()
-        .unwrap();
-    let h2 = crate::agent_requests::hold(&layout, "other", "fix")
-        .unwrap()
-        .unwrap();
+    // While both of other's are locked, only repo has work a model may sign.
+    let (h1, h2) = (lock("only"), lock("fix"));
     assert_eq!(model(&["multi"]).unwrap().repo, f.repo);
     drop((h1, h2));
 }
 
-/// D110: `sign` holds a request's worktree while it re-signs it; one a
-/// request started in after the plan was made is left alone.
+/// D110: `sign` locks a worktree while it re-signs it; one a request
+/// locked after the plan was made is left alone.
 #[test]
 fn a_worktree_a_request_starts_in_meanwhile_isnt_signed() {
     let Some(k) = keys() else { return };
@@ -2311,13 +2317,22 @@ fn a_worktree_a_request_starts_in_meanwhile_isnt_signed() {
     /// Says yes, and a request takes the worktree as it does.
     struct Racing {
         layout: crate::agents::Layout,
-        taken: Option<crate::agent_requests::InUse>,
+        repo: PathBuf,
+        wt: PathBuf,
+        taken: Option<crate::agent_requests::WorktreeLock>,
     }
     impl Io for Racing {
         fn say(&mut self, _: &str) {}
         fn show_diff(&mut self, _: &str, _: &[u8]) {}
         fn confirm(&mut self, _: &str, _: &Plan) -> Result<bool> {
-            self.taken = crate::agent_requests::hold(&self.layout, "repo", "t").unwrap();
+            let _ = &self.layout;
+            self.taken = crate::agent_requests::lock_worktree(
+                &test_git(),
+                &self.repo,
+                &self.wt,
+                "telchar w request 1",
+            )
+            .unwrap();
             assert!(self.taken.is_some());
             Ok(true)
         }
@@ -2327,6 +2342,8 @@ fn a_worktree_a_request_starts_in_meanwhile_isnt_signed() {
     }
     let mut io = Racing {
         layout: layout.clone(),
+        repo: f.repo.clone(),
+        wt: wt.canonicalize().unwrap(),
         taken: None,
     };
     let e = sign(&git, &req, &mut io, false).unwrap_err();
@@ -2341,5 +2358,5 @@ fn a_worktree_a_request_starts_in_meanwhile_isnt_signed() {
         Outcome::Signed(_)
     ));
     assert_ne!(f.tip("w/t"), before);
-    assert!(!crate::agent_requests::in_use(&layout, "repo", "t"));
+    assert!(crate::agent_requests::locked(&git, &f.repo, &wt).is_none());
 }

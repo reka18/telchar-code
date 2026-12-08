@@ -27,6 +27,12 @@
   agent's repositories are signed one after another, each with its own
   plan and question; a model's run signs the one repository with work
   ready and refuses several; `--repo` also takes a folder inside one, and
-  any other repository with `--worktrees`. A worktree a running request
-  is still working in is reported, not signed
+  any other repository with `--worktrees`. A locked worktree is reported,
+  not signed, and each is locked while it's re-signed
   ([D110](docs/decisions/d110.md)).
+- **A request's worktree is locked while it runs, as Claude Code locks a
+  background session's.** `git worktree lock` (reason `telchar NAME
+  request PID`) keeps `git worktree remove` and cleanup off it until the
+  last request working there ends; two requests may share one. Locks an
+  agent's exited processes left are released when it starts, and a lock
+  you set is never touched ([D110](docs/decisions/d110.md)).

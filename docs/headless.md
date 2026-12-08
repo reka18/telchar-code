@@ -264,8 +264,9 @@ the next still comes); a `BRANCH` picks the repository whose worktrees
 have it (one in several is refused: name one with `--repo`). When a model
 runs it without `--repo`, the one repository with work ready is signed,
 and work in several is refused: sign them one at a time with `--repo`.
-A worktree a running request is still working in is reported, not
-signed. Its worktrees are found anywhere under its `worktrees/` folder, so
+A locked worktree (`git worktree lock`: a request working in it, or a
+lock you set) is reported, not signed, and each worktree is locked while
+it's re-signed. Its worktrees are found anywhere under its `worktrees/` folder, so
 both `worktrees/REPO/TASK` and an older agent's `worktrees/TASK`.
 Run it yourself in a terminal, or let
 your foreground agent run it: you then approve the plan in its permission

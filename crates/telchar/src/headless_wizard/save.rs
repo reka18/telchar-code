@@ -556,42 +556,21 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
             ));
             continue;
         }
-        // A request's worktree (`worktrees/<repo>/<task>`) is held while
-        // it's removed, and kept if a request is working in it (D110).
-        let request = wt.canonicalize().ok().and_then(|w| {
-            let task = w.file_name()?.to_str()?.to_string();
-            let dir = w.parent()?;
-            let name = dir.file_name()?.to_str()?.to_string();
-            let root = layout.worktrees().canonicalize().ok()?;
-            (dir == root.join(&name)).then_some((name, task))
-        });
-        let held = match &request {
-            Some((name, task)) => match telchar_core::agent_requests::hold(&layout, name, task) {
-                Ok(Some(h)) => Some(h),
-                Ok(None) => {
-                    notes.push(format!(
-                        "Kept the worktree {}: a request is working in it.",
-                        wt.display()
-                    ));
-                    continue;
-                }
-                Err(e) => {
-                    notes.push(format!("Kept the worktree {}: {e}", wt.display()));
-                    continue;
-                }
-            },
-            None => None,
-        };
+        // A locked worktree (a request working in it, or the user's
+        // lock) is kept, as Claude Code's cleanup keeps one (D110).
+        if let Some(reason) = telchar_core::agent_requests::locked(&git, repo, wt) {
+            let why = if reason.is_empty() {
+                "it's locked".to_string()
+            } else {
+                format!("it's locked ({reason})")
+            };
+            notes.push(format!("Kept the worktree {}: {why}.", wt.display()));
+            continue;
+        }
         match telchar_core::sign_work::remove_worktree(&git, repo, wt) {
-            Ok(()) => {
-                if let Some(h) = &held {
-                    h.remove_file();
-                }
-                notes.push(format!("Removed the worktree {}.", wt.display()))
-            }
+            Ok(()) => notes.push(format!("Removed the worktree {}.", wt.display())),
             Err(e) => notes.push(format!("Kept the worktree {}: {e:#}", wt.display())),
         }
-        drop(held);
     }
     // Its login service, (re)started with the new answers.
     (ctx.say)("Installing and starting its login service…");

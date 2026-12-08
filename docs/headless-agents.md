@@ -345,7 +345,8 @@ any turn:
    on a new branch `NAME/TASK`. `TASK` is the request's `task`, or made
    from its first words (`fix-the-date-test`, then `-2` and so on when
    that's taken). A `task` that names a worktree already there carries on
-   in it, unless another request is working in it; one that isn't this
+   in it, even while another request works in it (as two Claude Code
+   sessions can share a worktree); one that isn't this
    repository's worktree, or isn't on the agent's branch for that task
    (`NAME/TASK`), is refused. A `task` whose branch `NAME/TASK` is there
    without a worktree (you signed it and removed the worktree, say) gets a
@@ -369,10 +370,19 @@ any turn:
 5. **Afterwards,** a worktree left clean, with no commits on its branch,
    is removed with its branch; one with work stays for you to review and
    [sign](headless.md#signing-an-agents-work-telchar-headless-sign).
-   While a request works in a worktree it holds a lock on it (a file in
-   the agent's `in-use/` folder); `telchar headless sign` reports such a
-   worktree instead of signing it, and holds the same lock while it
-   re-signs one, so no request starts in it meanwhile.
+   A worktree another request still works in is kept until that one
+   ends, as is a locked one.
+
+**Locks.** As Claude Code does for a background session's worktree,
+Telchar locks a request's worktree with `git worktree lock` while the
+request runs (the reason reads `telchar NAME request PID`) and unlocks it
+when the last request working there ends, so `git worktree remove` and
+cleanup leave it alone. When the agent starts, it releases the locks its
+own exited processes left; it never touches a lock of a running process,
+another agent's, or one you set. `telchar headless sign` reports a locked
+worktree instead of signing it and locks each worktree while it
+re-signs it; the wizard keeps a locked worktree when it removes a
+repository's.
 
 Requests still run one at a time; how many at once (`parallel`) comes
 with D110's third stage.

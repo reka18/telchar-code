@@ -481,15 +481,12 @@ fn a_task_names_a_worktree_to_make_or_carry_on_in() {
     let w = world();
     let first = w.open(Some("repo-a"), Some("fix"), "anything").unwrap();
     assert_eq!((first.task.as_str(), first.made), ("fix", true));
-    // In use by a running request: refused.
-    let e = w.open(Some("repo-a"), Some("fix"), "again").unwrap_err();
-    assert!(e.contains("in use"), "{e}");
     let dir = first.dir.clone();
     std::fs::write(dir.join("work.txt"), "w").unwrap();
     git(&dir, &["add", "-A"]);
     git(&dir, &["commit", "-q", "-m", "work"]);
     drop(first);
-    // Free again: carried on in, on its branch.
+    // Carried on in, on its branch.
     let again = w.open(Some("repo-a"), Some("fix"), "more").unwrap();
     assert_eq!((again.dir.clone(), again.made), (dir.clone(), false));
     assert_eq!(again.branch, "worker/fix");
@@ -588,88 +585,152 @@ fn a_clean_worktree_is_removed_with_its_branch_and_one_with_work_kept() {
     let g = crate::sign_work::Git::new();
     let t = w.resolve(None).unwrap();
     let wt = w.open(None, None, "nothing to do").unwrap();
-    let lock = in_use_file(&w.layout(), "repo-a", &wt.task);
-    assert!(lock.exists());
-    assert!(finish_worktree(&g, &t.repo, &wt).unwrap());
-    assert!(!wt.dir.exists());
-    assert!(!lock.exists(), "its lock file goes with it");
-    assert!(git(&w.a, &["branch", "--list", &wt.branch]).is_empty());
-    // A commit: kept.
+    let (dir, branch) = (wt.dir.clone(), wt.branch.clone());
+    assert!(locked(&g, &w.a, &dir).is_some(), "locked while it works");
+    assert!(finish_worktree(&g, &t.repo, wt).unwrap());
+    assert!(!dir.exists());
+    assert!(git(&w.a, &["branch", "--list", &branch]).is_empty());
+    // A commit: kept, and unlocked.
     let wt = w.open(None, None, "commit").unwrap();
     std::fs::write(wt.dir.join("n.txt"), "n").unwrap();
     git(&wt.dir, &["add", "-A"]);
     git(&wt.dir, &["commit", "-q", "-m", "n"]);
-    assert!(!finish_worktree(&g, &t.repo, &wt).unwrap());
-    assert!(wt.dir.is_dir());
+    let dir = wt.dir.clone();
+    assert!(!finish_worktree(&g, &t.repo, wt).unwrap());
+    assert!(dir.is_dir());
+    assert!(locked(&g, &w.a, &dir).is_none());
     // An untracked file, or a change: kept.
     let wt = w.open(None, None, "untracked").unwrap();
     std::fs::write(wt.dir.join("u.txt"), "u").unwrap();
-    assert!(!finish_worktree(&g, &t.repo, &wt).unwrap());
+    assert!(!finish_worktree(&g, &t.repo, wt).unwrap());
     let wt = w.open(None, None, "changed").unwrap();
     std::fs::write(wt.dir.join("src/deep/f.txt"), "y").unwrap();
-    assert!(!finish_worktree(&g, &t.repo, &wt).unwrap());
-    assert!(wt.dir.is_dir());
+    let dir = wt.dir.clone();
+    assert!(!finish_worktree(&g, &t.repo, wt).unwrap());
+    assert!(dir.is_dir());
     // Swapped for a link meanwhile: left alone.
     let wt = w.open(None, None, "swapped").unwrap();
     let real = w.base.join("aside");
     std::fs::rename(&wt.dir, &real).unwrap();
     std::os::unix::fs::symlink(&real, &wt.dir).unwrap();
-    assert!(!finish_worktree(&g, &t.repo, &wt).unwrap());
+    assert!(!finish_worktree(&g, &t.repo, wt).unwrap());
     assert!(real.is_dir());
+    // Locked by the user meanwhile: kept, and the lock stays.
+    let wt = w.open(None, None, "user locks").unwrap();
+    let dir = wt.dir.clone();
+    drop(wt.in_use);
+    git(
+        &w.a,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "mine",
+            dir.to_str().unwrap(),
+        ],
+    );
+    let wt = w.open(None, Some("user-locks"), "x").unwrap();
+    assert!(!finish_worktree(&g, &t.repo, wt).unwrap());
+    assert!(dir.is_dir());
+    assert_eq!(locked(&g, &w.a, &dir).as_deref(), Some("mine"));
 }
 
+/// As Claude Code: a request's worktree is locked with `git worktree
+/// lock` while it works, two requests may work in one worktree (it's
+/// kept and locked until the last ends), and the lock goes at the end.
 #[test]
-fn a_worktree_in_use_is_held_until_the_request_ends() {
+fn a_worktree_is_locked_while_requests_work_in_it() {
     let w = world();
-    let l = w.layout();
-    assert!(!in_use(&l, "repo-a", "t"));
-    let h = hold(&l, "repo-a", "t").unwrap().unwrap();
-    assert!(in_use(&l, "repo-a", "t"));
-    assert!(hold(&l, "repo-a", "t").unwrap().is_none());
-    assert!(!in_use(&l, "repo-b", "t"));
-    drop(h);
-    assert!(!in_use(&l, "repo-a", "t"));
-    // Its lock file is never followed through a link.
-    let f = in_use_file(&l, "repo-a", "u");
-    std::os::unix::fs::symlink(w.base.join("target"), &f).unwrap();
-    assert!(hold(&l, "repo-a", "u").is_err());
-    assert!(!w.base.join("target").exists());
-    // A lock file removed while held: a holder of the old file isn't
-    // fooled, and the next one gets a new file.
-    let h = hold(&l, "repo-a", "v").unwrap().unwrap();
-    let path = in_use_file(&l, "repo-a", "v");
-    let stale = std::fs::File::open(&path).unwrap();
-    h.remove_file();
-    assert!(!path.exists());
-    drop(h);
-    drop(stale);
-    let again = hold(&l, "repo-a", "v").unwrap().unwrap();
-    assert!(path.exists() && in_use(&l, "repo-a", "v"));
-    drop(again);
+    let g = crate::sign_work::Git::new();
+    let t = w.resolve(None).unwrap();
+    let first = w.open(None, Some("both"), "x").unwrap();
+    let dir = first.dir.clone();
+    let reason = locked(&g, &w.a, &dir).unwrap();
+    assert_eq!(reason, lock_reason("worker", "request"));
+    assert_eq!(
+        reason,
+        format!("telchar worker request {}", std::process::id())
+    );
+    // `git worktree remove` refuses it, as Claude Code's cleanup does.
+    assert!(crate::sign_work::remove_worktree(&g, &w.a, &dir).is_err());
+    // A second request in it: allowed.
+    let second = w.open(None, Some("both"), "y").unwrap();
+    assert_eq!(second.dir, dir);
+    assert_eq!(users(&dir), 2);
+    // The first ends: kept (the second works there) and still locked.
+    assert!(!finish_worktree(&g, &t.repo, first).unwrap());
+    assert!(dir.is_dir() && locked(&g, &w.a, &dir).is_some());
+    // The last ends: unlocked, and (clean) removed.
+    assert!(finish_worktree(&g, &t.repo, second).unwrap());
+    assert!(!dir.exists());
+    assert_eq!(users(&dir), 0);
 }
 
-/// Probing whether a worktree is in use (`sign` does, from another
-/// process) never makes a request's hold on it fail.
+/// Locks an exited agent process left are released when it starts; a
+/// running process's, another agent's and the user's are never touched.
 #[test]
-fn probing_never_makes_a_hold_fail() {
+fn stale_locks_of_this_agent_are_swept_and_no_others() {
     let w = world();
-    let l = w.layout();
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|s| {
-        let probe = s.spawn(|| {
-            let mut n = 0;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) && n < 5_000 {
-                let _ = in_use(&l, "repo-a", "p");
-                n += 1;
-            }
-        });
-        for _ in 0..200 {
-            let h = hold(&l, "repo-a", "p").unwrap();
-            assert!(h.is_some(), "a probe made the hold fail");
-        }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        probe.join().unwrap();
-    });
+    let g = crate::sign_work::Git::new();
+    let mk = |name: &str| {
+        let d = w.base.join("wts").join(name);
+        git(
+            &w.a,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                name,
+                d.to_str().unwrap(),
+                "main",
+            ],
+        );
+        d.canonicalize().unwrap()
+    };
+    let lock = |d: &Path, r: &str| {
+        git(
+            &w.a,
+            &["worktree", "lock", "--reason", r, d.to_str().unwrap()],
+        );
+    };
+    // A process that has exited.
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let (stale, sign, live, other, user, bare) =
+        (mk("s1"), mk("s2"), mk("s3"), mk("s4"), mk("s5"), mk("s6"));
+    lock(&stale, &format!("telchar worker request {dead}"));
+    lock(&sign, &format!("telchar worker sign {dead}"));
+    lock(
+        &live,
+        &format!("telchar worker request {}", std::process::id()),
+    );
+    lock(&other, &format!("telchar someone request {dead}"));
+    lock(&user, "keeping this one");
+    git(&w.a, &["worktree", "lock", bare.to_str().unwrap()]);
+    let said = sweep_locks(&g, "worker", &w.answers.repositories);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(locked(&g, &w.a, &stale).is_none());
+    assert!(locked(&g, &w.a, &sign).is_none());
+    assert!(locked(&g, &w.a, &live).is_some());
+    assert!(locked(&g, &w.a, &other).is_some());
+    assert_eq!(locked(&g, &w.a, &user).as_deref(), Some("keeping this one"));
+    assert_eq!(locked(&g, &w.a, &bare).as_deref(), Some(""));
+    // Odd reasons are someone else's.
+    for r in [
+        "telchar worker request",
+        "telchar worker request x",
+        "telchar worker request -1",
+        "telchar worker  request 1",
+        "Telchar worker request 1",
+        "telchar worker-2 request 1",
+    ] {
+        assert_eq!(lock_pid("worker", r), None, "{r}");
+    }
 }
 
 /// Security (#240): a request writes only its own worktree and its

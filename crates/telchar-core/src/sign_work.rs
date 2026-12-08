@@ -428,8 +428,9 @@ pub enum Skip {
     PartlyPushed,
     /// Merge commits, which re-signing would flatten.
     Merges(Vec<String>),
-    /// A running request of the agent still works in it (D110).
-    InUse,
+    /// It's locked (`git worktree lock`), with this reason: a request of
+    /// the agent works in it, or someone locked it (D110).
+    Locked(String),
 }
 
 impl std::fmt::Display for Skip {
@@ -450,9 +451,13 @@ impl std::fmt::Display for Skip {
                 "merge commits ({}): re-signing would flatten them; sign this branch by hand",
                 list(v)
             ),
-            Skip::InUse => write!(
+            Skip::Locked(r) if r.is_empty() => write!(
                 f,
-                "a running request still works in it: sign it once that request is answered"
+                "it's locked (git worktree lock): sign it once it's unlocked"
+            ),
+            Skip::Locked(r) => write!(
+                f,
+                "it's locked ({r}): a request may be working in it; sign it once it's unlocked"
             ),
         }
     }
@@ -1774,10 +1779,8 @@ impl Args {
         let ready: Vec<&crate::agents::Repository> = list
             .iter()
             .filter(|r| {
-                find_work(git, &r.path, &worktrees, None, self.base.as_deref()).is_ok_and(|ws| {
-                    ws.iter()
-                        .any(|w| w.ready() && !held_by_request(&layout, &r.name, w))
-                })
+                find_work(git, &r.path, &worktrees, None, self.base.as_deref())
+                    .is_ok_and(|ws| ws.iter().any(|w| w.ready() && !is_locked(git, &r.path, w)))
             })
             .collect();
         match ready.as_slice() {
@@ -1904,25 +1907,10 @@ fn worktrees_of(git: &Git, repo: &Path, folder: &Path) -> Result<Vec<Worktree>> 
     worktrees(git, repo, folder)
 }
 
-/// The task of `w` when it's a request's worktree of the agent in
-/// `layout`, in repository `repo` (D110): `worktrees/<repo>/<task>`.
-fn request_task(layout: &crate::agents::Layout, repo: &str, w: &Work) -> Option<String> {
-    let dir = layout.repo_worktrees(repo);
-    let dir = dir.canonicalize().unwrap_or(dir);
-    match (
-        w.worktree.parent(),
-        w.worktree.file_name().and_then(|t| t.to_str()),
-    ) {
-        (Some(p), Some(task)) if p == dir => Some(task.to_string()),
-        _ => None,
-    }
-}
-
-/// Whether `w` is a worktree a running request of the agent in `layout`
-/// holds, in repository `repo` (D110): the request's lock on it is taken.
-fn held_by_request(layout: &crate::agents::Layout, repo: &str, w: &Work) -> bool {
-    request_task(layout, repo, w)
-        .is_some_and(|task| crate::agent_requests::in_use(layout, repo, &task))
+/// Whether worktree `w` of `repo` is locked (`git worktree lock`: a
+/// request working in it, another `sign`, or the user).
+fn is_locked(git: &Git, repo: &Path, w: &Work) -> bool {
+    crate::agent_requests::locked(git, repo, &w.worktree).is_some()
 }
 
 /// The arguments after `telchar headless sign` in a command's words, if
@@ -2002,8 +1990,8 @@ pub struct Request {
     /// be given, and only an approval bound to the plan signs.
     pub interactive: bool,
     /// The agent's folder and this repository's name in its list, when
-    /// it's one of an agent's (D110): a worktree a running request holds
-    /// is reported, not signed.
+    /// it's one of an agent's (D110): the agent named on the locks `sign`
+    /// takes while it re-signs.
     pub held: Option<(crate::agents::Layout, String)>,
 }
 
@@ -2056,13 +2044,19 @@ pub fn plan(git: &Git, req: &Request) -> Result<Plan> {
         req.branch.as_deref(),
         req.base.as_deref(),
     )?;
-    // A worktree a running request still works in is reported, not
-    // signed (D110).
-    if let Some((layout, name)) = &req.held {
-        for w in works.iter_mut() {
-            if w.skip.is_none() && held_by_request(layout, name, w) {
-                w.skip = Some(Skip::InUse);
-            }
+    // A locked worktree (a request working in it, as Claude Code locks a
+    // background session's, or the user's lock) is reported, not signed
+    // (D110).
+    let locks = crate::agent_requests::locks(git, &repo);
+    for w in works.iter_mut() {
+        if w.skip.is_some() {
+            continue;
+        }
+        if let Some((_, reason)) = locks
+            .iter()
+            .find(|(p, _)| *p == w.worktree || crate::agents::same_file(p, &w.worktree))
+        {
+            w.skip = Some(Skip::Locked(reason.clone()));
         }
     }
     let ready: Vec<&Work> = works.iter().filter(|w| w.ready()).collect();
@@ -2596,21 +2590,22 @@ pub fn sign_with(
         }
         stop_on_hits(io, &hits, req.yes_forbidden)?;
     }
-    // Each request's worktree held while it's re-signed, so no request
-    // starts in it meanwhile (D110).
+    // Each worktree locked while it's re-signed, so no request starts in
+    // it and nothing removes it meanwhile (D110).
+    let reason = match &req.held {
+        Some((layout, _)) => crate::agent_requests::lock_reason(&layout.name, "sign"),
+        None => format!("telchar sign {}", std::process::id()),
+    };
     let mut holding = Vec::new();
-    if let Some((layout, name)) = &req.held {
-        for w in &ready {
-            let Some(task) = request_task(layout, name, w) else {
-                continue;
-            };
-            match crate::agent_requests::hold(layout, name, &task).map_err(|e| anyhow!(e))? {
-                Some(h) => holding.push(h),
-                None => bail!(
-                    "a request started working in {} meanwhile: nothing was changed",
-                    w.worktree.display()
-                ),
-            }
+    for w in &ready {
+        match crate::agent_requests::lock_worktree(git, &plan.repo, &w.worktree, &reason)
+            .map_err(|e| anyhow!(e))?
+        {
+            Some(l) => holding.push(l),
+            None => bail!(
+                "{} was locked meanwhile (a request started working in it?): nothing was changed",
+                w.worktree.display()
+            ),
         }
     }
     let signed = sign_all(git, &plan.repo, p, &ready, req.mode, &messages)?;
