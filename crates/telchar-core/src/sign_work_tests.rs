@@ -1936,7 +1936,9 @@ fn the_approved_commands_gpg_home_keeps_the_sandboxs_limits() {
 /// signed as `signing`.
 fn save_agent(root: &Path, name: &str, repo: Option<&Path>, signing: crate::agents::Signing) {
     let mut a = crate::agents::Answers::new(name);
-    a.repository = repo.map(Path::to_path_buf);
+    if let Some(r) = repo {
+        a.add_repository(crate::agents::Repository::named_from(r.to_path_buf()));
+    }
     a.signing = signing;
     crate::agents::save(
         root,
@@ -2100,4 +2102,65 @@ fn an_agent_with_its_own_key_or_none_or_no_repository_is_refused() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("workspace"), "{e}");
+}
+
+#[test]
+fn an_agent_with_several_repositories_is_signed_one_at_a_time_with_repo() {
+    let f = Fixture::new();
+    let git = test_git();
+    let agents = f.root.join("agents");
+    let other = f.root.join("other");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    let mut a = crate::agents::Answers::new("multi");
+    a.add_repository(crate::agents::Repository::named_from(f.repo.clone()));
+    a.add_repository(crate::agents::Repository::named_from(other.clone()));
+    a.signing = crate::agents::Signing::User {
+        profile: crate::agents::Profile {
+            name: Some("S".into()),
+            email: Some("s@example.invalid".into()),
+            key: Some("0123456789ABCDEF".into()),
+            ..Default::default()
+        },
+    };
+    crate::agents::save(
+        &agents,
+        &a,
+        crate::agents::Mode::New,
+        &crate::agents::UserSetup::default(),
+    )
+    .unwrap();
+    let e = words(&["multi"])
+        .request_in(&git, &f.root, false, &agents)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("sign one at a time with --repo"), "{e}");
+    assert!(e.contains("repo (") && e.contains("other ("), "{e}");
+    let r = words(&["multi", "--repo", &other.display().to_string()])
+        .request_in(&git, &f.root, false, &agents)
+        .unwrap();
+    assert_eq!(r.repo, other);
+    assert_eq!(r.worktrees, agents.join("multi").join("worktrees"));
+    // By name, or by a relative path.
+    let r = words(&["multi", "--repo", "other"])
+        .request_in(&git, &f.root, false, &agents)
+        .unwrap();
+    assert_eq!(r.repo, other);
+    let r = words(&["multi", "--repo", "other/"])
+        .request_in(&git, &f.root, false, &agents)
+        .unwrap();
+    assert_eq!(r.repo, other);
+    // Not one of its repositories: refused, by name or path.
+    let stray = f.root.join("stray");
+    std::fs::create_dir_all(stray.join(".git")).unwrap();
+    for what in ["nope".to_string(), stray.display().to_string()] {
+        let e = words(&["multi", "--repo", &what])
+            .request_in(&git, &f.root, false, &agents)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("isn't one of the agent multi's repositories"),
+            "{e}"
+        );
+        assert!(e.contains("other ("), "{e}");
+    }
 }

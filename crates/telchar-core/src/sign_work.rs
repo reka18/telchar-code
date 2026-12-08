@@ -310,6 +310,20 @@ pub fn worktrees(git: &Git, repo: &Path, folder: &Path) -> Result<Vec<Worktree>>
     Ok(found)
 }
 
+/// Whether the commit checked out in `dir` is unsigned (`%G?` is `N`):
+/// work the user hasn't signed yet.
+pub fn tip_unsigned(git: &Git, dir: &Path) -> bool {
+    git.text(dir, &["log", "-1", "--format=%G?"])
+        .is_ok_and(|s| s.trim() == "N")
+}
+
+/// Remove worktree `path` of `repo` with `git worktree remove`, which
+/// refuses one with changes or untracked files. Its branch stays.
+pub fn remove_worktree(git: &Git, repo: &Path, path: &Path) -> Result<()> {
+    let p = path.to_string_lossy();
+    git.out(repo, &["worktree", "remove", &p]).map(|_| ())
+}
+
 /// A worktree's changed tracked files and its leftovers.
 fn status(git: &Git, dir: &Path) -> Result<(Vec<String>, Vec<String>)> {
     let raw = git.out(
@@ -1587,6 +1601,7 @@ impl Args {
                 cwd.join(p)
             }
         };
+        let mut picked = false;
         let (agent_repo, agent_worktrees, saved) = match &self.name {
             Some(n) => {
                 let a = crate::agents::load(agents, n).map_err(|e| anyhow!("{e}"))?;
@@ -1597,11 +1612,38 @@ impl Args {
                     ),
                 };
                 let layout = crate::agents::Layout::new(agents, n).map_err(|e| anyhow!("{e}"))?;
-                (a.repository.clone(), Some(layout.worktrees()), saved)
+                // With several repositories (D110), `--repo` says whose
+                // work: each is signed on its own.
+                let listed = |list: &[crate::agents::Repository]| {
+                    list.iter()
+                        .map(|r| format!("{} ({})", r.name, r.path.display()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                picked = a.repositories.len() > 1;
+                let repo = match (a.repositories.as_slice(), &self.repo) {
+                    ([], _) => None,
+                    ([r], _) => Some(r.path.clone()),
+                    (list, None) => bail!(
+                        "the agent {n} works in {}: sign one at a time with --repo NAME or --repo PATH",
+                        listed(list)
+                    ),
+                    (list, Some(what)) => match crate::agents::find_repository(list, what, cwd) {
+                        Some(r) => Some(r.path.clone()),
+                        None => bail!(
+                            "{} isn't one of the agent {n}'s repositories: {}",
+                            what.display(),
+                            listed(list)
+                        ),
+                    },
+                };
+                (repo, Some(layout.worktrees()), saved)
             }
             None => (None, None, crate::agents::Profile::default()),
         };
         let repo = match (&self.repo, agent_repo, &self.name) {
+            // An agent's repository named by --repo, found in its list.
+            (Some(_), Some(r), _) if picked => r,
             (Some(r), _, _) => at(r),
             (None, Some(r), _) => r,
             (None, None, Some(n)) => bail!(

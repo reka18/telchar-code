@@ -124,6 +124,12 @@ A per-repo file is yours, in your own folder, so nothing in it is asked
 about: its `{env:}` and `{file:}`, providers, MCP servers and programs apply
 as the global config's do.
 
+A [headless agent](headless-agents.md#per-repo-config) gets a copy of the
+files that match each of its repositories when you save it in `telchar
+headless`, and a copy can only tighten what the agent may do: its deny
+rules can't be lifted, and the sandbox, bus and remote settings are left
+out ([D110](decisions/d110.md)).
+
 ## Substitution: `{env:}` and `{file:}`
 
 `{env:VAR}` and `{file:path}` are replaced anywhere in a file's text before it

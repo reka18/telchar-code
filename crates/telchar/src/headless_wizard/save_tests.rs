@@ -80,7 +80,7 @@ pub(crate) fn dirs(w: &World) -> UserDirs {
 
 pub(crate) fn answers(w: &World, name: &str) -> Answers {
     let mut a = Answers::new(name);
-    a.repository = Some(w.repo.clone());
+    a.add_repository(agents::Repository::named_from(w.repo.clone()));
     a.provider = Some("gateway".into());
     a.model = Some("model".into());
     a.git.name = Some("Agent".into());
@@ -152,6 +152,7 @@ async fn a_new_agent_is_saved_with_its_key_secrets_and_service() {
     a.mcp = vec!["tok".into(), "filed".into(), "plain".into()];
     a.mcp_secrets = vec!["tok".into(), "filed".into()];
     let plan = Plan {
+        prune: Vec::new(),
         mode: Mode::New,
         answers: a,
         cred: Cred::Key(Secret("sk-test-SECRET-123".into())),
@@ -226,6 +227,7 @@ async fn a_bad_plan_writes_nothing() {
     let w = world();
     let r = Recorder::default();
     let plan = Plan {
+        prune: Vec::new(),
         mode: Mode::New,
         answers: answers(&w, "worker"),
         cred: Cred::None,
@@ -241,7 +243,8 @@ async fn a_bad_plan_writes_nothing() {
     assert!(!w.root.exists(), "nothing written");
     // The home folder as its repository.
     let mut p = plan.clone();
-    p.answers.repository = Some(w.home.clone());
+    p.answers.repositories = vec![agents::Repository::named_from(w.home.clone())];
+    p.answers.default_repository = Some(p.answers.repositories[0].name.clone());
     assert!(run(&w, &r, no_gpg(), &p).await.is_err());
     assert!(!w.root.exists());
     // Changing an agent that isn't there.
@@ -283,6 +286,7 @@ async fn changing_an_agent_restarts_its_service_and_keeps_its_sign_in() {
     let w = world();
     let r = Recorder::default();
     let plan = Plan {
+        prune: Vec::new(),
         mode: Mode::New,
         answers: answers(&w, "worker"),
         cred: Cred::Token(Secret(TOKEN.into())),
@@ -297,6 +301,7 @@ async fn changing_an_agent_restarts_its_service_and_keeps_its_sign_in() {
     a.read_only = true;
     a.steps = Some(9);
     let plan = Plan {
+        prune: Vec::new(),
         mode: Mode::Update,
         answers: a,
         cred: Cred::Keep,
@@ -326,6 +331,7 @@ async fn a_subkey_is_made_checked_and_moved_into_the_agents_home() {
     let user_home = home(&w.base, "u");
     let fpr = primary(&user_home);
     let plan = Plan {
+        prune: Vec::new(),
         mode: Mode::New,
         answers: answers(&w, "sg"),
         cred: Cred::None,
@@ -375,6 +381,7 @@ async fn a_subkey_is_made_checked_and_moved_into_the_agents_home() {
 
     // Back to "you sign": its key goes.
     let plan = Plan {
+        prune: Vec::new(),
         mode: Mode::Update,
         answers: s.answers.clone(),
         cred: Cred::Keep,
@@ -414,6 +421,7 @@ async fn a_key_file_is_imported_and_removed_only_when_asked() {
     for (name, delete) in [("kp", false), ("rm", true)] {
         std::fs::write(&file, &out.stdout).unwrap();
         let plan = Plan {
+            prune: Vec::new(),
             mode: Mode::New,
             answers: answers(&w, name),
             cred: Cred::None,
@@ -438,6 +446,7 @@ async fn a_key_file_is_imported_and_removed_only_when_asked() {
     let wrong = w.base.join("wrong.asc");
     std::fs::write(&wrong, "not a key").unwrap();
     let plan = Plan {
+        prune: Vec::new(),
         mode: Mode::New,
         answers: answers(&w, "wr"),
         cred: Cred::None,
@@ -471,6 +480,7 @@ fn the_files_listed_for_review_follow_the_plan() {
     a.mcp = vec!["tok".into()];
     a.mcp_secrets = vec!["tok".into()];
     let plan = Plan {
+        prune: Vec::new(),
         mode: Mode::New,
         answers: a,
         cred: Cred::Key(Secret("the-key".into())),
@@ -486,6 +496,7 @@ fn the_files_listed_for_review_follow_the_plan() {
     assert!(!plan.cred.describe().contains("the-key"));
     assert!(!format!("{plan:?}").contains("the-key"), "never in Debug");
     let plan = Plan {
+        prune: Vec::new(),
         cred: Cred::Keep,
         sign: SignPlan::YouSign,
         ..plan
@@ -502,4 +513,220 @@ fn the_log_tail_is_its_last_lines_without_control_characters() {
     std::fs::write(&p, text).unwrap();
     assert_eq!(log_tail(&p, 3), "line 97[31m\nline 98[31m\nline 99[31m");
     assert_eq!(log_tail(&w.base.join("missing"), 3), "");
+}
+
+// ---------------------------------------------------------------------------
+// D110: per-repo config copied at save; worktrees of a removed repository
+// ---------------------------------------------------------------------------
+
+fn per_repo_file(w: &World, name: &str, body: &str) {
+    let projects = w.home.join(".config/telchar/projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    for p in [w.home.join(".config/telchar"), projects.clone()] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let f = projects.join(name);
+    std::fs::write(&f, body).unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_per_repo_config_is_copied_when_saved_and_a_file_left_out_goes() {
+    let w = world();
+    let r = Recorder::default();
+    per_repo_file(
+        &w,
+        "app.jsonc",
+        &format!(
+            r#"{{"path": "{}", "model": "v/repo", "sandbox": {{"write": ["/"]}}}}"#,
+            w.repo.display()
+        ),
+    );
+    per_repo_file(
+        &w,
+        "else.json",
+        r#"{"path": "/nowhere", "model": "v/else"}"#,
+    );
+    let mut a = answers(&w, "worker");
+    a.deny = vec![agents::Deny {
+        action: "shell".into(),
+        resource: "rm -rf *".into(),
+    }];
+    let mut plan = Plan {
+        prune: Vec::new(),
+        mode: Mode::New,
+        answers: a,
+        cred: Cred::None,
+        sign: SignPlan::YouSign,
+    };
+    let s = run(&w, &r, no_gpg(), &plan).await.unwrap();
+    let dir = s.layout.per_repo_dir();
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["app--app_jsonc.json"]);
+    let copy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("app--app_jsonc.json")).unwrap()).unwrap();
+    assert_eq!(copy["model"], "v/repo");
+    assert_eq!(
+        copy["path"],
+        serde_json::json!([
+            w.repo.display().to_string(),
+            format!("{}/*", s.layout.repo_worktrees("app").display()),
+            format!("{}/*", s.layout.worktrees().display()),
+        ])
+    );
+    assert!(copy.get("sandbox").is_none());
+    assert!(
+        s.notes
+            .iter()
+            .any(|n| n.contains("app.jsonc") && n.contains("sandbox")),
+        "{:?}",
+        s.notes
+    );
+    let cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(s.layout.config_dir().join("telchar.json")).unwrap())
+            .unwrap();
+    assert_eq!(cfg["policies"][0]["resource"], "shell:rm -rf *");
+    // Left out at the review: saved again, the copy is gone.
+    plan.mode = Mode::Update;
+    plan.answers.repositories[0].leave_out = vec!["app.jsonc".into()];
+    run(&w, &r, no_gpg(), &plan).await.unwrap();
+    assert!(!dir.exists());
+    // A file others could change stops the save before anything changes.
+    plan.answers.repositories[0].leave_out.clear();
+    std::fs::set_permissions(
+        w.home.join(".config/telchar/projects/app.jsonc"),
+        std::fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
+    let before = std::fs::read(s.layout.answers()).unwrap();
+    let e = run(&w, &r, no_gpg(), &plan).await.unwrap_err();
+    assert!(e.contains("app.jsonc"), "{e}");
+    assert_eq!(std::fs::read(s.layout.answers()).unwrap(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_clean_worktrees_of_a_removed_repository_go_and_their_branches_stay() {
+    let w = world();
+    let r = Recorder::default();
+    let repo = super::super::dash::tests::real_repo(&w.home.join("code/real"));
+    let mut a = answers(&w, "worker");
+    a.repositories.clear();
+    a.default_repository = None;
+    a.add_repository(agents::Repository::named_from(repo.clone()));
+    let mut plan = Plan {
+        prune: Vec::new(),
+        mode: Mode::New,
+        answers: a,
+        cred: Cred::None,
+        sign: SignPlan::YouSign,
+    };
+    let s = run(&w, &r, no_gpg(), &plan).await.unwrap();
+    let git = |args: &[&str]| {
+        // git-guard: test fixture (a throwaway repository, no user config)
+        let o = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let clean = s.layout.repo_worktrees("real").join("clean");
+    let dirty = s.layout.repo_worktrees("real").join("dirty");
+    for (wt, b) in [(&clean, "worker/clean"), (&dirty, "worker/dirty")] {
+        git(&["worktree", "add", "-q", "-b", b, &wt.display().to_string()]);
+    }
+    std::fs::write(dirty.join("new.txt"), "work").unwrap();
+    // The clean one's tip carries a real signature, by a throwaway key
+    // nobody has (so git reads it as signed but can't check it: what
+    // counts is that it isn't unsigned), on the same tree.
+    const SIG: &str = "-----BEGIN PGP SIGNATURE-----
+ 
+ iJEEABYKADkWIQQYj5+YfAu3IRl/wwi2KrDoA0QN9AUCaxdJQRsUgAAAAAAEAA5t
+ YW51MiwyLjUrMS4xMiwwLDMACgkQtiqw6ANEDfQqLgD/f6YN5WaqQsoMIkPW4Jf/
+ AG5Rx+SeYC7Lx2KTD84di3ABANT0cHF//ubMXO3h50PxYqkvbP9BdW607g/GzUao
+ UqcE
+ =7dRv
+ -----END PGP SIGNATURE-----";
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let obj = w.home.join("signed-commit");
+    std::fs::write(
+        &obj,
+        format!(
+            "tree {}\nparent {}\nauthor T <t@example.invalid> 1 +0000\ncommitter T <t@example.invalid> 1 +0000\ngpgsig {SIG}\n\nsigned\n",
+            tree.trim(),
+            head.trim()
+        ),
+    )
+    .unwrap();
+    let signed = git(&[
+        "hash-object",
+        "-t",
+        "commit",
+        "-w",
+        &obj.display().to_string(),
+    ]);
+    let c = clean.display().to_string();
+    git(&["-C", &c, "reset", "-q", "--hard", signed.trim()]);
+    // A third, clean but unsigned: it stays for you to sign.
+    let unsigned = s.layout.repo_worktrees("real").join("unsigned");
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "worker/unsigned",
+        &unsigned.display().to_string(),
+    ]);
+    // Seen as the wizard sees them.
+    let rows = super::super::worktree_rows(&w.root, "worker", &repo);
+    let state: Vec<(Option<&str>, bool, bool)> = rows
+        .iter()
+        .map(|r| (r.branch.as_deref(), r.clean, r.unsigned))
+        .collect();
+    assert_eq!(
+        state,
+        [
+            (Some("worker/clean"), true, false),
+            (Some("worker/dirty"), false, true),
+            (Some("worker/unsigned"), true, true)
+        ]
+    );
+    // Taken off the list, both asked to go (and one outside the agent's
+    // folder): only the clean one goes; no branch is deleted.
+    plan.mode = Mode::Update;
+    plan.answers.repositories.clear();
+    plan.answers.default_repository = None;
+    plan.prune = vec![
+        (repo.clone(), clean.clone()),
+        (repo.clone(), dirty.clone()),
+        (repo.clone(), unsigned.clone()),
+        (repo.clone(), repo.clone()),
+    ];
+    let s = run(&w, &r, no_gpg(), &plan).await.unwrap();
+    assert!(!clean.exists());
+    assert!(dirty.join("new.txt").is_file());
+    assert!(unsigned.is_dir(), "its last commit isn't signed");
+    assert!(
+        repo.join("f").is_file(),
+        "the repository's own checkout is untouched"
+    );
+    let branches = git(&["branch", "--list"]);
+    assert!(
+        branches.contains("worker/clean") && branches.contains("worker/dirty"),
+        "{branches}"
+    );
+    let notes = s.notes.join("\n");
+    assert!(
+        notes.contains("Removed the worktree") && notes.contains("Kept the worktree"),
+        "{notes}"
+    );
+    assert!(notes.contains("Left") && notes.contains("alone"), "{notes}");
+    assert!(notes.contains("last commit isn't signed"), "{notes}");
 }

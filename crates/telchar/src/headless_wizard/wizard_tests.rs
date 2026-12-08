@@ -24,6 +24,10 @@ struct Fake {
     logins: Vec<(String, String)>,
     mcp: Vec<(String, bool)>,
     secrets_fail: Option<String>,
+    /// Each repository's worktrees, by its path.
+    worktrees: HashMap<PathBuf, Vec<WorktreeRow>>,
+    /// Each repository's per-repo config files, by its path.
+    repo_files: HashMap<PathBuf, Vec<String>>,
     /// What `models` was asked with.
     asked: RefCell<Vec<(Answers, Cred)>>,
 }
@@ -123,6 +127,8 @@ fn fake() -> Fake {
         logins: vec![],
         mcp: vec![("fs".into(), false), ("tok".into(), true)],
         secrets_fail: None,
+        worktrees: HashMap::new(),
+        repo_files: HashMap::new(),
         asked: RefCell::new(Vec::new()),
         _dir: dir,
     }
@@ -229,6 +235,12 @@ impl Backend for Fake {
             None => Ok(()),
         }
     }
+    fn worktrees(&self, _agent: &str, repo: &Path) -> Vec<WorktreeRow> {
+        self.worktrees.get(repo).cloned().unwrap_or_default()
+    }
+    fn repo_config(&self, repo: &Path) -> Result<Vec<String>, String> {
+        Ok(self.repo_files.get(repo).cloned().unwrap_or_default())
+    }
 }
 
 fn key(code: KeyCode) -> KeyEvent {
@@ -293,6 +305,26 @@ fn to_row(w: &mut Wizard, b: &Fake, id: RowId) {
     panic!("no row {id:?} in {:?}", w.rows());
 }
 
+/// On the repositories screen: `a`, the path, Enter, then the name (the
+/// one offered unless `name`), Enter.
+fn add_repo(w: &mut Wizard, b: &Fake, path: &str, name: Option<&str>) {
+    assert_eq!(w.repo_mode, RepoMode::List);
+    press(w, b, KeyCode::Char('a'));
+    typed(w, b, path);
+    enter(w, b);
+    assert!(
+        matches!(w.repo_mode, RepoMode::Name(_)),
+        "{path}: {}",
+        w.note
+    );
+    if let Some(n) = name {
+        clear(w, b);
+        typed(w, b, n);
+    }
+    enter(w, b);
+    assert_eq!(w.repo_mode, RepoMode::List, "{path}: {}", w.note);
+}
+
 /// A new agent's wizard walked to the review with every default.
 fn to_review(w: &mut Wizard, b: &Fake, name: &str) {
     typed(w, b, name);
@@ -300,7 +332,7 @@ fn to_review(w: &mut Wizard, b: &Fake, name: &str) {
     assert_eq!(w.screen, Screen::Folder, "{}", w.note);
     enter(w, b);
     assert_eq!(w.screen, Screen::Repository);
-    typed(w, b, "~/code/app");
+    add_repo(w, b, "~/code/app", None);
     enter(w, b);
     assert_eq!(w.screen, Screen::Provider, "{}", w.note);
     typed(w, b, "gate");
@@ -354,7 +386,16 @@ fn a_new_agent_walks_eight_steps_and_writes_nothing_before_the_review() {
             assert_eq!(p.sign, SignPlan::YouSign);
             let a = &p.answers;
             assert_eq!(a.name, "worker");
-            assert_eq!(a.repository.as_deref(), Some(b.repo.as_path()));
+            assert_eq!(
+                a.repositories,
+                vec![Repository {
+                    name: "app".into(),
+                    path: b.repo.clone(),
+                    leave_out: vec![],
+                }]
+            );
+            assert_eq!(a.default_repository.as_deref(), Some("app"));
+            assert_eq!(a.parallel, Some(agents::PARALLEL_DEFAULT));
             assert_eq!(a.model_spec().as_deref(), Some("gateway/m-new#high"));
             assert_eq!(a.asks, Asks::Sender);
             assert_eq!(a.path.as_deref(), Some("/opt/bin:/usr/bin:/bin"));
@@ -446,18 +487,31 @@ fn esc_goes_back_a_screen_and_leaving_the_first_cancels() {
     typed(&mut w, &b, "worker");
     enter(&mut w, &b);
     enter(&mut w, &b);
+    press(&mut w, &b, KeyCode::Char('a'));
     typed(&mut w, &b, "~/code/notes");
-    // Back from the repository without Enter: what was typed is dropped.
+    // Esc while adding goes back to the list; what was typed is dropped.
+    assert_eq!(press(&mut w, &b, KeyCode::Esc), Action::None);
+    assert_eq!(
+        (w.screen, &w.repo_mode),
+        (Screen::Repository, &RepoMode::List)
+    );
+    assert_eq!(w.input, "");
     assert_eq!(press(&mut w, &b, KeyCode::Esc), Action::None);
     assert_eq!(w.screen, Screen::Folder);
     enter(&mut w, &b);
-    assert_eq!(w.input, "", "the draft has no repository yet");
-    typed(&mut w, &b, "~/code/app");
+    assert!(
+        w.a.repositories.is_empty(),
+        "the draft has no repository yet"
+    );
+    add_repo(&mut w, &b, "~/code/app", None);
     enter(&mut w, &b);
     assert_eq!(w.screen, Screen::Provider);
     press(&mut w, &b, KeyCode::Esc);
     assert_eq!(w.screen, Screen::Repository);
-    assert_eq!(w.input, "~/code/app", "a committed answer is shown again");
+    assert!(
+        text(&w, &b).contains("~/code/app"),
+        "a committed answer is shown again"
+    );
     press(&mut w, &b, KeyCode::Esc);
     press(&mut w, &b, KeyCode::Esc);
     assert_eq!(w.screen, Screen::Name);
@@ -511,11 +565,13 @@ fn the_repository_refuses_home_root_and_non_repositories() {
     let mut w = Wizard::new(&b, Some("worker"), None);
     enter(&mut w, &b);
     enter(&mut w, &b);
+    press(&mut w, &b, KeyCode::Char('a'));
     for bad in ["~", "/", "~/code/notes", "relative/path", "~/missing"] {
         clear(&mut w, &b);
         typed(&mut w, &b, bad);
         enter(&mut w, &b);
         assert_eq!(w.screen, Screen::Repository, "{bad}");
+        assert_eq!(w.repo_mode, RepoMode::Path, "{bad}");
         assert!(!w.note.is_empty(), "{bad}");
     }
     clear(&mut w, &b);
@@ -537,8 +593,11 @@ fn the_repository_refuses_home_root_and_non_repositories() {
     // None: its workspace.
     clear(&mut w, &b);
     enter(&mut w, &b);
+    assert_eq!(w.repo_mode, RepoMode::List);
+    enter(&mut w, &b);
     assert_eq!(w.screen, Screen::Provider);
-    assert_eq!(w.a.repository, None);
+    assert!(w.a.repositories.is_empty());
+    assert_eq!(w.a.limit(), 1);
 }
 
 #[test]
@@ -880,7 +939,7 @@ fn changing_an_agent_prefills_its_answers_and_keeps_its_key_and_sign_in() {
     b.agents = vec!["worker".into()];
     b.logins = vec![("worker".into(), "gateway".into())];
     let mut a = Answers::new("worker");
-    a.repository = Some(b.repo.clone());
+    a.add_repository(Repository::named_from(b.repo.clone()));
     a.provider = Some("gateway".into());
     a.model = Some("m-old".into());
     a.agent = Some("fixer".into());
@@ -904,7 +963,12 @@ fn changing_an_agent_prefills_its_answers_and_keeps_its_key_and_sign_in() {
     assert_eq!(w.input, "worker");
     enter(&mut w, &b);
     enter(&mut w, &b);
-    assert_eq!(w.input, "~/code/app");
+    assert_eq!(w.screen, Screen::Repository);
+    let shown = text(&w, &b);
+    assert!(
+        shown.contains("app") && shown.contains("~/code/app") && shown.contains("default"),
+        "{shown}"
+    );
     enter(&mut w, &b);
     assert_eq!(w.screen, Screen::Provider);
     assert_eq!(w.shown_providers()[w.cursor].id, "gateway");
@@ -957,4 +1021,341 @@ fn the_common_prefix_is_on_char_boundaries() {
     assert_eq!(common_prefix(&["~/añb".into(), "~/añc".into()]), "~/añ");
     assert_eq!(common_prefix(&[]), "");
     assert_eq!(common_prefix(&["x".into()]), "x");
+}
+
+// ---------------------------------------------------------------------------
+// D110: the repositories screen
+// ---------------------------------------------------------------------------
+
+/// The wizard on the repositories screen, for a new agent.
+fn on_repositories(b: &Fake) -> Wizard {
+    let mut w = Wizard::new(b, Some("worker"), None);
+    enter(&mut w, b);
+    enter(&mut w, b);
+    assert_eq!(w.screen, Screen::Repository);
+    w
+}
+
+#[test]
+fn the_repositories_screen_adds_names_and_moves_the_default_and_sets_the_limit() {
+    let b = fake();
+    std::fs::create_dir_all(b.home.join("code/lib/.git")).unwrap();
+    let mut w = on_repositories(&b);
+    assert!(text(&w, &b).contains("(none: its own workspace)"));
+    add_repo(&mut w, &b, "~/code/app", None);
+    // The name offered is the folder's; it can be changed, and must follow
+    // the rule and be unique.
+    press(&mut w, &b, KeyCode::Char('a'));
+    typed(&mut w, &b, "~/code/lib");
+    enter(&mut w, &b);
+    assert_eq!(w.input, "lib");
+    for bad in ["Bad Name", "app", "-x", ""] {
+        clear(&mut w, &b);
+        typed(&mut w, &b, bad);
+        enter(&mut w, &b);
+        assert!(matches!(w.repo_mode, RepoMode::Name(_)), "{bad}");
+        assert!(!w.note.is_empty(), "{bad}");
+    }
+    clear(&mut w, &b);
+    typed(&mut w, &b, "lib-x");
+    enter(&mut w, &b);
+    assert_eq!(w.repo_mode, RepoMode::List);
+    let names: Vec<&str> = w.a.repositories.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["app", "lib-x"]);
+    assert_eq!(
+        w.a.default_repository.as_deref(),
+        Some("app"),
+        "the first one added"
+    );
+    let shown = text(&w, &b);
+    assert!(
+        shown.contains("* app") && shown.contains("default"),
+        "{shown}"
+    );
+    assert!(shown.contains("Requests at once: 4"), "{shown}");
+    // `*` moves the default.
+    press(&mut w, &b, KeyCode::Down);
+    press(&mut w, &b, KeyCode::Char('*'));
+    assert_eq!(w.a.default_repository.as_deref(), Some("lib-x"));
+    // `p`: 1 to 16.
+    press(&mut w, &b, KeyCode::Char('p'));
+    assert_eq!(w.input, "4");
+    for bad in ["0", "17", "x", "-1"] {
+        clear(&mut w, &b);
+        typed(&mut w, &b, bad);
+        enter(&mut w, &b);
+        assert_eq!(w.repo_mode, RepoMode::Parallel, "{bad}");
+        assert!(w.note.contains("1 to 16"), "{bad}: {}", w.note);
+    }
+    clear(&mut w, &b);
+    typed(&mut w, &b, "16");
+    enter(&mut w, &b);
+    assert_eq!(w.a.parallel, Some(16));
+    // Esc while typing the limit changes nothing.
+    press(&mut w, &b, KeyCode::Char('p'));
+    clear(&mut w, &b);
+    typed(&mut w, &b, "2");
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!((w.screen, w.a.parallel), (Screen::Repository, Some(16)));
+    // Removing the default makes the first left the default.
+    press(&mut w, &b, KeyCode::Char('d'));
+    assert_eq!(w.a.default_repository.as_deref(), Some("app"));
+    assert_eq!(w.a.repositories.len(), 1);
+    assert!(!b.root.exists(), "nothing written");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Provider);
+}
+
+#[test]
+fn adding_refuses_what_the_list_already_covers() {
+    let b = fake();
+    std::fs::create_dir_all(b.repo.join("vendor/x/.git")).unwrap();
+    std::fs::create_dir_all(b.home.join("code/.git")).unwrap();
+    std::fs::create_dir_all(b.home.join("links")).unwrap();
+    std::os::unix::fs::symlink(&b.repo, b.home.join("links/app")).unwrap();
+    let mut w = on_repositories(&b);
+    add_repo(&mut w, &b, "~/code/app", None);
+    for (path, says) in [
+        ("~/code/app", "listed already"),
+        ("~/links/app", "listed already"),
+        ("~/code/app/vendor/x", "inside app"),
+        ("~/code", "holds app"),
+        ("~/code/app/.", "listed already"),
+    ] {
+        press(&mut w, &b, KeyCode::Char('a'));
+        typed(&mut w, &b, path);
+        enter(&mut w, &b);
+        assert_eq!(w.repo_mode, RepoMode::Path, "{path}");
+        assert!(w.note.contains(says), "{path}: {}", w.note);
+        press(&mut w, &b, KeyCode::Esc);
+    }
+    // Another case, on a disk that ignores it.
+    if b.home.join("code/APP").exists() {
+        press(&mut w, &b, KeyCode::Char('a'));
+        typed(&mut w, &b, "~/code/APP");
+        enter(&mut w, &b);
+        assert!(w.note.contains("listed already"), "{}", w.note);
+        press(&mut w, &b, KeyCode::Esc);
+    }
+    assert_eq!(w.a.repositories.len(), 1);
+}
+
+/// A changed agent with repositories `app` (the default) and `lib`.
+fn with_two(b: &mut Fake) -> Answers {
+    std::fs::create_dir_all(b.home.join("code/lib/.git")).unwrap();
+    b.agents = vec!["worker".into()];
+    let mut a = Answers::new("worker");
+    a.add_repository(Repository::named_from(b.repo.clone()));
+    a.add_repository(Repository::named_from(
+        b.home.join("code/lib").canonicalize().unwrap(),
+    ));
+    a.provider = Some("gateway".into());
+    a.model = Some("m-old".into());
+    a.path = Some("/saved/path".into());
+    a
+}
+
+fn wt(b: &Fake, name: &str, clean: bool, unsigned: bool) -> WorktreeRow {
+    WorktreeRow {
+        path: b.root.join("worker/worktrees/app").join(name),
+        branch: Some(format!("worker/{name}")),
+        clean,
+        unsigned,
+    }
+}
+
+#[test]
+fn removing_a_repository_with_worktrees_offers_keep_remove_clean_or_cancel() {
+    let mut b = fake();
+    let a = with_two(&mut b);
+    let a2 = a.clone();
+    b.worktrees.insert(
+        b.repo.clone(),
+        vec![
+            wt(&b, "done", true, false),
+            wt(&b, "wip", false, true),
+            wt(&b, "tidy", true, true),
+        ],
+    );
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    w.open_repositories(&b);
+    // n: it stays.
+    press(&mut w, &b, KeyCode::Char('d'));
+    let RepoMode::Remove { worktrees, .. } = &w.repo_mode else {
+        panic!("{:?}", w.repo_mode)
+    };
+    let order: Vec<&str> = worktrees
+        .iter()
+        .map(|w| w.branch.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        ["worker/tidy", "worker/wip", "worker/done"],
+        "unsigned first"
+    );
+    let shown = text(&w, &b);
+    assert!(
+        shown.contains("worker/wip") && shown.contains("unsigned") && shown.contains("has changes"),
+        "{shown}"
+    );
+    assert!(shown.contains("No branch is ever deleted"), "{shown}");
+    press(&mut w, &b, KeyCode::Char('x'));
+    assert!(
+        matches!(w.repo_mode, RepoMode::Remove { .. }),
+        "another key asks again"
+    );
+    press(&mut w, &b, KeyCode::Char('n'));
+    assert_eq!(w.a.repositories.len(), 2);
+    // Esc: it stays too.
+    press(&mut w, &b, KeyCode::Char('d'));
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!((w.a.repositories.len(), &w.repo_mode), (2, &RepoMode::List));
+    // k: off the list, its worktrees kept.
+    let mut k = Wizard::new(&b, Some("worker"), Some(a2.clone()));
+    k.open_repositories(&b);
+    press(&mut k, &b, KeyCode::Char('d'));
+    press(&mut k, &b, KeyCode::Char('k'));
+    assert_eq!(k.a.repositories.len(), 1);
+    assert_eq!(k.a.default_repository.as_deref(), Some("lib"));
+    assert!(k.prune.is_empty());
+    // c: off the list, its clean, signed worktrees removed when saving;
+    // never a branch, and never one with unsigned commits.
+    press(&mut w, &b, KeyCode::Char('d'));
+    press(&mut w, &b, KeyCode::Char('c'));
+    assert_eq!(w.a.repositories.len(), 1);
+    assert_eq!(
+        w.prune,
+        vec![(b.repo.clone(), wt(&b, "done", true, false).path)]
+    );
+    assert!(w.note.contains("No branch is deleted"), "{}", w.note);
+    assert!(
+        w.note.contains("2 with unsigned commits stay") && w.note.contains("--repo app"),
+        "{}",
+        w.note
+    );
+    // Added back before saving: its worktrees aren't removed after all.
+    let mut again = Wizard::new(&b, Some("worker"), Some(a2.clone()));
+    again.open_repositories(&b);
+    press(&mut again, &b, KeyCode::Char('d'));
+    press(&mut again, &b, KeyCode::Char('c'));
+    assert_eq!(again.prune.len(), 1);
+    add_repo(&mut again, &b, "~/code/app", None);
+    assert!(again.prune.is_empty());
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review);
+    let shown = text(&w, &b);
+    assert!(
+        shown.contains("the clean worktree") && shown.contains("done") && !shown.contains("tidy"),
+        "{shown}"
+    );
+    let Action::Save(p) = enter(&mut w, &b) else {
+        panic!("{}", w.note)
+    };
+    assert_eq!(p.prune, w.prune);
+    assert_eq!(p.answers.repositories.len(), 1);
+    assert!(!b.root.exists(), "the wizard itself never writes");
+}
+
+#[test]
+fn r_opens_the_repositories_then_goes_straight_to_the_review() {
+    let mut b = fake();
+    let a = with_two(&mut b);
+    let mut w = Wizard::new(&b, Some("worker"), Some(a.clone()));
+    w.open_repositories(&b);
+    assert_eq!(w.screen, Screen::Repository);
+    assert_eq!(
+        press(&mut w, &b, KeyCode::Esc),
+        Action::Cancel,
+        "Esc leaves"
+    );
+    let mut w = Wizard::new(&b, Some("worker"), Some(a.clone()));
+    w.open_repositories(&b);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review);
+    let shown = text(&w, &b);
+    assert!(shown.contains("worktrees of these repositories"), "{shown}");
+    assert!(
+        shown.contains("app  ~/code/app, the default; worktrees in"),
+        "{shown}"
+    );
+    assert!(shown.contains("/worker/worktrees/lib"), "{shown}");
+    assert!(shown.contains("Requests at once 4"), "{shown}");
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Repository);
+    enter(&mut w, &b);
+    let Action::Save(p) = enter(&mut w, &b) else {
+        panic!("{}", w.note)
+    };
+    assert_eq!(p.answers, a, "nothing changed, nothing differs");
+}
+
+#[test]
+fn the_review_lists_each_repositorys_per_repo_files_and_one_can_be_left_out() {
+    let mut b = fake();
+    let a = with_two(&mut b);
+    b.repo_files
+        .insert(b.repo.clone(), vec!["app.jsonc".into(), "all.json".into()]);
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    w.open_repositories(&b);
+    enter(&mut w, &b);
+    let shown = text(&w, &b);
+    assert!(
+        shown.contains("[x] app: app.jsonc") && shown.contains("[x] app: all.json"),
+        "{shown}"
+    );
+    assert!(shown.contains("leave a per-repo file out"), "{shown}");
+    press(&mut w, &b, KeyCode::Down);
+    press(&mut w, &b, KeyCode::Char(' '));
+    assert!(text(&w, &b).contains("[ ] app: all.json"));
+    let Action::Save(p) = enter(&mut w, &b) else {
+        panic!("{}", w.note)
+    };
+    assert_eq!(p.answers.repositories[0].leave_out, ["all.json"]);
+    // On again.
+    press(&mut w, &b, KeyCode::Char(' '));
+    assert!(w.a.repositories[0].leave_out.is_empty());
+}
+
+#[test]
+fn a_version_1_agent_keeps_one_request_at_a_time_unless_changed() {
+    let mut b = fake();
+    b.agents = vec!["worker".into()];
+    let a: Answers = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "name": "worker",
+        "repository": b.repo,
+        "provider": "gateway",
+        "model": "m-old"
+    }))
+    .unwrap();
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    w.open_repositories(&b);
+    assert!(text(&w, &b).contains("Requests at once: 1"));
+    enter(&mut w, &b);
+    let Action::Save(p) = enter(&mut w, &b) else {
+        panic!("{}", w.note)
+    };
+    assert_eq!(p.answers.parallel, Some(1));
+    assert_eq!(p.answers.repositories[0].name, "app");
+}
+
+#[test]
+fn a_listed_repository_that_no_longer_passes_stops_the_screen() {
+    let mut b = fake();
+    let a = with_two(&mut b);
+    std::fs::remove_dir_all(b.home.join("code/lib/.git")).unwrap();
+    std::fs::write(b.home.join("code/lib/.git"), "gitdir: /x\n").unwrap();
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    w.open_repositories(&b);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Repository);
+    assert!(
+        w.note.contains("lib") && w.note.contains(".git is a file"),
+        "{}",
+        w.note
+    );
+    press(&mut w, &b, KeyCode::Down);
+    press(&mut w, &b, KeyCode::Char('d'));
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review, "{}", w.note);
 }

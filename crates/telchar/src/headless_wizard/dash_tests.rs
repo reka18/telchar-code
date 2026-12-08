@@ -53,8 +53,8 @@ fn agents_in<'a>(w: &World, m: &'a Manager) -> Agents<'a> {
         root: w.root.clone(),
         places: w.places.clone(),
         runner: m,
-        home: w.home.clone(),
         user_dirs: dirs(w),
+        homes: vec![w.home.clone()],
     }
 }
 
@@ -112,7 +112,8 @@ fn rows_show_state_model_folder_and_signing() {
     let worker = &d.rows[2];
     assert!(worker.running && worker.installed);
     assert_eq!(worker.model, "gateway/model#high");
-    assert_eq!(worker.folder, "~/code/app");
+    assert_eq!(worker.folder, "app");
+    assert!(worker.warnings.is_empty(), "{:?}", worker.warnings);
     assert_eq!(worker.signing, "unsigned, you sign");
     assert_eq!(
         d.rows[1].signing,
@@ -282,4 +283,141 @@ fn removing_never_follows_a_linked_folder() {
     assert!(target.join("precious").is_file());
     assert!(sys.remove("../real", true).is_err());
     assert!(w.root.join("real").is_dir());
+}
+
+// ---------------------------------------------------------------------------
+// D110: repositories on the dashboard
+// ---------------------------------------------------------------------------
+
+/// Run git in `dir`, kept away from the user's git config.
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    // git-guard: test fixture (a throwaway repository, no user config)
+    let o = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "T")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "T")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// A real git repository with one commit at `dir`, its real path.
+pub(crate) fn real_repo(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("f"), "x").unwrap();
+    git(dir, &["add", "f"]);
+    git(dir, &["commit", "-q", "-m", "one", "--no-gpg-sign"]);
+    dir.canonicalize().unwrap()
+}
+
+#[test]
+fn rows_show_the_default_and_how_many_more_and_warn_of_a_missing_one() {
+    let w = world();
+    let m = Manager::default();
+    let lib = w.home.join("code/lib");
+    std::fs::create_dir_all(lib.join(".git")).unwrap();
+    let mut a = answers(&w, "multi");
+    a.add_repository(agents::Repository::named_from(lib.canonicalize().unwrap()));
+    agents::save(&w.root, &a, SaveMode::New, &user(&w)).unwrap();
+    saved(&w, "solo");
+    let mut none = answers(&w, "plain");
+    none.repositories.clear();
+    none.default_repository = None;
+    agents::save(&w.root, &none, SaveMode::New, &user(&w)).unwrap();
+    let sys = agents_in(&w, &m);
+    let mut d = Dash::new(&sys);
+    let row = |d: &Dash, n: &str| d.rows.iter().find(|r| r.name == n).unwrap().clone();
+    assert_eq!(row(&d, "multi").folder, "app +1");
+    assert_eq!(row(&d, "solo").folder, "app");
+    assert_eq!(row(&d, "plain").folder, "workspace");
+    assert!(row(&d, "multi").warnings.is_empty());
+    assert!(text(&d).contains("WORKS IN"));
+    // A listed folder gone: a warning on the row; the agent is still there.
+    std::fs::remove_dir_all(&lib).unwrap();
+    d.refresh(&sys);
+    assert_eq!(row(&d, "multi").warnings, ["lib missing"]);
+    assert!(row(&d, "multi").error.is_none());
+    assert!(text(&d).contains("! lib missing"), "{}", text(&d));
+    // Replaced by a symlink to the home folder: it no longer passes.
+    std::os::unix::fs::symlink(&w.home, &lib).unwrap();
+    d.refresh(&sys);
+    let warn = row(&d, "multi").warnings.join("; ");
+    assert!(
+        warn.starts_with("lib: ") && warn.contains("home folder"),
+        "{warn}"
+    );
+}
+
+#[test]
+fn r_opens_its_repositories_and_shift_r_refreshes() {
+    let w = world();
+    let m = Manager::default();
+    saved(&w, "worker");
+    let mut sys = agents_in(&w, &m);
+    let mut d = Dash::new(&sys);
+    assert_eq!(
+        d.key(key(KeyCode::Char('r')), &mut sys),
+        Action::Repos("worker".into())
+    );
+    saved(&w, "later");
+    assert_eq!(d.rows.len(), 1);
+    d.note = "old".into();
+    assert_eq!(d.key(key(KeyCode::Char('R')), &mut sys), Action::None);
+    assert_eq!(d.rows.len(), 2);
+    assert!(d.note.is_empty());
+    assert!(text(&d).contains("r repositories") && text(&d).contains("R refresh"));
+    // One whose answers can't be read isn't opened.
+    std::fs::write(w.root.join("later/agent.json"), "{").unwrap();
+    d.refresh(&sys);
+    d.select("later");
+    assert_eq!(d.key(key(KeyCode::Char('r')), &mut sys), Action::None);
+    assert!(d.note.contains("can't be changed"), "{}", d.note);
+}
+
+#[test]
+fn removing_an_agent_with_its_folder_prunes_every_repositorys_worktrees() {
+    let w = world();
+    let m = Manager::default();
+    let one = real_repo(&w.home.join("code/one"));
+    let two = real_repo(&w.home.join("code/two"));
+    let mut a = answers(&w, "multi");
+    a.repositories.clear();
+    a.default_repository = None;
+    a.add_repository(agents::Repository::named_from(one.clone()));
+    a.add_repository(agents::Repository::named_from(two.clone()));
+    let l = agents::save(&w.root, &a, SaveMode::New, &user(&w)).unwrap();
+    for (repo, name) in [(&one, "one"), (&two, "two")] {
+        let wt = l.repo_worktrees(name).join("task");
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "multi/task",
+                &wt.display().to_string(),
+            ],
+        );
+        assert!(git(repo, &["worktree", "list"]).contains("task"));
+    }
+    let mut sys = agents_in(&w, &m);
+    sys.remove("multi", true).unwrap();
+    for repo in [&one, &two] {
+        let list = git(repo, &["worktree", "list"]);
+        assert!(!list.contains("task"), "{list}");
+        // Its branch stays.
+        assert!(git(repo, &["branch", "--list", "multi/task"]).contains("multi/task"));
+    }
 }
