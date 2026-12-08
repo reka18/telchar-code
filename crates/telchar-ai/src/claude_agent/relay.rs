@@ -19,7 +19,8 @@
 //! Claude Code may withdraw a prompt it sent (`control_cancel_request`,
 //! #203): the prompt's [`Cancel`] fires, whoever shows it closes it (the
 //! terminal, its queue, a phone, `serve`, an editor, a headless sender's
-//! ask), and nothing is sent back, whatever is answered later.
+//! ask), and nothing is sent back, whatever is answered later. It wins
+//! until the answer is sent, even over one already given (#238).
 
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;

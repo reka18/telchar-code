@@ -226,6 +226,26 @@ fn a_withdrawn_prompt_goes_shown_or_held() {
     assert!(a.modal().is_none());
 }
 
+// #238: a prompt answered here that Claude Code withdrew before the
+// answer could go: the prompt is gone already, the next one stays as it
+// is, and the notice says nothing was answered.
+#[test]
+fn an_answer_withdrawn_before_it_went_says_so() {
+    let mut a = App::new();
+    let (tx1, mut rx1) = oneshot::channel();
+    a.on_event(Ev::Tagged(
+        1,
+        Box::new(Ev::Permission(fetch("https://a"), tx1)),
+    ));
+    a.on_event(Ev::AnswerWithdrawn {
+        by: "Claude Code".into(),
+    });
+    assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://a");
+    assert!(rx1.try_recv().is_err(), "the shown prompt wasn't answered");
+    assert!(a.entries.iter().any(|e| matches!(e,
+        Entry::Notice(n) if n == "Claude Code withdrew the prompt: nothing was answered.")));
+}
+
 // A phone answering one prompt while Claude Code withdraws another, both
 // closing at once: each goes with its own notice, the phone's answer still
 // "Answered on <phone>", not taken for a withdrawal.

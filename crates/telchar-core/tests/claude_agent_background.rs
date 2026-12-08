@@ -566,15 +566,19 @@ async fn stop_task_stops_one_agent_and_close_still_stops_everything() {
         .await
         .unwrap();
     assert_eq!(run.requests("stop_task")[0]["request"]["task_id"], AGENT);
-    until("the agent ended", || {
-        t.registry.agents("bg-stop").is_empty()
+    // `task_updated` said killed, which already ends the agent; the
+    // notification after it, stopped. They are applied one at a time, so
+    // wait for the notification's status rather than for the agent to end
+    // (#231).
+    until("the agent's status became stopped", || {
+        t.registry
+            .tasks("bg-stop")
+            .first()
+            .is_some_and(|t| t.status.as_deref() == Some("stopped"))
     })
     .await;
-    // `task_updated` said killed; the notification after it, stopped.
-    assert_eq!(
-        t.registry.tasks("bg-stop")[0].status.as_deref(),
-        Some("stopped")
-    );
+    assert!(t.registry.agents("bg-stop").is_empty());
+    assert_eq!(t.registry.tasks("bg-stop").len(), 1);
     t.close().await;
     assert!(run.closed.is_open());
     check(&t.fake);
@@ -2735,6 +2739,186 @@ async fn a_session_closes_a_prompt_claude_code_withdraws() {
     let a = run.answer("sw-1", DEADLINE).await.expect("answered");
     assert_eq!(a["response"]["behavior"], "allow", "{a}");
     assert_eq!(answers_to(&run, "sw-2"), 0);
+    let_go(s, &run).await;
+    close_global().await;
+    check(&e.fake);
+}
+
+// ---------------------------------------------------------------------------
+// A withdrawal racing the terminal's answer (#238)
+
+/// What the test tells a [`Claiming`] asker to do next.
+enum Move {
+    /// Answer `once`, settling the race as the terminal does.
+    Claim,
+    /// Hand the answer back (or `None`, if the claim lost).
+    Return,
+}
+
+/// One prompt a [`Claiming`] asker shows: its title, its race, and where
+/// the test steers it. `told` gets what the asker told its user: true for
+/// "answered", false for the withdrawn notice (when its claim lost, or
+/// when its answer was taken back afterwards).
+struct Showing {
+    title: String,
+    race: telchar_core::race::Race<Reply>,
+    steps: std::sync::mpsc::Sender<Move>,
+    told: tokio::sync::mpsc::UnboundedReceiver<bool>,
+}
+
+/// The terminal's side of a prompt, as `telchar run`'s and the TUI's
+/// are: its answer settles the race itself, one a withdrawal beat tells
+/// its user so, and so does one taken back after it was given. The test
+/// decides when it answers and when the answer goes back, so each
+/// interleaving is exact, not timed.
+struct Claiming(Mutex<tokio::sync::mpsc::UnboundedSender<Showing>>);
+
+impl Claiming {
+    fn new() -> (Arc<Claiming>, tokio::sync::mpsc::UnboundedReceiver<Showing>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (Arc::new(Claiming(Mutex::new(tx))), rx)
+    }
+}
+
+impl Asker for Claiming {
+    fn ask(&self, _: &telchar_core::permission::Request) -> Reply {
+        unreachable!("a relayed prompt is asked racing")
+    }
+    fn ask_racing(
+        &self,
+        req: &telchar_core::permission::Request,
+        _by: Option<&str>,
+        race: &telchar_core::race::Race<Reply>,
+    ) -> Option<Reply> {
+        let (steps, rx) = std::sync::mpsc::channel();
+        let (told_tx, told) = tokio::sync::mpsc::unbounded_channel();
+        let showing = Showing {
+            title: req.title.clone(),
+            race: race.clone(),
+            steps,
+            told,
+        };
+        if self.0.lock().unwrap().send(showing).is_err() {
+            return None;
+        }
+        let mut claimed = None;
+        while let Ok(step) = rx.recv_timeout(DEADLINE) {
+            match step {
+                Move::Claim => {
+                    let won = race.settle(Reply::Once, telchar_core::race::Answerer::terminal());
+                    let _ = told_tx.send(won);
+                    let told = told_tx.clone();
+                    race.on_revoked(move |_| {
+                        let _ = told.send(false);
+                    });
+                    claimed = Some(won);
+                }
+                Move::Return => return claimed.unwrap_or(false).then_some(Reply::Once),
+            }
+        }
+        None
+    }
+}
+
+impl Showing {
+    /// Answer it; what the asker told its user.
+    async fn claim(&mut self) -> bool {
+        self.steps.send(Move::Claim).unwrap();
+        self.told_next().await
+    }
+    /// What the asker told its user next.
+    async fn told_next(&mut self) -> bool {
+        within("the asker told its user", self.told.recv())
+            .await
+            .unwrap()
+    }
+    /// Let the answer go back.
+    fn give_back(&self) {
+        self.steps.send(Move::Return).unwrap();
+    }
+}
+
+/// The next prompt the asker shows, which must be `id`'s.
+async fn showing(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Showing>, id: &str) -> Showing {
+    let s = within("the prompt shows", rx.recv()).await.unwrap();
+    assert!(s.title.contains(id), "{} is not {id}'s", s.title);
+    s
+}
+
+/// Push a prompt and answer it at once; it must be answered "allow". It
+/// also shows that every line pushed before it was read.
+async fn probe(run: &Run, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Showing>, id: &str) {
+    run.push(&ask_with_id(id)).await;
+    let mut p = showing(rx, id).await;
+    assert!(p.claim().await);
+    p.give_back();
+    let a = run
+        .answer(id, DEADLINE)
+        .await
+        .expect("the probe was answered");
+    assert_eq!(a["response"]["behavior"], "allow", "{a}");
+}
+
+// #238: Claude Code's `control_cancel_request` against the terminal's
+// answer, in each order, through Telchar's session and the process layer.
+// A cancel read before the answer is sent always wins.
+// - Withdrawn before the answer: the prompt closes (its race won by
+//   "withdrawn"), the late answer loses and the asker says it was
+//   withdrawn, and nothing goes back.
+// - Withdrawn after the asker settled its answer (and said "answered"),
+//   before it went back: the asker is told afterwards that it was
+//   withdrawn, and nothing goes back.
+// - Withdrawn after the answer went back: nothing changes, and the asker
+//   is told nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawal_before_the_answer_is_sent_always_wins_and_says_so() {
+    let _serial = serial();
+    let e = start(session_script());
+    let (asker, mut shown) = Claiming::new();
+    let mut s = session(&e, asker.clone());
+    s.answer_claude_between_turns();
+    let run = launch_in(&mut s, &e.fake).await;
+
+    // Before the answer.
+    run.push(&ask_with_id("cr-before")).await;
+    let mut p = showing(&mut shown, "cr-before").await;
+    run.push(&cancel_of("cr-before")).await;
+    until("the prompt was withdrawn", || {
+        p.race.won().is_some_and(|(_, by)| by.is_withdrawn())
+    })
+    .await;
+    assert!(!p.claim().await, "the asker says it was withdrawn");
+    p.give_back();
+
+    // Between settling the answer and sending it.
+    run.push(&ask_with_id("cr-between")).await;
+    let mut p = showing(&mut shown, "cr-between").await;
+    assert!(p.claim().await, "the asker said it was answered");
+    run.push(&cancel_of("cr-between")).await;
+    assert!(!p.told_next().await, "then that it was withdrawn");
+    assert_eq!(
+        p.race.revoked(),
+        Some(telchar_core::race::Answerer::withdrawn("Claude Code"))
+    );
+    p.give_back();
+
+    // After the answer went back.
+    run.push(&ask_with_id("cr-after")).await;
+    let mut p = showing(&mut shown, "cr-after").await;
+    assert!(p.claim().await);
+    p.give_back();
+    let a = run.answer("cr-after", DEADLINE).await.expect("answered");
+    assert_eq!(a["response"]["behavior"], "allow", "{a}");
+    run.push(&cancel_of("cr-after")).await;
+    // Read in order: once the probe is answered, the cancel was handled,
+    // and both withdrawn prompts were taken off the list long before.
+    probe(&run, &mut shown, "cr-probe").await;
+    assert!(p.told.try_recv().is_err(), "told nothing more");
+    assert_eq!(p.race.revoked(), None);
+
+    for (id, n) in [("cr-before", 0), ("cr-between", 0), ("cr-after", 1)] {
+        assert_eq!(answers_to(&run, id), n, "{id}");
+    }
     let_go(s, &run).await;
     close_global().await;
     check(&e.fake);
