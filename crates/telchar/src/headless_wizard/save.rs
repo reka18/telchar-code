@@ -581,9 +581,13 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
 pub(crate) fn git() -> telchar_core::sign_work::Git {
     #[cfg(test)]
     {
+        // An empty GPG home, so checking a signature never reads yours.
+        static GNUPG: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let gnupg = GNUPG.get_or_init(|| tempfile::tempdir().unwrap());
         telchar_core::sign_work::Git::with_env(vec![
             ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
             ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GNUPGHOME".into(), gnupg.path().into()),
         ])
     }
     #[cfg(not(test))]

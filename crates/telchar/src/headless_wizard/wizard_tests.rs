@@ -1245,7 +1245,7 @@ fn removing_a_repository_with_worktrees_offers_keep_remove_clean_or_cancel() {
     assert_eq!(w.screen, Screen::Review);
     let shown = text(&w, &b);
     assert!(
-        shown.contains("the clean worktree") && shown.contains("tidy"),
+        shown.contains("the clean worktree") && shown.contains("done") && !shown.contains("tidy"),
         "{shown}"
     );
     let Action::Save(p) = enter(&mut w, &b) else {

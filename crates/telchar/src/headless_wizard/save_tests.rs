@@ -569,7 +569,14 @@ async fn the_users_per_repo_config_is_copied_when_saved_and_a_file_left_out_goes
     let copy: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("app--app_jsonc.json")).unwrap()).unwrap();
     assert_eq!(copy["model"], "v/repo");
-    assert_eq!(copy["path"], w.repo.display().to_string());
+    assert_eq!(
+        copy["path"],
+        serde_json::json!([
+            w.repo.display().to_string(),
+            format!("{}/*", s.layout.repo_worktrees("app").display()),
+            format!("{}/*", s.layout.worktrees().display()),
+        ])
+    );
     assert!(copy.get("sandbox").is_none());
     assert!(
         s.notes
@@ -635,15 +642,24 @@ async fn the_clean_worktrees_of_a_removed_repository_go_and_their_branches_stay(
         git(&["worktree", "add", "-q", "-b", b, &wt.display().to_string()]);
     }
     std::fs::write(dirty.join("new.txt"), "work").unwrap();
-    // The clean one's tip carries a signature (one git can't check here:
-    // what counts is that it isn't unsigned), on the same tree.
+    // The clean one's tip carries a real signature, by a throwaway key
+    // nobody has (so git reads it as signed but can't check it: what
+    // counts is that it isn't unsigned), on the same tree.
+    const SIG: &str = "-----BEGIN PGP SIGNATURE-----
+ 
+ iJEEABYKADkWIQQYj5+YfAu3IRl/wwi2KrDoA0QN9AUCaxdJQRsUgAAAAAAEAA5t
+ YW51MiwyLjUrMS4xMiwwLDMACgkQtiqw6ANEDfQqLgD/f6YN5WaqQsoMIkPW4Jf/
+ AG5Rx+SeYC7Lx2KTD84di3ABANT0cHF//ubMXO3h50PxYqkvbP9BdW607g/GzUao
+ UqcE
+ =7dRv
+ -----END PGP SIGNATURE-----";
     let tree = git(&["rev-parse", "HEAD^{tree}"]);
     let head = git(&["rev-parse", "HEAD"]);
     let obj = w.home.join("signed-commit");
     std::fs::write(
         &obj,
         format!(
-            "tree {}\nparent {}\nauthor T <t@example.invalid> 1 +0000\ncommitter T <t@example.invalid> 1 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEz\n -----END PGP SIGNATURE-----\n\nsigned\n",
+            "tree {}\nparent {}\nauthor T <t@example.invalid> 1 +0000\ncommitter T <t@example.invalid> 1 +0000\ngpgsig {SIG}\n\nsigned\n",
             tree.trim(),
             head.trim()
         ),
