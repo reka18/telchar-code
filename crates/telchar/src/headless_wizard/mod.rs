@@ -107,6 +107,7 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
         runner: &runner,
         user_dirs: real.user_dirs.clone(),
         homes: real.user.homes.clone(),
+        requests: dash::bus_requests,
     };
     let mut d = dash::Dash::new(&sys);
     let mut term = ratatui::init();
@@ -581,6 +582,13 @@ impl Backend for Real {
 
     fn repo_config(&self, repo: &Path) -> Result<Vec<String>, String> {
         agents::per_repo_files(&self.config_dir, &self.home, repo)
+    }
+
+    fn claude_processes(&self, a: &Answers) -> Option<usize> {
+        if a.provider.as_deref() != Some(telchar_core::providers::claude_agent::ID) {
+            return None;
+        }
+        Some(self.agent_config(a)?.claude_agent.pool().max_processes)
     }
 
     fn secrets_ok(&self, server: &str) -> Result<(), String> {

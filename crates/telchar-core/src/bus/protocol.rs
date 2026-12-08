@@ -159,6 +159,16 @@ pub struct Member {
     /// `repo`. Sessions that aren't such agents list none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repositories: Vec<PeerRepo>,
+    /// A headless agent's requests running now (D110, stage 3).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub running: u32,
+    /// A headless agent's requests waiting for one of those to end.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub queued: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// One of a headless agent's repositories, as it lists them on the bus
@@ -193,6 +203,14 @@ pub struct Peer {
     /// A headless agent's repositories (D110), as its member lists them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repositories: Vec<PeerRepo>,
+    /// A headless agent's requests running now, as its member says (D110,
+    /// stage 3): a count without its limit, as Claude Code's agent view
+    /// shows.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub running: u32,
+    /// A headless agent's requests waiting their turn.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub queued: u32,
 }
 
 /// One message.
@@ -264,6 +282,11 @@ pub enum Request {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         busy: Option<bool>,
+        /// A headless agent's requests running and waiting (D110).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queued: Option<u32>,
     },
     Send {
         to: String,

@@ -384,6 +384,15 @@ fn users_lock() -> std::sync::MutexGuard<'static, Vec<(PathBuf, usize, Option<Wo
     USERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Held while this process makes, takes or tidies a worktree (D110 stage
+/// 3): two requests starting at once can't both pick the same new name,
+/// and one can't take a worktree another is removing.
+static WORKTREES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn worktrees_lock() -> std::sync::MutexGuard<'static, ()> {
+    WORKTREES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// How many of this process's requests work in worktree `dir`.
 pub fn users(dir: &Path) -> usize {
     users_lock()
@@ -472,6 +481,9 @@ pub fn open_worktree(
     body: &str,
 ) -> Result<Worktree, String> {
     let repo = &t.repo;
+    // One at a time in this process, from the name's choice to the
+    // worktree taken.
+    let _making = worktrees_lock();
     agents::private_folder(&layout.worktrees())?;
     let folder = layout.repo_worktrees(&repo.name);
     agents::private_folder(&folder)?;
@@ -655,6 +667,8 @@ pub fn finish_worktree(git: &Git, repo: &Repository, wt: Worktree) -> Result<boo
         in_use,
         ..
     } = wt;
+    // Nothing takes it while it's looked at and removed.
+    let _tidying = worktrees_lock();
     // This request is done there; kept while another one still works in
     // it, or it's locked (by another, by `sign`, or by hand).
     drop(in_use);
@@ -713,18 +727,20 @@ pub fn write_folders(repo: &Repository, wt: &Worktree) -> Result<Vec<PathBuf>, S
 }
 
 /// The session a request for repository `repo` (in worktree `task`)
-/// continues: the one that last worked in that worktree, else the
-/// repository's most recent; else, with `adopt` (the agent's default
-/// repository), the agent's session from before it had repositories,
-/// which is then this repository's. `None`: a new one. Requests run one at
-/// a time (stage 2), so every session is free. The `bool` says it was
-/// adopted.
+/// continues: of the sessions not in `busy` (those other requests run in
+/// now, as Claude Code's `--continue` takes a free one, D110 stage 3), the
+/// one that last worked in that worktree, else the repository's most
+/// recent; else, with `adopt` (the agent's default repository), the
+/// agent's session from before it had repositories, which is then this
+/// repository's. `None`: a new one, as when every one of them is busy. The
+/// `bool` says it was adopted.
 pub fn session_for(
     store: &crate::store::Store,
     agent: &str,
     repo: &str,
     task: &str,
     adopt: bool,
+    busy: &[String],
 ) -> anyhow::Result<Option<(String, bool)>> {
     let worktree = format!("{repo}/{task}");
     for with in [
@@ -735,12 +751,14 @@ pub fn session_for(
         ][..],
         &[(AGENT_META, agent), (REPO_META, repo)][..],
     ] {
-        if let Some(id) = store.latest_matching(with, &[])? {
+        if let Some(id) = store.latest_matching_except(with, &[], busy)? {
             return Ok(Some((id, false)));
         }
     }
     if adopt {
-        if let Some(id) = store.latest_matching(&[(AGENT_META, agent)], &[REPO_META])? {
+        if let Some(id) =
+            store.latest_matching_except(&[(AGENT_META, agent)], &[REPO_META], busy)?
+        {
             return Ok(Some((id, true)));
         }
     }

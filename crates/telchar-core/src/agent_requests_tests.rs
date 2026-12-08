@@ -784,25 +784,25 @@ fn session(store: &crate::store::Store, id: &str, updated: i64, meta: &[(&str, &
 fn a_request_continues_its_repositorys_session() {
     let store = crate::store::Store::memory().unwrap();
     assert_eq!(
-        session_for(&store, "worker", "repo-a", "t", true).unwrap(),
+        session_for(&store, "worker", "repo-a", "t", true, &[]).unwrap(),
         None
     );
     // A migrated agent's one session: its default repository's, once.
     session(&store, "ses_old", 1, &[(AGENT_META, "worker")]);
     assert_eq!(
-        session_for(&store, "worker", "repo-b", "t", false).unwrap(),
+        session_for(&store, "worker", "repo-b", "t", false, &[]).unwrap(),
         None,
         "only the default repository adopts it"
     );
     assert_eq!(
-        session_for(&store, "worker", "repo-a", "t", true).unwrap(),
+        session_for(&store, "worker", "repo-a", "t", true, &[]).unwrap(),
         Some(("ses_old".into(), true))
     );
     store
         .set_meta("ses_old", REPO_META, Some("repo-a"))
         .unwrap();
     assert_eq!(
-        session_for(&store, "worker", "repo-a", "t", true).unwrap(),
+        session_for(&store, "worker", "repo-a", "t", true, &[]).unwrap(),
         Some(("ses_old".into(), false))
     );
     // The repository's most recent.
@@ -829,11 +829,11 @@ fn a_request_continues_its_repositorys_session() {
         &[(AGENT_META, "someone"), (REPO_META, "repo-a")],
     );
     assert_eq!(
-        session_for(&store, "worker", "repo-a", "t", true).unwrap(),
+        session_for(&store, "worker", "repo-a", "t", true, &[]).unwrap(),
         Some(("ses_a2".into(), false))
     );
     assert_eq!(
-        session_for(&store, "worker", "repo-b", "t", true).unwrap(),
+        session_for(&store, "worker", "repo-b", "t", true, &[]).unwrap(),
         Some(("ses_b".into(), false))
     );
     // The one that last worked in the worktree a task names, first.
@@ -841,9 +841,129 @@ fn a_request_continues_its_repositorys_session() {
         .set_meta("ses_old", WORKTREE_META, Some("repo-a/fix"))
         .unwrap();
     assert_eq!(
-        session_for(&store, "worker", "repo-a", "fix", true).unwrap(),
+        session_for(&store, "worker", "repo-a", "fix", true, &[]).unwrap(),
         Some(("ses_old".into(), false))
     );
+}
+
+/// D110 stage 3: a session another request runs in isn't free, so a
+/// second request to the same repository continues the next most recent
+/// free one, or starts a new one when all are busy; the worktree's own
+/// session first, if it's free; and the agent's old session is adopted
+/// only when it's free.
+#[test]
+fn a_request_continues_a_free_session_only() {
+    let store = crate::store::Store::memory().unwrap();
+    let busy = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    session(&store, "ses_old", 1, &[(AGENT_META, "worker")]);
+    assert_eq!(
+        session_for(&store, "worker", "repo-a", "t", true, &busy(&["ses_old"])).unwrap(),
+        None,
+        "the old session in use (the agent's own turn) isn't adopted"
+    );
+    for (id, at) in [("ses_a1", 5), ("ses_a2", 7), ("ses_a3", 9)] {
+        session(
+            &store,
+            id,
+            at,
+            &[(AGENT_META, "worker"), (REPO_META, "repo-a")],
+        );
+    }
+    store
+        .set_meta("ses_a1", WORKTREE_META, Some("repo-a/fix"))
+        .unwrap();
+    let pick = |task: &str, b: &[&str]| {
+        session_for(&store, "worker", "repo-a", task, true, &busy(b))
+            .unwrap()
+            .map(|(id, _)| id)
+    };
+    // The most recent, then the next free one as each is taken.
+    assert_eq!(pick("t", &[]).as_deref(), Some("ses_a3"));
+    assert_eq!(pick("t", &["ses_a3"]).as_deref(), Some("ses_a2"));
+    assert_eq!(pick("t", &["ses_a3", "ses_a2"]).as_deref(), Some("ses_a1"));
+    // All busy: the old unassigned session is the default repository's
+    // fallback, then a new one.
+    assert_eq!(
+        pick("t", &["ses_a3", "ses_a2", "ses_a1"]).as_deref(),
+        Some("ses_old")
+    );
+    assert_eq!(pick("t", &["ses_a3", "ses_a2", "ses_a1", "ses_old"]), None);
+    // The worktree's own session first, if free; else the most recent free.
+    assert_eq!(pick("fix", &[]).as_deref(), Some("ses_a1"));
+    assert_eq!(pick("fix", &["ses_a1"]).as_deref(), Some("ses_a3"));
+    // Another repository's never, busy or not.
+    assert_eq!(
+        session_for(&store, "worker", "repo-b", "t", false, &busy(&[])).unwrap(),
+        None
+    );
+}
+
+/// D110 stage 3: requests starting at once in one repository with the
+/// same first words each get a worktree of their own (`-2`, `-3` …),
+/// never one name twice; a handful of threads, no more.
+#[test]
+fn requests_starting_at_once_get_worktrees_of_their_own() {
+    let w = std::sync::Arc::new(world());
+    let opened: Vec<Worktree> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..4)
+            .map(|_| {
+                let w = w.clone();
+                sc.spawn(move || w.open(Some("repo-a"), None, "fix the date test").unwrap())
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut tasks: Vec<&str> = opened.iter().map(|o| o.task.as_str()).collect();
+    tasks.sort();
+    assert_eq!(tasks.len(), 4);
+    tasks.dedup();
+    assert_eq!(tasks.len(), 4, "a name taken twice: {tasks:?}");
+    for o in &opened {
+        assert!(o.made && o.dir.is_dir(), "{o:?}");
+        assert_eq!(users(&o.dir), 1);
+    }
+    let t = w.resolve(Some("repo-a")).unwrap();
+    let g = crate::sign_work::Git::new();
+    for o in opened {
+        let dir = o.dir.clone();
+        assert!(finish_worktree(&g, &t.repo, o).unwrap());
+        assert!(!dir.exists());
+    }
+}
+
+/// D110 stage 3: two requests naming one task while one finishes: the
+/// worktree is never removed under the one still working there.
+#[test]
+fn a_shared_worktree_is_kept_while_any_request_works_there() {
+    let w = std::sync::Arc::new(world());
+    let t = w.resolve(Some("repo-a")).unwrap();
+    let g = crate::sign_work::Git::new();
+    for _ in 0..5 {
+        let first = w.open(Some("repo-a"), Some("both"), "x").unwrap();
+        let dir = first.dir.clone();
+        let (removed, second) = std::thread::scope(|sc| {
+            let w2 = w.clone();
+            let h = sc.spawn(move || w2.open(Some("repo-a"), Some("both"), "y"));
+            let removed = finish_worktree(&g, &t.repo, first).unwrap();
+            (removed, h.join().unwrap())
+        });
+        match second {
+            // Took it before the first finished: kept for it.
+            Ok(second) if !removed => {
+                assert!(dir.is_dir());
+                assert!(finish_worktree(&g, &t.repo, second).unwrap());
+            }
+            // The first removed it first: the second made it again.
+            Ok(second) => {
+                assert!(second.made || second.dir.is_dir());
+                assert!(second.dir.is_dir());
+                let _ = finish_worktree(&g, &t.repo, second).unwrap();
+            }
+            Err(e) => panic!("the second request was refused: {e}"),
+        }
+        assert!(!dir.exists());
+        assert_eq!(users(&dir), 0);
+    }
 }
 
 #[test]

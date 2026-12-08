@@ -16,7 +16,13 @@
 //!   request from anything else (another headless agent, a `telchar run`,
 //!   a session that doesn't say what it is) is refused with the reason,
 //!   and never starts a turn.
-//! - Requests queue and run one at a time, each answered.
+//! - Each request is answered. An agent with no repositories runs them one
+//!   at a time; one with repositories (D110, stage 3) runs up to its
+//!   limit at once (`parallel`, default 4), each in its own task,
+//!   worktree, session and asks, and the rest wait their turn in the order
+//!   they came, each sender told its place. Its peer entry shows how many
+//!   run and wait (`2 running`, `1 queued`), and it's busy once every place
+//!   is taken.
 //! - A `telchar headless` agent with repositories (D110) lists them on
 //!   its peer entry, and serves each request in a git worktree of the one
 //!   the request names in `repo` (its default when none), made by Telchar
@@ -37,9 +43,10 @@
 //!   request started, what would ask is refused.
 //! - A request its sender calls off (`cancel`) is dropped if it's still
 //!   waiting, or its turn stops where it is (nothing it did is undone, and
-//!   nothing is answered), withdrawing an open ask.
+//!   nothing is answered), withdrawing an open ask. Other requests go on.
 //! - It prints one line per message to stderr (the service's log), and
-//!   exits on SIGTERM or Ctrl-C, answering the request it was serving.
+//!   exits on SIGTERM or Ctrl-C, answering every request it was serving
+//!   (its worktree kept or removed as usual) and every one still waiting.
 
 use anyhow::Result;
 use std::path::PathBuf;
@@ -173,9 +180,11 @@ struct Opener {
 
 impl Opener {
     /// The session in `cwd` with `loaded`'s config, continuing `resume`
-    /// (or taking `id` when it's stored), titled `title`.
+    /// (or taking `id` when it's stored), titled `title`, asking with
+    /// `asks` (the agent's, or a request's own).
     fn open(
         &self,
+        asks: &Arc<bus::ask::Asks>,
         loaded: &config::Loaded,
         cwd: PathBuf,
         resume: Option<String>,
@@ -192,13 +201,13 @@ impl Opener {
                 title: Some(title),
                 parent: None,
                 id,
-                questioner: Some(self.asks.clone()),
+                questioner: Some(asks.clone()),
                 mcp: Some(self.mcp.clone()),
             },
             if self.auto {
                 Arc::new(Fixed(Reply::Once))
             } else {
-                self.asks.clone()
+                asks.clone()
             },
             Some(crate::cli::open_store()?),
         )?;
@@ -207,8 +216,7 @@ impl Opener {
         // A grant for the session that a secret's guard covers is kept
         // for no one (see `bus::ask`).
         let gate = s.gate_for_bus();
-        self.asks
-            .set_guarded(Box::new(move |a, r| gate.guarded(a, r)));
+        asks.set_guarded(Box::new(move |a, r| gate.guarded(a, r)));
         Ok(s)
     }
 
@@ -252,7 +260,7 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
         mcp: mcp.clone(),
     };
     let continuing = resume.is_some() || fixed.is_some();
-    let mut s = opener.open(&loaded, cwd.clone(), resume, fixed, opener.title())?;
+    let mut s = opener.open(&asks, &loaded, cwd.clone(), resume, fixed, opener.title())?;
     store.set_meta(&s.id, META, Some(&name))?;
     if repos.is_some() {
         store.set_meta(&s.id, agent_requests::BUS_META, Some(&name))?;
@@ -323,6 +331,7 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        log(format!("runs up to {} requests at once", r.answers.limit()));
         // Locks an earlier run of this agent left on its worktrees, as
         // Claude Code sweeps its exited sessions' (D110).
         let git = telchar_core::sign_work::Git::new();
@@ -336,44 +345,59 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
     // Cancels are taken as they come, whatever is running; the rest wait
     // their turn here.
     let cancels = asks.cancels();
-    let mut work_rx = local_rx.map(|rx| forward_cancels(rx, cancels.clone(), local.clone()));
-    let ctx = Ctx {
-        name: &name,
-        asks: &asks,
-        b: local.as_ref(),
-        repos: repos.as_ref(),
-        opener: &opener,
-        store: &store,
-    };
-    loop {
-        tokio::select! {
-            m = recv(&mut work_rx) => match m {
-                Some(m) => {
-                    if m.kind == BusKind::Request && cancels.is_cancelled(&m.id) {
-                        log(format!("dropped request {} from {}: its sender called it off", m.id, m.from_name));
-                        if let Some(b) = &local {
-                            let _ = b.ack(&m.id).await;
+    if let Some(r) = repos {
+        // Requests at once, up to the agent's limit (D110, stage 3).
+        let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
+        let work_rx =
+            local_rx.map(|rx| forward_cancels(rx, cancels.clone(), local.clone(), Some(cancel_tx)));
+        let sh = Arc::new(Shared {
+            name,
+            b: local,
+            repos: r,
+            opener,
+            store,
+            sessions: Arc::default(),
+        });
+        serve_parallel(sh, s, loaded, cwd, work_rx, cancel_rx, stop).await?;
+    } else {
+        // One at a time in its workspace, which keeps no two apart.
+        let mut work_rx =
+            local_rx.map(|rx| forward_cancels(rx, cancels.clone(), local.clone(), None));
+        let ctx = Ctx {
+            name: &name,
+            asks: &asks,
+            b: local.as_ref(),
+        };
+        loop {
+            tokio::select! {
+                m = recv(&mut work_rx) => match m {
+                    Some(m) => {
+                        if m.kind == BusKind::Request && cancels.is_cancelled(&m.id) {
+                            log(format!("dropped request {} from {}: its sender called it off", m.id, m.from_name));
+                            if let Some(b) = &local {
+                                let _ = b.ack(&m.id).await;
+                            }
+                            cancels.forget(&m.id);
+                            continue;
                         }
-                        cancels.forget(&m.id);
-                        continue;
-                    }
-                    match serve_bus(&mut s, &ctx, m, &mut stop).await {
-                        Served::Done => {}
-                        Served::Stopping => break,
-                        Served::CalledOff => {
-                            // The turn stopped part way: its work stays as
-                            // it is; the session is read again from the
-                            // store, as the UI does after an interrupt.
-                            let id = s.id.clone();
-                            drop(s);
-                            s = opener.open(&loaded, cwd.clone(), Some(id), None, opener.title())?;
-                            s.set_bus(local.clone());
+                        match serve_bus(&mut s, &ctx, m, &mut stop).await {
+                            Served::Done => {}
+                            Served::Stopping => break,
+                            Served::CalledOff => {
+                                // The turn stopped part way: its work stays as
+                                // it is; the session is read again from the
+                                // store, as the UI does after an interrupt.
+                                let id = s.id.clone();
+                                drop(s);
+                                s = opener.open(&asks, &loaded, cwd.clone(), Some(id), None, opener.title())?;
+                                s.set_bus(local.clone());
+                            }
                         }
                     }
-                }
-                None => work_rx = None,
-            },
-            _ = stop.wait() => break,
+                    None => work_rx = None,
+                },
+                _ = stop.wait() => break,
+            }
         }
     }
     log("stopped");
@@ -384,14 +408,318 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
     Ok(())
 }
 
-/// What serving a message needs besides the session.
+/// What serving a message one at a time needs besides the session.
 struct Ctx<'a> {
     name: &'a str,
     asks: &'a bus::ask::Asks,
     b: Option<&'a bus::Bus>,
-    repos: Option<&'a RepoAgent>,
-    opener: &'a Opener,
-    store: &'a telchar_core::store::Store,
+}
+
+/// What every request of an agent with repositories shares while several
+/// run at once (D110, stage 3).
+struct Shared {
+    name: String,
+    b: Option<bus::Bus>,
+    repos: RepoAgent,
+    opener: Opener,
+    store: telchar_core::store::Store,
+    /// The sessions requests (and the agent's own turns) run in now: a
+    /// request continues a session not among them.
+    sessions: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+/// A session taken by a running request, freed when this drops.
+struct Claimed {
+    sessions: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    id: String,
+}
+
+impl Claimed {
+    /// Take session `id`, unless something runs in it already.
+    fn take(
+        sessions: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        id: &str,
+    ) -> Option<Claimed> {
+        let mut in_use = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        in_use.insert(id.to_string()).then(|| Claimed {
+            sessions: sessions.clone(),
+            id: id.to_string(),
+        })
+    }
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+/// A request waiting for, or holding, a place.
+struct Job {
+    m: bus::Message,
+    target: agent_requests::Target,
+    /// It waited in the queue: its repository is checked again when it
+    /// starts.
+    waited: bool,
+}
+
+/// What a task of [`serve_parallel`] was doing.
+enum Running {
+    /// Serving this request.
+    Request(String),
+    /// A turn of the agent's own session, for a message that isn't a
+    /// request.
+    Own,
+}
+
+/// How a task of [`serve_parallel`] ended.
+enum Done {
+    Request(Served),
+    /// The agent's own session, given back.
+    Own(Box<Session>, Served),
+}
+
+/// What a request still waiting is answered when the agent stops: it
+/// never started.
+const QUEUED_SHUTTING_DOWN: &str =
+    "The agent was shut down before this request's turn came, so nothing was done for it. Send it again once it's back.";
+
+/// How long a stopping agent waits for its running requests to answer and
+/// tidy up.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Serve an agent with repositories: requests run at once, each in its own
+/// task, worktree and session, up to the agent's limit; the rest wait in
+/// the order they came, each told its place; a cancel takes a waiting one
+/// out of the line or stops a running one, and nothing else. Messages that
+/// aren't requests run in the agent's own session `s`, one at a time.
+/// When the agent stops, every waiting request is answered, and the
+/// running ones answer and tidy up their worktrees before it exits.
+async fn serve_parallel(
+    sh: Arc<Shared>,
+    s: Session,
+    loaded: config::Loaded,
+    cwd: PathBuf,
+    mut work_rx: Option<tokio::sync::mpsc::UnboundedReceiver<bus::Message>>,
+    mut cancel_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    mut stop: Shutdown,
+) -> Result<()> {
+    use crate::headless_queue::{queued_note, Arrived, Queue};
+    let cancels = sh.opener.asks.cancels();
+    let mut q: Queue<Job> = Queue::new(sh.repos.answers.limit() as usize);
+    let mut tasks: tokio::task::JoinSet<Done> = tokio::task::JoinSet::new();
+    let mut ids: std::collections::HashMap<tokio::task::Id, Running> = Default::default();
+    // Whether to take a request is the agent's session's rules, read
+    // while its own turns run too.
+    let receive_gate = s.gate_for_bus();
+    let own_id = s.id.clone();
+    let mut own: Option<Session> = Some(s);
+    let mut own_waiting: std::collections::VecDeque<bus::Message> = Default::default();
+    publish(&sh, &q).await;
+    loop {
+        // The agent's own turns, one at a time, when its session is free
+        // (a request may run in it: the default repository's, adopted).
+        if own.is_some() && !own_waiting.is_empty() {
+            if let Some(claim) = Claimed::take(&sh.sessions, &own_id) {
+                let m = own_waiting.pop_front().expect("not empty");
+                let mut s = own.take().expect("is some");
+                let (sh2, mut stop2) = (sh.clone(), stop.clone());
+                let h = tasks.spawn(async move {
+                    let _claim = claim;
+                    log(format!(
+                        "local {} {} from {}",
+                        m.kind.as_str(),
+                        m.id,
+                        m.from_name
+                    ));
+                    let ended =
+                        run_turn(&mut s, &sh2.opener.asks, sh2.b.as_ref(), &m, &mut stop2).await;
+                    Done::Own(
+                        Box::new(s),
+                        match ended {
+                            Ended::Stopping => Served::Stopping,
+                            _ => Served::Done,
+                        },
+                    )
+                });
+                ids.insert(h.id(), Running::Own);
+            }
+        }
+        tokio::select! {
+            m = recv(&mut work_rx) => match m {
+                None => work_rx = None,
+                Some(m) => match m.kind {
+                    BusKind::Request => {
+                        if cancels.is_cancelled(&m.id) {
+                            log(format!("dropped request {} from {}: its sender called it off", m.id, m.from_name));
+                            if let Some(b) = &sh.b {
+                                let _ = b.ack(&m.id).await;
+                            }
+                            cancels.forget(&m.id);
+                            continue;
+                        }
+                        if q.is_running(&m.id) || q.is_waiting(&m.id) {
+                            continue;
+                        }
+                        let target = match screen(&sh.name, &receive_gate, Some(&sh.repos), &m) {
+                            Ok(Some(t)) => t,
+                            Ok(None) => continue,
+                            Err(text) => {
+                                answer_with(sh.b.as_ref(), &m, &text).await;
+                                continue;
+                            }
+                        };
+                        let (id, from) = (m.id.clone(), m.from_name.clone());
+                        let hop = m.hop;
+                        let job = Job { m, target, waited: false };
+                        match q.arrive(&id, job) {
+                            Arrived::Start(job) => spawn_request(&mut tasks, &mut ids, &sh, job, &stop),
+                            Arrived::Queued { place } => {
+                                log(format!(
+                                    "queued request {id} from {from}: {} running, {} in line",
+                                    q.running(),
+                                    place
+                                ));
+                                if let Some(b) = &sh.b {
+                                    let note = queued_note(&sh.name, q.running(), place);
+                                    let _ = b.send("", BusKind::Progress, &note, Some(&id), hop).await;
+                                }
+                            }
+                        }
+                        publish(&sh, &q).await;
+                    }
+                    BusKind::Ask | BusKind::Answer | BusKind::Progress | BusKind::Cancel => {
+                        quick(sh.b.as_ref(), &m).await;
+                    }
+                    BusKind::Response => own_waiting.push_back(m),
+                },
+            },
+            Some(id) = cancel_rx.recv() => {
+                if let Some(job) = q.cancel(&id) {
+                    log(format!(
+                        "dropped queued request {id} from {}: its sender called it off",
+                        job.m.from_name
+                    ));
+                    if let Some(b) = &sh.b {
+                        let _ = b.ack(&id).await;
+                    }
+                    cancels.forget(&id);
+                    publish(&sh, &q).await;
+                }
+            },
+            Some(done) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                let (tid, done) = match done {
+                    Ok((tid, d)) => (tid, Some(d)),
+                    Err(e) => {
+                        log(format!("a request's task failed: {e}"));
+                        (e.id(), None)
+                    }
+                };
+                let mut stopping = false;
+                match (ids.remove(&tid), done) {
+                    (Some(Running::Request(id)), done) => {
+                        stopping = matches!(done, Some(Done::Request(Served::Stopping)));
+                        for (_, mut job) in q.finish(&id) {
+                            // It waited: checked again as it starts.
+                            job.waited = true;
+                            spawn_request(&mut tasks, &mut ids, &sh, job, &stop);
+                        }
+                        publish(&sh, &q).await;
+                    }
+                    (Some(Running::Own), Some(Done::Own(s, served))) => {
+                        stopping = matches!(served, Served::Stopping);
+                        own = Some(*s);
+                    }
+                    (Some(Running::Own), _) => {
+                        // Its task failed: the session is read again.
+                        match sh.opener.open(
+                            &sh.opener.asks,
+                            &loaded,
+                            cwd.clone(),
+                            Some(own_id.clone()),
+                            None,
+                            sh.opener.title(),
+                        ) {
+                            Ok(mut s) => {
+                                s.set_bus(sh.b.clone());
+                                own = Some(s);
+                            }
+                            Err(e) => log(format!("couldn't open the agent's session again: {e:#}")),
+                        }
+                    }
+                    (None, _) => {}
+                }
+                if stopping {
+                    break;
+                }
+            },
+            _ = stop.wait() => break,
+        }
+    }
+
+    // Stopping. Requests still waiting are answered: none of them started.
+    for (id, job) in q.drain() {
+        log(format!(
+            "answered queued request {id} from {}: the agent is stopping",
+            job.m.from_name
+        ));
+        answer_with(sh.b.as_ref(), &job.m, QUEUED_SHUTTING_DOWN).await;
+        cancels.forget(&id);
+    }
+    // The running ones see the stop themselves: each answers its sender
+    // and tidies its worktree.
+    if !tasks.is_empty() {
+        log(format!(
+            "stopping {} running request{}",
+            tasks.len(),
+            if tasks.len() == 1 { "" } else { "s" }
+        ));
+    }
+    let deadline = tokio::time::sleep(STOP_WAIT);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            r = tasks.join_next() => if r.is_none() { break },
+            _ = &mut deadline => {
+                log(format!("{} request(s) didn't stop in time", tasks.len()));
+                tasks.abort_all();
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Start `job`'s request in a task of its own.
+fn spawn_request(
+    tasks: &mut tokio::task::JoinSet<Done>,
+    ids: &mut std::collections::HashMap<tokio::task::Id, Running>,
+    sh: &Arc<Shared>,
+    job: Job,
+    stop: &Shutdown,
+) {
+    let id = job.m.id.clone();
+    let (sh2, stop2) = (sh.clone(), stop.clone());
+    let h = tasks.spawn(async move { Done::Request(serve_in_repo(sh2, job, stop2).await) });
+    ids.insert(h.id(), Running::Request(id));
+}
+
+/// Tell the bus how many requests run and wait: a count without the limit
+/// on the agent's peer entry, and busy once every place is taken.
+async fn publish(sh: &Shared, q: &crate::headless_queue::Queue<Job>) {
+    if let Some(b) = &sh.b {
+        let _ = b
+            .update(client::Change {
+                running: Some(q.running() as u32),
+                queued: Some(q.queued() as u32),
+                busy: Some(q.full()),
+                ..Default::default()
+            })
+            .await;
+    }
 }
 
 /// The running session called `name` on the local bus, if a broker runs
@@ -411,6 +739,8 @@ async fn holder_of(name: &str) -> Option<telchar_core::bus::protocol::Peer> {
             accepts: false,
             kind: None,
             repositories: Vec::new(),
+            running: 0,
+            queued: 0,
         },
         client::Options {
             start: false,
@@ -456,11 +786,13 @@ fn name_taken(
 
 /// Pass on the bus's messages but cancels, which mark their requests
 /// called off as they come (acknowledged), so a turn serving one stops
-/// and one still waiting is dropped.
+/// and one still waiting is dropped; with `called_off`, each cancelled
+/// request's id goes there too, so a queue can take it out of the line.
 fn forward_cancels(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<bus::Message>,
     cancels: Arc<bus::ask::Cancels>,
     b: Option<bus::Bus>,
+    called_off: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> tokio::sync::mpsc::UnboundedReceiver<bus::Message> {
     let (tx, out) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -469,6 +801,9 @@ fn forward_cancels(
                 if let Some(r) = &m.reply_to {
                     log(format!("{} called off request {r}", m.from_name));
                     cancels.cancel(r);
+                    if let Some(c) = &called_off {
+                        let _ = c.send(r.clone());
+                    }
                 }
                 if let Some(b) = &b {
                     let _ = b.ack(&m.id).await;
@@ -513,90 +848,110 @@ async fn answer_with(b: Option<&bus::Bus>, m: &bus::Message, text: &str) {
     }
 }
 
-/// Run a local bus message's turn.
-async fn serve_bus(s: &mut Session, ctx: &Ctx<'_>, m: bus::Message, stop: &mut Shutdown) -> Served {
-    let (name, b) = (ctx.name, ctx.b);
+/// Deal with a message that needs no turn: an ask (nobody here can answer
+/// it), an answer to an ask no longer waited on, a progress note. False
+/// for anything else.
+async fn quick(b: Option<&bus::Bus>, m: &bus::Message) -> bool {
     match m.kind {
         // An ask from a session this agent sent a request: nobody here
         // can answer it.
         BusKind::Ask => {
             if let Some(b) = b {
-                bus::ask::decline(b, &m, "a headless agent has nobody to ask").await;
+                bus::ask::decline(b, m, "a headless agent has nobody to ask").await;
             }
-            return Served::Done;
+            true
         }
         // An answer to an ask it stopped waiting for.
         BusKind::Answer => {
             if let Some(b) = b {
                 let _ = b.ack(&m.id).await;
             }
-            return Served::Done;
+            true
         }
-        _ => {}
+        BusKind::Progress => {
+            log(format!(
+                "progress from {}: {}",
+                m.from_name,
+                m.body.lines().next().unwrap_or("")
+            ));
+            true
+        }
+        // Cancels are taken before they get here.
+        BusKind::Cancel => true,
+        BusKind::Request | BusKind::Response => false,
     }
-    if m.kind == BusKind::Progress {
-        log(format!(
-            "progress from {}: {}",
-            m.from_name,
-            m.body.lines().next().unwrap_or("")
-        ));
-        return Served::Done;
-    }
+}
+
+/// The checks a request passes before it runs or waits: it's from a
+/// foreground session (D101), its repository is one of the agent's
+/// (D110: `Some` target; an agent with no repositories takes none), and
+/// the agent's rules take it from its sender (`bus_receive`). `Err` with
+/// the refusal to answer.
+fn screen(
+    name: &str,
+    gate: &telchar_core::permission::Gate,
+    repos: Option<&RepoAgent>,
+    m: &bus::Message,
+) -> std::result::Result<Option<agent_requests::Target>, String> {
     // Only the user's foreground sessions on this machine (D101).
-    if m.kind == BusKind::Request && !serves(m.from_kind) {
+    if !serves(m.from_kind) {
         log(format!(
             "refused a request from {} ({})",
             m.from_name,
             m.from_kind.map_or("unknown", SessionKind::as_str)
         ));
-        answer_with(b, &m, &refusal(name, &m.from_name, m.from_kind)).await;
+        return Err(refusal(name, &m.from_name, m.from_kind));
+    }
+    // Which repository, before anything else runs (D110).
+    let target = match repos {
+        Some(r) => match repo_target(r, m) {
+            Ok(t) => Some(t),
+            Err(text) => {
+                log(format!(
+                    "refused request {} from {}: {text}",
+                    m.id, m.from_name
+                ));
+                return Err(text);
+            }
+        },
+        None if m.repo.is_some() || m.task.is_some() => {
+            log(format!(
+                "refused request {} from {}: it named a repository",
+                m.id, m.from_name
+            ));
+            return Err(format!(
+                "Refused: {name} works in its own workspace and takes no repository or task."
+            ));
+        }
+        None => None,
+    };
+    let req = Request {
+        action: "bus_receive".into(),
+        resources: vec![m.from_name.clone()],
+        save: vec![m.from_name.clone()],
+        title: format!("Take a request from {}", m.from_name),
+        access: None,
+    };
+    gate.set_origin(Some(m.from_name.clone()));
+    let allowed = tokio::task::block_in_place(|| gate.assert(&req));
+    gate.set_origin(None);
+    if let Err(e) = allowed {
+        log(format!("refused a local request from {}: {e}", m.from_name));
+        return Err("Refused by the receiving session.".into());
+    }
+    Ok(target)
+}
+
+/// Run a local bus message's turn, for an agent with no repositories.
+async fn serve_bus(s: &mut Session, ctx: &Ctx<'_>, m: bus::Message, stop: &mut Shutdown) -> Served {
+    let b = ctx.b;
+    if quick(b, &m).await {
         return Served::Done;
     }
     if m.kind == BusKind::Request {
-        // Which repository, before anything else runs (D110).
-        let target = match ctx.repos {
-            Some(r) => match repo_target(r, &m) {
-                Ok(t) => Some(t),
-                Err(text) => {
-                    log(format!(
-                        "refused request {} from {}: {text}",
-                        m.id, m.from_name
-                    ));
-                    answer_with(b, &m, &text).await;
-                    return Served::Done;
-                }
-            },
-            None if m.repo.is_some() || m.task.is_some() => {
-                let text = format!(
-                    "Refused: {name} works in its own workspace and takes no repository or task."
-                );
-                log(format!(
-                    "refused request {} from {}: it named a repository",
-                    m.id, m.from_name
-                ));
-                answer_with(b, &m, &text).await;
-                return Served::Done;
-            }
-            None => None,
-        };
-        let gate = s.gate_for_bus();
-        let req = Request {
-            action: "bus_receive".into(),
-            resources: vec![m.from_name.clone()],
-            save: vec![m.from_name.clone()],
-            title: format!("Take a request from {}", m.from_name),
-            access: None,
-        };
-        gate.set_origin(Some(m.from_name.clone()));
-        let allowed = tokio::task::block_in_place(|| gate.assert(&req));
-        gate.set_origin(None);
-        if let Err(e) = allowed {
-            log(format!("refused a local request from {}: {e}", m.from_name));
-            answer_with(b, &m, "Refused by the receiving session.").await;
+        if let Err(text) = screen(ctx.name, &s.gate_for_bus(), None, &m) {
+            answer_with(b, &m, &text).await;
             return Served::Done;
-        }
-        if let (Some(r), Some(t)) = (ctx.repos, target) {
-            return serve_in_repo(ctx, r, t, m, stop).await;
         }
     }
     log(format!(
@@ -605,7 +960,7 @@ async fn serve_bus(s: &mut Session, ctx: &Ctx<'_>, m: bus::Message, stop: &mut S
         m.id,
         m.from_name
     ));
-    match run_turn(s, ctx, &m, stop).await {
+    match run_turn(s, ctx.asks, b, &m, stop).await {
         Ended::Done(()) => Served::Done,
         Ended::CalledOff => Served::CalledOff,
         Ended::Stopping => Served::Stopping,
@@ -624,18 +979,32 @@ fn repo_target(r: &RepoAgent, m: &bus::Message) -> Result<agent_requests::Target
     Ok(t)
 }
 
-/// Serve request `m` in a worktree of `t`'s repository (D110): made before
-/// the turn, the sender told where, the turn run in that repository's
-/// session with only the worktree and the repository's `.git` to write,
-/// and the worktree removed afterwards when it's clean.
-async fn serve_in_repo(
-    ctx: &Ctx<'_>,
-    r: &RepoAgent,
-    t: agent_requests::Target,
-    m: bus::Message,
-    stop: &mut Shutdown,
-) -> Served {
-    let (name, b) = (ctx.name, ctx.b);
+/// Serve `job`'s request in a worktree of its repository (D110): made
+/// before the turn, the sender told where, the turn run in a session of
+/// that repository no other request runs in now, with asks of its own
+/// that go to its own sender, and only the worktree and the repository's
+/// `.git` to write; the worktree removed afterwards when it's clean.
+async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served {
+    let Job { m, target, waited } = job;
+    let (name, b, r) = (sh.name.as_str(), sh.b.as_ref(), &sh.repos);
+    // One that waited is checked again: its repository may have changed
+    // meanwhile.
+    let t = if waited {
+        match repo_target(r, &m) {
+            Ok(t) => t,
+            Err(text) => {
+                log(format!(
+                    "refused request {} from {}: {text}",
+                    m.id, m.from_name
+                ));
+                answer_with(b, &m, &text).await;
+                sh.opener.asks.cancels().forget(&m.id);
+                return Served::Done;
+            }
+        }
+    } else {
+        target
+    };
     let layout = match telchar_core::agents::Layout::new(&r.root, name) {
         Ok(l) => l,
         Err(e) => {
@@ -660,7 +1029,7 @@ async fn serve_in_repo(
     // Whatever happens now, a clean worktree is removed at the end.
     let finish = |wt: agent_requests::Worktree| {
         let (dir, branch) = (wt.dir.clone(), wt.branch.clone());
-        match agent_requests::finish_worktree(&git, &t.repo, wt) {
+        match tokio::task::block_in_place(|| agent_requests::finish_worktree(&git, &t.repo, wt)) {
             Ok(true) => log(format!(
                 "removed the clean worktree {} and its branch {branch}",
                 dir.display()
@@ -692,35 +1061,51 @@ async fn serve_in_repo(
             .send("", BusKind::Progress, &note, Some(&m.id), m.hop)
             .await;
     }
-    // The repository's session: its own config (the agent's, with the
-    // repository's per-repo copies, which match the worktree), and the
-    // request's write folders, checked again at each command.
-    let opened = (|| -> Result<Session> {
+    // Its own asks: what would ask goes to this request's sender, whatever
+    // else runs.
+    let asks = sh.opener.asks.child();
+    // The repository's session no other request runs in now: its own
+    // config (the agent's, with the repository's per-repo copies, which
+    // match the worktree), and the request's write folders, checked again
+    // at each command.
+    let opened = (|| -> Result<(Session, Claimed)> {
         let mut loaded = config::load(&wt.start)?;
         loaded.config.sandbox.checked = write;
         let default = r.answers.default_repository.as_deref() == Some(t.repo.name.as_str());
-        let found = agent_requests::session_for(ctx.store, name, &t.repo.name, &wt.task, default)?;
+        // Chosen and taken at once, so two requests starting together
+        // never pick the same one.
+        let mut in_use = sh.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let busy: Vec<String> = in_use.iter().cloned().collect();
+        let found =
+            agent_requests::session_for(&sh.store, name, &t.repo.name, &wt.task, default, &busy)?;
         if let Some((id, true)) = &found {
             log(format!("session {id} is now {}'s", t.repo.name));
         }
-        let s = ctx.opener.open(
+        let s = sh.opener.open(
+            &asks,
             &loaded,
             wt.start.clone(),
             found.map(|(id, _)| id),
             None,
-            format!("{} · {}", ctx.opener.title(), t.repo.name),
+            format!("{} · {}", sh.opener.title(), t.repo.name),
         )?;
-        ctx.store.set_meta(&s.id, META, Some(name))?;
-        ctx.store
+        in_use.insert(s.id.clone());
+        drop(in_use);
+        let claim = Claimed {
+            sessions: sh.sessions.clone(),
+            id: s.id.clone(),
+        };
+        sh.store.set_meta(&s.id, META, Some(name))?;
+        sh.store
             .set_meta(&s.id, agent_requests::REPO_META, Some(&t.repo.name))?;
-        ctx.store.set_meta(
+        sh.store.set_meta(
             &s.id,
             agent_requests::WORKTREE_META,
             Some(&format!("{}/{}", t.repo.name, wt.task)),
         )?;
-        Ok(s)
+        Ok((s, claim))
     })();
-    let mut s = match opened {
+    let (mut s, claim) = match opened {
         Ok(s) => s,
         Err(e) => {
             log(format!("{} failed: {e:#}", m.id));
@@ -734,10 +1119,12 @@ async fn serve_in_repo(
             return Served::Done;
         }
     };
+    log(format!("request {} runs in session {}", m.id, s.id));
     s.set_bus(b.cloned());
     s.set_bus_place(Some(agent_requests::place_line(&t, &wt)));
-    let ended = run_turn(&mut s, ctx, &m, stop).await;
+    let ended = run_turn(&mut s, &asks, b, &m, &mut stop).await;
     drop(s);
+    drop(claim);
     finish(wt);
     match ended {
         Ended::Done(()) | Ended::CalledOff => Served::Done,
@@ -746,14 +1133,15 @@ async fn serve_in_repo(
 }
 
 /// Run request (or other message) `m`'s turn in `s`, answering it, until
-/// it ends, its sender calls it off, or the agent stops.
+/// it ends, its sender calls it off, or the agent stops. `asks` are the
+/// ones `s` asks with: they go to `m`'s sender while it runs.
 async fn run_turn(
     s: &mut Session,
-    ctx: &Ctx<'_>,
+    asks: &bus::ask::Asks,
+    b: Option<&bus::Bus>,
     m: &bus::Message,
     stop: &mut Shutdown,
 ) -> Ended<()> {
-    let (asks, b) = (ctx.asks, ctx.b);
     let mut sink = Quiet;
     asks.begin(m);
     let cancels = asks.cancels();
@@ -811,6 +1199,8 @@ enum Ended<T> {
 }
 
 /// SIGTERM (a service manager stopping it) or Ctrl-C, watched by a task.
+/// Clones watch the same signal.
+#[derive(Clone)]
 struct Shutdown {
     rx: tokio::sync::watch::Receiver<bool>,
 }

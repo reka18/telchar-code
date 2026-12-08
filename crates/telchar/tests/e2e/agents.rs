@@ -408,3 +408,342 @@ async fn an_agent_with_repositories_works_in_a_worktree_of_the_one_named() {
         out.both()
     );
 }
+
+/// The next message on request `id` (a progress note or its answer).
+async fn next_on(b: &bus::Bus, id: &str) -> bus::Message {
+    let start = Instant::now();
+    loop {
+        if let Some(m) = b.wait(Duration::from_secs(2), Some(id)).await {
+            if matches!(m.kind, bus::Kind::Response | bus::Kind::Progress) {
+                return m;
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "nothing on {id}");
+    }
+}
+
+/// `b`'s request to the agent: its id.
+async fn sent(b: &bus::Bus, body: &str, repo: Option<&str>, task: Option<&str>) -> String {
+    let s = b.send_request("worker", body, 0, repo, task).await.unwrap();
+    s[0]["id"].as_str().unwrap().to_string()
+}
+
+/// Wait until the agent's peer entry says `running` and `queued`.
+async fn counts(b: &bus::Bus, running: u32, queued: u32) -> telchar::core::bus::protocol::Peer {
+    let start = Instant::now();
+    loop {
+        let peers = b.peers().await.unwrap_or_default();
+        if let Some(p) = peers.into_iter().find(|p| p.name == "worker") {
+            if (p.running, p.queued) == (running, queued) {
+                return p;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "worker shows {} running, {} queued; wanted {running}, {queued}",
+                p.running,
+                p.queued
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The session each request ran in, from the agent's log.
+fn sessions_of(log: &str) -> std::collections::HashMap<String, String> {
+    log.lines()
+        .filter_map(|l| {
+            let rest = l.split("request ").nth(1)?;
+            let (id, s) = rest.split_once(" runs in session ")?;
+            Some((id.to_string(), s.trim().to_string()))
+        })
+        .collect()
+}
+
+/// D110 stage 3, through the real `__agent` binary with a scripted model:
+/// an agent with a limit of 2 runs two requests at once (held open by a
+/// command that waits for a file), and the next ones wait their turn in
+/// order, each sender told its place; the peer entry counts them without
+/// the limit; a cancel takes a waiting request out of the line, and one
+/// for a running request stops only that one; two requests to one
+/// repository run in different sessions, and two naming one `task` share
+/// its worktree; each answer reaches its own sender; and stopping the
+/// agent answers both the running requests and the waiting one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_runs_requests_at_once_up_to_its_limit() {
+    let e = Env::new();
+    let alpha = repo_in(&e, "code/alpha");
+    let beta = repo_in(&e, "code/beta");
+    let gamma = repo_in(&e, "code/gamma");
+    let (release_a, release_b) = (e.root.join("release-a"), e.root.join("release-b"));
+    let wait_for = |f: &std::path::Path| {
+        Reply::call(
+            "shell",
+            json!({
+                "command": format!("until [ -e '{}' ]; do sleep 0.1; done; echo held", f.display()),
+                "description": "wait"
+            }),
+        )
+    };
+    let m = Model::start(
+        Script::new()
+            .titled("Worker")
+            .always(
+                "hold",
+                M::prompt("HOLD-").and(M::step(0)),
+                wait_for(&release_a),
+            )
+            .always(
+                "one",
+                M::prompt("HOLD-1").and(M::step(1)),
+                Reply::text("Done one."),
+            )
+            .always(
+                "two",
+                M::prompt("HOLD-2").and(M::step(1)),
+                Reply::text("Done two."),
+            )
+            .always(
+                "wait",
+                M::prompt("WAIT-").and(M::step(0)),
+                wait_for(&release_b),
+            )
+            .always(
+                "waited",
+                M::prompt("WAIT-").and(M::step(1)),
+                Reply::text("Waited."),
+            )
+            .always("quick", M::prompt("QUICK-"), Reply::text("Quick done.")),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let root = e.data.join("telchar/agents");
+    let text = std::fs::read_to_string(e.config_dir.join("telchar.json")).unwrap();
+    let user = UserSetup::from_config_text(&text, &e.config_dir, vec![e.home.clone()]);
+    let mut a = Answers::new("worker");
+    a.provider = Some("fake".into());
+    a.model = Some("m".into());
+    a.path = Some(std::env::var("PATH").unwrap_or_default());
+    a.asks = agents::Asks::Auto;
+    a.add_repository(agents::Repository::named_from(alpha.clone()));
+    a.add_repository(agents::Repository::named_from(beta.clone()));
+    a.add_repository(agents::Repository::named_from(gamma.clone()));
+    a.parallel = Some(2);
+    let layout = agents::save(&root, &a, Mode::New, &user).unwrap();
+    let child = e.command(&["__agent", "worker"]).spawn().unwrap();
+    let pid = child.id().unwrap() as i32;
+    // Whatever happens, nothing is left waiting for the files.
+    struct Release(Vec<std::path::PathBuf>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            for f in &self.0 {
+                let _ = std::fs::write(f, "");
+            }
+        }
+    }
+    let _release = Release(vec![release_a.clone(), release_b.clone()]);
+
+    let one = member(&e, "ses_one", Some(SessionKind::Interactive)).await;
+    let two = member(&e, "ses_two", Some(SessionKind::Interactive)).await;
+    let start = Instant::now();
+    while !one
+        .peers()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p.name == "worker")
+    {
+        assert!(start.elapsed() < T, "the agent never joined the bus");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let idle = counts(&one, 0, 0).await;
+    assert!(!idle.busy);
+
+    // Two at once, in one repository and one task: they share its
+    // worktree, in sessions of their own.
+    let r1 = sent(&one, "Please HOLD-1", Some("alpha"), Some("shared")).await;
+    let n1 = next_on(&one, &r1).await;
+    let r2 = sent(&two, "Please HOLD-2", Some("alpha"), Some("shared")).await;
+    let n2 = next_on(&two, &r2).await;
+    assert_eq!(n1.kind, bus::Kind::Progress);
+    assert!(n1.body.contains("in a new worktree "), "{}", n1.body);
+    assert!(
+        n1.body.contains("alpha/shared on worker/shared"),
+        "{}",
+        n1.body
+    );
+    assert!(
+        n2.body.contains("carrying on in the worktree ") && n2.body.contains("alpha/shared"),
+        "{}",
+        n2.body
+    );
+    let full = counts(&one, 2, 0).await;
+    assert!(full.busy, "busy once every place is taken");
+    // `telchar bus peers` shows the count, never N/LIMIT.
+    let out = e.run(&["bus", "peers"]).await;
+    let line = out
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("worker"))
+        .unwrap_or("");
+    assert!(line.contains("· 2 running"), "{}", out.both());
+    assert!(!line.contains("2/2"), "{line}");
+
+    // Over the limit: queued in order, each told its place.
+    let r3 = sent(&one, "Then QUICK-3", Some("beta"), None).await;
+    let q3 = next_on(&one, &r3).await;
+    assert_eq!(q3.kind, bus::Kind::Progress);
+    assert!(
+        q3.body.starts_with("Queued: worker is running 2 requests"),
+        "{}",
+        q3.body
+    );
+    assert!(q3.body.contains("next in line"), "{}", q3.body);
+    let r4 = sent(&two, "Then QUICK-4", None, None).await;
+    let q4 = next_on(&two, &r4).await;
+    assert!(q4.body.contains("2nd in line"), "{}", q4.body);
+    counts(&one, 2, 2).await;
+    // A cancel takes the waiting one out of the line: never run.
+    two.cancel(&r4).await.unwrap();
+    counts(&one, 2, 1).await;
+    // One whose repository changes while it waits is checked again as it
+    // starts, and refused then.
+    let rg = sent(&two, "Then QUICK-G", Some("gamma"), None).await;
+    assert!(next_on(&two, &rg).await.body.contains("2nd in line"));
+    counts(&one, 2, 2).await;
+    std::fs::rename(&gamma, e.home.join("code/gamma-moved")).unwrap();
+
+    // Released: each answer reaches its own sender, and the one that
+    // waited runs.
+    std::fs::write(&release_a, "").unwrap();
+    let a1 = next_on(&one, &r1).await;
+    assert_eq!(
+        (a1.kind, a1.body.as_str()),
+        (bus::Kind::Response, "Done one.")
+    );
+    let a2 = next_on(&two, &r2).await;
+    assert_eq!(
+        (a2.kind, a2.body.as_str()),
+        (bus::Kind::Response, "Done two.")
+    );
+    let n3 = next_on(&one, &r3).await;
+    assert!(n3.body.starts_with("Working in beta"), "{}", n3.body);
+    let a3 = next_on(&one, &r3).await;
+    assert_eq!(a3.body, "Quick done.");
+    let ag = next_on(&two, &rg).await;
+    assert_eq!(ag.kind, bus::Kind::Response);
+    assert!(
+        ag.body.starts_with("Refused: ") && ag.body.contains("gamma"),
+        "{}",
+        ag.body
+    );
+    counts(&one, 0, 0).await;
+    assert!(
+        m.seen()
+            .iter()
+            .all(|s| !crate::model::prompt(&s.body).contains("QUICK-G")),
+        "a request refused as it starts never runs"
+    );
+    assert!(
+        m.seen()
+            .iter()
+            .all(|s| !crate::model::prompt(&s.body).contains("QUICK-4")),
+        "a request cancelled while waiting never runs"
+    );
+    // Nothing from the other sender's requests reached either.
+    assert!(two
+        .wait(Duration::from_millis(300), Some(&r1))
+        .await
+        .is_none());
+    assert!(one
+        .wait(Duration::from_millis(300), Some(&r2))
+        .await
+        .is_none());
+
+    // Two at once in one repository with no task: worktrees of their own.
+    let r5 = sent(&one, "Please WAIT-5", Some("alpha"), None).await;
+    let n5 = next_on(&one, &r5).await;
+    let r6 = sent(&two, "Please WAIT-6", Some("alpha"), None).await;
+    let n6 = next_on(&two, &r6).await;
+    assert!(n5.body.contains("in a new worktree"), "{}", n5.body);
+    assert!(n6.body.contains("in a new worktree"), "{}", n6.body);
+    assert_ne!(n5.body, n6.body, "different worktrees");
+    counts(&one, 2, 0).await;
+    let r7 = sent(&one, "Then QUICK-7", None, None).await;
+    assert!(next_on(&one, &r7).await.body.starts_with("Queued:"));
+    // A cancel of a running request stops only it: the one waiting takes
+    // its place, and the other goes on.
+    one.cancel(&r5).await.unwrap();
+    let n7 = next_on(&one, &r7).await;
+    assert!(n7.body.starts_with("Working in alpha"), "{}", n7.body);
+    assert_eq!(next_on(&one, &r7).await.body, "Quick done.");
+    counts(&one, 1, 0).await;
+
+    // Stopping with two running and one waiting: all three are answered.
+    let r8 = sent(&two, "Please WAIT-8", Some("beta"), None).await;
+    next_on(&two, &r8).await;
+    counts(&one, 2, 0).await;
+    let r9 = sent(&one, "Then QUICK-9", None, None).await;
+    assert!(next_on(&one, &r9).await.body.starts_with("Queued:"));
+    counts(&one, 2, 1).await;
+    unsafe { kill(pid, 15) };
+    let a6 = next_on(&two, &r6).await;
+    assert_eq!(a6.kind, bus::Kind::Response);
+    assert!(
+        a6.body.contains("shut down before it finished"),
+        "{}",
+        a6.body
+    );
+    let a8 = next_on(&two, &r8).await;
+    assert!(
+        a8.body.contains("shut down before it finished"),
+        "{}",
+        a8.body
+    );
+    let a9 = next_on(&one, &r9).await;
+    assert_eq!(a9.kind, bus::Kind::Response);
+    assert!(
+        a9.body.contains("before this request's turn came"),
+        "{}",
+        a9.body
+    );
+    let out = crate::harness::finish(child).await;
+    let log = out.stderr.clone();
+    assert!(
+        log.contains("runs up to 2 requests at once"),
+        "{}",
+        out.both()
+    );
+    assert!(
+        log.contains(&format!("dropped queued request {r4}")),
+        "{}",
+        out.both()
+    );
+    assert!(
+        log.contains(&format!("stopped request {r5}")),
+        "{}",
+        out.both()
+    );
+    assert!(
+        log.contains(&format!("answered queued request {r9}")),
+        "{}",
+        out.both()
+    );
+    assert!(
+        log.contains("stopping 2 running requests"),
+        "{}",
+        out.both()
+    );
+    // r5 was called off: never answered.
+    assert!(one
+        .wait(Duration::from_millis(300), Some(&r5))
+        .await
+        .is_none());
+    // Two at once in one repository ran in different sessions; QUICK-7,
+    // after r5 was called off, continued a free one.
+    let ses = sessions_of(&log);
+    assert_ne!(ses[&r1], ses[&r2], "{ses:?}");
+    assert_ne!(ses[&r5], ses[&r6], "{ses:?}");
+    assert!(!ses.contains_key(&r4) && !ses.contains_key(&r9), "{ses:?}");
+    // The shared worktree had no work: removed after the last one ended.
+    assert!(!layout.worktrees().join("alpha/shared").exists());
+}

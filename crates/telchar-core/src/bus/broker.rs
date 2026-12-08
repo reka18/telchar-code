@@ -659,8 +659,23 @@ fn handle(state: &Shared, id: u64, rid: u64, req: Request) -> Reply {
             agent,
             model,
             busy,
+            running,
+            queued,
         } => update(
-            &mut st, id, &member, session, name, title, project, agent, model, busy,
+            &mut st,
+            id,
+            &member,
+            Change {
+                session,
+                name,
+                title,
+                project,
+                agent,
+                model,
+                busy,
+                running,
+                queued,
+            },
         ),
         Request::Send {
             to,
@@ -706,17 +721,16 @@ fn peers(st: &State) -> Vec<Peer> {
             joined: c.joined,
             kind: c.member.kind,
             repositories: c.member.repositories.clone(),
+            running: c.member.running,
+            queued: c.member.queued,
         })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn update(
-    st: &mut State,
-    id: u64,
-    member: &Member,
+/// What an `update` changes.
+struct Change {
     session: Option<String>,
     name: Option<String>,
     title: Option<String>,
@@ -724,7 +738,22 @@ fn update(
     agent: Option<String>,
     model: Option<String>,
     busy: Option<bool>,
-) -> Result<Value, String> {
+    running: Option<u32>,
+    queued: Option<u32>,
+}
+
+fn update(st: &mut State, id: u64, member: &Member, change: Change) -> Result<Value, String> {
+    let Change {
+        session,
+        name,
+        title,
+        project,
+        agent,
+        model,
+        busy,
+        running,
+        queued,
+    } = change;
     if member.role != Role::Session {
         return Err("only a session can change".into());
     }
@@ -791,6 +820,12 @@ fn update(
         }
         if let Some(b) = busy {
             c.member.busy = b;
+        }
+        if let Some(n) = running {
+            c.member.running = n;
+        }
+        if let Some(n) = queued {
+            c.member.queued = n;
         }
         if let Some(n) = new_name {
             c.name = n;

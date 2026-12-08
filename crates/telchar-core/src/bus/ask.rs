@@ -226,8 +226,9 @@ pub struct Asks {
     /// What an ask gets in a turn no request started.
     nobody: String,
     cancels: Arc<Cancels>,
-    /// Approvals "for this session", by the session that gave them.
-    grants: Mutex<HashMap<String, Vec<crate::permission::Rule>>>,
+    /// Approvals "for this session", by the session that gave them: one
+    /// set for the agent, shared by every request's asks ([`Asks::child`]).
+    grants: Arc<Mutex<HashMap<String, Vec<crate::permission::Rule>>>>,
     guarded: Mutex<Option<Guarded>>,
 }
 
@@ -244,9 +245,38 @@ impl Asks {
             handle: tokio::runtime::Handle::current(),
             nobody: nobody.to_string(),
             cancels: Arc::default(),
-            grants: Mutex::default(),
+            grants: Arc::default(),
             guarded: Mutex::new(None),
         })
+    }
+
+    /// Asks for one request running beside others (D110, stage 3): the
+    /// same bus, shutdown, wait and called-off requests, and the same
+    /// grants by sender, but a turn of its own, so each request's asks go
+    /// to its own sender, and its own session's guard. Make it after
+    /// [`Asks::set_bus`] and [`Asks::set_stop`].
+    pub fn child(&self) -> Arc<Asks> {
+        Arc::new(Asks {
+            bus: Mutex::new(self.bus.lock().unwrap().clone()),
+            turn: Mutex::new(None),
+            timeout: self.timeout,
+            stop: Mutex::new(self.stop.lock().unwrap().clone()),
+            handle: self.handle.clone(),
+            nobody: self.nobody.clone(),
+            cancels: self.cancels.clone(),
+            grants: self.grants.clone(),
+            guarded: Mutex::new(None),
+        })
+    }
+
+    /// The request whose sender this one's asks go to, if a turn serves
+    /// one.
+    pub fn serving(&self) -> Option<String> {
+        self.turn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|t| t.request.clone())
     }
 
     /// The requests called off: a `cancel` the agent gets goes here, and

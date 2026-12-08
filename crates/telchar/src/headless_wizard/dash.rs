@@ -1,7 +1,9 @@
 //! The `telchar headless` dashboard (D101): the agents on this machine,
 //! each with whether it runs, its model, where it works (its default
 //! repository and how many more, D110, with a warning for one that's gone
-//! or no longer passes the checks) and how it signs. Enter changes one
+//! or no longer passes the checks), how it signs, and how many of its
+//! requests run and wait (`2 running · 1 queued`, from its peer entry on
+//! the local bus). Enter changes one
 //! (the wizard, with its answers), `r` changes its repositories (the
 //! wizard's repositories screen, then the review), `n` makes one, `s`
 //! starts or stops one, `l` shows its log, `u` removes one (its service;
@@ -37,6 +39,9 @@ pub struct AgentRow {
     pub warnings: Vec<String>,
     /// "unsigned, you sign", or its key's fingerprint.
     pub signing: String,
+    /// Its requests running and waiting now, as its peer entry on the
+    /// local bus says (D110): a count without its limit.
+    pub requests: (u32, u32),
     /// Why its answers couldn't be read.
     pub error: Option<String>,
 }
@@ -61,6 +66,71 @@ pub struct Agents<'a> {
     pub user_dirs: UserDirs,
     /// The home folders a repository may not be (or be above).
     pub homes: Vec<PathBuf>,
+    /// The running agents' requests (running, queued) by name: from the
+    /// local bus ([`bus_requests`]), or a test's.
+    pub requests: fn() -> std::collections::HashMap<String, (u32, u32)>,
+}
+
+/// The headless agents' requests running and waiting, by name, from their
+/// peer entries on the local bus (D110): looked at as an observer, never
+/// starting a broker; nothing when none runs.
+pub fn bus_requests() -> std::collections::HashMap<String, (u32, u32)> {
+    use telchar_core::bus::{self, client, protocol};
+    let look = async {
+        let b = bus::Bus::join(
+            protocol::Member {
+                role: protocol::Role::Observer,
+                session: client::transient_id("observer"),
+                name: None,
+                title: None,
+                project: String::new(),
+                agent: String::new(),
+                model: String::new(),
+                pid: std::process::id(),
+                busy: false,
+                accepts: false,
+                kind: None,
+                repositories: Vec::new(),
+                running: 0,
+                queued: 0,
+            },
+            client::Options {
+                start: false,
+                reconnect: false,
+                ..Default::default()
+            },
+        );
+        if !matches!(
+            b.ready(std::time::Duration::from_secs(1)).await,
+            bus::Joined::On(_)
+        ) {
+            return Default::default();
+        }
+        b.peers()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.kind == Some(bus::SessionKind::Headless))
+            .map(|p| (p.name, (p.running, p.queued)))
+            .collect()
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) => tokio::task::block_in_place(|| h.block_on(look)),
+        Err(_) => Default::default(),
+    }
+}
+
+/// An agent's requests as its row shows them: `2 running · 1 queued`, or
+/// nothing when none run or wait.
+pub fn requests_shown((running, queued): (u32, u32)) -> String {
+    let mut parts = Vec::new();
+    if running > 0 {
+        parts.push(format!("{running} running"));
+    }
+    if queued > 0 {
+        parts.push(format!("{queued} queued"));
+    }
+    parts.join(" · ")
 }
 
 /// Where agent `a` works, as its row shows it: its default repository and
@@ -80,7 +150,7 @@ pub const LOG_LINES: usize = 2000;
 
 impl Sys for Agents<'_> {
     fn rows(&self) -> Vec<AgentRow> {
-        agents::list(&self.root)
+        let mut rows: Vec<AgentRow> = agents::list(&self.root)
             .into_iter()
             .map(|name| {
                 let st = agent_service::status(&self.places, &name, self.runner);
@@ -92,6 +162,7 @@ impl Sys for Agents<'_> {
                     folder: String::new(),
                     warnings: Vec::new(),
                     signing: String::new(),
+                    requests: (0, 0),
                     error: None,
                 };
                 match agents::load(&self.root, &name) {
@@ -112,7 +183,16 @@ impl Sys for Agents<'_> {
                 }
                 row
             })
-            .collect()
+            .collect();
+        // How many requests run and wait: asked of the bus only when an
+        // agent runs.
+        if rows.iter().any(|r| r.running) {
+            let loads = (self.requests)();
+            for r in rows.iter_mut().filter(|r| r.running) {
+                r.requests = loads.get(&r.name).copied().unwrap_or_default();
+            }
+        }
+        rows
     }
 
     fn start(&mut self, name: &str) -> Result<(), String> {
@@ -426,6 +506,10 @@ impl Dash {
                     r.name, r.model, r.folder, r.signing
                 ),
             };
+            let requests = requests_shown(r.requests);
+            if !requests.is_empty() {
+                s.push_str(&format!("  {requests}"));
+            }
             if !r.warnings.is_empty() {
                 s.push_str(&format!("  ! {}", r.warnings.join("; ")));
             }

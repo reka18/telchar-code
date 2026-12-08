@@ -120,6 +120,24 @@ pub trait Backend {
     /// The user's per-repo config files that match repository `repo`, by
     /// file name.
     fn repo_config(&self, repo: &Path) -> Result<Vec<String>, String>;
+    /// How many `claude` processes the agent with answers `a` may run at
+    /// once (`claude_agent.max_processes`), when it's on Claude Code's
+    /// route: each running request holds one (D110). `None` otherwise.
+    fn claude_processes(&self, _a: &Answers) -> Option<usize> {
+        None
+    }
+}
+
+/// The review's warning when an agent on Claude Code's route runs more
+/// requests at once than it may run `claude` processes: the rest wait for
+/// one (D110).
+pub fn processes_warning(limit: u32, processes: Option<usize>) -> Option<String> {
+    let n = processes?;
+    (limit as usize > n).then(|| {
+        format!(
+            "  ! On Claude Code's route each running request holds a claude process, and \"claude_agent\": {{\"max_processes\"}} allows {n}: past that, requests wait for one."
+        )
+    })
 }
 
 /// What the keys on the repositories screen go to.
@@ -1890,6 +1908,9 @@ impl Wizard {
                 ));
             }
             out.push(format!("Requests at once {}", a.limit()));
+            if let Some(w) = processes_warning(a.limit(), b.claude_processes(a)) {
+                out.push(w);
+            }
             if !self.repo_files.is_empty() {
                 out.push("Per-repo config (yours, copied for it; it can only tighten):".into());
                 for (i, (repo, file, on)) in self.repo_files.iter().enumerate() {

@@ -72,7 +72,7 @@ A session on the bus has five tools:
 
 | Tool | What it does |
 |---|---|
-| `bus_peers` | Lists the other sessions: name, project folder, agent, model, busy or idle, and a headless agent's [repositories](#naming-a-repository). |
+| `bus_peers` | Lists the other sessions: name, project folder, agent, model, busy or idle, and a headless agent's [repositories](#naming-a-repository) and how many of its requests run and wait. |
 | `bus_send` | Sends a request, a progress note or a response. `to` is a name, or `*` for every other session in the same project folder (requests only). A response or progress note needs `reply_to`, the request's id. A request to a headless agent can name one of its repositories (`repo`) and a worktree (`task`): [below](#naming-a-repository). |
 | `bus_inbox` | Lists messages to this session that haven't been handled. |
 | `bus_wait` | Waits up to ten minutes (default five) for a response or progress note, optionally to one request. A headless agent's [asks](#a-headless-agents-asks) never come here. A timeout only means nothing came yet: the request goes on. |
@@ -135,6 +135,24 @@ sent no `repo` or `task`, and refuses a request carrying them.
 
 These are fields of the bus's protocol version 1: a broker or session
 from before them ignores them.
+
+**Requests at once.** An agent with repositories runs several requests
+at once, up to its limit (default 4), and the rest wait in the order they
+came ([Requests at once](headless-agents.md#requests-at-once)). A request
+that waits gets a progress note first saying it's queued and where in
+line. Its peer entry shows how many run and wait, without the limit, as
+Claude Code's agent view counts its sessions:
+
+```
+- sk-work — …/agents/sk-work/worktrees · build · bifrost/model · 2 running
+  repositories: app (default) ~/code/app, lib ~/code/lib
+```
+
+It says `busy` (`· busy · 4 running · 1 queued`) once every place is
+taken, and `idle` when nothing runs. `telchar bus peers --json` gives
+`running` and `queued`, left out when they're 0. A cancel of a waiting
+request takes it out of the line; of a running one, stops only that
+request.
 
 ## A headless agent's asks
 

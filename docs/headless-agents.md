@@ -39,8 +39,10 @@ sees and manages only this machine's agents.
 Each agent's row shows its name, whether it's running (`running`,
 `stopped`, or `no service`), its model (`provider/model#effort`), where
 it works (its default repository and how many more, such as `app +2`, or
-`workspace`), and how it signs: "unsigned, you sign", or its key's
-fingerprint. A listed repository whose folder is gone, or that no longer
+`workspace`), how it signs: "unsigned, you sign", or its key's
+fingerprint, and, while it runs, how many of its requests run and wait
+(`2 running · 1 queued`, a count without its limit, from its entry on the
+local bus). A listed repository whose folder is gone, or that no longer
 passes the [checks](#its-repositories), is shown on the row as a warning
 (`! lib missing`); the agent keeps running. The keys:
 
@@ -94,9 +96,11 @@ agent, each screen shows its answers; its name can't change.
    - **`*`** makes it the default, used when a request names none. The
      first one added is the default; removing the default makes the first
      one left the default.
-   - **`p`** sets how many requests run at once, 1 to 16 (default 4).
-     It's saved now and takes effect with the third stage of
-     [D110](decisions/d110.md); until then requests run one at a time.
+   - **`p`** sets how many requests run at once, 1 to 16 (default 4),
+     across all its repositories ([Requests at once](#requests-at-once)).
+     On the `claude-agent` provider each running request holds a `claude`
+     process, and the review warns when the limit is above
+     `claude_agent.max_processes` (4 unless set).
    - With no repositories, it works in its own `workspace`, one request
      at a time.
 4. **Provider, sign-in, model and effort:**
@@ -363,10 +367,12 @@ any turn:
    with Claude Code's own tools (`"claude_tools": "claude"`), whose
    commands Claude Code runs under its own rules
    ([D96](../DECISIONLOG.md#d96)).
-   It runs in the repository's own session: the most recent one of that
-   repository's, or a new one. (An agent saved with one repository keeps
-   its session, which becomes that repository's.) Your per-repo config
-   for the repository applies.
+   It runs in a session of that repository no other request runs in now:
+   the one that last worked in its worktree, else the repository's most
+   recent free one, else a new one, as Claude Code's `--continue` takes
+   the folder's most recent session and each parallel session is its own.
+   (An agent saved with one repository keeps its session, which becomes
+   that repository's.) Your per-repo config for the repository applies.
 5. **Afterwards,** a worktree left clean, with no commits on its branch,
    is removed with its branch; one with work stays for you to review and
    [sign](headless.md#signing-an-agents-work-telchar-headless-sign).
@@ -384,8 +390,35 @@ worktree instead of signing it and locks each worktree while it
 re-signs it; the wizard keeps a locked worktree when it removes a
 repository's.
 
-Requests still run one at a time; how many at once (`parallel`) comes
-with D110's third stage.
+### Requests at once
+
+An agent with repositories runs several requests at once, up to its
+limit (`parallel`, default 4, at most 16), as Claude Code runs background
+sessions in parallel ([D110](decisions/d110.md)):
+
+- **Each running request has its own** worktree, session, write folders
+  and asks: what would ask goes to that request's sender, and its answer
+  goes back to it alone. A permission its sender allows "for this
+  session" covers that sender's later requests, never another sender's.
+  Requests for one repository run in different sessions; two naming the
+  same `task` share its worktree, which stays until the last one ends.
+- **Over the limit, a request waits its turn,** in the order requests
+  came; it's never refused. Its sender gets a progress note that it's
+  queued and where in line ("next in line", "3rd in line"); the note
+  that says where it works comes when it starts. Its repository is
+  checked when it comes, and again when it starts.
+- **A cancel** of a waiting request takes it out of the line; of a
+  running one, stops only that request.
+- **The agent's entry on the local bus** shows how many run and wait
+  (`2 running`, `1 queued`), without the limit, as Claude Code's agent
+  view counts its sessions, and says `busy` once every place is taken.
+- **Stopping the agent** (`s` on the dashboard, its service stopped, a
+  reboot) answers every request: a running one that it was shut down
+  part way, its worktree kept or removed as usual, and a waiting one
+  that its turn never came. Neither is left unanswered.
+
+An agent with no repositories runs one request at a time in its
+`workspace`, which keeps no two apart.
 
 ### Per-repo config
 

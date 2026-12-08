@@ -809,6 +809,18 @@ impl Store {
         with: &[(&str, &str)],
         without: &[&str],
     ) -> Result<Option<String>> {
+        self.latest_matching_except(with, without, &[])
+    }
+
+    /// [`Store::latest_matching`], passing over the sessions in `except`
+    /// (a headless agent's sessions in use by its running requests, D110
+    /// stage 3).
+    pub fn latest_matching_except(
+        &self,
+        with: &[(&str, &str)],
+        without: &[&str],
+        except: &[String],
+    ) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
         if !has_table(&conn, "session_meta")? {
             return Ok(None);
@@ -830,6 +842,10 @@ impl Store {
                 " AND NOT EXISTS (SELECT 1 FROM session_meta m WHERE m.session_id = s.id AND m.key = ?{})",
                 args.len()
             ));
+        }
+        for id in except {
+            args.push(id);
+            sql.push_str(&format!(" AND s.id <> ?{}", args.len()));
         }
         sql.push_str(" ORDER BY s.updated DESC LIMIT 1");
         Ok(conn
