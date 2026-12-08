@@ -1359,16 +1359,3 @@ fn a_listed_repository_that_no_longer_passes_stops_the_screen() {
     enter(&mut w, &b);
     assert_eq!(w.screen, Screen::Review, "{}", w.note);
 }
-
-/// D110 stage 3: on Claude Code's route each running request holds a
-/// `claude` process, so the review warns when more requests run at once
-/// than processes may; not otherwise.
-#[test]
-fn the_review_warns_when_requests_outnumber_claude_processes() {
-    let w = processes_warning(6, Some(4)).unwrap();
-    assert!(w.contains("allows 4"), "{w}");
-    assert!(w.contains("max_processes"), "{w}");
-    assert_eq!(processes_warning(4, Some(4)), None);
-    assert_eq!(processes_warning(2, Some(4)), None);
-    assert_eq!(processes_warning(16, None), None, "not Claude Code's route");
-}

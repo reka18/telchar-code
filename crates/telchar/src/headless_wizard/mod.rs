@@ -584,13 +584,6 @@ impl Backend for Real {
         agents::per_repo_files(&self.config_dir, &self.home, repo)
     }
 
-    fn claude_processes(&self, a: &Answers) -> Option<usize> {
-        if a.provider.as_deref() != Some(telchar_core::providers::claude_agent::ID) {
-            return None;
-        }
-        Some(self.agent_config(a)?.claude_agent.pool().max_processes)
-    }
-
     fn secrets_ok(&self, server: &str) -> Result<(), String> {
         secrets_ok(
             &self.user,

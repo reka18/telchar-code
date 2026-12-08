@@ -20,9 +20,9 @@
 //!   at a time; one with repositories (D110, stage 3) runs up to its
 //!   limit at once (`parallel`, default 4), each in its own task,
 //!   worktree, session and asks, and the rest wait their turn in the order
-//!   they came, each sender told its place. Its peer entry shows how many
-//!   run and wait (`2 running`, `1 queued`), and it's busy once every place
-//!   is taken.
+//!   they came, each sender told its place. Its peer entry says `working`
+//!   while anything runs (`idle` otherwise), with how many run and wait
+//!   (`2 running`, `1 queued`), as Claude Code's agent view does.
 //! - A `telchar headless` agent with repositories (D110) lists them on
 //!   its peer entry, and serves each request in a git worktree of the one
 //!   the request names in `repo` (its default when none), made by Telchar
@@ -46,7 +46,8 @@
 //!   nothing is answered), withdrawing an open ask. Other requests go on.
 //! - It prints one line per message to stderr (the service's log), and
 //!   exits on SIGTERM or Ctrl-C, answering every request it was serving
-//!   (its worktree kept or removed as usual) and every one still waiting.
+//!   (its worktree kept or removed as usual) within a minute; one still
+//!   waiting stays in the bus's mailbox and runs when it's back.
 
 use anyhow::Result;
 use std::path::PathBuf;
@@ -380,7 +381,16 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
                             cancels.forget(&m.id);
                             continue;
                         }
-                        match serve_bus(&mut s, &ctx, m, &mut stop).await {
+                        // One at a time: working while it runs.
+                        let request = m.kind == BusKind::Request;
+                        if request {
+                            tell_counts(local.as_ref(), 1, 0).await;
+                        }
+                        let served = serve_bus(&mut s, &ctx, m, &mut stop).await;
+                        if request {
+                            tell_counts(local.as_ref(), 0, 0).await;
+                        }
+                        match served {
                             Served::Done => {}
                             Served::Stopping => break,
                             Served::CalledOff => {
@@ -448,6 +458,32 @@ impl Claimed {
     }
 }
 
+impl Claimed {
+    /// Pick a session with `pick`, told the ones in use, and take it, all
+    /// under one lock: `Err` when what it picked is in use after all, so
+    /// two never share one.
+    fn choose<T>(
+        sessions: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        pick: impl FnOnce(&[String]) -> Result<T>,
+        id_of: impl Fn(&T) -> String,
+    ) -> Result<(T, Claimed)> {
+        let mut in_use = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let busy: Vec<String> = in_use.iter().cloned().collect();
+        let got = pick(&busy)?;
+        let id = id_of(&got);
+        if !in_use.insert(id.clone()) {
+            return Err(anyhow::anyhow!("session {id} is in use by another request"));
+        }
+        Ok((
+            got,
+            Claimed {
+                sessions: sessions.clone(),
+                id,
+            },
+        ))
+    }
+}
+
 impl Drop for Claimed {
     fn drop(&mut self) {
         self.sessions
@@ -468,8 +504,8 @@ struct Job {
 
 /// What a task of [`serve_parallel`] was doing.
 enum Running {
-    /// Serving this request.
-    Request(String),
+    /// Serving this request (kept to answer it if its task fails).
+    Request(Box<bus::Message>),
     /// A turn of the agent's own session, for a message that isn't a
     /// request.
     Own,
@@ -482,22 +518,25 @@ enum Done {
     Own(Box<Session>, Served),
 }
 
-/// What a request still waiting is answered when the agent stops: it
-/// never started.
-const QUEUED_SHUTTING_DOWN: &str =
-    "The agent was shut down before this request's turn came, so nothing was done for it. Send it again once it's back.";
+/// What a request is answered when its task fails before it answers.
+const TASK_FAILED: &str =
+    "The agent failed while serving this request, so it wasn't finished. Send it again.";
 
 /// How long a stopping agent waits for its running requests to answer and
-/// tidy up.
-const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// tidy up, as Claude Code's supervisor gives its sessions about a minute
+/// (https://code.claude.com/docs/en/agent-view). The service files give
+/// longer before a hard kill
+/// ([`telchar_core::agent_service::STOP_TIMEOUT_SECS`]).
+pub(crate) const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Serve an agent with repositories: requests run at once, each in its own
 /// task, worktree and session, up to the agent's limit; the rest wait in
 /// the order they came, each told its place; a cancel takes a waiting one
 /// out of the line or stops a running one, and nothing else. Messages that
 /// aren't requests run in the agent's own session `s`, one at a time.
-/// When the agent stops, every waiting request is answered, and the
-/// running ones answer and tidy up their worktrees before it exits.
+/// When the agent stops, nothing more starts: waiting requests stay in the
+/// bus's mailbox for when it's back, and the running ones answer and tidy
+/// up their worktrees before it exits.
 async fn serve_parallel(
     sh: Arc<Shared>,
     s: Session,
@@ -514,7 +553,9 @@ async fn serve_parallel(
     let mut ids: std::collections::HashMap<tokio::task::Id, Running> = Default::default();
     // Whether to take a request is the agent's session's rules, read
     // while its own turns run too.
-    let receive_gate = s.gate_for_bus();
+    // Its own origin, so screening a request never resets the origin of
+    // an own turn running meanwhile.
+    let receive_gate = s.gate_for_bus().with_own_origin();
     let own_id = s.id.clone();
     let mut own: Option<Session> = Some(s);
     let mut own_waiting: std::collections::VecDeque<bus::Message> = Default::default();
@@ -568,7 +609,7 @@ async fn serve_parallel(
                             Ok(Some(t)) => t,
                             Ok(None) => continue,
                             Err(text) => {
-                                answer_with(sh.b.as_ref(), &m, &text).await;
+                                refuse(sh.b.as_ref(), &cancels, &m, &text).await;
                                 continue;
                             }
                         };
@@ -620,12 +661,23 @@ async fn serve_parallel(
                 };
                 let mut stopping = false;
                 match (ids.remove(&tid), done) {
-                    (Some(Running::Request(id)), done) => {
-                        stopping = matches!(done, Some(Done::Request(Served::Stopping)));
-                        for (_, mut job) in q.finish(&id) {
-                            // It waited: checked again as it starts.
-                            job.waited = true;
-                            spawn_request(&mut tasks, &mut ids, &sh, job, &stop);
+                    (Some(Running::Request(m)), done) => {
+                        if done.is_none() {
+                            // It panicked or was aborted before answering.
+                            refuse(sh.b.as_ref(), &cancels, &m, TASK_FAILED).await;
+                        }
+                        stopping = matches!(done, Some(Done::Request(Served::Stopping)))
+                            || stop.stopping();
+                        if stopping {
+                            // Stopping: its place goes to nobody, and those
+                            // waiting are answered below, none started.
+                            q.release(&m.id);
+                        } else {
+                            for (_, mut job) in q.finish(&m.id) {
+                                // It waited: checked again as it starts.
+                                job.waited = true;
+                                spawn_request(&mut tasks, &mut ids, &sh, job, &stop);
+                            }
                         }
                         publish(&sh, &q).await;
                     }
@@ -660,22 +712,27 @@ async fn serve_parallel(
         }
     }
 
-    // Stopping. Requests still waiting are answered: none of them started.
+    // Stopping. Requests still waiting never started: they're left in the
+    // bus's mailbox, not answered nor marked handled, so they're delivered
+    // and run when the agent is back, as Claude Code keeps undelivered
+    // messages for a session until its process starts again
+    // (https://code.claude.com/docs/en/agent-view).
     for (id, job) in q.drain() {
         log(format!(
-            "answered queued request {id} from {}: the agent is stopping",
+            "left queued request {id} from {} for when the agent is back",
             job.m.from_name
         ));
-        answer_with(sh.b.as_ref(), &job.m, QUEUED_SHUTTING_DOWN).await;
-        cancels.forget(&id);
     }
     // The running ones see the stop themselves: each answers its sender
     // and tidies its worktree.
-    if !tasks.is_empty() {
+    let requests = ids
+        .values()
+        .filter(|r| matches!(r, Running::Request(_)))
+        .count();
+    if requests > 0 {
         log(format!(
-            "stopping {} running request{}",
-            tasks.len(),
-            if tasks.len() == 1 { "" } else { "s" }
+            "stopping {requests} running request{}",
+            if requests == 1 { "" } else { "s" }
         ));
     }
     let deadline = tokio::time::sleep(STOP_WAIT);
@@ -701,21 +758,29 @@ fn spawn_request(
     job: Job,
     stop: &Shutdown,
 ) {
-    let id = job.m.id.clone();
+    let m = Box::new(job.m.clone());
     let (sh2, stop2) = (sh.clone(), stop.clone());
     let h = tasks.spawn(async move { Done::Request(serve_in_repo(sh2, job, stop2).await) });
-    ids.insert(h.id(), Running::Request(id));
+    ids.insert(h.id(), Running::Request(m));
 }
 
 /// Tell the bus how many requests run and wait: a count without the limit
-/// on the agent's peer entry, and busy once every place is taken.
+/// on the agent's peer entry.
 async fn publish(sh: &Shared, q: &crate::headless_queue::Queue<Job>) {
-    if let Some(b) = &sh.b {
+    tell_counts(sh.b.as_ref(), q.running() as u32, q.queued() as u32).await;
+}
+
+/// Put `running` and `queued` on the agent's peer entry, and say it's
+/// working while anything runs (idle otherwise), as Claude Code's agent
+/// view shows a session's state, with no label for the limit
+/// (https://code.claude.com/docs/en/agent-view).
+async fn tell_counts(b: Option<&bus::Bus>, running: u32, queued: u32) {
+    if let Some(b) = b {
         let _ = b
             .update(client::Change {
-                running: Some(q.running() as u32),
-                queued: Some(q.queued() as u32),
-                busy: Some(q.full()),
+                running: Some(running),
+                queued: Some(queued),
+                busy: Some(running > 0),
                 ..Default::default()
             })
             .await;
@@ -848,6 +913,20 @@ async fn answer_with(b: Option<&bus::Bus>, m: &bus::Message, text: &str) {
     }
 }
 
+/// Refuse request `m` with `text`, unless its sender called it off
+/// already: then nothing is answered (the cancel answered it), and it's
+/// only marked handled and forgotten.
+async fn refuse(b: Option<&bus::Bus>, cancels: &bus::ask::Cancels, m: &bus::Message, text: &str) {
+    if cancels.is_cancelled(&m.id) {
+        if let Some(b) = b {
+            let _ = b.ack(&m.id).await;
+        }
+    } else {
+        answer_with(b, m, text).await;
+    }
+    cancels.forget(&m.id);
+}
+
 /// Deal with a message that needs no turn: an ask (nobody here can answer
 /// it), an answer to an ask no longer waited on, a progress note. False
 /// for anything else.
@@ -950,7 +1029,7 @@ async fn serve_bus(s: &mut Session, ctx: &Ctx<'_>, m: bus::Message, stop: &mut S
     }
     if m.kind == BusKind::Request {
         if let Err(text) = screen(ctx.name, &s.gate_for_bus(), None, &m) {
-            answer_with(b, &m, &text).await;
+            refuse(b, &ctx.asks.cancels(), &m, &text).await;
             return Served::Done;
         }
     }
@@ -987,6 +1066,16 @@ fn repo_target(r: &RepoAgent, m: &bus::Message) -> Result<agent_requests::Target
 async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served {
     let Job { m, target, waited } = job;
     let (name, b, r) = (sh.name.as_str(), sh.b.as_ref(), &sh.repos);
+    let cancels = sh.opener.asks.cancels();
+    // The agent is stopping: it never starts (no worktree, no note), and
+    // stays in the mailbox for when the agent is back.
+    if stop.stopping() {
+        log(format!(
+            "left queued request {} from {} for when the agent is back",
+            m.id, m.from_name
+        ));
+        return Served::Stopping;
+    }
     // One that waited is checked again: its repository may have changed
     // meanwhile.
     let t = if waited {
@@ -997,8 +1086,7 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
                     "refused request {} from {}: {text}",
                     m.id, m.from_name
                 ));
-                answer_with(b, &m, &text).await;
-                sh.opener.asks.cancels().forget(&m.id);
+                refuse(b, &cancels, &m, &text).await;
                 return Served::Done;
             }
         }
@@ -1008,7 +1096,7 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
     let layout = match telchar_core::agents::Layout::new(&r.root, name) {
         Ok(l) => l,
         Err(e) => {
-            answer_with(b, &m, &agent_requests::refusal(&r.answers, &e)).await;
+            refuse(b, &cancels, &m, &agent_requests::refusal(&r.answers, &e)).await;
             return Served::Done;
         }
     };
@@ -1022,7 +1110,7 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
                 "refused request {} from {}: {why}",
                 m.id, m.from_name
             ));
-            answer_with(b, &m, &agent_requests::refusal(&r.answers, &why)).await;
+            refuse(b, &cancels, &m, &agent_requests::refusal(&r.answers, &why)).await;
             return Served::Done;
         }
     };
@@ -1042,7 +1130,7 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
         Ok(w) => w,
         Err(why) => {
             finish(wt);
-            answer_with(b, &m, &agent_requests::refusal(&r.answers, &why)).await;
+            refuse(b, &cancels, &m, &agent_requests::refusal(&r.answers, &why)).await;
             return Served::Done;
         }
     };
@@ -1073,28 +1161,32 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
         loaded.config.sandbox.checked = write;
         let default = r.answers.default_repository.as_deref() == Some(t.repo.name.as_str());
         // Chosen and taken at once, so two requests starting together
-        // never pick the same one.
-        let mut in_use = sh.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let busy: Vec<String> = in_use.iter().cloned().collect();
-        let found =
-            agent_requests::session_for(&sh.store, name, &t.repo.name, &wt.task, default, &busy)?;
-        if let Some((id, true)) = &found {
-            log(format!("session {id} is now {}'s", t.repo.name));
-        }
-        let s = sh.opener.open(
-            &asks,
-            &loaded,
-            wt.start.clone(),
-            found.map(|(id, _)| id),
-            None,
-            format!("{} · {}", sh.opener.title(), t.repo.name),
+        // (or a request and the agent's own turn) never get the same one.
+        let (s, claim) = Claimed::choose(
+            &sh.sessions,
+            |busy| {
+                let found = agent_requests::session_for(
+                    &sh.store,
+                    name,
+                    &t.repo.name,
+                    &wt.task,
+                    default,
+                    busy,
+                )?;
+                if let Some((id, true)) = &found {
+                    log(format!("session {id} is now {}'s", t.repo.name));
+                }
+                sh.opener.open(
+                    &asks,
+                    &loaded,
+                    wt.start.clone(),
+                    found.map(|(id, _)| id),
+                    None,
+                    format!("{} · {}", sh.opener.title(), t.repo.name),
+                )
+            },
+            |s| s.id.clone(),
         )?;
-        in_use.insert(s.id.clone());
-        drop(in_use);
-        let claim = Claimed {
-            sessions: sh.sessions.clone(),
-            id: s.id.clone(),
-        };
         sh.store.set_meta(&s.id, META, Some(name))?;
         sh.store
             .set_meta(&s.id, agent_requests::REPO_META, Some(&t.repo.name))?;
@@ -1110,8 +1202,9 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
         Err(e) => {
             log(format!("{} failed: {e:#}", m.id));
             finish(wt);
-            answer_with(
+            refuse(
                 b,
+                &cancels,
                 &m,
                 &format!("The agent couldn't start this request: {e:#}"),
             )
@@ -1223,6 +1316,11 @@ impl Shutdown {
         Ok(Shutdown { rx })
     }
 
+    /// Whether the agent is stopping already.
+    fn stopping(&self) -> bool {
+        *self.rx.borrow()
+    }
+
     async fn wait(&mut self) {
         let _ = self.rx.wait_for(|stop| *stop).await;
     }
@@ -1232,6 +1330,48 @@ impl Shutdown {
 mod tests {
     use super::{headless_args, refusal, serves};
     use telchar_core::bus::SessionKind;
+
+    /// A request's session and the agent's own turn never get the same
+    /// session: whichever takes it first holds it until it drops.
+    #[test]
+    fn a_request_and_an_own_turn_never_share_a_session() {
+        use super::Claimed;
+        let sessions = std::sync::Arc::default();
+        let own = Claimed::take(&sessions, "ses_own").unwrap();
+        // Taken: a second own turn waits, and a request is told it's busy.
+        assert!(Claimed::take(&sessions, "ses_own").is_none());
+        let (id, req) = Claimed::choose(
+            &sessions,
+            |busy| {
+                assert_eq!(busy, ["ses_own".to_string()]);
+                Ok("ses_other".to_string())
+            },
+            |s| s.clone(),
+        )
+        .unwrap();
+        assert_eq!(id, "ses_other");
+        // One that picks a session in use anyway is refused.
+        let e = Claimed::choose(&sessions, |_| Ok("ses_own".to_string()), |s| s.clone())
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("in use"), "{e}");
+        // The request's session is out of an own turn's reach too.
+        assert!(Claimed::take(&sessions, "ses_other").is_none());
+        drop(own);
+        assert!(Claimed::take(&sessions, "ses_own").is_some());
+        drop(req);
+        assert!(sessions.lock().unwrap().is_empty());
+    }
+
+    /// The service manager gives a stopping agent longer than the minute
+    /// it gives its running requests.
+    #[test]
+    fn the_service_waits_longer_than_the_agent() {
+        assert_eq!(super::STOP_WAIT.as_secs(), 60);
+        assert!(
+            u64::from(telchar_core::agent_service::STOP_TIMEOUT_SECS) > super::STOP_WAIT.as_secs()
+        );
+    }
 
     #[test]
     fn only_foreground_senders_are_served() {

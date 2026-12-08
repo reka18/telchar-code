@@ -110,6 +110,20 @@ fn stopping_drains_the_line_in_order() {
     assert!(q.finish("a").is_empty());
 }
 
+/// Stopping: a request that ends hands its place to nobody, and those
+/// waiting stay in line to be answered.
+#[test]
+fn a_request_ending_while_stopping_starts_nothing() {
+    let mut q = Queue::new(1);
+    start(q.arrive("a", 0));
+    place(q.arrive("b", 1));
+    q.release("a");
+    assert_eq!((q.running(), q.queued()), (0, 1));
+    assert!(!q.is_running("b") && q.is_waiting("b"));
+    let drained: Vec<String> = q.drain().into_iter().map(|(i, _)| i).collect();
+    assert_eq!(drained, ["b"]);
+}
+
 /// A request delivered twice never runs twice nor waits twice.
 #[test]
 fn a_request_delivered_twice_is_kept_once() {

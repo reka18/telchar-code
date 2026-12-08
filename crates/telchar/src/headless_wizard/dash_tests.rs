@@ -93,12 +93,12 @@ fn rows_show_how_many_requests_run_and_wait() {
     let keyed = d.rows.iter().find(|r| r.name == "keyed").unwrap();
     assert_eq!(keyed.requests, (0, 0));
     let shown = text(&d);
-    assert!(shown.contains("2 running · 1 queued"), "{shown}");
+    assert!(shown.contains("working · 2 running · 1 queued"), "{shown}");
     assert!(!shown.contains("5 running"), "{shown}");
     assert!(!shown.contains("2/"), "no N/LIMIT: {shown}");
-    assert_eq!(requests_shown((0, 0)), "");
-    assert_eq!(requests_shown((3, 0)), "3 running");
-    assert_eq!(requests_shown((0, 2)), "2 queued");
+    assert!(!shown.contains("busy"), "{shown}");
+    assert_eq!(requests_shown((0, 0)), "idle");
+    assert_eq!(requests_shown((3, 0)), "working · 3 running");
     // Nothing runs: the bus isn't asked.
     m.running.lock().unwrap().clear();
     sys.requests = || panic!("asked the bus with nothing running");

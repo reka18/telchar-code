@@ -821,11 +821,15 @@ fn update(st: &mut State, id: u64, member: &Member, change: Change) -> Result<Va
         if let Some(b) = busy {
             c.member.busy = b;
         }
-        if let Some(n) = running {
-            c.member.running = n;
-        }
-        if let Some(n) = queued {
-            c.member.queued = n;
+        // Request counts are a headless agent's (D110): anyone else's
+        // are ignored.
+        if c.member.kind == Some(super::SessionKind::Headless) {
+            if let Some(n) = running {
+                c.member.running = n;
+            }
+            if let Some(n) = queued {
+                c.member.queued = n;
+            }
         }
         if let Some(n) = new_name {
             c.name = n;

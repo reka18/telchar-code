@@ -99,6 +99,12 @@ impl<T> Queue<T> {
         out
     }
 
+    /// Request `id` ended while the agent stops: its place is handed to
+    /// nobody, so nothing waiting starts now (each is answered instead).
+    pub(crate) fn release(&mut self, id: &str) {
+        self.running.remove(id);
+    }
+
     /// Request `id`, still waiting, is called off: taken out of the line.
     /// `None` when it isn't waiting (running, or not here).
     pub(crate) fn cancel(&mut self, id: &str) -> Option<T> {

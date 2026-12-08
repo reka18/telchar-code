@@ -79,7 +79,7 @@ pub async fn run(cwd: PathBuf, what: BusCmd) -> Result<()> {
                         p.project,
                         p.agent,
                         p.model,
-                        if p.busy { " · busy" } else { "" },
+                        telchar_core::tool::bus::describe_state(&p),
                         telchar_core::tool::bus::describe_load(&p),
                         if p.paused { " · paused" } else { "" },
                     );

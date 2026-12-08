@@ -468,7 +468,7 @@ fn sessions_of(log: &str) -> std::collections::HashMap<String, String> {
 /// repository run in different sessions, and two naming one `task` share
 /// its worktree; each answer reaches its own sender; and stopping the
 /// agent answers both the running requests and the waiting one.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_runs_requests_at_once_up_to_its_limit() {
     let e = Env::new();
     let alpha = repo_in(&e, "code/alpha");
@@ -577,7 +577,7 @@ async fn an_agent_runs_requests_at_once_up_to_its_limit() {
         n2.body
     );
     let full = counts(&one, 2, 0).await;
-    assert!(full.busy, "busy once every place is taken");
+    assert!(full.busy, "working while requests run");
     // `telchar bus peers` shows the count, never N/LIMIT.
     let out = e.run(&["bus", "peers"]).await;
     let line = out
@@ -678,13 +678,18 @@ async fn an_agent_runs_requests_at_once_up_to_its_limit() {
     assert_eq!(next_on(&one, &r7).await.body, "Quick done.");
     counts(&one, 1, 0).await;
 
-    // Stopping with two running and one waiting: all three are answered.
+    // Stopping with the limit reached and two waiting: the running ones
+    // are answered that they were cut short; the waiting ones are left in
+    // the mailbox, unanswered, with no worktree made, and run when the
+    // agent is back.
     let r8 = sent(&two, "Please WAIT-8", Some("beta"), None).await;
     next_on(&two, &r8).await;
     counts(&one, 2, 0).await;
     let r9 = sent(&one, "Then QUICK-9", None, None).await;
     assert!(next_on(&one, &r9).await.body.starts_with("Queued:"));
-    counts(&one, 2, 1).await;
+    let r10 = sent(&two, "Then QUICK-10", Some("beta"), Some("late")).await;
+    assert!(next_on(&two, &r10).await.body.contains("2nd in line"));
+    counts(&one, 2, 2).await;
     unsafe { kill(pid, 15) };
     let a6 = next_on(&two, &r6).await;
     assert_eq!(a6.kind, bus::Kind::Response);
@@ -699,32 +704,30 @@ async fn an_agent_runs_requests_at_once_up_to_its_limit() {
         "{}",
         a8.body
     );
-    let a9 = next_on(&one, &r9).await;
-    assert_eq!(a9.kind, bus::Kind::Response);
-    assert!(
-        a9.body.contains("before this request's turn came"),
-        "{}",
-        a9.body
-    );
     let out = crate::harness::finish(child).await;
     let log = out.stderr.clone();
+    for (b, r) in [(&one, &r9), (&two, &r10)] {
+        assert!(
+            b.wait(Duration::from_millis(500), Some(r)).await.is_none(),
+            "a waiting request isn't answered when the agent stops"
+        );
+    }
+    assert!(
+        !layout.worktrees().join("beta/late").exists(),
+        "a waiting request makes no worktree"
+    );
+    for (what, id) in [("dropped queued request", &r4), ("stopped request", &r5)] {
+        assert!(log.contains(&format!("{what} {id}")), "{}", out.both());
+    }
+    for r in [&r9, &r10] {
+        assert!(
+            log.contains(&format!("left queued request {r}")),
+            "{}",
+            out.both()
+        );
+    }
     assert!(
         log.contains("runs up to 2 requests at once"),
-        "{}",
-        out.both()
-    );
-    assert!(
-        log.contains(&format!("dropped queued request {r4}")),
-        "{}",
-        out.both()
-    );
-    assert!(
-        log.contains(&format!("stopped request {r5}")),
-        "{}",
-        out.both()
-    );
-    assert!(
-        log.contains(&format!("answered queued request {r9}")),
         "{}",
         out.both()
     );
@@ -744,6 +747,43 @@ async fn an_agent_runs_requests_at_once_up_to_its_limit() {
     assert_ne!(ses[&r1], ses[&r2], "{ses:?}");
     assert_ne!(ses[&r5], ses[&r6], "{ses:?}");
     assert!(!ses.contains_key(&r4) && !ses.contains_key(&r9), "{ses:?}");
+
+    // Back again: the two that waited are delivered and run, once each;
+    // the ones it answered aren't.
+    let child = e.command(&["__agent", "worker"]).spawn().unwrap();
+    let pid = child.id().unwrap() as i32;
+    let n9 = next_on(&one, &r9).await;
+    assert!(n9.body.starts_with("Working in alpha"), "{}", n9.body);
+    assert_eq!(next_on(&one, &r9).await.body, "Quick done.");
+    let n10 = next_on(&two, &r10).await;
+    assert!(n10.body.contains("beta/late"), "{}", n10.body);
+    assert_eq!(next_on(&two, &r10).await.body, "Quick done.");
+    counts(&one, 0, 0).await;
+    unsafe { kill(pid, 15) };
+    let out = crate::harness::finish(child).await;
+    let ses = sessions_of(&out.stderr);
+    assert!(
+        ses.contains_key(&r9) && ses.contains_key(&r10),
+        "{}",
+        out.both()
+    );
+    assert!(
+        !ses.contains_key(&r6) && !ses.contains_key(&r8),
+        "{}",
+        out.both()
+    );
+    for q in ["QUICK-9", "QUICK-10"] {
+        let runs = m
+            .seen()
+            .iter()
+            .filter(|s| {
+                crate::model::prompt(&s.body).contains(q)
+                    && crate::model::results(&s.body).is_empty()
+                    && !crate::model::system(&s.body).starts_with("You name")
+            })
+            .count();
+        assert_eq!(runs, 1, "{q} ran once");
+    }
     // The shared worktree had no work: removed after the last one ended.
     assert!(!layout.worktrees().join("alpha/shared").exists());
 }

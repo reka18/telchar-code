@@ -99,6 +99,9 @@ fn the_launchd_agent_runs_telchar_agent_name_and_restarts_it_on_failure() {
         "<key>StandardOutPath</key>\n\t<string>/Users/me/.local/share/telchar/agents/worker/agent.log</string>"
     ));
     assert!(p.contains("<key>StandardErrorPath</key>"));
+    // A stopping agent gets longer than its minute for running requests.
+    assert!(p.contains("<key>ExitTimeOut</key>\n\t<integer>75</integer>"));
+    const { assert!(STOP_TIMEOUT_SECS > 60) };
     // Never anything tailbus.
     assert!(!p.contains("TAILBUS"));
     assert_eq!(file_text(Os::Mac, &spec()), p);
@@ -127,6 +130,7 @@ fn the_systemd_unit_runs_telchar_agent_name_and_restarts_it_on_failure() {
     assert!(u.contains("Environment=\"LANG=en_US.UTF-8\"\n"));
     assert!(u.contains("Environment=\"TELCHAR_USER_DATA_DIR=/Users/me/.local/share/telchar\"\n"));
     assert!(u.contains("Restart=on-failure\n"));
+    assert!(u.contains("TimeoutStopSec=75\n"));
     assert!(u.contains(
         "StandardOutput=append:/Users/me/.local/share/telchar/agents/worker/agent.log\n"
     ));

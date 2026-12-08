@@ -150,8 +150,17 @@ fn shown(p: &str, home: Option<&std::path::Path>) -> String {
     }
 }
 
-/// A headless agent's repositories, as `bus_peers` shows them:
-/// `repo-a (default) ~/Work/repo-a, repo-b ~/Work/repo-b`.
+/// A session's state as Claude Code's agent view names it: ` · working`
+/// while a turn or any request runs, ` · idle` otherwise; no label for a
+/// limit reached (https://code.claude.com/docs/en/agent-view).
+pub fn describe_state(p: &Peer) -> &'static str {
+    if p.busy || p.running > 0 {
+        " · working"
+    } else {
+        " · idle"
+    }
+}
+
 /// A headless agent's requests, as its peer entry shows them (D110):
 /// ` · 2 running · 1 queued`, a count without its limit as Claude Code's
 /// agent view shows; nothing when none run or wait.
@@ -166,6 +175,8 @@ pub fn describe_load(p: &Peer) -> String {
     s
 }
 
+/// A headless agent's repositories, as `bus_peers` shows them:
+/// `repo-a (default) ~/Work/repo-a, repo-b ~/Work/repo-b`.
 pub fn describe_repos(p: &Peer, home: Option<&std::path::Path>) -> String {
     p.repositories
         .iter()
@@ -268,13 +279,7 @@ pub fn describe_peers_from(me: &str, peers: &[Peer], home: Option<&std::path::Pa
             p.project,
             p.agent,
             p.model,
-            // A headless agent under its limit is neither: its count
-            // says it.
-            match (p.busy, p.running) {
-                (true, _) => " · busy",
-                (false, 0) => " · idle",
-                (false, _) => "",
-            },
+            describe_state(p),
             describe_load(p),
             if p.paused {
                 " · not taking requests"
@@ -484,14 +489,24 @@ mod tests {
         assert!(line(&p).ends_with("· m · idle"), "{}", line(&p));
         assert_eq!(describe_load(&p), "");
         p.running = 2;
-        assert!(line(&p).ends_with("· m · 2 running"), "{}", line(&p));
-        p.busy = true;
-        p.queued = 1;
         assert!(
-            line(&p).ends_with("· m · busy · 2 running · 1 queued"),
+            line(&p).ends_with("· m · working · 2 running"),
             "{}",
             line(&p)
         );
+        // At the limit too: working, never "busy".
+        p.busy = true;
+        p.queued = 1;
+        assert!(
+            line(&p).ends_with("· m · working · 2 running · 1 queued"),
+            "{}",
+            line(&p)
+        );
+        assert!(!line(&p).contains("busy"), "{}", line(&p));
+        // A session in a turn (no counts) is working too.
+        let mut s = agent_peer(&[]);
+        s.busy = true;
+        assert_eq!(describe_state(&s), " · working");
         // No N/LIMIT anywhere (decided 2026-12-08).
         assert!(!describe_load(&p).contains("/"), "{}", describe_load(&p));
         // On the wire only when there are any, so older peers read the same.

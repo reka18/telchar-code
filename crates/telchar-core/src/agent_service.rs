@@ -168,6 +168,13 @@ impl Spec {
 
 use crate::host_service::{quoted, xml};
 
+/// How long the service manager lets a stopping agent finish before it
+/// kills it (launchd's `ExitTimeOut`, systemd's `TimeoutStopSec`): longer
+/// than the minute the agent gives its running requests to answer and
+/// tidy up (D110), as Claude Code's supervisor gives its sessions about a
+/// minute.
+pub const STOP_TIMEOUT_SECS: u32 = 75;
+
 /// The launchd agent for `spec`.
 pub fn plist(spec: &Spec) -> String {
     let env: String = spec
@@ -200,6 +207,8 @@ pub fn plist(spec: &Spec) -> String {
 	</dict>
 	<key>ThrottleInterval</key>
 	<integer>10</integer>
+	<key>ExitTimeOut</key>
+	<integer>{stop}</integer>
 	<key>StandardOutPath</key>
 	<string>{log}</string>
 	<key>StandardErrorPath</key>
@@ -212,6 +221,7 @@ pub fn plist(spec: &Spec) -> String {
         arg = crate::agents::CHILD_ARG,
         name = xml(&spec.name),
         log = xml(&spec.log.display().to_string()),
+        stop = STOP_TIMEOUT_SECS,
     )
 }
 
@@ -231,6 +241,7 @@ pub fn unit(spec: &Spec) -> String {
          {env}\
          Restart=on-failure\n\
          RestartSec=10\n\
+         TimeoutStopSec={stop}\n\
          StandardOutput=append:{log}\n\
          StandardError=append:{log}\n\
          \n\
@@ -240,6 +251,7 @@ pub fn unit(spec: &Spec) -> String {
         program = quoted(&spec.program.display().to_string()),
         arg = crate::agents::CHILD_ARG,
         log = spec.log.display(),
+        stop = STOP_TIMEOUT_SECS,
     )
 }
 

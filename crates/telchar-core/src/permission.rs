@@ -804,6 +804,15 @@ impl Gate {
         })
     }
 
+    /// A clone sharing everything but the origin, which is its own: for
+    /// checks made beside a running turn (a headless agent screening a
+    /// request while its own turn runs), so neither resets the other's.
+    pub fn with_own_origin(&self) -> Gate {
+        let mut g = self.clone();
+        g.origin = Arc::default();
+        g
+    }
+
     /// Mark the turns that follow as started by another session's request
     /// (`Some(its name)`), or by the user (`None`).
     pub fn set_origin(&self, by: Option<String>) {
@@ -1872,6 +1881,26 @@ mod tests {
             assert!(g.assert(&req).is_ok());
             assert_eq!(asker.0.lock().unwrap().len(), 2, "asked each time");
         }
+    }
+
+    #[test]
+    fn a_gate_with_its_own_origin_leaves_the_others_alone() {
+        let g = Gate::new(vec![], Arc::new(Fixed(Reply::Once)));
+        let screen = g.with_own_origin();
+        g.set_origin(Some("turn".into()));
+        screen.set_origin(Some("sender".into()));
+        assert_eq!(g.origin().as_deref(), Some("turn"));
+        screen.set_origin(None);
+        assert_eq!(
+            g.origin().as_deref(),
+            Some("turn"),
+            "a screen never resets the turn's"
+        );
+        g.set_origin(None);
+        screen.set_origin(Some("sender".into()));
+        assert_eq!(g.origin(), None);
+        // The rest is shared: an approval saved through one is the other's.
+        assert!(Arc::ptr_eq(&g.saved, &screen.saved));
     }
 
     #[test]

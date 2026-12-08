@@ -101,7 +101,9 @@ pub fn bus_requests() -> std::collections::HashMap<String, (u32, u32)> {
             },
         );
         if !matches!(
-            b.ready(std::time::Duration::from_secs(1)).await,
+            // Looked at every two seconds: a broker that's there answers
+            // at once.
+            b.ready(std::time::Duration::from_millis(200)).await,
             bus::Joined::On(_)
         ) {
             return Default::default();
@@ -120,10 +122,14 @@ pub fn bus_requests() -> std::collections::HashMap<String, (u32, u32)> {
     }
 }
 
-/// An agent's requests as its row shows them: `2 running · 1 queued`, or
-/// nothing when none run or wait.
+/// A running agent's requests as its row shows them, in Claude Code's
+/// agent view states (https://code.claude.com/docs/en/agent-view):
+/// `working · 2 running · 1 queued`, or `idle` when none run.
 pub fn requests_shown((running, queued): (u32, u32)) -> String {
-    let mut parts = Vec::new();
+    if running == 0 && queued == 0 {
+        return "idle".into();
+    }
+    let mut parts = vec!["working".to_string()];
     if running > 0 {
         parts.push(format!("{running} running"));
     }
@@ -506,9 +512,8 @@ impl Dash {
                     r.name, r.model, r.folder, r.signing
                 ),
             };
-            let requests = requests_shown(r.requests);
-            if !requests.is_empty() {
-                s.push_str(&format!("  {requests}"));
+            if r.running && r.error.is_none() {
+                s.push_str(&format!("  {}", requests_shown(r.requests)));
             }
             if !r.warnings.is_empty() {
                 s.push_str(&format!("  ! {}", r.warnings.join("; ")));

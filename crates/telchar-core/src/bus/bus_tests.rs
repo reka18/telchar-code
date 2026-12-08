@@ -1044,7 +1044,7 @@ mod asks {
     /// id, answering one settles only it, a grant "for the session" is
     /// its sender's for every request of that sender (and nobody
     /// else's), and calling one request off withdraws only its ask.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn requests_at_once_each_ask_their_own_sender() {
         let w = World::new().await;
         let mut a = agent(&w, Some(T)).await;
@@ -2015,12 +2015,13 @@ async fn repo_and_task_round_trip_and_peers_list_repositories() {
 /// D110 stage 3: a headless agent's running and queued counts go through
 /// the broker to its peer entry, are kept for its next join, and an entry
 /// without them reads as zero.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_headless_agents_request_counts_are_on_its_peer_entry() {
     let w = World::new().await;
     let ui = w.session("ses_ui", "UI", "/p").await;
     let mut m = session_member("ses_agent", Some("Agent"), "/w", "build", "m", true);
     m.name = Some("sk-work".into());
+    m.kind = Some(super::SessionKind::Headless);
     let agent = Bus::join(m, w.opts());
     assert!(matches!(agent.ready(T).await, Joined::On(_)));
     let entry = || async {
@@ -2065,7 +2066,14 @@ async fn a_headless_agents_request_counts_are_on_its_peer_entry() {
         .unwrap();
     let p = entry().await;
     assert_eq!((p.running, p.queued), (4, 3));
-    // Others' entries never carry them.
+    // Others' entries never carry them, whatever they send.
+    ui.update(Change {
+        running: Some(7),
+        queued: Some(2),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     let u = ui
         .peers()
         .await

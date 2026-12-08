@@ -40,9 +40,9 @@ Each agent's row shows its name, whether it's running (`running`,
 `stopped`, or `no service`), its model (`provider/model#effort`), where
 it works (its default repository and how many more, such as `app +2`, or
 `workspace`), how it signs: "unsigned, you sign", or its key's
-fingerprint, and, while it runs, how many of its requests run and wait
-(`2 running · 1 queued`, a count without its limit, from its entry on the
-local bus). A listed repository whose folder is gone, or that no longer
+fingerprint, and, while it runs, its state and how many of its requests
+run and wait (`working · 2 running · 1 queued`, or `idle`, a count
+without its limit, from its entry on the local bus). A listed repository whose folder is gone, or that no longer
 passes the [checks](#its-repositories), is shown on the row as a warning
 (`! lib missing`); the agent keeps running. The keys:
 
@@ -99,8 +99,8 @@ agent, each screen shows its answers; its name can't change.
    - **`p`** sets how many requests run at once, 1 to 16 (default 4),
      across all its repositories ([Requests at once](#requests-at-once)).
      On the `claude-agent` provider each running request holds a `claude`
-     process, and the review warns when the limit is above
-     `claude_agent.max_processes` (4 unless set).
+     process, so the lower of this and `claude_agent.max_processes` (4
+     unless set) applies; the rest wait for a process.
    - With no repositories, it works in its own `workspace`, one request
      at a time.
 4. **Provider, sign-in, model and effort:**
@@ -409,13 +409,16 @@ sessions in parallel ([D110](decisions/d110.md)):
   checked when it comes, and again when it starts.
 - **A cancel** of a waiting request takes it out of the line; of a
   running one, stops only that request.
-- **The agent's entry on the local bus** shows how many run and wait
-  (`2 running`, `1 queued`), without the limit, as Claude Code's agent
-  view counts its sessions, and says `busy` once every place is taken.
+- **The agent's entry on the local bus** says `working` while anything
+  runs and `idle` when nothing does, with how many run and wait
+  (`working · 2 running · 1 queued`), without the limit, as Claude Code's
+  agent view shows its sessions.
 - **Stopping the agent** (`s` on the dashboard, its service stopped, a
-  reboot) answers every request: a running one that it was shut down
-  part way, its worktree kept or removed as usual, and a waiting one
-  that its turn never came. Neither is left unanswered.
+  reboot): a running request is answered that the agent shut down before
+  it finished, its worktree kept or removed as usual; the agent gives
+  them up to a minute (its service waits 75 seconds before a hard kill).
+  A waiting request never starts and isn't answered: it stays in the
+  bus's mailbox and runs when the agent is back. None is lost.
 
 An agent with no repositories runs one request at a time in its
 `workspace`, which keeps no two apart.
