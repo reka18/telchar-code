@@ -911,4 +911,38 @@ mod tests {
         ));
         assert!(!race.is_won());
     }
+
+    // #249, for a question: withdrawn before the asker waits is `None`,
+    // said once; not won, a closed question is still a stop (`Some(None)`).
+    #[test]
+    fn a_question_withdrawn_before_the_asker_waits_always_wins() {
+        use telchar_core::race::Answerer;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let p = Arc::new(ChanPrompter::new(tx));
+
+        let race: Race<Answers> = Race::new(false);
+        assert!(race.settle(None, Answerer::withdrawn("Claude Code")));
+        assert_eq!(Questioner::ask_racing(&*p, &[], &race), None);
+        assert!(matches!(recv(&mut rx), Some(Ev::Question(..))));
+        let Some(Ev::PromptWithdrawn { by, .. }) = recv(&mut rx) else {
+            panic!("not withdrawn");
+        };
+        assert_eq!(by, "Claude Code");
+        assert!(rx.try_recv().is_err(), "said once");
+
+        // The race is never won, so however the asker's polling falls,
+        // it sees the question closed: a stop.
+        let race: Race<Answers> = Race::new(false);
+        let asking = {
+            let (p, race) = (p.clone(), race.clone());
+            std::thread::spawn(move || Questioner::ask_racing(&*p, &[], &race))
+        };
+        let Some(Ev::Question(_, reply)) = recv(&mut rx) else {
+            panic!("no question");
+        };
+        drop(reply);
+        assert_eq!(asking.join().unwrap(), Some(None));
+        assert!(!race.is_won());
+        assert!(rx.try_recv().is_err(), "nothing said");
+    }
 }
