@@ -282,7 +282,11 @@ impl Process {
                         // answered in its own UI, an aborted call): whoever
                         // shows it closes it, and it is never answered. An
                         // id that is not open (answered already, unknown)
-                        // changes nothing.
+                        // changes nothing. It wins even over an answer its
+                        // asker settled but that isn't sent yet (#238):
+                        // that asker is told it was withdrawn, and taking
+                        // it off the list here, under the list's lock,
+                        // keeps the answer from being sent.
                         Some("control_cancel_request") => {
                             let key = request_key(&msg["request_id"]);
                             let withdrawn = open.lock().unwrap().remove(&key);

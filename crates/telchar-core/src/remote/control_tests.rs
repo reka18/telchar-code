@@ -923,7 +923,82 @@ async fn a_prompt_won_by_the_callers_race_closes_everywhere() {
     let shown = terminal.recv().await.unwrap();
     shown.send(Reply::Session).unwrap();
     assert_eq!(asking.join().unwrap(), Some(Reply::Session));
-    assert!(!outer.is_won());
+    // One answer settles both races (#238): the caller's is won by the
+    // terminal, so a withdrawal now takes that answer back instead.
+    assert_eq!(
+        outer.won(),
+        Some((Reply::Session, crate::race::Answerer::terminal()))
+    );
+    assert!(!outer.settle(Reply::Reject(None), crate::race::Answerer::timeout()));
+    w.stop().await;
+}
+
+/// #238: a phone's answer and Claude Code's withdrawal are decided under
+/// one lock. Answered on the phone first (200, `prompt_resolved` by the
+/// device), a withdrawal before the answer is sent takes it back: the
+/// phones then get `prompt_resolved` by `withdrawn`. Withdrawn first, the
+/// phone's answer is 404, and the phone is told it was withdrawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_answer_and_a_withdrawal_have_one_winner() {
+    use crate::race::Answerer;
+    let w = W::start(instant()).await;
+    w.stored("ses_a");
+    let tap = w.tap("ses_a").await;
+    let (_p, c) = w.phone(&["ses_a"]).await;
+    let mut e = subscribe(&c, "ses_a").await;
+    let (a, mut terminal) = asker(&tap);
+    tap.turn_start(&Origin::terminal(), Some("x"));
+
+    let outer: Race<Reply> = Race::new(false);
+    let asking = {
+        let (a, outer) = (a.clone(), outer.clone());
+        std::thread::spawn(move || a.ask_racing(&edit("a.rs"), None, &outer))
+    };
+    let _shown = terminal.recv().await.unwrap();
+    let p = until(&mut e, "permission").await;
+    let r = post(
+        &c,
+        &format!(
+            "/v1/sessions/ses_a/permissions/{}",
+            p["id"].as_str().unwrap()
+        ),
+        json!({"reply": "once"}),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(outer.won(), Some((Reply::Once, Answerer::device("Phone"))));
+    assert_eq!(asking.join().unwrap(), Some(Reply::Once));
+    let done = until(&mut e, "prompt_resolved").await;
+    assert_eq!(done["by"]["kind"], "device");
+    // Claude Code withdrew it before the answer went.
+    assert!(outer.revoke(Answerer::withdrawn("Claude Code")));
+    let again = until(&mut e, "prompt_resolved").await;
+    assert_eq!(again["id"], p["id"]);
+    assert_eq!(again["by"]["kind"], "withdrawn");
+    assert_eq!(again["by"]["name"], "Claude Code");
+    assert_eq!(again["reply"], "reject");
+
+    let outer: Race<Reply> = Race::new(false);
+    let asking = {
+        let (a, outer) = (a.clone(), outer.clone());
+        std::thread::spawn(move || a.ask_racing(&edit("b.rs"), None, &outer))
+    };
+    let _shown = terminal.recv().await.unwrap();
+    let p = until(&mut e, "permission").await;
+    assert!(outer.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+    let r = post(
+        &c,
+        &format!(
+            "/v1/sessions/ses_a/permissions/{}",
+            p["id"].as_str().unwrap()
+        ),
+        json!({"reply": "once"}),
+    )
+    .await;
+    assert_eq!(code(&r), (404, Some("not_found")));
+    assert_eq!(asking.join().unwrap(), None);
+    let done = until(&mut e, "prompt_resolved").await;
+    assert_eq!(done["by"]["kind"], "withdrawn");
     w.stop().await;
 }
 
