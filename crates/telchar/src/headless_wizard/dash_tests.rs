@@ -55,7 +55,55 @@ fn agents_in<'a>(w: &World, m: &'a Manager) -> Agents<'a> {
         runner: m,
         user_dirs: dirs(w),
         homes: vec![w.home.clone()],
+        requests: no_requests,
     }
+}
+
+fn no_requests() -> std::collections::HashMap<String, (u32, u32)> {
+    Default::default()
+}
+
+fn some_requests() -> std::collections::HashMap<String, (u32, u32)> {
+    [
+        ("worker".to_string(), (2, 1)),
+        ("keyed".to_string(), (5, 0)),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// D110 stage 3: a running agent's row shows how many of its requests run
+/// and wait, a count without its limit; a stopped one's shows none, and
+/// the bus isn't asked when nothing runs.
+#[test]
+fn rows_show_how_many_requests_run_and_wait() {
+    let w = world();
+    let m = Manager::default();
+    saved(&w, "keyed");
+    saved(&w, "worker");
+    m.running.lock().unwrap().push("worker".into());
+    std::fs::create_dir_all(&w.places.dir).unwrap();
+    std::fs::write(w.places.file("worker"), "x").unwrap();
+    let mut sys = agents_in(&w, &m);
+    sys.requests = some_requests;
+    let d = Dash::new(&sys);
+    let worker = d.rows.iter().find(|r| r.name == "worker").unwrap();
+    assert_eq!(worker.requests, (2, 1));
+    // Not running: whatever the bus says, nothing.
+    let keyed = d.rows.iter().find(|r| r.name == "keyed").unwrap();
+    assert_eq!(keyed.requests, (0, 0));
+    let shown = text(&d);
+    assert!(shown.contains("working · 2 running · 1 queued"), "{shown}");
+    assert!(!shown.contains("5 running"), "{shown}");
+    assert!(!shown.contains("2/"), "no N/LIMIT: {shown}");
+    assert!(!shown.contains("busy"), "{shown}");
+    assert_eq!(requests_shown((0, 0)), "idle");
+    assert_eq!(requests_shown((3, 0)), "working · 3 running");
+    // Nothing runs: the bus isn't asked.
+    m.running.lock().unwrap().clear();
+    sys.requests = || panic!("asked the bus with nothing running");
+    let d = Dash::new(&sys);
+    assert!(d.rows.iter().all(|r| r.requests == (0, 0)));
 }
 
 fn saved(w: &World, name: &str) {

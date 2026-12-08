@@ -375,6 +375,12 @@ impl Bus {
             if let Some(b) = change.busy {
                 m.busy = b;
             }
+            if let Some(n) = change.running {
+                m.running = n;
+            }
+            if let Some(n) = change.queued {
+                m.queued = n;
+            }
         }
         let v = self
             .call(Request::Update {
@@ -385,6 +391,8 @@ impl Bus {
                 agent: change.agent,
                 model: change.model,
                 busy: change.busy,
+                running: change.running,
+                queued: change.queued,
             })
             .await?;
         let name = v["name"].as_str().unwrap_or_default().to_string();
@@ -447,6 +455,9 @@ pub struct Change {
     pub agent: Option<String>,
     pub model: Option<String>,
     pub busy: Option<bool>,
+    /// A headless agent's requests running and waiting (D110).
+    pub running: Option<u32>,
+    pub queued: Option<u32>,
 }
 
 /// Remember `id` as seen; false if it already was.
@@ -828,6 +839,8 @@ pub fn session_member(
         accepts,
         kind: None,
         repositories: Vec::new(),
+        running: 0,
+        queued: 0,
     }
 }
 

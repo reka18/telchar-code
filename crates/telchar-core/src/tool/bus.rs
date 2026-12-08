@@ -150,6 +150,31 @@ fn shown(p: &str, home: Option<&std::path::Path>) -> String {
     }
 }
 
+/// A session's state as Claude Code's agent view names it: ` · working`
+/// while a turn or any request runs, ` · idle` otherwise; no label for a
+/// limit reached (https://code.claude.com/docs/en/agent-view).
+pub fn describe_state(p: &Peer) -> &'static str {
+    if p.busy || p.running > 0 {
+        " · working"
+    } else {
+        " · idle"
+    }
+}
+
+/// A headless agent's requests, as its peer entry shows them (D110):
+/// ` · 2 running · 1 queued`, a count without its limit as Claude Code's
+/// agent view shows; nothing when none run or wait.
+pub fn describe_load(p: &Peer) -> String {
+    let mut s = String::new();
+    if p.running > 0 {
+        s.push_str(&format!(" · {} running", p.running));
+    }
+    if p.queued > 0 {
+        s.push_str(&format!(" · {} queued", p.queued));
+    }
+    s
+}
+
 /// A headless agent's repositories, as `bus_peers` shows them:
 /// `repo-a (default) ~/Work/repo-a, repo-b ~/Work/repo-b`.
 pub fn describe_repos(p: &Peer, home: Option<&std::path::Path>) -> String {
@@ -249,12 +274,13 @@ pub fn describe_peers_from(me: &str, peers: &[Peer], home: Option<&std::path::Pa
     let mut out = String::new();
     for p in others {
         out.push_str(&format!(
-            "- {} — {} · {} · {}{}{}\n",
+            "- {} — {} · {} · {}{}{}{}\n",
             p.name,
             p.project,
             p.agent,
             p.model,
-            if p.busy { " · busy" } else { " · idle" },
+            describe_state(p),
+            describe_load(p),
             if p.paused {
                 " · not taking requests"
             } else if !p.accepts {
@@ -392,6 +418,8 @@ mod tests {
                     default: *d,
                 })
                 .collect(),
+            running: 0,
+            queued: 0,
         }
     }
 
@@ -445,6 +473,49 @@ mod tests {
         let none = agent_peer(&[]);
         let e = match_repo(&none, "repo-a", &b, None).unwrap_err();
         assert!(e.contains("lists no repositories"), "{e}");
+    }
+
+    /// D110 stage 3: a running count without the limit, and the queue.
+    #[test]
+    fn a_headless_agent_shows_how_many_requests_run_and_wait() {
+        let mut p = agent_peer(&[("repo-a", std::path::Path::new("/w/a"), true)]);
+        let line = |p: &Peer| {
+            describe_peers_from("me", std::slice::from_ref(p), None)
+                .lines()
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert!(line(&p).ends_with("· m · idle"), "{}", line(&p));
+        assert_eq!(describe_load(&p), "");
+        p.running = 2;
+        assert!(
+            line(&p).ends_with("· m · working · 2 running"),
+            "{}",
+            line(&p)
+        );
+        // At the limit too: working, never "busy".
+        p.busy = true;
+        p.queued = 1;
+        assert!(
+            line(&p).ends_with("· m · working · 2 running · 1 queued"),
+            "{}",
+            line(&p)
+        );
+        assert!(!line(&p).contains("busy"), "{}", line(&p));
+        // A session in a turn (no counts) is working too.
+        let mut s = agent_peer(&[]);
+        s.busy = true;
+        assert_eq!(describe_state(&s), " · working");
+        // No N/LIMIT anywhere (decided 2026-12-08).
+        assert!(!describe_load(&p).contains("/"), "{}", describe_load(&p));
+        // On the wire only when there are any, so older peers read the same.
+        let mut q = agent_peer(&[]);
+        let v = serde_json::to_string(&q).unwrap();
+        assert!(!v.contains("running") && !v.contains("queued"), "{v}");
+        q.running = 3;
+        let back: Peer = serde_json::from_str(&serde_json::to_string(&q).unwrap()).unwrap();
+        assert_eq!((back.running, back.queued), (3, 0));
     }
 
     #[test]

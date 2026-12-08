@@ -1038,6 +1038,80 @@ mod asks {
         Agent { bus, rx, asks }
     }
 
+    /// D110 stage 3: requests running at once each ask their own sender,
+    /// through asks of their own ([`Asks::child`]): two requests' asks are
+    /// open together, each reaches only its sender with its own request's
+    /// id, answering one settles only it, a grant "for the session" is
+    /// its sender's for every request of that sender (and nobody
+    /// else's), and calling one request off withdraws only its ask.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requests_at_once_each_ask_their_own_sender() {
+        let w = World::new().await;
+        let mut a = agent(&w, Some(T)).await;
+        let one = join(&w, "ses_one", "One", Some(SessionKind::Interactive)).await;
+        let two = join(&w, "ses_two", "Two", Some(SessionKind::Interactive)).await;
+        let (mut one_rx, mut two_rx) = (one.incoming().unwrap(), two.incoming().unwrap());
+        let m1 = request(&one, &mut a.rx, "first").await;
+        let m2 = request(&two, &mut a.rx, "second").await;
+        let (c1, c2) = (a.asks.child(), a.asks.child());
+        c1.begin(&m1);
+        c2.begin(&m2);
+        assert_eq!(c1.serving().as_deref(), Some(m1.id.as_str()));
+        assert_eq!(c2.serving().as_deref(), Some(m2.id.as_str()));
+        // The agent's own asks serve neither.
+        assert_eq!(a.asks.serving(), None);
+        let asking1 = ask(&c1, shell("build one"));
+        let asking2 = ask(&c2, shell("build two"));
+        let q1 = next(&mut one_rx).await;
+        let q2 = next(&mut two_rx).await;
+        assert_eq!(q1.reply_to.as_deref(), Some(m1.id.as_str()));
+        assert_eq!(q2.reply_to.as_deref(), Some(m2.id.as_str()));
+        assert!(q1.body.contains("build one"), "{}", q1.body);
+        assert!(q2.body.contains("build two"), "{}", q2.body);
+        // Two's answer settles two's ask only.
+        answer(&two, &q2, &AnswerBody::of_reply(&Reply::Session))
+            .await
+            .unwrap();
+        assert_eq!(asking2.await.unwrap(), Reply::Once);
+        assert!(!asking1.is_finished());
+        // One's sender can't answer two's (the broker refuses it).
+        assert!(answer(&one, &q2, &AnswerBody::of_reply(&Reply::Once))
+            .await
+            .is_err());
+        answer(&one, &q1, &AnswerBody::of_reply(&Reply::Once))
+            .await
+            .unwrap();
+        assert_eq!(asking1.await.unwrap(), Reply::Once);
+        // Two's grant covers two's next request, through another child.
+        let m3 = request(&two, &mut a.rx, "third").await;
+        let c3 = a.asks.child();
+        c3.begin(&m3);
+        assert_eq!(ask(&c3, shell("build two")).await.unwrap(), Reply::Once);
+        // ... but never one's.
+        let asking1 = ask(&c1, shell("build two"));
+        let q = next(&mut one_rx).await;
+        assert_eq!(q.reply_to.as_deref(), Some(m1.id.as_str()));
+        // Calling two's third request off leaves one's ask open.
+        let asking3 = ask(&c3, shell("rm three"));
+        let q3 = next(&mut two_rx).await;
+        assert_eq!(q3.reply_to.as_deref(), Some(m3.id.as_str()));
+        a.asks.cancels().cancel(&m3.id);
+        let Reply::Reject(Some(why)) = asking3.await.unwrap() else {
+            panic!()
+        };
+        assert!(why.contains("called off"), "{why}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!asking1.is_finished(), "one's ask stays open");
+        answer(&one, &q, &AnswerBody::of_reply(&Reply::Once))
+            .await
+            .unwrap();
+        assert_eq!(asking1.await.unwrap(), Reply::Once);
+        for c in [&c1, &c2, &c3] {
+            c.end();
+            assert_eq!(c.serving(), None);
+        }
+    }
+
     /// Asks reach the request's sender, said to be from the agent, and
     /// its answers come back: once, for the session ("always" too), and
     /// declined with what the user said.
@@ -1936,4 +2010,76 @@ async fn repo_and_task_round_trip_and_peers_list_repositories() {
         .send("", Kind::Response, "done", Some(&req.id), 0)
         .await
         .unwrap();
+}
+
+/// D110 stage 3: a headless agent's running and queued counts go through
+/// the broker to its peer entry, are kept for its next join, and an entry
+/// without them reads as zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_headless_agents_request_counts_are_on_its_peer_entry() {
+    let w = World::new().await;
+    let ui = w.session("ses_ui", "UI", "/p").await;
+    let mut m = session_member("ses_agent", Some("Agent"), "/w", "build", "m", true);
+    m.name = Some("sk-work".into());
+    m.kind = Some(super::SessionKind::Headless);
+    let agent = Bus::join(m, w.opts());
+    assert!(matches!(agent.ready(T).await, Joined::On(_)));
+    let entry = || async {
+        ui.peers()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "sk-work")
+            .unwrap()
+    };
+    let p = entry().await;
+    assert_eq!((p.running, p.queued, p.busy), (0, 0, false));
+    agent
+        .update(Change {
+            running: Some(2),
+            queued: Some(0),
+            busy: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let p = entry().await;
+    assert_eq!((p.running, p.queued, p.busy), (2, 0, false));
+    agent
+        .update(Change {
+            running: Some(4),
+            queued: Some(3),
+            busy: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let p = entry().await;
+    assert_eq!((p.running, p.queued, p.busy), (4, 3, true));
+    // An update that says nothing of them keeps them.
+    agent
+        .update(Change {
+            title: Some("Agent 2".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let p = entry().await;
+    assert_eq!((p.running, p.queued), (4, 3));
+    // Others' entries never carry them, whatever they send.
+    ui.update(Change {
+        running: Some(7),
+        queued: Some(2),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let u = ui
+        .peers()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "ui")
+        .unwrap();
+    assert_eq!((u.running, u.queued), (0, 0));
 }

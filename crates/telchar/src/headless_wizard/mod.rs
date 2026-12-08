@@ -107,6 +107,7 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
         runner: &runner,
         user_dirs: real.user_dirs.clone(),
         homes: real.user.homes.clone(),
+        requests: dash::bus_requests,
     };
     let mut d = dash::Dash::new(&sys);
     let mut term = ratatui::init();

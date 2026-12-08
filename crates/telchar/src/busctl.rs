@@ -39,6 +39,8 @@ fn observer() -> Member {
         accepts: false,
         kind: None,
         repositories: Vec::new(),
+        running: 0,
+        queued: 0,
     }
 }
 
@@ -72,12 +74,13 @@ pub async fn run(cwd: PathBuf, what: BusCmd) -> Result<()> {
             } else {
                 for p in peers {
                     println!(
-                        "{}  {}  {} · {}{}{}",
+                        "{}  {}  {} · {}{}{}{}",
                         p.name,
                         p.project,
                         p.agent,
                         p.model,
-                        if p.busy { " · busy" } else { "" },
+                        telchar_core::tool::bus::describe_state(&p),
+                        telchar_core::tool::bus::describe_load(&p),
                         if p.paused { " · paused" } else { "" },
                     );
                     // A headless agent's repositories (D110).

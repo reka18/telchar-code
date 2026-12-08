@@ -32,6 +32,7 @@ mod cli;
 mod configure;
 mod contextctl;
 mod headless;
+mod headless_queue;
 mod headless_sign;
 mod headless_wizard;
 mod links;
