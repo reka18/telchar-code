@@ -833,6 +833,9 @@ fn send(
     // Only a request names a repository or worktree; the agent checks
     // what they name.
     protocol::check_target(kind, target.repo.as_deref(), target.task.as_deref())?;
+    if to == "*" && (target.repo.is_some() || target.task.is_some()) {
+        return Err("a request to \"*\" can't name a repo or task: send it to one agent".into());
+    }
     if body.len() > MAX_BODY {
         return Err(format!(
             "the message is {} bytes; the most is {MAX_BODY}",

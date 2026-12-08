@@ -8,16 +8,20 @@
   the repository again before any turn and refuses one it doesn't list,
   or one that changed since it was added, naming its list, with no turn
   and no worktree. Each request then runs in a git worktree Telchar makes
-  from the default branch under `worktrees/REPO/TASK`, removed afterwards
-  when it's left clean, in that repository's own session; the first
+  from the default branch under `worktrees/REPO/TASK` (or on the agent's
+  existing branch for a named task), removed afterwards when it's left
+  clean, in that repository's own session; the first
   progress note says which repository, worktree and branch, and that it's
   the default when the request named none. The bus protocol stays
   version 1 ([D110](docs/decisions/d110.md)).
 - **A headless agent's request writes only its own worktree.** A turn may
   write the request's worktree and its repository's `.git`, each checked
-  again at every command, instead of every listed repository's `.git` for
-  the whole agent; the sandbox also checks a linked worktree's git folders
-  more strictly before letting a command write them. Fixes #240
+  again at every command (the project root is checked like the other
+  write folders), instead of every listed repository's `.git` for the
+  whole agent; the sandbox also checks a linked worktree's git folders
+  more strictly before letting a command write them. This is Telchar's
+  sandbox: it doesn't apply on the `claude-agent` provider with Claude
+  Code's own tools ([D96](DECISIONLOG.md#d96)). Fixes #240
   ([D110](docs/decisions/d110.md)).
 - **`telchar headless sign` across repositories.** At a terminal, an
   agent's repositories are signed one after another, each with its own

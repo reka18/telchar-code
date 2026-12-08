@@ -345,16 +345,23 @@ any turn:
    on a new branch `NAME/TASK`. `TASK` is the request's `task`, or made
    from its first words (`fix-the-date-test`, then `-2` and so on when
    that's taken). A `task` that names a worktree already there carries on
-   in it, on its branch, unless another request is working in it; one
-   that isn't this repository's worktree, or whose branch is taken
-   without one, is refused. A request naming a folder inside the
-   repository starts there.
+   in it, unless another request is working in it; one that isn't this
+   repository's worktree, or isn't on the agent's branch for that task
+   (`NAME/TASK`), is refused. A `task` whose branch `NAME/TASK` is there
+   without a worktree (you signed it and removed the worktree, say) gets a
+   new worktree on that branch, carrying on from its work. A request
+   naming a folder inside the repository starts there.
 3. **The sender is told** in a progress note: the repository (and that
    it's the default, when the request named none), the worktree and its
    branch.
 4. **The turn writes only** that worktree and the repository's `.git`
    (where its commits go), besides the agent's own write folders; each is
-   checked again at every command to still be that folder, not a symlink.
+   checked again at every command to still be that folder, not a symlink,
+   and the project root is checked like the other write folders. This is
+   Telchar's sandbox, so it doesn't hold on the `claude-agent` provider
+   with Claude Code's own tools (`"claude_tools": "claude"`), whose
+   commands Claude Code runs under its own rules
+   ([D96](../DECISIONLOG.md#d96)).
    It runs in the repository's own session: the most recent one of that
    repository's, or a new one. (An agent saved with one repository keeps
    its session, which becomes that repository's.) Your per-repo config
@@ -362,6 +369,10 @@ any turn:
 5. **Afterwards,** a worktree left clean, with no commits on its branch,
    is removed with its branch; one with work stays for you to review and
    [sign](headless.md#signing-an-agents-work-telchar-headless-sign).
+   While a request works in a worktree it holds a lock on it (a file in
+   the agent's `in-use/` folder); `telchar headless sign` reports such a
+   worktree instead of signing it, and holds the same lock while it
+   re-signs one, so no request starts in it meanwhile.
 
 Requests still run one at a time; how many at once (`parallel`) comes
 with D110's third stage.

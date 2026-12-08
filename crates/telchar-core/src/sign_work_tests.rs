@@ -2277,3 +2277,69 @@ fn an_agent_with_several_repositories_is_signed_one_repository_at_a_time() {
     assert_eq!(model(&["multi"]).unwrap().repo, f.repo);
     drop((h1, h2));
 }
+
+/// D110: `sign` holds a request's worktree while it re-signs it; one a
+/// request started in after the plan was made is left alone.
+#[test]
+fn a_worktree_a_request_starts_in_meanwhile_isnt_signed() {
+    let Some(k) = keys() else { return };
+    let f = Fixture::new();
+    let git = test_git();
+    let layout = crate::agents::Layout::new(&f.root.join("agents"), "w").unwrap();
+    let dir = layout.repo_worktrees("repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    let wt = dir.join("t");
+    fx(
+        &f.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "w/t",
+            wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    f.commit(&wt, "a", "a", b"A\n");
+    let before = f.tip("w/t");
+    let mut req = f.request(profile(&k));
+    req.worktrees = layout.worktrees();
+    req.mode = Mode::Keep;
+    req.held = Some((layout.clone(), "repo".into()));
+
+    /// Says yes, and a request takes the worktree as it does.
+    struct Racing {
+        layout: crate::agents::Layout,
+        taken: Option<crate::agent_requests::InUse>,
+    }
+    impl Io for Racing {
+        fn say(&mut self, _: &str) {}
+        fn show_diff(&mut self, _: &str, _: &[u8]) {}
+        fn confirm(&mut self, _: &str, _: &Plan) -> Result<bool> {
+            self.taken = crate::agent_requests::hold(&self.layout, "repo", "t").unwrap();
+            assert!(self.taken.is_some());
+            Ok(true)
+        }
+        fn edit(&mut self, initial: &[u8]) -> Result<Vec<u8>> {
+            Ok(initial.to_vec())
+        }
+    }
+    let mut io = Racing {
+        layout: layout.clone(),
+        taken: None,
+    };
+    let e = sign(&git, &req, &mut io, false).unwrap_err();
+    assert!(e.to_string().contains("meanwhile"), "{e}");
+    assert_eq!(f.tip("w/t"), before);
+    // Released: signed, and the request can't take it while that runs
+    // (it's free again after).
+    drop(io.taken.take());
+    let mut yes = says_yes();
+    assert!(matches!(
+        sign(&git, &req, &mut yes, false).unwrap(),
+        Outcome::Signed(_)
+    ));
+    assert_ne!(f.tip("w/t"), before);
+    assert!(!crate::agent_requests::in_use(&layout, "repo", "t"));
+}

@@ -113,13 +113,15 @@ a request to one session can carry:
 
 - **`repo`**: one of its repositories, by name (exactly as listed) or by
   path: its folder, or a folder inside it, in which case the work starts
-  there. The sending session turns `~/` and a relative path (from its
-  project folder) into an absolute one, and checks it against the list
-  before sending: a repository the agent doesn't list is refused there,
-  naming the list, and nothing is sent. Left out, the agent works in its
+  there. The sending session resolves `~/` and a relative path (from its
+  project folder) and checks it against the list before sending: a
+  repository the agent doesn't list is refused there, naming the list,
+  and nothing is sent. What it sends is what matched: the entry's name,
+  or the entry's path with the folder inside it. Left out, the agent works in its
   default repository.
 - **`task`**: a name (the agent name rule) for the worktree: a new one
-  with that name, or the one already there to carry on in. Left out, the
+  with that name, or the one already there to carry on in (or, when only
+  the agent's branch for it is left, a new worktree on that branch). Left out, the
   worktree is named from the request's first words.
 
 The agent checks the repository again before anything runs, and refuses

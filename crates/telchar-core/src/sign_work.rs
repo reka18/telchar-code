@@ -1904,19 +1904,25 @@ fn worktrees_of(git: &Git, repo: &Path, folder: &Path) -> Result<Vec<Worktree>> 
     worktrees(git, repo, folder)
 }
 
-/// Whether `w` is a worktree a running request of the agent in `layout`
-/// holds, in repository `repo` (D110): it's `worktrees/<repo>/<task>`, and
-/// the request's lock on it is taken.
-fn held_by_request(layout: &crate::agents::Layout, repo: &str, w: &Work) -> bool {
+/// The task of `w` when it's a request's worktree of the agent in
+/// `layout`, in repository `repo` (D110): `worktrees/<repo>/<task>`.
+fn request_task(layout: &crate::agents::Layout, repo: &str, w: &Work) -> Option<String> {
     let dir = layout.repo_worktrees(repo);
     let dir = dir.canonicalize().unwrap_or(dir);
     match (
         w.worktree.parent(),
         w.worktree.file_name().and_then(|t| t.to_str()),
     ) {
-        (Some(p), Some(task)) if p == dir => crate::agent_requests::in_use(layout, repo, task),
-        _ => false,
+        (Some(p), Some(task)) if p == dir => Some(task.to_string()),
+        _ => None,
     }
+}
+
+/// Whether `w` is a worktree a running request of the agent in `layout`
+/// holds, in repository `repo` (D110): the request's lock on it is taken.
+fn held_by_request(layout: &crate::agents::Layout, repo: &str, w: &Work) -> bool {
+    request_task(layout, repo, w)
+        .is_some_and(|task| crate::agent_requests::in_use(layout, repo, &task))
 }
 
 /// The arguments after `telchar headless sign` in a command's words, if
@@ -2590,7 +2596,25 @@ pub fn sign_with(
         }
         stop_on_hits(io, &hits, req.yes_forbidden)?;
     }
+    // Each request's worktree held while it's re-signed, so no request
+    // starts in it meanwhile (D110).
+    let mut holding = Vec::new();
+    if let Some((layout, name)) = &req.held {
+        for w in &ready {
+            let Some(task) = request_task(layout, name, w) else {
+                continue;
+            };
+            match crate::agent_requests::hold(layout, name, &task).map_err(|e| anyhow!(e))? {
+                Some(h) => holding.push(h),
+                None => bail!(
+                    "a request started working in {} meanwhile: nothing was changed",
+                    w.worktree.display()
+                ),
+            }
+        }
+    }
     let signed = sign_all(git, &plan.repo, p, &ready, req.mode, &messages)?;
+    drop(holding);
     let mut out = Vec::new();
     io.say("\nSigned and verified. Nothing was pushed; when you're ready:\n");
     for (s, w) in signed.iter().zip(&ready) {

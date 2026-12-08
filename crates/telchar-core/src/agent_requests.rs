@@ -246,11 +246,24 @@ pub fn in_use_file(layout: &Layout, repo: &str, task: &str) -> PathBuf {
     layout.dir().join("in-use").join(format!("{repo}--{task}"))
 }
 
-/// A worktree held by a running request: released when dropped (or when
-/// the process ends).
+/// A worktree held by a running request (or by `telchar headless sign`
+/// while it re-signs it): released when dropped (or when the process
+/// ends).
 #[derive(Debug)]
 pub struct InUse {
-    _file: std::fs::File,
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl InUse {
+    /// Remove its lock file (the worktree is gone), while still holding
+    /// it: anyone who opened the old file then finds it isn't the one at
+    /// the path any more ([`hold`]). Released when dropped, as ever.
+    pub fn remove_file(&self) {
+        if same_inode(&self.file, &self.path) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn open_lock(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
@@ -286,17 +299,45 @@ fn try_lock(_f: &std::fs::File, _exclusive: bool) -> bool {
 }
 
 /// Hold worktree `task` of `repo` for a request: `None` when another
-/// request holds it.
+/// request (or `sign`) holds it. A moment's wait rides over [`in_use`]'s
+/// probe, which takes a shared lock for an instant; a lock file removed
+/// meanwhile is opened again.
 pub fn hold(layout: &Layout, repo: &str, task: &str) -> Result<Option<InUse>, String> {
     let path = in_use_file(layout, repo, task);
     if let Some(dir) = path.parent() {
         agents::private_folder(dir)?;
     }
-    let f = open_lock(&path, true).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(try_lock(&f, true).then_some(InUse { _file: f }))
+    for _ in 0..40 {
+        let f = open_lock(&path, true).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !try_lock(&f, true) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+        if same_inode(&f, &path) {
+            return Ok(Some(InUse { file: f, path }));
+        }
+    }
+    Ok(None)
 }
 
-/// Whether a running request holds worktree `task` of `repo`.
+/// Whether open file `f` is still the file at `path`.
+#[cfg(unix)]
+fn same_inode(f: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (f.metadata(), std::fs::symlink_metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_inode(_f: &std::fs::File, _path: &Path) -> bool {
+    true
+}
+
+/// Whether a running request (or `sign`) holds worktree `task` of `repo`.
+/// It probes with a shared lock, released at once; [`hold`] waits that
+/// out.
 pub fn in_use(layout: &Layout, repo: &str, task: &str) -> bool {
     match open_lock(&in_use_file(layout, repo, task), false) {
         Ok(f) => !try_lock(&f, false),
@@ -321,7 +362,8 @@ pub struct Worktree {
     /// The ref it was branched from, or compared with when reused: the
     /// repository's default branch.
     pub base_ref: String,
-    /// Made for this request (not one a `task` named again).
+    /// Made for this request on a new branch (not one a `task` named
+    /// again, nor the agent's branch for it taken over).
     pub made: bool,
     pub in_use: InUse,
 }
@@ -369,7 +411,7 @@ pub fn open_worktree(
             let dir = folder.join(task);
             match std::fs::symlink_metadata(&dir) {
                 Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
-                    let branch = reusable(git, repo, &dir)?;
+                    let branch = reusable(git, repo, &dir, &branch_of(task))?;
                     (task.to_string(), dir, branch, false, in_use)
                 }
                 Ok(_) => {
@@ -379,15 +421,13 @@ pub fn open_worktree(
                     ))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // The agent's branch for the task, left without a
+                    // worktree (signed, say): carried on in a new one.
                     let branch = branch_of(task);
-                    if branch_taken(&branch) {
-                        return Err(format!(
-                            "the branch {branch} is in {} already, with no worktree: name another task",
-                            repo.name
-                        ));
-                    }
-                    make(git, repo, &dir, &branch, &base)?;
-                    (task.to_string(), dir, branch, true, in_use)
+                    let made = !branch_taken(&branch);
+                    let from = if made { Some(base.as_str()) } else { None };
+                    make(git, repo, &dir, &branch, from)?;
+                    (task.to_string(), dir, branch, made, in_use)
                 }
                 Err(e) => return Err(format!("{}: {e}", dir.display())),
             }
@@ -419,7 +459,7 @@ pub fn open_worktree(
                     repo.name
                 )
             })?;
-            make(git, repo, &dir, &branch, &base)?;
+            make(git, repo, &dir, &branch, Some(&base))?;
             (task, dir, branch, true, in_use)
         }
     };
@@ -437,15 +477,23 @@ pub fn open_worktree(
     })
 }
 
-/// `git worktree add -b BRANCH DIR BASE` in `repo`, then check the folder
-/// git made: a real folder at `dir`, made private.
-fn make(git: &Git, repo: &Repository, dir: &Path, branch: &str, base: &str) -> Result<(), String> {
+/// `git worktree add -b BRANCH DIR BASE` in `repo` (with no `base`, on
+/// the existing `BRANCH`), then check the folder git made: a real folder
+/// at `dir`, made private.
+fn make(
+    git: &Git,
+    repo: &Repository,
+    dir: &Path,
+    branch: &str,
+    base: Option<&str>,
+) -> Result<(), String> {
     let d = dir.to_string_lossy();
-    git.out(
-        &repo.path,
-        &["worktree", "add", "-q", "-b", branch, "--", &d, base],
-    )
-    .map_err(|e| format!("couldn't make the worktree {d}: {e:#}"))?;
+    let args: Vec<&str> = match base {
+        Some(base) => vec!["worktree", "add", "-q", "-b", branch, "--", &d, base],
+        None => vec!["worktree", "add", "-q", "--", &d, branch],
+    };
+    git.out(&repo.path, &args)
+        .map_err(|e| format!("couldn't make the worktree {d}: {e:#}"))?;
     if !crate::sandbox::still_folder(dir) {
         return Err(format!(
             "{d} isn't the folder git was asked to make: refusing it"
@@ -461,8 +509,9 @@ fn make(git: &Git, repo: &Repository, dir: &Path, branch: &str, base: &str) -> R
 }
 
 /// Whether `dir` is a worktree of `repo` that a request may carry on in:
-/// its top folder, with `repo`'s git folder, on a branch. The branch.
-fn reusable(git: &Git, repo: &Repository, dir: &Path) -> Result<String, String> {
+/// its top folder, with `repo`'s git folder, on the branch `want` (the
+/// agent's `NAME/<task>`). The branch.
+fn reusable(git: &Git, repo: &Repository, dir: &Path, want: &str) -> Result<String, String> {
     let not = |why: &str| {
         format!(
             "{} isn't a worktree of {} to carry on in: {why}",
@@ -490,6 +539,11 @@ fn reusable(git: &Git, repo: &Repository, dir: &Path) -> Result<String, String> 
         .ok()
         .filter(|b| !b.is_empty())
         .ok_or_else(|| not("no branch is checked out"))?;
+    // Only the agent's own branch for it, so tidying it never deletes
+    // another branch.
+    if branch != want {
+        return Err(not(&format!("it's on {branch}, not {want}")));
+    }
     Ok(branch)
 }
 
@@ -540,6 +594,7 @@ pub fn finish_worktree(git: &Git, repo: &Repository, wt: &Worktree) -> Result<bo
     let d = wt.dir.to_string_lossy();
     git.out(&repo.path, &["worktree", "remove", &d])
         .map_err(|e| format!("{e:#}"))?;
+    wt.in_use.remove_file();
     git.out(&repo.path, &["branch", "-D", &wt.branch])
         .map_err(|e| format!("{e:#}"))?;
     Ok(true)

@@ -208,14 +208,22 @@ pub fn match_repo(
         )
     };
     let real = path.canonicalize().map_err(|_| not())?;
+    // Sent as the entry (its name), or the entry's path with the folder
+    // inside it: what was matched, not the path as typed, which could
+    // change before the agent reads it.
     for r in &peer.repositories {
         let listed = Path::new(&r.path);
-        if real
+        let Some(top) = real
             .ancestors()
-            .any(|a| a == listed || crate::agents::same_file(a, listed))
-        {
-            return Ok((path.display().to_string(), r.name.clone()));
+            .find(|a| *a == listed || crate::agents::same_file(a, listed))
+        else {
+            continue;
+        };
+        let inside = real.strip_prefix(top).unwrap_or(Path::new(""));
+        if inside.as_os_str().is_empty() {
+            return Ok((r.name.clone(), r.name.clone()));
         }
+        return Ok((listed.join(inside).display().to_string(), r.name.clone()));
     }
     Err(not())
 }
@@ -405,7 +413,13 @@ mod tests {
         );
         assert_eq!(
             ok(&a.display().to_string(), &b).unwrap(),
-            (a.display().to_string(), "repo-a".into())
+            ("repo-a".into(), "repo-a".into())
+        );
+        // Through a link: the entry's own path is sent.
+        std::os::unix::fs::symlink(&a, b.join("link-a")).unwrap();
+        assert_eq!(
+            ok("link-a/src", &b).unwrap(),
+            (a.join("src").display().to_string(), "repo-a".into())
         );
         // `~/` from the home, relative from the project folder: sent as
         // absolute paths.

@@ -90,7 +90,9 @@ pub struct Settings {
     /// checked (a headless agent's request: its worktree and its
     /// repository's `.git`, D110). Never read from config. Each is checked
     /// again whenever a command's policy is made ([`still_folder`]) and left
-    /// out if it's no longer that folder.
+    /// out if it's no longer that folder. When there are any, they replace
+    /// the project folder and its git folders: the project root is checked
+    /// like the other write folders.
     #[serde(skip)]
     pub checked: Vec<PathBuf>,
 }
@@ -1157,10 +1159,17 @@ fn write_folders(inp: &Inputs<'_>, tmpdir: &Path) -> Vec<PathBuf> {
             write.push(p);
         }
     };
-    if let Some(p) = inp.project {
-        add(p.to_path_buf());
-        for g in git_dirs(p) {
-            add(g);
+    // A session Telchar gave checked folders (a headless agent's request,
+    // D110) writes those, its project root among them, pinned when the
+    // session opened and checked like the others below; its git folders
+    // are its repository's `.git`, checked too. Nothing is taken from the
+    // root's own `.git` file, which its commands can change.
+    if inp.settings.checked.is_empty() {
+        if let Some(p) = inp.project {
+            add(p.to_path_buf());
+            for g in git_dirs(p) {
+                add(g);
+            }
         }
     }
     add(tmpdir.to_path_buf());

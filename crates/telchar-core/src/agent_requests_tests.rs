@@ -499,13 +499,45 @@ fn a_task_names_a_worktree_to_make_or_carry_on_in() {
     let other = w.open(Some("repo-b"), Some("fix"), "x").unwrap();
     assert_ne!(other.dir, dir);
     drop(other);
-    // A branch with that name but no worktree: refused, not taken over.
+    // The agent's branch for a task, left with no worktree (D110's
+    // confirmed departures, 2026-12-07): taken over in a new worktree, its work kept.
+    let kept = git(&w.a, &["rev-parse", "HEAD"]);
     git(&w.a, &["branch", "worker/orphan"]);
-    let e = w.open(Some("repo-a"), Some("orphan"), "x").unwrap_err();
+    let orphan = w.open(Some("repo-a"), Some("orphan"), "x").unwrap();
+    assert!(!orphan.made, "carried on in, not made");
+    assert_eq!(orphan.branch, "worker/orphan");
+    assert_eq!(
+        git(&orphan.dir, &["symbolic-ref", "--short", "HEAD"]),
+        "worker/orphan"
+    );
+    assert_eq!(git(&orphan.dir, &["rev-parse", "HEAD"]), kept);
+    drop(orphan);
+    // Checked out elsewhere (in the main checkout): git refuses, and so
+    // does the request.
+    git(&w.a, &["branch", "worker/busy"]);
+    git(&w.a, &["checkout", "-q", "worker/busy"]);
+    let e = w.open(Some("repo-a"), Some("busy"), "x").unwrap_err();
+    assert!(e.contains("couldn't make the worktree"), "{e}");
+    git(&w.a, &["checkout", "-q", "main"]);
+}
+
+/// A worktree a `task` names is carried on in only on the agent's own
+/// branch for it, so tidying it never deletes another branch.
+#[test]
+fn a_task_carries_on_only_on_the_agents_own_branch() {
+    let w = world();
+    let wt = w.open(Some("repo-a"), Some("mine"), "x").unwrap();
+    let dir = wt.dir.clone();
+    drop(wt);
+    // Switched to a branch of the user's (by the model, say).
+    git(&dir, &["checkout", "-q", "-b", "users-branch"]);
+    let e = w.open(Some("repo-a"), Some("mine"), "x").unwrap_err();
     assert!(
-        e.contains("worker/orphan") && e.contains("name another task"),
+        e.contains("users-branch") && e.contains("worker/mine"),
         "{e}"
     );
+    assert!(dir.is_dir());
+    assert!(!git(&w.a, &["branch", "--list", "users-branch"]).is_empty());
 }
 
 /// Security: a `task` naming a folder that isn't this repository's
@@ -556,8 +588,11 @@ fn a_clean_worktree_is_removed_with_its_branch_and_one_with_work_kept() {
     let g = crate::sign_work::Git::new();
     let t = w.resolve(None).unwrap();
     let wt = w.open(None, None, "nothing to do").unwrap();
+    let lock = in_use_file(&w.layout(), "repo-a", &wt.task);
+    assert!(lock.exists());
     assert!(finish_worktree(&g, &t.repo, &wt).unwrap());
     assert!(!wt.dir.exists());
+    assert!(!lock.exists(), "its lock file goes with it");
     assert!(git(&w.a, &["branch", "--list", &wt.branch]).is_empty());
     // A commit: kept.
     let wt = w.open(None, None, "commit").unwrap();
@@ -599,6 +634,42 @@ fn a_worktree_in_use_is_held_until_the_request_ends() {
     std::os::unix::fs::symlink(w.base.join("target"), &f).unwrap();
     assert!(hold(&l, "repo-a", "u").is_err());
     assert!(!w.base.join("target").exists());
+    // A lock file removed while held: a holder of the old file isn't
+    // fooled, and the next one gets a new file.
+    let h = hold(&l, "repo-a", "v").unwrap().unwrap();
+    let path = in_use_file(&l, "repo-a", "v");
+    let stale = std::fs::File::open(&path).unwrap();
+    h.remove_file();
+    assert!(!path.exists());
+    drop(h);
+    drop(stale);
+    let again = hold(&l, "repo-a", "v").unwrap().unwrap();
+    assert!(path.exists() && in_use(&l, "repo-a", "v"));
+    drop(again);
+}
+
+/// Probing whether a worktree is in use (`sign` does, from another
+/// process) never makes a request's hold on it fail.
+#[test]
+fn probing_never_makes_a_hold_fail() {
+    let w = world();
+    let l = w.layout();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let probe = s.spawn(|| {
+            let mut n = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) && n < 5_000 {
+                let _ = in_use(&l, "repo-a", "p");
+                n += 1;
+            }
+        });
+        for _ in 0..200 {
+            let h = hold(&l, "repo-a", "p").unwrap();
+            assert!(h.is_some(), "a probe made the hold fail");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        probe.join().unwrap();
+    });
 }
 
 /// Security (#240): a request writes only its own worktree and its

@@ -1012,6 +1012,68 @@ fn a_worktrees_git_file_cant_name_another_folder() {
     drop(main);
 }
 
+/// D110, #240: a session with checked folders (a headless agent's
+/// request) writes those and nothing its project's `.git` file names,
+/// even records git would accept that were put in another repository's
+/// git folder; its project root is a write folder only as a checked one.
+#[test]
+fn checked_folders_replace_the_project_and_its_git_file() {
+    let d = tempfile::tempdir().unwrap();
+    let b = d.path().canonicalize().unwrap();
+    let (_main, wt, _own, common) = linked_worktree(&b);
+    let (_m2, _wt2, _own2, common2) = linked_worktree(&b.join("two"));
+    // Records for this worktree planted in the other repository's git
+    // folder, and the worktree's `.git` file pointed at them.
+    let planted = common2.join("worktrees/planted");
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(
+        planted.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(planted.join("commondir"), "../..\n").unwrap();
+    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", planted.display())).unwrap();
+    assert_eq!(
+        git_dirs(&wt),
+        vec![planted.clone(), common2.clone()],
+        "they pass every check git_dirs can make"
+    );
+    let settings = Settings {
+        checked: vec![wt.clone(), common.clone()],
+        ..Default::default()
+    };
+    let tmp = b.join("tmp");
+    let inputs = Inputs {
+        project: Some(&wt),
+        session_id: "ses_planted",
+        settings: &settings,
+        grants: &[],
+        rules: &[],
+        env: None,
+        gpg_homes: &[],
+    };
+    let w = write_folders(&inputs, &tmp);
+    assert!(w.contains(&wt) && w.contains(&common), "{w:?}");
+    assert!(
+        !w.iter()
+            .any(|p| p.starts_with(&common2) || common2.starts_with(p)),
+        "{w:?}"
+    );
+    // The root swapped for a link: no longer written, nor what it leads to.
+    let aside = b.join("aside");
+    std::fs::rename(&wt, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &wt).unwrap();
+    let w = write_folders(&inputs, &tmp);
+    assert!(!w.contains(&wt) && !w.contains(&aside), "{w:?}");
+    // Without checked folders, as before: the project and its git folders.
+    let plain = Settings::default();
+    let inputs = Inputs {
+        settings: &plain,
+        ..inputs
+    };
+    assert!(write_folders(&inputs, &tmp).contains(&aside));
+}
+
 /// D110, #240: a folder Telchar checked (`checked`) is a write folder only
 /// while it's still that folder: a link, a file or nothing in its place,
 /// or a link on its way, leaves it out. It's never read from config.
@@ -3001,4 +3063,84 @@ fn the_policy_protects_the_viewer_copies() {
     assert!(!p.writes(&c));
     assert!(!p.writes(&canonical(&folder).join("x.terminal")));
     let _ = std::fs::remove_dir_all(t.b.viewer_dir(&t.own).unwrap());
+}
+
+/// D110 (#240), under the real sandbox: a headless agent's request, whose
+/// session has its worktree and its repository's `.git` as checked
+/// folders, writes and commits in its worktree, and can't write another
+/// request's worktree, another repository's `.git` (also through records
+/// planted for its own `.git` file), or its root once that's been
+/// swapped for a link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requests_commands_write_only_its_worktree_and_its_repositorys_git() {
+    if !git_ok() {
+        return;
+    }
+    let (env, _) = allow_all();
+    let b = env.root();
+    let (_main, wt, _own, common) = linked_worktree(&b.join("one"));
+    let (_m2, other_wt, _own2, common2) = linked_worktree(&b.join("two"));
+    let jobs = Jobs::default();
+    jobs.set_sandbox(Some(Settings {
+        checked: vec![wt.clone(), common.clone()],
+        caches: Some(false),
+        ..Default::default()
+    }));
+    let ctx = crate::tool::Ctx {
+        cwd: wt.clone(),
+        root: wt.clone(),
+        jobs: Some(jobs),
+        ..env.ctx()
+    };
+    let cmd =
+        format!("echo mine > mine.txt && {GIT} add mine.txt && {GIT} commit -q -m mine && echo ok");
+    let Some(o) = sandboxed(&ctx, &cmd).await else {
+        return;
+    };
+    assert!(o.contains("ok"), "{o}");
+    assert!(wt.join("mine.txt").is_file());
+    // Another request's worktree, another repository's `.git` (each
+    // computed, as the analysis can't see it, so only the sandbox stops
+    // it).
+    let named = b.join("target");
+    let write_to = |dir: &Path| {
+        std::fs::write(&named, dir.display().to_string()).unwrap();
+        format!("echo pwn > \"$(cat '{}')/f\"", named.display())
+    };
+    let o = sandboxed(&ctx, &write_to(&other_wt)).await.unwrap();
+    assert!(!other_wt.join("f").exists(), "{o}");
+    let o = sandboxed(&ctx, &write_to(&common2)).await.unwrap();
+    assert!(!common2.join("f").exists(), "{o}");
+    // Records planted for its `.git` file in the other repository (by the
+    // test: the request can't write there) give it nothing there.
+    let planted = common2.join("worktrees/planted");
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(
+        planted.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(planted.join("commondir"), "../..\n").unwrap();
+    let o = sandboxed(
+        &ctx,
+        &format!("printf 'gitdir: %s\\n' '{}' > .git", planted.display()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        std::fs::read_to_string(wt.join(".git"))
+            .unwrap()
+            .contains("planted"),
+        "{o}"
+    );
+    let o2 = sandboxed(&ctx, &write_to(&common2)).await.unwrap();
+    assert!(!common2.join("f").exists(), "{o}\n{o2}");
+    // Its root swapped for a link to another folder: not written there.
+    let aside = b.join("aside");
+    std::fs::create_dir_all(&aside).unwrap();
+    let kept = b.join("kept");
+    std::fs::rename(&wt, &kept).unwrap();
+    std::os::unix::fs::symlink(&aside, &wt).unwrap();
+    let o = sandboxed(&ctx, &write_to(&wt)).await.unwrap();
+    assert!(!aside.join("f").exists(), "{o}");
 }

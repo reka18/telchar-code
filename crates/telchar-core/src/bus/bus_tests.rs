@@ -1924,6 +1924,13 @@ async fn repo_and_task_round_trip_and_peers_list_repositories() {
         .send_request("sk-work", "x", 0, Some("a\nb"), None)
         .await
         .is_err());
+    // Nor on a request to every session.
+    let e = ui
+        .send_request("*", "x", 0, Some("repo-a"), None)
+        .await
+        .unwrap_err();
+    assert!(e.contains("\"*\""), "{e}");
+    assert!(ui.send_request("*", "x", 0, None, Some("t")).await.is_err());
     // The response itself still goes.
     agent
         .send("", Kind::Response, "done", Some(&req.id), 0)
