@@ -103,8 +103,18 @@ fn answers_round_trip_in_full_and_with_every_default() {
     let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
     assert_eq!(
         keys,
-        ["asks", "git", "name", "read_only", "signing", "version"]
+        [
+            "asks",
+            "git",
+            "name",
+            "read_only",
+            "repository",
+            "signing",
+            "version"
+        ]
     );
+    // `repository` is version 2's marker for older Telchars, nothing more.
+    assert_eq!(v["repository"], moved_marker());
     assert_eq!(v["signing"], json!({"by": "user", "profile": {}}));
 }
 
@@ -1024,7 +1034,7 @@ fn a_saved_version_1_agent_loads_unchanged_and_becomes_version_2_only_when_saved
     save(&w.root, &loaded, Mode::Update, &user(&w)).unwrap();
     let v: Value = serde_json::from_slice(&std::fs::read(l.answers()).unwrap()).unwrap();
     assert_eq!(v["version"], VERSION);
-    assert!(v.get("repository").is_none());
+    assert_eq!(v["repository"], moved_marker(), "the marker, not a path");
     assert_eq!(v["default_repository"], "app");
     assert_eq!(v["parallel"], 1);
     assert_eq!(
@@ -1411,7 +1421,11 @@ fn property_versions_read_and_write_back_the_same() {
             a.default_repository = Some(rng.pick(&a.repositories).name.clone());
         }
         let v = serde_json::to_value(&a).unwrap();
-        assert!(v.get("repository").is_none(), "{v}");
+        if a.version >= 2 {
+            assert_eq!(v["repository"], moved_marker(), "{v}");
+        } else {
+            assert!(v.get("repository").is_none(), "{v}");
+        }
         let back: Answers = serde_json::from_value(v.clone()).unwrap();
         assert_eq!(back, a, "{v}");
         // A version 1 file.
