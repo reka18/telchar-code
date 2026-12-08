@@ -566,15 +566,19 @@ async fn stop_task_stops_one_agent_and_close_still_stops_everything() {
         .await
         .unwrap();
     assert_eq!(run.requests("stop_task")[0]["request"]["task_id"], AGENT);
-    until("the agent ended", || {
-        t.registry.agents("bg-stop").is_empty()
+    // `task_updated` said killed, which already ends the agent; the
+    // notification after it, stopped. They are applied one at a time, so
+    // wait for the notification's status rather than for the agent to end
+    // (#231).
+    until("the agent's status became stopped", || {
+        t.registry
+            .tasks("bg-stop")
+            .first()
+            .is_some_and(|t| t.status.as_deref() == Some("stopped"))
     })
     .await;
-    // `task_updated` said killed; the notification after it, stopped.
-    assert_eq!(
-        t.registry.tasks("bg-stop")[0].status.as_deref(),
-        Some("stopped")
-    );
+    assert!(t.registry.agents("bg-stop").is_empty());
+    assert_eq!(t.registry.tasks("bg-stop").len(), 1);
     t.close().await;
     assert!(run.closed.is_open());
     check(&t.fake);
