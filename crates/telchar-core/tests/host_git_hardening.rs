@@ -211,47 +211,30 @@ fn no_planted_program_runs_and_the_decoy_is_untouched() {
     );
     assert_clean(w, "the review diff");
 
-    // Snapshot capture, diff and restore; then the same with a hook and
-    // a filter planted in the snapshot repository itself.
-    let snaps_base = root.parent().unwrap().join("snaps");
+    // Undo's checkpoints run no git at all (D111): a turn's copy, its
+    // diff, undo and redo leave the planted programs unrun.
+    let snaps_base = root.parent().unwrap().join("file-history");
     let s = Snapshots::new(root, &snaps_base).unwrap();
-    let before = s.capture().unwrap();
+    let sid = "host-git-hardening";
+    let start = s.begin(sid).unwrap();
+    telchar_core::snapshot::track(sid, &root.join("a.txt"));
     std::fs::write(root.join("a.txt"), "three\n").unwrap();
-    let after = s.capture().unwrap();
-    assert!(s.diff(&before, &after).unwrap().contains("+three"));
-    s.restore(&before).unwrap();
+    let end = s.end(sid).unwrap();
+    assert!(s
+        .diff(std::slice::from_ref(&start), &start, &end)
+        .unwrap()
+        .contains("+three"));
+    let (_, redo) = s.undo(sid, &start).unwrap();
     assert_eq!(
         std::fs::read_to_string(root.join("a.txt")).unwrap(),
         "two\n"
     );
-    assert_clean(w, "a snapshot");
-    let snap_git = std::fs::read_dir(&snaps_base)
-        .unwrap()
-        .flatten()
-        .next()
-        .unwrap()
-        .path();
-    let evil = root.parent().unwrap().join("evil.sh");
-    std::fs::create_dir_all(snap_git.join("hooks")).unwrap();
-    telchar_test_support::write_executable(
-        snap_git.join("hooks/post-checkout"),
-        std::fs::read(&evil).unwrap(),
-    );
-    let mut cfg = std::fs::read_to_string(snap_git.join("config")).unwrap();
-    cfg.push_str(&format!(
-        "[filter \"evil\"]\n\tclean = {e}\n\tsmudge = {e}\n[core]\n\tfsmonitor = {e}\n",
-        e = evil.display()
-    ));
-    std::fs::write(snap_git.join("config"), cfg).unwrap();
-    std::fs::write(root.join("a.txt"), "four\n").unwrap();
-    let later = s.capture().unwrap();
-    s.restore(&after).unwrap();
+    s.redo(sid, &redo).unwrap();
     assert_eq!(
         std::fs::read_to_string(root.join("a.txt")).unwrap(),
         "three\n"
     );
-    s.restore(&later).unwrap();
-    assert_clean(w, "a snapshot with a planted snapshot config");
+    assert_clean(w, "a checkpoint");
 
     // Worktree create, list and remove.
     let wt_base = root.parent().unwrap().join("worktrees");
@@ -276,6 +259,7 @@ fn no_planted_program_runs_and_the_decoy_is_untouched() {
     );
     assert_clean(w, "creating a worktree");
     // A worktree-scoped config planted too.
+    let evil = root.parent().unwrap().join("evil.sh");
     fixture_git(root, &["config", "extensions.worktreeConfig", "true"]);
     std::fs::write(
         root.join(".git/worktrees/hostile/config.worktree"),

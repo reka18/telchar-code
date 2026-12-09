@@ -122,8 +122,8 @@ pub struct Options {
     /// beside `remote.db` when `None`.
     pub shares: Option<PathBuf>,
     pub share_limits: super::shares::Limits,
-    /// Where the snapshot repositories are, read for a session's changes:
-    /// `snapshot` beside the database when `None`.
+    /// Where the turns' file checkpoints are, read for a session's
+    /// changes: `file-history` beside the database when `None`.
     pub snapshots: Option<PathBuf>,
     /// Tests only: stands in for the endpoint's home relay (the URL once
     /// it has one), so a test needs no relay server. `None` reads the
@@ -2043,7 +2043,7 @@ async fn route(
                     .db
                     .parent()
                     .unwrap_or(Path::new("."))
-                    .join("snapshot")
+                    .join("file-history")
             }),
             mark_read,
             read_marks,

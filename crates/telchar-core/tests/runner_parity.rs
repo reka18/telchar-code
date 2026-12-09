@@ -1731,44 +1731,34 @@ async fn oc_subagent_reports_a_cancelled_child() {
 
 // --- Revert (session-revert.test.ts) ---
 
-fn git_available() -> bool {
-    std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
+// `session-revert.test.ts`: a rename the turn's patch tool made is undone
+// and redone without losing either path. Adapted: the rename is a patch
+// move, since undo tracks only what Telchar's tools change (D111).
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_session_revert_undoes_and_restores_a_file_rename_without_losing_either_path() {
-    if !git_available() {
-        return;
-    }
     let mut t = start(Setup {
-        extra: json!({"snapshots": true}),
+        extra: json!({"snapshots": true, "model": "fake/gpt-5"}),
         store: true,
         ..Default::default()
     })
     .await;
     let root = t.dir.path().canonicalize().unwrap();
     std::fs::write(root.join("old name.txt"), "Preserve this content.\n").unwrap();
-    std::fs::write(root.join("unrelated.txt"), "Unrelated content.\n").unwrap();
     t.push([
         call(
             "c1",
-            "shell",
-            json!({"command": "mv 'old name.txt' 'new name.txt'", "description": "rename"}),
+            "patch",
+            json!({"patchText": "*** Begin Patch\n*** Update File: old name.txt\n*** Move to: new name.txt\n@@\n-Preserve this content.\n+Preserve this content.\n*** End Patch"}),
         ),
         text("Renamed"),
     ]);
     t.prompt("Rename the file").await.unwrap();
-    assert!(root.join("new name.txt").exists());
-    // An edit made after the turn is not the turn's to undo.
-    std::fs::write(root.join("unrelated.txt"), "Keep this later edit.\n").unwrap();
+    assert!(root.join("new name.txt").exists(), "{:?}", results(&t.s));
+    assert!(!root.join("old name.txt").exists());
     let db = t.store();
     let snaps = Snapshots::for_project(&root).unwrap();
     let mut changes = session::undo(&db, &t.s.id, &snaps).unwrap().unwrap();
-    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    changes.changes.sort_by(|a, b| a.path.cmp(&b.path));
     assert_eq!(
         changes
             .iter()
@@ -1781,15 +1771,88 @@ async fn oc_session_revert_undoes_and_restores_a_file_rename_without_losing_eith
         std::fs::read_to_string(root.join("old name.txt")).unwrap(),
         "Preserve this content.\n"
     );
-    assert_eq!(
-        std::fs::read_to_string(root.join("unrelated.txt")).unwrap(),
-        "Keep this later edit.\n"
-    );
     session::redo(&db, &t.s.id, &snaps).unwrap().unwrap();
     assert!(!root.join("old name.txt").exists());
     assert_eq!(
         std::fs::read_to_string(root.join("new name.txt")).unwrap(),
         "Preserve this content.\n"
+    );
+}
+
+// Undo restores what Telchar's own tools changed (D111): a file written
+// or edited goes back, a shell command's rename stays (as in Claude Code),
+// and an edit made after the turn is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_restores_the_files_the_turns_tools_changed_and_redo_reapplies_them() {
+    let mut t = start(Setup {
+        extra: json!({"snapshots": true}),
+        store: true,
+        ..Default::default()
+    })
+    .await;
+    let root = t.dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("old name.txt"), "Preserve this content.\n").unwrap();
+    std::fs::write(root.join("edited.txt"), "before\n").unwrap();
+    std::fs::write(root.join("unrelated.txt"), "Unrelated content.\n").unwrap();
+    t.push([
+        call(
+            "c1",
+            "shell",
+            json!({"command": "mv 'old name.txt' 'new name.txt'", "description": "rename"}),
+        ),
+        call(
+            "c2",
+            "write",
+            json!({"path": "made.txt", "content": "made\n"}),
+        ),
+        call(
+            "c3",
+            "edit",
+            json!({"path": "edited.txt", "oldString": "before", "newString": "after"}),
+        ),
+        text("Done"),
+    ]);
+    t.prompt("Change the files").await.unwrap();
+    assert!(root.join("new name.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("edited.txt")).unwrap(),
+        "after\n"
+    );
+    // An edit made after the turn is not the turn's to undo.
+    std::fs::write(root.join("unrelated.txt"), "Keep this later edit.\n").unwrap();
+    let db = t.store();
+    let snaps = Snapshots::for_project(&root).unwrap();
+    let mut changes = session::undo(&db, &t.s.id, &snaps).unwrap().unwrap();
+    assert_eq!(changes.note(), None);
+    changes.changes.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(
+        changes
+            .iter()
+            .map(|c| (c.path.as_str(), c.status))
+            .collect::<Vec<_>>(),
+        [("edited.txt", 'M'), ("made.txt", 'A')]
+    );
+    assert!(!root.join("made.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("edited.txt")).unwrap(),
+        "before\n"
+    );
+    // The shell's rename isn't tracked, so it stays.
+    assert!(root.join("new name.txt").exists());
+    assert!(!root.join("old name.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("unrelated.txt")).unwrap(),
+        "Keep this later edit.\n"
+    );
+    let redone = session::redo(&db, &t.s.id, &snaps).unwrap().unwrap();
+    assert_eq!(redone.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(root.join("made.txt")).unwrap(),
+        "made\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("edited.txt")).unwrap(),
+        "after\n"
     );
     assert_eq!(
         std::fs::read_to_string(root.join("unrelated.txt")).unwrap(),

@@ -133,7 +133,7 @@ Every error body is:
 | `offset` | 409 | A shared file's piece that doesn't start where the upload stands: the error's `offset` says where it does. |
 | `incomplete` | 409 | A message names a shared file that hasn't finished uploading. |
 | `checksum` | 422 | A shared file whose SHA-256 isn't the one given at the start. The upload is deleted. |
-| `no_snapshots` | 409 | An undo or redo in a project whose file snapshots are off. |
+| `no_snapshots` | 409 | An undo or redo in a project whose file checkpoints are off. |
 | `unsupported` | 409 | The process holding the session can't do this (an editor's session can't be undone from a device). |
 | `busy` | 409 | A turn is running in the session (or still stopping). |
 | `closed` | 409 | No process holds the session, so nothing can run it. Open it on the machine first. |
@@ -1337,15 +1337,15 @@ POST /v1/sessions/{id}/redo
 ```
 
 As `/undo` and `/redo` at the terminal: an undo restores the files the
-session's latest visible turn changed (from its file snapshots) and hides
-its messages; a redo puts back the latest undo, if nothing came since.
+session's latest visible turn's tools changed (from its checkpoint,
+[D111](decisions/d111.md)) and hides its messages; a redo puts back the latest undo, if nothing came since.
 The session must be idle.
 
 | Status | |
 |---|---|
-| 200 | `{"done": true, "files": ["src/a.rs"]}`: the paths restored. `{"done": false, "files": []}`: nothing to undo or redo. |
+| 200 | `{"done": true, "files": ["src/a.rs"]}`: the paths restored. `{"done": false, "files": []}`: nothing to undo or redo. A `done` answer has a `note` too when not everything was restored (links skipped, files that couldn't be written, copies gone), as the terminal shows it; without one, all went as asked. |
 | 409 `busy` | A turn is running. |
-| 409 `no_snapshots` | The project keeps no file snapshots (`"snapshots": false`). |
+| 409 `no_snapshots` | The project keeps no file checkpoints (`"snapshots": false`). |
 | 409 `unsupported` | An editor (ACP) holds the session: its history is the editor's, so undo there. |
 
 A `done` undo or redo sends `reset {"reason": "history"}` as a numbered
@@ -1358,13 +1358,15 @@ turn`. It's in the audit log as `undo` or `redo`.
 GET /v1/sessions/{id}/diff?scope=turn
 ```
 
-What the session's turns changed in its files, from their snapshots:
-`scope=turn` (the default) is the latest visible turn, from its start to
-its end; `scope=session` is every visible turn, from the first one's
-start to the last one's end. Undone turns don't count. Changes made
-outside a turn (by you, at the machine) after the last one ended aren't
-in it. It's read from the session store and the snapshots, so it works
-for a closed session too.
+What the session's turns changed in the files their tools changed, from
+their checkpoints ([D111](decisions/d111.md)): `scope=turn` (the default)
+is the latest visible turn, from its start to its end; `scope=session` is
+every visible turn, from the first one's start to the last one's end.
+Undone turns don't count. Files only a shell command changed aren't in
+it. No end state is copied: a file's state at a turn's end is the next
+turn's copy of it, or the file as it is now, so changes made since to a
+file a turn's tools changed are in it. It's read from the session store and the checkpoints, so
+it works for a closed session too.
 
 ```json
 {"scope": "turn", "files": [{"path": "src/a.rs", "status": "modified"}],

@@ -2,8 +2,8 @@
 //! `vcs.branch.list` and `session.diff` produce it: the project's changes
 //! against a base branch (`All`: the branch's commits and local changes;
 //! `Committed`: its commits only), its uncommitted changes against `HEAD`,
-//! or the files the session's last turn changed (from the snapshot store
-//! that undo uses).
+//! or the files the session's last turn changed (from the file checkpoints
+//! undo uses, D111).
 //!
 //! Every read is bounded. Git's patch output is read up to a total cap and
 //! the files past it keep no patch; untracked files are read only when they
@@ -728,8 +728,8 @@ fn empty_tree_changes(dir: &Path, scope: &[String]) -> Result<Vec<FileDiff>, Str
     changes(|| git(dir), &[&empty], scope)
 }
 
-/// What the session's last finished turn changed: its start snapshot
-/// against its last end snapshot (turns undone are skipped).
+/// What the session's last finished turn changed: its checkpoint's start
+/// against its last end (turns undone are skipped).
 pub fn turn_diff(
     store: &telchar_core::store::Store,
     session: &str,
@@ -759,7 +759,28 @@ pub fn turn_diff(
     let Some((from, to)) = range else {
         return Ok(vec![]);
     };
-    changes(|| snaps.command(), &[&from, &to], &[])
+    let chain = telchar_core::snapshot::session_chain(store, session, &entries);
+    let files = snaps
+        .files(&chain, &from, &to)
+        .map_err(|e| format!("{e:#}"))?;
+    let mut total = 0;
+    Ok(files
+        .into_iter()
+        .map(|f| {
+            let status = match f.change.status {
+                'A' => Status::Added,
+                'D' => Status::Deleted,
+                _ => Status::Modified,
+            };
+            let patch = f.patch(CONTEXT as usize);
+            total += patch.len();
+            if total > MAX_TOTAL {
+                // Past the cap: listed, with no patch.
+                return FileDiff::from_patch(&f.change.path, status, "");
+            }
+            FileDiff::from_patch(&f.change.path, status, &patch)
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1080,18 +1101,21 @@ mod tests {
         assert!(big.hunks.is_empty());
     }
 
-    // The last turn: its start snapshot against its end, with turns undone
-    // skipped, from the snapshot store undo uses.
+    // The last turn: its checkpoint's start against its end, with turns
+    // undone skipped, from the checkpoints undo uses (D111). Only what the
+    // tools tracked is in it.
     #[test]
-    fn the_last_turn_is_its_snapshots_difference() {
+    fn the_last_turn_is_its_checkpoints_difference() {
+        use telchar_core::snapshot::track;
         use telchar_core::store::{Info, Record, Store};
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap().join("proj");
         std::fs::create_dir_all(&root).unwrap();
-        let snaps = Snapshots::new(&root, &d.path().join("snaps")).unwrap();
+        let snaps = Snapshots::new(&root, &d.path().join("history")).unwrap();
+        let sid = "diff-source-last-turn";
         let db = Store::open(&d.path().join("s.db")).unwrap();
         db.create(&Info {
-            id: "s".into(),
+            id: "diff-source-last-turn".into(),
             directory: root.display().to_string(),
             title: None,
             agent: "build".into(),
@@ -1102,40 +1126,53 @@ mod tests {
             usage: Default::default(),
         })
         .unwrap();
-        assert!(turn_diff(&db, "s", &snaps).unwrap().is_empty());
+        assert!(turn_diff(&db, sid, &snaps).unwrap().is_empty());
         std::fs::write(root.join("a.txt"), "one\n").unwrap();
-        let t0 = snaps.capture().unwrap();
+        let t0 = snaps.begin(sid).unwrap();
+        track(sid, &root.join("a.txt"));
         std::fs::write(root.join("a.txt"), "two\n").unwrap();
+        track(sid, &root.join("b.txt"));
         std::fs::write(root.join("b.txt"), "new\n").unwrap();
-        let t1 = snaps.capture().unwrap();
-        db.append("s", &Record::Snapshot { tree: t0 }).unwrap();
-        db.append("s", &Record::TurnEnd { tree: t1.clone() })
-            .unwrap();
-        let files = turn_diff(&db, "s", &snaps).unwrap();
+        // Not tracked: a shell command's file.
+        std::fs::write(root.join("shell.txt"), "untracked\n").unwrap();
+        let e0 = snaps.end(sid).unwrap();
+        let said = || Record::Message {
+            message: telchar_ai::Message::user("go"),
+        };
+        db.append(sid, &Record::Snapshot { tree: t0 }).unwrap();
+        db.append(sid, &said()).unwrap();
+        db.append(sid, &Record::TurnEnd { tree: e0 }).unwrap();
+        let files = turn_diff(&db, sid, &snaps).unwrap();
         assert_eq!(
             names(&files),
             [("a.txt", Status::Modified), ("b.txt", Status::Added)]
         );
         assert_eq!((files[0].additions, files[0].deletions), (1, 1));
         // A second turn replaces the first; undone, the first shows again.
+        let t1 = snaps.begin(sid).unwrap();
+        track(sid, &root.join("b.txt"));
         std::fs::remove_file(root.join("b.txt")).unwrap();
-        let t2 = snaps.capture().unwrap();
-        let from = db.append("s", &Record::Snapshot { tree: t1 }).unwrap();
-        db.append("s", &Record::TurnEnd { tree: t2.clone() })
+        let e1 = snaps.end(sid).unwrap();
+        let from = db
+            .append(sid, &Record::Snapshot { tree: t1.clone() })
             .unwrap();
+        db.append(sid, &said()).unwrap();
+        db.append(sid, &Record::TurnEnd { tree: e1 }).unwrap();
         assert_eq!(
-            names(&turn_diff(&db, "s", &snaps).unwrap()),
+            names(&turn_diff(&db, sid, &snaps).unwrap()),
             [("b.txt", Status::Deleted)]
         );
+        let (_, after) = snaps.undo(sid, &t1).unwrap();
         db.append(
-            "s",
+            sid,
             &Record::Revert {
                 from_seq: from,
-                after: t2,
+                after,
             },
         )
         .unwrap();
-        assert_eq!(turn_diff(&db, "s", &snaps).unwrap().len(), 2);
+        assert_eq!(turn_diff(&db, sid, &snaps).unwrap().len(), 2);
+        assert!(root.join("b.txt").exists(), "the undo put it back");
     }
 
     // `tui/test/cli/tui/diff-viewer-image`.

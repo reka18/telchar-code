@@ -477,7 +477,7 @@ impl Runner {
     pub(super) fn undo_redo(
         &mut self,
         undo: bool,
-    ) -> Result<Option<Vec<telchar_core::snapshot::Change>>> {
+    ) -> Result<Option<telchar_core::snapshot::Restored>> {
         let db = open_store().ok_or_else(|| anyhow!("the session store is unavailable"))?;
         let root = config::project_root(&self.cwd);
         let snaps = Snapshots::for_project(&root)
@@ -502,12 +502,18 @@ impl Runner {
         match self.undo_redo(undo)? {
             Some(ch) => {
                 let files: Vec<String> = ch.iter().map(|c| c.path.clone()).collect();
-                self.app.notice(format!(
-                    "{} the latest turn; {} file(s): {}",
+                let mut said = format!(
+                    "{} the latest turn; {} file(s)",
                     if undo { "undid" } else { "redid" },
                     ch.len(),
-                    files.join(", ")
-                ));
+                );
+                if !files.is_empty() {
+                    said.push_str(&format!(": {}", files.join(", ")));
+                }
+                if let Some(note) = ch.note() {
+                    said.push_str(&format!(". {note}"));
+                }
+                self.app.notice(said);
             }
             None => self.app.notice(format!("nothing to {name}")),
         }

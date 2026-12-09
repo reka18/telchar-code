@@ -160,10 +160,8 @@ pub fn trees(
     let Some(r) = range(&entries, from, to, live)? else {
         return Ok(None);
     };
-    let to = match r.to {
-        Some(t) => t,
-        None => snaps.capture()?,
-    };
+    let _ = snaps;
+    let to = r.to.unwrap_or_else(|| crate::snapshot::NOW.to_string());
     Ok(Some((r.from, to)))
 }
 
@@ -176,8 +174,9 @@ pub fn unified(
     from: Option<i64>,
     to: Option<i64>,
 ) -> anyhow::Result<Option<String>> {
+    let chain = crate::snapshot::session_chain(db, id, &db.entries(id)?);
     trees(db, id, snaps, from, to, false)?
-        .map(|(a, b)| snaps.diff(&a, &b))
+        .map(|(a, b)| snaps.diff(&chain, &a, &b))
         .transpose()
 }
 

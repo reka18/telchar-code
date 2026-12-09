@@ -704,14 +704,14 @@ async fn import(
             telchar_core::session::record_side_call(&db, &id, &loaded.config, spec, *u)?;
         }
     }
-    // A turn snapshot first, so `session undo` removes the import alone.
+    // A turn checkpoint first, so `session undo` removes the import alone.
     let snapshots = loaded
         .as_ref()
         .and_then(|l| l.config.snapshots)
         .unwrap_or(true);
     if snapshots {
         if let Some(snaps) = telchar_core::snapshot::Snapshots::for_project(&root) {
-            if let Ok(tree) = snaps.capture() {
+            if let Ok(tree) = snaps.begin(&id) {
                 db.append(&id, &Record::Snapshot { tree })?;
             }
         }

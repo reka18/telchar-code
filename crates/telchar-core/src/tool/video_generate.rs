@@ -293,6 +293,10 @@ async fn start(ctx: &Ctx<'_>, env: Env<'_>, input: &Value) -> Result<String, Str
             .join(&ctx.session_id)
             .join(format!("{id}.mp4")),
     };
+    // A copy for undo (D111), saved now, in the turn that asked: the video
+    // arrives later, maybe in another turn. Extra videos (`-1`, `-2`, …)
+    // aren't tracked.
+    crate::snapshot::track(&ctx.session_id, &file);
     track(Track {
         jobs: env.jobs,
         config: env.config.clone(),

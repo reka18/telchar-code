@@ -78,7 +78,8 @@ pub struct Ctx<'a> {
 impl Ctx<'_> {
     /// Report that `path` is about to change, with its text now when it is
     /// a regular file small enough for a change record (nothing when it is
-    /// not). Call only once the change is allowed: it reads the file.
+    /// not), and save its copy for undo ([`crate::snapshot::track`]). Call
+    /// only once the change is allowed: it reads the file.
     pub fn changing(&self, path: &Path) {
         self.changing_moved(path, path);
     }
@@ -86,6 +87,9 @@ impl Ctx<'_> {
     /// [`Ctx::changing`] for a file moved to `path` from `source`: its text
     /// before is the source's.
     pub fn changing_moved(&self, path: &Path, source: &Path) {
+        // Undo's copies first (D111), whoever listens.
+        crate::snapshot::track(&self.session_id, source);
+        crate::snapshot::track(&self.session_id, path);
         let Some(p) = &self.progress else { return };
         let text = match peek_text(source, crate::store::CHANGE_MAX) {
             Peek::Missing => None,
@@ -100,6 +104,7 @@ impl Ctx<'_> {
 
     /// [`Ctx::changing`] with the text already read (and checked).
     pub fn changing_from(&self, path: &Path, text: &str) {
+        crate::snapshot::track(&self.session_id, path);
         if let (Some(p), true) = (&self.progress, text.len() <= crate::store::CHANGE_MAX) {
             let _ = p.send(Progress::Change(Before {
                 path: path.to_path_buf(),

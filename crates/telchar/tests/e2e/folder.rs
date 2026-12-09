@@ -1,7 +1,7 @@
 //! Starting outside a repository: a warning, a question at a terminal, a
 //! remembered yes for a loose folder, and a refusal in the home folder or
 //! `/` with nobody to ask (a tailbus bridge's run in the home folder would
-//! otherwise snapshot all of it).
+//! otherwise see all of it).
 
 use crate::harness::{Env, Out, BIN};
 use crate::model::{Model, Reply, Script, M};

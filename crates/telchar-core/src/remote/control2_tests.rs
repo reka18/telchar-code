@@ -189,21 +189,32 @@ async fn the_sessions_changes_come_from_its_snapshots() {
             })
             .unwrap();
     }
-    let snaps = Snapshots::new(&root, &w.db.parent().unwrap().join("snapshot")).unwrap();
-    let write = |p: &str, t: &str| std::fs::write(root.join(p), t).unwrap();
-    write("a.txt", "one\n");
-    write(".env", "TOKEN=hunter2\n");
-    let t0 = snaps.capture().unwrap();
+    // Checkpoints where the gateway reads them, as two turns' tools left
+    // them (D111).
+    let snaps = Snapshots::new(&root, &w.db.parent().unwrap().join("file-history")).unwrap();
+    let write = |p: &str, t: &str| {
+        crate::snapshot::track("ses_d", &root.join(p));
+        std::fs::write(root.join(p), t).unwrap()
+    };
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    std::fs::write(root.join(".env"), "TOKEN=hunter2\n").unwrap();
+    let t0 = snaps.begin("ses_d").unwrap();
     write("a.txt", "two\n");
     write("b.txt", "new\n");
     write(".env", "TOKEN=hunter3\n");
-    let t1 = snaps.capture().unwrap();
+    let e0 = snaps.end("ses_d").unwrap();
+    let t1 = snaps.begin("ses_d").unwrap();
     write("a.txt", "three\n");
-    let t2 = snaps.capture().unwrap();
+    let t2 = snaps.end("ses_d").unwrap();
     let rec = |r: Record| w.sessions().append("ses_d", &r).unwrap();
+    let said = || Record::Message {
+        message: telchar_ai::Message::user("go"),
+    };
     rec(Record::Snapshot { tree: t0.clone() });
-    rec(Record::TurnEnd { tree: t1.clone() });
+    rec(said());
+    rec(Record::TurnEnd { tree: e0.clone() });
     rec(Record::Snapshot { tree: t1.clone() });
+    rec(said());
     rec(Record::TurnEnd { tree: t2.clone() });
     let (_p, c) = w.phone(&["ses_d"]).await;
     let r = get(&c, "/v1/sessions/ses_d/diff").await;

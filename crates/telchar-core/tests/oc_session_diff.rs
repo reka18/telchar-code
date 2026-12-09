@@ -46,8 +46,13 @@ fn summary_live(
     let Some((a, b)) = diff::trees(&h.store(), &h.s.id, snaps, from, to, live).unwrap() else {
         return vec![];
     };
+    let chain = telchar_core::snapshot::session_chain(
+        &h.store(),
+        &h.s.id,
+        &h.store().entries(&h.s.id).unwrap(),
+    );
     let mut v: Vec<(String, char)> = snaps
-        .changes(&a, &b)
+        .changes(&chain, &a, &b)
         .unwrap()
         .into_iter()
         .map(|c| (c.path, c.status))
@@ -79,13 +84,6 @@ fn files(list: &[(&str, char)]) -> Vec<(String, char)> {
 // and ranges across later turns"
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_diffs_the_turn_containing_a_prompt_and_ranges_across_later_turns() {
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return;
-    }
     let mut h = H::with(json!({"snapshots": true}), None).await;
     let root = h.root();
     for (f, t) in [
@@ -99,8 +97,8 @@ async fn oc_diffs_the_turn_containing_a_prompt_and_ranges_across_later_turns() {
     assert_eq!(summary(&snaps, &h, None, None), vec![]);
 
     write(&mut h, "first.txt", "first edited\n").await;
-    // Edits made while idle are no turn's work, but a range spanning them
-    // still sees them.
+    // Edits made while idle are no turn's work, and no tool of Telchar's
+    // made them, so no range shows them (D111).
     std::fs::write(root.join("manual.txt"), "manual edited\n").unwrap();
     write(&mut h, "second.txt", "second edited\n").await;
     let p = prompts(&h);
@@ -132,12 +130,7 @@ async fn oc_diffs_the_turn_containing_a_prompt_and_ranges_across_later_turns() {
     );
     assert_eq!(
         summary(&snaps, &h, Some(first), Some(third)),
-        files(&[
-            ("first.txt", 'M'),
-            ("manual.txt", 'M'),
-            ("second.txt", 'M'),
-            ("third.txt", 'A'),
-        ])
+        files(&[("first.txt", 'M'), ("second.txt", 'M'), ("third.txt", 'A'),])
     );
     let patch = diff::unified(&h.store(), &h.s.id, &snaps, Some(first), None)
         .unwrap()
@@ -180,16 +173,32 @@ async fn oc_diffs_the_turn_containing_a_prompt_and_ranges_across_later_turns() {
         RangeError::NotFound { seq: 999_999 }
     );
 
-    // Only a turn running now compares against the working copy.
+    // No end state is copied (D111): the last turn's files compare as they
+    // are now, by hand edits included, and only the files its tools
+    // changed.
+    std::fs::write(root.join("fourth.txt"), "fourth, then by hand\n").unwrap();
     std::fs::remove_file(root.join("manual.txt")).unwrap();
-    assert_eq!(
-        summary(&snaps, &h, None, None),
-        files(&[("fourth.txt", 'A')])
-    );
+    let ended = diff::unified(&h.store(), &h.s.id, &snaps, Some(fourth), None)
+        .unwrap()
+        .unwrap();
+    assert!(ended.contains("+fourth, then by hand"), "{ended}");
+    assert!(!ended.contains("manual.txt"), "{ended}");
     assert_eq!(
         summary_live(&snaps, &h, None, None, true),
-        files(&[("fourth.txt", 'A'), ("manual.txt", 'D')])
+        files(&[("fourth.txt", 'A')])
     );
+    let (a, b) = diff::trees(&h.store(), &h.s.id, &snaps, None, None, true)
+        .unwrap()
+        .unwrap();
+    let chain = telchar_core::snapshot::session_chain(
+        &h.store(),
+        &h.s.id,
+        &h.store().entries(&h.s.id).unwrap(),
+    );
+    assert!(snaps
+        .diff(&chain, &a, &b)
+        .unwrap()
+        .contains("+fourth, then by hand"));
     std::fs::write(root.join("manual.txt"), "manual edited\n").unwrap();
 
     // Undoing removes the later history: the undone turn's prompt is gone.

@@ -167,7 +167,7 @@ is parsed:
 | `skills` | `[]` | Extra folders of skills (relative to the project root). See [skills](skills-and-commands.md#skills). |
 | `builtin_skills` | `false` | Offer the skills shipped with Telchar (`telchar`, `report`). See [built-in skills](skills-and-commands.md#built-in-skills). |
 | `commands` | `{}` | Inline commands: `{"name": {"template": "...", "description", "agent", "model"}}`. See [commands](skills-and-commands.md#commands). |
-| `snapshots` | `true` | Snapshot files at each turn so turns can be undone. See [undo](sessions.md#undo-and-redo). |
+| `snapshots` | `true` | Keep a copy of each file Telchar's tools change in a turn, so turns can be undone. See [undo](sessions.md#undo-and-redo). |
 | `subagent_depth` | `1` | How deep subagents may nest. `1` lets the main session start subagents, but a subagent cannot start its own. |
 | `tool_output` | `{"max_lines": 2000, "max_bytes": 51200}` | How much tool output goes to the model before it is truncated. See [Tool output](#tool-output). |
 | `compaction` | auto | When to summarize old history. See [Compaction](#compaction). |
@@ -1579,8 +1579,9 @@ With Claude Code's own tools (`"tools": "claude"`, the default):
   request waits until the agents end, with a notice. Only the compaction
   after Claude Code rejected a prompt as too long, mid-turn, stops them
   instead, noted the same way ([D109](decisions/d109.md)).
-- **Undo** restores the files a turn changed, whichever tool changed
-  them, from the snapshots taken at the turn's start and end. Claude
+- **Undo** hides the turn but restores no files: Telchar tracks only
+  the files its own tools change ([D111](decisions/d111.md)), and Claude
+  Code keeps its own checkpoints of its edits. Claude
   Code's background shells aren't in `/jobs`, and Telchar's own agents'
   prompts and tool lists, and its plan mode, don't apply: Claude Code's
   own agents and plan mode do.
@@ -1684,7 +1685,7 @@ change) the cap.
   agents hold them. There is no other limit on background agents.
 - **`prewarm`** (default off) starts a session's process as its turn
   begins, once the instructions are known, so Claude Code starts while
-  Telchar prepares the turn (snapshot, title, tool lists) rather than
+  Telchar prepares the turn (checkpoint, title, tool lists) rather than
   after. It starts exactly the process the turn would: the session's own,
   resuming its Claude session or starting a new one; if the turn needs a
   different one (say the tools changed) the prewarmed one is stopped
@@ -2648,8 +2649,9 @@ file (a per-repo file, `$TELCHAR_CONFIG` or
 
 ### Telchar's own git
 
-Telchar runs git itself for snapshots (undo), worktrees, `/review`, the
-diff viewer, project ids and the reference cache. A repository's own config
+Telchar runs git itself for worktrees, `/review`, the diff viewer's
+branch and working-copy views, project ids and the reference cache (undo
+runs none, [D111](decisions/d111.md)). A repository's own config
 and hooks never run a program there. Hooks are off for Telchar's own git
 calls: hook scripts, and hooks defined in config (`hook.*`), including those
 in your own global config. `core.fsmonitor`, pagers, external diff and

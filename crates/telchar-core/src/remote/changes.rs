@@ -1,9 +1,9 @@
 //! What a session's turns changed in its files (`GET
 //! /v1/sessions/{id}/diff`, D52), read by the gateway from the session
-//! store and the snapshot repository, so it needs no process holding the
-//! session and changes nothing.
+//! store and the turns' file checkpoints (D111), so it needs no process
+//! holding the session and changes nothing.
 //!
-//! A turn's changes run from its start snapshot to its end snapshot; the
+//! A turn's changes run from its checkpoint's start to its end; the
 //! session's, from the first visible turn's start to the last one's end.
 //! Undone turns are skipped. Files a secret-file guard covers are listed
 //! as withheld, never diffed, and the diff is bounded.
@@ -11,7 +11,6 @@
 use crate::snapshot::Snapshots;
 use crate::store::{hidden_ranges, Entry, Record};
 use serde_json::{json, Value};
-use std::io::Read;
 use std::path::Path;
 
 /// The most a diff may be; a longer one is cut at a line.
@@ -81,6 +80,7 @@ fn status(c: char) -> &'static str {
 /// its records `entries` and snapshots `snaps`.
 pub fn answer(
     entries: &[Entry],
+    chain: &[String],
     scope: Scope,
     snaps: &Snapshots,
     root: &Path,
@@ -91,7 +91,7 @@ pub fn answer(
     };
     let mut files = Vec::new();
     let mut shown = Vec::new();
-    for c in snaps.changes(&from, &to)? {
+    for c in snaps.changes(chain, &from, &to)? {
         let withheld = super::diff::guarded(&root.join(&c.path));
         let mut f = json!({"path": c.path, "status": status(c.status)});
         if withheld {
@@ -104,41 +104,45 @@ pub fn answer(
     let (diff, truncated) = if shown.is_empty() {
         (String::new(), false)
     } else {
-        bounded_diff(snaps, &from, &to, &shown)?
+        bounded_diff(snaps, chain, &from, &to, &shown)?
     };
     Ok(json!({"scope": scope.name(), "files": files, "diff": diff, "truncated": truncated}))
 }
 
-/// `git diff from to` of `paths` only (each taken literally), read up to
-/// [`MAX`] and cut at a line.
+/// The diff `from` to `to` of `paths` only, up to [`MAX`] and cut at a
+/// line.
 fn bounded_diff(
     snaps: &Snapshots,
+    chain: &[String],
     from: &str,
     to: &str,
     paths: &[String],
 ) -> anyhow::Result<(String, bool)> {
-    let mut c = snaps.command();
-    c.arg("diff")
-        .args(crate::git::DIFF_SAFETY)
-        .args(["--no-renames", "--no-color", from, to, "--"])
-        .args(paths.iter().map(|p| format!(":(literal){p}")))
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .stdin(std::process::Stdio::null());
-    let mut child = c.spawn()?;
-    let mut out = Vec::new();
-    if let Some(o) = child.stdout.take() {
-        o.take(MAX as u64 + 1).read_to_end(&mut out)?;
+    let mut out = String::new();
+    for f in snaps.files(chain, from, to)? {
+        if !paths.contains(&f.change.path) {
+            continue;
+        }
+        out.push_str(&f.patch(3));
+        if out.len() > MAX {
+            break;
+        }
     }
-    let cut = out.len() > MAX;
-    if cut {
-        let _ = child.kill();
-        out.truncate(MAX);
-        let line = out.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        out.truncate(line);
+    Ok(cut(out))
+}
+
+/// `diff` cut to at most [`MAX`] bytes, at a line, and whether it was.
+fn cut(mut diff: String) -> (String, bool) {
+    if diff.len() <= MAX {
+        return (diff, false);
     }
-    let _ = child.wait();
-    Ok((String::from_utf8_lossy(&out).into_owned(), cut))
+    let mut end = MAX;
+    while !diff.is_char_boundary(end) {
+        end -= 1;
+    }
+    let line = diff[..end].rfind('\n').map_or(0, |i| i + 1);
+    diff.truncate(line);
+    (diff, true)
 }
 
 #[cfg(test)]

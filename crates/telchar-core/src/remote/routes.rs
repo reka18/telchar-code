@@ -106,7 +106,7 @@ pub struct Ctx {
     pub shares: Arc<super::shares::Shares>,
     /// The gateway's places to send media from.
     pub places: super::light::Places,
-    /// Where the snapshot repositories are (`<data>/snapshot`).
+    /// Where the turns' file checkpoints are (`<data>/file-history`).
     pub snapshots: PathBuf,
     /// Mark the device's read state of a session (D53): the mark kept.
     pub mark_read: MarkRead,
@@ -773,7 +773,10 @@ async fn diff(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
                 json!({"scope": "turn", "files": [], "diff": "", "truncated": false}),
             ));
         };
-        Some(super::changes::answer(&entries, scope, &snaps, &root))
+        let chain = crate::snapshot::session_chain(&db, &sid, &entries);
+        Some(super::changes::answer(
+            &entries, &chain, scope, &snaps, &root,
+        ))
     })
     .await
     .flatten();
