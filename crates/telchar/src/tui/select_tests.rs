@@ -2,6 +2,7 @@
 
 use super::*;
 use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
 
 fn rows(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
@@ -210,5 +211,161 @@ fn dragging_past_the_edge_scrolls_and_a_click_or_esc_clears() {
     // In a dialog, nothing is selected.
     app.set_modal(Some(super::super::app::Modal::Help(0)));
     app.select_event(Press::Down, 7, 5, t + std::time::Duration::from_secs(20));
+    assert!(app.select.is_none());
+}
+
+#[test]
+fn a_soft_wrapped_row_is_marked_and_the_mark_draws_nothing() {
+    let plain = Line::from(vec![Span::raw("  "), Span::raw("text")]);
+    assert_eq!(join_of(&plain), None);
+    for gap in [0, 1, 3] {
+        let l = Line::from(vec![Span::raw("  "), soft(gap), Span::raw("text")]);
+        assert_eq!(
+            join_of(&l),
+            Some(Join {
+                indent: 2,
+                gap: gap as u8
+            })
+        );
+        assert_eq!(line_text(&l), "  text", "the mark has no text");
+        assert_eq!(l.width(), 6, "and no width");
+    }
+    // An empty span that isn't the mark is no mark.
+    let l = Line::from(vec![Span::raw(""), Span::raw("text")]);
+    assert_eq!(join_of(&l), None);
+    // A huge gap is capped, never a panic.
+    let l = Line::from(vec![soft(10_000), Span::raw("x")]);
+    assert_eq!(join_of(&l).unwrap().gap, u8::MAX);
+}
+
+#[test]
+fn a_copy_joins_soft_wraps_and_drops_their_indent() {
+    // "error: one two three" wrapped after "one" (a space dropped), and
+    // "abcdef" broken inside the word (nothing dropped).
+    let r = rows(&["error: one", "       two three", "abc", "def", "next"]);
+    let joins = vec![
+        None,
+        Some(Join { indent: 7, gap: 1 }),
+        None,
+        Some(Join { indent: 0, gap: 0 }),
+        None,
+    ];
+    let all = sel((4, 0), (0, 3), Mode::Char);
+    assert_eq!(
+        joined(&r, &joins, &all),
+        "error: one two three\nabcdef\nnext"
+    );
+    // Starting inside the wrapped row: its indent is still left out.
+    let part = sel((3, 2), (2, 0), Mode::Char);
+    assert_eq!(joined(&r, &joins, &part), "two three\na");
+    // Starting on a continuation row, the copy starts there, no gap.
+    let cont = sel((3, 7), (3, 9), Mode::Char);
+    assert_eq!(joined(&r, &joins, &cont), "two");
+    // No joins: the old copy, rows on lines of their own.
+    assert_eq!(joined(&r, &[], &all), text(&r, &all));
+    assert!(text(&r, &all).contains("one\n       two"));
+}
+
+#[test]
+fn band_rows_are_read_from_the_cells_as_drawn() {
+    let mut buf = Buffer::empty(Rect::new(0, 0, 12, 3));
+    buf.set_string(0, 0, " Telchar ab", ratatui::style::Style::default());
+    buf.set_string(0, 1, "日本x", ratatui::style::Style::default());
+    let r = band_rows(&buf, Rect::new(0, 0, 12, 2));
+    assert_eq!(r[0].trim_end(), " Telchar ab");
+    // A wide character's second cell isn't read again.
+    assert_eq!(r[1].trim_end(), "日本x");
+    // A band off the buffer reads only what is on it, never a panic.
+    assert_eq!(band_rows(&buf, Rect::new(5, 2, 50, 50)).len(), 1);
+    assert!(band_rows(&buf, Rect::new(40, 40, 5, 5)).is_empty());
+    // A drag along the band selects by cell.
+    let g = band_geom(Rect::new(0, 0, 12, 2));
+    let a = pos_at(&g, 1, 0).unwrap();
+    let b = pos_at(&g, 7, 0).unwrap();
+    let s = Sel {
+        anchor: a,
+        head: b,
+        mode: Mode::Char,
+        dragging: false,
+    };
+    assert_eq!(text(&r, &s), "Telchar");
+}
+
+#[test]
+fn a_selection_in_the_header_or_status_line_stays_in_its_band() {
+    use super::super::app::App;
+    use super::super::mouse::Areas;
+    let mut app = App::default();
+    let header = Rect::new(0, 0, 40, 1);
+    let status = Rect::new(0, 11, 40, 1);
+    app.areas.set(Areas {
+        header: Some(header),
+        transcript: Some(Rect::new(0, 1, 40, 8)),
+        prompt: Some(Rect::new(0, 9, 40, 2)),
+        status: Some(status),
+        ..Default::default()
+    });
+    app.select_geom.set(Geom {
+        area: Rect::new(1, 1, 38, 8),
+        start: 0,
+        len: 8,
+    });
+    let now = std::time::Instant::now();
+    app.select_event(Press::Down, 3, 0, now);
+    assert_eq!(app.select_band, Some(header));
+    // Dragged down into the transcript: clamped to the header's row, and
+    // nothing scrolls.
+    app.select_event(Press::Drag, 9, 5, now);
+    assert_eq!(app.scroll, 0);
+    let s = app.select.unwrap();
+    assert_eq!(
+        (s.anchor, s.head),
+        (Pos { up: 0, col: 3 }, Pos { up: 0, col: 9 })
+    );
+    app.select_event(Press::Up, 9, 5, now);
+    assert!(app.select_copy.get());
+    app.select_copy.set(false);
+    // The status line is a band of its own.
+    let later = now + std::time::Duration::from_secs(2);
+    app.select_event(Press::Down, 1, 11, later);
+    assert_eq!(app.select_band, Some(status));
+    app.select_event(Press::Up, 1, 11, later);
+    assert!(app.select.is_none(), "a plain click clears");
+    assert_eq!(app.select_band, None);
+    // The prompt is no band: a press there clears.
+    app.select_event(Press::Down, 3, 10, later);
+    assert!(app.select.is_none() && app.select_band.is_none());
+    // Back in the transcript, the selection is the transcript's.
+    app.select_event(Press::Down, 3, 4, later + std::time::Duration::from_secs(2));
+    assert_eq!(app.select_band, None);
+    assert!(app.select.is_some());
+}
+
+#[test]
+fn a_drag_with_no_press_before_it_starts_a_selection() {
+    use super::super::app::App;
+    use super::super::mouse::Areas;
+    let mut app = App::default();
+    app.areas.set(Areas {
+        transcript: Some(Rect::new(0, 1, 40, 10)),
+        ..Default::default()
+    });
+    app.select_geom.set(Geom {
+        area: Rect::new(1, 1, 38, 10),
+        start: 0,
+        len: 10,
+    });
+    let now = std::time::Instant::now();
+    app.select_event(Press::Drag, 5, 3, now);
+    app.select_event(Press::Drag, 9, 3, now);
+    let s = app.select.unwrap();
+    assert!(s.dragging);
+    assert_eq!((s.anchor.col, s.head.col), (4, 8));
+    app.select_event(Press::Up, 9, 3, now);
+    assert!(app.select_copy.get());
+    // Outside every selectable area, or in a dialog, a stray drag does
+    // nothing.
+    let mut app = App::default();
+    app.select_event(Press::Drag, 5, 3, now);
     assert!(app.select.is_none());
 }

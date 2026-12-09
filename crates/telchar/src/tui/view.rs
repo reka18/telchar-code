@@ -35,6 +35,51 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// [`wrap`], saying for each row whether it continues the row above after
+/// a soft wrap, and how many spaces the wrap dropped there.
+fn wrap_soft(text: &str, width: usize) -> Vec<(String, Option<usize>)> {
+    let w = width.max(10);
+    let mut out = Vec::new();
+    for line in text.split('\n') {
+        if line.is_empty() {
+            out.push((String::new(), None));
+            continue;
+        }
+        // Where the last piece ended in `line`: the next starts after
+        // the spaces the wrap dropped.
+        let mut at: Option<usize> = None;
+        for piece in textwrap::wrap(line, textwrap::Options::new(w).break_words(true)) {
+            let p = piece.as_ref();
+            let from = at.unwrap_or(0);
+            let start = from + line[from..].find(p).unwrap_or(0);
+            let gap = at.map(|f| line[f..start].chars().count());
+            at = Some(start + p.len());
+            out.push((p.to_string(), gap));
+        }
+    }
+    out
+}
+
+/// [`styled`] for [`wrap_soft`]'s rows: a soft-wrapped row is marked, so
+/// a copy joins it to the row above.
+fn styled_soft(
+    lines: Vec<(String, Option<usize>)>,
+    prefix: &str,
+    style: Style,
+) -> Vec<Line<'static>> {
+    let marks: Vec<Option<usize>> = lines.iter().map(|(_, g)| *g).collect();
+    styled(lines.into_iter().map(|(l, _)| l).collect(), prefix, style)
+        .into_iter()
+        .zip(marks)
+        .map(|(mut line, gap)| {
+            if let Some(gap) = gap {
+                line.spans.insert(1, super::select::soft(gap));
+            }
+            line
+        })
+        .collect()
+}
+
 fn styled(lines: Vec<String>, prefix: &str, style: Style) -> Vec<Line<'static>> {
     let pad = " ".repeat(prefix.width());
     lines
@@ -1704,8 +1749,8 @@ fn entry_lines(app: &App, e: &Entry, w: usize, out: &mut Vec<Line<'static>>) {
     match e {
         Entry::User(t) => {
             out.push(Line::default());
-            out.extend(styled(
-                wrap(t, w),
+            out.extend(styled_soft(
+                wrap_soft(t, w),
                 "› ",
                 fg(p.primary).add_modifier(Modifier::BOLD),
             ));
@@ -1727,7 +1772,7 @@ fn entry_lines(app: &App, e: &Entry, w: usize, out: &mut Vec<Line<'static>>) {
             w,
             &app.keymap.hint("session.toggle.tool_output"),
         )),
-        Entry::Notice(t) => out.extend(styled(wrap(t, w), "", fg(p.warning))),
+        Entry::Notice(t) => out.extend(styled_soft(wrap_soft(t, w), "", fg(p.warning))),
         Entry::Rename(s) => out.extend(rename_lines(s, w)),
         Entry::Media(label) => out.push(media_line(label, w)),
         Entry::Artifact(r) => out.extend(artifact_lines(r, w)),
@@ -1745,7 +1790,7 @@ fn entry_lines(app: &App, e: &Entry, w: usize, out: &mut Vec<Line<'static>>) {
             out.push(footer_line(f, w));
             out.extend(tokens_lines(&f.tokens, app.expand_tools, w));
         }
-        Entry::Error(t) => out.extend(styled(wrap(t, w), "error: ", fg(p.error))),
+        Entry::Error(t) => out.extend(styled_soft(wrap_soft(t, w), "error: ", fg(p.error))),
         Entry::Todos(todos) => {
             for t in todos {
                 let (mark, style) = match t.status {
@@ -1874,6 +1919,22 @@ fn mark(app: &App, change: impl FnOnce(&mut super::mouse::Areas)) {
     app.areas.set(a);
 }
 
+/// A selection in a band outside the transcript (the tab strip, the
+/// header, the status line): highlighted on the cells as drawn, and its
+/// text read from them when it ends (D95).
+fn draw_band_selection(f: &mut Frame, app: &App) {
+    let (Some(band), Some(sel)) = (app.select_band, &app.select) else {
+        return;
+    };
+    let band = band.intersection(f.area());
+    let rows = super::select::band_rows(f.buffer_mut(), band);
+    let geom = super::select::band_geom(band);
+    super::select::highlight(f.buffer_mut(), &geom, &rows, sel);
+    if app.select_copy.replace(false) {
+        *app.select_text.borrow_mut() = Some(super::select::text(&rows, sel));
+    }
+}
+
 pub fn draw(f: &mut Frame, app: &App) {
     draw_frame(f, app);
     // Inside GNU screen or in 256-color mode, the finished frame is
@@ -1893,6 +1954,7 @@ fn draw_frame(f: &mut Frame, app: &App) {
                 draw_modal(f, main, m, app);
             }
         }
+        draw_band_selection(f, app);
         super::toast::draw(f.buffer_mut(), full, &app.toasts);
         return;
     };
@@ -2050,6 +2112,8 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
             max_scroll.max(app.scroll).saturating_add(visible)
         };
         a.prompt = Some(input);
+        a.header = Some(head);
+        a.status = Some(status);
     });
     let start = lines.len().saturating_sub(visible + scroll);
     let text_area = Rect {
@@ -2063,17 +2127,25 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
         len: lines.len(),
     };
     app.select_geom.set(geom);
-    // The selection's rows as text, for its highlight and its copy (D95).
-    let sel_rows: Option<Vec<String>> = app
+    // The selection's rows as text, and how soft-wrapped rows join, for
+    // its highlight and its copy (D95). A selection in a band outside the
+    // transcript is drawn by `draw_frame`.
+    let sel_rows: Option<(Vec<String>, Vec<Option<super::select::Join>>)> = app
         .select
         .as_ref()
-        .map(|_| lines.iter().map(super::select::line_text).collect());
+        .filter(|_| app.select_band.is_none())
+        .map(|_| {
+            (
+                lines.iter().map(super::select::line_text).collect(),
+                lines.iter().map(super::select::join_of).collect(),
+            )
+        });
     let shown: Vec<Line> = lines.into_iter().skip(start).take(visible).collect();
     f.render_widget(Paragraph::new(shown), text_area);
-    if let (Some(sel), Some(rows)) = (&app.select, &sel_rows) {
+    if let (Some(sel), Some((rows, joins))) = (&app.select, &sel_rows) {
         super::select::highlight(f.buffer_mut(), &geom, rows, sel);
         if app.select_copy.replace(false) {
-            *app.select_text.borrow_mut() = Some(super::select::text(rows, sel));
+            *app.select_text.borrow_mut() = Some(super::select::joined(rows, joins, sel));
         }
     }
     // The selected group's bar, in the margin left of its line.
@@ -3062,6 +3134,103 @@ mod tests {
         );
         assert_eq!(wrap("one\n\ntwo", 20), vec!["one", "", "two"]);
         assert_eq!(wrap(&"x".repeat(25), 10).len(), 3, "long words break");
+    }
+
+    /// Rejoining `wrap_soft`'s rows by their gaps gives back the text.
+    fn rejoin(rows: &[(String, Option<usize>)]) -> String {
+        let mut out = String::new();
+        for (i, (t, gap)) in rows.iter().enumerate() {
+            match gap {
+                Some(g) => out.push_str(&" ".repeat(*g)),
+                None if i > 0 => out.push('\n'),
+                None => {}
+            }
+            out.push_str(t);
+        }
+        out
+    }
+
+    #[test]
+    fn soft_wraps_say_what_they_dropped() {
+        let rows = wrap_soft("a b c d e f g h i j k l", 10);
+        let texts: Vec<&str> = rows.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(texts, wrap("a b c d e f g h i j k l", 10), "rows as wrap's");
+        assert_eq!(
+            rows.iter().map(|(_, g)| *g).collect::<Vec<_>>(),
+            vec![None, Some(1), Some(1)]
+        );
+        // A word broken in the middle drops nothing; a hard break is no
+        // soft wrap.
+        let rows = wrap_soft(&format!("{}\n\nnext", "x".repeat(25)), 10);
+        assert_eq!(rows[1].1, Some(0));
+        assert_eq!(rows[3], (String::new(), None));
+        assert_eq!(rows[4], ("next".to_string(), None));
+        // Bounded property: the rows always join back to the text, its
+        // runs of spaces at the breaks included.
+        let mut seed: u64 = 0x1234_5678;
+        for _ in 0..300 {
+            let mut t = String::new();
+            for _ in 0..(seed % 40) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                t.push_str(match seed % 7 {
+                    0 => " ",
+                    1 => "  ",
+                    2 => "\n",
+                    3 => "/path/to/some-file.rs",
+                    4 => "日本",
+                    5 => "word",
+                    _ => "x",
+                });
+            }
+            // Leading spaces of a line and trailing ones aren't kept by
+            // the wrap; the rest is.
+            let want: String = t
+                .split('\n')
+                .map(|l| l.trim_end())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let w = 10 + (seed % 30) as usize;
+            assert_eq!(
+                rejoin(&wrap_soft(&t, w)).trim_end(),
+                want.trim_end(),
+                "{t:?} at {w}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_notice_wraps_with_soft_marks_that_copy_joins() {
+        let t = "Telchar is installed twice: this is /a/very/long/path/to/telchar (1.0.0), and PATH also has /opt/homebrew/bin/telchar (0.9.0).";
+        let lines = styled_soft(wrap_soft(t, 40), "", Style::default());
+        assert!(lines.len() > 2);
+        let rows: Vec<String> = lines.iter().map(super::super::select::line_text).collect();
+        let joins: Vec<_> = lines.iter().map(super::super::select::join_of).collect();
+        assert_eq!(joins[0], None);
+        assert!(joins[1..].iter().all(Option::is_some));
+        let len = rows.len();
+        let sel = super::super::select::Sel {
+            anchor: super::super::select::Pos {
+                up: len - 1,
+                col: 0,
+            },
+            head: super::super::select::Pos {
+                up: 0,
+                col: usize::MAX / 2,
+            },
+            mode: super::super::select::Mode::Char,
+            dragging: false,
+        };
+        assert_eq!(super::super::select::joined(&rows, &joins, &sel), t);
+        // With a prefix, continuation rows' indent is left out.
+        let lines = styled_soft(wrap_soft(t, 40), "error: ", Style::default());
+        let rows: Vec<String> = lines.iter().map(super::super::select::line_text).collect();
+        let joins: Vec<_> = lines.iter().map(super::super::select::join_of).collect();
+        assert_eq!(
+            super::super::select::joined(&rows, &joins, &sel),
+            format!("error: {t}")
+        );
     }
 
     #[test]

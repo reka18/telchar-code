@@ -612,6 +612,10 @@ pub struct App {
     /// last, for placing it.
     pub select: Option<super::select::Sel>,
     pub select_geom: std::cell::Cell<super::select::Geom>,
+    /// Set when the selection is in a band outside the transcript (the
+    /// tab strip, the header, the status line): it's by screen cell,
+    /// within that band.
+    pub select_band: Option<ratatui::layout::Rect>,
     /// Set when a selection ends: the next draw puts its text in
     /// `select_text`, to copy.
     pub select_copy: std::cell::Cell<bool>,
@@ -2264,17 +2268,38 @@ impl App {
         row: u16,
         now: std::time::Instant,
     ) {
-        use super::select::{pos_at, Mode, Press, Sel};
+        use super::select::{band_geom, pos_at, Mode, Press, Sel};
         let areas = self.areas.get();
-        let geom = self.select_geom.get();
         let in_transcript = areas
             .transcript
             .is_some_and(|r| r.contains(ratatui::layout::Position::new(col, row)));
+        // Where a selection starting here would be: the transcript, or a
+        // band of rows outside it.
+        let band = (!in_transcript).then(|| areas.band(col, row)).flatten();
+        // Dialogs, menus and the diff viewer keep their own clicks.
+        let free = self.slot.get().is_none() && self.diff.is_none();
+        let transcript = self.select_geom.get();
+        let geom = |band: Option<ratatui::layout::Rect>| match band {
+            Some(b) => band_geom(b),
+            None => transcript,
+        };
+        // A drag with no press before it (the terminal kept the click
+        // that focused its window) starts a selection where it is.
+        let kind = match kind {
+            Press::Drag
+                if !self.select.as_ref().is_some_and(|s| s.dragging)
+                    && free
+                    && (in_transcript || band.is_some()) =>
+            {
+                Press::Down
+            }
+            k => k,
+        };
         match kind {
             Press::Down => {
-                // Dialogs, menus and the diff viewer keep their own clicks.
-                if self.slot.get().is_some() || self.diff.is_some() || !in_transcript {
+                if !free || !(in_transcript || band.is_some()) {
                     self.select = None;
+                    self.select_band = None;
                     self.clicks = None;
                     return;
                 }
@@ -2289,13 +2314,23 @@ impl App {
                     _ => 1,
                 };
                 self.clicks = Some((now, col, row, n));
-                self.select = pos_at(&geom, col, row).map(|p| Sel::new(p, Mode::of_clicks(n)));
+                self.select_band = band;
+                self.select =
+                    pos_at(&geom(band), col, row).map(|p| Sel::new(p, Mode::of_clicks(n)));
             }
             Press::Drag => {
-                let Some(t) = areas.transcript else { return };
+                let band = self.select_band;
                 let Some(s) = self.select.as_mut().filter(|s| s.dragging) else {
                     return;
                 };
+                if let Some(b) = band {
+                    // Within its band, clamped to it.
+                    if let Some(p) = pos_at(&band_geom(b), col, row) {
+                        s.head = p;
+                    }
+                    return;
+                }
+                let Some(t) = areas.transcript else { return };
                 // Past the top or bottom: scroll a row, and the selection
                 // follows.
                 if row < t.y {
@@ -2303,7 +2338,7 @@ impl App {
                 } else if row >= t.y + t.height {
                     self.scroll = self.scroll.saturating_sub(1);
                 }
-                if let Some(p) = pos_at(&geom, col, row) {
+                if let Some(p) = pos_at(&geom(None), col, row) {
                     s.head = p;
                 }
             }
@@ -2315,6 +2350,7 @@ impl App {
                 if s.mode == Mode::Char && s.anchor == s.head {
                     // A plain click: it clears.
                     self.select = None;
+                    self.select_band = None;
                 } else {
                     self.select_copy.set(true);
                 }

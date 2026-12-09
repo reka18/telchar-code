@@ -201,12 +201,24 @@ opens: Telchar never draws a link whose target differs from its text.
   existing selection), so typing replaces it, as with Shift+arrows.
 - A selection stays within one area: a drag that starts in the transcript
   doesn't run into the prompt.
+- **Every row of text is selectable** (the maintainer, 2026-12-09, after
+  a drag over the "installed twice" notice copied nothing): notices and
+  the welcome line are transcript rows; the tab strip, the header and the
+  status line are each a band of screen rows, selected by cell from the
+  frame as drawn, and a selection that starts in one stays in it.
+- **A drag with no press before it** starts a selection where it first
+  moved: a terminal may keep the click that brings its window to the
+  front and pass on only the drag.
 
 ### What text is copied
 
 What you see, minus the UI's own furniture:
 - **Soft wraps are joined** (a wrapped line copies as one line), and the
   indent added to continuation rows is left out. Real line breaks stay.
+  Built for prompts, notices and errors: a soft-wrapped row carries an
+  empty, hidden mark span (`select::soft`) saying how many spaces the
+  wrap dropped, so the copy puts them back. Model text, rendered by the
+  Markdown renderer, still copies row by row.
   Trailing spaces are trimmed.
 - **Left out:** the left margin and the transcript cursor's `▌`, tool
   glyphs and `✓`/`✗`, borders of the prompt and dialogs, quote bars, a

@@ -127,3 +127,178 @@ async fn a_plain_click_copies_nothing() {
     ui.wait_gone("rebind them").await;
     ui.quit_reading().await;
 }
+
+/// The text of every OSC 52 copy written in `raw`, decoded.
+fn osc52(raw: &str) -> Vec<String> {
+    use base64::Engine;
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while let Some(i) = rest.find("\x1b]52;c;") {
+        rest = &rest[i + 7..];
+        let end = rest.find('\x07').unwrap_or(rest.len());
+        let b = base64::engine::general_purpose::STANDARD
+            .decode(&rest[..end])
+            .unwrap_or_default();
+        out.push(String::from_utf8_lossy(&b).into_owned());
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// Wait until the copy file holds text that `ok` accepts.
+async fn copied_where(e: &Env, ok: impl Fn(&str) -> bool) -> String {
+    let path = e.root.join("clipboard.txt");
+    let start = Instant::now();
+    loop {
+        let got = std::fs::read_to_string(&path).unwrap_or_default();
+        if ok(&got) {
+            return got;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "copied {got:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// This build's version as the notice shows it (`1.0.0 (abc…)`).
+fn version() -> String {
+    let out = std::process::Command::new(crate::harness::BIN)
+        .arg("--version")
+        .env("TELCHAR_NO_SPLIT_CHECK", "1")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .trim_start_matches("telchar ")
+        .to_string()
+}
+
+/// A new session (no prompt) whose PATH also holds another `telchar`, so
+/// the "installed twice" notice shows under the welcome line. The model
+/// answers "say it".
+async fn twice(e: &Env) -> Option<(Ui, String)> {
+    let m = Model::start(Script::new().titled("T").always(
+        "answer",
+        M::tools().and(M::prompt("say it")),
+        Reply::text("Alpha beta gamma"),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    std::mem::forget(m);
+    let other = e.root.join("otherbin");
+    std::fs::create_dir_all(&other).unwrap();
+    let fake = other.join("telchar");
+    telchar_test_support::write_executable(&fake, "#!/bin/sh\necho 'telchar 0.0.1'\n");
+    let mine = std::path::Path::new(crate::harness::BIN).parent().unwrap();
+    let path = format!("{}:{}:/usr/bin:/bin", mine.display(), other.display());
+    let mut ui = Ui::start_env(e, "", &[("PATH", &path)], &["TELCHAR_NO_SPLIT_CHECK"])?;
+    ui.wait_for("you don't use.").await;
+    let me = std::path::Path::new(crate::harness::BIN)
+        .canonicalize()
+        .unwrap();
+    let notice = format!(
+        "Telchar is installed twice: this is {} ({}), and PATH also has {} (0.0.1). `telchar` runs this one; remove the one you don't use.",
+        me.display(),
+        version(),
+        fake.canonicalize().unwrap().display()
+    );
+    Some((ui, notice))
+}
+
+/// The last cell of `text` on screen: its column and row.
+async fn find_end(ui: &mut Ui, text: &str) -> (u16, u16) {
+    let (c, r) = find(ui, text).await;
+    (c + text.chars().count() as u16 - 1, r)
+}
+
+/// A drag from one cell to another, let go there.
+async fn drag(ui: &mut Ui, from: (u16, u16), to: (u16, u16)) {
+    ui.send(&mouse("down", from.0, from.1)).await;
+    ui.send(&mouse("drag", from.0 + 1, from.1)).await;
+    ui.send(&mouse("drag", to.0, to.1)).await;
+    ui.send(&mouse("up", to.0, to.1)).await;
+}
+
+// The maintainer, 2026-12-09: dragging over the "installed twice" notice
+// copied nothing. It copies the notice's exact text, its soft wraps
+// joined, through OSC 52 too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drag_over_the_installed_twice_notice_copies_its_text() {
+    let e = Env::new();
+    let Some((mut ui, notice)) = twice(&e).await else {
+        return;
+    };
+    let start = find(&mut ui, "Telchar is installed twice").await;
+    let end = find_end(&mut ui, "you don't use.").await;
+    assert!(end.1 > start.1, "the notice wraps in this test");
+    let from = ui.screen.len();
+    drag(&mut ui, start, end).await;
+    copied(&e, &notice).await;
+    ui.wait_for("Copied").await;
+    assert_eq!(osc52(&ui.screen[from..]), vec![notice.clone()]);
+    ui.quit_reading().await;
+}
+
+// A drag that reaches Telchar without its press (the terminal kept the
+// click that focused its window) still selects, from where it starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drag_without_its_press_still_selects() {
+    let e = Env::new();
+    let Some((mut ui, _)) = twice(&e).await else {
+        return;
+    };
+    let (c, r) = find(&mut ui, "Telchar is installed twice").await;
+    ui.send(&mouse("drag", c, r)).await;
+    ui.send(&mouse("drag", c + 6, r)).await;
+    ui.send(&mouse("up", c + 6, r)).await;
+    copied(&e, "Telchar").await;
+    ui.quit_reading().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drag_over_the_welcome_line_copies_it() {
+    let e = Env::new();
+    let Some((mut ui, _)) = twice(&e).await else {
+        return;
+    };
+    let welcome = format!("Telchar {} · /help for commands", env!("CARGO_PKG_VERSION"));
+    let start = find(&mut ui, &welcome).await;
+    let end = find_end(&mut ui, &welcome).await;
+    drag(&mut ui, start, end).await;
+    copied(&e, &welcome).await;
+    ui.wait_for("Copied").await;
+    ui.quit_reading().await;
+}
+
+// One selection from the notice down into the conversation below it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drag_spans_the_notice_and_the_transcript() {
+    let e = Env::new();
+    let Some((mut ui, notice)) = twice(&e).await else {
+        return;
+    };
+    ui.send(b"say it\r").await;
+    ui.wait_for("Alpha beta gamma").await;
+    ui.wait_idle().await;
+    let start = find(&mut ui, "Telchar is installed twice").await;
+    let end = find_end(&mut ui, "Alpha beta").await;
+    drag(&mut ui, start, end).await;
+    let got = copied_where(&e, |t| t.ends_with("Alpha beta")).await;
+    assert!(got.starts_with(&format!("{notice}\n")), "{got:?}");
+    assert!(got.contains("say it"), "{got:?}");
+    ui.quit_reading().await;
+}
+
+// The header is text too: a drag over it copies what it shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drag_over_the_header_copies_it() {
+    let e = Env::new();
+    let Some((mut ui, _)) = twice(&e).await else {
+        return;
+    };
+    let start = find(&mut ui, "new session").await;
+    let end = find_end(&mut ui, "new session").await;
+    drag(&mut ui, start, end).await;
+    copied(&e, "new session").await;
+    ui.wait_for("Copied 11 characters").await;
+    ui.quit_reading().await;
+}
