@@ -127,6 +127,17 @@ impl Ui {
 
     /// [`start`](Self::start) with more environment variables.
     pub(crate) fn start_with(e: &Env, args: &str, vars: &[(&str, &str)]) -> Option<Ui> {
+        Self::start_env(e, args, vars, &[])
+    }
+
+    /// [`start_with`](Self::start_with), with some of the world's own
+    /// variables (`unset`) left out.
+    pub(crate) fn start_env(
+        e: &Env,
+        args: &str,
+        vars: &[(&str, &str)],
+        unset: &[&str],
+    ) -> Option<Ui> {
         if !std::path::Path::new("/usr/bin/script").exists() {
             eprintln!("skipped: script(1) is not installed");
             return None;
@@ -141,7 +152,11 @@ impl Ui {
         cmd.args(&script_args)
             .current_dir(&e.project)
             .env_clear()
-            .envs(e.vars())
+            .envs(
+                e.vars()
+                    .into_iter()
+                    .filter(|(k, _)| !unset.contains(&k.as_str())),
+            )
             .env("TERM", "xterm-256color")
             .envs(vars.iter().copied())
             .stdin(std::process::Stdio::piped())

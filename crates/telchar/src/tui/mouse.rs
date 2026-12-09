@@ -30,6 +30,26 @@ pub struct Areas {
     pub browser: Option<Rect>,
     /// The diff viewer.
     pub diff: Option<Rect>,
+    /// The header and the status line (their text can be selected).
+    pub header: Option<Rect>,
+    pub status: Option<Rect>,
+}
+
+impl Areas {
+    /// The band of screen rows outside the transcript that holds
+    /// `(col, row)` and whose text a drag selects by cell: the tab strip,
+    /// the header or the status line. `None` over anything else.
+    pub fn band(&self, col: u16, row: u16) -> Option<Rect> {
+        [self.tabs, self.header, self.status]
+            .into_iter()
+            .flatten()
+            .find(|r| r.contains(Position::new(col, row)))
+    }
+
+    /// Whether `r` is still one of the bands, where it was.
+    pub fn is_band(&self, r: Rect) -> bool {
+        [self.tabs, self.header, self.status].contains(&Some(r))
+    }
 }
 
 /// What a wheel notch at a cell scrolls.
@@ -173,6 +193,24 @@ mod tests {
     }
 
     #[test]
+    fn the_tab_strip_header_and_status_line_are_bands() {
+        let a = Areas {
+            header: r(0, 1, 100, 1),
+            status: r(0, 29, 100, 1),
+            ..screen()
+        };
+        assert_eq!(a.band(10, 0), r(0, 0, 100, 1));
+        assert_eq!(a.band(10, 1), r(0, 1, 100, 1));
+        assert_eq!(a.band(99, 29), r(0, 29, 100, 1));
+        // The transcript and the prompt are not bands; off the screen
+        // there's none.
+        assert_eq!(a.band(10, 5), None);
+        assert_eq!(a.band(10, 25), None);
+        assert_eq!(a.band(100, 1), None);
+        assert_eq!(Areas::default().band(0, 0), None);
+    }
+
+    #[test]
     fn a_notch_is_three_rows_within_bounds() {
         assert_eq!(step(0, false, 50), 3);
         assert_eq!(step(10, true, 50), 7);
@@ -207,6 +245,8 @@ mod tests {
                 dialog_max: None,
                 browser: rect(),
                 diff: rect(),
+                header: rect(),
+                status: rect(),
             };
             // Some of the overlays shown, some not.
             let a = Areas {
