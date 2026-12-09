@@ -2286,20 +2286,6 @@ impl Runner {
         ));
     }
 
-    /// The first time the UI starts with the mouse on, say how to select
-    /// natively and how to turn it off (once: remembered in
-    /// `tui-state.json`).
-    fn mouse_note(&mut self) {
-        let state = theme::state_file();
-        if !term::MODES.mouse() || mouse::note_shown(&state) {
-            return;
-        }
-        let mut t = toast::Toast::new(toast::Variant::Info, mouse::FIRST_TOAST);
-        t.duration = Duration::from_secs(10);
-        self.app.toast(t);
-        mouse::remember_note(&state);
-    }
-
     /// Show the sign-in picker asking for a pasted Claude Code token.
     fn ask_token(&mut self, choice: usize) {
         if let Some(Modal::Login(v)) = self.app.modal_mut() {
@@ -3470,7 +3456,6 @@ async fn run_in(
         ratatui::crossterm::event::EnableFocusChange
     );
     term::write(&term::MODES.enter());
-    r.mouse_note();
     if let Some(c) = cursor_style(tui.cursor) {
         let _ = execute!(std::io::stdout(), c);
     }

@@ -171,8 +171,7 @@ Or turn the mouse off: `/mouse` turns it off or on for the rest of the run
 turns it on ([configuration](configuration.md#the-terminal-ui-tui)). With
 it off, the terminal selects and scrolls on its own, as before; most
 terminals then send the wheel as ↑/↓, which step through the prompt
-history. The first time Telchar starts with the mouse on, a note says
-so, once.
+history.
 
 **In tmux,** Telchar gets the mouse only with `set -g mouse on` in your
 tmux config; otherwise tmux keeps it and nothing changes. In GNU screen it

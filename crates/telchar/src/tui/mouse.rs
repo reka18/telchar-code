@@ -4,13 +4,9 @@
 //! terminal is put in are [`super::term::Modes`].
 
 use ratatui::layout::{Position, Rect};
-use serde_json::Value;
 
 /// Rows a wheel notch scrolls.
 pub const NOTCH: usize = 3;
-
-/// The note shown the first time the UI starts with the mouse on.
-pub const FIRST_TOAST: &str = "The mouse is on: drag to select and copy. /mouse turns it off.";
 
 /// Where the parts the wheel scrolls were drawn last, in screen cells.
 /// Recorded while drawing (the frame is the only place that knows), read
@@ -85,24 +81,6 @@ pub fn step(n: usize, up: bool, max: usize) -> usize {
     } else {
         n.saturating_add(NOTCH).min(max)
     }
-}
-
-const SEEN_KEY: &str = "mouse_note_shown";
-
-/// Whether the first-start note was shown already (in `tui-state.json`).
-pub fn note_shown(state: &std::path::Path) -> bool {
-    std::fs::read_to_string(state)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.get(SEEN_KEY).and_then(Value::as_bool))
-        .unwrap_or(false)
-}
-
-/// Remember that the note was shown, keeping what else the file holds.
-pub fn remember_note(state: &std::path::Path) {
-    super::theme::update_state(state, |o| {
-        o.insert(SEEN_KEY.into(), Value::Bool(true));
-    });
 }
 
 #[cfg(test)]
@@ -258,31 +236,5 @@ mod tests {
                 assert_eq!(over(&a, c, rw), want, "{a:?} at {c},{rw}");
             }
         }
-    }
-
-    #[test]
-    fn the_note_is_remembered_beside_the_theme() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("tui-state.json");
-        assert!(!note_shown(&state));
-        std::fs::write(
-            &state,
-            r#"{"configured":null,"theme":"nord","mode":"dark"}"#,
-        )
-        .unwrap();
-        assert!(!note_shown(&state));
-        remember_note(&state);
-        assert!(note_shown(&state));
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
-        assert_eq!(v["theme"], "nord", "the theme is kept: {v}");
-        assert_eq!(v["mode"], "dark");
-        // A broken file is not trusted, and is replaced.
-        std::fs::write(&state, "{not json").unwrap();
-        assert!(!note_shown(&state));
-        remember_note(&state);
-        assert!(note_shown(&state));
-        // A value that is not `true` is not taken for shown.
-        std::fs::write(&state, r#"{"mouse_note_shown":"yes"}"#).unwrap();
-        assert!(!note_shown(&state));
     }
 }

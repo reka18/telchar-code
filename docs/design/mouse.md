@@ -37,9 +37,9 @@ it itself. Every key stays: the mouse adds a way in.
 ## Turning it on and off
 
 - **`tui.mouse`** (default `true`): `false` never turns on reporting, and
-  everything works as it does today. The first start with the mouse on
-  shows a toast once: "The mouse is on. Shift-drag selects natively;
-  /mouse turns it off." (Remembered in `tui-state.json`.)
+  everything works as it does today. Starting with the mouse on shows no
+  note (the maintainer, 2026-12-08: "too many popups harm the UX");
+  `/help` lists `/mouse`.
 - **`/mouse`** turns reporting off or on for this run, with a toast. It's
   also the keymap command `tui.mouse.toggle`, with **no default key**
   (Ctrl+X m stays the model picker); bind one in `tui.keybinds` if you

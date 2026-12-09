@@ -13,6 +13,7 @@ const ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 /// Every move too.
 const HOVER: &str = "\x1b[?1003h";
 const OFF: &str = "\x1b[?1003l\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+/// The note older builds showed when a session opened with the mouse on.
 const NOTE: &str = "The mouse is on: drag to select and copy";
 
 /// Whether the last mouse modes written (from byte `from` on) turned the
@@ -79,8 +80,6 @@ async fn exists(path: &std::path::Path) {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_mouse_is_on_with_hover_at_start_and_off_at_exit() {
     let (e, _m) = world(json!({})).await;
-    // A first start: the note was never shown.
-    std::fs::remove_file(e.ui_state()).unwrap();
     let Some(mut ui) = Ui::start(&e, "") else {
         return;
     };
@@ -92,13 +91,6 @@ async fn the_mouse_is_on_with_hover_at_start_and_off_at_exit() {
     assert!(s.bracketed_paste());
     // Never the old urxvt encoding crossterm's capture asks for.
     assert!(!ui.screen.contains("\x1b[?1015h"));
-    // The first start says how to select natively and how to turn it off.
-    // Anywhere in what was written: the first frame may have come before
-    // the chunk the waits above matched.
-    ui.wait_until("the first-start note", |s| {
-        crate::tui::plain(s).contains(NOTE)
-    })
-    .await;
     ui.quit_reading().await;
     assert!(!on_now(&ui.screen, 0), "{:?}", ui.screen);
     let s = ui.term.screen();
@@ -106,7 +98,13 @@ async fn the_mouse_is_on_with_hover_at_start_and_off_at_exit() {
     assert_eq!(s.mouse_protocol_encoding(), MouseProtocolEncoding::Default);
     assert!(!s.bracketed_paste());
 
-    // The note shows once: not again after a restart.
+    // Opening a session shows no note about the mouse, the first time or
+    // after: no popup on start.
+    assert!(
+        !crate::tui::plain(&ui.screen).contains(NOTE),
+        "{:?}",
+        ui.screen
+    );
     let Some(mut ui) = Ui::start(&e, "") else {
         return;
     };
@@ -114,7 +112,7 @@ async fn the_mouse_is_on_with_hover_at_start_and_off_at_exit() {
     ui.wait_for_raw(ON).await;
     ui.quit_reading().await;
     assert!(
-        !ui.screen.contains("drag to select and copy"),
+        !crate::tui::plain(&ui.screen).contains(NOTE),
         "{:?}",
         ui.screen
     );
@@ -149,7 +147,6 @@ async fn without_hover_only_presses_and_drags_are_reported() {
 #[tokio::test(flavor = "multi_thread")]
 async fn with_the_mouse_off_no_mouse_mode_is_ever_written() {
     let (e, _m) = world(json!({"mouse": false})).await;
-    std::fs::remove_file(e.ui_state()).unwrap();
     let (editor, started, release) = waiting_editor(&e, "typed in the editor");
     let Some(mut ui) = Ui::start_with(&e, "", &[("EDITOR", &editor)]) else {
         return;
