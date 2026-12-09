@@ -1,6 +1,8 @@
 # Permission asks inline, as Claude Code draws them (D112)
 
-Status: **proposed.** Nothing here is built. Decision:
+Status: **proposed; the maintainer's answers of 2026-12-09 are in
+[Answered](#answered-by-the-maintainer-2026-12-09), four questions
+still open.** Nothing here is built. Decision:
 [D112](../decisions/d112.md). Goes with [D113](../decisions/d113.md)
 (auto mode), which adds one option to these asks.
 
@@ -92,8 +94,8 @@ view follows the bottom again when you come back to the end. The body
 of a long ask is read the same way: scroll up through it. When the
 transcript isn't at its end, a one-row marker above the choice says
 `↓ the ask's command is below (End)`, so the choice is never answered
-without its body reachable. (Claude Code documents none of this; it's
-the main call of this design, [Q2](#q2-where-the-ask-sits-and-scrolling).)
+without its body reachable. (Claude Code documents none of this; the maintainer chose it on
+2026-12-09.)
 
 The input box stays drawn below the ask with its draft as it was,
 dimmed, and doesn't take keys while the ask has them. Answering gives
@@ -153,6 +155,10 @@ A Telchar shell command in your own turn:
     the choice's rows (the window less four rows of transcript), or
     there are more than four, option 2 isn't offered, and a dim row says
     why.
+    A suggestion that is only a folder (`addDirectories`, no
+    `addRules`) is still offered
+    ([Q9](#q9-a-folder-only-suggestion-from-claude-code), default,
+    pending maintainer).
   - **A relayed ask Claude Code suggests nothing for** (no shown
     `permission_suggestions`, as for most MCP tools): **no option 2 at
     all**, only a one-time Yes and No, as Claude Code's own dialog
@@ -176,14 +182,16 @@ A Telchar shell command in your own turn:
     this call), or the signing plan: no option 2, only Yes and No, as
     Claude Code does.
 - **Option 3** comes from [D113](../decisions/d113.md): only for a shell
-  command (or a relayed Bash command), in manual or accept-edits mode,
+  command (or a relayed Bash command), in Build or accept edits mode,
   when auto mode is available, and never for an ask that a configured
   `ask` rule, a secret-file guard, `telchar headless sign` or `telchar
   models swap` forced, nor for a turn another session started. Without
   D113 it doesn't exist.
 - **Edit and write asks** (Telchar's and relayed) offer, as Claude
   Code's file prompts do, `Yes, allow all edits during this session
-  (shift+tab)`, which switches the session to accept-edits mode (D113).
+  (shift+tab)`, which switches the session to accept edits, a mode
+  outside D113's Shift+Tab cycle that only answers like this one, a
+  flag or config reach.
   Telchar's own `don't ask again` for the file stays beside it.
 - **The footer** is `Tab to amend · Esc to cancel`, plus `· 2 more
   waiting` when other asks wait.
@@ -203,7 +211,7 @@ A Telchar shell command in your own turn:
 
 The highlight starts on **Yes**, as Claude Code's does, so Enter alone
 approves once. This reverses Telchar's "Enter rejects" rule
-([Q1](#q1-enter-and-the-starting-highlight)); the guards below are what
+(decided 2026-12-09); the guards below are what
 keep a stray key from answering.
 
 **The comment field.** Tab on Yes or No opens a one-line field under
@@ -271,7 +279,7 @@ you answered when you scroll back:
 
 Claude Code shows the call's own row after an answer and no separate
 record; Telchar keeps one because its phone and bus answers need saying
-([Q6](#q6-the-record-after-an-answer)).
+(decided 2026-12-09).
 
 ### Withdrawals, timeouts and phones
 
@@ -299,11 +307,11 @@ Unchanged in meaning, moved into the inline ask:
   `requested by NAME (headless agent)`, with option 2 as "for this
   session" ([D24](../../DECISIONLOG.md#d24)).
 
-### Questions
+### Questions the model asks
 
 The `question` tool, Claude Code's `AskUserQuestion` and MCP
 elicitations use the same place and keys. Claude Code documents no
-layout for them ([Q3](#q3-questions)):
+layout for them; inline was decided 2026-12-09:
 
 ```
  ☐ Parser  ☐ Tests  ✔ Submit
@@ -330,7 +338,7 @@ On the Claude Code route, `ExitPlanMode` is relayed as a permission
 titled with raw JSON. Inline, the plan is drawn as markdown in the body
 (it scrolls with the transcript), and the choice offers Claude Code's
 own plan options, as its terminal shows them though its docs don't
-list them ([Q4](#q4-plan-approval)):
+list them (decided 2026-12-09):
 
 ```
  Ready to code? Here is Claude's plan:
@@ -347,7 +355,9 @@ list them ([Q4](#q4-plan-approval)):
 
 Option 1 shows only when auto mode is available (D113). Each Yes allows
 the call and sets the mode through Telchar's own mode switch (D113),
-never by sending a `setMode` suggestion, which D108 still drops. No
+never by sending a `setMode` suggestion, which D108 still drops:
+option 1 to Auto, option 2 to accept edits (outside the Shift+Tab
+cycle; dropped if D113's Q5 drops that mode), option 3 to Build. No
 with a comment tells Claude what to change. Telchar's own `plan` agent
 has no plan-exit tool, so nothing changes for it.
 
@@ -431,64 +441,57 @@ together, with the plan approval layout; the remote protocol additions
 in the same pull request. Option 3 and the Shift+Tab option arrive with
 D113's first stage.
 
+## Answered by the maintainer (2026-12-09)
+
+- **Enter starts on Yes,** as in Claude Code (was Q1, option A). The
+  300 ms guard and the typing hold are what keep a stray key from
+  answering.
+- **The body sits in the transcript and the choice is pinned above the
+  input box** (was Q2, option A).
+- **Questions go inline** (was Q3, option A).
+- **Plan approval goes inline:** the plan shown as markdown, with
+  Claude Code's plan options (was Q4, option A).
+- **A one-line record goes in the transcript after each answer** (was
+  Q6, option A).
+- **On Claude Code's route, a relayed ask Claude Code suggests no rule
+  for offers only a one-time Yes,** and D108's fallback rule goes (see
+  [the layout](#the-layout)).
+
 ## Questions
 
-Each lists the recommended option first.
-
-### Q1. Enter and the starting highlight
-
-- **A (recommended): Claude Code's.** The highlight starts on Yes and
-  Enter approves once; the 300 ms guard and the typing hold keep a
-  stray Enter from answering.
-- B: the highlight starts on No, so Enter alone rejects, as Telchar's
-  "Enter rejects" rule says today. Safer against a stray Enter, but
-  unlike Claude Code.
-
-### Q2. Where the ask sits, and scrolling
-
-- **A (recommended):** the body in the transcript's flow, the choice
-  pinned above the input box, the transcript scrollable, the input box
-  kept below with its draft.
-- B: the whole ask pinned above the input box, its body capped at a
-  share of the window and scrolled with ↑/↓ as now (but ↑/↓ are the
-  options' keys in Claude Code).
-- C: the ask replaces the input box while it waits.
-
-### Q3. Questions
-
-- **A (recommended):** the same inline place and keys, the form's tabs
-  kept, choices numbered.
-- B: questions stay a dialog for now.
-
-### Q4. Plan approval
-
-- **A (recommended):** the plan as markdown in the body, Claude Code's
-  four plan options, the mode set by Telchar's own switch.
-- B: show the plan inline but keep plain Yes and No (no mode change).
+Not answered yet. Each recommendation is the **default, pending
+maintainer**: it's what gets built unless the maintainer decides
+otherwise.
 
 ### Q5. A Yes comment on the Claude Code route
 
-- **A (recommended):** sent as a user message queued for after the
-  call, since Claude Code's allow answer carries no text.
+- **A (default, pending maintainer):** sent as a user message queued
+  for after the call, since Claude Code's allow answer carries no text.
 - B: Yes comments only for Telchar's own asks; on the Claude Code route
   Tab on Yes isn't offered.
 
-### Q6. The record after an answer
-
-- **A (recommended):** a one-line record per answer in the transcript.
-- B: no record, as Claude Code; only phone and withdrawal notices.
-
 ### Q7. The old letter keys
 
-- **A (recommended):** `y`, `a`, `n`, `s` unbound by default, the ids
-  kept for rebinding, and a one-time tip the first time an ask shows
-  after upgrading (`y/a/n are gone: Enter, numbers, Esc`).
+- **A (default, pending maintainer):** `y`, `a`, `n`, `s` unbound by
+  default, the ids kept for rebinding, and a one-time tip the first
+  time an ask shows after upgrading (`y/a/n are gone: Enter, numbers,
+  Esc`).
 - B: keep `y`, `a`, `n` bound alongside the numbers.
 
 ### Q8. The typing hold's pause
 
-- **A (recommended):** one second without a key.
+- **A (default, pending maintainer):** one second without a key.
 - B: until the input box is empty or sent.
+
+### Q9. A folder-only suggestion from Claude Code
+
+When Claude Code's only shown suggestion for a relayed ask is
+`addDirectories` (a folder it may work in), with no `addRules`:
+
+- **A (default, pending maintainer):** still offered as option 2
+  (`add folder /x`), since it is Claude Code's own suggestion, as
+  `always_updates` treats it today.
+- B: treated like no suggestion: only a one-time Yes and No.
 
 ## Sources
 

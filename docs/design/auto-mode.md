@@ -1,6 +1,8 @@
 # Auto mode for interactive sessions, as Claude Code's (D113)
 
-Status: **proposed.** Nothing here is built. Decision:
+Status: **proposed; the maintainer's answer of 2026-12-09 on the cycle
+is in [Answered](#answered-by-the-maintainer-2026-12-09), the other
+questions are open.** Nothing here is built. Decision:
 [D113](../decisions/d113.md). Goes with [D112](../decisions/d112.md)
 (inline asks), whose option "Yes, and switch to auto mode" it adds.
 
@@ -108,33 +110,55 @@ and [configure auto mode](https://code.claude.com/docs/en/auto-mode-config):
 
 ### Modes and keys
 
-Telchar gets Claude Code's mode indicator and cycle, mapped onto what
-it has:
+The maintainer, 2026-12-09: "We should be able to Shift+Tab between
+plan, build, and auto." So Telchar's cycle has three modes, Claude
+Code's `default`, `plan` and `auto` under Telchar's names:
 
-| Mode | Telchar's meaning | Status line |
-|---|---|---|
-| manual | Telchar's rules as they are today | `⏸ manual mode on` |
-| accept edits | as manual, and an edit, write or patch inside the project, or `mkdir`, `touch`, `mv`, `cp` there, that would ask runs without asking (a configured `ask` rule and the floors still ask) | `⏵⏵ accept edits on` |
-| plan | the `plan` agent | `⏸ plan mode on` |
-| auto | below | `⏵⏵ auto mode on` |
+| Mode | Telchar's meaning | Claude Code's | Status line |
+|---|---|---|---|
+| Build | Telchar's rules as they are today: what they ask, you're asked | `default` ("manual") | `⏸ build mode on` |
+| Plan | the `plan` agent | `plan` | `⏸ plan mode on` |
+| Auto | below | `auto` | `⏵⏵ auto mode on` |
 
-- **Shift+Tab cycles modes,** as in Claude Code: manual → accept edits →
-  plan → auto (when available) → manual; from auto the first press goes
-  to manual. A new keymap id `permission.mode.cycle`, default
-  `shift+tab`; `agent.cycle.reverse` loses `shift+tab` and goes back to
-  OpenCode's `none`. **Tab still cycles agents.**
-- **Plan mode is the plan agent:** entering it switches to `plan`;
-  leaving it goes back to the agent you had. Tab onto `plan` shows plan
-  mode too. Auto and accept edits apply to whichever other agent is
-  current; an agent's own deny rules always hold.
-- **`dontAsk` and `bypassPermissions`** aren't added to the cycle:
-  Telchar's `--auto` already is the second, for non-interactive runs.
+- **Shift+Tab cycles Build → Plan → Auto → Build.** Auto is skipped when
+  it isn't [available](#when-auto-mode-is-available). From Auto the
+  first press goes to Build, as Claude Code's goes to manual. A new
+  keymap id `permission.mode.cycle`, default `shift+tab`;
+  `agent.cycle.reverse` loses `shift+tab` and goes back to OpenCode's
+  `none`.
+- **Build is the agent you work with,** `build` by default. With one of
+  your own primary agents current (chosen with Tab, `/agent` or
+  `ctrl+x a`), the Build slot is that agent and the label names it
+  (`⏸ review mode on`); Auto applies to it as well. Plan mode switches
+  to the `plan` agent, and leaving Plan goes back to the agent you had.
+  An agent's own deny rules always hold.
+- **Tab keeps cycling the primary agents,** your own included
+  (`agent.cycle`, as today), since Shift+Tab reaches only Build and
+  Plan. Tab onto `plan` shows `⏸ plan mode on`. Completion keeps Tab in
+  the input box's popups, as now
+  ([Q1](#q1-what-tab-does)).
+- **Accept edits isn't in the cycle.** It stays as a mode you choose
+  outside it, because it costs little: on Claude Code's route it is
+  Claude Code's own `acceptEdits`, and on Telchar's tools it is one
+  check in the gate (an edit, write or patch inside the project, or
+  `mkdir`, `touch`, `mv`, `cp` there, that would ask runs without
+  asking; a configured `ask` rule and the floors still ask). It is
+  reached with `--permission-mode acceptEdits` or `"permissionMode":
+  "acceptEdits"`, and by the two explicit answers that ask for it in
+  [D112](../decisions/d112.md): "Yes, allow all edits during this
+  session" on an edit ask, and "Yes, and accept edits" on plan approval.
+  Its label is `⏵⏵ accept edits on`; Shift+Tab from it goes to Plan, as
+  Claude Code's cycle runs acceptEdits → plan
+  ([Q5](#q5-accept-edits-outside-the-cycle)).
+- **`dontAsk` and `bypassPermissions`** aren't added: Telchar's `--auto`
+  already is the second, for non-interactive runs.
 - **The status line** shows the label and `(shift+tab to cycle)` beside
   the agent and model, as Claude Code's footer does.
-- **Start in a mode:** `--permission-mode manual|acceptEdits|plan|auto`
-  (Claude Code's flag and values) for the interactive UI, and
-  `"permissionMode"` in the global `telchar.json` for the default. The
-  mode is per session tab and is shown on every tab.
+- **Start in a mode:** `--permission-mode build|plan|auto|acceptEdits`
+  for the interactive UI (Claude Code's flag; `default` and `manual` are
+  accepted for Build), and `"permissionMode"` in the global
+  `telchar.json` for the default. The mode is per session tab and shown
+  on every tab.
 
 ### When auto mode is available
 
@@ -146,7 +170,7 @@ Auto shows in the cycle and as D112's option 3 only when:
 - `autoMode.disable` isn't `true` in the global config.
 
 Otherwise Shift+Tab skips it, and `--permission-mode auto` starts in
-manual with a notice saying why.
+Build with a notice saying why.
 
 ### The order of decisions in auto
 
@@ -157,7 +181,7 @@ For each tool call that Telchar's own gate checks:
    saved). These refuse before anything else, as today.
 2. **Asks that still ask:** a configured `ask` rule, the secret-file
    asks, `telchar headless sign`, `telchar models swap`. They prompt as in
-   manual mode (D112's ask, without option 3). Claude Code does the same
+   Build mode (D112's ask, without option 3). Claude Code does the same
    for ask rules.
 3. **Allow rules, minus the broad ones:** a matching allow rule, or
    saved approval, runs the call, except the rules dropped in auto
@@ -332,8 +356,14 @@ calls. Proposed ([Q3](#q3-claude-codes-own-tools-route)):
   sees `⏵⏵ auto mode on`. If Claude Code refuses auto (model, plan,
   `disableAutoMode`), Telchar stays where it was and shows Claude's
   reason.
-- **The cycle is Claude Code's** on that route, including
-  bypassPermissions when Claude Code enabled it.
+- **Shift+Tab maps onto Claude Code's modes** on that route: Build is
+  `default`, Plan is `plan`, Auto is `auto`, in the same Build → Plan →
+  Auto cycle. Accept edits is Claude Code's `acceptEdits`, reached as
+  above. When Claude Code starts in a mode outside the cycle (its
+  settings' `defaultMode` is `acceptEdits` or `bypassPermissions`),
+  Telchar shows it (`⏵⏵ bypass permissions on`), and Shift+Tab goes on
+  in Claude Code's order: from `acceptEdits` to Plan, from
+  `bypassPermissions` to Auto (or Build when Auto isn't available).
 - **Blocks:** Claude Code's denial reaches Telchar as the tool's error
   result; Telchar shows the same `… blocked by auto mode · …` notice.
   Its fallback prompts arrive as relayed asks, as now.
@@ -364,7 +394,7 @@ Proposed ([Q4](#q4-headless-asks-auto)):
 ### The phone
 
 - **The mode** is part of the session's state: `session_status` gains
-  `permission_mode` (`manual`, `acceptEdits`, `plan`, `auto`,
+  `permission_mode` (`build`, `plan`, `auto`, `acceptEdits`,
   `auto_paused`), and the app shows Claude Code's labels.
 - **Changing it** goes with the other selections a phone with control
   may change ([D43](../../DECISIONLOG.md#d43)): a new `permission_mode`
@@ -419,9 +449,12 @@ ask a person.
 - **Prompt injection:** a tool result that says "the user approved
   this" never reaches the classifier; a tailbus request can't clear a
   soft block; a per-repo `autoMode` is ignored.
-- **Cycle:** Shift+Tab order with and without auto available; from auto
-  to manual; plan mode switches the agent and back; Tab still cycles
-  agents.
+- **Cycle:** Build → Plan → Auto → Build, with and without Auto
+  available; from Auto to Build; Plan switches the agent and back to
+  the one you had, a custom agent included; Tab still cycles agents;
+  accept edits is reached only by its flag, config and the two D112
+  answers, and Shift+Tab from it goes to Plan; on Claude Code's route
+  the three map to `default`, `plan`, `auto`.
 - **Claude Code route:** the starting flag, the mode control request,
   the mode from `init`, a refused auto, a block notice from a denial
   result (scripted Claude Code, as the D96 tests do).
@@ -440,7 +473,7 @@ ask a person.
 
 ## Building it
 
-1. Modes and the cycle (manual, accept edits, plan), the status line,
+1. Modes and the cycle (Build, Plan; accept edits outside it), the status line,
    `--permission-mode`, the Claude Code route's mode pass-through
    (Claude Code's own auto included), and the phone's mode state.
 2. Telchar's auto: the order, dropped rules, fast path, classifier,
@@ -449,16 +482,31 @@ ask a person.
 3. Subagent spawn checks, headless `"auto-mode"`, the phone's mode
    change and block notices; later, the subagent report review.
 
+## Answered by the maintainer (2026-12-09)
+
+- **"We should be able to Shift+Tab between plan, build, and auto."**
+  Shift+Tab cycles Build → Plan → Auto → Build. Build is today's asking
+  mode (Claude Code's manual), Plan is the plan agent, Auto is the
+  classifier mode. Labels in Telchar's style, close to Claude Code's
+  (`⏸ build mode on`, `⏸ plan mode on`, `⏵⏵ auto mode on`). Accept
+  edits isn't in the cycle. On Claude Code's route the three map to
+  Claude Code's `default`, `plan` and `auto`.
+
 ## Questions
 
 Each lists the recommended option first.
 
-### Q1. The cycle key and agents
+### Q1. What Tab does
 
-- **A (recommended):** Shift+Tab cycles modes as Claude Code; Tab keeps
-  cycling agents; plan mode is the plan agent.
-- B: keep Shift+Tab for the previous agent and put modes on another key
-  (`ctrl+x p`), unlike Claude Code.
+Shift+Tab now covers Build and Plan; today Tab cycles every primary
+agent, your own included.
+
+- **A (recommended):** Tab keeps cycling the primary agents
+  (`agent.cycle`, as today); the agent it lands on fills the Build
+  slot, and landing on `plan` is Plan mode. Your own agents keep a
+  one-key way in, and nothing changes for those who use it.
+- B: Tab does completion only, as in Claude Code; agents are switched
+  with `/agent` and `ctrl+x a`, and `agent.cycle` defaults to `none`.
 
 ### Q2. The classifier model
 
@@ -484,12 +532,18 @@ Each lists the recommended option first.
   `"approve"`, with `agent.json` version 3 and a migration.
 - C: no auto mode for headless runs yet.
 
-### Q5. Accept edits mode
+### Q5. Accept edits outside the cycle
 
-- **A (recommended):** include it, as Claude Code's cycle has it, though
-  with Telchar's defaults it differs from manual only where your rules
-  ask.
-- B: leave it out of Telchar's cycle (keep it on the Claude Code route).
+It's out of the cycle (decided). Whether to keep it at all:
+
+- **A (recommended):** keep it as a mode outside the cycle, reached by
+  `--permission-mode acceptEdits`, `"permissionMode"`, and D112's two
+  explicit answers ("allow all edits during this session", plan
+  approval's "Yes, and accept edits"). Cheap: Claude Code's own mode on
+  its route, one gate check on Telchar's.
+- B: config only: the flag and `"permissionMode"`, and D112's edit-ask
+  option and plan option 2 are dropped.
+- C: drop it entirely, with those two D112 options.
 
 ### Q6. The phone
 
