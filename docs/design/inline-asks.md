@@ -139,20 +139,42 @@ A Telchar shell command in your own turn:
     saves for the project ([saved approvals](../permissions.md#saved-approvals)).
   - A turn another session started: `Yes, for this session: shell:
     cargo test *` ([D24](../../DECISIONLOG.md#d24)). Never saved.
-  - A relayed Claude Code ask ([D108](../decisions/d108.md)): each rule
-    as D108 words it, on its own row under the option, where first:
+  - A relayed Claude Code ask ([D108](../decisions/d108.md)): **only
+    what Claude Code itself suggests.** Each of its shown suggestions
+    (`addRules` allow rules, `addDirectories` folders, filtered as #208
+    and #226 made them) on its own row under the option, where first:
     ```
        2. Yes, and don't ask again for:
-            in every folder: allow mcp__plugin_tailbus_tailbus__msg_send
+            in this project (local settings): allow Bash(cargo test:*)
     ```
     or `for this session: allow …` where only that can be answered.
-    D108's rules hold: these rows are never dropped for room; a long
+    D108's rules for these rows hold: never dropped for room; a long
     rule keeps its start and end around "…"; when they can't all fit in
     the choice's rows (the window less four rows of transcript), or
     there are more than four, option 2 isn't offered, and a dim row says
     why.
-  - Nothing to remember (no rule matches only this call), or the
-    signing plan: no option 2, only Yes and No, as Claude Code does.
+  - **A relayed ask Claude Code suggests nothing for** (no shown
+    `permission_suggestions`, as for most MCP tools): **no option 2 at
+    all**, only a one-time Yes and No, as Claude Code's own dialog
+    does. This **amends D108**, decided by the maintainer on 2026-12-09:
+    Telchar no longer makes its own rule for the call (D108's fallback,
+    `fallback_rule` in `crates/telchar-ai/src/claude_agent/relay.rs`:
+    the exact command, the one file, the folder searched, the domain or
+    the tool's name, saved to `~/.claude/settings.json` "in every
+    folder"). So `always_updates` returns Claude Code's shown suggestions
+    when there are any (up to four lines, as now) and otherwise nothing;
+    the `fallback_rule` branch and its `userSettings` destination go.
+    The same holds for "for this session" (another session's turn, a
+    headless agent's ask), which sends the same updates with destination
+    `session`: with no suggestion, there is nothing to offer. The phone's
+    `permission` event then has an empty `save` and no `always: true`.
+    Rules saved earlier by the fallback stay in the user's Claude
+    settings until removed with Claude Code's `/permissions`; Telchar
+    doesn't touch them. Why: one session left about nine exact-command
+    rules in `~/.claude/settings.json` that would never match again.
+  - Nothing to remember for Telchar's own asks (no rule matches only
+    this call), or the signing plan: no option 2, only Yes and No, as
+    Claude Code does.
 - **Option 3** comes from [D113](../decisions/d113.md): only for a shell
   command (or a relayed Bash command), in manual or accept-edits mode,
   when auto mode is available, and never for an ask that a configured
@@ -354,6 +376,10 @@ now, so no inline ask appears for them.
   optional comment; the gate adds it to the tool's result.
 - **Remote protocol:** `comment` on answers, `options` on events,
   feature flag `ask_comment`.
+- **`relay.rs`:** `always_updates` returns Claude Code's shown
+  suggestions or nothing; `fallback_rule`, `fallback_rule_at` and their
+  `userSettings` reply go, with D108's fallback tests replaced by tests
+  that such an ask offers only Yes and No (D108 amended).
 - **Keymap:** `permission.allow.once`, `permission.allow.always` and
   `permission.reject` default to `none`; new ids
   `permission.amend` (tab) and `permission.edits_session` (shift+tab).
@@ -373,7 +399,11 @@ now, so no inline ask appears for them.
 - **Typing ahead:** keys within 300 ms of an ask answer nothing; an ask
   arriving while typing is held until a 1 s pause; Enter while held
   sends the draft and leaves the ask open; the draft survives every ask.
-- **D108:** option 2's rows never drop; long rules keep start and end;
+- **D108 as amended:** a relayed ask with no shown suggestion offers
+  only Yes and No, in the terminal, for another session's turn and on
+  the phone (empty `save`, no `always: true`), and its reply sends no
+  `updatedPermissions`; one with Claude Code's suggestions shows and
+  sends exactly those. Option 2's rows never drop; long rules keep start and end;
   too many or too tall rules hide option 2 and say why; peer asks say
   `for this session`.
 - **Security:** escaped controls and bidi characters in a command, the
