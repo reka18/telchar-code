@@ -79,13 +79,6 @@ fn files(list: &[(&str, char)]) -> Vec<(String, char)> {
 // and ranges across later turns"
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_diffs_the_turn_containing_a_prompt_and_ranges_across_later_turns() {
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return;
-    }
     let mut h = H::with(json!({"snapshots": true}), None).await;
     let root = h.root();
     for (f, t) in [
@@ -99,8 +92,8 @@ async fn oc_diffs_the_turn_containing_a_prompt_and_ranges_across_later_turns() {
     assert_eq!(summary(&snaps, &h, None, None), vec![]);
 
     write(&mut h, "first.txt", "first edited\n").await;
-    // Edits made while idle are no turn's work, but a range spanning them
-    // still sees them.
+    // Edits made while idle are no turn's work, and no tool of Telchar's
+    // made them, so no range shows them (D111).
     std::fs::write(root.join("manual.txt"), "manual edited\n").unwrap();
     write(&mut h, "second.txt", "second edited\n").await;
     let p = prompts(&h);
@@ -132,12 +125,7 @@ async fn oc_diffs_the_turn_containing_a_prompt_and_ranges_across_later_turns() {
     );
     assert_eq!(
         summary(&snaps, &h, Some(first), Some(third)),
-        files(&[
-            ("first.txt", 'M'),
-            ("manual.txt", 'M'),
-            ("second.txt", 'M'),
-            ("third.txt", 'A'),
-        ])
+        files(&[("first.txt", 'M'), ("second.txt", 'M'), ("third.txt", 'A'),])
     );
     let patch = diff::unified(&h.store(), &h.s.id, &snaps, Some(first), None)
         .unwrap()
@@ -180,16 +168,25 @@ async fn oc_diffs_the_turn_containing_a_prompt_and_ranges_across_later_turns() {
         RangeError::NotFound { seq: 999_999 }
     );
 
-    // Only a turn running now compares against the working copy.
+    // Only a turn running now compares against the working copy, and
+    // only for the files its tools changed.
+    std::fs::write(root.join("fourth.txt"), "fourth, then by hand\n").unwrap();
     std::fs::remove_file(root.join("manual.txt")).unwrap();
-    assert_eq!(
-        summary(&snaps, &h, None, None),
-        files(&[("fourth.txt", 'A')])
-    );
+    let ended = diff::unified(&h.store(), &h.s.id, &snaps, Some(fourth), None)
+        .unwrap()
+        .unwrap();
+    assert!(!ended.contains("by hand"), "{ended}");
     assert_eq!(
         summary_live(&snaps, &h, None, None, true),
-        files(&[("fourth.txt", 'A'), ("manual.txt", 'D')])
+        files(&[("fourth.txt", 'A')])
     );
+    let (a, b) = diff::trees(&h.store(), &h.s.id, &snaps, None, None, true)
+        .unwrap()
+        .unwrap();
+    assert!(snaps
+        .diff(&a, &b)
+        .unwrap()
+        .contains("+fourth, then by hand"));
     std::fs::write(root.join("manual.txt"), "manual edited\n").unwrap();
 
     // Undoing removes the later history: the undone turn's prompt is gone.

@@ -138,10 +138,10 @@ impl Refusal {
 
 /// The answer to an undo or redo: whether one was done, and the files it
 /// restored.
-pub fn undone(changes: Option<Vec<crate::snapshot::Change>>) -> Value {
+pub fn undone(changes: Option<crate::snapshot::Restored>) -> Value {
     match changes {
-        Some(ch) => {
-            let files: Vec<String> = ch.into_iter().map(|c| c.path).collect();
+        Some(r) => {
+            let files: Vec<String> = r.changes.into_iter().map(|c| c.path).collect();
             json!({"done": true, "files": files})
         }
         None => json!({"done": false, "files": []}),

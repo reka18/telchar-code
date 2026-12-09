@@ -29,29 +29,51 @@ is kept.
 
 ## Undo and redo
 
-At the start and end of each turn, Telchar snapshots the project into a
-private git repository under the data folder (`snapshot/`). It never touches
-your own `.git`, it works in folders that are not git repositories, and it
-respects `.gitignore`.
+Undo works as Claude Code's checkpoints do
+([D111](decisions/d111.md)). Each prompt starts a checkpoint. Before
+Telchar's own `edit`, `write` or `patch` tool first changes a file in a
+turn, Telchar saves a copy of it (or notes that it didn't exist yet), and
+when the turn ends it saves those files again, for redo and diffs. The
+copies are kept under `file-history/<session>/` in the data folder, so undo
+and redo work after you resume a session. Undo runs no git and walks no
+folder: it works in any folder, a repository or not, whatever other
+checkouts the folder holds.
 
-- `/undo` (**Ctrl+X u**), or `telchar session undo [ID]`, restores the
-  files the latest turn changed and hides that turn from the conversation.
-  **Only the files that turn changed are restored**, so edits you made
-  yourself since then, to other files, stay.
+- `/undo` (**Ctrl+X u**), or `telchar session undo [ID]`, puts back the
+  files the latest turn's tools changed and hides that turn from the
+  conversation. **Only the files that turn's tools changed are restored**,
+  so edits you made yourself since then, to other files, stay.
+- **Only Telchar's own edit tools are tracked.** A file that only a shell
+  command changed (`mv`, `rm`, a build, a formatter run from the shell)
+  isn't undone. A tracked file that a shell command changed again later in
+  the turn goes back too. A change you made outside Telchar to a tracked
+  file can be lost when the turn is undone.
+- **Symlinks and hard links are never copied or restored**: undo says
+  "Restored the code, but skipped N files".
+- A subagent's edits belong to the turn that started it.
+- **Claude Code with its own tools** ([D96](../DECISIONLOG.md#d96)) keeps
+  its own checkpoints: Telchar tracks nothing there, so undo hides the
+  turn but changes no files. Use Claude Code's own rewind for its edits.
 - `/redo` (**Ctrl+X r**), or `telchar session redo [ID]`, brings the turn
   and its changes back, until you send a new message.
 - `telchar session diff [ID]` shows the file changes since the latest turn
   began. `--from N` shows what the turn of prompt `N` changed (the numbers
   `telchar session messages` lists), and `--to M` extends it through the
-  turn of a later prompt `M`: the first
-  turn's start snapshot against the last end snapshot recorded in the range,
-  so edits you made between those turns are in it too. A turn stopped before
-  its end snapshot falls back to an earlier one. A number that is not a
-  prompt, a `--to` before `--from`, or a prompt an undo hid is refused.
+  turn of a later prompt `M`: for each file the turns' tools changed, its
+  first copy against its state at the last turn's end, so your own edits
+  between those turns to such a file are in it too. A turn stopped before
+  its end is compared with the files as they are now. A number that is not
+  a prompt, a `--to` before `--from`, or a prompt an undo hid is refused.
 
-Set `"snapshots": false` to turn snapshots off; undo then has nothing to
-restore. Snapshots are never taken when the project root is your home folder
-or `/`.
+Each session keeps its 100 newest checkpoints; checkpoints unused for 30
+days are deleted. Undoing a turn whose copies are gone (or one an older
+Telchar recorded with its former git snapshots) hides the turn and says
+"No files were restored". Older Telchars kept git snapshots in
+`snapshot/` in the data folder; nothing reads that folder now, so you can
+delete it.
+
+Set `"snapshots": false` to turn checkpoints off; undo then has nothing to
+restore.
 
 ## Forking
 
@@ -428,9 +450,7 @@ like `swift-otter`. The name needs the `=`: in
   leaving the file alone when a line such as `.worktrees`, `/.worktrees/`
   or `**/.worktrees` already covers it). It never touches `.gitignore`. So
   `git status` in the main checkout doesn't show them, and `grep`, `glob`
-  and the file watcher run from the main checkout skip them. Undo
-  snapshots of the main checkout leave out every nested worktree, so
-  undoing a turn there never changes files inside one.
+  and the file watcher run from the main checkout skip them.
 - `worktree.directory` (an absolute path, or one relative to the main
   checkout; `~` is not expanded) puts new worktrees somewhere else. A
   folder inside the repository is added to `.git/info/exclude` the same
@@ -477,7 +497,6 @@ too, with the [`telchar` tool](tools.md#telchar).
 
 A session started inside `.worktrees/<name>` (or any other worktree) has
 that worktree as its project, as before: its `.git` file marks the
-nearest repository, so its undo snapshots and searches are its
-own. A session at the main checkout's root has the nested worktrees
+nearest repository, so its searches are its own. A session at the main checkout's root has the nested worktrees
 inside its project, so reading and editing their files, or `cd`-ing into
 one in the shell, asks nothing extra.

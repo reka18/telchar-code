@@ -134,17 +134,18 @@
 2250,2283,2316,2338,2357,2408,2564 :: design :: deliberate :: a user's stop drops the running call, whose guard stops the command's process group (SIGTERM, then SIGKILL); a stopped foreground call fails with "Command cancelled" (see src/tool/shell.rs's a_dropped_foreground_call_stops_its_process_group)
 
 # --- Snapshots and undo (tests/oc_snapshot_backlog.rs) ---
+# Undo keeps file checkpoints, not git snapshots, since D111.
 @snapshot.test.ts
-82 :: ported :: tests/oc_snapshot_backlog.rs::oc_snapshot_captures_and_restores_only_the_selected_paths :: adapted: the session root is the snapshot's scope
-124 :: fixed :: tests/oc_snapshot_backlog.rs::oc_snapshot_recovers_from_a_corrupt_index_and_a_stale_lock :: a lock left by a killed capture failed every later capture and undo, and a corrupt index failed capture; captures now write a temporary index and rename it into place, rebuilding an unreadable one, and restores check out through their own
+82 :: ported :: tests/oc_snapshot_backlog.rs::oc_snapshot_captures_and_restores_only_the_selected_paths :: adapted: the files the turn's tools changed are the checkpoint's scope, D111
+124 :: design :: deliberate :: undo keeps copies of the files Telchar's tools change, with no git index to corrupt or lock (D111)
 195 :: ported :: tests/oc_snapshot_backlog.rs::oc_snapshot_captures_a_root_whose_name_starts_with_two_dots
 219 :: ported :: tests/oc_snapshot_backlog.rs::oc_snapshot_captures_and_restores_a_root_opened_through_a_symlink
 246 :: design :: platform :: Windows only (case-insensitive paths); OpenCode skips it elsewhere
-271 :: ported :: tests/oc_snapshot_backlog.rs::oc_snapshot_restores_files_from_several_trees_and_removes_absent_ones :: adapted: one restore per tree, as undo restores each turn's paths from its start
-313 :: ported :: tests/oc_snapshot_backlog.rs::oc_snapshot_restores_and_diffs_a_selection_too_long_for_one_command_line :: adapted: the diff is of the two trees
-347 :: fixed :: tests/oc_snapshot_backlog.rs::oc_snapshot_restores_the_other_files_when_removing_one_fails :: the first added file that could not be removed stopped the restore, so the files after it kept the turn's changes; the others are now restored and the failure reported after
-401 :: design :: deliberate :: Telchar keeps its own snapshot repository for any project root, Git or not, so undo works outside Git too
-414 :: ported :: tests/oc_snapshot_backlog.rs::oc_snapshot_isolates_linked_worktrees :: adapted: each session root has its own repository
+271 :: ported :: tests/oc_snapshot_backlog.rs::oc_snapshot_restores_files_from_several_trees_and_removes_absent_ones :: adapted: one undo per turn, newest first, each from the turn's own copies
+313 :: ported :: tests/oc_snapshot_backlog.rs::oc_snapshot_restores_and_diffs_a_selection_too_long_for_one_command_line :: adapted: the diff is of the turn's start and end
+347 :: fixed :: tests/oc_snapshot_backlog.rs::oc_snapshot_restores_the_other_files_when_removing_one_fails :: the first added file that could not be removed stopped the restore, so the files after it kept the turn's changes; the others are now restored, and the file that couldn't be removed isn't counted as restored
+401 :: design :: deliberate :: undo uses no git at all, so it works in any folder (D111)
+414 :: design :: deliberate :: checkpoints are kept per session, not per Git worktree, and hold only the files Telchar's tools changed (D111)
 
 # --- Shell scan and parse (tests/oc_shell_scan_backlog.rs) ---
 # Telchar's scanner reads one POSIX grammar, so a row OpenCode runs for

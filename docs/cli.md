@@ -51,14 +51,14 @@ Opens the [interactive UI](interactive-ui.md).
 
 A session's project is the repository above the folder it starts in, so
 starting in a subfolder of a repository is fine. Outside any repository
-the folder itself is the project: the model sees everything under it, and
-undo snapshots all of it. So the UI and `telchar run` warn first:
+the folder itself is the project: the model sees everything under it. So
+the UI and `telchar run` warn first:
 
 | Where | At a terminal | With no terminal (a service, a script) |
 |---|---|---|
 | A repository, or a folder in one | Nothing. | Nothing. |
 | Any other folder | Asks `Start here anyway? [y/N]`. A yes is remembered for that folder. | A warning on stderr, then it runs. |
-| Your home folder, or `/` | Asks every time, and never snapshots it. | Refused, before anything is sent. |
+| Your home folder, or `/` | Asks every time. | Refused, before anything is sent. |
 
 `telchar run` asks on the terminal even when its message is piped in.
 "Your home folder" is both `$HOME` and your account's home, so a run

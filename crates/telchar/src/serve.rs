@@ -771,7 +771,7 @@ impl Server {
         g: &mut Live,
         id: &str,
         is_undo: bool,
-    ) -> Result<Option<Vec<telchar_core::snapshot::Change>>, ApiError> {
+    ) -> Result<Option<telchar_core::snapshot::Restored>, ApiError> {
         if g.session.is_none() {
             return Err(busy());
         }
@@ -2225,9 +2225,13 @@ async fn undo_redo(
     let live = st.live(&id).await?;
     let mut g = live.lock().await;
     let changes = st.undo_live(&live, &mut g, &id, is_undo)?;
-    Ok(Json(
-        json!({"files": changes.map(|c| c.into_iter().map(|c| c.path).collect::<Vec<_>>())}),
-    ))
+    let note = changes.as_ref().and_then(|c| c.note());
+    let files = changes.map(|c| c.changes.into_iter().map(|c| c.path).collect::<Vec<_>>());
+    let mut out = json!({ "files": files });
+    if let Some(n) = note {
+        out["note"] = json!(n);
+    }
+    Ok(Json(out))
 }
 
 /// Where the generated token is kept for local clients to read.

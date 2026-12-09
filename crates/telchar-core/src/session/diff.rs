@@ -160,10 +160,8 @@ pub fn trees(
     let Some(r) = range(&entries, from, to, live)? else {
         return Ok(None);
     };
-    let to = match r.to {
-        Some(t) => t,
-        None => snaps.capture()?,
-    };
+    let _ = snaps;
+    let to = r.to.unwrap_or_else(|| crate::snapshot::NOW.to_string());
     Ok(Some((r.from, to)))
 }
 

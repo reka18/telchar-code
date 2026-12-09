@@ -60,7 +60,7 @@ const WORDS: [&str; 12] = [
 ];
 
 /// A nested tree of `n` small files, an ignored build directory and a
-/// `.gitignore`, committed to git so snapshots can borrow its objects.
+/// `.gitignore`, committed to git, as a real project is.
 fn make_tree(root: &Path, n: usize) {
     std::fs::write(root.join(".gitignore"), "build/\n*.log\n").unwrap();
     let mut seed: u64 = 7;
@@ -265,28 +265,22 @@ fn bench_snapshot(root: &Path, base: &Path, filter: &str) {
     if !"snapshot".contains(filter) && !filter.contains("snapshot") {
         return;
     }
+    // Undo's checkpoints (D111): a turn's start, one tracked file, its end.
     let s = Snapshots::new(root, base).unwrap();
-    let (t, _) = time(1, || s.capture().unwrap());
-    report("snapshot first capture", t, "");
-    let (t, _) = time(5, || s.capture().unwrap());
-    report("snapshot capture (unchanged)", t, "");
+    let (t, _) = time(5, || s.begin("bench").unwrap());
+    report("checkpoint begin (no files)", t, "");
     let touched = ignore::WalkBuilder::new(root)
         .build()
         .flatten()
         .find(|e| e.file_type().is_some_and(|t| t.is_file()))
         .expect("a file to edit")
         .into_path();
-    let orig = std::fs::read(&touched).unwrap();
-    let mut i = 0;
     let (t, _) = time(5, || {
-        i += 1;
-        let mut edited = orig.clone();
-        edited.extend_from_slice(format!("\n// edit {i}\n").as_bytes());
-        std::fs::write(&touched, edited).unwrap();
-        s.capture().unwrap()
+        s.begin("bench").unwrap();
+        telchar_core::snapshot::track("bench", &touched);
+        s.end("bench")
     });
-    std::fs::write(&touched, orig).unwrap();
-    report("snapshot capture (1 file edited)", t, "");
+    report("checkpoint turn (1 file tracked)", t, "");
 }
 
 fn tool_message(i: usize) -> Vec<Message> {

@@ -450,7 +450,7 @@ What it compares (**d** chooses):
 | All | The branch's commits and local changes (untracked files too), against where it left its base branch (`· vs main`). |
 | Committed | The branch's commits only. |
 | Uncommitted | Local changes, against `HEAD` (`· vs HEAD`). |
-| Last turn | The files the session's last finished turn changed, from the snapshots undo keeps; it follows each new turn. |
+| Last turn | The files the session's last finished turn's tools changed, from the copies undo keeps ([D111](decisions/d111.md)); it follows each new turn. |
 
 The base is the branch the current one was
 created from (its reflog), or the default branch when that is the one

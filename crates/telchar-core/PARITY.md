@@ -22,7 +22,7 @@ How the buckets were decided: a test is **ported** only when a Telchar test name
 | Compaction | 51 | 43 | 0 | 0 | 8 | 0 | 0 |
 | Titles | 26 | 9 | 2 | 0 | 15 | 0 | 0 |
 | Model requests and transport | 68 | 28 | 0 | 0 | 40 | 0 | 0 |
-| Snapshots and undo | 15 | 8 | 2 | 0 | 5 | 0 | 0 |
+| Snapshots and undo | 15 | 7 | 1 | 0 | 7 | 0 | 0 |
 | Sessions and their store | 308 | 107 | 3 | 0 | 198 | 0 | 0 |
 | Tool: read | 82 | 80 | 0 | 0 | 2 | 0 | 0 |
 | Tool: edit | 22 | 22 | 0 | 0 | 0 | 0 | 0 |
@@ -52,7 +52,7 @@ How the buckets were decided: a test is **ported** only when a Telchar test name
 | Plugins | 90 | 21 | 0 | 0 | 69 | 0 | 0 |
 | Storage, state and bus | 189 | 0 | 0 | 0 | 189 | 0 | 0 |
 | Runtime, locations and filesystem | 242 | 31 | 0 | 0 | 211 | 0 | 0 |
-| **Total** | **5588** | **2908** | **80** | **3** | **2597** | **0** | **0** |
+| **Total** | **5588** | **2907** | **79** | **3** | **2599** | **0** | **0** |
 
 OpenCode's `packages/core` has no LSP tests (Telchar's language-server client is tested on its own in `tests/lsp.rs`). Shell scan and parse is large because its tables expand into many cases; most of what is left there is PowerShell (by design: Telchar runs commands with `<shell> -c` and ports only the POSIX grammar) and Bash/Zsh table rows Telchar's scanner should already pass but no test runs yet.
 
@@ -105,8 +105,7 @@ OpenCode's `packages/core` has no LSP tests (Telchar's language-server client is
 - `skill.test.ts`: "filters values by agent permissions" (1 case): as above. Pinned by `tests/oc_skills_backlog2.rs::oc_skill_list_follows_the_agents_skill_rules`.
 - `skill/instructions.test.ts`: "renders described agent skills and updates the complete available list" (1 case): as above. Pinned by `tests/oc_skills_backlog2.rs::oc_skill_list_follows_the_agents_skill_rules`.
 - `skill/instructions.test.ts`: "retains specifically allowed skills after a global denial" (1 case): as above. Pinned by `tests/oc_skills_backlog2.rs::oc_skill_list_follows_the_agents_skill_rules`.
-- `snapshot.test.ts`: "recovers from a corrupt index and ignores a stale index lock" (1 case): a lock left by a killed capture failed every later capture and undo, and a corrupt index failed capture; captures now write a temporary index and rename it into place, rebuilding an unreadable one, and restores check out through their own. Pinned by `tests/oc_snapshot_backlog.rs::oc_snapshot_recovers_from_a_corrupt_index_and_a_stale_lock`.
-- `snapshot.test.ts`: "restores the other files when removing one path fails" (1 case): the first added file that could not be removed stopped the restore, so the files after it kept the turn's changes; the others are now restored and the failure reported after. Pinned by `tests/oc_snapshot_backlog.rs::oc_snapshot_restores_the_other_files_when_removing_one_fails`.
+- `snapshot.test.ts`: "restores the other files when removing one path fails" (1 case): the first added file that could not be removed stopped the restore, so the files after it kept the turn's changes; the others are now restored, and the file that couldn't be removed isn't counted as restored. Pinned by `tests/oc_snapshot_backlog.rs::oc_snapshot_restores_the_other_files_when_removing_one_fails`.
 - `tool-execute.test.ts`: "execute rejects filesystem fetches" (1 case): Code Mode had no `fetch` global, so with `full_codemode` (which hides webfetch) a program could not fetch a page; it now has one, with the webfetch tool's checks. Pinned by `src/codemode/fetch/tests.rs::oc_execute_rejects_filesystem_fetches`.
 - `tool-execute.test.ts`: "whole-body methods share consumption and expose Bun's empty body" (1 case): as above (adapted: the server's content type). Pinned by `src/codemode/fetch/tests.rs::oc_whole_body_methods_share_consumption_and_expose_an_empty_body`.
 - `tool-execute.test.ts`: "discards a redirect body before reading the destination" (1 case): as above (adapted: the body arrives whole). Pinned by `src/codemode/fetch/tests.rs::oc_discards_a_redirect_body_before_reading_the_destination`.
@@ -623,23 +622,23 @@ The tests not listed in the roadmap or the backlog, by file: `P` ported, `F` por
 
 **`session-revert.test.ts`**
 
-- P undoes and restores a file rename without losing either path — `tests/runner_parity.rs::oc_session_revert_undoes_and_restores_a_file_rename_without_losing_either_path`
+- P undoes and restores a file rename without losing either path — `tests/runner_parity.rs::oc_session_revert_undoes_and_restores_a_file_rename_without_losing_either_path` (adapted: the rename is a patch move, since undo restores what Telchar's tools changed, D111)
 
 **`snapshot.test.ts`**
 
 - D keeps lazy repository discovery after the first caller is interrupted — effect-internal: lazy discovery, cross-process capture, availability transforms
-- P captures and restores Location-scoped changes — `tests/oc_snapshot_backlog.rs::oc_snapshot_captures_and_restores_only_the_selected_paths` (adapted: the session root is the snapshot's scope)
-- F recovers from a corrupt index and ignores a stale index lock — `tests/oc_snapshot_backlog.rs::oc_snapshot_recovers_from_a_corrupt_index_and_a_stale_lock` (a lock left by a killed capture failed every later capture and undo, and a corrupt index failed capture; captures now write a temporary index and rename it into place, rebuilding an unreadable one, and restores check out through their own)
+- P captures and restores Location-scoped changes — `tests/oc_snapshot_backlog.rs::oc_snapshot_captures_and_restores_only_the_selected_paths` (adapted: the files the turn's tools changed are the checkpoint's scope, D111)
+- D recovers from a corrupt index and ignores a stale index lock — deliberate: undo keeps copies of the files Telchar's tools change, with no git index to corrupt or lock (D111)
 - D captures concurrently from independent processes — effect-internal: lazy discovery, cross-process capture, availability transforms
 - P captures a Location in a directory whose name starts with two dots — `tests/oc_snapshot_backlog.rs::oc_snapshot_captures_a_root_whose_name_starts_with_two_dots`
 - P captures and restores a Location opened through a symlinked path — `tests/oc_snapshot_backlog.rs::oc_snapshot_captures_and_restores_a_root_opened_through_a_symlink`
 - D captures a Location opened with different letter case — platform: Windows only (case-insensitive paths); OpenCode skips it elsewhere
-- P restores many files from several trees and removes paths absent from them — `tests/oc_snapshot_backlog.rs::oc_snapshot_restores_files_from_several_trees_and_removes_absent_ones` (adapted: one restore per tree, as undo restores each turn's paths from its start)
-- P restores and diffs a selection too long for one command line — `tests/oc_snapshot_backlog.rs::oc_snapshot_restores_and_diffs_a_selection_too_long_for_one_command_line` (adapted: the diff is of the two trees)
-- F restores the other files when removing one path fails — `tests/oc_snapshot_backlog.rs::oc_snapshot_restores_the_other_files_when_removing_one_fails` (the first added file that could not be removed stopped the restore, so the files after it kept the turn's changes; the others are now restored and the failure reported after)
+- P restores many files from several trees and removes paths absent from them — `tests/oc_snapshot_backlog.rs::oc_snapshot_restores_files_from_several_trees_and_removes_absent_ones` (adapted: one undo per turn, newest first, each from the turn's own copies)
+- P restores and diffs a selection too long for one command line — `tests/oc_snapshot_backlog.rs::oc_snapshot_restores_and_diffs_a_selection_too_long_for_one_command_line` (adapted: the diff is of the turn's start and end)
+- F restores the other files when removing one path fails — `tests/oc_snapshot_backlog.rs::oc_snapshot_restores_the_other_files_when_removing_one_fails` (the first added file that could not be removed stopped the restore, so the files after it kept the turn's changes; the others are now restored, and the file that couldn't be removed isn't counted as restored)
 - D applies availability transforms — effect-internal: lazy discovery, cross-process capture, availability transforms
-- D treats capture outside Git as unavailable — deliberate: Telchar keeps its own snapshot repository for any project root, Git or not, so undo works outside Git too
-- P isolates snapshot indexes by canonical Git worktree — `tests/oc_snapshot_backlog.rs::oc_snapshot_isolates_linked_worktrees` (adapted: each session root has its own repository)
+- D treats capture outside Git as unavailable — deliberate: undo uses no git at all, so it works in any folder (D111)
+- D isolates snapshot indexes by canonical Git worktree — deliberate: checkpoints are kept per session, not per Git worktree, and hold only the files Telchar's tools changed (D111)
 
 </details>
 

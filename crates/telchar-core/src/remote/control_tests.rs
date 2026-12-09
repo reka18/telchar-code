@@ -189,10 +189,13 @@ impl Controller for Owner {
                     self.undos.lock().unwrap().push(undo);
                     let seq = tap.mirror().unwrap().snapshot().history_seq;
                     tap.mirror().unwrap().history_changed(seq + 1);
-                    Ok(super::tap::undone(Some(vec![crate::snapshot::Change {
-                        status: 'M',
-                        path: "a.rs".into(),
-                    }])))
+                    Ok(super::tap::undone(Some(crate::snapshot::Restored {
+                        changes: vec![crate::snapshot::Change {
+                            status: 'M',
+                            path: "a.rs".into(),
+                        }],
+                        ..Default::default()
+                    })))
                 }
             }
             (_, Some(_)) => Err(Refusal::bad("the hub answers it")),

@@ -29,7 +29,7 @@ use crate::agent::{self, Agent};
 use crate::compaction;
 use crate::config::{Loaded, ModelRef};
 use crate::permission::{Asker, Gate, Rule};
-use crate::snapshot::{Change, Snapshots};
+use crate::snapshot::{Restored, Snapshots};
 use crate::store::{self, Info, Record, Store};
 use crate::title;
 use crate::tool::todo::Todo;
@@ -1709,7 +1709,7 @@ impl Session {
             && self.loaded.config.snapshots.unwrap_or(true)
         {
             if let Some(snaps) = Snapshots::for_project(&self.root) {
-                if let Ok(tree) = snaps.capture() {
+                if let Ok(tree) = snaps.begin(&self.id) {
                     self.record(&Record::Snapshot { tree })?;
                 }
             }
@@ -2999,21 +2999,18 @@ impl Session {
         // The instructions are known now: Claude Code can start while the
         // rest of the turn's preparation runs.
         self.claude_prewarm();
-        // Subagents share the parent's turn snapshot.
+        // A checkpoint for undo (D111): the turn's tools save a copy of
+        // each file before they first change it. Subagents save theirs in
+        // the parent's turn's checkpoint. One that can't start leaves the
+        // turn without undo, silently: nothing to say on every prompt.
         let mut snapshots = None;
-        if self.parent.is_none()
-            && self.store.is_some()
-            && self.loaded.config.snapshots.unwrap_or(true)
-        {
+        if let Some(parent) = &self.parent {
+            crate::snapshot::share(&self.id, parent);
+        } else if self.store.is_some() && self.loaded.config.snapshots.unwrap_or(true) {
             if let Some(snaps) = Snapshots::for_project(&self.root) {
-                match tokio::task::block_in_place(|| snaps.capture()) {
-                    Ok(tree) => {
-                        self.record(&Record::Snapshot { tree })?;
-                        snapshots = Some(snaps);
-                    }
-                    Err(e) => sink.notice(&format!(
-                        "snapshot skipped (undo unavailable for this turn): {e:#}"
-                    )),
+                if let Ok(tree) = snaps.begin(&self.id) {
+                    self.record(&Record::Snapshot { tree })?;
+                    snapshots = Some(snaps);
                 }
             }
         }
@@ -3112,9 +3109,9 @@ impl Session {
             };
             let _ = st.set_idle(&self.id, outcome);
         }
-        // The end tree tells undo which files this turn changed.
+        // The tracked files as the turn left them, for redo and diffs.
         if let Some(snaps) = snapshots {
-            if let Ok(tree) = tokio::task::block_in_place(|| snaps.capture()) {
+            if let Some(tree) = tokio::task::block_in_place(|| snaps.end(&self.id)) {
                 self.record(&Record::TurnEnd { tree })?;
             }
         }
@@ -4023,10 +4020,11 @@ impl Session {
         if result.is_ok() {
             self.precompute_idle();
         }
-        // Another end tree for the same turn: undo then covers these changes too.
+        // Its edits went into the last turn's checkpoint: another end for
+        // it, so its diff covers them too.
         if self.parent.is_none() && self.stored && self.loaded.config.snapshots.unwrap_or(true) {
             if let Some(snaps) = Snapshots::for_project(&self.root) {
-                if let Ok(tree) = tokio::task::block_in_place(|| snaps.capture()) {
+                if let Some(tree) = tokio::task::block_in_place(|| snaps.end(&self.id)) {
                     self.record(&Record::TurnEnd { tree })?;
                 }
             }
@@ -6785,71 +6783,39 @@ impl RepeatGuard {
     }
 }
 
-/// Undo the newest turn of a stored session: restore the files it changed
-/// and hide its messages. Returns the restored changes, or `None` if there
-/// is nothing to undo.
-pub fn undo(db: &Store, id: &str, snaps: &Snapshots) -> Result<Option<Vec<Change>>> {
+/// Undo the newest turn of a stored session: put back the files its
+/// checkpoint tracked (D111) and hide its messages. `None` if there is
+/// nothing to undo. A turn whose copies are gone (or that an older
+/// Telchar recorded as a git snapshot) is still hidden, and says so.
+pub fn undo(db: &Store, id: &str, snaps: &Snapshots) -> Result<Option<Restored>> {
     let entries = db.entries(id)?;
     let Some((from_seq, tree)) = store::undo_target(&entries) else {
         return Ok(None);
     };
-    let paths = turn_paths(snaps, &tree, &store::turn_ends(&entries, from_seq, None))?;
-    let after = snaps.capture()?;
-    let changes = snaps.restore_only(&tree, paths.as_deref())?;
+    let (restored, after) = snaps.undo(&tree)?;
     db.append(id, &Record::Revert { from_seq, after })?;
-    Ok(Some(changes))
+    Ok(Some(restored))
 }
 
 /// Redo the newest undo, if nothing was added since.
-pub fn redo(db: &Store, id: &str, snaps: &Snapshots) -> Result<Option<Vec<Change>>> {
+pub fn redo(db: &Store, id: &str, snaps: &Snapshots) -> Result<Option<Restored>> {
     let entries = db.entries(id)?;
     let Some((revert_seq, after)) = store::redo_target(&entries) else {
         return Ok(None);
     };
-    let paths = entries
-        .iter()
-        .find_map(|e| match (&e.record, e.seq == revert_seq) {
-            (Record::Revert { from_seq, .. }, true) => Some(*from_seq),
-            _ => None,
-        })
-        .and_then(|from_seq| {
-            let start = entries.iter().find_map(|e| match &e.record {
-                Record::Snapshot { tree } if e.seq == from_seq => Some(tree.clone()),
-                _ => None,
-            })?;
-            let ends = store::turn_ends(&entries, from_seq, Some(revert_seq));
-            turn_paths(snaps, &start, &ends).ok().flatten()
-        });
-    let changes = snaps.restore_only(&after, paths.as_deref())?;
+    let restored = snaps.redo(&after)?;
     db.append(id, &Record::Redo { revert_seq })?;
-    Ok(Some(changes))
+    Ok(Some(restored))
 }
 
-/// The paths changed between a turn's start tree and its end trees, or
-/// `None` when no end was recorded (then everything since is restored).
-fn turn_paths(snaps: &Snapshots, start: &str, ends: &[String]) -> Result<Option<Vec<String>>> {
-    if ends.is_empty() {
-        return Ok(None);
-    }
-    let mut paths = Vec::new();
-    for end in ends {
-        for c in snaps.changes(start, end)? {
-            if !paths.contains(&c.path) {
-                paths.push(c.path);
-            }
-        }
-    }
-    Ok(Some(paths))
-}
-
-/// The unified diff of files changed since the newest visible turn began.
+/// The unified diff of the tracked files changed since the newest visible
+/// turn began, against the files now.
 pub fn turn_diff(db: &Store, id: &str, snaps: &Snapshots) -> Result<Option<String>> {
     let entries = db.entries(id)?;
     let Some((_, tree)) = store::undo_target(&entries) else {
         return Ok(None);
     };
-    let now = snaps.capture()?;
-    Ok(Some(snaps.diff(&tree, &now)?))
+    Ok(Some(snaps.diff(&tree, crate::snapshot::NOW)?))
 }
 
 /// Tells Claude Agent's registry the session stopped running (OpenCode's

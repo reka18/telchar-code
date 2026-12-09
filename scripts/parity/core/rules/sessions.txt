@@ -121,7 +121,7 @@
 106 :: portable :: store::Store::delete :: deleting a missing session reports it (S)
 
 @session-revert.test.ts
-43 :: ported :: tests/runner_parity.rs::oc_session_revert_undoes_and_restores_a_file_rename_without_losing_either_path
+43 :: ported :: tests/runner_parity.rs::oc_session_revert_undoes_and_restores_a_file_rename_without_losing_either_path :: adapted: the rename is a patch move, since undo restores what Telchar's tools changed, D111
 
 @session-stats.test.ts
 49 :: portable :: stats :: activity and tool reliability aggregated over a range (M)

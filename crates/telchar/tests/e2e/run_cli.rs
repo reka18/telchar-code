@@ -945,3 +945,124 @@ async fn read_only_refuses_writes_whatever_config_and_auto_say() {
     e.run(&["run", "--format", "json", "write it"]).await.ok();
     assert!(e.path("made.txt").exists());
 }
+
+/// #252, D111: undo in a folder that isn't a repository and holds other
+/// checkouts (one with no commit): no git output ever, only the files
+/// Telchar's tools changed come back, a shell command's file stays, the
+/// checkouts are untouched, and undo and redo work from later processes.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_in_a_folder_of_checkouts_with_no_git_restores_only_the_tools_files() {
+    let e = Env::new();
+    let _ = std::fs::remove_dir_all(e.path(".git"));
+    let _ = std::fs::remove_file(e.path("README.md"));
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let have_git = git(&e.project, &["--version"]);
+    for (repo, commit) in [
+        ("checkouts/a", true),
+        ("checkouts/empty", false),
+        ("deep/er/b", false),
+    ] {
+        e.write(&format!("{repo}/x"), "x\n");
+        if have_git {
+            assert!(git(&e.path(repo), &["init", "-q"]));
+            if commit {
+                assert!(git(&e.path(repo), &["add", "x"]));
+                assert!(git(&e.path(repo), &["commit", "-qm", "x"]));
+            }
+        }
+    }
+    e.write("checkouts/gitfile/.git", "gitdir: /nowhere\n");
+    e.write("edited.txt", "before\n");
+    let go = M::tools().and(M::prompt("change things"));
+    let m = Model::start(
+        Script::new()
+            .titled("Change things")
+            .then(
+                "write",
+                go.clone().and(M::step(0)),
+                Reply::call("write", json!({"path": "made.txt", "content": "made\n"})),
+            )
+            .then(
+                "edit",
+                go.clone().and(M::step(1)),
+                Reply::call(
+                    "edit",
+                    json!({"path": "edited.txt", "oldString": "before", "newString": "after"}),
+                ),
+            )
+            .then(
+                "shell",
+                go.clone().and(M::step(2)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "echo shell > shell.txt", "description": "write a file"}),
+                ),
+            )
+            .then("answer", go.and(M::step(3)), Reply::text("Changed.")),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let out = e
+        .run(&["run", "--any-folder", "--format", "json", "change things"])
+        .await;
+    out.ok();
+    for noise in ["snapshot", "hint:", "fatal", "embedded git repository"] {
+        assert!(!out.both().contains(noise), "{noise}: {}", out.both());
+    }
+    assert_eq!(e.read("made.txt"), "made\n");
+    assert_eq!(e.read("edited.txt"), "after\n");
+    assert_eq!(e.read("shell.txt"), "shell\n");
+
+    let diff = e.run(&["session", "diff"]).await;
+    diff.ok();
+    assert!(diff.stdout.contains("+++ b/made.txt"), "{}", diff.both());
+    assert!(diff.stdout.contains("-before\n+after"), "{}", diff.both());
+    assert!(!diff.stdout.contains("shell.txt"), "{}", diff.both());
+
+    let undo = e.run(&["session", "undo"]).await;
+    undo.ok();
+    assert!(
+        undo.stdout.contains("restored 2 file(s)"),
+        "{}",
+        undo.both()
+    );
+    assert!(!e.path("made.txt").exists());
+    assert_eq!(e.read("edited.txt"), "before\n");
+    assert_eq!(
+        e.read("shell.txt"),
+        "shell\n",
+        "a shell command's file stays"
+    );
+    assert_eq!(e.read("checkouts/a/x"), "x\n");
+    assert_eq!(e.read("checkouts/gitfile/.git"), "gitdir: /nowhere\n");
+    assert!(!e.path(".git").exists(), "no repository was made");
+    for noise in ["hint:", "fatal", "No files were restored"] {
+        assert!(!undo.both().contains(noise), "{}", undo.both());
+    }
+
+    let redo = e.run(&["session", "redo"]).await;
+    redo.ok();
+    assert_eq!(e.read("made.txt"), "made\n");
+    assert_eq!(e.read("edited.txt"), "after\n");
+    assert!(
+        e.data.join("telchar/file-history").is_dir(),
+        "copies under the data folder"
+    );
+}

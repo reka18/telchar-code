@@ -4530,11 +4530,15 @@ fn session_cmd(cwd: PathBuf, what: SessionCmd) -> Result<()> {
             match session::undo(&db, &info.id, &snaps)? {
                 Some(changes) => {
                     println!(
-                        "Undid the latest turn of {}; restored {} file(s):",
+                        "Undid the latest turn of {}; restored {} file(s){}",
                         info.id,
-                        changes.len()
+                        changes.len(),
+                        if changes.is_empty() { "." } else { ":" }
                     );
                     print_changes(&changes, false);
+                    if let Some(note) = changes.note() {
+                        println!("{note}");
+                    }
                 }
                 None => println!("Nothing to undo in {}.", info.id),
             }
@@ -4544,11 +4548,15 @@ fn session_cmd(cwd: PathBuf, what: SessionCmd) -> Result<()> {
             match session::redo(&db, &info.id, &snaps)? {
                 Some(changes) => {
                     println!(
-                        "Redid the turn in {}; reapplied {} file(s):",
+                        "Redid the turn in {}; reapplied {} file(s){}",
                         info.id,
-                        changes.len()
+                        changes.len(),
+                        if changes.is_empty() { "." } else { ":" }
                     );
                     print_changes(&changes, true);
+                    if let Some(note) = changes.note() {
+                        println!("{note}");
+                    }
                 }
                 None => println!(
                     "Nothing to redo in {} (a new turn after an undo makes it permanent).",
@@ -4565,7 +4573,7 @@ fn session_cmd(cwd: PathBuf, what: SessionCmd) -> Result<()> {
             match session::diff::unified(&db, &info.id, &snaps, Some(from), to)? {
                 Some(d) if d.trim().is_empty() => println!("No file changes in those turns."),
                 Some(d) => print!("{d}"),
-                None => println!("No snapshots recorded for those turns of {}.", info.id),
+                None => println!("No checkpoints recorded for those turns of {}.", info.id),
             }
         }
         SessionCmd::Diff { id, .. } => {
@@ -4575,7 +4583,7 @@ fn session_cmd(cwd: PathBuf, what: SessionCmd) -> Result<()> {
                     println!("No file changes since the latest turn began.")
                 }
                 Some(d) => print!("{d}"),
-                None => println!("No snapshot recorded for {}.", info.id),
+                None => println!("No checkpoint recorded for {}.", info.id),
             }
         }
         SessionCmd::Export { id, sanitize } => {

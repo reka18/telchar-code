@@ -44,17 +44,20 @@ pub enum Record {
         model: String,
         keep_from: i64,
     },
-    /// The project's files (a snapshot tree) at the start of a turn.
+    /// The start of a turn's file checkpoint ([`crate::snapshot`], D111):
+    /// `tree` is its start point. An older Telchar recorded a git tree
+    /// here, which names no checkpoint.
     Snapshot {
         tree: String,
     },
-    /// The project's files at the end of a turn, so undo can restore only
-    /// the files the turn changed.
+    /// The end of a turn's checkpoint: its tracked files as the turn left
+    /// them, for diffs.
     TurnEnd {
         tree: String,
     },
     /// Undo: everything from `from_seq` up to this record is hidden, and the
-    /// files were restored. `after` is the tree just before undoing, for redo.
+    /// files were restored. `after` is the redo point: the files as the
+    /// undo found them.
     Revert {
         from_seq: i64,
         after: String,

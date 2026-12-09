@@ -3,10 +3,9 @@
 //! A session's project is the repository above the folder it starts in
 //! ([`crate::config::project_root`]), so starting in a subfolder of a
 //! repository is fine. Outside any repository the project is the folder
-//! itself: the model sees everything under it, and undo snapshots all of
-//! it. That's worth a warning for a loose folder (`~/Downloads`), and a
-//! stronger one for the home folder or `/`, which are never snapshotted
-//! because snapshotting them takes far too long.
+//! itself: the model sees everything under it. That's worth a warning for
+//! a loose folder (`~/Downloads`), and a stronger one for the home folder
+//! or `/`.
 //!
 //! The home folder is both `$HOME` and the account's home from the user
 //! database: a tailbus bridge sets `HOME` to its own folder, and the
@@ -82,18 +81,14 @@ pub fn warning(place: &Place) -> Option<String> {
     match place {
         Place::Repo => None,
         Place::Loose(d) => Some(format!(
-            "{} isn't in a git repository. Telchar would see everything under it, \
-             and undo would snapshot all of it.",
+            "{} isn't in a git repository. Telchar would see everything under it.",
             d.display()
         )),
-        Place::Broad(d) if d.parent().is_none() => Some(
-            "This is the root folder, /. Telchar would see your whole machine, \
-             and undo can't snapshot it."
-                .to_string(),
-        ),
+        Place::Broad(d) if d.parent().is_none() => {
+            Some("This is the root folder, /. Telchar would see your whole machine.".to_string())
+        }
         Place::Broad(d) => Some(format!(
-            "{} is your home folder. Telchar would see everything in it, \
-             and undo can't snapshot it.",
+            "{} is your home folder. Telchar would see everything in it.",
             d.display()
         )),
     }

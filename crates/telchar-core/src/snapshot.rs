@@ -1,342 +1,340 @@
-//! File snapshots for undo/redo, ported from OpenCode's design: a private git
-//! repository per project (in telchar's data dir, never the project's own
-//! `.git`) records the working tree as git trees. Capturing is `add -A` +
-//! `write-tree`; restoring checks files out of a tree and removes files that
-//! did not exist in it. `.gitignore` is respected, so build output is skipped.
+//! File checkpoints for undo and redo, as Claude Code keeps them
+//! ([D111](../../../docs/decisions/d111.md)): no git, any folder.
 //!
-//! Undo restores only the paths a turn changed (between its start and end
-//! snapshots), as OpenCode's revert restores its steps' files, so edits made
-//! after the turn survive. A turn with no end snapshot (stopped mid-way, or
-//! recorded by an older Telchar) restores every change since it began.
+//! Each turn starts a checkpoint ([`Snapshots::begin`]). The first time
+//! the turn's `edit`, `write` or `apply_patch` call is about to change a
+//! file, a copy of it (or a note that it didn't exist) is saved
+//! ([`track`]); the turn's end saves those files as they are then
+//! ([`Snapshots::end`]), for redo and diffs. Only files Telchar's own tools
+//! change are tracked: a file only a shell command changed is not.
+//! Symlinks and hard links are never copied, only counted.
+//!
+//! Copies live under `file-history/<session>/<n>/` in the data folder,
+//! with a `manifest.json`. A session's records name each checkpoint as a
+//! point: `cp:<session>:<n>` for its start, `…:end` for its end, `…:redo`
+//! for the files as an undo found them. [`NOW`] is the files as they are.
+//! A point an older Telchar recorded (a git tree) names no checkpoint: it
+//! restores and shows nothing.
+//!
+//! Each session keeps its [`KEEP`] newest checkpoints; checkpoints unused
+//! for [`RETENTION`] are deleted.
 
 use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::{Arc, Mutex};
 
+/// The files as they are now, as a point to compare with.
+pub const NOW: &str = "now";
+/// Checkpoints a session keeps.
+pub const KEEP: usize = 100;
+/// How long an unused checkpoint is kept.
+pub const RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+/// The largest file shown in a diff; a larger or binary one is listed
+/// without its text.
+pub const DIFF_MAX: u64 = 1024 * 1024;
+
+const MANIFEST: &str = "manifest.json";
+
+/// Where checkpoints are kept, and the project their paths are shown
+/// relative to.
 #[derive(Debug, Clone)]
 pub struct Snapshots {
-    git_dir: PathBuf,
-    work_tree: PathBuf,
+    base: PathBuf,
+    root: PathBuf,
 }
 
-/// One changed path between two trees.
+/// One changed path between two points.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
-    /// `A` added, `M` modified, `D` deleted, `T` type changed.
+    /// `A` added, `M` modified, `D` deleted.
     pub status: char,
+    /// Relative to the project, or absolute when outside it.
     pub path: String,
 }
 
-fn stable_hash(s: &str) -> String {
-    // FNV-1a: stable across runs and Rust versions (unlike DefaultHasher).
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in s.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("{h:016x}")
+/// What an undo or redo did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Restored {
+    /// The files it changed back, relative to the point restored: `A` files
+    /// it removed, `D` files it brought back.
+    pub changes: Vec<Change>,
+    /// Symlinks and hard links it left alone.
+    pub skipped: usize,
+    /// The copies it needed are gone (pruned, deleted, or never kept: a git
+    /// snapshot an older Telchar recorded), so nothing was restored.
+    pub gone: bool,
 }
 
-impl Snapshots {
-    /// Snapshots for a project root, stored under `base`. `None` for roots too
-    /// broad to snapshot (the home directory or `/`).
-    pub fn new(root: &Path, base: &Path) -> Option<Snapshots> {
-        // `$HOME` and the account's home: a bridge's `HOME` doesn't make
-        // the real home folder snapshottable.
-        if crate::folder::is_broad(root) {
+impl std::ops::Deref for Restored {
+    type Target = Vec<Change>;
+    fn deref(&self) -> &Vec<Change> {
+        &self.changes
+    }
+}
+
+impl Restored {
+    /// What to say besides the files: nothing when all went as asked.
+    pub fn note(&self) -> Option<String> {
+        if self.gone && self.changes.is_empty() {
+            return Some("No files were restored: their copies are gone.".into());
+        }
+        match self.skipped {
+            0 => None,
+            1 => Some("Restored the code, but skipped 1 file (a symlink or hard link).".into()),
+            n => Some(format!(
+                "Restored the code, but skipped {n} files (symlinks or hard links)."
+            )),
+        }
+    }
+}
+
+/// A file's state at a point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum State {
+    /// It didn't exist.
+    Missing,
+    /// A regular file, copied as `blob` in the checkpoint's folder.
+    File { blob: String, mode: u32 },
+    /// A symlink, hard link or other file never copied or restored.
+    Skipped { why: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Entry {
+    path: PathBuf,
+    before: State,
+    #[serde(default)]
+    after: Option<State>,
+    #[serde(default)]
+    redo: Option<State>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Manifest {
+    #[serde(default)]
+    files: Vec<Entry>,
+    /// An undo restored it, and no redo has since.
+    #[serde(default)]
+    reverted: bool,
+}
+
+/// Which side of a checkpoint a point names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Start,
+    End,
+    Redo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Point {
+    session: String,
+    n: u64,
+    side: Side,
+}
+
+/// Whether `session` can name a folder: an id from the records, which an
+/// import may have written, must name nothing outside the store.
+fn safe_session(session: &str) -> bool {
+    !session.is_empty()
+        && session.len() <= 128
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+impl Point {
+    fn parse(s: &str) -> Option<Point> {
+        let mut parts = s.strip_prefix("cp:")?.split(':');
+        let session = parts.next()?;
+        let n = parts.next()?;
+        let side = match parts.next() {
+            None => Side::Start,
+            Some("end") => Side::End,
+            Some("redo") => Side::Redo,
+            Some(_) => return None,
+        };
+        let digits = !n.is_empty() && n.len() <= 12 && n.bytes().all(|b| b.is_ascii_digit());
+        if !safe_session(session) || !digits || parts.next().is_some() {
             return None;
         }
-        Some(Snapshots {
-            git_dir: base.join(stable_hash(&root.display().to_string())),
-            work_tree: root.to_path_buf(),
+        Some(Point {
+            session: session.to_string(),
+            n: n.parse().ok()?,
+            side,
         })
     }
 
-    pub fn for_project(root: &Path) -> Option<Snapshots> {
-        Self::new(root, &crate::paths::data_dir().join("snapshot"))
+    fn name(&self) -> String {
+        let side = match self.side {
+            Side::Start => "",
+            Side::End => ":end",
+            Side::Redo => ":redo",
+        };
+        format!("cp:{}:{}{side}", self.session, self.n)
     }
+}
 
-    /// A `git` command on the snapshot repository, set up as every
-    /// snapshot command is (hardened by [`crate::git::command_in`], its
-    /// own git dir and index, the project as the work tree, no system
-    /// config). The diff viewer runs its own diff of two trees with it,
-    /// reading the output in bounded pieces.
-    pub fn command(&self) -> Command {
-        let mut c = crate::git::command_in(&self.work_tree, &self.git_dir, &self.work_tree);
-        c.args([
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "core.quotepath=false",
-            "-c",
-            "core.safecrlf=false",
-        ])
-        .env("GIT_CONFIG_NOSYSTEM", "1");
-        c
+/// The checkpoint a session's tools save their copies in now.
+struct Active {
+    dir: PathBuf,
+    point: Point,
+    manifest: Mutex<Manifest>,
+}
+
+fn active() -> &'static Mutex<HashMap<String, Arc<Active>>> {
+    static A: std::sync::OnceLock<Mutex<HashMap<String, Arc<Active>>>> = std::sync::OnceLock::new();
+    A.get_or_init(Default::default)
+}
+
+fn current(session: &str) -> Option<Arc<Active>> {
+    active()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session)
+        .cloned()
+}
+
+/// Save a copy of `path` in `session`'s current checkpoint, unless this
+/// turn saved one already: called just before one of Telchar's tools
+/// changes the file. Nothing happens without a checkpoint (undo off, a
+/// route whose tools aren't Telchar's). A copy that can't be saved leaves
+/// that file out of the turn's undo; the change itself goes ahead.
+pub fn track(session: &str, path: &Path) {
+    let Some(a) = current(session) else {
+        return;
+    };
+    let mut m = a.manifest.lock().unwrap_or_else(|e| e.into_inner());
+    if m.files.iter().any(|e| e.path == path) {
+        return;
     }
+    let k = m.files.len();
+    let before = save(path, &a.dir, &format!("before-{k}"));
+    m.files.push(Entry {
+        path: path.to_path_buf(),
+        before,
+        after: None,
+        redo: None,
+    });
+    let _ = write_manifest(&a.dir, &m);
+}
 
-    fn git(&self, args: &[&str]) -> Result<String> {
-        self.git_with(args, None)
+/// Let `session` (a subagent) save its copies in `parent`'s current
+/// checkpoint, so undoing the parent's turn undoes its subagents' edits.
+pub fn share(session: &str, parent: &str) {
+    if let Some(a) = current(parent) {
+        active()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session.to_string(), a);
     }
+}
 
-    /// `git` with its index at `index` (the repository's own when `None`).
-    fn git_with(&self, args: &[&str], index: Option<&Path>) -> Result<String> {
-        let mut c = self.command();
-        if let Some(i) = index {
-            c.env("GIT_INDEX_FILE", i);
-        }
-        let out = c
-            .args(args)
-            .output()
-            .context("running git (is it installed?)")?;
-        if !out.status.success() {
-            return Err(anyhow!(
-                "git {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    }
-
-    fn ensure(&self) -> Result<()> {
-        if self.git_dir.join("HEAD").exists() {
-            return Ok(());
-        }
-        std::fs::create_dir_all(&self.git_dir)?;
-        let parent = self.git_dir.parent().unwrap_or(&self.git_dir);
-        let out = crate::git::command(parent)
-            .arg("init")
-            .arg("--quiet")
-            .arg("--bare")
-            .arg(&self.git_dir)
-            .output()
-            .context("running git init")?;
-        if !out.status.success() {
-            return Err(anyhow!(
-                "git init failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        self.git(&["config", "gc.auto", "0"])?;
-        self.git(&["config", "core.bare", "false"])?;
-        // Borrow the project's own objects when it is a git repo, so most
-        // files are already stored.
-        let objects = self.work_tree.join(".git/objects");
-        if objects.is_dir() {
-            let info = self.git_dir.join("objects/info");
-            std::fs::create_dir_all(&info)?;
-            std::fs::write(info.join("alternates"), format!("{}\n", objects.display()))?;
-        }
-        Ok(())
-    }
-
-    /// A fresh index file name of this process, next to the repository's.
-    fn temporary_index(&self) -> PathBuf {
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.git_dir
-            .join(format!("index.telchar-{}-{n}", std::process::id()))
-    }
-
-    /// Record the working tree; returns its tree hash. The index is
-    /// written as a copy, then renamed over the repository's (OpenCode's
-    /// temporary index): processes never contend on `index.lock`, a stale
-    /// lock or a writer killed mid-write cannot block later captures, and a
-    /// corrupt index is rebuilt from the files.
-    pub fn capture(&self) -> Result<String> {
-        self.ensure()?;
-        let index = self.git_dir.join("index");
-        let tmp = self.temporary_index();
-        let copied = copy_index(&index, &tmp);
-        let mut tree = self.capture_into(&tmp);
-        if tree.is_err() && copied {
-            // An unreadable index: start over from the files.
-            let _ = std::fs::remove_file(&tmp);
-            tree = self.capture_into(&tmp);
-        }
-        match tree {
-            Ok(t) => {
-                if std::fs::rename(&tmp, &index).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                Ok(t)
+/// The folder (and point) name for `session`: its id, with anything but
+/// letters, digits, `_` and `-` made `_`.
+fn folder_name(session: &str) -> String {
+    session
+        .chars()
+        .take(128)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
             }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(e)
-            }
+        })
+        .collect()
+}
+
+/// Whether `meta` is a symlink or a file with other hard links: such files
+/// are never copied or restored.
+fn linked(meta: &std::fs::Metadata) -> Option<&'static str> {
+    if meta.file_type().is_symlink() {
+        return Some("symlink");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.is_file() && meta.nlink() > 1 {
+            return Some("hard link");
         }
     }
+    None
+}
 
-    /// Folders inside the work tree that hold other checkouts: the
-    /// `.worktrees` folder and every linked worktree of the project's
-    /// repository under the work tree. Snapshots leave them out (a nested
-    /// worktree is its own project, with its own snapshots), so undo never
-    /// touches their files.
-    fn nested(&self) -> Vec<String> {
-        let root = self
-            .work_tree
-            .canonicalize()
-            .unwrap_or_else(|_| self.work_tree.clone());
-        let mut out: Vec<String> = Vec::new();
-        if root.join(crate::worktree::NESTED).is_dir() {
-            out.push(crate::worktree::NESTED.to_string());
-        }
-        let listed = crate::git::command(&root)
-            .args(["worktree", "list", "--porcelain"])
-            .output();
-        if let Some(o) = listed.ok().filter(|o| o.status.success()) {
-            for line in String::from_utf8_lossy(&o.stdout).lines() {
-                let Some(p) = line.strip_prefix("worktree ") else {
-                    continue;
+#[cfg(unix)]
+fn mode_of(meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn mode_of(_: &std::fs::Metadata) -> u32 {
+    0o644
+}
+
+/// The state of `path` now, copied into `dir` as `blob` when it's a file.
+fn save(path: &Path, dir: &Path, blob: &str) -> State {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::Missing,
+        Err(e) => State::Skipped {
+            why: format!("unreadable: {e}"),
+        },
+        Ok(meta) => {
+            if let Some(why) = linked(&meta) {
+                return State::Skipped { why: why.into() };
+            }
+            if !meta.is_file() {
+                return State::Skipped {
+                    why: "not a regular file".into(),
                 };
-                let p = Path::new(p);
-                let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-                let Ok(rel) = p.strip_prefix(&root) else {
-                    continue;
-                };
-                let rel = rel.to_string_lossy().replace('\\', "/");
-                let covered = out
-                    .iter()
-                    .any(|o| rel == *o || rel.starts_with(&format!("{o}/")));
-                if !rel.is_empty() && !covered {
-                    out.push(rel);
-                }
             }
-        }
-        out
-    }
-
-    fn capture_into(&self, index: &Path) -> Result<String> {
-        let nested = self.nested();
-        let mut add: Vec<String> = ["add", "--all", "--", "."].map(String::from).to_vec();
-        if !nested.is_empty() {
-            // Out of the index too: an older capture may hold one.
-            let mut rm: Vec<String> = ["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--"]
-                .map(String::from)
-                .to_vec();
-            rm.extend(nested.iter().map(|n| format!(":(literal){n}")));
-            let rm: Vec<&str> = rm.iter().map(String::as_str).collect();
-            self.git_with(&rm, Some(index))?;
-            add.extend(nested.iter().map(|n| format!(":(exclude,literal){n}")));
-        }
-        let add: Vec<&str> = add.iter().map(String::as_str).collect();
-        self.git_with(&add, Some(index))?;
-        Ok(self
-            .git_with(&["write-tree"], Some(index))?
-            .trim()
-            .to_string())
-    }
-
-    /// Paths that differ between two trees.
-    ///
-    /// Another checkout inside the work tree (a gitlink an older capture
-    /// recorded, or a path under a nested worktree) is never a change:
-    /// undo leaves nested worktrees alone.
-    pub fn changes(&self, from: &str, to: &str) -> Result<Vec<Change>> {
-        let out = self.git(&[
-            "diff",
-            "--no-ext-diff",
-            "--no-renames",
-            "--raw",
-            "-z",
-            from,
-            to,
-        ])?;
-        let nested = self.nested();
-        let mut parts = out.split('\0').filter(|s| !s.is_empty());
-        let mut changes = Vec::new();
-        // `:old-mode new-mode old new status`, then the path.
-        while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
-            let fields: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
-            let gitlink = fields.iter().take(2).any(|m| *m == "160000");
-            let inside = nested
-                .iter()
-                .any(|n| path == n || path.starts_with(&format!("{n}/")));
-            if gitlink || inside {
-                continue;
+            match std::fs::copy(path, dir.join(blob)) {
+                Ok(_) => State::File {
+                    blob: blob.to_string(),
+                    mode: mode_of(&meta),
+                },
+                Err(e) => State::Skipped {
+                    why: format!("unreadable: {e}"),
+                },
             }
-            changes.push(Change {
-                status: fields.get(4).and_then(|s| s.chars().next()).unwrap_or('M'),
-                path: path.to_string(),
-            });
-        }
-        Ok(changes)
-    }
-
-    /// A unified diff between two trees.
-    pub fn diff(&self, from: &str, to: &str) -> Result<String> {
-        let mut args = vec!["diff"];
-        args.extend(crate::git::DIFF_SAFETY);
-        args.extend(["--no-renames", "--no-color", from, to]);
-        self.git(&args)
-    }
-
-    /// Make the working tree match `tree` for every path changed since, and
-    /// return those changes (relative to `tree`).
-    pub fn restore(&self, tree: &str) -> Result<Vec<Change>> {
-        self.restore_only(tree, None)
-    }
-
-    /// Like `restore`, but only for `paths` when given: files changed since
-    /// for other reasons (the user's own edits) are left alone.
-    pub fn restore_only(&self, tree: &str, paths: Option<&[String]>) -> Result<Vec<Change>> {
-        let now = self.capture()?;
-        let mut changes = self.changes(tree, &now)?;
-        if let Some(paths) = paths {
-            changes.retain(|c| paths.contains(&c.path));
-        }
-        let (added, rest): (Vec<&Change>, Vec<&Change>) =
-            changes.iter().partition(|c| c.status == 'A');
-        // One path that cannot be restored does not stop the others; the
-        // first failure is reported once they are done.
-        let mut failed: Option<anyhow::Error> = None;
-        for c in &added {
-            let p = self.work_tree.join(&c.path);
-            if p.is_file() || p.is_symlink() {
-                if let Err(e) = std::fs::remove_file(&p) {
-                    failed.get_or_insert(anyhow!(e).context(format!("removing {}", p.display())));
-                    continue;
-                }
-            }
-            remove_empty_parents(&p, &self.work_tree);
-        }
-        // Checked out through a temporary index, so a stale lock on the
-        // repository's own cannot block it.
-        let index = self.temporary_index();
-        for chunk in rest.chunks(200) {
-            let mut args = vec!["checkout", tree, "--"];
-            let paths: Vec<String> = chunk
-                .iter()
-                .map(|c| format!(":(literal){}", c.path))
-                .collect();
-            args.extend(paths.iter().map(String::as_str));
-            if let Err(e) = self.git_with(&args, Some(&index)) {
-                failed.get_or_insert(e);
-            }
-        }
-        let _ = std::fs::remove_file(&index);
-        match failed {
-            Some(e) => Err(e),
-            None => Ok(changes),
         }
     }
 }
 
-/// Copy an index, keeping its modification time: Git compares it with its
-/// entries' to tell racily clean files.
-fn copy_index(from: &Path, to: &Path) -> bool {
-    if std::fs::copy(from, to).is_err() {
-        return false;
+fn write_manifest(dir: &Path, m: &Manifest) -> Result<()> {
+    let tmp = dir.join(format!("{MANIFEST}.tmp"));
+    std::fs::write(&tmp, serde_json::to_vec(m)?)?;
+    std::fs::rename(&tmp, dir.join(MANIFEST))?;
+    Ok(())
+}
+
+fn read_manifest(dir: &Path) -> Option<Manifest> {
+    serde_json::from_slice(&std::fs::read(dir.join(MANIFEST)).ok()?).ok()
+}
+
+/// A file's bytes at a saved state: `None` when it didn't exist, `Err`
+/// when the state can't be read.
+fn bytes_of(dir: &Path, state: &State) -> Result<Option<Vec<u8>>, ()> {
+    match state {
+        State::Missing => Ok(None),
+        State::File { blob, .. } => std::fs::read(dir.join(blob)).map(Some).map_err(|_| ()),
+        State::Skipped { .. } => Err(()),
     }
-    if let Ok(t) = std::fs::metadata(from).and_then(|m| m.modified()) {
-        let _ = std::fs::File::options()
-            .write(true)
-            .open(to)
-            .and_then(|f| f.set_modified(t));
+}
+
+/// A file's bytes now: `None` when it doesn't exist, `Err` for what's
+/// never read (a link, a folder, something unreadable).
+fn bytes_now(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+        Ok(m) if linked(&m).is_some() || !m.is_file() => Err(()),
+        Ok(_) => std::fs::read(path).map(Some).map_err(|_| ()),
     }
-    true
 }
 
 fn remove_empty_parents(file: &Path, stop: &Path) {
@@ -349,314 +347,448 @@ fn remove_empty_parents(file: &Path, stop: &Path) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// One file of a comparison, with its text on each side when it's text
+/// small enough to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    pub change: Change,
+    /// `None` when absent on that side; `Some(None)` when present but not
+    /// shown (binary, too large).
+    pub before: Option<Option<String>>,
+    pub after: Option<Option<String>>,
+}
 
-    fn setup() -> (tempfile::TempDir, PathBuf, Snapshots) {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().canonicalize().unwrap().join("proj");
-        std::fs::create_dir_all(&root).unwrap();
-        let snaps = Snapshots::new(&root, &d.path().join("snaps")).unwrap();
-        (d, root, snaps)
-    }
-
-    fn git_available() -> bool {
-        crate::git::fixture()
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    #[test]
-    fn capture_change_restore() {
-        if !git_available() {
-            return;
+impl FileChange {
+    /// The file's unified diff with `context` lines around each change,
+    /// headed as git heads one.
+    pub fn patch(&self, context: usize) -> String {
+        let p = &self.change.path;
+        let mut out = format!("diff --git a/{p} b/{p}\n");
+        match (&self.before, &self.after) {
+            (None, Some(_)) => out.push_str("new file mode 100644\n"),
+            (Some(_), None) => out.push_str("deleted file mode 100644\n"),
+            _ => {}
         }
-        let (_d, root, s) = setup();
-        std::fs::write(root.join("a.txt"), "one\n").unwrap();
-        std::fs::write(root.join("keep.txt"), "same\n").unwrap();
-        std::fs::create_dir_all(root.join("gone")).unwrap();
-        std::fs::write(root.join("gone/b.txt"), "b\n").unwrap();
-        let before = s.capture().unwrap();
-        std::fs::write(root.join("a.txt"), "two\n").unwrap();
-        std::fs::remove_file(root.join("gone/b.txt")).unwrap();
-        std::fs::create_dir_all(root.join("new/dir")).unwrap();
-        std::fs::write(root.join("new/dir/c.txt"), "c\n").unwrap();
-        let after = s.capture().unwrap();
-        let mut ch = s.changes(&before, &after).unwrap();
-        ch.sort_by(|a, b| a.path.cmp(&b.path));
-        assert_eq!(
-            ch,
-            vec![
-                Change {
-                    status: 'M',
-                    path: "a.txt".into()
-                },
-                Change {
-                    status: 'D',
-                    path: "gone/b.txt".into()
-                },
-                Change {
-                    status: 'A',
-                    path: "new/dir/c.txt".into()
-                },
-            ]
-        );
-        assert!(s.diff(&before, &after).unwrap().contains("-one\n+two"));
-        s.restore(&before).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(root.join("a.txt")).unwrap(),
-            "one\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("gone/b.txt")).unwrap(),
-            "b\n"
-        );
-        assert!(
-            !root.join("new").exists(),
-            "added files and their empty folders are removed"
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("keep.txt")).unwrap(),
-            "same\n"
-        );
-        // and forward again (redo)
-        s.restore(&after).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(root.join("a.txt")).unwrap(),
-            "two\n"
-        );
-        assert!(root.join("new/dir/c.txt").exists());
-        assert!(!root.join("gone/b.txt").exists());
-    }
-
-    #[test]
-    fn gitignored_files_are_not_touched() {
-        if !git_available() {
-            return;
+        let a = match self.before {
+            Some(_) => format!("a/{p}"),
+            None => "/dev/null".into(),
+        };
+        let b = match self.after {
+            Some(_) => format!("b/{p}"),
+            None => "/dev/null".into(),
+        };
+        let text = |s: &Option<Option<String>>| match s {
+            None => Some(String::new()),
+            Some(t) => t.clone(),
+        };
+        let (Some(old), Some(new)) = (text(&self.before), text(&self.after)) else {
+            out.push_str(&format!("Binary files {a} and {b} differ\n"));
+            return out;
+        };
+        let body = similar::TextDiff::from_lines(&old, &new)
+            .unified_diff()
+            .context_radius(context)
+            .header(&a, &b)
+            .to_string();
+        if body.is_empty() {
+            out.push_str(&format!("--- {a}\n+++ {b}\n"));
+        } else {
+            out.push_str(&body);
         }
-        let (_d, root, s) = setup();
-        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
-        let before = s.capture().unwrap();
-        std::fs::create_dir_all(root.join("target")).unwrap();
-        std::fs::write(root.join("target/out.bin"), "built").unwrap();
-        s.restore(&before).unwrap();
-        assert!(root.join("target/out.bin").exists());
-    }
-
-    #[test]
-    fn unchanged_tree_is_stable() {
-        if !git_available() {
-            return;
-        }
-        let (_d, root, s) = setup();
-        std::fs::write(root.join("x"), "x").unwrap();
-        assert_eq!(s.capture().unwrap(), s.capture().unwrap());
-    }
-
-    #[test]
-    fn project_git_repo_is_never_touched() {
-        if !git_available() {
-            return;
-        }
-        let (_d, root, s) = setup();
-        crate::git::fixture()
-            .arg("init")
-            .arg("--quiet")
-            .arg(&root)
-            .output()
-            .unwrap();
-        std::fs::write(root.join("f"), "1").unwrap();
-        s.capture().unwrap();
-        let status = crate::git::fixture()
-            .arg("-C")
-            .arg(&root)
-            .args(["status", "--porcelain"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&status.stdout).trim(),
-            "?? f",
-            "the project's index is untouched"
-        );
-    }
-
-    #[test]
-    fn broad_roots_are_skipped() {
-        let base = Path::new("/tmp/x");
-        assert!(Snapshots::new(Path::new("/"), base).is_none());
-        if let Some(h) = dirs::home_dir() {
-            assert!(Snapshots::new(&h, base).is_none());
-        }
-        // The account's home, whatever `$HOME` says (a bridge sets its own).
-        if let Some(h) = crate::paths::account_home() {
-            assert!(Snapshots::new(&h, base).is_none());
-        }
-        assert_eq!(stable_hash("/a"), stable_hash("/a"));
-        assert_ne!(stable_hash("/a"), stable_hash("/b"));
-    }
-
-    fn fixture_git(dir: &Path, args: &[&str]) {
-        let out = crate::git::fixture()
-            .arg("-C")
-            .arg(dir)
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    /// A project that is a repository with a nested worktree at
-    /// `.worktrees/w` (made as Telchar makes it) and one in a folder of
-    /// another name.
-    fn with_nested() -> (tempfile::TempDir, PathBuf, Snapshots, PathBuf, PathBuf) {
-        let (d, root, s) = setup();
-        fixture_git(&root, &["init", "-q", "-b", "main"]);
-        std::fs::write(root.join("a.txt"), "main\n").unwrap();
-        fixture_git(&root, &["add", "a.txt"]);
-        fixture_git(&root, &["commit", "-q", "-m", "a"]);
-        let (wt, _) = crate::worktree::create(
-            &crate::worktree::WorktreeConfig::default(),
-            &root,
-            &crate::worktree::Create {
-                name: Some("w".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let other = root.join("trees/other");
-        fixture_git(
-            &root,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                &other.display().to_string(),
-            ],
-        );
-        (d, root, s, wt, other)
-    }
-
-    #[test]
-    fn nested_worktrees_are_never_captured_or_restored() {
-        if !git_available() {
-            return;
-        }
-        let (_d, root, s, wt, other) = with_nested();
-        assert_eq!(
-            s.nested(),
-            vec![".worktrees".to_string(), "trees/other".to_string()]
-        );
-        let before = s.capture().unwrap();
-        let listed = s.git(&["ls-tree", "-r", "--name-only", &before]).unwrap();
-        assert_eq!(
-            listed.trim(),
-            "a.txt",
-            "only the main checkout's files: {listed}"
-        );
-        // A turn changes files in the main checkout and in both worktrees,
-        // and commits in one (which moves what a gitlink would record).
-        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
-        std::fs::write(wt.join("a.txt"), "worktree work\n").unwrap();
-        std::fs::write(wt.join("new.txt"), "new in worktree\n").unwrap();
-        std::fs::write(other.join("a.txt"), "other work\n").unwrap();
-        fixture_git(&wt, &["commit", "-q", "-am", "wt"]);
-        let after = s.capture().unwrap();
-        let ch = s.changes(&before, &after).unwrap();
-        assert_eq!(
-            ch,
-            vec![Change {
-                status: 'M',
-                path: "a.txt".into()
-            }]
-        );
-        // Undo restores the main checkout's file and nothing nested.
-        let restored = s.restore(&before).unwrap();
-        assert_eq!(restored.len(), 1);
-        assert_eq!(
-            std::fs::read_to_string(root.join("a.txt")).unwrap(),
-            "main\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(wt.join("a.txt")).unwrap(),
-            "worktree work\n"
-        );
-        assert!(wt.join("new.txt").exists());
-        assert_eq!(
-            std::fs::read_to_string(other.join("a.txt")).unwrap(),
-            "other work\n"
-        );
-        // Undoing everything since the worktree existed leaves it alone too.
-        s.restore_only(
-            &before,
-            Some(&[".worktrees/w".into(), ".worktrees/w/new.txt".into()]),
-        )
-        .unwrap();
-        assert!(wt.join("new.txt").exists());
-    }
-
-    #[test]
-    fn a_gitlink_an_older_capture_recorded_is_dropped_and_never_restored() {
-        if !git_available() {
-            return;
-        }
-        let (_d, root, s, wt, _other) = with_nested();
-        // What captures did before: `add --all` records each nested
-        // worktree as a gitlink.
-        s.ensure().unwrap();
-        let mut c = s.command();
-        c.args(["add", "--all", "--", "."]);
-        assert!(c.output().unwrap().status.success());
-        let old = s.git(&["write-tree"]).unwrap().trim().to_string();
-        let tree = s.git(&["ls-tree", "-r", &old]).unwrap();
-        assert!(tree.contains("160000"), "{tree}");
-        fixture_git(
-            &wt,
-            &["commit", "-q", "--allow-empty", "-m", "moves the gitlink"],
-        );
-        let now = s.capture().unwrap();
-        assert!(!s.git(&["ls-tree", "-r", &now]).unwrap().contains("160000"));
-        assert!(s.changes(&old, &now).unwrap().is_empty());
-        s.restore(&old).unwrap();
-        let head = crate::git::fixture()
-            .arg("-C")
-            .arg(&wt)
-            .args(["log", "-1", "--format=%s"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&head.stdout).trim(),
-            "moves the gitlink"
-        );
-        let _ = root;
-    }
-
-    #[test]
-    fn a_session_in_a_nested_worktree_snapshots_that_worktree() {
-        if !git_available() {
-            return;
-        }
-        let (d, _root, _s, wt, _other) = with_nested();
-        let s = Snapshots::new(&wt, &d.path().join("wt-snaps")).unwrap();
-        assert!(s.nested().is_empty(), "the main checkout is not inside it");
-        let before = s.capture().unwrap();
-        std::fs::write(wt.join("a.txt"), "edited\n").unwrap();
-        s.restore(&before).unwrap();
-        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "main\n");
+        out
     }
 }
+
+impl Snapshots {
+    /// Checkpoints stored under `base`, their paths shown relative to
+    /// `root`. Any folder will do: nothing is walked or copied but the
+    /// files Telchar's tools change.
+    pub fn new(root: &Path, base: &Path) -> Option<Snapshots> {
+        Some(Snapshots {
+            base: base.to_path_buf(),
+            root: root.to_path_buf(),
+        })
+    }
+
+    /// Checkpoints in Telchar's data folder (`file-history/`).
+    pub fn for_project(root: &Path) -> Option<Snapshots> {
+        Self::new(root, &crate::paths::data_dir().join("file-history"))
+    }
+
+    fn session_dir(&self, session: &str) -> PathBuf {
+        self.base.join(session)
+    }
+
+    fn dir_of(&self, p: &Point) -> PathBuf {
+        self.session_dir(&p.session).join(format!("{:06}", p.n))
+    }
+
+    /// A session's checkpoint numbers, oldest first.
+    fn numbers(&self, session: &str) -> Vec<u64> {
+        let mut out: Vec<u64> = std::fs::read_dir(self.session_dir(session))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Start a checkpoint for `session`'s turn: its tools save their
+    /// copies in it from now on. Returns its start point, for the turn's
+    /// record. The session keeps its [`KEEP`] newest checkpoints.
+    pub fn begin(&self, session: &str) -> Result<String> {
+        let folder = folder_name(session);
+        if !safe_session(&folder) {
+            return Err(anyhow!("a session id unfit for a folder name: {session}"));
+        }
+        cleanup_once(&self.base);
+        let sdir = self.session_dir(&folder);
+        crate::paths::private_dir(&sdir).context("creating the file history folder")?;
+        let mut numbers = self.numbers(&folder);
+        let mut point = Point {
+            session: folder,
+            n: numbers.last().map_or(1, |n| n + 1),
+            side: Side::Start,
+        };
+        // Another process holding the session (a fork's source, say) may
+        // take a number first: the next one, then.
+        let mut tries = 0;
+        let dir = loop {
+            let dir = self.dir_of(&point);
+            tries += 1;
+            match std::fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 8 => {
+                    point.n += 1;
+                }
+                Err(e) => return Err(e).context("creating a checkpoint"),
+            }
+        };
+        let m = Manifest::default();
+        write_manifest(&dir, &m)?;
+        numbers.push(point.n);
+        if numbers.len() > KEEP {
+            for n in &numbers[..numbers.len() - KEEP] {
+                let _ = std::fs::remove_dir_all(sdir.join(format!("{n:06}")));
+            }
+        }
+        let name = point.name();
+        active().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            session.to_string(),
+            Arc::new(Active {
+                dir,
+                point,
+                manifest: Mutex::new(m),
+            }),
+        );
+        Ok(name)
+    }
+
+    /// Save the files `session`'s current checkpoint tracks as they are
+    /// now, as its end. Returns the end point, or `None` without a
+    /// checkpoint. Called again (a turn resumed), it saves them again.
+    pub fn end(&self, session: &str) -> Option<String> {
+        let a = current(session)?;
+        let mut m = a.manifest.lock().unwrap_or_else(|e| e.into_inner());
+        for k in 0..m.files.len() {
+            let after = match &m.files[k].before {
+                State::Skipped { why } => State::Skipped { why: why.clone() },
+                _ => save(&m.files[k].path, &a.dir, &format!("after-{k}")),
+            };
+            m.files[k].after = Some(after);
+        }
+        write_manifest(&a.dir, &m).ok()?;
+        Some(
+            Point {
+                side: Side::End,
+                ..a.point.clone()
+            }
+            .name(),
+        )
+    }
+
+    fn shown(&self, path: &Path) -> String {
+        match path.strip_prefix(&self.root) {
+            Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().replace('\\', "/"),
+            _ => path.display().to_string(),
+        }
+    }
+
+    /// The checkpoints from `from` through `to` that aren't undone, each
+    /// with its folder. `to` [`NOW`] reaches the newest.
+    fn span(&self, from: &str, to: &str) -> Vec<(PathBuf, Manifest)> {
+        let Some(start) = Point::parse(from) else {
+            return vec![];
+        };
+        let end = Point::parse(to);
+        if to != NOW && end.is_none() {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        let mut push = |session: &str, lo: u64, hi: u64| {
+            for n in self.numbers(session) {
+                if n < lo || n > hi {
+                    continue;
+                }
+                let dir = self.dir_of(&Point {
+                    session: session.to_string(),
+                    n,
+                    side: Side::Start,
+                });
+                if let Some(m) = read_manifest(&dir).filter(|m| !m.reverted) {
+                    out.push((dir, m));
+                }
+            }
+        };
+        match end {
+            // A fork's first turns are the session it came from's.
+            Some(e) if e.session != start.session => {
+                push(&start.session, start.n, u64::MAX);
+                push(&e.session, 0, e.n);
+            }
+            Some(e) => push(&start.session, start.n, e.n),
+            None => push(&start.session, start.n, u64::MAX),
+        }
+        out
+    }
+
+    /// Each path the span changed: its first saved state against its last
+    /// (the latest end, or the file now for [`NOW`] or a turn with no end).
+    /// Text over `cap` bytes, or binary, isn't kept.
+    fn compare(&self, from: &str, to: &str, cap: u64) -> Vec<FileChange> {
+        let live = to == NOW;
+        let mut order: Vec<PathBuf> = Vec::new();
+        let mut first: HashMap<PathBuf, (PathBuf, State)> = HashMap::new();
+        let mut last: HashMap<PathBuf, (PathBuf, Option<State>)> = HashMap::new();
+        for (dir, m) in self.span(from, to) {
+            for e in m.files {
+                if !first.contains_key(&e.path) {
+                    order.push(e.path.clone());
+                    first.insert(e.path.clone(), (dir.clone(), e.before));
+                }
+                last.insert(e.path, (dir.clone(), e.after));
+            }
+        }
+        let text = |b: Vec<u8>| -> Option<String> {
+            if b.len() as u64 > cap || b.contains(&0) {
+                None
+            } else {
+                String::from_utf8(b).ok()
+            }
+        };
+        let mut out = Vec::new();
+        for path in order {
+            let (bdir, before) = &first[&path];
+            let Ok(old) = bytes_of(bdir, before) else {
+                continue;
+            };
+            let new = match &last[&path] {
+                (adir, Some(s)) if !live => bytes_of(adir, s),
+                _ => bytes_now(&path),
+            };
+            let Ok(new) = new else {
+                continue;
+            };
+            let status = match (&old, &new) {
+                (None, None) => continue,
+                (None, Some(_)) => 'A',
+                (Some(_), None) => 'D',
+                (Some(a), Some(b)) if a == b => continue,
+                _ => 'M',
+            };
+            out.push(FileChange {
+                change: Change {
+                    status,
+                    path: self.shown(&path),
+                },
+                before: old.map(text),
+                after: new.map(text),
+            });
+        }
+        out.sort_by(|a, b| a.change.path.cmp(&b.change.path));
+        out
+    }
+
+    /// Paths that differ between two points.
+    pub fn changes(&self, from: &str, to: &str) -> Result<Vec<Change>> {
+        Ok(self
+            .compare(from, to, 0)
+            .into_iter()
+            .map(|f| f.change)
+            .collect())
+    }
+
+    /// The files that differ between two points, with their text (one over
+    /// [`DIFF_MAX`], or binary, without it).
+    pub fn files(&self, from: &str, to: &str) -> Result<Vec<FileChange>> {
+        Ok(self.compare(from, to, DIFF_MAX))
+    }
+
+    /// A unified diff between two points.
+    pub fn diff(&self, from: &str, to: &str) -> Result<String> {
+        Ok(self.files(from, to)?.iter().map(|f| f.patch(3)).collect())
+    }
+
+    /// Undo the checkpoint `start` names: save each file it tracked as it
+    /// is now, for redo, then put it back as it was before. Returns what
+    /// was restored and the redo point (empty when nothing was kept).
+    pub fn undo(&self, start: &str) -> Result<(Restored, String)> {
+        let Some(p) = Point::parse(start).filter(|p| p.side == Side::Start) else {
+            return Ok((gone(), String::new()));
+        };
+        let dir = self.dir_of(&p);
+        let Some(mut m) = read_manifest(&dir) else {
+            return Ok((gone(), String::new()));
+        };
+        for k in 0..m.files.len() {
+            let redo = match &m.files[k].before {
+                State::Skipped { why } => State::Skipped { why: why.clone() },
+                _ => save(&m.files[k].path, &dir, &format!("redo-{k}")),
+            };
+            m.files[k].redo = Some(redo);
+        }
+        let restored = self.put_back(&dir, &m, |e| Some(&e.before));
+        m.reverted = true;
+        write_manifest(&dir, &m)?;
+        Ok((
+            restored,
+            Point {
+                side: Side::Redo,
+                ..p
+            }
+            .name(),
+        ))
+    }
+
+    /// Redo the undo whose redo point is `point`: put back each file as
+    /// that undo found it.
+    pub fn redo(&self, point: &str) -> Result<Restored> {
+        let Some(p) = Point::parse(point).filter(|p| p.side == Side::Redo) else {
+            return Ok(gone());
+        };
+        let dir = self.dir_of(&p);
+        let Some(mut m) = read_manifest(&dir) else {
+            return Ok(gone());
+        };
+        let restored = self.put_back(&dir, &m, |e| e.redo.as_ref());
+        m.reverted = false;
+        write_manifest(&dir, &m)?;
+        Ok(restored)
+    }
+
+    /// Make each file match the state `pick` chooses. One file that can't
+    /// be restored doesn't stop the others.
+    fn put_back(
+        &self,
+        dir: &Path,
+        m: &Manifest,
+        pick: impl Fn(&Entry) -> Option<&State>,
+    ) -> Restored {
+        let mut r = Restored::default();
+        let mut missing = 0;
+        for e in &m.files {
+            let Some(state) = pick(e) else {
+                missing += 1;
+                continue;
+            };
+            let now = std::fs::symlink_metadata(&e.path).ok();
+            let link_now = now.as_ref().is_some_and(|m| linked(m).is_some());
+            if matches!(state, State::Skipped { .. }) || link_now {
+                r.skipped += 1;
+                continue;
+            }
+            let shown = self.shown(&e.path);
+            match state {
+                State::Missing => {
+                    if now.as_ref().is_some_and(|m| m.is_file())
+                        && std::fs::remove_file(&e.path).is_ok()
+                    {
+                        remove_empty_parents(&e.path, &self.root);
+                        r.changes.push(Change {
+                            status: 'A',
+                            path: shown,
+                        });
+                    }
+                }
+                State::File { blob, mode } => {
+                    let Ok(want) = std::fs::read(dir.join(blob)) else {
+                        missing += 1;
+                        continue;
+                    };
+                    let have = bytes_now(&e.path).ok().flatten();
+                    if have.as_deref() == Some(&want[..]) {
+                        continue;
+                    }
+                    if let Some(parent) = e.path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(&e.path, &want).is_err() {
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &e.path,
+                            std::fs::Permissions::from_mode(*mode),
+                        );
+                    }
+                    #[cfg(not(unix))]
+                    let _ = mode;
+                    r.changes.push(Change {
+                        status: if have.is_none() { 'D' } else { 'M' },
+                        path: shown,
+                    });
+                }
+                State::Skipped { .. } => {}
+            }
+        }
+        r.gone = missing > 0 && r.changes.is_empty();
+        r
+    }
+}
+
+fn gone() -> Restored {
+    Restored {
+        gone: true,
+        ..Restored::default()
+    }
+}
+
+/// Delete checkpoints under `base` unused for `retention` (by their
+/// manifest's time), and session folders left empty.
+pub fn cleanup(base: &Path, retention: std::time::Duration) {
+    let now = std::time::SystemTime::now();
+    let old = |p: &Path| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > retention)
+    };
+    for session in std::fs::read_dir(base).into_iter().flatten().flatten() {
+        let sdir = session.path();
+        if !sdir.is_dir() {
+            continue;
+        }
+        for cp in std::fs::read_dir(&sdir).into_iter().flatten().flatten() {
+            let dir = cp.path();
+            if dir.is_dir() && old(&dir.join(MANIFEST)) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        let _ = std::fs::remove_dir(&sdir);
+    }
+}
+
+/// [`cleanup`] the first time this process starts a checkpoint.
+fn cleanup_once(base: &Path) {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| cleanup(base, RETENTION));
+}
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod tests;
