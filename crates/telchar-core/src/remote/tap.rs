@@ -136,13 +136,19 @@ impl Refusal {
     }
 }
 
-/// The answer to an undo or redo: whether one was done, and the files it
-/// restored.
+/// The answer to an undo or redo: whether one was done, the files it
+/// restored and, when not all went as asked, a `note` saying what didn't
+/// (left out otherwise, so an older app reads the answer as before).
 pub fn undone(changes: Option<crate::snapshot::Restored>) -> Value {
     match changes {
         Some(r) => {
+            let note = r.note();
             let files: Vec<String> = r.changes.into_iter().map(|c| c.path).collect();
-            json!({"done": true, "files": files})
+            let mut v = json!({"done": true, "files": files});
+            if let Some(n) = note {
+                v["note"] = json!(n);
+            }
+            v
         }
         None => json!({"done": false, "files": []}),
     }
@@ -2495,6 +2501,36 @@ mod tests {
             },
             kind::TUI,
         ))))
+    }
+
+    /// An undo's answer carries the note only when something wasn't
+    /// restored, so an older app's reading of it is unchanged.
+    #[test]
+    fn an_undo_answer_has_a_note_only_when_not_all_was_restored() {
+        use crate::snapshot::{Change, Restored};
+        let clean = Restored {
+            changes: vec![Change {
+                status: 'M',
+                path: "a.rs".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            undone(Some(clean.clone())),
+            json!({"done": true, "files": ["a.rs"]})
+        );
+        let partial = Restored {
+            failed: vec![("b.rs".into(), "Permission denied".into())],
+            ..clean
+        };
+        let v = undone(Some(partial));
+        assert_eq!(v["files"], json!(["a.rs"]));
+        let note = v["note"].as_str().unwrap();
+        assert!(
+            note.contains("Restored 1 file; couldn't restore 1: b.rs"),
+            "{note}"
+        );
+        assert_eq!(undone(None), json!({"done": false, "files": []}));
     }
 
     /// D81: `all` in a gateway's `control_grants` grants nothing, whatever

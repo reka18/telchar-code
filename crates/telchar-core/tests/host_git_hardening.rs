@@ -220,13 +220,16 @@ fn no_planted_program_runs_and_the_decoy_is_untouched() {
     telchar_core::snapshot::track(sid, &root.join("a.txt"));
     std::fs::write(root.join("a.txt"), "three\n").unwrap();
     let end = s.end(sid).unwrap();
-    assert!(s.diff(&start, &end).unwrap().contains("+three"));
-    let (_, redo) = s.undo(&start).unwrap();
+    assert!(s
+        .diff(std::slice::from_ref(&start), &start, &end)
+        .unwrap()
+        .contains("+three"));
+    let (_, redo) = s.undo(sid, &start).unwrap();
     assert_eq!(
         std::fs::read_to_string(root.join("a.txt")).unwrap(),
         "two\n"
     );
-    s.redo(&redo).unwrap();
+    s.redo(sid, &redo).unwrap();
     assert_eq!(
         std::fs::read_to_string(root.join("a.txt")).unwrap(),
         "three\n"

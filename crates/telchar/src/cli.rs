@@ -4607,8 +4607,10 @@ fn session_cmd(cwd: PathBuf, what: SessionCmd) -> Result<()> {
             } else {
                 std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?
             };
-            let e: store::Export =
+            let mut e: store::Export =
                 serde_json::from_str(&text).context("not a telchar session export")?;
+            // An export never names another session's undo copies.
+            telchar_core::snapshot::drop_foreign(&mut e.entries, &e.info.id);
             db.import(&e)?;
             println!("Imported {}", e.info.id);
         }

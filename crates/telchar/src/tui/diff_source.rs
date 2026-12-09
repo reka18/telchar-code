@@ -759,7 +759,10 @@ pub fn turn_diff(
     let Some((from, to)) = range else {
         return Ok(vec![]);
     };
-    let files = snaps.files(&from, &to).map_err(|e| format!("{e:#}"))?;
+    let chain = telchar_core::snapshot::session_chain(store, session, &entries);
+    let files = snaps
+        .files(&chain, &from, &to)
+        .map_err(|e| format!("{e:#}"))?;
     let mut total = 0;
     Ok(files
         .into_iter()
@@ -1109,9 +1112,10 @@ mod tests {
         let root = d.path().canonicalize().unwrap().join("proj");
         std::fs::create_dir_all(&root).unwrap();
         let snaps = Snapshots::new(&root, &d.path().join("history")).unwrap();
+        let sid = "diff-source-last-turn";
         let db = Store::open(&d.path().join("s.db")).unwrap();
         db.create(&Info {
-            id: "s".into(),
+            id: "diff-source-last-turn".into(),
             directory: root.display().to_string(),
             title: None,
             agent: "build".into(),
@@ -1122,8 +1126,7 @@ mod tests {
             usage: Default::default(),
         })
         .unwrap();
-        let sid = "diff-source-last-turn";
-        assert!(turn_diff(&db, "s", &snaps).unwrap().is_empty());
+        assert!(turn_diff(&db, sid, &snaps).unwrap().is_empty());
         std::fs::write(root.join("a.txt"), "one\n").unwrap();
         let t0 = snaps.begin(sid).unwrap();
         track(sid, &root.join("a.txt"));
@@ -1133,9 +1136,13 @@ mod tests {
         // Not tracked: a shell command's file.
         std::fs::write(root.join("shell.txt"), "untracked\n").unwrap();
         let e0 = snaps.end(sid).unwrap();
-        db.append("s", &Record::Snapshot { tree: t0 }).unwrap();
-        db.append("s", &Record::TurnEnd { tree: e0 }).unwrap();
-        let files = turn_diff(&db, "s", &snaps).unwrap();
+        let said = || Record::Message {
+            message: telchar_ai::Message::user("go"),
+        };
+        db.append(sid, &Record::Snapshot { tree: t0 }).unwrap();
+        db.append(sid, &said()).unwrap();
+        db.append(sid, &Record::TurnEnd { tree: e0 }).unwrap();
+        let files = turn_diff(&db, sid, &snaps).unwrap();
         assert_eq!(
             names(&files),
             [("a.txt", Status::Modified), ("b.txt", Status::Added)]
@@ -1147,23 +1154,24 @@ mod tests {
         std::fs::remove_file(root.join("b.txt")).unwrap();
         let e1 = snaps.end(sid).unwrap();
         let from = db
-            .append("s", &Record::Snapshot { tree: t1.clone() })
+            .append(sid, &Record::Snapshot { tree: t1.clone() })
             .unwrap();
-        db.append("s", &Record::TurnEnd { tree: e1 }).unwrap();
+        db.append(sid, &said()).unwrap();
+        db.append(sid, &Record::TurnEnd { tree: e1 }).unwrap();
         assert_eq!(
-            names(&turn_diff(&db, "s", &snaps).unwrap()),
+            names(&turn_diff(&db, sid, &snaps).unwrap()),
             [("b.txt", Status::Deleted)]
         );
-        let (_, after) = snaps.undo(&t1).unwrap();
+        let (_, after) = snaps.undo(sid, &t1).unwrap();
         db.append(
-            "s",
+            sid,
             &Record::Revert {
                 from_seq: from,
                 after,
             },
         )
         .unwrap();
-        assert_eq!(turn_diff(&db, "s", &snaps).unwrap().len(), 2);
+        assert_eq!(turn_diff(&db, sid, &snaps).unwrap().len(), 2);
         assert!(root.join("b.txt").exists(), "the undo put it back");
     }
 

@@ -80,6 +80,7 @@ fn status(c: char) -> &'static str {
 /// its records `entries` and snapshots `snaps`.
 pub fn answer(
     entries: &[Entry],
+    chain: &[String],
     scope: Scope,
     snaps: &Snapshots,
     root: &Path,
@@ -90,7 +91,7 @@ pub fn answer(
     };
     let mut files = Vec::new();
     let mut shown = Vec::new();
-    for c in snaps.changes(&from, &to)? {
+    for c in snaps.changes(chain, &from, &to)? {
         let withheld = super::diff::guarded(&root.join(&c.path));
         let mut f = json!({"path": c.path, "status": status(c.status)});
         if withheld {
@@ -103,7 +104,7 @@ pub fn answer(
     let (diff, truncated) = if shown.is_empty() {
         (String::new(), false)
     } else {
-        bounded_diff(snaps, &from, &to, &shown)?
+        bounded_diff(snaps, chain, &from, &to, &shown)?
     };
     Ok(json!({"scope": scope.name(), "files": files, "diff": diff, "truncated": truncated}))
 }
@@ -112,12 +113,13 @@ pub fn answer(
 /// line.
 fn bounded_diff(
     snaps: &Snapshots,
+    chain: &[String],
     from: &str,
     to: &str,
     paths: &[String],
 ) -> anyhow::Result<(String, bool)> {
     let mut out = String::new();
-    for f in snaps.files(from, to)? {
+    for f in snaps.files(chain, from, to)? {
         if !paths.contains(&f.change.path) {
             continue;
         }

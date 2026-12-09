@@ -773,7 +773,10 @@ async fn diff(ctx: Arc<Ctx>, id: &str, req: &Request) -> Reply {
                 json!({"scope": "turn", "files": [], "diff": "", "truncated": false}),
             ));
         };
-        Some(super::changes::answer(&entries, scope, &snaps, &root))
+        let chain = crate::snapshot::session_chain(&db, &sid, &entries);
+        Some(super::changes::answer(
+            &entries, &chain, scope, &snaps, &root,
+        ))
     })
     .await
     .flatten();

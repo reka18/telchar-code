@@ -3000,13 +3000,15 @@ impl Session {
         // rest of the turn's preparation runs.
         self.claude_prewarm();
         // A checkpoint for undo (D111): the turn's tools save a copy of
-        // each file before they first change it. Subagents save theirs in
-        // the parent's turn's checkpoint. One that can't start leaves the
-        // turn without undo, silently: nothing to say on every prompt.
+        // each file before they first change it. A subagent's edits aren't
+        // tracked, as Claude Code doesn't track them. One that can't start
+        // leaves the turn without undo, silently: nothing to say on every
+        // prompt.
         let mut snapshots = None;
-        if let Some(parent) = &self.parent {
-            crate::snapshot::share(&self.id, parent);
-        } else if self.store.is_some() && self.loaded.config.snapshots.unwrap_or(true) {
+        if self.parent.is_none()
+            && self.store.is_some()
+            && self.loaded.config.snapshots.unwrap_or(true)
+        {
             if let Some(snaps) = Snapshots::for_project(&self.root) {
                 if let Ok(tree) = snaps.begin(&self.id) {
                     self.record(&Record::Snapshot { tree })?;
@@ -6792,7 +6794,14 @@ pub fn undo(db: &Store, id: &str, snaps: &Snapshots) -> Result<Option<Restored>>
     let Some((from_seq, tree)) = store::undo_target(&entries) else {
         return Ok(None);
     };
-    let (restored, after) = snaps.undo(&tree)?;
+    // An imported session's records can't reach another session's copies.
+    let tree = if crate::snapshot::allowed(&tree, &crate::snapshot::lineage(db, id)) {
+        tree
+    } else {
+        String::new()
+    };
+    // The checkpoint for redo is written before the record that names it.
+    let (restored, after) = snaps.undo(id, &tree)?;
     db.append(id, &Record::Revert { from_seq, after })?;
     Ok(Some(restored))
 }
@@ -6803,7 +6812,7 @@ pub fn redo(db: &Store, id: &str, snaps: &Snapshots) -> Result<Option<Restored>>
     let Some((revert_seq, after)) = store::redo_target(&entries) else {
         return Ok(None);
     };
-    let restored = snaps.redo(&after)?;
+    let restored = snaps.redo(id, &after)?;
     db.append(id, &Record::Redo { revert_seq })?;
     Ok(Some(restored))
 }
@@ -6815,7 +6824,8 @@ pub fn turn_diff(db: &Store, id: &str, snaps: &Snapshots) -> Result<Option<Strin
     let Some((_, tree)) = store::undo_target(&entries) else {
         return Ok(None);
     };
-    Ok(Some(snaps.diff(&tree, crate::snapshot::NOW)?))
+    let chain = crate::snapshot::session_chain(db, id, &entries);
+    Ok(Some(snaps.diff(&chain, &tree, crate::snapshot::NOW)?))
 }
 
 /// Tells Claude Agent's registry the session stopped running (OpenCode's

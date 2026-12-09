@@ -31,11 +31,11 @@ is kept.
 
 Undo works as Claude Code's checkpoints do
 ([D111](decisions/d111.md)). Each prompt starts a checkpoint. Before
-Telchar's own `edit`, `write` or `patch` tool first changes a file in a
-turn, Telchar saves a copy of it (or notes that it didn't exist yet), and
-when the turn ends it saves those files again, for redo and diffs. The
-copies are kept under `file-history/<session>/` in the data folder, so undo
-and redo work after you resume a session. Undo runs no git and walks no
+Telchar's own `edit`, `write`, `patch`, image or video tool first changes a
+file in a turn, Telchar saves a private copy of it (or notes that it didn't
+exist yet). The copies are kept under `file-history/<session>/` in the data
+folder, so undo and redo work after you resume a session, and in a fork
+(undo in a fork never changes what its parent can undo). Undo runs no git and walks no
 folder: it works in any folder, a repository or not, whatever other
 checkouts the folder holds.
 
@@ -49,8 +49,15 @@ checkouts the folder holds.
   the turn goes back too. A change you made outside Telchar to a tracked
   file can be lost when the turn is undone.
 - **Symlinks and hard links are never copied or restored**: undo says
-  "Restored the code, but skipped N files".
-- A subagent's edits belong to the turn that started it.
+  "Restored the code, but skipped N files". Undo never writes through a
+  symlink, in a file's name or its folders.
+- **A file that can't be restored** (its folder is read-only, say) doesn't
+  stop the others: undo names each one, "Restored N files; couldn't
+  restore M: …".
+- **A subagent's edits aren't tracked**, as in Claude Code: undoing the
+  turn that started it leaves them.
+- An image or video saved by its tool is tracked like an edit; a video's
+  extra files (`-1`, `-2`, …) aren't.
 - **Claude Code with its own tools** ([D96](../DECISIONLOG.md#d96)) keeps
   its own checkpoints: Telchar tracks nothing there, so undo hides the
   turn but changes no files. Use Claude Code's own rewind for its edits.
@@ -60,9 +67,9 @@ checkouts the folder holds.
   began. `--from N` shows what the turn of prompt `N` changed (the numbers
   `telchar session messages` lists), and `--to M` extends it through the
   turn of a later prompt `M`: for each file the turns' tools changed, its
-  first copy against its state at the last turn's end, so your own edits
-  between those turns to such a file are in it too. A turn stopped before
-  its end is compared with the files as they are now. A number that is not
+  first copy against its state at the last turn's end. No end state is
+  copied: a file's state at a turn's end is the next turn's copy of it, or
+  the file as it is now, so your own edits since are in it too. A number that is not
   a prompt, a `--to` before `--from`, or a prompt an undo hid is refused.
 
 Each session keeps its 100 newest checkpoints; checkpoints unused for 30

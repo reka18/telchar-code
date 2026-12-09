@@ -174,8 +174,9 @@ pub fn unified(
     from: Option<i64>,
     to: Option<i64>,
 ) -> anyhow::Result<Option<String>> {
+    let chain = crate::snapshot::session_chain(db, id, &db.entries(id)?);
     trees(db, id, snaps, from, to, false)?
-        .map(|(a, b)| snaps.diff(&a, &b))
+        .map(|(a, b)| snaps.diff(&chain, &a, &b))
         .transpose()
 }
 

@@ -1343,7 +1343,7 @@ The session must be idle.
 
 | Status | |
 |---|---|
-| 200 | `{"done": true, "files": ["src/a.rs"]}`: the paths restored. `{"done": false, "files": []}`: nothing to undo or redo. |
+| 200 | `{"done": true, "files": ["src/a.rs"]}`: the paths restored. `{"done": false, "files": []}`: nothing to undo or redo. A `done` answer has a `note` too when not everything was restored (links skipped, files that couldn't be written, copies gone), as the terminal shows it; without one, all went as asked. |
 | 409 `busy` | A turn is running. |
 | 409 `no_snapshots` | The project keeps no file checkpoints (`"snapshots": false`). |
 | 409 `unsupported` | An editor (ACP) holds the session: its history is the editor's, so undo there. |
@@ -1363,8 +1363,9 @@ their checkpoints ([D111](decisions/d111.md)): `scope=turn` (the default)
 is the latest visible turn, from its start to its end; `scope=session` is
 every visible turn, from the first one's start to the last one's end.
 Undone turns don't count. Files only a shell command changed aren't in
-it, nor are changes made outside a turn (by you, at the machine) after the
-last one ended. It's read from the session store and the checkpoints, so
+it. No end state is copied: a file's state at a turn's end is the next
+turn's copy of it, or the file as it is now, so changes made since to a
+file a turn's tools changed are in it. It's read from the session store and the checkpoints, so
 it works for a closed session too.
 
 ```json

@@ -492,6 +492,8 @@ impl Job {
                 file.display()
             )));
         }
+        // A copy for undo (D111), as the edit tools save one.
+        crate::snapshot::track(&ctx.session_id, &file);
         write_no_follow(&file, &bytes).map_err(|e| failed(e.to_string()))?;
         Ok(format!(
             "Image request finished. Saved image: {} ({}).\nUse the read tool on this path to view the image.",

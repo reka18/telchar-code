@@ -207,9 +207,14 @@ async fn the_sessions_changes_come_from_its_snapshots() {
     write("a.txt", "three\n");
     let t2 = snaps.end("ses_d").unwrap();
     let rec = |r: Record| w.sessions().append("ses_d", &r).unwrap();
+    let said = || Record::Message {
+        message: telchar_ai::Message::user("go"),
+    };
     rec(Record::Snapshot { tree: t0.clone() });
+    rec(said());
     rec(Record::TurnEnd { tree: e0.clone() });
     rec(Record::Snapshot { tree: t1.clone() });
+    rec(said());
     rec(Record::TurnEnd { tree: t2.clone() });
     let (_p, c) = w.phone(&["ses_d"]).await;
     let r = get(&c, "/v1/sessions/ses_d/diff").await;

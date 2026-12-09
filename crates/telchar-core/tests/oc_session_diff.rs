@@ -46,8 +46,13 @@ fn summary_live(
     let Some((a, b)) = diff::trees(&h.store(), &h.s.id, snaps, from, to, live).unwrap() else {
         return vec![];
     };
+    let chain = telchar_core::snapshot::session_chain(
+        &h.store(),
+        &h.s.id,
+        &h.store().entries(&h.s.id).unwrap(),
+    );
     let mut v: Vec<(String, char)> = snaps
-        .changes(&a, &b)
+        .changes(&chain, &a, &b)
         .unwrap()
         .into_iter()
         .map(|c| (c.path, c.status))
@@ -168,14 +173,16 @@ async fn oc_diffs_the_turn_containing_a_prompt_and_ranges_across_later_turns() {
         RangeError::NotFound { seq: 999_999 }
     );
 
-    // Only a turn running now compares against the working copy, and
-    // only for the files its tools changed.
+    // No end state is copied (D111): the last turn's files compare as they
+    // are now, by hand edits included, and only the files its tools
+    // changed.
     std::fs::write(root.join("fourth.txt"), "fourth, then by hand\n").unwrap();
     std::fs::remove_file(root.join("manual.txt")).unwrap();
     let ended = diff::unified(&h.store(), &h.s.id, &snaps, Some(fourth), None)
         .unwrap()
         .unwrap();
-    assert!(!ended.contains("by hand"), "{ended}");
+    assert!(ended.contains("+fourth, then by hand"), "{ended}");
+    assert!(!ended.contains("manual.txt"), "{ended}");
     assert_eq!(
         summary_live(&snaps, &h, None, None, true),
         files(&[("fourth.txt", 'A')])
@@ -183,8 +190,13 @@ async fn oc_diffs_the_turn_containing_a_prompt_and_ranges_across_later_turns() {
     let (a, b) = diff::trees(&h.store(), &h.s.id, &snaps, None, None, true)
         .unwrap()
         .unwrap();
+    let chain = telchar_core::snapshot::session_chain(
+        &h.store(),
+        &h.s.id,
+        &h.store().entries(&h.s.id).unwrap(),
+    );
     assert!(snaps
-        .diff(&a, &b)
+        .diff(&chain, &a, &b)
         .unwrap()
         .contains("+fourth, then by hand"));
     std::fs::write(root.join("manual.txt"), "manual edited\n").unwrap();

@@ -15,6 +15,9 @@ use telchar_core::snapshot::{track, Change, Snapshots};
 struct Fixture {
     dir: tempfile::TempDir,
     sid: String,
+    /// The start points of its turns, oldest first, as its records would
+    /// name them.
+    turns: std::cell::RefCell<Vec<String>>,
 }
 
 impl Fixture {
@@ -28,7 +31,11 @@ impl Fixture {
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ),
+            turns: Default::default(),
         }
+    }
+    fn chain(&self) -> Vec<String> {
+        self.turns.borrow().clone()
     }
     fn path(&self, p: &str) -> PathBuf {
         self.dir.path().canonicalize().unwrap().join(p)
@@ -40,6 +47,7 @@ impl Fixture {
     /// end points.
     fn turn(&self, s: &Snapshots, files: &[(&Path, Option<&str>)]) -> (String, String) {
         let start = s.begin(&self.sid).unwrap();
+        self.turns.borrow_mut().push(start.clone());
         for (p, text) in files {
             track(&self.sid, p);
             match text {
@@ -87,10 +95,10 @@ fn oc_snapshot_captures_and_restores_only_the_selected_paths() {
     );
     write(&outside, "changed outside\n");
     assert_eq!(
-        paths(&s.changes(&before, &after).unwrap()),
+        paths(&s.changes(&f.chain(), &before, &after).unwrap()),
         ["added.txt", "tracked.txt"]
     );
-    s.undo(&before).unwrap();
+    s.undo(&f.sid, &before).unwrap();
     assert_eq!(read(&root.join("tracked.txt")), "one\n");
     assert!(!root.join("added.txt").exists());
     assert_eq!(read(&outside), "changed outside\n");
@@ -104,8 +112,11 @@ fn oc_snapshot_captures_a_root_whose_name_starts_with_two_dots() {
     write(&root.join("tracked.txt"), "one\n");
     let s = f.snapshots(&root);
     let (before, after) = f.turn(&s, &[(&root.join("tracked.txt"), Some("two\n"))]);
-    assert_eq!(paths(&s.changes(&before, &after).unwrap()), ["tracked.txt"]);
-    s.undo(&before).unwrap();
+    assert_eq!(
+        paths(&s.changes(&f.chain(), &before, &after).unwrap()),
+        ["tracked.txt"]
+    );
+    s.undo(&f.sid, &before).unwrap();
     assert_eq!(read(&root.join("tracked.txt")), "one\n");
 }
 
@@ -120,8 +131,11 @@ fn oc_snapshot_captures_and_restores_a_root_opened_through_a_symlink() {
     std::os::unix::fs::symlink(&project, &link).unwrap();
     let s = f.snapshots(&link.join("scope"));
     let (before, after) = f.turn(&s, &[(&link.join("scope/tracked.txt"), Some("two\n"))]);
-    assert_eq!(paths(&s.changes(&before, &after).unwrap()), ["tracked.txt"]);
-    s.undo(&before).unwrap();
+    assert_eq!(
+        paths(&s.changes(&f.chain(), &before, &after).unwrap()),
+        ["tracked.txt"]
+    );
+    s.undo(&f.sid, &before).unwrap();
     assert_eq!(read(&project.join("scope/tracked.txt")), "one\n");
 }
 
@@ -151,12 +165,12 @@ fn oc_snapshot_restores_files_from_several_trees_and_removes_absent_ones() {
             (&root.join("d.txt"), Some("d3\n")),
         ],
     );
-    s.undo(&second).unwrap();
+    s.undo(&f.sid, &second).unwrap();
     assert_eq!(read(&root.join("a.txt")), "a2\n");
     assert_eq!(read(&root.join("b[1].txt")), "b1\n");
     assert_eq!(read(&root.join("c.txt")), "c2\n");
     assert!(!root.join("d.txt").exists());
-    s.undo(&first).unwrap();
+    s.undo(&f.sid, &first).unwrap();
     assert_eq!(read(&root.join("a.txt")), "a1\n");
     assert!(!root.join("c.txt").exists());
 }
@@ -179,10 +193,13 @@ fn oc_snapshot_restores_and_diffs_a_selection_too_long_for_one_command_line() {
     let (first, second) = f.turn(&s, &files);
     let mut sorted = names.clone();
     sorted.sort();
-    assert_eq!(paths(&s.changes(&first, &second).unwrap()), sorted);
-    let diff = s.diff(&first, &second).unwrap();
+    assert_eq!(
+        paths(&s.changes(&f.chain(), &first, &second).unwrap()),
+        sorted
+    );
+    let diff = s.diff(&f.chain(), &first, &second).unwrap();
     assert_eq!(diff.matches("\n+two").count(), 300);
-    let (r, _) = s.undo(&first).unwrap();
+    let (r, _) = s.undo(&f.sid, &first).unwrap();
     assert_eq!(r.len(), 300);
     assert!(names.iter().all(|n| read(&root.join(n)) == "one\n"));
 }
@@ -208,7 +225,7 @@ fn oc_snapshot_restores_the_other_files_when_removing_one_fails() {
     );
     let locked = root.join("locked");
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let r = s.undo(&first);
+    let r = s.undo(&f.sid, &first);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (r, _) = r.unwrap();
     // Run as root, the removal succeeds; either way c.txt is restored.

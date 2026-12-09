@@ -50,14 +50,15 @@ pub enum Record {
     Snapshot {
         tree: String,
     },
-    /// The end of a turn's checkpoint: its tracked files as the turn left
-    /// them, for diffs.
+    /// The end of a turn's checkpoint, as a point diffs compare with: no
+    /// copy is saved; a file's state there is the next turn's copy, or the
+    /// file now.
     TurnEnd {
         tree: String,
     },
     /// Undo: everything from `from_seq` up to this record is hidden, and the
     /// files were restored. `after` is the redo point: the files as the
-    /// undo found them.
+    /// undo found them, in a checkpoint of the undoing session's own.
     Revert {
         from_seq: i64,
         after: String,
