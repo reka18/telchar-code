@@ -1,8 +1,9 @@
 # Auto mode for interactive sessions, as Claude Code's (D113)
 
-Status: **proposed; the maintainer's answers of 2026-12-09 are in
-[Answered](#answered-by-the-maintainer-2026-12-09), five questions
-still open.** Nothing here is built. Decision:
+Status: **decided, awaiting approval (merge).** The maintainer's
+answers of 2026-12-09 are in
+[Answered](#answered-by-the-maintainer-2026-12-09); no questions
+remain. Nothing here is built. Decision:
 [D113](../decisions/d113.md). Goes with [D112](../decisions/d112.md)
 (inline asks), whose option "Yes, and switch to auto mode" it adds.
 
@@ -11,8 +12,8 @@ still open.** Nothing here is built. Decision:
 The maintainer, 2026-12-09: "We also do need an auto mode that follows
 the claude-code pattern." The standing rule is "do what Claude does", so
 this follows Claude Code's documented auto mode wherever it is
-documented, and lists every call it had to make under
-[Questions](#questions).
+documented; each call it had to make was put to the maintainer and is
+recorded under [Answered](#answered-by-the-maintainer-2026-12-09).
 
 Telchar has nothing like it in an interactive session. Headless agents
 have `"asks": "auto"` and `telchar --headless --auto`, which approve
@@ -148,8 +149,7 @@ Code's `default`, `plan` and `auto` under Telchar's names:
   [D112](../decisions/d112.md): "Yes, allow all edits during this
   session" on an edit ask, and "Yes, and accept edits" on plan approval.
   Its label is `⏵⏵ accept edits on`; Shift+Tab from it goes to Plan, as
-  Claude Code's cycle runs acceptEdits → plan
-  ([Q5](#q5-accept-edits-outside-the-cycle)).
+  Claude Code's cycle runs acceptEdits → plan (decided 2026-12-09).
 - **`dontAsk` and `bypassPermissions`** aren't added: Telchar's `--auto`
   already is the second, for non-interactive runs.
 - **The status line** shows the label and `(shift+tab to cycle)` beside
@@ -239,10 +239,11 @@ the shell scanner's.
 - the working directory, the repository's remotes and current branch;
 - the pending call: tool, input, the subagent asking if any.
 
-A request over the local bus from one of your own sessions counts as a
-user message. A tailbus request from another machine's agent is shown
-to the classifier labelled as an external request: it can't clear a
-soft block ([Q7](#q7-whose-words-count-as-intent)).
+Whose words count as intent (decided 2026-12-09): your own words in
+this session and a request over the local bus from one of your own
+sessions count as user messages. A tailbus request from another
+machine's agent is shown to the classifier labelled as an external
+request and never counts: it can't clear a block or state a boundary.
 
 **What it answers:** allow, or block with a rule's name and a short
 reason, as JSON. Precedence as Claude Code's: `hard_deny` blocks first;
@@ -335,9 +336,9 @@ In the global `telchar.json` only:
   as Claude Code checks the delegated task.
 - **Each action** of a subagent goes through the same order, with the
   subagent's own deny rules and the parent's mode.
-- **After it finishes,** Claude Code reviews the report; Telchar
-  proposes the same in a later stage, the report delivered with a
-  warning when flagged ([Q8](#q8-reviewing-a-subagents-report)).
+- **After it finishes,** the classifier reviews its report before the
+  parent reads it, as Claude Code does, and a flagged report is
+  delivered with a warning (decided 2026-12-09, stage 3).
 
 ### Claude Code's own tools
 
@@ -400,7 +401,7 @@ Decided 2026-12-09:
   field on the selection change; it applies at once when idle and at the
   end of the running turn otherwise. Entering auto from a phone is
   allowed, as a phone already controls the session
-  ([D62](../../DECISIONLOG.md#d62)) ([Q6](#q6-the-phone)).
+  ([D62](../../DECISIONLOG.md#d62)) (decided 2026-12-09).
 - **Blocks** reach the phone as a `notice` event with the same text and
   a new `auto_blocked` kind (tool, rule, reason), so the app can show
   them apart.
@@ -479,7 +480,8 @@ ask a person.
    defaults, config, fallback, notices, D112's option 3, `telchar
    auto-mode`.
 3. Subagent spawn checks, headless `"auto-mode"`, the phone's mode
-   change and block notices; later, the subagent report review.
+   change and block notices, and the classifier's review of a
+   subagent's report.
 
 ## Answered by the maintainer (2026-12-09)
 
@@ -501,48 +503,17 @@ ask a person.
 - **Headless:** `"asks": "auto"` and `--auto` stay as they are;
   `"asks": "auto-mode"` and `--permission-mode auto` add the classifier
   (was Q4, option A).
-
-## Questions
-
-Still open. Each lists the recommended option first.
-
-### Q5. Accept edits outside the cycle
-
-It's out of the cycle (decided). Whether to keep it at all:
-
-- **A (recommended):** keep it as a mode outside the cycle, reached by
+- **Accept edits is kept, outside the cycle,** reached by
   `--permission-mode acceptEdits`, `"permissionMode"`, and D112's two
-  explicit answers ("allow all edits during this session", plan
-  approval's "Yes, and accept edits"). Cheap: Claude Code's own mode on
-  its route, one gate check on Telchar's.
-- B: config only: the flag and `"permissionMode"`, and D112's edit-ask
-  option and plan option 2 are dropped.
-- C: drop it entirely, with those two D112 options.
-
-### Q6. The phone
-
-- **A (recommended):** a phone with control may change the mode, auto
-  included; blocks show as `auto_blocked` notices.
-- B: a phone may leave auto but not enter it.
-
-### Q7. Whose words count as intent
-
-- **A (recommended):** your own sessions' bus requests count as user
-  messages; a tailbus request is labelled external and can't clear a
-  soft block.
-- B: only what's typed in this session counts.
-
-### Q8. Reviewing a subagent's report
-
-- **A (recommended):** later, in stage 3, as Claude Code does.
-- B: not at all.
-
-### Q9. Stating `autoMode` per repository
-
-- **A (recommended):** ignored in per-repo files, as Claude Code
-  ignores a project's.
-- B: a per-repo file may add `soft_deny` and `hard_deny` entries only
-  (tightening), as D110 lets a per-repo file tighten.
+  explicit answers (was Q5, option A).
+- **The phone may change the mode, entering auto included,** and gets
+  `auto_blocked` notices (was Q6, option A).
+- **Whose words count:** your own words and your own local bus
+  sessions' requests count; tailbus requests are labelled external and
+  never count (was Q7, option A).
+- **The subagent report review:** yes, in stage 3 (was Q8, option A).
+- **Per-repo `autoMode` is ignored,** as in Claude Code (was Q9,
+  option A).
 
 ## Sources
 

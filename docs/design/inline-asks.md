@@ -1,8 +1,9 @@
 # Permission asks inline, as Claude Code draws them (D112)
 
-Status: **proposed; the maintainer's answers of 2026-12-09 are in
-[Answered](#answered-by-the-maintainer-2026-12-09), four questions
-still open.** Nothing here is built. Decision:
+Status: **decided, awaiting approval (merge).** The maintainer's
+answers of 2026-12-09 are in
+[Answered](#answered-by-the-maintainer-2026-12-09); no questions
+remain. Nothing here is built. Decision:
 [D112](../decisions/d112.md). Goes with [D113](../decisions/d113.md)
 (auto mode), which adds one option to these asks.
 
@@ -18,8 +19,8 @@ transcript can't be scrolled while it's open.
 The maintainer, 2026-12-09: "I don't want these popups. I want the
 options to appear in-line." The standing rule is "do what Claude does",
 so this design follows Claude Code's documented prompt wherever it is
-documented, and lists each call it had to make under
-[Questions](#questions).
+documented; each call it had to make was put to the maintainer and is
+recorded under [Answered](#answered-by-the-maintainer-2026-12-09).
 
 ## What Claude Code does (code.claude.com, read 2026-12-09)
 
@@ -156,9 +157,7 @@ A Telchar shell command in your own turn:
     there are more than four, option 2 isn't offered, and a dim row says
     why.
     A suggestion that is only a folder (`addDirectories`, no
-    `addRules`) is still offered
-    ([Q9](#q9-a-folder-only-suggestion-from-claude-code), default,
-    pending maintainer).
+    `addRules`) is still offered (decided 2026-12-09).
   - **A relayed ask Claude Code suggests nothing for** (no shown
     `permission_suggestions`, as for most MCP tools): **no option 2 at
     all**, only a one-time Yes and No, as Claude Code's own dialog
@@ -229,8 +228,7 @@ comment; Tab or Esc closes the field and keeps the ask. Then:
   the model after the tool's result, as a line of the result
   (`The user approved this and said: …`). On the Claude Code route the
   allow answer can't carry text; Telchar sends the comment as a user
-  message queued for after the call
-  ([Q5](#q5-a-yes-comment-on-the-claude-code-route)).
+  message queued for after the call (decided 2026-12-09).
 
 **What changes for the old keys.** `y`, `a` and `n` (and `s` in another
 session's turn) stop being default bindings, as Claude Code dropped `y`
@@ -456,42 +454,18 @@ D113's first stage.
 - **On Claude Code's route, a relayed ask Claude Code suggests no rule
   for offers only a one-time Yes,** and D108's fallback rule goes (see
   [the layout](#the-layout)).
-
-## Questions
-
-Not answered yet. Each recommendation is the **default, pending
-maintainer**: it's what gets built unless the maintainer decides
-otherwise.
-
-### Q5. A Yes comment on the Claude Code route
-
-- **A (default, pending maintainer):** sent as a user message queued
-  for after the call, since Claude Code's allow answer carries no text.
-- B: Yes comments only for Telchar's own asks; on the Claude Code route
-  Tab on Yes isn't offered.
-
-### Q7. The old letter keys
-
-- **A (default, pending maintainer):** `y`, `a`, `n`, `s` unbound by
-  default, the ids kept for rebinding, and a one-time tip the first
-  time an ask shows after upgrading (`y/a/n are gone: Enter, numbers,
-  Esc`).
-- B: keep `y`, `a`, `n` bound alongside the numbers.
-
-### Q8. The typing hold's pause
-
-- **A (default, pending maintainer):** one second without a key.
-- B: until the input box is empty or sent.
-
-### Q9. A folder-only suggestion from Claude Code
-
-When Claude Code's only shown suggestion for a relayed ask is
-`addDirectories` (a folder it may work in), with no `addRules`:
-
-- **A (default, pending maintainer):** still offered as option 2
-  (`add folder /x`), since it is Claude Code's own suggestion, as
-  `always_updates` treats it today.
-- B: treated like no suggestion: only a one-time Yes and No.
+- **A Yes comment on the Claude Code route is sent as a user message
+  queued for after the call,** since Claude Code's allow answer carries
+  no text (was Q5, option A).
+- **`y`, `a`, `n` and `s` are unbound by default,** their keymap ids
+  kept for rebinding, with a one-time tip the first time an ask shows
+  after upgrading (`y/a/n are gone: Enter, numbers, Esc`) (was Q7,
+  option A).
+- **The typing hold lasts until a one-second pause** without a key
+  (was Q8, option A).
+- **A folder-only suggestion from Claude Code** (`addDirectories`, no
+  `addRules`) **is still offered as option 2** (`add folder /x`), as
+  `always_updates` treats it today (was Q9, option A).
 
 ## Sources
 
