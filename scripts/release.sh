@@ -358,8 +358,11 @@ case " $targets " in
             printf '  note: minisign is not installed; install.sh checks SHA256SUMS only\n' >&2
             cp install.sh "${check_dir}/install.sh"
         fi
+        # Telchar installed on this Mac is no reason to stop: this copy
+        # goes to a folder of its own and is removed after.
         TELCHAR_VERSION="$version" TELCHAR_BASE_URL="file://${check_dir}/release" \
-            TELCHAR_INSTALL_DIR="$bin_dir" TELCHAR_NO_PROMPT=1 sh "${check_dir}/install.sh"
+            TELCHAR_INSTALL_DIR="$bin_dir" TELCHAR_NO_PROMPT=1 TELCHAR_INSTALL_ANYWAY=1 \
+            sh "${check_dir}/install.sh"
         installed=$("${bin_dir}/telchar" --version)
         rm -rf "$check_dir"
         # <<< install check

@@ -118,6 +118,63 @@ pub fn retry_busy_for<T>(
     }
 }
 
+/// The system tools `install.sh` runs, linked into `dir` (made if needed),
+/// with failing `brew` and `dpkg` stand-ins: a `PATH` of only this folder
+/// (and the test's own stand-ins ahead of it) never reaches the machine's
+/// own Homebrew, apt or any `telchar` installed in its system folders.
+/// Returns `dir`.
+#[cfg(unix)]
+pub fn install_sh_tools(dir: &Path) -> std::path::PathBuf {
+    const TOOLS: &[&str] = &[
+        "awk",
+        "basename",
+        "cat",
+        "chmod",
+        "cp",
+        "curl",
+        "cut",
+        "dirname",
+        "env",
+        "grep",
+        "gzip",
+        "head",
+        "ls",
+        "mkdir",
+        "mktemp",
+        "mv",
+        "openssl",
+        "readlink",
+        "rm",
+        "sed",
+        "sh",
+        "sha256sum",
+        "shasum",
+        "sleep",
+        "sysctl",
+        "tail",
+        "tar",
+        "tr",
+        "uname",
+    ];
+    std::fs::create_dir_all(dir).unwrap();
+    for t in TOOLS {
+        let found = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            .iter()
+            .map(|d| Path::new(d).join(t))
+            .find(|p| p.is_file());
+        if let Some(p) = found {
+            let link = dir.join(t);
+            if !link.exists() {
+                std::os::unix::fs::symlink(p, link).unwrap();
+            }
+        }
+    }
+    for t in ["brew", "dpkg"] {
+        write_executable(dir.join(t), "#!/bin/sh\nexit 1\n");
+    }
+    dir.to_path_buf()
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {

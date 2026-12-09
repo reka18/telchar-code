@@ -37,6 +37,64 @@ class Telchar < Formula
     (libexec/"telchar").install "libexec/telchar/tmux"
   end
 
+  # Another `telchar` outside Homebrew (on your PATH, or where install.sh
+  # and cargo put it) would run instead of this one, or beside it: say
+  # where, and the command that removes it, as install.sh and Telchar's own
+  # notice do.
+  def post_install
+    # Only a warning: whatever goes wrong here never fails the install.
+    begin
+      paths = defined?(ORIGINAL_PATHS) ? ORIGINAL_PATHS.map(&:to_s) : ENV.fetch("PATH", "").split(File::PATH_SEPARATOR)
+      home = begin
+        Dir.home
+      rescue StandardError
+        nil
+      end
+      dirs = paths
+      dirs += ["#{home}/.local/bin", "#{home}/.cargo/bin"] if home
+      dirs += ["/usr/local/bin", "/usr/bin"]
+      # The files dpkg lists for the telchar package, links resolved (so
+      # usrmerge's /bin and /usr/bin match).
+      apt = Dir.glob(["/var/lib/dpkg/info/telchar.list", "/var/lib/dpkg/info/telchar:*.list"]).flat_map do |list|
+        File.read(list).scrub.lines.map do |l|
+          File.realpath(l.chomp)
+        rescue StandardError
+          l.chomp
+        end
+      end
+      seen = []
+      dirs.map { |d| d.dup.force_encoding("UTF-8").scrub }.uniq.each do |dir|
+        next if dir.empty?
+
+        path = File.join(dir, "telchar")
+        next if !File.file?(path) || !File.executable?(path)
+
+        real = begin
+          File.realpath(path)
+        rescue StandardError
+          path
+        end
+        next if seen.include?(real) || real.include?("/Cellar/telchar/")
+
+        seen << real
+        remove = if home && File.dirname(path) == "#{home}/.cargo/bin"
+          "cargo uninstall telchar"
+        elsif apt.include?(real) || apt.include?(path)
+          "sudo apt remove telchar"
+        else
+          "rm #{path.shellescape}"
+        end
+        opoo <<~EOS
+          Telchar is also installed at #{path}, outside Homebrew.
+          Keep one: to remove that copy, run: #{remove}
+          Or keep it and remove this one: brew uninstall reka18/tap/telchar
+        EOS
+      end
+    rescue StandardError => e
+      opoo "Couldn't look for other Telchar installs: #{e.message}"
+    end
+  end
+
   # The banner every installer shows (packaging/banner.txt, without the
   # Enter prompt: Homebrew shows caveats after it has finished), then how
   # to give GNU screen and tmux full color (packaging/color-tip.txt, D83).
