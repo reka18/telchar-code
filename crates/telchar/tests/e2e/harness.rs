@@ -110,21 +110,15 @@ impl Env {
         for d in [&e.home, &e.project, &e.config_dir, &e.data] {
             std::fs::create_dir_all(d).unwrap();
         }
-        // The mouse's first-start note is taken as shown, so it covers no
-        // other test's screen (the mouse tests remove this to see it).
+        // Telchar's own data folder exists, as after a first run (the
+        // rename tests remove it to stand for a fresh one).
         std::fs::create_dir_all(e.data.join("telchar")).unwrap();
-        std::fs::write(e.ui_state(), r#"{"mouse_note_shown":true}"#).unwrap();
         if have("git", "--version") {
             e.git(&["init", "-q", "-b", "main"]);
             e.write("README.md", "# demo\n");
             e.commit("initial");
         }
         e
-    }
-
-    /// The UI's remembered state (`tui-state.json`).
-    pub fn ui_state(&self) -> PathBuf {
-        self.data.join("telchar/tui-state.json")
     }
 
     /// Environment variables every process in this world gets.
