@@ -27,14 +27,17 @@ files from a mirror. You can [read the script](../install.sh) first.
 **Already installed?** Before it installs, the script looks for another
 `telchar`: on your `PATH`, in Homebrew's folders, `/usr/local/bin`,
 `/usr/bin`, `~/.cargo/bin` and `~/.local/bin`. A copy in the install
-folder is simply upgraded. For a copy anywhere else, it says who installed
-it (Homebrew, apt, `cargo install`, an earlier run of the script, or
-unknown) and the command that upgrades that copy instead (`brew upgrade
-telchar`, `sudo apt update && sudo apt install --only-upgrade telchar`,
-the `cargo install` below, or the script again with that copy's folder as
-`TELCHAR_INSTALL_DIR`), or removes it first. Then it asks `Install another
-copy anyway? [y/N]`; Enter means no. With no terminal to ask at (a CI job,
-a provisioning script), it stops unless `TELCHAR_INSTALL_ANYWAY=1` is set.
+folder is simply upgraded, without a question; other copies are then only
+noted. For a copy anywhere else, it says who installed it (Homebrew, apt,
+`cargo install`, an earlier run of the script, another system package
+manager, or unknown) and the command that upgrades that copy instead
+(`brew upgrade reka18/tap/telchar`, `sudo apt update && sudo apt install
+--only-upgrade telchar`, the `cargo install` below, or the script again with
+that copy's folder as `TELCHAR_INSTALL_DIR`, run with `sudo` for a folder
+you can't write to), or removes it first; a system package is left to its
+package manager. Then it asks `Install another copy anyway? [y/N]`; Enter
+means no. With no terminal to ask at (a CI job, a provisioning script), it
+stops unless `TELCHAR_INSTALL_ANYWAY=1` is set.
 
 **Homebrew**
 
@@ -94,7 +97,7 @@ version or build, Telchar says so once as a session opens (and
 and how to upgrade or remove it, such as:
 
 ```text
-… and PATH also has /opt/homebrew/Cellar/telchar/1.0.0/bin/telchar (1.0.0 (…); Homebrew: `brew upgrade telchar`, or `brew uninstall telchar`). …
+… and PATH also has /opt/homebrew/Cellar/telchar/1.0.0/bin/telchar (1.0.0 (…); Homebrew: `brew upgrade reka18/tap/telchar`, or `brew uninstall reka18/tap/telchar`). …
 ```
 
 **From CodeSmith.** Telchar is CodeSmith renamed, from 1.0.0 <!-- OLD-NAME (D104) -->

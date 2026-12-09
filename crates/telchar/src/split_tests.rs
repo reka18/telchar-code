@@ -281,6 +281,24 @@ fn each_installer_is_told_by_where_the_copy_is() {
     // cargo: in a cargo folder.
     let cargo = fake(&root.join("home/.cargo/bin"), "0.8.0");
     assert_eq!(installer_of(&cargo, &places), Installer::Cargo);
+    // Another system package manager's folder, not dpkg's: that package
+    // manager, never rm.
+    for p in [
+        "/usr/bin/telchar",
+        "/nix/store/abc-telchar/bin/telchar",
+        "/opt/local/bin/telchar",
+    ] {
+        let p = Path::new(p);
+        assert_eq!(
+            installer_of(p, &places),
+            Installer::System,
+            "{}",
+            p.display()
+        );
+        let how = Installer::System.how(p);
+        assert_eq!(how, "upgrade or remove it with that package manager");
+        assert!(!how.contains("rm "));
+    }
     // Anything else: install.sh or by hand.
     let local = fake(&root.join("home/.local/bin"), "1.0.0");
     assert_eq!(installer_of(&local, &places), Installer::Other);
@@ -296,8 +314,8 @@ fn each_installer_names_its_upgrade_and_remove_commands() {
     let cases = [
         (
             Installer::Homebrew,
-            "brew upgrade telchar",
-            "brew uninstall telchar",
+            "brew upgrade reka18/tap/telchar",
+            "brew uninstall reka18/tap/telchar",
         ),
         (
             Installer::Apt,
@@ -347,7 +365,7 @@ fn the_notice_says_how_to_upgrade_or_remove_each_other_copy() {
     let n = notice(&me, std::slice::from_ref(&brew), Some(&brew.path), &none()).unwrap();
     assert_eq!(
         n,
-        "Telchar is installed twice: this is /Users/u/.local/bin/telchar (1.0.0 (aaa)), and PATH also has /opt/homebrew/Cellar/telchar/1.0.0/bin/telchar (1.0.0 (bbb); Homebrew: `brew upgrade telchar`, or `brew uninstall telchar`). `telchar` runs /opt/homebrew/Cellar/telchar/1.0.0/bin/telchar; remove the one you don't use."
+        "Telchar is installed twice: this is /Users/u/.local/bin/telchar (1.0.0 (aaa)), and PATH also has /opt/homebrew/Cellar/telchar/1.0.0/bin/telchar (1.0.0 (bbb); Homebrew: `brew upgrade reka18/tap/telchar`, or `brew uninstall reka18/tap/telchar`). `telchar` runs /opt/homebrew/Cellar/telchar/1.0.0/bin/telchar; remove the one you don't use."
     );
     assert_eq!(n.lines().count(), 1);
     // Seen from the Homebrew copy, the other is install.sh's or by hand.

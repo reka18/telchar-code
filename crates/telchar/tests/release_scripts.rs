@@ -1583,7 +1583,11 @@ fn release_sh_install_check_verifies_a_throwaway_signature() {
             sum = "0".repeat(64);
         }
         fs::write(dist.join("SHA256SUMS"), format!("{sum}  {tarball}\n")).unwrap();
-        let bin_dir = Path::new(minisign).parent().unwrap();
+        // The real minisign, linked among only the tools the check and
+        // install.sh need: never the machine's Homebrew, apt or Telchar
+        // (which sit beside minisign in Homebrew's bin).
+        let bin_dir = telchar_test_support::install_sh_tools(&dir.path().join("tools"));
+        std::os::unix::fs::symlink(minisign, bin_dir.join("minisign")).unwrap();
         let out = Command::new("/bin/sh")
             .arg("-c")
             .arg(format!(
@@ -1594,7 +1598,9 @@ fn release_sh_install_check_verifies_a_throwaway_signature() {
             .current_dir(&repo)
             .env("dist", &dist)
             .env("version", "2.0.0")
-            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .env("PATH", &bin_dir)
+            .env("HOME", dir.path())
+            .env("TELCHAR_INSTALL_PLACES", "")
             .env("TMPDIR", dir.path())
             .output()
             .unwrap();
@@ -2977,11 +2983,13 @@ fn install_sh_puts_the_releases_tmux_beside_the_binary() {
         let sum = sha256(&rel.join(format!("{name}.tar.gz")));
         fs::write(rel.join("SHA256SUMS"), format!("{sum}  {name}.tar.gz\n")).unwrap();
         let bin = dir.path().join("home/.local/bin");
-        // No minisign on PATH: install.sh checks SHA256SUMS only.
+        // No minisign on PATH: install.sh checks SHA256SUMS only. Only the
+        // tools it needs, never the machine's Homebrew, apt or Telchar.
+        let tools = telchar_test_support::install_sh_tools(&dir.path().join("tools"));
         let out = Command::new("/bin/sh")
             .arg(repo_root().join("install.sh"))
             .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("PATH", &tools)
             .env("HOME", dir.path().join("home"))
             .env("TELCHAR_VERSION", "2.0.0")
             .env("TELCHAR_BASE_URL", format!("file://{}", rel.display()))
@@ -3038,9 +3046,11 @@ mod install_twice {
     }
 
     /// A temp world: a release of 2.0.0 to install from (`file://`), a
-    /// home, an install dir, and a folder of stand-in tools put first on
-    /// PATH. Nothing outside it is looked in: `TELCHAR_INSTALL_PLACES`
-    /// names only its own folders and PATH only the system's tools.
+    /// home, an install dir, a folder of the test's stand-ins put first on
+    /// PATH, and last a folder of links to only the system tools install.sh
+    /// needs, with failing `brew` and `dpkg`. Nothing outside the world is
+    /// looked in: no system folder is on PATH, `TELCHAR_INSTALL_PLACES`
+    /// names only the world's own `places`, and HOME is the world's.
     struct World {
         dir: tempfile::TempDir,
     }
@@ -3074,6 +3084,7 @@ mod install_twice {
             fs::write(rel.join("SHA256SUMS"), format!("{sum}  {name}.tar.gz\n")).unwrap();
             fs::create_dir_all(w.stubs()).unwrap();
             fs::create_dir_all(w.root().join("home")).unwrap();
+            telchar_test_support::install_sh_tools(&w.root().join("tools"));
             Some(w)
         }
 
@@ -3109,14 +3120,14 @@ mod install_twice {
         }
 
         /// install.sh with `path` folders (under the world) on PATH, after
-        /// the stand-ins and before the system's tools.
+        /// the stand-ins and before the linked system tools.
         fn command(&self, path: &[&str], env: &[(&str, &str)]) -> Command {
             let mut dirs = vec![self.stubs().display().to_string()];
             dirs.extend(
                 path.iter()
                     .map(|d| self.root().join(d).display().to_string()),
             );
-            dirs.push("/usr/bin:/bin:/usr/sbin:/sbin".into());
+            dirs.push(self.root().join("tools").display().to_string());
             let mut c = Command::new("/bin/sh");
             c.arg(repo_root().join("install.sh"))
                 .env_clear()
@@ -3200,11 +3211,11 @@ mod install_twice {
             "{err}"
         );
         assert!(
-            err.contains("To upgrade that copy instead: brew upgrade telchar"),
+            err.contains("To upgrade that copy instead: brew upgrade reka18/tap/telchar"),
             "{err}"
         );
         assert!(
-            err.contains("To remove it first:           brew uninstall telchar"),
+            err.contains("To remove it first:           brew uninstall reka18/tap/telchar"),
             "{err}"
         );
     }
@@ -3318,6 +3329,56 @@ mod install_twice {
         assert!(!err.contains("already installed at"), "{err}");
     }
 
+    /// An upgrade of the copy in the install dir goes on even with another
+    /// copy elsewhere and no terminal: the other is only noted, with how
+    /// to upgrade or remove it.
+    #[test]
+    fn an_upgrade_in_place_notes_other_copies_and_goes_on() {
+        let Some(w) = World::new() else { return };
+        w.copy("home/.local/bin/telchar", "1.0.0");
+        let hand = w.copy("hand/telchar", "0.9.0");
+        let (ok, err) = w.run(&["hand"], &[]);
+        assert!(ok, "{err}");
+        assert_eq!(
+            fs::read_to_string(w.bin().join("telchar")).unwrap(),
+            "#!/bin/sh\necho 'telchar 2.0.0'\n"
+        );
+        assert!(err.contains("upgrading the Telchar already in"), "{err}");
+        assert!(err.contains("installed elsewhere too"), "{err}");
+        assert!(
+            err.contains(&format!("already installed at {}", hand.display())),
+            "{err}"
+        );
+        assert!(!err.contains("nothing installed"), "{err}");
+        assert!(!err.contains("Install another copy"), "{err}");
+    }
+
+    /// A copy in a folder you can't write to: installing into it, or
+    /// removing it, takes sudo.
+    #[test]
+    fn a_copy_in_a_folder_you_cant_write_is_named_with_sudo() {
+        let Some(w) = World::new() else { return };
+        let locked = w.copy("locked/telchar", "0.9.0");
+        let dir = locked.parent().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // As root every folder is writable: nothing to check.
+        let writable = fs::write(dir.join("probe"), "").is_ok();
+        let (ok, err) = w.run(&["locked"], &[]);
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        stopped(&w, ok, &err);
+        if !writable {
+            assert!(
+                err.contains(&format!("| sudo TELCHAR_INSTALL_DIR={} sh", dir.display())),
+                "{err}"
+            );
+            assert!(
+                err.contains(&format!("sudo rm {}", locked.display())),
+                "{err}"
+            );
+        }
+    }
+
     /// At a terminal (`script(1)` gives it one), it asks, and only a yes
     /// installs; the default, Enter, is no.
     #[test]
@@ -3356,20 +3417,48 @@ mod install_twice {
             let mut child = s
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
+            // Its output, read as it comes, so the answer is typed once the
+            // question is up.
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let reader = {
+                use std::io::Read;
+                let seen = seen.clone();
+                let mut out = child.stdout.take().unwrap();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = out.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        seen.lock().unwrap().extend_from_slice(&buf[..n]);
+                    }
+                })
+            };
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !String::from_utf8_lossy(&seen.lock().unwrap()).contains("[y/N]") {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "never asked: {}",
+                    String::from_utf8_lossy(&seen.lock().unwrap())
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            // Kept open until the script ends: macOS script(1) types an
+            // end of file into the terminal when its input closes, which
+            // can reach the question before the answer does.
+            let mut stdin = child.stdin.take().unwrap();
             {
                 use std::io::Write;
-                let mut stdin = child.stdin.take().unwrap();
-                // Typed once the question is up (a pty keeps what's typed
-                // early too, but not every script(1) waits for it).
-                std::thread::sleep(std::time::Duration::from_millis(500));
                 stdin.write_all(answer.as_bytes()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                stdin.flush().unwrap();
             }
-            let out = child.wait_with_output().unwrap();
-            let shown = String::from_utf8_lossy(&out.stdout);
+            child.wait().unwrap();
+            drop(stdin);
+            reader.join().unwrap();
+            let shown = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
             assert!(
                 shown.contains("Install another copy anyway, to"),
                 "{answer:?}: {shown}"

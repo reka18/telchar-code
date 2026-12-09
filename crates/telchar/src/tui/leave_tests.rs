@@ -119,16 +119,28 @@ fn the_questions_say_every_count_and_only_then() {
 
 #[test]
 fn only_a_copy_that_can_upgrade_itself_leaves_for_it() {
-    assert_eq!(plan(&Detected::Method(Method::Binary)), Ok(Method::Binary));
-    assert_eq!(plan(&Detected::Method(Method::Brew)), Ok(Method::Brew));
-    assert_eq!(plan(&Detected::Method(Method::Cargo)), Ok(Method::Cargo));
-    assert!(plan(&Detected::Source)
+    assert_eq!(
+        plan(&Detected::Method(Method::Binary), false),
+        Ok(Method::Binary)
+    );
+    assert_eq!(
+        plan(&Detected::Method(Method::Brew), false),
+        Ok(Method::Brew)
+    );
+    assert_eq!(
+        plan(&Detected::Method(Method::Cargo), false),
+        Ok(Method::Cargo)
+    );
+    assert!(plan(&Detected::Source, false)
         .unwrap_err()
         .contains("source checkout"));
-    assert!(plan(&Detected::System)
+    assert!(plan(&Detected::System, false)
         .unwrap_err()
         .contains("package manager"));
-    assert!(plan(&Detected::Unknown).is_err());
+    assert!(plan(&Detected::Unknown, false).is_err());
+    // The apt package: apt's own command, the same as `telchar upgrade`.
+    let why = plan(&Detected::System, true).unwrap_err();
+    assert!(why.contains(crate::upgrade::APT), "{why}");
 }
 
 #[test]

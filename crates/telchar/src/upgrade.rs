@@ -375,7 +375,15 @@ fn managed(method: Method) -> Option<String> {
 
 const SOURCE: &str = "This build runs from a source checkout. Rebuild it, or install a release to use telchar upgrade.";
 const SYSTEM_OWNED: &str = "This copy is in a folder a system package manager owns, so Telchar won't update itself. Update it with that package manager.";
-const APT: &str = "sudo apt update && sudo apt install --only-upgrade telchar";
+pub(crate) const APT: &str = "sudo apt update && sudo apt install --only-upgrade telchar";
+
+/// Whether dpkg lists the running copy as the `telchar` package's.
+pub(crate) fn apt_installed_here() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok())
+        .is_some_and(|e| crate::split::dpkg_owns(&e, &crate::split::Places::here().dpkg_info))
+}
 
 /// Why a copy in a system folder isn't replaced, and how to upgrade it:
 /// apt's command when dpkg lists `exe` as the `telchar` package's (in

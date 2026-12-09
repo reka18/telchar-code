@@ -1246,13 +1246,16 @@ fn run_install_sh_with(
     std::fs::write(dir.path().join("install.sh"), script).unwrap();
     let tools = dir.path().join("tools");
     std::fs::create_dir(&tools).unwrap();
-    // Only the system's tools, so a real minisign on this machine is unseen.
-    let mut path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", tools.display());
+    // Only the tools install.sh needs, linked from the system's folders,
+    // with failing brew and dpkg: a real minisign, Homebrew, apt or
+    // installed Telchar on this machine is unseen.
+    let system = telchar_test_support::install_sh_tools(&dir.path().join("system-tools"));
+    let mut path = format!("{}:{}", tools.display(), system.display());
     if let Some(body) = minisign {
         let stub = tools.join("minisign");
         telchar_test_support::write_executable(&stub, format!("#!/bin/sh\n{body}\n"));
     } else {
-        path = "/usr/bin:/bin:/usr/sbin:/sbin".to_string();
+        path = system.display().to_string();
     }
     let output = std::process::Command::new("/bin/sh")
         .arg(dir.path().join("install.sh"))
@@ -1924,27 +1927,73 @@ fn a_copy_apt_installed_is_upgraded_with_apt() {
 }
 
 /// The Homebrew formula warns after installing when another `telchar`
-/// is on PATH outside Homebrew, with the commands that remove one.
+/// is on PATH outside Homebrew, with the commands that remove one, and
+/// nothing in that warning can fail the install: the whole body is inside
+/// a rescue. Where Ruby is installed, the formula is parsed.
 #[test]
 fn the_homebrew_formula_warns_of_another_copy() {
-    let formula = std::fs::read_to_string(concat!(
+    let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../packaging/homebrew/telchar.rb"
-    ))
-    .unwrap();
+    );
+    let formula = std::fs::read_to_string(path).unwrap();
     let at = formula
         .find("  def post_install\n")
         .expect("a post_install");
-    let body = &formula[at..formula[at..].find("\n  end\n").unwrap() + at];
+    let end = formula[at..].find("\n  end\n").unwrap() + at;
+    let body = &formula[at..end];
     for want in [
-        "ORIGINAL_PATHS",
+        "defined?(ORIGINAL_PATHS)",
+        "ENV.fetch(\"PATH\"",
+        "scrub",
         "/Cellar/telchar/",
         "opoo",
         "cargo uninstall telchar",
         "sudo apt remove telchar",
-        "brew uninstall telchar",
+        "telchar:*.list",
+        "File.realpath",
+        "brew uninstall reka18/tap/telchar",
         "shellescape",
     ] {
         assert!(body.contains(want), "{want}: {body}");
+    }
+    // The rescue wraps the whole body: `begin` is its first statement and
+    // `rescue StandardError` its last clause, at the body's own indent.
+    let lines: Vec<&str> = body
+        .lines()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let code: Vec<&&str> = lines
+        .iter()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect();
+    assert_eq!(code.first().map(|l| **l), Some("    begin"), "{body}");
+    assert_eq!(code.last().map(|l| **l), Some("    end"), "{body}");
+    let rescue = code
+        .iter()
+        .rposition(|l| l.starts_with("    rescue StandardError"))
+        .expect("a rescue at the body's indent");
+    assert!(
+        code[1..rescue].iter().all(|l| l.starts_with("      ")),
+        "everything else is inside begin: {body}"
+    );
+    let ruby = [
+        "/usr/bin/ruby",
+        "/opt/homebrew/bin/ruby",
+        "/usr/local/bin/ruby",
+    ]
+    .into_iter()
+    .find(|p| Path::new(p).exists());
+    if let Some(ruby) = ruby {
+        let out = std::process::Command::new(ruby)
+            .args(["-c", path])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

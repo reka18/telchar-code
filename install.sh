@@ -21,7 +21,8 @@
 # folders). When there's one outside the install dir, it says who installed
 # it and the command that upgrades it instead, or removes it first, and asks
 # before installing a second copy (with no terminal, it stops unless
-# TELCHAR_INSTALL_ANYWAY=1). One in the install dir is upgraded in place.
+# TELCHAR_INSTALL_ANYWAY=1). One in the install dir is upgraded in place,
+# without a question, and any others are only noted.
 #
 # This script only downloads the release tarball, its checksum file and the
 # checksum file's signature. It sends nothing else anywhere and installs
@@ -223,7 +224,7 @@ banner() {
     kind=$1
     prompt=0
     if [ -t 2 ] && [ -z "${CI:-}" ] && [ -z "${TELCHAR_NO_PROMPT:-}" ] \
-        && { : </dev/tty; } 2>/dev/null; then
+        && ( : </dev/tty ) 2>/dev/null; then
         prompt=1
     fi
     colour=0
@@ -377,6 +378,15 @@ installer_of() {
         echo cargo
         return 0
     fi
+    # A folder a system package manager owns (and dpkg didn't claim the
+    # copy above): that package manager's, as telchar upgrade sees it.
+    case $real in
+        /usr/bin/* | /usr/sbin/* | /bin/* | /sbin/* | /usr/lib/* | /usr/libexec/* \
+            | /usr/share/* | /nix/* | /gnu/store/* | /snap/* | /opt/local/* | /var/lib/flatpak/*)
+            echo system
+            return 0
+            ;;
+    esac
     if [ -f "$(dirname "$real")/../libexec/telchar/tmux" ]; then
         echo script
         return 0
@@ -440,12 +450,21 @@ find_copies() {
 # Say who installed the telchar at $1, and how to upgrade or remove it.
 describe_copy() {
     dir=$(dirname "$1")
-    rerun="curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | TELCHAR_INSTALL_DIR=$(quote "$dir") sh"
+    # A folder you can't write to (/usr/local/bin, say) takes sudo, to
+    # install into or to remove from.
+    sudo=''
+    [ -w "$dir" ] || sudo='sudo '
+    rerun="curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | ${sudo}TELCHAR_INSTALL_DIR=$(quote "$dir") sh"
     case $(installer_of "$1") in
+        system)
+            say "Telchar is already installed at ${1} (a system package: ${dir} belongs to a package manager)."
+            say "  Upgrade it with that package manager instead, or remove it with it first."
+            return 0
+            ;;
         homebrew)
             by='Homebrew'
-            up='brew upgrade telchar'
-            rm='brew uninstall telchar'
+            up='brew upgrade reka18/tap/telchar'
+            rm='brew uninstall reka18/tap/telchar'
             ;;
         apt)
             by='apt'
@@ -460,12 +479,12 @@ describe_copy() {
         script)
             by='an earlier run of this script'
             up=$rerun
-            rm="rm $(quote "$1")"
+            rm="${sudo}rm $(quote "$1")"
             ;;
         *)
             by='installed by hand or by something else'
             up=$rerun
-            rm="rm $(quote "$1")"
+            rm="${sudo}rm $(quote "$1")"
             ;;
     esac
     say "Telchar is already installed at ${1} (${by})."
@@ -479,7 +498,16 @@ describe_copy() {
 # install dir is upgraded in place.
 check_other_copies() {
     find_copies
-    [ -n "$same" ] && say "upgrading the Telchar already in ${INSTALL_DIR}"
+    if [ -n "$same" ]; then
+        # An upgrade of the copy here: other copies are only noted.
+        say "upgrading the Telchar already in ${INSTALL_DIR}"
+        [ -n "$copies" ] || return 0
+        say "note: this upgrades only that copy; Telchar is installed elsewhere too:"
+        printf '%s\n' "$copies" | while IFS= read -r f; do
+            [ -n "$f" ] && describe_copy "$f"
+        done
+        return 0
+    fi
     [ -n "$copies" ] || return 0
     printf '%s\n' "$copies" | while IFS= read -r f; do
         [ -n "$f" ] && describe_copy "$f"
@@ -488,7 +516,7 @@ check_other_copies() {
         say "TELCHAR_INSTALL_ANYWAY=1: installing another copy to ${INSTALL_DIR}"
         return 0
     fi
-    if [ -t 2 ] && { : </dev/tty; } 2>/dev/null; then
+    if [ -t 2 ] && ( : </dev/tty ) 2>/dev/null; then
         printf 'telchar-install: Install another copy anyway, to %s? [y/N] ' "$INSTALL_DIR" >&2
         answer=''
         IFS= read -r answer </dev/tty || answer=''

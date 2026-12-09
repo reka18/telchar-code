@@ -123,6 +123,10 @@ pub enum Installer {
     Apt,
     /// In a folder `cargo install` puts binaries in.
     Cargo,
+    /// In a folder another system package manager owns (`/usr/bin` not
+    /// listed by dpkg, the Nix or Guix store, MacPorts' `/opt/local`,
+    /// Snap, Flatpak): that package manager upgrades or removes it.
+    System,
     /// Anything else: install.sh, or copied by hand. It upgrades itself.
     Other,
 }
@@ -199,6 +203,10 @@ pub fn installer_of(path: &Path, places: &Places) -> Installer {
     if cargo {
         return Installer::Cargo;
     }
+    // The folders `telchar upgrade` won't touch either.
+    if crate::upgrade::detect(&real, &[]) == crate::upgrade::Detected::System {
+        return Installer::System;
+    }
     Installer::Other
 }
 
@@ -217,12 +225,23 @@ fn shell_word(p: &Path) -> String {
 }
 
 impl Installer {
+    /// How the notice says to upgrade or remove the copy at `path`, after
+    /// its label: both commands, or, for a system package, its package
+    /// manager.
+    pub fn how(&self, path: &Path) -> String {
+        match self {
+            Installer::System => "upgrade or remove it with that package manager".into(),
+            _ => format!("`{}`, or `{}`", self.upgrade(path), self.remove(path)),
+        }
+    }
+
     /// Its name, as the notice gives it.
     pub fn label(&self) -> &'static str {
         match self {
             Installer::Homebrew => "Homebrew",
             Installer::Apt => "apt",
             Installer::Cargo => "cargo install",
+            Installer::System => "a system package",
             Installer::Other => "install.sh or by hand",
         }
     }
@@ -230,11 +249,12 @@ impl Installer {
     /// The command that upgrades the copy at `path`.
     pub fn upgrade(&self, path: &Path) -> String {
         match self {
-            Installer::Homebrew => "brew upgrade telchar".into(),
+            Installer::Homebrew => "brew upgrade reka18/tap/telchar".into(),
             Installer::Apt => "sudo apt update && sudo apt install --only-upgrade telchar".into(),
             Installer::Cargo => {
                 "cargo install --locked --git https://github.com/reka18/telchar-code telchar".into()
             }
+            Installer::System => "upgrade it with that package manager".into(),
             Installer::Other => format!("{} upgrade", shell_word(path)),
         }
     }
@@ -242,9 +262,10 @@ impl Installer {
     /// The command that removes the copy at `path`.
     pub fn remove(&self, path: &Path) -> String {
         match self {
-            Installer::Homebrew => "brew uninstall telchar".into(),
+            Installer::Homebrew => "brew uninstall reka18/tap/telchar".into(),
             Installer::Apt => "sudo apt remove telchar".into(),
             Installer::Cargo => "cargo uninstall telchar".into(),
+            Installer::System => "remove it with that package manager".into(),
             Installer::Other => format!("rm {}", shell_word(path)),
         }
     }
@@ -272,12 +293,11 @@ pub fn notice(
         .map(|o| {
             let by = installer_of(&o.path, places);
             format!(
-                "{} ({}; {}: `{}`, or `{}`)",
+                "{} ({}; {}: {})",
                 o.path.display(),
                 o.version,
                 by.label(),
-                by.upgrade(&o.path),
-                by.remove(&o.path)
+                by.how(&o.path)
             )
         })
         .collect::<Vec<_>>()

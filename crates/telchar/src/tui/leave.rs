@@ -152,8 +152,13 @@ fn capital(s: &str) -> String {
 }
 
 /// What `/upgrade` does for this copy: the method, or why it can't.
-pub(super) fn plan(detected: &Detected) -> Result<Method, &'static str> {
+/// `apt`: dpkg lists this copy as the `telchar` package's, so apt's
+/// command is named.
+pub(super) fn plan(detected: &Detected, apt: bool) -> Result<Method, &'static str> {
     match detected {
+        Detected::System if apt => Err(
+            "apt installed this Telchar: upgrade it with `sudo apt update && sudo apt install --only-upgrade telchar`.",
+        ),
         Detected::Method(m) => Ok(*m),
         Detected::Source => Err(
             "This Telchar was built from a source checkout: pull and rebuild it to upgrade.",
@@ -331,7 +336,8 @@ impl Runner {
     /// release first, so nothing closes for nothing.
     pub(super) fn upgrade_command(&mut self) {
         let (_, detected) = crate::upgrade::this_copy();
-        let method = match plan(&detected) {
+        let apt = detected == Detected::System && crate::upgrade::apt_installed_here();
+        let method = match plan(&detected, apt) {
             Ok(m) => m,
             Err(why) => {
                 self.app.notice(why);

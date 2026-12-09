@@ -526,9 +526,9 @@ It replaces the copy that's running (symlinks followed), never another one.
 When `telchar` on your `PATH` is a different file, it says so after the
 upgrade, since that copy wasn't changed. A session's notice that Telchar is
 installed twice names, for each other copy, the command that upgrades or
-removes it (`brew upgrade telchar` or `brew uninstall telchar`, apt's,
-cargo's, or `<path> upgrade` and `rm <path>` for a copy from `install.sh`
-or a tarball), and `install.sh` asks before installing a second copy (see
+removes it (`brew upgrade reka18/tap/telchar` or `brew uninstall reka18/tap/telchar`, apt's,
+cargo's, `<path> upgrade` and `rm <path>` for a copy from `install.sh`
+or a tarball, or its package manager for another system package), and `install.sh` asks before installing a second copy (see
 [Getting started](getting-started.md#install)).
 
 **Signed releases.** Each release's `SHA256SUMS` is signed with
