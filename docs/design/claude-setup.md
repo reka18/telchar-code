@@ -1,6 +1,6 @@
 # Choosing Claude without Claude Code: the API or a subscription (D114)
 
-Status: proposed, four questions decided. The request is the
+Status: decided, awaiting approval (merge). The request is the
 maintainer's, 2026-12-09:
 
 > When telchar is installed and the user selects claude on a machine that
@@ -14,7 +14,8 @@ documentation, read on 2026-12-09 and cited in [Sources](#sources).
 
 ## What was decided (2026-12-09)
 
-The maintainer's answers to this design's questions, the same day:
+The maintainer answered every question in this design the same day, and
+added one more decision. None remain open. Merging approves the design.
 
 - **Verification** ([Q1](#q1-how-the-download-is-verified)): Telchar
   verifies Anthropic's GPG-signed manifest itself, against the pinned
@@ -30,11 +31,19 @@ The maintainer's answers to this design's questions, the same day:
   connectors. The token comes second, and stays the default for headless
   agents.
 - **Channel** ([Q2](#q2-which-channel)): `latest`.
-
-Still open, with the recommendations kept: read-only
-([Q5](#q5-read-only)), the `~/.local/bin` fallback
-([Q6](#q6-the-localbin-fallback-in-which)) and the build stages
-([Q7](#q7-when-to-build-it)).
+- **Read-only** ([Q5](#q5-read-only)): no install in a `--read-only`
+  process. Telchar shows the manual steps instead.
+- **`~/.local/bin`** ([Q6](#q6-the-localbin-fallback-in-which)): when
+  `claude` isn't on `PATH`, Telchar falls back to `~/.local/bin/claude`,
+  and says which copy it uses.
+- **`/login` everywhere** (a new decision): `/login` and `telchar auth
+  login` put Claude Code's own browser login first, everywhere, with the
+  token second. The token is still recommended for headless agents and
+  for use over SSH only ([The sign-in lists](#the-sign-in-lists)).
+- **Building** ([Q7](#q7-when-to-build-it)): right after approval, in
+  two stages. Stage 1 is the choice, the verified install, the login,
+  the CLI and the TUI. Stage 2 is the headless wizard, the phone's
+  message and the Homebrew row.
 
 ## Why
 
@@ -187,11 +196,49 @@ The same dialog comes up wherever the user picks Claude:
   error stays as it is, and the transcript's notice offers the dialog
   ("Set up Claude: /login").
 
-When `claude` is found, nothing changes: the *Anthropic* row keeps its
-four entries, and `claude-agent` keeps its three. **If Claude Code is
-installed but not logged in, there is no install step:** *Use your
-Claude subscription* goes straight to the login
+When `claude` is found, there's no choice dialog: the rows show their
+sign-in entries, in the order in [The sign-in lists](#the-sign-in-lists).
+**If Claude Code is installed but not logged in, there is no install
+step:** *Use your Claude subscription* goes straight to the login
 ([Login](#login-after-the-install)).
+
+### The sign-in lists
+
+Decided on 2026-12-09: `/login` and `telchar auth login` put Claude
+Code's own browser login first everywhere, with the token second. With
+`claude` found, the entries read:
+
+```
+Anthropic
+  Paste an API key
+  Claude Pro/Max: use your Claude Code login (browser; keeps Remote Control and connectors)
+  Claude Pro/Max: create a Claude Code token (recommended for headless agents and SSH-only use)
+  Claude Pro/Max: paste a Claude Code token
+
+Claude Pro/Max (Claude Code)
+  Claude Pro/Max: use your Claude Code login (browser; keeps Remote Control and connectors)
+  Claude Pro/Max: create a Claude Code token (recommended for headless agents and SSH-only use)
+  Claude Pro/Max: paste a Claude Code token
+```
+
+- **Among the Claude Pro/Max entries, Claude Code's own login comes
+  first** in both rows, so it's what a pick of *Claude Pro/Max (Claude
+  Code)* runs by default. The Anthropic row's API key stays first,
+  because that row is the API provider and the key is what *Use the API*
+  means.
+- **The login entry now signs in.** Today it only checks Claude Code
+  and tells a logged-out user what to run. Now, when Claude Code isn't
+  logged in, it runs `claude auth login` on the terminal, the way the
+  token entry runs `claude setup-token` today: the TUI steps aside, the
+  browser flow (or the URL and pasted code over SSH) runs, and the UI
+  comes back and checks `claude auth status`. When Claude Code is
+  already logged in, it checks and saves the models, as it does today.
+- **The token's label** changes from "recommended; works over SSH" to
+  "recommended for headless agents and SSH-only use".
+- **The headless wizard** keeps offering only the token, its default.
+- **The same order** applies to `telchar auth login` without a terminal:
+  the printed list names `telchar auth login claude-agent` first and
+  `telchar auth login claude-agent --token` second.
 
 *Use the API* goes to the existing key entry for `anthropic` (the key
 page offer, the masked field, `auth.json`). Then it opens the model
@@ -384,17 +431,22 @@ change.
   Other unsupported systems (FreeBSD, no AVX, 32-bit) get "Claude Code
   doesn't support this system" and the API option.
 - **Windows** isn't covered: Telchar's releases are for macOS and Linux.
-- **Read-only.** A process started with `--read-only` doesn't offer the
-  install. It shows the manual steps instead, because D97 fixes that
-  process to change nothing ([Q5](#q5-read-only)). The API key entry
-  isn't affected: saving a login isn't a session action.
-- **An install folder not on `PATH`.** `which` gains one fallback: the
-  native installer's `~/.local/bin/claude` (honouring `$HOME`), after
-  `$TELCHAR_CLAUDE_PATH` and `PATH`. When `claude` is found there,
-  Telchar uses that full path, and `/login`, `telchar auth list` and the
-  install's last line all say: "Claude Code is at ~/.local/bin/claude,
-  which isn't on your PATH. Telchar uses it from there; add ~/.local/bin
-  to PATH to run `claude` yourself."
+- **Read-only** (decided: [Q5](#q5-read-only)). A process started with
+  `--read-only` doesn't offer the install. It shows the manual steps
+  instead (the `curl … | bash` line, the Homebrew line on macOS with
+  `brew`, and the setup URL), because D97 fixes that process to change
+  nothing. The API key entry isn't affected: saving a login isn't a
+  session action.
+- **An install folder not on `PATH`** (decided:
+  [Q6](#q6-the-localbin-fallback-in-which)). `which` gains one
+  fallback: the native installer's `~/.local/bin/claude` (honouring
+  `$HOME`), after `$TELCHAR_CLAUDE_PATH` and `PATH`. Telchar always says
+  which copy it uses: `/login`, `telchar auth list` and the install's
+  last line name its full path (for example "Claude Code 2.1.270 at
+  /opt/homebrew/bin/claude"). When the copy is the fallback, they add:
+  "Claude Code is at ~/.local/bin/claude, which isn't on your PATH.
+  Telchar uses it from there; add ~/.local/bin to PATH to run `claude`
+  yourself."
 - **Already installed elsewhere** (Homebrew, npm, apt): `which` finds it
   and nothing is installed. An old version gets today's "Run `claude
   update`".
@@ -491,7 +543,13 @@ No test touches the network or installs the real Claude Code.
   saved from a Claude Code release in the repository, and against
   changed copies of both, which must fail.
 - **Login order:** Claude Code's own login is the default after the
-  install, and the token is the default in the headless wizard.
+  install and the first Claude Pro/Max entry in `/login` and `telchar
+  auth login`, in both rows. The token's label is the new one, and the
+  token is the default in the headless wizard. Picking the login entry
+  with Claude Code logged out runs the fake `claude auth login` on the
+  terminal, and then checks `auth status`.
+- **Which copy:** `/login` and `telchar auth list` name the full path of
+  the copy used, and add the `PATH` note only for the fallback.
 - **TUI unit tests** for the dialog's rows, keys and default, and for
   the headless wizard's step 4 with and without `claude`.
 
@@ -524,11 +582,11 @@ No test touches the network or installs the real Claude Code.
   followed by the manual steps.
 - **The SHA256** uses `sha2`, which `upgrade.rs` already depends on.
 
-## Open questions
+## The questions, decided
 
-Q1 to Q4 were decided on 2026-12-09
-([What was decided](#what-was-decided-2026-12-09)). Q5 to Q7 are still
-open, each starting with the recommendation.
+All seven were decided on 2026-12-09
+([What was decided](#what-was-decided-2026-12-09)). Each answer comes
+first, with what was recommended kept below it.
 
 ### Q1. How the download is verified
 
@@ -553,7 +611,9 @@ verified.
 
 ### Q2. Which channel
 
-**Decided (2026-12-09): `latest`.** What was recommended: `latest`, Claude Code's own default. Telchar needs at
+**Decided (2026-12-09): `latest`.**
+
+What was recommended: `latest`, Claude Code's own default. Telchar needs at
 least 2.1.248, and 2.1.257 for context windows. `stable` runs about a
 week behind and could fall below a minimum Telchar has just raised.
 
@@ -563,7 +623,7 @@ week behind and could fall below a minimum Telchar has just raised.
 present, saying that Homebrew's copy doesn't update itself.
 
 What was recommended: on macOS with `brew` on `PATH`, offer `brew install --cask
-claude-code` as a second row** under the native install, since the docs
+claude-code` as a second row under the native install, since the docs
 list it. Then Homebrew verifies, and updates are `brew upgrade` (no
 auto-update unless `CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE=1`). The
 native install stays the default, because the docs recommend it. The
@@ -588,14 +648,20 @@ token can't do: Remote Control and claude.ai connectors.
 
 ### Q5. Read-only
 
-**Recommended: no install in a `--read-only` process,** only the manual
+**Decided (2026-12-09): no install in a `--read-only` process.** Telchar
+shows the manual steps.
+
+What was recommended: no install in a `--read-only` process, only the manual
 steps, so D97's "nothing in the session loosens it" holds without an
 exception. The alternative is to allow it, since it's the user's own
 action at the terminal and not the model's.
 
 ### Q6. The `~/.local/bin` fallback in `which`
 
-**Recommended: add it,** with the note shown. The installer doesn't
+**Decided (2026-12-09): fall back to `~/.local/bin/claude`** when
+`claude` isn't on `PATH`, and say which copy is used.
+
+What was recommended: add it, with the note shown. The installer doesn't
 change `PATH`, so without the fallback a fresh install is invisible to
 Telchar on many machines. The alternative is to save the full path in
 config (for example `providers.claude-agent.settings.path`) when Telchar
@@ -604,10 +670,15 @@ copy the user installed by hand.
 
 ### Q7. When to build it
 
-**Recommended: right after approval, in two stages.** Stage 1: the
-choice, the install with its checks, the `which` fallback, and the login
-on the CLI and in the TUI. Stage 2: the headless wizard, the phone's
-message, and the Homebrew row.
+**Decided (2026-12-09): right after approval, in two stages.**
+
+- **Stage 1:** the choice, the verified install, the login (including
+  the new order of the sign-in lists and the `~/.local/bin` fallback),
+  the CLI and the TUI.
+- **Stage 2:** the headless wizard, the phone's message and the Homebrew
+  row.
+
+What was recommended: the same two stages.
 
 ## Sources
 
