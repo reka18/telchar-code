@@ -2412,12 +2412,14 @@ fi
 exec "$STUB_REAL_GIT" "$@"
 "#;
 
-    /// `gpg`: logs, and when git asks it to sign (`--status-fd`), answers
-    /// as gpg does, so the tap's signed commit is made.
+    /// `gpg`: logs, and when git asks it to sign (`--status-fd`), reads
+    /// all of what git sends (exiting early would break git's write) and
+    /// answers as gpg does, so the tap's signed commit is made.
     const GPG: &str = r#"#!/bin/sh
 echo "gpg $*" >> "$STUB_LOG"
 case "$*" in
     *--status-fd*)
+        /bin/cat > /dev/null
         printf '\n[GNUPG:] SIG_CREATED D 1 8 00 0 0\n' >&2
         printf -- '-----BEGIN PGP SIGNATURE-----\n\nstub\n-----END PGP SIGNATURE-----\n' ;;
 esac
