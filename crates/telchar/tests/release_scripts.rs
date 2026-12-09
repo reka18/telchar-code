@@ -2378,14 +2378,21 @@ mod ship_release_apt {
 
     /// `git`: a clone makes a stand-in checkout (the apt one with a
     /// publish.sh that logs, and fails `--check` when `STUB_APT_CHECK_FAILS`
-    /// is set); a command inside such a checkout is logged and succeeds
-    /// (so `diff --quiet` says nothing changed); anything else is the real
-    /// git.
+    /// is set), except the tap's when `STUB_TAP_REMOTE` names a local
+    /// repository: that one is really cloned, so the tap step runs real git
+    /// against it. A command inside a stand-in checkout is logged and
+    /// succeeds; anything else is the real git.
     const GIT: &str = r#"#!/bin/sh
 for a in "$@"; do
     if [ "$a" = clone ]; then
         echo "git clone $*" >> "$STUB_LOG"
         for d in "$@"; do dir=$d; done
+        case "$*" in
+            *homebrew-tap.git*)
+                if [ -n "${STUB_TAP_REMOTE:-}" ]; then
+                    exec "$STUB_REAL_GIT" clone --quiet "$STUB_TAP_REMOTE" "$dir"
+                fi ;;
+        esac
         /bin/mkdir -p "$dir/scripts" "$dir/Formula"
         : > "$dir/.stub-clone"
         /bin/cat > "$dir/scripts/publish.sh" <<'PUB'
@@ -2405,6 +2412,84 @@ fi
 exec "$STUB_REAL_GIT" "$@"
 "#;
 
+    /// `gpg`: logs, and when git asks it to sign (`--status-fd`), reads
+    /// all of what git sends (exiting early would break git's write) and
+    /// answers as gpg does, so the tap's signed commit is made.
+    const GPG: &str = r#"#!/bin/sh
+echo "gpg $*" >> "$STUB_LOG"
+case "$*" in
+    *--status-fd*)
+        /bin/cat > /dev/null
+        printf '\n[GNUPG:] SIG_CREATED D 1 8 00 0 0\n' >&2
+        printf -- '-----BEGIN PGP SIGNATURE-----\n\nstub\n-----END PGP SIGNATURE-----\n' ;;
+esac
+"#;
+
+    /// A local tap repository (bare), with `formula` as its
+    /// Formula/telchar.rb when given. Returns its path.
+    fn tap(w: &World, git: &str, formula: Option<&str>) -> PathBuf {
+        let src = w.path("tap-src");
+        let bare = w.path("tap.git");
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&bare);
+        fs::create_dir_all(src.join("Formula")).unwrap();
+        fs::write(src.join("Formula/other.rb"), "class Other\n").unwrap();
+        if let Some(f) = formula {
+            fs::write(src.join("Formula/telchar.rb"), f).unwrap();
+        }
+        let run = |dir: &Path, args: &[&str]| {
+            let ok = Command::new(git)
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        run(&src, &["init", "-q", "-b", "main"]);
+        run(&src, &["add", "-A"]);
+        run(
+            &src,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "tap",
+            ],
+        );
+        run(
+            &w.repo(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                src.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        bare
+    }
+
+    /// `git` in `dir` (the real one), its output.
+    fn git_out(git: &str, dir: &Path, args: &[&str]) -> String {
+        let out = Command::new(git)
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
     /// A committed checkout with ship-release.sh and logging stand-ins for
     /// update-homebrew.sh and update-apt.sh, and a PATH of only the
     /// stand-ins, so a missing tool really is missing.
@@ -2423,7 +2508,7 @@ exec "$STUB_REAL_GIT" "$@"
         for (name, body) in [
             (
                 "update-homebrew.sh",
-                "#!/bin/sh\necho \"update-homebrew $*\" >> \"$STUB_LOG\"\n",
+                "#!/bin/sh\necho \"update-homebrew $*\" >> \"$STUB_LOG\"\necho \"class Telchar # $1\"\n",
             ),
             (
                 "update-apt.sh",
@@ -2465,7 +2550,8 @@ exec "$STUB_REAL_GIT" "$@"
                 "#!/bin/sh\necho \"cargo $*\" >> \"$STUB_LOG\"\n[ \"$*\" = \"deb --version\" ] && [ -z \"${STUB_NO_DEB:-}\" ]\n"
                     .to_string(),
             ),
-            ("gpg", "#!/bin/sh\necho \"gpg $*\" >> \"$STUB_LOG\"\n".to_string()),
+            ("gpg", GPG.to_string()),
+            ("cmp", "#!/bin/sh\nexec /usr/bin/cmp \"$@\"\n".to_string()),
             ("mktemp", "#!/bin/sh\nexec /usr/bin/mktemp \"$@\"\n".to_string()),
             ("mv", "#!/bin/sh\nexec /bin/mv \"$@\"\n".to_string()),
             ("rm", "#!/bin/sh\nexec /bin/rm \"$@\"\n".to_string()),
@@ -2578,8 +2664,18 @@ exec "$STUB_REAL_GIT" "$@"
         let Some((w, only, git)) = world() else {
             return;
         };
-        let (ok, err) = ship(&w, &only, git, &[("STUB_DRAFT", "false")]);
+        let remote = tap(&w, git, Some("class Telchar # 2.0.0\n"));
+        let (ok, err) = ship(
+            &w,
+            &only,
+            git,
+            &[
+                ("STUB_DRAFT", "false"),
+                ("STUB_TAP_REMOTE", remote.to_str().unwrap()),
+            ],
+        );
         assert!(ok, "{err}");
+        assert!(err.contains("the formula is already at"), "{err}");
         let log = w.log();
         let clones: Vec<&str> = log
             .lines()
@@ -2613,6 +2709,86 @@ exec "$STUB_REAL_GIT" "$@"
         assert!(err.contains("sudo apt update && sudo apt upgrade"), "{err}");
         // The pre-flight clone is removed at the end.
         assert!(!Path::new(aptdir).exists(), "{aptdir}");
+    }
+
+    /// The first release of a formula: the tap has no Formula/telchar.rb
+    /// yet. It's committed (signed) and pushed, not taken for "already at
+    /// this version" because `git diff` can't see a new file (1.0.0 went
+    /// out without its formula that way).
+    #[test]
+    fn a_formula_the_tap_doesnt_have_yet_is_added_and_pushed() {
+        let Some((w, only, git)) = world() else {
+            return;
+        };
+        let remote = tap(&w, git, None);
+        let (ok, err) = ship(
+            &w,
+            &only,
+            git,
+            &[
+                ("STUB_DRAFT", "false"),
+                ("STUB_TAP_REMOTE", remote.to_str().unwrap()),
+            ],
+        );
+        assert!(ok, "{err}");
+        assert!(!err.contains("already at"), "{err}");
+        assert!(err.contains("formula in reka18/homebrew-tap"), "{err}");
+        let shown = git_out(git, &remote, &["show", "main:Formula/telchar.rb"]);
+        assert_eq!(shown, "class Telchar # 2.0.0\n");
+        let subject = git_out(git, &remote, &["log", "-1", "--format=%s"]);
+        assert!(subject.starts_with("telchar "), "{subject}");
+        // Signed, as this repository's commits are.
+        let raw = git_out(git, &remote, &["cat-file", "commit", "main"]);
+        assert!(raw.contains("gpgsig "), "{raw}");
+        // The tap's other formulae are left alone.
+        let other = git_out(git, &remote, &["show", "main:Formula/other.rb"]);
+        assert_eq!(other, "class Other\n");
+    }
+
+    /// An older formula in the tap is replaced by this release's.
+    #[test]
+    fn an_older_formula_is_replaced() {
+        let Some((w, only, git)) = world() else {
+            return;
+        };
+        let remote = tap(&w, git, Some("class Telchar # v1.0.0\n"));
+        let (ok, err) = ship(
+            &w,
+            &only,
+            git,
+            &[
+                ("STUB_DRAFT", "false"),
+                ("STUB_TAP_REMOTE", remote.to_str().unwrap()),
+            ],
+        );
+        assert!(ok, "{err}");
+        let shown = git_out(git, &remote, &["show", "main:Formula/telchar.rb"]);
+        assert_eq!(shown, "class Telchar # 2.0.0\n");
+    }
+
+    /// A push the tap doesn't take is an error, never "formula updated":
+    /// the run checks the tap itself afterwards.
+    #[test]
+    fn a_push_the_tap_refuses_fails_the_run() {
+        let Some((w, only, git)) = world() else {
+            return;
+        };
+        let remote = tap(&w, git, None);
+        // A hook that refuses every push.
+        let hook = remote.join("hooks/pre-receive");
+        telchar_test_support::write_executable(&hook, "#!/bin/sh\nexit 1\n");
+        let (ok, err) = ship(
+            &w,
+            &only,
+            git,
+            &[
+                ("STUB_DRAFT", "false"),
+                ("STUB_TAP_REMOTE", remote.to_str().unwrap()),
+            ],
+        );
+        assert!(!ok, "{err}");
+        assert!(err.contains("cannot push the formula"), "{err}");
+        assert!(!w.log().contains("update-apt"), "{}", w.log());
     }
 
     /// The apt clone is removed however the run ends, here when the apt key
