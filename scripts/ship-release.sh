@@ -200,15 +200,24 @@ gitgh clone --quiet "https://github.com/$tap.git" "$tapdir" || die "cannot clone
 scripts/update-homebrew.sh "$version" > "$tapdir/Formula/telchar.rb.new" \
     || die "update-homebrew.sh failed"
 mv "$tapdir/Formula/telchar.rb.new" "$tapdir/Formula/telchar.rb"
-if git -C "$tapdir" diff --quiet; then
+# Staged first, so a formula the tap doesn't have yet (the first release)
+# counts as a change: `git diff` alone never sees a new file.
+git -C "$tapdir" add Formula/telchar.rb || die "cannot stage the formula in $tap"
+if git -C "$tapdir" diff --cached --quiet; then
     say "the formula is already at $version"
 else
     set -- -c "user.name=$name" -c "user.email=$email" -c commit.gpgsign=true
     [ -z "$key" ] || set -- "$@" -c "user.signingkey=$key"
-    git -C "$tapdir" "$@" commit -q -am "telchar $version"
-    gitgh -C "$tapdir" push -q origin HEAD
-    say "formula updated to $version"
+    git -C "$tapdir" "$@" commit -q -m "telchar $version" || die "cannot commit the formula in $tap"
+    gitgh -C "$tapdir" push -q origin HEAD || die "cannot push the formula to $tap"
 fi
+# Whatever happened above, the tap itself must now hold this formula.
+gitgh -C "$tapdir" fetch -q origin || die "cannot fetch $tap to check the formula"
+git -C "$tapdir" show '@{upstream}:Formula/telchar.rb' > "$tapdir/published.rb" 2>/dev/null \
+    || die "$tap has no Formula/telchar.rb after the update"
+cmp -s "$tapdir/published.rb" "$tapdir/Formula/telchar.rb" \
+    || die "$tap's Formula/telchar.rb is not the $version formula after the update"
+say "formula in $tap: $version"
 rm -rf "$tapdir"
 
 # ------------------------------------------------------------- apt

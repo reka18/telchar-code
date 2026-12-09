@@ -221,7 +221,9 @@ after a failure; each step already done is skipped. It:
    password), unless the draft already has `SHA256SUMS.minisig`;
 4. asks before publishing (`TELCHAR_YES=1` skips the question);
 5. renders the formula from the published `SHA256SUMS` and pushes it to the
-   tap as a commit signed like this repository's;
+   tap as a commit signed like this repository's, a new formula included,
+   then fetches the tap and stops unless its `Formula/telchar.rb` is this
+   release's;
 6. runs `scripts/update-apt.sh` ("apt repository", below) with the clone
    of `reka18/apt` made in step 2, which builds the `.deb` packages; the
    apt repository's `scripts/publish.sh` then uploads them and the signed
