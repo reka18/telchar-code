@@ -1,6 +1,7 @@
 # Choosing Claude without Claude Code: the API or a subscription (D114)
 
-Status: proposed. The request is the maintainer's, 2026-12-09:
+Status: proposed, four questions decided. The request is the
+maintainer's, 2026-12-09:
 
 > When telchar is installed and the user selects claude on a machine that
 > doesn't have claude-code they should be presented with an option, use
@@ -9,8 +10,31 @@ Status: proposed. The request is the maintainer's, 2026-12-09:
 > programmatically.
 
 The rest is this design's proposal. Facts about Claude Code come from its
-documentation, read on 2026-12-09 and cited in [Sources](#sources). The
-open questions are at the end, each with a recommendation first.
+documentation, read on 2026-12-09 and cited in [Sources](#sources).
+
+## What was decided (2026-12-09)
+
+The maintainer's answers to this design's questions, the same day:
+
+- **Verification** ([Q1](#q1-how-the-download-is-verified)): Telchar
+  verifies Anthropic's GPG-signed manifest itself, against the pinned
+  key, then checks the SHA256 and the version before it runs `claude
+  install`. The dependency for it is in
+  [How it's built](#how-its-built).
+- **Homebrew** ([Q3](#q3-homebrew)): yes. On macOS with `brew` present,
+  `brew install --cask claude-code` is offered as a second row, and
+  Telchar says Homebrew's copy doesn't update itself.
+- **Login first** ([Q4](#q4-which-login-comes-first)): Claude Code's own
+  login (`claude auth login`: the browser flow, with the pasted code
+  over SSH), because it keeps Remote Control and the claude.ai
+  connectors. The token comes second, and stays the default for headless
+  agents.
+- **Channel** ([Q2](#q2-which-channel)): `latest`.
+
+Still open, with the recommendations kept: read-only
+([Q5](#q5-read-only)), the `~/.local/bin` fallback
+([Q6](#q6-the-localbin-fallback-in-which)) and the build stages
+([Q7](#q7-when-to-build-it)).
 
 ## Why
 
@@ -175,7 +199,44 @@ picker on `anthropic`'s models, as a key login does today.
 
 ### The subscription path: confirm, then install
 
-Telchar first works out what it would install: the newest release on the
+**How to install (macOS with Homebrew).** On macOS, when `brew` is on
+`PATH`, Telchar first asks which way to install. The native installer
+is first, because Anthropic's docs recommend it:
+
+```
+Install Claude Code
+
+> Claude Code's installer   recommended by Anthropic; updates itself
+  Homebrew                  brew install --cask claude-code; doesn't update itself
+
+Enter choose   Esc back
+```
+
+Without `brew`, and on Linux, there's no such step: the native installer
+is the only way offered. apt, dnf and apk aren't offered because they
+need root; their commands are in the manual steps.
+
+**The Homebrew row** shows what it will run, with the default answer no:
+
+```
+Install Claude Code with Homebrew
+
+Telchar will run, as you:
+  brew install --cask claude-code
+
+Homebrew checks the download. Homebrew's copy doesn't update itself:
+update it with `brew upgrade claude-code`. Its cask follows Claude
+Code's stable channel, about a week behind the latest release.
+
+Install it? [y/N]
+```
+
+`brew`'s output shows on the terminal, as described below for the native
+installer. Then come the same version check and the login. If the cask's
+version is below Telchar's minimum, Telchar says to run `brew upgrade
+claude-code` instead of `claude update`.
+
+**The native installer.** Telchar first works out what it would install: the newest release on the
 `latest` channel for this platform, read from `downloads.claude.ai` as
 the installer reads it. Then it shows exactly what will happen, and the
 default answer is no:
@@ -206,8 +267,10 @@ doing the checks:
 
 1. Download `manifest.json` and `manifest.json.sig` for that version.
 2. Verify the signature against Anthropic's release key, pinned in
-   Telchar by fingerprint ([Q1](#q1-how-the-download-is-verified)). A
-   signature that doesn't verify stops everything.
+   Telchar with its fingerprint (decided:
+   [Q1](#q1-how-the-download-is-verified); the verifier is in
+   [How it's built](#how-its-built)). A signature that doesn't verify
+   stops everything.
 3. Download this platform's binary into a new owner-only temporary
    folder, and check its SHA256 against the manifest. On macOS, also
    check its code signature (`codesign --verify --strict`, signed by
@@ -218,8 +281,8 @@ doing the checks:
 5. Delete the temporary folder, whatever happened.
 
 Nothing is piped into a shell, and no script is run that wasn't shown.
-`install.sh` itself is never run ([Q1](#q1-how-the-download-is-verified)
-covers the alternative).
+`install.sh` itself is never run (decided:
+[Q1](#q1-how-the-download-is-verified)).
 
 **Where the output goes.** In the TUI, the install runs on the terminal
 the way `claude setup-token` does today (`create_token` in
@@ -253,27 +316,29 @@ and the setup URL). A partly downloaded binary is never left behind.
 ### Login after the install
 
 Once `claude` works and isn't logged in, Telchar goes straight on to the
-login on the same terminal, with the two ways that work today:
+login on the same terminal. Claude Code's own login comes first
+(decided: [Q4](#q4-which-login-comes-first)):
 
 ```
 Sign in to your Claude subscription
 
-> Create a Claude Code token   recommended; works over SSH, saved by Telchar
-  Use Claude Code's own login  claude auth login (browser; keychain on macOS)
+> Use Claude Code's own login  claude auth login; keeps Remote Control and claude.ai connectors
+  Create a Claude Code token   works over SSH with no keychain; saved by Telchar
 ```
 
+- **Claude Code's own login (the default):** `claude auth login` on the
+  terminal, Claude Code's browser flow. Telchar doesn't read or store
+  anything from it. Over SSH, Claude Code shows a URL, and the browser on
+  the user's own machine shows a code to paste back at `Paste code here`.
+  Telchar passes the terminal through and touches nothing. Afterwards it
+  checks `claude auth status` (exit 0 means logged in). If the keychain
+  is locked over SSH, Telchar suggests the token, as it does today. It
+  comes first because it keeps what Claude Code's docs say a token can't
+  do: Remote Control and the claude.ai connectors.
 - **Token:** the existing `claude setup-token` flow (`claude_token.rs`).
   Telchar saves the printed token in `auth.json` and never shows it.
-- **Claude Code's own login:** `claude auth login` on the terminal.
-  Telchar doesn't read or store anything from it. Over SSH, Claude Code
-  shows a URL, and the browser on the user's own machine shows a code to
-  paste back at `Paste code here`. Telchar passes the terminal through
-  and touches nothing. Afterwards it checks `claude auth status` (exit 0
-  means logged in). If the keychain is locked over SSH, Telchar suggests
-  the token, as it does today.
 
-Then the model picker opens on `claude-agent`'s models
-([Q4](#q4-which-login-comes-first)).
+Then the model picker opens on `claude-agent`'s models.
 
 ### Headless
 
@@ -283,9 +348,11 @@ Then the model picker opens on `claude-agent`'s models
   `anthropic/…` with an API key."
 - **The `telchar headless` wizard** runs at a terminal, so step 4 offers
   the same choice for Claude. *Use your Claude subscription* installs
-  Claude Code with the same confirmation, and then creates a Claude Code
-  token. The token is the only sign-in an agent can use on its own today
-  (D101). *Use the API* goes to the key entry.
+  Claude Code with the same confirmation (and the Homebrew row on macOS
+  with `brew`), and then creates a Claude Code token. The token stays
+  the default for headless agents (decided:
+  [Q4](#q4-which-login-comes-first)): it's the only sign-in an agent can
+  use on its own today (D101). *Use the API* goes to the key entry.
 - **The installed copy belongs to the user, not the agent.** It lands in
   the user's own `~/.local/bin`, never in the agent's home. If that
   folder isn't on the `PATH` the wizard saves for the agent's service,
@@ -331,14 +398,16 @@ change.
 - **Already installed elsewhere** (Homebrew, npm, apt): `which` finds it
   and nothing is installed. An old version gets today's "Run `claude
   update`".
-- **Updates stay Claude Code's job.** Telchar never updates, downgrades
-  or removes Claude Code, and never sets `DISABLE_AUTOUPDATER`. The
-  minimum version check stays as it is.
+- **Updates stay Claude Code's job,** or Homebrew's for a cask install.
+  Telchar never updates, downgrades or removes Claude Code, and never
+  sets `DISABLE_AUTOUPDATER`. The minimum version check stays as it is,
+  and names `brew upgrade claude-code` for a Homebrew copy.
 - **Two Telchar windows** asking at once. The install takes a lock in
   Telchar's state folder, and the second window waits, then finds
   `claude`.
-- **Homebrew on macOS.** The docs list `brew install --cask claude-code`
-  ([Q3](#q3-homebrew)).
+- **Homebrew on macOS** is the second row (decided:
+  [Q3](#q3-homebrew)). Homebrew refuses to run as root itself, and
+  Telchar's root check comes first anyway.
 
 ## Security
 
@@ -357,7 +426,7 @@ change.
   calls `sudo`. The docs' rule for npm, "Do NOT use `sudo npm install
   -g`", says the same thing.
 - **Verified before it runs.** The signature is checked against a
-  fingerprint compiled into Telchar, then the checksum, then the macOS
+  key compiled into Telchar, with its fingerprint checked, then the checksum, then the macOS
   code signature, then the reported version. Only after all of them is
   `claude install` run. The pinned key can be overridden only in test
   builds.
@@ -413,16 +482,61 @@ No test touches the network or installs the real Claude Code.
   - two installs at once: the second waits;
   - already installed but logged out goes straight to login;
   - an old version gets "Run `claude update`".
+- **Homebrew:** a fake `brew` on `PATH` on macOS shows the second row
+  and receives exactly `install --cask claude-code`. Without `brew`, and
+  on Linux, there's no row. A cask below the minimum version gets `brew
+  upgrade claude-code`.
+- **The pinned key:** a test checks the compiled-in key's fingerprint.
+  rPGP is tested against a real `manifest.json` and `manifest.json.sig`
+  saved from a Claude Code release in the repository, and against
+  changed copies of both, which must fail.
+- **Login order:** Claude Code's own login is the default after the
+  install, and the token is the default in the headless wizard.
 - **TUI unit tests** for the dialog's rows, keys and default, and for
   the headless wizard's step 4 with and without `claude`.
 
+## How it's built
+
+- **The OpenPGP verifier: the [`pgp`](https://crates.io/crates/pgp)
+  crate (rPGP, https://github.com/rpgp/rpgp), MIT OR Apache-2.0,** at
+  0.22 (released 2026-12-07). It's pure Rust, maintained, and its
+  minimum Rust version (1.88) is below the workspace's 1.91. rPGP has
+  no verify-only feature, so Telchar uses it with `default-features =
+  false` (no `bzip2`, no `asm`) and calls only its parsing and
+  signature verification: it reads the pinned public key and the
+  detached `manifest.json.sig`, then verifies the manifest's bytes. It
+  never signs, decrypts or touches a keyring. One small module wraps it,
+  so nothing else in Telchar sees the crate.
+  - **Not chosen: `sequoia-openpgp`.** It's LGPL-2.0-or-later, and its
+    default crypto backend is Nettle, a C library. Its pure-Rust backend
+    (`crypto-rust`) has to be switched on together with its
+    `allow-experimental-crypto` and `allow-variable-time-crypto`
+    features.
+  - **Not chosen: `gpg` on the machine.** Many machines don't have it,
+    and its output and keyring state are the user's, not Telchar's.
+- **The pinned key** is Anthropic's `claude-code.asc`, compiled in from
+  a file in the repository (as `release_key.pub` is for D9). Telchar
+  checks that its fingerprint is `31DD DE24 DDFA B679 F42D  7BD2 BAA9
+  29FF 1A7E CACE` when it loads the key, and a test checks the same.
+  Only test builds can replace the key. If Anthropic rotates the key, a
+  Telchar release updates the file, and until then the install fails
+  with "the release manifest isn't signed by the key Telchar knows",
+  followed by the manual steps.
+- **The SHA256** uses `sha2`, which `upgrade.rs` already depends on.
+
 ## Open questions
 
-Each starts with the recommendation.
+Q1 to Q4 were decided on 2026-12-09
+([What was decided](#what-was-decided-2026-12-09)). Q5 to Q7 are still
+open, each starting with the recommendation.
 
 ### Q1. How the download is verified
 
-**Recommended: Telchar does the installer's steps itself, as above.** It
+**Decided (2026-12-09): Telchar verifies the manifest itself,** against
+the pinned key, then checks the SHA256 and the version before `claude
+install`. The verifier is in [How it's built](#how-its-built).
+
+What was recommended: Telchar does the installer's steps itself, as above. It
 checks Anthropic's GPG-signed manifest against the fingerprint pinned in
 Telchar, then the SHA256, then (on macOS) the code signature, and then
 runs the binary's own `claude install`. That is the strongest check the
@@ -439,13 +553,16 @@ verified.
 
 ### Q2. Which channel
 
-**Recommended: `latest`,** Claude Code's own default. Telchar needs at
+**Decided (2026-12-09): `latest`.** What was recommended: `latest`, Claude Code's own default. Telchar needs at
 least 2.1.248, and 2.1.257 for context windows. `stable` runs about a
 week behind and could fall below a minimum Telchar has just raised.
 
 ### Q3. Homebrew
 
-**Recommended: on macOS with `brew` on `PATH`, offer `brew install --cask
+**Decided (2026-12-09): yes,** as a second row on macOS with `brew`
+present, saying that Homebrew's copy doesn't update itself.
+
+What was recommended: on macOS with `brew` on `PATH`, offer `brew install --cask
 claude-code` as a second row** under the native install, since the docs
 list it. Then Homebrew verifies, and updates are `brew upgrade` (no
 auto-update unless `CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE=1`). The
@@ -456,7 +573,13 @@ their commands in the manual steps.
 
 ### Q4. Which login comes first
 
-**Recommended: the Claude Code token first,** as the existing entry
+**Decided (2026-12-09): Claude Code's own login first** (`claude auth
+login`, the browser flow, with the pasted code over SSH), because it
+keeps Remote Control and the claude.ai connectors. The token comes
+second, and stays the default for headless agents. This answer differs
+from the recommendation below.
+
+What was recommended: the Claude Code token first, as the existing entry
 already says ("recommended; works over SSH"). It works over SSH and in
 headless agents, and Telchar can remove it. Claude Code's own login is
 the second row. The alternative is Claude Code's own login first, which
@@ -484,7 +607,7 @@ copy the user installed by hand.
 **Recommended: right after approval, in two stages.** Stage 1: the
 choice, the install with its checks, the `which` fallback, and the login
 on the CLI and in the TUI. Stage 2: the headless wizard, the phone's
-message, and Homebrew if Q3 says yes.
+message, and the Homebrew row.
 
 ## Sources
 
