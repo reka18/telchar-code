@@ -12,7 +12,7 @@ each, until the release puts them here
 ([D102](docs/decisions/d102.md)); `scripts/changelog.py preview` lists
 them.
 
-## 1.0.0 — 2026-12-05
+## 1.0.0 — 2026-12-09
 
 CodeSmith is now Telchar. **From 1.0, Telchar is stable:** the config
 format, the command-line flags and the remote protocol change only in a
@@ -26,6 +26,140 @@ and prints what moved. By hand, rename `CODESMITH_*` variables to
 `codesmith` in config rules and scripts; Telchar names each one it finds.
 Phones need the Telchar app. tailbus bridges are gone: set up headless
 agents with `telchar headless` instead.
+
+- **Undo keeps copies of the files Telchar's tools change, as Claude Code's checkpoints do, instead of git snapshots.** Before a turn's `edit`, `write` or `patch` call first changes a file, Telchar saves a copy of it under `file-history/` in the data folder; undo puts those files back, redo reapplies them, and both work after a resume. Undo runs no git and walks no folder, so it works in any folder, and a folder holding other checkouts (one with no commit, say) no longer shows git's hints and `fatal: adding files failed` after every prompt. Only files Telchar's tools changed are undone (image and video saves included): a file only a shell command changed stays, and, as in Claude Code, so do a subagent's edits. Symlinks and hard links are skipped, and undo says how many; a file that can't be restored is named, and the others are still restored. Undo in a fork never changes its parent's undo, and an imported session can't reach another session's copies. Each session keeps its 100 newest checkpoints, and checkpoints unused for 30 days are deleted. The `snapshots` setting still turns undo off. On Claude Code's own tools, Claude Code keeps its own checkpoints, so Telchar's undo restores no files there. Undoing a turn an older Telchar recorded hides it and says no files were restored ([#252](https://github.com/reka18/telchar-code/issues/252)) ([D111](docs/decisions/d111.md))
+
+- **Opening a session no longer shows a note about the mouse.** The one-time "The mouse is on: drag to select and copy" toast is gone: too many popups on start get in the way. `/mouse` still turns the mouse off or on, with its own note when you use it, and `/help` lists it
+
+- **A headless agent runs several requests at once.** An agent with
+  repositories runs up to `parallel` requests at once (set in the wizard,
+  default 4, at most 16), each in its own worktree and session, with its
+  asks going to its own sender. Requests over the limit wait their turn
+  in the order they came, and each sender gets a progress note saying
+  it's queued and where in line; none is refused. Two requests to one
+  repository run in different sessions, and two naming the same `task`
+  share its worktree. A cancel takes a waiting request out of the line,
+  or stops only the running one. Stopping the agent answers each running
+  request that it was cut short, giving them up to a minute; a waiting
+  one stays in the bus's mailbox and runs when the agent is back. Its
+  peer entry in `bus_peers`, `/bus` and `telchar bus peers` (`--json`:
+  `running`, `queued`), and its row on the `telchar headless` dashboard,
+  show `working · 2 running · 1 queued`, or `idle`, without the limit,
+  as Claude Code's agent view shows sessions; a session in a turn shows
+  `working` where it showed `busy`. On the `claude-agent` provider the
+  lower of `parallel` and `claude_agent.max_processes` applies
+  ([D110](docs/decisions/d110.md)).
+- **A headless agent's service waits 75 seconds before a hard kill,**
+  so its running requests can answer and tidy up (launchd `ExitTimeOut`,
+  systemd `TimeoutStopSec`); saving an agent in `telchar headless`
+  rewrites its service file ([D110](docs/decisions/d110.md)).
+
+- **A request names the repository a headless agent works in.** The
+  local bus's requests carry two optional fields: `repo`, one of the
+  agent's repositories by name or path (a folder inside one starts the
+  work there), and `task`, the worktree to make or carry on in. A headless
+  agent's peer entry lists its repositories, in `bus_peers`, `/bus` and
+  `telchar bus peers`; `bus_send` takes `repo` and `task`, and refuses
+  before sending a repository the agent doesn't list. The agent checks
+  the repository again before any turn and refuses one it doesn't list,
+  or one that changed since it was added, naming its list, with no turn
+  and no worktree. Each request then runs in a git worktree Telchar makes
+  from the default branch under `worktrees/REPO/TASK` (or on the agent's
+  existing branch for a named task), removed afterwards when it's left
+  clean, in that repository's own session; the first
+  progress note says which repository, worktree and branch, and that it's
+  the default when the request named none. The bus protocol stays
+  version 1 ([D110](docs/decisions/d110.md)).
+- **A headless agent's request writes only its own worktree.** A turn may
+  write the request's worktree and its repository's `.git`, each checked
+  again at every command (the project root is checked like the other
+  write folders), instead of every listed repository's `.git` for the
+  whole agent; the sandbox also checks a linked worktree's git folders
+  more strictly before letting a command write them. This is Telchar's
+  sandbox: it doesn't apply on the `claude-agent` provider with Claude
+  Code's own tools ([D96](DECISIONLOG.md#d96)). Fixes #240
+  ([D110](docs/decisions/d110.md)).
+- **`telchar headless sign` across repositories.** At a terminal, an
+  agent's repositories are signed one after another, each with its own
+  plan and question; a model's run signs the one repository with work
+  ready and refuses several; `--repo` also takes a folder inside one, and
+  any other repository with `--worktrees`. A locked worktree is reported,
+  not signed, and each is locked while it's re-signed
+  ([D110](docs/decisions/d110.md)).
+- **A request's worktree is locked while it runs, as Claude Code locks a
+  background session's.** `git worktree lock` (reason `telchar NAME
+  request PID`) keeps `git worktree remove` and cleanup off it until the
+  last request working there ends; two requests may share one. Locks an
+  agent's exited processes left are released when it starts, and a lock
+  you set is never touched ([D110](docs/decisions/d110.md)).
+
+- **A headless agent works in a list of repositories.** `telchar headless`'s
+  "Where it works" step is now a list: `a` adds a repository (its path,
+  then its name), `d` removes one (with worktrees: keep them, remove the
+  clean ones whose last commit is signed, or don't remove it; no branch is
+  ever deleted), `*` makes one the default, and `p` sets how many requests
+  run at once (1 to 16, default 4; it takes effect in D110's third stage,
+  one at a time until then). `agent.json` is version 2 (`repositories`,
+  `default_repository`, `parallel`); an agent saved with one `repository`
+  is read as a list of one with a limit of one and keeps working as
+  before, and is rewritten only when the wizard saves it; an older Telchar
+  can't read a version 2 file rather than misreading it. Each repository
+  is checked as before plus new refusals: a folder above your home
+  folder (or holding the agents' folder), and a `.git` that's a file or a
+  symlink. The dashboard shows each
+  agent's default repository and how many more, warns of one that's gone
+  or no longer passes the checks, and `r` opens its repositories (refresh
+  moved to `R`). Your per-repo config for each repository is copied into
+  the agent's config when it's saved, applies in its worktrees, and can
+  only tighten what it may do. `telchar headless sign --repo` takes a
+  listed repository's name or path for an agent with several
+  ([D110](docs/decisions/d110.md)).
+
+- **A prompt Claude Code withdraws just after it was answered says so.** When Claude Code withdrew a prompt (`control_cancel_request`) just after it was answered at the terminal, on a phone or by a `telchar serve` client, but before the answer was sent back, Telchar dropped the answer silently, and the place that answered thought it had gone. Now the withdrawal wins until the answer is sent, even over an answer already given, and the place that answered is told afterwards: the TUI and `telchar run` print `Claude Code withdrew the prompt: nothing was answered.` after the answer they showed, and a phone or a `telchar serve` client gets `prompt_resolved` by `withdrawn` after the one for its answer. An answer the TUI gave a moment after a phone's says the phone's answered it (`📱 Answered on <phone>`). An editor (ACP) and a headless agent's ask to its sender aren't told yet ([#238](https://github.com/reka18/telchar-code/issues/238)) ([D96](DECISIONLOG.md#d96))
+
+- **A prompt in a turn another session started reads naturally.** Telchar's own permission dialog in a turn another session started over the bus read "asked by the requested by worker", and still said what "always" saves although "always" isn't offered there. Now its first line reads **requested by `worker`** (followed by `asked by the explore subagent · …` when a subagent asks), its action row says what "for this session" allows (`action: shell · for this session saves shell: make test`) in place of what "always" saves, and a window too small for a Claude Code prompt's rules says "for this session" isn't offered rather than "always" ([#236](https://github.com/reka18/telchar-code/issues/236)) ([D24](DECISIONLOG.md#d24))
+
+- **Telchar's own prompts in a turn another session started carry who asked.** In a turn another session started over the bus, Telchar's own permission prompts lost the asking session's name on the way to the terminal: the session's asker passed on the prompt but not who asked, so the dialog's **requested by `name`** came only from the terminal's note of which bus request was running. Now the name travels with the prompt itself, as it already did for Claude Code's prompts ([#222](https://github.com/reka18/telchar-code/issues/222)) ([D24](DECISIONLOG.md#d24))
+
+- **Signing in the sandbox no longer fails now and then with "Text file busy" on Linux.** The wrapper that runs gpg without locks is written by a short-lived child process, so no other process can still have it open for writing when git runs it ([#233](https://github.com/reka18/telchar-code/issues/233)).
+
+- **"Always" on a Claude Code search saves the real folder, and is checked on disk for your home folder.** The rule "always" saves for Grep, Glob or LS (everything in the folder searched) used to check the folder's text only, so a link to `/` (such as `/Volumes/Macintosh HD`), a firmlink above your home folder (`/System/Volumes/Data`, `/System`) or another case or Unicode spelling of your home folder got a rule for everything under it. Now it gets the same check as a suggested folder: the rule and the prompt line name the real folder with symlinks resolved, and there is no rule for `/`, `/Volumes`, your home folder or a folder above any spelling of it Telchar can work out, for a folder with a direct entry that is one of those, or for a folder whose real path can't be resolved (a broken link, a loop, no access) ([#226](https://github.com/reka18/telchar-code/issues/226)) ([D108](docs/decisions/d108.md))
+- **A Claude Code prompt's answer saves exactly what the prompt showed.** The rules and folders "always" and "for this session" save are worked out once, when the prompt is shown, so a link changed while the prompt is open can't change what is saved ([#228](https://github.com/reka18/telchar-code/issues/228)) ([D108](docs/decisions/d108.md))
+
+- **With tabs off, leaving a session no longer stops its background agents and commands unasked.** `/new`, picking a different session and `/fork` left the session without asking, stopping Claude Code's background agents ("Stopped: Telchar closed the session") and Telchar's background commands. Now each asks first while any run, as closing a tab does (`Leave this session? 1 background agent is running in it.`): going ahead stops them, each agent noted why, and Stay keeps the session. Telchar starting again in another folder now asks about background commands too, not only agents ("This restarts Telchar, which stops 1 background command. Move anyway?"). ([D109](docs/decisions/d109.md))
+
+- **"Always" on a Claude Code prompt applies only what the prompt shows.** "Always" and "for this session" used to send all of Claude Code's suggestions back to it, including kinds the prompt never showed: a permission mode change (sent by "always", shown as `switch to … mode`), rules to remove, and rules to replace (shown as `allow …`, though they would also remove the other allow rules there). Now only allow rules and folders (`add folder /x`, shown as the real folder with symlinks resolved, and never `/`, your home folder or above it, whatever link leads there) are shown and sent, each exactly as shown; a mode change, removed or replaced rules, a deny rule and any kind Claude Code adds later are dropped. The terminal, a phone and a headless agent's bus ask show the same lines ([#208](https://github.com/reka18/telchar-code/issues/208)) ([D108](docs/decisions/d108.md))
+
+- **A dialog that opens over a prompt no longer refuses it.** Some terminal dialogs open when something finishes in the background, such as `/context`'s session and import pickers, or the port dialog and key entry a local server's check asks for. They used to replace an open permission request or question, which then counted as refused (to Claude Code, as an interrupt). Now one that something in the background opened waits behind a prompt that shows and appears once the prompt is answered, so the keys meant for the prompt can't pick in a picker or type into the masked key field; a key pasted during the check still goes to the key entry. With no prompt showing it opens at once, in place of the loading picker it finishes. A dialog you open yourself covers the prompt, which shows again once the dialog closes. A turn's stop refuses the prompts but keeps a waiting dialog. The dialog slot can now only change in ways that keep an open prompt ([#204](https://github.com/reka18/telchar-code/issues/204)) ([D96](DECISIONLOG.md#d96))
+
+- **An undo or a compaction no longer stops Claude Code's background agents unasked.** On Claude Code's own tools, an undo, a redo, an edited history or a compaction while background agents ran restarted Claude Code under them, with no question and no reason noted. Now `/undo`, `/redo` and `/compact` in the terminal ask first ("This restarts Claude Code, which stops 2 background agents. Undo anyway?"), as does a prompt that passes the compaction limit ("This compacts and restarts Claude Code, … Send anyway?"): going ahead stops each agent, noted "Stopped: Claude Code restarted for a change", and Stay cancels the change. Anywhere else (the phone, `telchar serve`, an editor, a headless agent) the next prompt waits until the agents end, saying `waiting for 1 background agent: …`, and stopping the turn calls the wait off. Only when Claude Code rejects a prompt as too long mid-turn does the compaction stop them, noting why, and say so. ([D109](docs/decisions/d109.md))
+
+- **A prompt Claude Code withdraws closes everywhere.** With Claude Code's own tools, Claude Code can cancel a permission request or question it asked (`control_cancel_request`), a background agent's included. Telchar used to ignore that, so the stale prompt stayed on screen, or queued behind another, until someone answered it. Now it closes wherever it waits: the terminal's dialog (`Claude Code withdrew the prompt: nothing was answered.`) or its queue, a phone (`prompt_resolved` with `by: {"kind": "withdrawn", "name": "Claude Code"}`), a `telchar serve` client (`prompt_resolved` by `withdrawn`), an editor (`$/cancel_request`) and a headless agent's ask to its sender, which is withdrawn saying `Claude Code withdrew it`. Prompts still waiting when Claude Code exits close the same way. Nothing is sent back to Claude Code for a withdrawn prompt, and a late answer goes nowhere. `telchar run`'s terminal prompt closes the same way ([#223](https://github.com/reka18/telchar-code/issues/223)) ([D96](DECISIONLOG.md#d96))
+- **`telchar run` holds what you type ahead.** Like Claude Code's queued input, text typed while the model works never answers a terminal prompt: keys typed before a prompt shows, or into a prompt Claude Code then withdraws, are taken out of the terminal's input and held, so they can't answer the next prompt or reach the shell. `telchar run` has no next turn, so after the turn it prints `Not sent, typed while Telchar worked: "…"`, quoting the text on one line (escaped, at most 200 characters). An answer and a withdrawal of the same prompt answer at most once: an answer the withdrawal beat closes with the withdrawal notice instead of seeming sent ([#223](https://github.com/reka18/telchar-code/issues/223))
+- **A Claude Code prompt in a turn another session started says so.** In a turn another session started over the bus, a prompt Claude Code asks now carries the asking session's name to the dialog and the phone, as Telchar's own prompts in such a turn do: the phone gets no *always*, and the rule lines read `for this session: …` ([D108](docs/decisions/d108.md))
+- **A headless agent's withdrawn ask says why it closed.** When a headless agent stops waiting for its ask because it is stopping, its sender left or Claude Code withdrew the prompt, the sender's prompt closes as withdrawn by the agent (on a phone, `prompt_resolved` by `withdrawn`, named for the agent), and the notice says why. One nobody answered in time still closes as a timeout ([D101](DECISIONLOG.md#d101))
+
+- **Claude Code's background agents keep running after their turn.** On Claude Code's own tools, an `Agent` call with `run_in_background` used to be stopped under the agent: its prompts after the turn were refused, the process stopped five minutes later or was evicted for room, and Esc killed it with the turn. Now the session's `claude` stays while a background agent or workflow runs (not a background shell or monitor): the idle stop waits for them, eviction skips the process, and a request that finds every slot held says which sessions' agents hold them. Esc stops only the turn, as in Claude Code's terminal. The agent's prompts and questions come up between turns, headed `Background agent "…" asks:` (an agent it started under its own name, Claude Code's own turn as `Claude Code (after a background agent finished) asks:`), in the terminal UI, `telchar serve`, an editor, `telchar run` or a headless agent's sender; with nobody to answer in time they are refused with "Nobody can approve this now". Refusing any of them never interrupts: the agent is told no and carries on. A call of Telchar's own tools outside a turn Telchar started is refused at once instead of waiting. When an agent ends, the turn Claude Code starts by itself with its report is shown live as a resumed turn, headed `background agent "…" finished`, in every front end holding the session (or the next one to open it while Telchar runs), and the report is kept in the session's history before that turn's reply, so the next prompt continues Claude Code's session; Esc interrupts it and spares the other agents, and a prompt sent while it waits shows it first. That turn is never taken for the reply to your prompt, unless it took your prompt in, when its whole reply is yours. `telchar run`, automations and a headless agent's request wait for their agents with the request open, saying how many they wait for (not for background shells or monitors). ([D109](docs/decisions/d109.md))
+- **You can see and stop Claude Code's background agents.** The `Agent` call's card says the agent is running in the background, then how it ended, how long it took, its tokens and its summary, or why Telchar stopped it. The status line says `1 background agent running` (beside the background commands), a tab with agents shows busy in the tab strip, and the subagent panel lists them first, marked `background`, with their running time and last tool: Enter shows one's progress, and ctrl+d stops it after asking, without stopping the turn. `/exit`, `/upgrade` and closing a tab ask first while background agents run, and closing a tab now also asks about its background commands; going ahead stops each agent, noting why. Ctrl+C and Ctrl+D on an empty prompt now quit only when pressed twice within a second: the first press says `Press ctrl+c again to quit` and what quitting would stop; the second quits at once, stopping the background agents and commands. The leader's quit (ctrl+x q) asks as `/exit` does. Switching agent or opening the session in another folder restarts Claude Code, so it asks first while agents run (switching back to the agent Claude Code still runs doesn't); from the phone, `telchar serve` or a headless agent, such a change waits until the agents end, saying so, and applies at the first request after they end. `telchar session list` shows `· 2 background agents running` (and `background_agents` in `--json`). On the phone (the `agents` feature), each session says how many agents run, `GET /v1/sessions/{id}/agents` lists them, `POST /v1/sessions/{id}/agents/{aid}/stop` stops one, and `agent_started`, `agent_progress` and `agent_ended` events follow them (no progress in low data mode); a recorded report's notice carries the report itself in `report` (cut to 2 KiB in low data mode, flagged `report_truncated`), so the phone's rebuilt turn shows it as the history stores it ([D109](docs/decisions/d109.md))
+
+- **Esc then a Ctrl key is two keys, even pressed quickly.** Without the kitty keyboard protocol a terminal sends Ctrl+Alt with a letter as Esc then that Ctrl key, so Esc followed at once by Ctrl+D was read as one Ctrl+Alt+D and didn't quit; Telchar now always reads those bytes as Esc, then the Ctrl key, in the session UI, `telchar configure` and `telchar headless`. Alt with a printable key (Alt+B, Alt+F), Alt+Enter and Alt+Backspace are unchanged. So the default Ctrl+Alt letter keys go: Ctrl+Alt+B/F (PgUp/PgDn still page) and Ctrl+Alt+G (End and Ctrl+End still follow the bottom); line scrolling moves from Ctrl+Alt+Y/E to Ctrl+Alt+↑/↓; half-page scrolling (Ctrl+Alt+U/D) has no default key. A Ctrl+Alt letter or symbol key in `tui.keybinds` is ignored with a warning naming what the command has now, and a command left with no key falls back to its default ([D107](docs/decisions/d107.md))
+
+- **"Always" on every Claude Code prompt Telchar relays.** When Claude Code suggests no rule to save, as for most MCP tools, "always" now has Claude Code save the narrowest rule for the call in your user settings (`~/.claude/settings.json`), for every folder: the tool's name for an MCP tool (and for WebSearch, TodoWrite, Agent and Task), the exact command for Bash, the one file for Edit, Write and Read, everything in the folder for a search (never `/` or your home folder), the domain for WebFetch when its host is certain. The prompt shows every rule with where it applies (`in every folder: allow mcp__…`), never dropping or cutting where; if they can't all fit, "always" isn't offered. A headless agent's bus ask shows its sender the rules for this session and offers "for this session" again. Claude Code's own suggestions are still used as they are, Telchar never edits Claude's settings files, and the guard on the host's files still holds ([D108](docs/decisions/d108.md))
+- **A phone can answer "always" to a prompt Claude Code asks.** The `permission` event carries `"always": true`, the machine lists `claude_always` in `features`, and `POST …/permissions/{pid}` accepts `{"reply": "always"}` for that prompt, saving the same rule as the terminal. Telchar's own prompts, and a turn another session started, still refuse it with 400 ([D108](docs/decisions/d108.md))
+- **`--read-only` on Claude Code's own tools denies every MCP tool,** with a `mcp__*` deny rule in the settings Telchar passes, so no allow rule in your Claude settings lets one act in a read-only run ([D108](docs/decisions/d108.md))
+
+- **Claude's subagents are no longer stopped "by the user" when two prompts come at once.** With Claude Code's own tools, a background subagent can ask permission while the main turn asks a question, and a subagent can ask for two calls at once. The terminal used to replace the open prompt with the new one, and the replaced prompt counted as refused with an interrupt, so Claude Code stopped the subagent and reported it stopped by the user. Prompts now wait their turn and show one after another, each with the key guard; Ctrl+C on a dialog closes only that dialog, and a prompt behind the diff viewer's help shows again when the help closes. A session nobody can ask questions in now refuses Claude's questions saying so, instead of as a dismissal that stopped the turn ([D96](DECISIONLOG.md#d96))
+
+- **The terminal shows the session's artifacts.** Each item is a card in the transcript where it was made, with its type, version, size, id and the day it's kept until (a file the session wrote never expires), and the session's first item explains the rule once; a new version moves the card, and a removed item's card says it's gone. `/artifacts` lists them and opens one: Markdown rendered, CSV and TSV as tables, code highlighted, HTML, SVG and Mermaid as source with `o` to open them in the browser, other files in the system's viewer. `/artifacts save ID [PATH]` copies one into the project, asking before it replaces a file. `/shared` lists the shared files with their ids and the day each is kept until, and `/shared save` records the copy. `/sessions` and the open menu flag sessions whose unsaved items expire within 7 days, and the start screen lists them once a day with the command that opens each ([D106](docs/decisions/d106.md))
+
+- **An `artifact` tool, and a bucket for each session.** The agent makes documents, code, Mermaid diagrams, SVG, HTML pages, CSV and TSV tables, JSON and text with the `artifact` tool, in versions (the same id makes a new one, every one is kept); the answer is short, it writes nothing in the project (so read-only runs have it), and a deny rule hides it. Each session's bucket holds those, the renderable files its tools wrote and the files shared from the phone, each with when it goes: artifacts and shared files are kept until 30 days after the session was last used, a written file is never deleted. Another session's agent can't read a session's artifacts ([D106](docs/decisions/d106.md))
+- **A phone sees a session's artifacts.** `GET /v1/sessions/{id}/artifacts` lists the bucket, `…/artifacts/{aid}` gives an item's record and versions, and `…/artifacts/{aid}/content[?version=N]` its bytes under D105's rules, HTML and SVG with a sandboxing `content-security-policy`. `POST …/artifacts/{aid}/save` copies one into the session's folder, never over a file (409 `exists`) and never outside it, and records the copy. The `artifact` event and the snapshot's `artifacts` place each item in the transcript; the session list's `bucket` says how many items are unsaved and when they go. `/v1/machine` lists `artifacts` ([D106](docs/decisions/d106.md))
+- **`telchar session list` flags sessions whose unsaved artifacts expire within 7 days,** and `--json` gives each session's `bucket` ([D106](docs/decisions/d106.md))
+
+- **A phone opens a session's files.** `HEAD` and `GET /v1/sessions/{id}/files/open?path=PATH` send a file in the session's folder, its shared folder, or one its tools read, wrote or edited (or that was attached with `-f`); anything else looks missing. Secret files and Telchar's own are refused, through links too. Over 10 MiB a download asks first with the exact size, over 100 MiB it never opens; ranges resume a cut download, the type comes from the name alone with `nosniff`, at most four transfers run at once, a stalled one is reset, and each open is audited. `/v1/machine` lists `session_files` ([D105](docs/decisions/d105.md))
+- **A phone shares documents and images with a session.** `POST /v1/sessions/{id}/uploads` and `PUT` pieces of up to 1 MiB survive a lost signal and a gateway restart; the finished file's checksum and type are checked, and it goes in the session's shared folder (`sessions/<id>/shared/` in the data folder, owner-only), never over a file there. A message names it with `shared`, and the agent is told its path. Up to 100 MiB, asking first over 10 MiB; quotas per device and per machine. `/v1/machine` lists `share_upload` ([D105](docs/decisions/d105.md))
+- **A session's shared files are its own.** Its agent reads them without asking but can't change them; no other session's agent can read them, through Telchar's tools, shell commands, the sandbox or Claude Code's own tools ([D105](docs/decisions/d105.md))
+- **Shared files are kept until 30 days after the session was last used:** a prompt (at the terminal, from the phone or from a foreground session on the bus), opening the session, opening or sharing a file, or saving one. Automations' turns don't count, and deleting the session deletes them. `/shared` lists them with that date, and `/shared save NAME [PATH]` copies one into the project ([D105](docs/decisions/d105.md))
 
 - **The old CodeSmith names no longer work.** 1.0 doesn't read them, as
   1.1 was to: each one Telchar finds gets a message naming the new one.

@@ -1,1 +1,0 @@
-- **Opening a session no longer shows a note about the mouse.** The one-time "The mouse is on: drag to select and copy" toast is gone: too many popups on start get in the way. `/mouse` still turns the mouse off or on, with its own note when you use it, and `/help` lists it
