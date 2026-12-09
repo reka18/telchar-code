@@ -1,8 +1,8 @@
 # Auto mode for interactive sessions, as Claude Code's (D113)
 
-Status: **proposed; the maintainer's answer of 2026-12-09 on the cycle
-is in [Answered](#answered-by-the-maintainer-2026-12-09), the other
-questions are open.** Nothing here is built. Decision:
+Status: **proposed; the maintainer's answers of 2026-12-09 are in
+[Answered](#answered-by-the-maintainer-2026-12-09), five questions
+still open.** Nothing here is built. Decision:
 [D113](../decisions/d113.md). Goes with [D112](../decisions/d112.md)
 (inline asks), whose option "Yes, and switch to auto mode" it adds.
 
@@ -136,7 +136,7 @@ Code's `default`, `plan` and `auto` under Telchar's names:
   (`agent.cycle`, as today), since Shift+Tab reaches only Build and
   Plan. Tab onto `plan` shows `⏸ plan mode on`. Completion keeps Tab in
   the input box's popups, as now
-  ([Q1](#q1-what-tab-does)).
+  (decided 2026-12-09).
 - **Accept edits isn't in the cycle.** It stays as a mode you choose
   outside it, because it costs little: on Claude Code's route it is
   Claude Code's own `acceptEdits`, and on Telchar's tools it is one
@@ -264,8 +264,7 @@ the suffix). Its usage counts in the session's cost and shows apart
 
 Claude Code uses a fixed capable model. Telchar runs on any provider,
 local ones included, and a small local model may judge badly, which in
-auto means approving what it shouldn't. Proposed
-([Q2](#q2-the-classifier-model)):
+auto means approving what it shouldn't. Decided 2026-12-09:
 
 - `autoMode.model` (`provider/model`) in the global config picks it.
 - Unset, it is **the session's own model** when that model's provider
@@ -343,7 +342,7 @@ In the global `telchar.json` only:
 ### Claude Code's own tools
 
 On the [D96](../../DECISIONLOG.md#d96) route, Claude Code checks its own
-calls. Proposed ([Q3](#q3-claude-codes-own-tools-route)):
+calls. Decided 2026-12-09:
 
 - **Telchar's mode is Claude Code's.** Telchar passes `--permission-mode`
   for the starting mode, and Shift+Tab sends Claude Code's own mode
@@ -379,7 +378,7 @@ calls. Proposed ([Q3](#q3-claude-codes-own-tools-route)):
 ### Headless agents and `--auto`
 
 Today's `--auto` and `"asks": "auto"` approve everything no rule denies.
-Proposed ([Q4](#q4-headless-asks-auto)):
+Decided 2026-12-09:
 
 - **Keep them as they are,** since agents' `agent.json` files, services
   and scripts rely on them; the wizard and docs word it "approve
@@ -491,46 +490,21 @@ ask a person.
   (`⏸ build mode on`, `⏸ plan mode on`, `⏵⏵ auto mode on`). Accept
   edits isn't in the cycle. On Claude Code's route the three map to
   Claude Code's `default`, `plan` and `auto`.
+- **Tab keeps cycling the primary agents,** your own included, and the
+  agent it lands on fills the Build slot (was Q1, option A).
+- **The classifier model:** `autoMode.model` if set; otherwise the
+  session's own model on a tested hosted provider; otherwise auto mode
+  is unavailable and Shift+Tab skips it (was Q2, option A).
+- **Claude Code's own-tools route uses Claude Code's own auto mode:**
+  Telchar sets Claude Code's permission mode and Claude Code's
+  classifier decides (was Q3, option A).
+- **Headless:** `"asks": "auto"` and `--auto` stay as they are;
+  `"asks": "auto-mode"` and `--permission-mode auto` add the classifier
+  (was Q4, option A).
 
 ## Questions
 
-Each lists the recommended option first.
-
-### Q1. What Tab does
-
-Shift+Tab now covers Build and Plan; today Tab cycles every primary
-agent, your own included.
-
-- **A (recommended):** Tab keeps cycling the primary agents
-  (`agent.cycle`, as today); the agent it lands on fills the Build
-  slot, and landing on `plan` is Plan mode. Your own agents keep a
-  one-key way in, and nothing changes for those who use it.
-- B: Tab does completion only, as in Claude Code; agents are switched
-  with `/agent` and `ctrl+x a`, and `agent.cycle` defaults to `none`.
-
-### Q2. The classifier model
-
-- **A (recommended):** `autoMode.model`; unset, the session's model on
-  a tested hosted provider, and auto unavailable elsewhere until it's
-  set.
-- B: always the session's model, with a warning on local ones.
-- C: `autoMode.model` required everywhere.
-
-### Q3. Claude Code's own tools route
-
-- **A (recommended):** pass the mode to Claude Code and let its own
-  classifier decide; Telchar shows its mode and blocks.
-- B: keep Claude Code in its own mode and run Telchar's classifier on
-  each relayed ask (only asks Claude Code would show reach Telchar, so
-  this would judge far fewer calls).
-
-### Q4. Headless `"asks": "auto"`
-
-- **A (recommended):** keep it and `--auto` as they are, reworded; add
-  `"asks": "auto-mode"` and `--permission-mode auto` for the classifier.
-- B: make `"auto"` mean the classifier (stricter) and rename today's to
-  `"approve"`, with `agent.json` version 3 and a migration.
-- C: no auto mode for headless runs yet.
+Still open. Each lists the recommended option first.
 
 ### Q5. Accept edits outside the cycle
 
