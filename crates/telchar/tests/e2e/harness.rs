@@ -110,6 +110,9 @@ impl Env {
         for d in [&e.home, &e.project, &e.config_dir, &e.data] {
             std::fs::create_dir_all(d).unwrap();
         }
+        // Telchar's own data folder exists, as after a first run (the
+        // rename tests remove it to stand for a fresh one).
+        std::fs::create_dir_all(e.data.join("telchar")).unwrap();
         if have("git", "--version") {
             e.git(&["init", "-q", "-b", "main"]);
             e.write("README.md", "# demo\n");
