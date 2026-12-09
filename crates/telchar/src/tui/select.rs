@@ -277,14 +277,21 @@ pub fn joined(rows: &[String], joins: &[Option<Join>], sel: &Sel) -> String {
         // A continuation row's indent is furniture, wherever the
         // selection starts.
         let from = join.map_or(from, |j| from.max(j.indent));
+        let to = to.min(width(s));
+        let piece = cols(s, from, to);
+        let piece = piece.trim_end();
         if n > 0 {
             match join {
-                Some(j) => out.extend(std::iter::repeat_n(' ', j.gap as usize)),
+                // The dropped spaces only before text: a copy ending in
+                // a continuation row's indent ends with no spaces.
+                Some(j) if !piece.is_empty() => {
+                    out.extend(std::iter::repeat_n(' ', j.gap as usize))
+                }
+                Some(_) => {}
                 None => out.push('\n'),
             }
         }
-        let to = to.min(width(s));
-        out.push_str(cols(s, from, to).trim_end());
+        out.push_str(piece);
     }
     out
 }

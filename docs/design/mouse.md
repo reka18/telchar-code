@@ -201,14 +201,17 @@ opens: Telchar never draws a link whose target differs from its text.
   existing selection), so typing replaces it, as with Shift+arrows.
 - A selection stays within one area: a drag that starts in the transcript
   doesn't run into the prompt.
-- **Every row of text is selectable** (the maintainer, 2026-12-09, after
-  a drag over the "installed twice" notice copied nothing): notices and
+- **Every row of text is selectable** ([D115](../decisions/d115.md); the
+  maintainer, 2026-12-09, after a drag over the "installed twice" notice
+  copied nothing): notices and
   the welcome line are transcript rows; the tab strip, the header and the
   status line are each a band of screen rows, selected by cell from the
   frame as drawn, and a selection that starts in one stays in it.
 - **A drag with no press before it** starts a selection where it first
   moved: a terminal may keep the click that brings its window to the
-  front and pass on only the drag.
+  front and pass on only the drag. A drag whose press landed in the
+  prompt or a dialog selects nothing, and a press-less drag counts toward
+  no double click. A band selection is dropped when its band moves.
 
 ### What text is copied
 

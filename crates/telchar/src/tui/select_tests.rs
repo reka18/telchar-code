@@ -208,10 +208,16 @@ fn dragging_past_the_edge_scrolls_and_a_click_or_esc_clears() {
     // Too slow: back to a single click.
     app.select_event(Press::Down, 7, 5, t + std::time::Duration::from_secs(9));
     assert_eq!(app.select.unwrap().mode, Mode::Char);
-    // In a dialog, nothing is selected.
+    // In a dialog, nothing is selected: not by its press, its drag, or
+    // its release.
     app.set_modal(Some(super::super::app::Modal::Help(0)));
-    app.select_event(Press::Down, 7, 5, t + std::time::Duration::from_secs(20));
+    let at = t + std::time::Duration::from_secs(20);
+    app.select_copy.set(false);
+    app.select_event(Press::Down, 7, 5, at);
+    app.select_event(Press::Drag, 12, 6, at);
     assert!(app.select.is_none());
+    app.select_event(Press::Up, 12, 6, at);
+    assert!(app.select.is_none() && !app.select_copy.get());
 }
 
 #[test]
@@ -368,4 +374,119 @@ fn a_drag_with_no_press_before_it_starts_a_selection() {
     let mut app = App::default();
     app.select_event(Press::Drag, 5, 3, now);
     assert!(app.select.is_none());
+}
+
+/// A press in the prompt, or in a dialog, dragged on into the transcript
+/// or a band and let go there, selects and copies nothing (only a drag
+/// whose press never came starts a selection).
+#[test]
+fn a_drag_from_the_prompt_or_a_dialog_selects_nothing() {
+    use super::super::app::{App, Modal};
+    use super::super::mouse::Areas;
+    let setup = || {
+        let mut app = App::default();
+        app.areas.set(Areas {
+            header: Some(Rect::new(0, 0, 40, 1)),
+            transcript: Some(Rect::new(0, 1, 40, 8)),
+            prompt: Some(Rect::new(0, 9, 40, 2)),
+            ..Default::default()
+        });
+        app.select_geom.set(Geom {
+            area: Rect::new(1, 1, 38, 8),
+            start: 0,
+            len: 8,
+        });
+        app.clipboard = Some("kept".into());
+        app
+    };
+    let now = std::time::Instant::now();
+    // From the prompt into the transcript, then the header.
+    let mut app = setup();
+    app.select_event(Press::Down, 3, 10, now);
+    assert!(app.press_elsewhere);
+    app.select_event(Press::Drag, 3, 5, now);
+    app.select_event(Press::Drag, 9, 0, now);
+    assert!(app.select.is_none());
+    app.select_event(Press::Up, 9, 0, now);
+    assert!(app.select.is_none() && !app.select_copy.get());
+    assert_eq!(app.clipboard.as_deref(), Some("kept"));
+    assert!(!app.press_elsewhere, "the release ends it");
+    // After that release, a press-less drag selects again.
+    app.select_event(Press::Drag, 3, 5, now);
+    assert!(app.select.is_some());
+    // From a dialog: nothing, while the dialog is open or after it closed
+    // under the drag.
+    let mut app = setup();
+    app.set_modal(Some(Modal::Help(0)));
+    app.select_event(Press::Down, 7, 5, now);
+    app.select_event(Press::Drag, 9, 5, now);
+    assert!(app.select.is_none());
+    app.set_modal(None);
+    app.select_event(Press::Drag, 12, 5, now);
+    app.select_event(Press::Up, 12, 5, now);
+    assert!(app.select.is_none() && !app.select_copy.get());
+    assert_eq!(app.clipboard.as_deref(), Some("kept"));
+}
+
+/// A press-less drag isn't a click: a press right after it on the same
+/// cell is a single click, not a double.
+#[test]
+fn a_pressless_drag_counts_toward_no_double_click() {
+    use super::super::app::App;
+    use super::super::mouse::Areas;
+    let mut app = App::default();
+    app.areas.set(Areas {
+        transcript: Some(Rect::new(0, 1, 40, 8)),
+        ..Default::default()
+    });
+    app.select_geom.set(Geom {
+        area: Rect::new(1, 1, 38, 8),
+        start: 0,
+        len: 8,
+    });
+    let now = std::time::Instant::now();
+    app.select_event(Press::Drag, 5, 3, now);
+    app.select_event(Press::Up, 5, 3, now);
+    app.select_event(Press::Down, 5, 3, now);
+    assert_eq!(app.select.unwrap().mode, Mode::Char);
+}
+
+/// A band selection is by screen cell: a resize, or its band moving,
+/// drops it.
+#[test]
+fn a_band_selection_is_dropped_when_its_band_moves() {
+    use super::super::app::App;
+    use super::super::mouse::Areas;
+    let mut app = App::default();
+    let areas = Areas {
+        header: Some(Rect::new(0, 0, 40, 1)),
+        transcript: Some(Rect::new(0, 1, 40, 8)),
+        ..Default::default()
+    };
+    app.areas.set(areas);
+    let now = std::time::Instant::now();
+    app.select_event(Press::Down, 2, 0, now);
+    app.select_event(Press::Drag, 6, 0, now);
+    assert!(app.select_band.is_some());
+    app.resized();
+    assert!(app.select.is_none() && app.select_band.is_none());
+    // The header moved down a row (a tab strip appeared): the next event
+    // drops the old selection before anything else.
+    app.select_event(Press::Down, 2, 0, now + std::time::Duration::from_secs(1));
+    app.select_event(Press::Drag, 6, 0, now + std::time::Duration::from_secs(1));
+    app.areas.set(Areas {
+        header: Some(Rect::new(0, 1, 40, 1)),
+        ..areas
+    });
+    app.select_event(Press::Up, 6, 0, now + std::time::Duration::from_secs(1));
+    assert!(app.select.is_none() && !app.select_copy.get());
+}
+
+#[test]
+fn a_copy_ending_in_a_continuation_rows_indent_has_no_trailing_spaces() {
+    let r = rows(&["error: one", "       two"]);
+    let joins = vec![None, Some(Join { indent: 7, gap: 1 })];
+    // From "one" to inside the second row's indent.
+    let s = sel((1, 7), (0, 3), Mode::Char);
+    assert_eq!(joined(&r, &joins, &s), "one");
 }

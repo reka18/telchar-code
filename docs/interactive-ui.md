@@ -149,8 +149,9 @@ installed twice", errors), the tab strip, the header and the status line:
   as one), **triple-click** a line;
 - **dragging past the top or bottom** scrolls the transcript, and the
   selection grows with it;
-- a selection in the tab strip, the header or the status line stays on
-  that row;
+- a selection in the tab strip, the header or the status line stays
+  within it (the vertical tab strip's rows, or the header's or status
+  line's one row), and a resize drops it;
 - a line that wrapped onto several rows copies as the one line it is
   (prompts, notices and errors), without the wrap's line breaks or the
   indent of its later rows;

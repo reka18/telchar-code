@@ -191,7 +191,9 @@ async fn twice(e: &Env) -> Option<(Ui, String)> {
     let mine = std::path::Path::new(crate::harness::BIN).parent().unwrap();
     let path = format!("{}:{}:/usr/bin:/bin", mine.display(), other.display());
     let mut ui = Ui::start_env(e, "", &[("PATH", &path)], &["TELCHAR_NO_SPLIT_CHECK"])?;
-    ui.wait_for("you don't use.").await;
+    // Where the notice wraps depends on the paths in it (the checkout,
+    // the target folder, TMPDIR), so nothing waits on text past its start.
+    ui.wait_for("Telchar is installed twice").await;
     let me = std::path::Path::new(crate::harness::BIN)
         .canonicalize()
         .unwrap();
@@ -202,6 +204,23 @@ async fn twice(e: &Env) -> Option<(Ui, String)> {
         fake.canonicalize().unwrap().display()
     );
     Some((ui, notice))
+}
+
+/// The last cell of the notice that starts at `start`, however it
+/// wrapped: the last character of the last row before a blank one.
+async fn notice_end(ui: &mut Ui, start: (u16, u16)) -> (u16, u16) {
+    ui.wait_still(Duration::from_millis(300)).await;
+    let screen = ui.term.screen();
+    let (rows, _) = screen.size();
+    let row_text = |r: u16| screen.contents_between(r, 0, r, 200);
+    let mut last = start.1;
+    while last + 1 < rows && !row_text(last + 1).trim().is_empty() {
+        last += 1;
+    }
+    let text = row_text(last);
+    let end = text.trim_end().chars().count() as u16;
+    assert!(end > 0, "{}", screen.contents());
+    (end - 1, last)
 }
 
 /// The last cell of `text` on screen: its column and row.
@@ -228,8 +247,11 @@ async fn a_drag_over_the_installed_twice_notice_copies_its_text() {
         return;
     };
     let start = find(&mut ui, "Telchar is installed twice").await;
-    let end = find_end(&mut ui, "you don't use.").await;
-    assert!(end.1 > start.1, "the notice wraps in this test");
+    let end = notice_end(&mut ui, start).await;
+    // The notice is longer than the 100-column screen whatever its paths
+    // (its words alone are), so it always wraps here.
+    assert!(notice.chars().count() > 100);
+    assert!(end.1 > start.1, "the notice wraps");
     let from = ui.screen.len();
     drag(&mut ui, start, end).await;
     copied(&e, &notice).await;

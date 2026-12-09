@@ -45,6 +45,11 @@ impl Areas {
             .flatten()
             .find(|r| r.contains(Position::new(col, row)))
     }
+
+    /// Whether `r` is still one of the bands, where it was.
+    pub fn is_band(&self, r: Rect) -> bool {
+        [self.tabs, self.header, self.status].contains(&Some(r))
+    }
 }
 
 /// What a wheel notch at a cell scrolls.

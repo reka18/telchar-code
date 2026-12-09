@@ -1926,6 +1926,10 @@ fn draw_band_selection(f: &mut Frame, app: &App) {
     let (Some(band), Some(sel)) = (app.select_band, &app.select) else {
         return;
     };
+    // The band moved since it was selected: its cells hold other text.
+    if !app.areas.get().is_band(band) {
+        return;
+    }
     let band = band.intersection(f.area());
     let rows = super::select::band_rows(f.buffer_mut(), band);
     let geom = super::select::band_geom(band);
@@ -1954,7 +1958,6 @@ fn draw_frame(f: &mut Frame, app: &App) {
                 draw_modal(f, main, m, app);
             }
         }
-        draw_band_selection(f, app);
         super::toast::draw(f.buffer_mut(), full, &app.toasts);
         return;
     };
@@ -2174,6 +2177,10 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
         line
     };
     f.render_widget(Paragraph::new(Line::from(line)), status);
+    // A selection in the tab strip, the header or the status line, before
+    // any popup or dialog is drawn over them, so their cells are never
+    // read or reversed.
+    draw_band_selection(f, app);
 
     if app.modal().is_none() {
         draw_popup(f, app, body, input);
