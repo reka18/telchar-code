@@ -12,6 +12,14 @@ fn fake(dir: &Path, version: &str) -> PathBuf {
     p.canonicalize().unwrap()
 }
 
+/// Places with no cargo folders and no dpkg lists.
+fn none() -> Places {
+    Places {
+        cargo_bins: vec![],
+        dpkg_info: "/nonexistent/dpkg/info".into(),
+    }
+}
+
 fn path_of<P: AsRef<OsStr>>(dirs: &[P]) -> OsString {
     std::env::join_paths(dirs).unwrap()
 }
@@ -97,25 +105,31 @@ fn the_notice_names_both_paths_and_versions_and_what_path_runs() {
         path: "/home/u/.cargo/bin/telchar".into(),
         version: "0.7.0".into(),
     };
-    let n = notice(&me, std::slice::from_ref(&other), Some(&other.path)).unwrap();
+    let n = notice(
+        &me,
+        std::slice::from_ref(&other),
+        Some(&other.path),
+        &none(),
+    )
+    .unwrap();
     assert!(n.contains("/opt/telchar/bin/telchar (0.8.0 (aaa))"), "{n}");
-    assert!(n.contains("/home/u/.cargo/bin/telchar (0.7.0)"), "{n}");
+    assert!(n.contains("/home/u/.cargo/bin/telchar (0.7.0; "), "{n}");
     assert!(n.contains("runs /home/u/.cargo/bin/telchar"), "{n}");
-    let n = notice(&me, std::slice::from_ref(&other), Some(&me.path)).unwrap();
+    let n = notice(&me, std::slice::from_ref(&other), Some(&me.path), &none()).unwrap();
     assert!(n.contains("runs this one"), "{n}");
     // The same version and build elsewhere: nothing to say.
     let same = Copy {
         version: me.version.clone(),
         ..other.clone()
     };
-    assert_eq!(notice(&me, &[same], Some(&me.path)), None);
+    assert_eq!(notice(&me, &[same], Some(&me.path), &none()), None);
     // Same version, another build: said.
     let rebuilt = Copy {
         version: "0.8.0 (bbb)".into(),
         ..other
     };
-    assert!(notice(&me, &[rebuilt], None).is_some());
-    assert_eq!(notice(&me, &[], None), None);
+    assert!(notice(&me, &[rebuilt], None, &none()).is_some());
+    assert_eq!(notice(&me, &[], None, &none()), None);
 }
 
 #[test]
@@ -200,7 +214,12 @@ fn the_notice_comes_exactly_when_a_copy_differs() {
                         version: versions[code / k.pow(i as u32) % k].into(),
                     })
                     .collect();
-                let n = notice(&me, &others, others.first().map(|c| c.path.as_path()));
+                let n = notice(
+                    &me,
+                    &others,
+                    others.first().map(|c| c.path.as_path()),
+                    &none(),
+                );
                 let differ: Vec<&Copy> =
                     others.iter().filter(|o| o.version != me.version).collect();
                 assert_eq!(n.is_some(), !differ.is_empty(), "{me:?} {others:?}");
@@ -212,4 +231,129 @@ fn the_notice_comes_exactly_when_a_copy_differs() {
             }
         }
     }
+}
+
+#[test]
+fn each_installer_is_told_by_where_the_copy_is() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    // Homebrew: in a Cellar, and through the prefix's link into it.
+    let cellar = fake(&root.join("opt/homebrew/Cellar/telchar/1.0.0/bin"), "1.0.0");
+    let linked = root.join("opt/homebrew/bin");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(&cellar, linked.join("telchar")).unwrap();
+    assert_eq!(installer_of(&cellar, &none()), Installer::Homebrew);
+    assert_eq!(
+        installer_of(&linked.join("telchar"), &none()),
+        Installer::Homebrew
+    );
+    assert_eq!(
+        installer_of(Path::new("/home/linuxbrew/.linuxbrew/bin/telchar"), &none()),
+        Installer::Homebrew
+    );
+    // apt: a file dpkg lists for the telchar package, plain or per arch.
+    let usr = fake(&root.join("usr/bin"), "0.9.0");
+    let info = root.join("dpkg/info");
+    std::fs::create_dir_all(&info).unwrap();
+    let places = Places {
+        cargo_bins: vec![root.join("home/.cargo/bin")],
+        dpkg_info: info.clone(),
+    };
+    assert_eq!(
+        installer_of(&usr, &places),
+        Installer::Other,
+        "not listed yet"
+    );
+    std::fs::write(info.join("other.list"), format!("{}\n", usr.display())).unwrap();
+    assert_eq!(
+        installer_of(&usr, &places),
+        Installer::Other,
+        "another package's"
+    );
+    std::fs::write(
+        info.join("telchar:amd64.list"),
+        format!("/.\n/usr\n{}\n", usr.display()),
+    )
+    .unwrap();
+    assert_eq!(installer_of(&usr, &places), Installer::Apt);
+    assert!(dpkg_owns(&usr, &info));
+    assert!(!dpkg_owns(&usr, Path::new("/nonexistent")));
+    // cargo: in a cargo folder.
+    let cargo = fake(&root.join("home/.cargo/bin"), "0.8.0");
+    assert_eq!(installer_of(&cargo, &places), Installer::Cargo);
+    // Anything else: install.sh or by hand.
+    let local = fake(&root.join("home/.local/bin"), "1.0.0");
+    assert_eq!(installer_of(&local, &places), Installer::Other);
+    assert_eq!(
+        installer_of(Path::new("/nowhere/telchar"), &places),
+        Installer::Other
+    );
+}
+
+#[test]
+fn each_installer_names_its_upgrade_and_remove_commands() {
+    let p = Path::new("/home/u/.local/bin/telchar");
+    let cases = [
+        (
+            Installer::Homebrew,
+            "brew upgrade telchar",
+            "brew uninstall telchar",
+        ),
+        (
+            Installer::Apt,
+            "sudo apt update && sudo apt install --only-upgrade telchar",
+            "sudo apt remove telchar",
+        ),
+        (
+            Installer::Cargo,
+            "cargo install --locked --git https://github.com/reka18/telchar-code telchar",
+            "cargo uninstall telchar",
+        ),
+        (
+            Installer::Other,
+            "/home/u/.local/bin/telchar upgrade",
+            "rm /home/u/.local/bin/telchar",
+        ),
+    ];
+    for (i, up, rm) in cases {
+        assert_eq!(i.upgrade(p), up);
+        assert_eq!(i.remove(p), rm);
+    }
+    // A path with spaces or quotes is one quoted shell word.
+    let odd = Path::new("/Users/a b/it's/telchar");
+    assert_eq!(
+        Installer::Other.remove(odd),
+        "rm '/Users/a b/it'\\''s/telchar'"
+    );
+    assert_eq!(
+        Installer::Other.upgrade(Path::new("/x/$(boom)/telchar")),
+        "'/x/$(boom)/telchar' upgrade"
+    );
+}
+
+/// The maintainer's machine (2026-12-09): a copy in ~/.local/bin and a
+/// Homebrew one. The notice says, in one line, how to upgrade or remove
+/// the other.
+#[test]
+fn the_notice_says_how_to_upgrade_or_remove_each_other_copy() {
+    let me = Copy {
+        path: "/Users/u/.local/bin/telchar".into(),
+        version: "1.0.0 (aaa)".into(),
+    };
+    let brew = Copy {
+        path: "/opt/homebrew/Cellar/telchar/1.0.0/bin/telchar".into(),
+        version: "1.0.0 (bbb)".into(),
+    };
+    let n = notice(&me, std::slice::from_ref(&brew), Some(&brew.path), &none()).unwrap();
+    assert_eq!(
+        n,
+        "Telchar is installed twice: this is /Users/u/.local/bin/telchar (1.0.0 (aaa)), and PATH also has /opt/homebrew/Cellar/telchar/1.0.0/bin/telchar (1.0.0 (bbb); Homebrew: `brew upgrade telchar`, or `brew uninstall telchar`). `telchar` runs /opt/homebrew/Cellar/telchar/1.0.0/bin/telchar; remove the one you don't use."
+    );
+    assert_eq!(n.lines().count(), 1);
+    // Seen from the Homebrew copy, the other is install.sh's or by hand.
+    let n = notice(&brew, std::slice::from_ref(&me), Some(&brew.path), &none()).unwrap();
+    assert!(
+        n.contains("(1.0.0 (aaa); install.sh or by hand: `/Users/u/.local/bin/telchar upgrade`, or `rm /Users/u/.local/bin/telchar`)"),
+        "{n}"
+    );
 }

@@ -2987,6 +2987,9 @@ fn install_sh_puts_the_releases_tmux_beside_the_binary() {
             .env("TELCHAR_BASE_URL", format!("file://{}", rel.display()))
             .env("TELCHAR_INSTALL_DIR", &bin)
             .env("TELCHAR_NO_PROMPT", "1")
+            // Only PATH is looked in for another Telchar, never the
+            // machine's Homebrew or /usr/local.
+            .env("TELCHAR_INSTALL_PLACES", "")
             .env("TMPDIR", dir.path())
             .output()
             .unwrap();
@@ -3011,6 +3014,372 @@ fn install_sh_puts_the_releases_tmux_beside_the_binary() {
             assert_eq!(left.len(), 1, "{left:?}");
         } else {
             assert!(!dir.path().join("home/.local/libexec").exists(), "{err}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// install.sh and another Telchar already installed (the maintainer,
+// 2026-12-09: "detect a duplicate installation and ask the user to upgrade
+// the existing installation instead, or remove it first")
+
+mod install_twice {
+    use super::*;
+
+    /// This machine's release target, if releases are built for it.
+    fn target() -> Option<&'static str> {
+        Some(match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => "aarch64-apple-darwin",
+            ("macos", "x86_64") => "x86_64-apple-darwin",
+            ("linux", "x86_64") => "x86_64-unknown-linux-musl",
+            ("linux", "aarch64") => "aarch64-unknown-linux-musl",
+            _ => return None,
+        })
+    }
+
+    /// A temp world: a release of 2.0.0 to install from (`file://`), a
+    /// home, an install dir, and a folder of stand-in tools put first on
+    /// PATH. Nothing outside it is looked in: `TELCHAR_INSTALL_PLACES`
+    /// names only its own folders and PATH only the system's tools.
+    struct World {
+        dir: tempfile::TempDir,
+    }
+
+    impl World {
+        fn new() -> Option<World> {
+            if !have_system_tools() {
+                return None;
+            }
+            let target = target()?;
+            let dir = tempfile::tempdir().unwrap();
+            let w = World { dir };
+            let name = format!("telchar-2.0.0-{target}");
+            let stage = w.root().join("stage").join(&name);
+            fs::create_dir_all(&stage).unwrap();
+            fs::write(stage.join("telchar"), "#!/bin/sh\necho 'telchar 2.0.0'\n").unwrap();
+            let rel = w.root().join("release");
+            fs::create_dir_all(&rel).unwrap();
+            let ok = Command::new("/usr/bin/tar")
+                .env("COPYFILE_DISABLE", "1")
+                .arg("-C")
+                .arg(w.root().join("stage"))
+                .arg("-czf")
+                .arg(rel.join(format!("{name}.tar.gz")))
+                .arg(&name)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            let sum = sha256(&rel.join(format!("{name}.tar.gz")));
+            fs::write(rel.join("SHA256SUMS"), format!("{sum}  {name}.tar.gz\n")).unwrap();
+            fs::create_dir_all(w.stubs()).unwrap();
+            fs::create_dir_all(w.root().join("home")).unwrap();
+            Some(w)
+        }
+
+        fn root(&self) -> PathBuf {
+            self.dir.path().canonicalize().unwrap()
+        }
+
+        fn home(&self) -> PathBuf {
+            self.root().join("home")
+        }
+
+        fn bin(&self) -> PathBuf {
+            self.home().join(".local/bin")
+        }
+
+        fn stubs(&self) -> PathBuf {
+            self.root().join("stubs")
+        }
+
+        /// A `telchar` at `rel` (under the world), printing `version`.
+        fn copy(&self, rel: &str, version: &str) -> PathBuf {
+            let p = self.root().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            telchar_test_support::write_executable(
+                &p,
+                format!("#!/bin/sh\necho 'telchar {version}'\n"),
+            );
+            p
+        }
+
+        fn stub(&self, name: &str, body: &str) {
+            telchar_test_support::write_executable(self.stubs().join(name), body);
+        }
+
+        /// install.sh with `path` folders (under the world) on PATH, after
+        /// the stand-ins and before the system's tools.
+        fn command(&self, path: &[&str], env: &[(&str, &str)]) -> Command {
+            let mut dirs = vec![self.stubs().display().to_string()];
+            dirs.extend(
+                path.iter()
+                    .map(|d| self.root().join(d).display().to_string()),
+            );
+            dirs.push("/usr/bin:/bin:/usr/sbin:/sbin".into());
+            let mut c = Command::new("/bin/sh");
+            c.arg(repo_root().join("install.sh"))
+                .env_clear()
+                .env("PATH", dirs.join(":"))
+                .env("HOME", self.home())
+                .env("TELCHAR_VERSION", "2.0.0")
+                .env(
+                    "TELCHAR_BASE_URL",
+                    format!("file://{}", self.root().join("release").display()),
+                )
+                .env("TELCHAR_INSTALL_DIR", self.bin())
+                .env("TELCHAR_NO_PROMPT", "1")
+                .env(
+                    "TELCHAR_INSTALL_PLACES",
+                    self.root().join("places").display().to_string(),
+                )
+                .env("TMPDIR", self.root())
+                .envs(env.iter().copied());
+            c
+        }
+
+        /// Run install.sh with no terminal: whether it succeeded, and its
+        /// stderr.
+        fn run(&self, path: &[&str], env: &[(&str, &str)]) -> (bool, String) {
+            let out = self.command(path, env).output().unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        }
+
+        fn installed(&self) -> bool {
+            self.bin().join("telchar").is_file()
+        }
+    }
+
+    /// Stopped without a terminal: nothing installed, no failure banner,
+    /// and how to go on said.
+    fn stopped(w: &World, ok: bool, err: &str) {
+        assert!(!ok, "{err}");
+        assert!(!w.installed(), "{err}");
+        assert!(err.contains("nothing installed"), "{err}");
+        assert!(err.contains("TELCHAR_INSTALL_ANYWAY=1"), "{err}");
+        assert!(!err.contains("forge failed"), "no failure banner: {err}");
+    }
+
+    #[test]
+    fn no_other_copy_installs_as_before() {
+        let Some(w) = World::new() else { return };
+        let (ok, err) = w.run(&[], &[]);
+        assert!(ok, "{err}");
+        assert!(w.installed());
+        assert!(!err.contains("already installed"), "{err}");
+        assert!(!err.contains("Install another copy"), "{err}");
+        assert!(err.contains("installed telchar 2.0.0"), "{err}");
+    }
+
+    /// Homebrew's copy: its prefix's link into the Cellar, found through
+    /// `brew --prefix` even off PATH.
+    #[test]
+    fn a_homebrew_copy_is_named_with_brews_commands() {
+        let Some(w) = World::new() else { return };
+        let cellar = w.copy("brew/Cellar/telchar/1.0.0/bin/telchar", "1.0.0");
+        fs::create_dir_all(w.root().join("brew/bin")).unwrap();
+        std::os::unix::fs::symlink(&cellar, w.root().join("brew/bin/telchar")).unwrap();
+        w.stub(
+            "brew",
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = --prefix ] && echo '{}' && exit 0\nexit 1\n",
+                w.root().join("brew").display()
+            ),
+        );
+        let (ok, err) = w.run(&[], &[]);
+        stopped(&w, ok, &err);
+        let shown = w.root().join("brew/bin/telchar");
+        assert!(
+            err.contains(&format!(
+                "already installed at {} (Homebrew)",
+                shown.display()
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains("To upgrade that copy instead: brew upgrade telchar"),
+            "{err}"
+        );
+        assert!(
+            err.contains("To remove it first:           brew uninstall telchar"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_apt_copy_is_named_with_apts_commands() {
+        let Some(w) = World::new() else { return };
+        let usr = w.copy("places/telchar", "1.0.0");
+        // dpkg says the telchar package owns that file, and nothing else.
+        w.stub(
+            "dpkg",
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = -S ] && [ \"$2\" = '{0}' ] && echo 'telchar: {0}' && exit 0\necho \"dpkg-query: no path found matching pattern $2\" >&2\nexit 1\n",
+                usr.display()
+            ),
+        );
+        let (ok, err) = w.run(&[], &[]);
+        stopped(&w, ok, &err);
+        assert!(err.contains(&format!("{} (apt)", usr.display())), "{err}");
+        assert!(
+            err.contains("sudo apt update && sudo apt install --only-upgrade telchar"),
+            "{err}"
+        );
+        assert!(err.contains("sudo apt remove telchar"), "{err}");
+    }
+
+    #[test]
+    fn a_cargo_copy_is_named_with_cargos_commands() {
+        let Some(w) = World::new() else { return };
+        w.copy("home/.cargo/bin/telchar", "1.0.0");
+        let (ok, err) = w.run(&[], &[]);
+        stopped(&w, ok, &err);
+        assert!(err.contains("(cargo install)"), "{err}");
+        assert!(
+            err.contains(
+                "cargo install --locked --git https://github.com/reka18/telchar-code telchar"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("cargo uninstall telchar"), "{err}");
+    }
+
+    /// A copy an earlier run of install.sh put elsewhere (its tmux beside
+    /// it), and one of unknown origin: both upgraded by running install.sh
+    /// into their own folder, or removed with rm.
+    #[test]
+    fn an_earlier_install_or_an_unknown_copy_is_named_with_install_sh() {
+        let Some(w) = World::new() else { return };
+        let old = w.copy("opt/it's here/bin/telchar", "1.0.0");
+        w.copy("opt/it's here/libexec/telchar/tmux", "3.5");
+        let hand = w.copy("hand/telchar", "0.9.0");
+        let (ok, err) = w.run(&["opt/it's here/bin", "hand"], &[]);
+        stopped(&w, ok, &err);
+        let old_dir = old.parent().unwrap().display().to_string();
+        let quoted = format!("'{}'", old_dir.replace('\'', r"'\''"));
+        assert!(err.contains("(an earlier run of this script)"), "{err}");
+        assert!(
+            err.contains(&format!(
+                "curl -fsSL https://raw.githubusercontent.com/reka18/telchar-code/main/install.sh | TELCHAR_INSTALL_DIR={quoted} sh"
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "rm '{}'",
+                old.display().to_string().replace('\'', r"'\''")
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!("{} (installed by hand", hand.display())),
+            "{err}"
+        );
+        assert!(err.contains(&format!("rm {}", hand.display())), "{err}");
+    }
+
+    #[test]
+    fn the_env_override_installs_another_copy() {
+        let Some(w) = World::new() else { return };
+        w.copy("hand/telchar", "0.9.0");
+        let (ok, err) = w.run(&["hand"], &[("TELCHAR_INSTALL_ANYWAY", "1")]);
+        assert!(ok, "{err}");
+        assert!(w.installed(), "{err}");
+        assert!(err.contains("already installed at"), "{err}");
+        assert!(
+            err.contains("TELCHAR_INSTALL_ANYWAY=1: installing another copy"),
+            "{err}"
+        );
+        // Anything but 1 is no override.
+        let w = World::new().unwrap();
+        w.copy("hand/telchar", "0.9.0");
+        let (ok, err) = w.run(&["hand"], &[("TELCHAR_INSTALL_ANYWAY", "yes")]);
+        stopped(&w, ok, &err);
+    }
+
+    /// A copy in the install dir, or a link elsewhere to it, is the one
+    /// being upgraded: no question, even with no terminal.
+    #[test]
+    fn the_same_dir_upgrades_in_place_without_a_question() {
+        let Some(w) = World::new() else { return };
+        let mine = w.copy("home/.local/bin/telchar", "1.0.0");
+        fs::create_dir_all(w.root().join("links")).unwrap();
+        std::os::unix::fs::symlink(&mine, w.root().join("links/telchar")).unwrap();
+        let (ok, err) = w.run(&["links", "home/.local/bin"], &[]);
+        assert!(ok, "{err}");
+        assert_eq!(
+            fs::read_to_string(w.bin().join("telchar")).unwrap(),
+            "#!/bin/sh\necho 'telchar 2.0.0'\n"
+        );
+        assert!(err.contains("upgrading the Telchar already in"), "{err}");
+        assert!(!err.contains("already installed at"), "{err}");
+    }
+
+    /// At a terminal (`script(1)` gives it one), it asks, and only a yes
+    /// installs; the default, Enter, is no.
+    #[test]
+    fn at_a_terminal_it_asks_and_no_is_the_default() {
+        if !Path::new("/usr/bin/script").exists() {
+            return;
+        }
+        for (answer, installs) in [("n\n", false), ("\n", false), ("y\n", true)] {
+            let Some(w) = World::new() else { return };
+            w.copy("hand/telchar", "0.9.0");
+            let c = w.command(&["hand"], &[]);
+            // script(1) runs the same command with the same environment,
+            // on a terminal of its own.
+            let inner = format!(
+                "exec /bin/sh '{}'",
+                repo_root().join("install.sh").display()
+            );
+            let args: Vec<String> = if cfg!(target_os = "macos") {
+                ["-q", "/dev/null", "/bin/sh", "-c", &inner]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            } else {
+                ["-qfec", &inner, "/dev/null"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            };
+            let mut s = Command::new("/usr/bin/script");
+            s.args(&args).env_clear();
+            for (k, v) in c.get_envs() {
+                if let Some(v) = v {
+                    s.env(k, v);
+                }
+            }
+            let mut child = s
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write;
+                let mut stdin = child.stdin.take().unwrap();
+                // Typed once the question is up (a pty keeps what's typed
+                // early too, but not every script(1) waits for it).
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                stdin.write_all(answer.as_bytes()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            let out = child.wait_with_output().unwrap();
+            let shown = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                shown.contains("Install another copy anyway, to"),
+                "{answer:?}: {shown}"
+            );
+            assert!(shown.contains("[y/N]"), "{shown}");
+            assert_eq!(w.installed(), installs, "{answer:?}: {shown}");
+            if !installs {
+                assert!(shown.contains("nothing installed"), "{shown}");
+                assert!(!shown.contains("forge failed"), "{shown}");
+            }
         }
     }
 }

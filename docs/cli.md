@@ -512,7 +512,8 @@ How it upgrades depends on where this copy lives:
 | Homebrew (a `Cellar/telchar` path) | Changes nothing; tells you to run `brew upgrade reka18/tap/telchar`. |
 | `cargo install` (`~/.cargo/bin`) | Changes nothing; prints the `cargo install` command. |
 | A source checkout (`target/...`) | Changes nothing. |
-| A system folder (`/usr/bin`, `/usr/lib`, the Nix or Guix store, Snap, Flatpak, MacPorts' `/opt/local`) | Changes nothing; update it with the package manager that owns it (`sudo apt upgrade` for the apt package). |
+| The apt package (a file dpkg lists for `telchar`) | Changes nothing; tells you to run `sudo apt update && sudo apt install --only-upgrade telchar`. |
+| Another system folder (`/usr/bin`, `/usr/lib`, the Nix or Guix store, Snap, Flatpak, MacPorts' `/opt/local`) | Changes nothing; update it with the package manager that owns it. |
 
 A copy found in Homebrew's, cargo's or a system package manager's folders is
 never replaced, whatever `--method` says. If the method can't be detected at
@@ -523,7 +524,12 @@ and that folder is removed however the upgrade ends.
 
 It replaces the copy that's running (symlinks followed), never another one.
 When `telchar` on your `PATH` is a different file, it says so after the
-upgrade, since that copy wasn't changed.
+upgrade, since that copy wasn't changed. A session's notice that Telchar is
+installed twice names, for each other copy, the command that upgrades or
+removes it (`brew upgrade telchar` or `brew uninstall telchar`, apt's,
+cargo's, or `<path> upgrade` and `rm <path>` for a copy from `install.sh`
+or a tarball), and `install.sh` asks before installing a second copy (see
+[Getting started](getting-started.md#install)).
 
 **Signed releases.** Each release's `SHA256SUMS` is signed with
 [minisign](https://jedisct1.github.io/minisign/), and `telchar` carries

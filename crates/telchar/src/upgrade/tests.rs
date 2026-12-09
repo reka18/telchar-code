@@ -1261,6 +1261,9 @@ fn run_install_sh_with(
         .env("HOME", dir.path())
         .env("TELCHAR_VERSION", version)
         .env(install_var, dir.path().join("bin"))
+        // Another Telchar is looked for only on this PATH, never in the
+        // machine's Homebrew or /usr/local.
+        .env("TELCHAR_INSTALL_PLACES", "")
         .env(
             "TELCHAR_BASE_URL",
             format!("{}/download/v{version}", server.base),
@@ -1892,4 +1895,56 @@ async fn a_failed_upgrade_installs_no_tmux() {
         .await
         .is_err());
     assert!(!dir.path().join("libexec").exists());
+}
+
+/// A copy apt installed is never replaced: `telchar upgrade` names apt's
+/// command. Any other copy in a system folder keeps the general message.
+#[test]
+fn a_copy_apt_installed_is_upgraded_with_apt() {
+    let t = tempfile::tempdir().unwrap();
+    let info = t.path().join("info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("telchar.list"), "/.\n/usr/bin/telchar\n").unwrap();
+    let m = system_owned(Some(Path::new("/usr/bin/telchar")), &info);
+    assert!(m.contains("installed with apt"), "{m}");
+    assert!(
+        m.ends_with("Run: sudo apt update && sudo apt install --only-upgrade telchar"),
+        "{m}"
+    );
+    for (exe, info) in [
+        (Some(Path::new("/usr/bin/other")), info.as_path()),
+        (
+            Some(Path::new("/usr/bin/telchar")),
+            Path::new("/nonexistent"),
+        ),
+        (None, info.as_path()),
+    ] {
+        assert_eq!(system_owned(exe, info), SYSTEM_OWNED);
+    }
+}
+
+/// The Homebrew formula warns after installing when another `telchar`
+/// is on PATH outside Homebrew, with the commands that remove one.
+#[test]
+fn the_homebrew_formula_warns_of_another_copy() {
+    let formula = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packaging/homebrew/telchar.rb"
+    ))
+    .unwrap();
+    let at = formula
+        .find("  def post_install\n")
+        .expect("a post_install");
+    let body = &formula[at..formula[at..].find("\n  end\n").unwrap() + at];
+    for want in [
+        "ORIGINAL_PATHS",
+        "/Cellar/telchar/",
+        "opoo",
+        "cargo uninstall telchar",
+        "sudo apt remove telchar",
+        "brew uninstall telchar",
+        "shellescape",
+    ] {
+        assert!(body.contains(want), "{want}: {body}");
+    }
 }

@@ -24,11 +24,26 @@ Set `TELCHAR_VERSION=1.0.0` to pick a version, `TELCHAR_INSTALL_DIR`
 to install somewhere else, and `TELCHAR_BASE_URL` to download the release
 files from a mirror. You can [read the script](../install.sh) first.
 
+**Already installed?** Before it installs, the script looks for another
+`telchar`: on your `PATH`, in Homebrew's folders, `/usr/local/bin`,
+`/usr/bin`, `~/.cargo/bin` and `~/.local/bin`. A copy in the install
+folder is simply upgraded. For a copy anywhere else, it says who installed
+it (Homebrew, apt, `cargo install`, an earlier run of the script, or
+unknown) and the command that upgrades that copy instead (`brew upgrade
+telchar`, `sudo apt update && sudo apt install --only-upgrade telchar`,
+the `cargo install` below, or the script again with that copy's folder as
+`TELCHAR_INSTALL_DIR`), or removes it first. Then it asks `Install another
+copy anyway? [y/N]`; Enter means no. With no terminal to ask at (a CI job,
+a provisioning script), it stops unless `TELCHAR_INSTALL_ANYWAY=1` is set.
+
 **Homebrew**
 
 ```sh
 brew install reka18/tap/telchar
 ```
+
+When another `telchar` is on your `PATH` outside Homebrew, the install
+warns, naming it and the command that removes it.
 
 **apt** (Debian and Ubuntu, amd64 and arm64). reka18's
 [apt repository](https://github.com/reka18/apt) has a `telchar` package
@@ -46,7 +61,9 @@ sudo apt update && sudo apt install telchar
 ```
 
 The repository's README has the key's fingerprint, to check the download
-with `gpg --show-keys /etc/apt/keyrings/reka18-apt.asc`.
+with `gpg --show-keys /etc/apt/keyrings/reka18-apt.asc`. The package
+doesn't look for other copies as it installs (it runs as root, without
+your `PATH`); Telchar itself does, as below.
 
 **Manually.** Download `telchar-<version>-<target>.tar.gz`,
 `SHA256SUMS` and `SHA256SUMS.minisig` from the release. Check the signature
@@ -70,6 +87,15 @@ key built into it and the new tarball against `SHA256SUMS`. Homebrew, apt
 and cargo copies are left to `brew upgrade`, `sudo apt upgrade` and
 `cargo install`. Telchar never checks for updates on its own unless you
 [opt in](cli.md#update-checks). See [`telchar upgrade`](cli.md#telchar-upgrade).
+
+**Installed twice.** When another `telchar` on your `PATH` is a different
+version or build, Telchar says so once as a session opens (and
+`telchar --version` on stderr), naming each other copy, who installed it,
+and how to upgrade or remove it, such as:
+
+```text
+… and PATH also has /opt/homebrew/Cellar/telchar/1.0.0/bin/telchar (1.0.0 (…); Homebrew: `brew upgrade telchar`, or `brew uninstall telchar`). …
+```
 
 **From CodeSmith.** Telchar is CodeSmith renamed, from 1.0.0 <!-- OLD-NAME (D104) -->
 ([D76](../DECISIONLOG.md#d76)), and there is no old command any more.

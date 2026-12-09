@@ -375,6 +375,27 @@ fn managed(method: Method) -> Option<String> {
 
 const SOURCE: &str = "This build runs from a source checkout. Rebuild it, or install a release to use telchar upgrade.";
 const SYSTEM_OWNED: &str = "This copy is in a folder a system package manager owns, so Telchar won't update itself. Update it with that package manager.";
+const APT: &str = "sudo apt update && sudo apt install --only-upgrade telchar";
+
+/// Why a copy in a system folder isn't replaced, and how to upgrade it:
+/// apt's command when dpkg lists `exe` as the `telchar` package's (in
+/// `dpkg_info`), otherwise "that package manager".
+fn system_owned(exe: Option<&Path>, dpkg_info: &Path) -> String {
+    match exe {
+        Some(e) if crate::split::dpkg_owns(e, dpkg_info) => format!(
+            "Telchar was installed with apt, which keeps its own record of the installed version, so Telchar won't update itself.\nRun: {APT}"
+        ),
+        _ => SYSTEM_OWNED.to_string(),
+    }
+}
+
+/// [`system_owned`] for the running copy.
+fn system_owned_here() -> String {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
+    system_owned(exe.as_deref(), &crate::split::Places::here().dpkg_info)
+}
 const UNKNOWN: &str = "Could not detect the installation method. If a package manager installed this copy, update it with that package manager; if you installed it from a release tarball, pass --method binary.";
 
 // ---------------------------------------------------------------------------
@@ -488,7 +509,7 @@ pub(crate) async fn command(
         None => match updater.method() {
             Detected::Method(m) => m,
             Detected::Source => bail!(SOURCE),
-            Detected::System => bail!(SYSTEM_OWNED),
+            Detected::System => bail!(system_owned_here()),
             Detected::Unknown => bail!(UNKNOWN),
         },
     };
@@ -817,7 +838,10 @@ pub(crate) async fn install(
         Detected::Method(Method::Binary) | Detected::Unknown => {}
         Detected::Method(m) => bail!(managed(m).unwrap_or_default()),
         Detected::Source => bail!(SOURCE),
-        Detected::System => bail!(SYSTEM_OWNED),
+        Detected::System => bail!(system_owned(
+            Some(exe),
+            &crate::split::Places::here().dpkg_info
+        )),
     }
     let target =
         target.ok_or_else(|| anyhow!("no Telchar releases are built for this platform"))?;

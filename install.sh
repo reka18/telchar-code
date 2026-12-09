@@ -9,6 +9,19 @@
 #   TELCHAR_NO_PROMPT    set to skip waiting for Enter after the banner
 #   TELCHAR_BASE_URL     where release files live (default: GitHub Releases;
 #                          useful for mirrors and testing)
+#   TELCHAR_INSTALL_ANYWAY  set to 1 to install even when another Telchar is
+#                          installed elsewhere (needed without a terminal)
+#   TELCHAR_INSTALL_PLACES  the folders looked in for another Telchar besides
+#                          PATH, Homebrew's prefix, ~/.cargo/bin and
+#                          ~/.local/bin, space-separated (default:
+#                          /opt/homebrew/bin /usr/local/bin
+#                          /home/linuxbrew/.linuxbrew/bin /usr/bin; for testing)
+#
+# Before installing, it looks for another `telchar` (on PATH and in those
+# folders). When there's one outside the install dir, it says who installed
+# it and the command that upgrades it instead, or removes it first, and asks
+# before installing a second copy (with no terminal, it stops unless
+# TELCHAR_INSTALL_ANYWAY=1). One in the install dir is upgraded in place.
 #
 # This script only downloads the release tarball, its checksum file and the
 # checksum file's signature. It sends nothing else anywhere and installs
@@ -295,15 +308,211 @@ remove_codesmith() {  # OLD-NAME (D104)
     esac
 }
 
+# ---------------------------------------------------------------- other copies
+
+# The folder $1 with links resolved, or nothing when it isn't one.
+dir_real() {
+    (cd "$1" 2>/dev/null && pwd -P) || true
+}
+
+# The file $1 with links followed (POSIX sh has no readlink -f).
+real_path() {
+    f=$1
+    n=0
+    while [ -L "$f" ] && [ "$n" -lt 40 ]; do
+        t=$(readlink "$f") || break
+        case $t in
+            /*) f=$t ;;
+            *) f="$(dirname "$f")/$t" ;;
+        esac
+        n=$((n + 1))
+    done
+    d=$(dir_real "$(dirname "$f")")
+    if [ -n "$d" ]; then
+        printf '%s/%s\n' "${d%/}" "$(basename "$f")"
+    else
+        printf '%s\n' "$f"
+    fi
+}
+
+# $1 as one shell word: bare when it's only safe characters, otherwise in
+# single quotes.
+quote() {
+    case $1 in
+        '' | *[!A-Za-z0-9/._+:@,~-]*)
+            printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+            ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# Who installed the telchar at $1: homebrew, apt, cargo, script (an
+# earlier run of this script: its tmux is beside it) or unknown.
+installer_of() {
+    real=$(real_path "$1")
+    case $real in
+        */Cellar/telchar/* | /home/linuxbrew/*) echo homebrew; return 0 ;;
+    esac
+    if command -v brew >/dev/null 2>&1; then
+        prefix=$(brew --prefix 2>/dev/null || true)
+        if [ -n "$prefix" ]; then
+            case $1 in
+                "${prefix%/}"/*)
+                    case $real in
+                        "${prefix%/}"/Cellar/* | */Cellar/*) echo homebrew; return 0 ;;
+                    esac
+                    ;;
+            esac
+        fi
+    fi
+    if command -v dpkg >/dev/null 2>&1; then
+        for p in "$1" "$real"; do
+            case $(dpkg -S "$p" 2>/dev/null) in
+                telchar:*) echo apt; return 0 ;;
+            esac
+        done
+    fi
+    cargo_bin=$(dir_real "${CARGO_HOME:-${HOME}/.cargo}/bin")
+    if [ -n "$cargo_bin" ] && [ "$(dir_real "$(dirname "$1")")" = "$cargo_bin" ]; then
+        echo cargo
+        return 0
+    fi
+    if [ -f "$(dirname "$real")/../libexec/telchar/tmux" ]; then
+        echo script
+        return 0
+    fi
+    echo unknown
+}
+
+# Look at the telchar in folder $1, once per file: one in the install dir
+# (or a link to it) sets `same`; any other is added to `copies`.
+consider() {
+    case $1 in
+        /*) ;;
+        *) return 0 ;;
+    esac
+    f="${1%/}/telchar"
+    [ -f "$f" ] && [ -x "$f" ] || return 0
+    r=$(real_path "$f")
+    case "
+${seen}
+" in
+        *"
+${r}
+"*) return 0 ;;
+    esac
+    seen="${seen}
+${r}"
+    if [ -n "$install_real" ] && { [ "$(dir_real "$1")" = "$install_real" ] \
+        || [ "$(dirname "$r")" = "$install_real" ]; }; then
+        same=1
+        return 0
+    fi
+    copies="${copies}
+${f}"
+}
+
+# Every telchar on PATH and in the usual places, the install dir first.
+find_copies() {
+    seen=''
+    copies=''
+    same=''
+    install_real=$(dir_real "$INSTALL_DIR")
+    consider "$INSTALL_DIR"
+    old_ifs=$IFS
+    IFS=:
+    for d in $PATH; do
+        IFS=$old_ifs
+        consider "$d"
+    done
+    IFS=$old_ifs
+    if command -v brew >/dev/null 2>&1; then
+        prefix=$(brew --prefix 2>/dev/null || true)
+        [ -n "$prefix" ] && consider "${prefix%/}/bin"
+    fi
+    for d in ${TELCHAR_INSTALL_PLACES-/opt/homebrew/bin /usr/local/bin /home/linuxbrew/.linuxbrew/bin /usr/bin}; do
+        consider "$d"
+    done
+    consider "${CARGO_HOME:-${HOME}/.cargo}/bin"
+    consider "${HOME}/.local/bin"
+}
+
+# Say who installed the telchar at $1, and how to upgrade or remove it.
+describe_copy() {
+    dir=$(dirname "$1")
+    rerun="curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | TELCHAR_INSTALL_DIR=$(quote "$dir") sh"
+    case $(installer_of "$1") in
+        homebrew)
+            by='Homebrew'
+            up='brew upgrade telchar'
+            rm='brew uninstall telchar'
+            ;;
+        apt)
+            by='apt'
+            up='sudo apt update && sudo apt install --only-upgrade telchar'
+            rm='sudo apt remove telchar'
+            ;;
+        cargo)
+            by='cargo install'
+            up="cargo install --locked --git https://github.com/${REPO} telchar"
+            rm='cargo uninstall telchar'
+            ;;
+        script)
+            by='an earlier run of this script'
+            up=$rerun
+            rm="rm $(quote "$1")"
+            ;;
+        *)
+            by='installed by hand or by something else'
+            up=$rerun
+            rm="rm $(quote "$1")"
+            ;;
+    esac
+    say "Telchar is already installed at ${1} (${by})."
+    say "  To upgrade that copy instead: ${up}"
+    say "  To remove it first:           ${rm}"
+}
+
+# Before installing: another Telchar outside the install dir is named, with
+# its upgrade and remove commands, and a second copy is installed only when
+# asked for (a terminal's yes, or TELCHAR_INSTALL_ANYWAY=1). One in the
+# install dir is upgraded in place.
+check_other_copies() {
+    find_copies
+    [ -n "$same" ] && say "upgrading the Telchar already in ${INSTALL_DIR}"
+    [ -n "$copies" ] || return 0
+    printf '%s\n' "$copies" | while IFS= read -r f; do
+        [ -n "$f" ] && describe_copy "$f"
+    done
+    if [ "${TELCHAR_INSTALL_ANYWAY:-}" = 1 ]; then
+        say "TELCHAR_INSTALL_ANYWAY=1: installing another copy to ${INSTALL_DIR}"
+        return 0
+    fi
+    if [ -t 2 ] && { : </dev/tty; } 2>/dev/null; then
+        printf 'telchar-install: Install another copy anyway, to %s? [y/N] ' "$INSTALL_DIR" >&2
+        answer=''
+        IFS= read -r answer </dev/tty || answer=''
+        case $answer in
+            [yY] | [yY][eE][sS]) return 0 ;;
+        esac
+        say "nothing installed"
+    else
+        say "nothing installed: there's no terminal to ask at; set TELCHAR_INSTALL_ANYWAY=1 to install another copy anyway"
+    fi
+    declined=1
+    exit 1
+}
+
 # On exit: remove the download folder and, after any failure but an
-# interrupt, show the failure banner.
+# interrupt or a second copy declined, show the failure banner.
 tmp=''
 interrupted=0
+declined=0
 finish() {
     status=$?
     trap - EXIT
     [ -n "$tmp" ] && rm -rf "$tmp"
-    if [ "$status" != 0 ] && [ "$interrupted" = 0 ]; then
+    if [ "$status" != 0 ] && [ "$interrupted" = 0 ] && [ "$declined" = 0 ]; then
         banner failed
     fi
     exit "$status"
@@ -315,6 +524,7 @@ main() {
     need uname
     need tar
     need mkdir
+    check_other_copies
 
     target=$(detect_target)
     version="${TELCHAR_VERSION:-}"

@@ -27,8 +27,16 @@ async fn telchar_version_names_another_copy_on_path() {
     out.ok();
     assert!(out.stdout.starts_with("telchar "), "{}", out.both());
     assert!(out.stderr.contains("installed twice"), "{}", out.both());
-    assert!(out.stderr.contains("(0.0.1)"), "{}", out.both());
     let fake = fake.canonicalize().unwrap();
+    // The other copy, who installed it, and how to upgrade or remove it.
+    assert!(
+        out.stderr.contains(&format!(
+            "{0} (0.0.1; install.sh or by hand: `{0} upgrade`, or `rm {0}`)",
+            fake.display()
+        )),
+        "{}",
+        out.both()
+    );
     assert!(
         out.stderr.contains(&format!("runs {}", fake.display())),
         "{}",

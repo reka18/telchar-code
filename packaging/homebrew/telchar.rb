@@ -37,6 +37,44 @@ class Telchar < Formula
     (libexec/"telchar").install "libexec/telchar/tmux"
   end
 
+  # Another `telchar` outside Homebrew (on your PATH, or where install.sh
+  # and cargo put it) would run instead of this one, or beside it: say
+  # where, and the command that removes it, as install.sh and Telchar's own
+  # notice do.
+  def post_install
+    dirs = ORIGINAL_PATHS.map(&:to_s)
+    home = Dir.home rescue nil
+    dirs += ["#{home}/.local/bin", "#{home}/.cargo/bin"] if home
+    dirs += ["/usr/local/bin", "/usr/bin"]
+    seen = []
+    dirs.uniq.each do |dir|
+      path = File.join(dir, "telchar")
+      next if !File.file?(path) || !File.executable?(path)
+
+      real = begin
+        File.realpath(path)
+      rescue
+        path
+      end
+      next if seen.include?(real) || real.include?("/Cellar/telchar/")
+
+      seen << real
+      remove = if home && File.dirname(path) == "#{home}/.cargo/bin"
+        "cargo uninstall telchar"
+      elsif File.exist?("/var/lib/dpkg/info/telchar.list") &&
+            File.read("/var/lib/dpkg/info/telchar.list").lines.map(&:chomp).include?(path)
+        "sudo apt remove telchar"
+      else
+        "rm #{path.shellescape}"
+      end
+      opoo <<~EOS
+        Telchar is also installed at #{path}, outside Homebrew.
+        Keep one: to remove that copy, run: #{remove}
+        Or keep it and remove this one: brew uninstall telchar
+      EOS
+    end
+  end
+
   # The banner every installer shows (packaging/banner.txt, without the
   # Enter prompt: Homebrew shows caveats after it has finished), then how
   # to give GNU screen and tmux full color (packaging/color-tip.txt, D83).
