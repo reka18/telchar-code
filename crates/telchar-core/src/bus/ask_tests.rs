@@ -392,3 +392,50 @@ fn a_withdrawn_asks_prompt_says_why_it_closed() {
     assert_eq!(asked.withdraw(&msg(Kind::Answer, &body, None)), None);
     assert!(!race.is_won());
 }
+
+/// D112: a headless agent's plan to approve, over 30 KB, goes over the
+/// bus once and within its limit: cut to fit, saying so, still a plan.
+#[test]
+fn a_long_plan_is_cut_to_fit_the_bus() {
+    let plan = format!("# Plan\n\n{}", "- step \"quoted\"\n".repeat(4000));
+    assert!(plan.len() > 60_000);
+    let title =
+        crate::permission::plan_title(crate::permission::CLAUDE_CODE_ASKS, Some("why"), &plan);
+    let r = Request {
+        action: "ExitPlanMode".into(),
+        resources: vec!["ExitPlanMode".into()],
+        save: vec![],
+        title,
+        access: None,
+    };
+    let _relay = crate::permission::relaying();
+    let body = AskBody::permission(&r);
+    let text = serde_json::to_string(&body).unwrap();
+    assert!(
+        text.len() <= crate::bus::protocol::MAX_BODY - 1024,
+        "{}",
+        text.len()
+    );
+    let AskBody::Permission {
+        title, resources, ..
+    } = body
+    else {
+        panic!()
+    };
+    assert_eq!(resources, ["ExitPlanMode"], "the plan is sent once");
+    assert!(title.ends_with(TITLE_CUT));
+    assert!(title.len() > 30_000, "as much as fits: {}", title.len());
+    let cut = Request { title, ..r.clone() };
+    let p = crate::permission::plan_of(&cut, true).unwrap();
+    assert_eq!(p.reason, Some("why"));
+    assert!(p.text.starts_with("# Plan"));
+    // A plan that fits is sent whole.
+    let short = Request {
+        title: crate::permission::plan_title(crate::permission::CLAUDE_CODE_ASKS, None, "# x"),
+        ..r
+    };
+    let AskBody::Permission { title, .. } = AskBody::permission(&short) else {
+        panic!()
+    };
+    assert_eq!(title, short.title);
+}

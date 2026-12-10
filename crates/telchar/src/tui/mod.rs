@@ -3718,12 +3718,7 @@ async fn run_in(
             // A plan approved goes on in Build once its turn is over.
             if !r.app.busy {
                 if let Some(a) = r.app.agent_next.take() {
-                    let known = telchar_core::agent::resolve(&r.loaded.config, &a).is_some();
-                    if known && r.current_agent() != a {
-                        if let Err(e) = r.set_agent(&a) {
-                            r.app.error(format!("{e:#}"));
-                        }
-                    }
+                    r.plan_approved(&a);
                 }
             }
             terminal.draw(|f| view::draw(f, &r.app))?;

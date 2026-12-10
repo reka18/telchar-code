@@ -63,11 +63,26 @@ pub fn body(m: &Modal, width: usize) -> Vec<Line<'static>> {
     }
     // A plan approval: the plan as markdown, as Claude wrote it (D112).
     if let Some(plan) = shape.plan() {
+        // Who asks, when it isn't the turn on screen.
+        if let Some(h) = plan.heading {
+            for row in hard_wrap(&display_safe(h.trim_end()), w) {
+                out.push(Line::from(Span::styled(row, Style::default().fg(p.accent))));
+            }
+        }
         out.push(Line::from(Span::styled(
             cut("Ready to code? Here is Claude's plan:", w),
             Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
         )));
-        out.extend(super::markdown::render(&display_safe(plan), w));
+        out.extend(plan_lines(plan.text, w));
+        // Claude Code's reason, on a line of its own, never in the plan.
+        if let Some(r) = plan.reason {
+            for row in hard_wrap(&display_safe(r), w.saturating_sub(2)) {
+                out.push(Line::from(Span::styled(
+                    format!("  {row}"),
+                    Style::default().fg(p.muted),
+                )));
+            }
+        }
         return out;
     }
     out.push(Line::from(Span::styled(
@@ -85,6 +100,23 @@ pub fn body(m: &Modal, width: usize) -> Vec<Line<'static>> {
         out.extend(diff_lines(d, DIFF_ROWS, w, ""));
     }
     out
+}
+
+/// A plan's markdown rendered at `width`, then each span made safe to
+/// show: the markdown's character references (`&#x202E;`) are decoded by
+/// then, so bidi controls and invisible characters come out escaped
+/// wherever they came from (D112).
+pub fn plan_lines(plan: &str, width: usize) -> Vec<Line<'static>> {
+    super::markdown::render(plan, width)
+        .into_iter()
+        .map(|mut l| {
+            l.spans = std::mem::take(&mut l.spans)
+                .into_iter()
+                .map(|s| Span::styled(display_safe(&s.content), s.style))
+                .collect();
+            l
+        })
+        .collect()
 }
 
 /// The choice as drawn: its rows, and which option each row belongs to.
@@ -440,20 +472,32 @@ pub fn draw_over(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &App,
         height: h,
         ..area
     };
-    let mut lines: Vec<Line<'static>> = body[body.len() - body_rows..].to_vec();
-    lines.extend(c.lines);
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(p.warning));
+    let inner = block.inner(r);
     f.render_widget(Clear, r);
+    f.render_widget(block.style(Style::default().fg(p.text).bg(p.bg)), r);
+    let head: Vec<Line<'static>> = body[body.len() - body_rows..].to_vec();
+    let rows = (body_rows as u16).min(inner.height);
     f.render_widget(
-        Paragraph::new(lines)
-            .wrap(ratatui::widgets::Wrap { trim: false })
-            .style(Style::default().fg(p.text).bg(p.bg))
-            .block(
-                Block::default()
-                    .borders(Borders::TOP)
-                    .border_style(Style::default().fg(p.warning)),
-            ),
-        r,
+        Paragraph::new(head),
+        ratatui::layout::Rect {
+            height: rows,
+            ..inner
+        },
     );
+    let rest = ratatui::layout::Rect {
+        y: inner.y + rows,
+        height: inner.height - rows,
+        ..inner
+    };
+    if c.wrap.is_some() {
+        // A question form: its keys and highlighted choice kept in view.
+        draw_form(f, rest, c.lines);
+    } else {
+        f.render_widget(Paragraph::new(c.lines), rest);
+    }
     app.ask_hits.borrow_mut().clear();
 }
 

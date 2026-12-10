@@ -663,12 +663,13 @@ reaches your model as theirs ("worker's user approved this and said:
 …"), cut to 4 KiB as their reason is.
 A phone can add a comment too ([remote protocol](remote-protocol.md#answering-prompts)):
 on Yes it reaches your model as the device's user's words
-("phone's user approved this and said: …"), on No as the reason.
+("phone's user approved this and said: …"), on No as the reason. A
+phone can't remember a plan approval: it is Yes once or No.
 
 On the Claude route, Claude Code's plan approval (`ExitPlanMode`) shows
 the plan as markdown with two options, **Yes, and manually approve
-edits**, which approves it and switches to the Build agent once the turn
-ends, and **No, keep planning** ([asks](interactive-ui.md#asks)). It
+edits**, which approves it and, once the turn ends, switches a session
+in the Plan agent to Build, and **No, keep planning** ([asks](interactive-ui.md#asks)). It
 never offers to remember anything.
 
 An ask that comes while you are typing in the input box waits until you

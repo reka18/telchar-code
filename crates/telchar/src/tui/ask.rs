@@ -112,8 +112,15 @@ impl Shape<'_> {
     }
 
     /// The plan, when it is Claude Code's plan approval (D112).
-    pub fn plan(&self) -> Option<&str> {
+    pub fn plan(&self) -> Option<telchar_core::permission::Plan<'_>> {
         telchar_core::permission::plan_of(self.req, self.relayed)
+    }
+
+    /// A plan approval this session's own turn asks: not a headless
+    /// agent's or another session's (`peer`), nor a Claude Code
+    /// background agent's. Only approving one switches to Build (D112).
+    pub fn own_plan(&self) -> bool {
+        !self.peer && self.plan().is_some_and(|p| p.heading.is_none())
     }
 
     /// The options, in order: Yes, "don't ask again" when there is

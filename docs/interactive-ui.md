@@ -1170,8 +1170,15 @@ plan as markdown, not as raw JSON, and offers Claude Code's plan options
  Tab to amend · Esc to cancel
 ```
 
-**Yes** approves the plan, and once the turn ends the session switches to
-the **Build** agent, where each edit is asked about. **No** keeps Claude
+**Yes** approves the plan, and once the turn ends a session in Telchar's
+**Plan** agent switches to **Build**, where each edit is asked about. An
+agent you chose yourself stays; with background agents running, the
+switch waits for them without asking, as other agent changes do
+([D109](decisions/d109.md)). A plan a headless agent, another session or
+one of Claude Code's background agents asks never switches your session,
+and neither does an answer that didn't stand (a phone's came first, or
+Claude Code withdrew the ask). The ask says who asks when it isn't your
+turn, and Claude Code's reason, if it gave one, shows under the plan. **No** keeps Claude
 planning; **Tab** adds what to change. The record reads `✓ Plan
 approved: edits are approved one by one` or `✗ Kept planning · "…"`.
 Claude Code's options to go on in auto mode or accepting edits come with

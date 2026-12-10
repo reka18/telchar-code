@@ -32,7 +32,11 @@ fn plan(text: &str) -> Request {
         action: "ExitPlanMode".into(),
         resources: vec!["ExitPlanMode".into()],
         save: vec!["in this project: allow ExitPlanMode".into()],
-        title: format!("Claude Code asks: ExitPlanMode: {text}"),
+        title: telchar_core::permission::plan_title(
+            telchar_core::permission::CLAUDE_CODE_ASKS,
+            None,
+            text,
+        ),
         access: None,
     }
 }
@@ -294,4 +298,175 @@ fn only_a_relayed_exit_plan_mode_is_a_plan() {
         "{s}"
     );
     assert!(s.contains("1. Yes"), "{s}");
+}
+
+/// A plan a headless agent or another session asks (`by`), or one of
+/// Claude Code's background agents, never switches this session to
+/// Build: only its own turn's does.
+#[test]
+fn only_this_turns_plan_switches_to_build() {
+    let mut a = App::new();
+    let (tx, mut rx) = oneshot::channel();
+    a.on_event(Ev::Relayed(plan("do it"), Some("worker".into()), tx));
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Char('1')));
+    assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
+    assert_eq!(a.agent_next, None, "a peer's plan");
+
+    let (tx, mut rx) = oneshot::channel();
+    a.on_event(Ev::PermissionBy(plan("do it"), "worker".into(), tx));
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Char('1')));
+    assert!(rx.try_recv().unwrap().allows());
+    assert_eq!(a.agent_next, None, "a headless agent's ask");
+
+    let mut bg = plan("do it");
+    bg.title = telchar_core::permission::plan_title(
+        &telchar_ai::claude_agent::relay::background_heading("lint"),
+        None,
+        "do it",
+    );
+    let (tx, mut rx) = oneshot::channel();
+    a.on_event(Ev::Relayed(bg, None, tx));
+    a.guard_until = None;
+    let s = screen(&a, 100, 30).join("\n");
+    assert!(s.contains("Background agent \"lint\" asks:"), "{s}");
+    a.on_key(key(KeyCode::Char('1')));
+    assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
+    assert_eq!(a.agent_next, None, "a background agent's plan");
+
+    // A phone answering a peer's plan doesn't switch either.
+    let (tx, rx) = oneshot::channel();
+    a.on_event(Ev::Relayed(plan("do it"), Some("worker".into()), tx));
+    drop(rx);
+    a.on_event(Ev::PromptClosed {
+        by: "Phone".into(),
+        answer: Some("allowed once"),
+    });
+    assert_eq!(a.agent_next, None);
+}
+
+/// A Yes that didn't stand switches nothing: a phone's No came first
+/// (`AnswerBeaten`), or Claude Code withdrew the prompt after it showed
+/// as answered (#238).
+#[test]
+fn a_yes_that_did_not_stand_switches_nothing() {
+    for beaten in [true, false] {
+        let mut a = App::new();
+        let (tx, _rx) = oneshot::channel();
+        a.on_event(Ev::Relayed(plan("do it"), None, tx));
+        a.guard_until = None;
+        a.on_key(key(KeyCode::Char('1')));
+        assert_eq!(a.agent_next.as_deref(), Some("build"));
+        a.on_event(if beaten {
+            Ev::AnswerBeaten { by: "Phone".into() }
+        } else {
+            Ev::AnswerWithdrawn {
+                by: "Claude Code".into(),
+            }
+        });
+        assert_eq!(a.agent_next, None, "beaten: {beaten}");
+    }
+    // One beaten after another ask was answered leaves the plan's alone.
+    let mut a = App::new();
+    let (tx, _rx) = oneshot::channel();
+    a.on_event(Ev::Relayed(plan("do it"), None, tx));
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Char('1')));
+    let (tx, _rx2) = oneshot::channel();
+    a.on_event(Ev::Question(prompts(), tx));
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Esc));
+    a.on_event(Ev::AnswerBeaten { by: "Phone".into() });
+    assert_eq!(a.agent_next.as_deref(), Some("build"));
+}
+
+/// Bidi controls and invisible characters in a plan come out escaped,
+/// also when the markdown writes them as character references.
+#[test]
+fn a_plans_hidden_characters_are_shown() {
+    for (src, shown) in [
+        ("&#x202E;", "\\u{202e}"),
+        ("&#x200B;", "\\u{200b}"),
+        ("&#xE0041;", "\\u{e0041}"),
+        ("\u{202E}", "\\u{202e}"),
+    ] {
+        let lines = super::super::ask_view::plan_lines(&format!("run {src}rm -rf x"), 80);
+        let text: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+            .collect();
+        assert!(text.contains(shown), "{src}: {text:?}");
+        for c in ['\u{202e}', '\u{200b}', '\u{e0041}'] {
+            assert!(!text.contains(c), "{src}: {text:?}");
+        }
+    }
+}
+
+/// Claude Code's reason shows on a line of its own, not in the plan.
+#[test]
+fn a_plans_reason_is_kept_out_of_the_markdown() {
+    let mut req = plan("x");
+    req.title = telchar_core::permission::plan_title(
+        telchar_core::permission::CLAUDE_CODE_ASKS,
+        Some("**bold** reason"),
+        "# Heading",
+    );
+    let mut a = App::new();
+    let (tx, _rx) = oneshot::channel();
+    a.on_event(Ev::Relayed(req, None, tx));
+    let s = screen(&a, 100, 30).join("\n");
+    assert!(s.contains("**bold** reason"), "shown as written: {s}");
+    assert!(s.contains("Heading") && !s.contains("# Heading"), "{s}");
+}
+
+/// A paste while questions are held (you were typing) or guarded goes
+/// to the input box, as with a permission ask; afterwards it goes to the
+/// form.
+#[test]
+fn a_paste_into_held_or_guarded_questions_goes_to_the_input_box() {
+    // Guarded.
+    let mut a = App::new();
+    a.prompt_guard = std::time::Duration::from_secs(30);
+    let (tx, mut rx) = oneshot::channel();
+    a.on_event(Ev::Question(prompts(), tx));
+    a.on_paste("hello");
+    assert!(a.input.text().contains("hello"), "{}", a.input.text());
+    assert!(rx.try_recv().is_err());
+    // Held: typing when they came.
+    let mut a = App::new();
+    a.ask_hold = std::time::Duration::from_secs(60);
+    a.on_key(key(KeyCode::Char('x')));
+    let (tx, mut rx) = oneshot::channel();
+    a.on_event(Ev::Question(prompts(), tx));
+    assert!(a.ask_held());
+    a.on_paste("there");
+    assert!(a.input.text().contains("there"), "{}", a.input.text());
+    assert!(rx.try_recv().is_err());
+    // Neither: the form takes it.
+    let mut a = App::new();
+    let (tx, _rx) = oneshot::channel();
+    a.on_event(Ev::Question(prompts(), tx));
+    a.guard_until = None;
+    a.on_paste("mine");
+    assert!(!a.input.text().contains("mine"));
+}
+
+/// Typing your own answer, ←/→ move in the text: the keys don't offer
+/// them for questions then.
+#[test]
+fn typing_an_answer_the_keys_drop_the_question_arrows() {
+    let mut a = App::new();
+    let (tx, _rx) = oneshot::channel();
+    a.on_event(Ev::Question(prompts(), tx));
+    a.guard_until = None;
+    assert!(screen(&a, 100, 30).join("\n").contains("←/→ questions"));
+    a.on_key(key(KeyCode::Down));
+    a.on_key(key(KeyCode::Down));
+    a.on_key(key(KeyCode::Char('m')));
+    let s = screen(&a, 100, 30).join("\n");
+    assert!(
+        s.contains("Esc to close") && !s.contains("←/→ questions"),
+        "{s}"
+    );
 }

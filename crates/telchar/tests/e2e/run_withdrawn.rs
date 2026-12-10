@@ -81,6 +81,7 @@ def play(plan):
             send({"type": "control_request", "request_id": i, "request": {
                 "subtype": "can_use_tool", "tool_name": "ExitPlanMode",
                 "input": {"plan": "\x23 Fix the parser\n\n- **Read** the failing test\n- Change `parse_expr`"},
+                "decision_reason": "Claude is ready to code",
                 "permission_suggestions": [{"type": "setMode", "mode": "default",
                                             "destination": "session"}],
                 "tool_use_id": "toolu_" + i}})
@@ -619,6 +620,8 @@ async fn a_plan_is_approved_inline_and_goes_on_in_build() {
         "{s}"
     );
     assert!(!s.contains("Build"), "still planning: {s}");
+    // Claude Code's reason, on its own line.
+    assert!(s.contains("Claude is ready to code"), "{s}");
     ui.send(b"1").await;
     let p1 = fake.answered("p1").await;
     assert_eq!(p1.len(), 1, "{p1:?}");

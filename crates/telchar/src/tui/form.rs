@@ -1378,7 +1378,8 @@ impl Form {
         if scroll {
             parts.push("↑/↓ to scroll".into());
         }
-        if !self.single() {
+        // Typing, ←/→ move the cursor in the text.
+        if !self.single() && !self.editing && !self.textual() {
             parts.push("←/→ questions".into());
         }
         if self.external().is_some() {

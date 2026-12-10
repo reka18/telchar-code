@@ -394,6 +394,8 @@ enum Open {
         /// Whether a device may answer "always": only a prompt Claude Code
         /// asks in the session's own turn (D108).
         always: bool,
+        /// A plan to approve (D112): only once or reject.
+        plan: bool,
     },
     Question {
         session: String,
@@ -837,6 +839,7 @@ impl HubInner {
                     session: s,
                     race,
                     always,
+                    plan,
                 }),
                 Answer::Permission(r),
             ) if s == session => {
@@ -845,10 +848,22 @@ impl HubInner {
                         "\"always\" is only given at the terminal, but for a prompt Claude Code asks (its event says \"always\": true)",
                     ));
                 }
+                // A plan is approved once or not (D112): nothing about it
+                // is remembered.
+                if *plan && matches!(r, Reply::Always(_) | Reply::Session(_)) {
+                    return Err(Refusal::bad(
+                        "a plan is answered once or reject, as its options say",
+                    ));
+                }
                 // An approval's comment (D112, `ask_comment`) is said as the
                 // device's user's, as another session's is on the bus.
-                let said =
-                    |c: Option<String>| c.map(|c| crate::permission::peer_comment(&by.name, &c));
+                // A device with no name is still not "the user".
+                let name = if by.name.trim().is_empty() {
+                    "a paired device"
+                } else {
+                    by.name.as_str()
+                };
+                let said = |c: Option<String>| c.map(|c| crate::permission::peer_comment(name, &c));
                 let r = match r {
                     Reply::Once(c) => Reply::Once(said(c)),
                     Reply::Session(c) => Reply::Session(said(c)),
@@ -1803,10 +1818,14 @@ impl SlotAsker {
         // this session's own turn, with a rule to save (D108); never to
         // Telchar's own prompts, nor in a turn another session started.
         let relayed = crate::permission::relayed();
-        let always = relayed && by.is_none() && !req.save.is_empty();
+        // A plan to approve offers nothing to remember (D112).
+        let plan = crate::permission::plan_of(req, relayed).is_some();
+        let always = relayed && by.is_none() && !req.save.is_empty() && !plan;
         // When the phone can only answer "for this session", a Claude Code
         // prompt's lines say each rule is for this session.
-        let save = if relayed && by.is_some() {
+        let save = if plan {
+            Vec::new()
+        } else if relayed && by.is_some() {
             telchar_ai::claude_agent::relay::for_session(&req.save)
         } else {
             req.save.clone()
@@ -1817,6 +1836,7 @@ impl SlotAsker {
                 session: tap.session().to_string(),
                 race: race.clone(),
                 always,
+                plan,
             },
         );
         let mut ev = json!({"type": "permission", "id": id, "action": req.action,
@@ -1824,10 +1844,14 @@ impl SlotAsker {
         if always {
             ev["always"] = json!(true);
         }
-        // The options as the terminal words them (D112): "once" answers
-        // the first, "always" (or "session") a second of three, "reject"
-        // the last.
-        ev["options"] = json!(crate::permission::option_labels(req, relayed, by.is_some()));
+        // The options a phone may answer, as the terminal words them, each
+        // with its reply (D112): the app never has to guess.
+        let options: Vec<Value> =
+            crate::permission::phone_options(req, relayed, by.is_some(), always)
+                .into_iter()
+                .map(|(label, reply)| json!({"label": label, "reply": reply}))
+                .collect();
+        ev["options"] = json!(options);
         if let Some((d, cut)) = tap.diff_for(req) {
             ev["diff"] = json!(d);
             if cut {

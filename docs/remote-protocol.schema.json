@@ -1253,7 +1253,7 @@
           "maxLength": 4096
         },
         "comment": {
-          "description": "What the person said with the answer (D112, feature ask_comment), at most 4 KiB; blank is none. With once, session or always it reaches the model as the device's user's words (\"<device>'s user approved this and said: …\"); with reject it is the reason, as message is, which wins when both are given.",
+          "description": "What the person said with the answer (D112, feature ask_comment): at most 4096 bytes of UTF-8, longer is 400 bad_request (maxLength, in characters, is only a loose bound); blank is none. With once, session or always it reaches the model as the device's user's words (\"<device>'s user approved this and said: …\", \"a paired device\" for a device with no name); with reject it is the reason, as message is, which wins when both are given.",
           "type": "string",
           "maxLength": 4096
         }
@@ -1693,10 +1693,27 @@
               }
             },
             "options": {
-              "description": "The prompt's options as the terminal words them, first first (D112, feature ask_comment): once answers the first, always (or session) a middle one, reject the last. A plan Claude Code asks to approve (action ExitPlanMode, its title the plan as markdown) has two: once approves it and the work goes on in Build, reject keeps planning.",
+              "description": "The options a device may answer, as the terminal words them, first first, each with the reply that answers it (D112, feature ask_comment). An option the hub would refuse is left out: Telchar's own prompt's \"don't ask again\" (only the terminal saves a rule, D42), and always unless the event says \"always\": true. A plan Claude Code asks to approve (action ExitPlanMode; its title has the plan as markdown after its first line) has two, once (approve; the session goes on in Build) and reject (keep planning), and no save or always: always and session are 400 for it.",
               "type": "array",
               "items": {
-                "type": "string"
+                "type": "object",
+                "required": [
+                  "label",
+                  "reply"
+                ],
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "reply": {
+                    "enum": [
+                      "once",
+                      "session",
+                      "always",
+                      "reject"
+                    ]
+                  }
+                }
               }
             },
             "always": {

@@ -730,6 +730,9 @@ pub struct App {
     /// The agent to switch to once no turn runs: Build, after a plan is
     /// approved (D112). The runner applies it.
     pub agent_next: Option<String>,
+    /// The last answer given here was to a plan approval of this
+    /// session's own turn: if it turns out unsent, `agent_next` goes.
+    plan_answered: bool,
 }
 
 /// How a turn ended.
@@ -1445,7 +1448,7 @@ impl App {
                 };
                 (
                     Some(super::view::display_safe(shape.what())),
-                    shape.plan().is_some(),
+                    shape.own_plan(),
                 )
             }
             _ => (None, false),
@@ -1492,7 +1495,16 @@ impl App {
     /// asked before the answer was sent (#238): it's gone already, so
     /// only the notice says the answer went nowhere.
     pub fn answer_withdrawn(&mut self, by: &str) {
+        self.unsent();
         self.notice(format!("{by} withdrew the prompt: nothing was answered."));
+    }
+
+    /// The answer given here last wasn't sent (withdrawn, or beaten by a
+    /// phone's): a plan it approved doesn't switch to Build (D112).
+    fn unsent(&mut self) {
+        if std::mem::take(&mut self.plan_answered) {
+            self.agent_next = None;
+        }
     }
 
     /// Set the autocomplete commands: the built-ins plus `extra`.
@@ -2065,11 +2077,14 @@ impl App {
             Ev::PromptClosed { by, answer } => self.prompt_closed(&by, answer),
             Ev::PromptWithdrawn { id, by } => self.prompt_withdrawn(id, &by),
             Ev::AnswerWithdrawn { by } => self.answer_withdrawn(&by),
-            Ev::AnswerBeaten { by } => self.notice(if by.is_empty() {
-                "Nobody answered in time: refused.".to_string()
-            } else {
-                format!("📱 Answered on {by}")
-            }),
+            Ev::AnswerBeaten { by } => {
+                self.unsent();
+                self.notice(if by.is_empty() {
+                    "Nobody answered in time: refused.".to_string()
+                } else {
+                    format!("📱 Answered on {by}")
+                })
+            }
             Ev::Tagged(id, ev) => {
                 self.tag = Some(id);
                 self.on_event(*ev);
@@ -2157,6 +2172,8 @@ impl App {
     /// The form went (answered or dismissed): the next held one shows.
     fn close_form(&mut self) {
         self.slot.close();
+        // The last answer given here is no plan's now.
+        self.plan_answered = false;
         self.unhold();
     }
 
@@ -2232,6 +2249,17 @@ impl App {
         }
         if self.diff_focused() && !matches!(self.slot.get(), Some(Modal::Picker(_))) {
             return;
+        }
+        // Questions held while you type, or in their first moments (the
+        // guard): the paste was meant for the input box, as with a
+        // permission ask (D112).
+        let early = self.ask_held()
+            || self
+                .guard_until
+                .is_some_and(|t| std::time::Instant::now() < t);
+        if early && matches!(self.slot.get(), Some(Modal::Question { .. })) {
+            self.typed();
+            return self.paste_composer(s);
         }
         match self.slot.get_mut() {
             // Into the ask's comment while it's open (its first line, as
@@ -3708,11 +3736,15 @@ impl App {
         let answer = super::ask::reply(pick, shape.peer, said.as_deref());
         let what = super::view::display_safe(shape.what());
         let record = super::ask::record(&answer, &shape, &what);
-        // A plan approved: the work goes on in Build, where edits are
-        // approved one by one (D112).
-        if shape.plan().is_some() && answer.allows() {
+        // A plan this session's own turn asked approved: the work goes on
+        // in Build, where edits are approved one by one (D112). Only once
+        // the answer stands: a phone's that came first, or Claude Code
+        // withdrawing the prompt, takes it back (`plan_answered`).
+        let own = shape.own_plan();
+        if own && answer.allows() {
             self.agent_next = Some("build".into());
         }
+        self.plan_answered = own;
         if let Some(r) = reply.take() {
             let _ = r.send(answer);
         }

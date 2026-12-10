@@ -411,13 +411,25 @@ impl SessionRelay {
             return None;
         }
         let asks = heading(&ask.by);
-        let title = match &ask.reason {
-            Some(r) => format!("{asks}{} ({r})", ask.title),
-            None => format!("{asks}{}", ask.title),
+        // A plan to approve (D112): the plan after the first line, the
+        // reason on it, and held once, not again as the resource.
+        let plan = (ask.tool == "ExitPlanMode")
+            .then(|| ask.title.strip_prefix("ExitPlanMode: "))
+            .flatten();
+        let (title, resources) = match (plan, &ask.reason) {
+            (Some(p), r) => (
+                crate::permission::plan_title(&asks, r.as_deref(), p),
+                vec![ask.tool.clone()],
+            ),
+            (None, Some(r)) => (
+                format!("{asks}{} ({r})", ask.title),
+                vec![ask.title.clone()],
+            ),
+            (None, None) => (format!("{asks}{}", ask.title), vec![ask.title.clone()]),
         };
         let req = crate::permission::Request {
             action: ask.tool.clone(),
-            resources: vec![ask.title.clone()],
+            resources,
             save: ask.save.clone(),
             title,
             access: None,

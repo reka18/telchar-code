@@ -1244,30 +1244,43 @@ the secret-file guards always ask about (reading a `.env`, say) are
 answered the same way.
 
 **A comment with the answer** (on a machine with `ask_comment` in
-`features`, [D112](decisions/d112.md)): any reply may carry `comment`, a
-string of at most 4 KiB (longer is 400 `bad_request`; blank is none), as
-the terminal lets its user add one. With `once`, `session` or `always`
-it reaches the model as the device's user's words, `<device>'s user
-approved this and said: …`, as another session's comment does over the
-bus; with `reject` it is the reason, as `message` is (`message` wins when
-both are given). `always` with a comment is still only taken where the
-event says `"always": true`.
+`features`, [D112](decisions/d112.md)): any reply may carry `comment`, at
+most 4096 bytes of UTF-8 (longer is 400 `bad_request`; blank is none),
+as the terminal lets its user add one. With `once`, `session` or
+`always` it reaches the model as the device's user's words, `<device>'s
+user approved this and said: …` (`a paired device` when the device has
+no name), as another session's comment does over the bus; with `reject`
+it is the reason, as `message` is (`message` wins when both are given).
+`always` with a comment is still only taken where the event says
+`"always": true`.
 
 ```
 POST /v1/sessions/{id}/permissions/{pid}
 {"reply": "reject", "comment": "Write the test first"}
 ```
 
-**The options as the terminal words them.** With `ask_comment`, the
-`permission` event's `options` lists the labels the terminal shows, first
-first: `Yes`, then `Yes, and don't ask again for:` (or the rule, or `Yes,
-for this session: …`) when there is anything to remember, then `No`.
-`once` answers the first, `always` (or `session` in a turn another
-session started) the middle one, `reject` the last. Claude Code's plan
-approval (`action` `ExitPlanMode`, its `title` the plan as markdown after
-`Claude Code asks: ExitPlanMode: `) has two: `Yes, and manually approve
-edits` (`once`: the work goes on in Build, approving each edit) and `No,
-keep planning` (`reject`, with a comment saying what to change).
+**The options a device may answer.** With `ask_comment`, the
+`permission` event's `options` lists them as the terminal words them,
+first first, each with the reply that answers it, so the app never
+guesses:
+
+```json
+"options": [{"label": "Yes", "reply": "once"},
+            {"label": "Yes, and don't ask again for:", "reply": "always"},
+            {"label": "No", "reply": "reject"}]
+```
+
+An option the hub would refuse isn't listed: Telchar's own prompt's
+"don't ask again" saves a rule, which only the terminal does
+([D42](../DECISIONLOG.md#d42)), and `always` is listed only when the
+event says `"always": true`. In a turn another session started, the
+middle option is `session`. Claude Code's plan approval (`action`
+`ExitPlanMode`; its `title` has the plan as markdown after its first
+line) lists `Yes, and manually approve edits` (`once`: once the turn
+ends, a session in Telchar's Plan agent goes on in Build) and `No, keep
+planning` (`reject`, with a comment saying what to change). It has no
+`save` and no `always`, and `always` or `session` for it is 400
+`bad_request`.
 
 ```
 POST /v1/sessions/{id}/questions/{qid}
