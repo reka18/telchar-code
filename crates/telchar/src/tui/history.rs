@@ -13,9 +13,12 @@ use std::path::{Path, PathBuf};
 /// How many prompts are kept.
 pub const MAX_ENTRIES: usize = 50;
 
+/// The history file's name, in the data folder.
+pub const FILE: &str = "prompt-history.jsonl";
+
 /// The history file.
 pub fn file() -> PathBuf {
-    telchar_core::paths::data_dir().join("prompt-history.jsonl")
+    telchar_core::paths::data_dir().join(FILE)
 }
 
 /// The entries of a history file: valid lines (an object with a `text`

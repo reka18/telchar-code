@@ -4153,7 +4153,8 @@ mod tests {
                 access: None,
             },
             reply: None,
-            cursor: 0,
+            cursor: crate::tui::ask::Pick::Once,
+            comments: crate::tui::ask::Comments::Both,
             comment: None,
             diff: Some(diff::diff("old\n", "new\n", 3)),
             from: None,
@@ -4179,7 +4180,8 @@ mod tests {
                 access: None,
             },
             reply: None,
-            cursor: 0,
+            cursor: crate::tui::ask::Pick::Once,
+            comments: crate::tui::ask::Comments::Both,
             comment: None,
             diff: None,
             from: None,
@@ -4310,6 +4312,56 @@ mod tests {
         let s = screen(&a, 120, 24).join("\n");
         assert!(s.contains("Allowed once"), "{s}");
         assert!(!s.contains('\u{202e}') && !s.contains('\x1b'), "{s}");
+    }
+
+    /// Review of #265: a compound command of hundreds of parts makes a
+    /// long option 2, and a 100 KB comment is pasted: No, the footer and
+    /// a row of the body stay in view at every size, the label keeping its
+    /// start and end.
+    #[test]
+    fn long_labels_and_comments_never_push_no_out_of_view() {
+        let parts: Vec<String> = (0..300).map(|i| format!("step{i} --flag")).collect();
+        let mut a = App::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::mem::forget(rx);
+        a.on_event(crate::tui::bridge::Ev::Permission(
+            telchar_core::permission::Request {
+                action: "shell".into(),
+                resources: vec![parts.join(" && ")],
+                save: parts.iter().map(|p| format!("{p} *")).collect(),
+                title: format!("$ {}", parts.join(" && ")),
+                access: None,
+            },
+            tx,
+        ));
+        let check = |a: &App, comment: bool| {
+            for (w, h) in [(80, 24), (60, 14), (120, 40), (40, 12)] {
+                let rows = screen(a, w, h);
+                let s = rows.join("\n");
+                assert!(s.contains(". No"), "{w}x{h}: {s}");
+                assert!(
+                    s.contains("Don't") || s.contains("don't ask again"),
+                    "{w}x{h}: {s}"
+                );
+                assert!(s.contains("…"), "the label loses its middle: {s}");
+                if h >= 14 {
+                    assert!(s.contains("(this project)"), "and keeps its end: {s}");
+                }
+                let footer = if comment {
+                    "Enter to send"
+                } else {
+                    "Tab to amend"
+                };
+                assert!(s.contains(footer), "{w}x{h}: {s}");
+                assert!(s.contains("step"), "a row of the body: {w}x{h}: {s}");
+            }
+        };
+        check(&a, false);
+        a.on_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Tab,
+        ));
+        a.on_paste(&"word ".repeat(20_000));
+        check(&a, true);
     }
 
     /// D112 edge: a window 10 rows tall still shows the choice and at

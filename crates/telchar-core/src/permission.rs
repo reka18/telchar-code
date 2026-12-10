@@ -370,7 +370,37 @@ impl Reply {
 /// How a comment given with an approval (D112) reaches the model: a line
 /// after the call's result.
 pub fn approved_note(comment: &str) -> String {
-    format!("The user approved this and said: {comment}")
+    match comment.strip_prefix(telchar_ai::claude_agent::relay::SAID_BY_PEER) {
+        Some(theirs) => theirs.to_string(),
+        None => format!("The user approved this and said: {comment}"),
+    }
+}
+
+/// The longest comment with an answer that is passed on (4 KiB, as a
+/// phone's reason): longer is cut.
+pub const MAX_COMMENT: usize = 4096;
+
+/// `s` cut to at most `max` bytes, on a character boundary.
+pub fn capped(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// A comment another session's user (`name`'s) gave with an approval
+/// (D112), worded as theirs and cut to [`MAX_COMMENT`]: the model reads
+/// "worker's user approved this and said: …", never "the user".
+pub fn peer_comment(name: &str, said: &str) -> String {
+    format!(
+        "{}{name}'s user approved this and said: {}",
+        telchar_ai::claude_agent::relay::SAID_BY_PEER,
+        capped(said.trim(), MAX_COMMENT)
+    )
 }
 
 /// A request shown to the user.

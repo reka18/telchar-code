@@ -112,6 +112,9 @@ pub enum Ev {
     Compacted(u64, u64),
     StepEnd(Usage),
     Permission(Request, oneshot::Sender<Reply>),
+    /// A permission prompt whose answer carries no text (a tailbus ask):
+    /// no comment is offered (D112).
+    Uncommented(Request, oneshot::Sender<Reply>),
     /// A permission prompt that says who is asking: another session that
     /// started the turn, or a headless agent serving this session's
     /// request (D101).

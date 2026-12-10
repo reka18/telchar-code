@@ -15,6 +15,58 @@ pub const HOLD_MS: u64 = 1000;
 /// answering (D112).
 pub const TIP: &str = "Tip: y/a/n are gone: Enter, numbers, Esc";
 
+/// Which comments an ask can send (D112). A comment typed where it
+/// can't be sent is never offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comments {
+    /// On Yes and on No.
+    Both,
+    /// Only on No: a reason goes with a refusal, but a Yes comment has
+    /// nowhere to go (a background agent's prompt between turns, whose
+    /// message would start a turn of its own).
+    NoOnly,
+    /// None (an ask relayed from tailbus, whose answer carries no text).
+    None,
+}
+
+impl Comments {
+    /// Whether a comment may be typed under `pick`.
+    pub fn on(self, pick: Pick) -> bool {
+        !matches!(
+            (self, pick),
+            (_, Pick::Remember) | (Comments::None, _) | (Comments::NoOnly, Pick::Once)
+        )
+    }
+
+    /// The comments a permission ask can send: a Claude Code prompt not
+    /// from the turn on screen (a background agent's, or the turn Claude
+    /// Code starts by itself) takes none on Yes.
+    pub fn of(req: &Request, relayed: bool) -> Comments {
+        if relayed && !req.title.starts_with(CLAUDE_CODE_ASKS) {
+            Comments::NoOnly
+        } else {
+            Comments::Both
+        }
+    }
+}
+
+/// The longest comment that can be typed or pasted (4 KiB, as the phone's
+/// reason): longer is cut.
+pub const MAX_COMMENT: usize = 4096;
+
+/// `text` added to comment `c`, which never passes [`MAX_COMMENT`] bytes
+/// nor holds a control character.
+pub fn add_to_comment(c: &mut String, text: &str) {
+    // Not the mark of another user's words either.
+    let peer = telchar_ai::claude_agent::relay::SAID_BY_PEER;
+    for ch in text.chars().filter(|ch| !ch.is_control() && *ch != peer) {
+        if c.len() + ch.len_utf8() > MAX_COMMENT {
+            break;
+        }
+        c.push(ch);
+    }
+}
+
 /// What choosing an option answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pick {

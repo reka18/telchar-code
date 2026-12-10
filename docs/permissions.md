@@ -657,6 +657,10 @@ nothing. Another session can never be the reason a rule is saved.
 
 A comment on No goes to the model as the reason; a comment on Yes goes
 to it beside the tool's result ("The user approved this and said: …").
+A comment holds at most 4 KiB. When another session's user answers your
+session's ask over the [local bus](bus.md#permissions), their comment
+reaches your model as theirs ("worker's user approved this and said:
+…"), cut to 4 KiB as their reason is.
 
 An ask that comes while you are typing in the input box waits until you
 pause for a second, and then for the 300 ms key guard, so a key meant

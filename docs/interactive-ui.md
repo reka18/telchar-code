@@ -1112,12 +1112,17 @@ agent did, with its options pinned above the input box
   past the last moves the highlight to **No** without answering), and
   **Esc** is **No**. Letters do nothing:
   `permission.allow.once`, `.always` and `.reject` are unbound unless you
-  bind them. The first time an ask takes keys, a tip under it says so,
-  once.
+  bind them. After upgrading from a Telchar where they answered, the
+  first ask that takes keys says so under it, once, unless you have
+  bound them again.
 - **Tab** on **Yes** or **No** opens a comment under it (`> `): type, and
   **Enter** sends the answer with it, so the model gets "No, and here's
   why" or "Yes, and do this too". **Tab** again closes it and keeps the
-  answer unsent. Option 2 takes no comment.
+  answer unsent. A comment holds at most 4 KiB (a longer paste is cut)
+  and shows its last three rows. Option 2 takes no comment, and neither
+  does an ask whose answer can't carry one: a tailbus ask takes none, and
+  a Claude Code background agent's prompt between turns takes one only
+  on No. The footer then doesn't offer **Tab**.
 - **Option 2** says exactly what it remembers and where: a rule for this
   project, or, in a turn another session started, `Yes, for this
   session: …`, never saved. A request with nothing to remember offers
@@ -1129,10 +1134,18 @@ agent did, with its options pinned above the input box
 - **Typing when it comes:** an ask that arrives while you type in the
   input box waits until you pause for a second. Your keys keep going to
   the box, and Enter sends your message, which queues as usual. Its
-  options then take keys, after the 300 ms guard.
+  options then take keys, after the 300 ms guard. An ask that arrives
+  when you last typed more than a second before takes keys after the
+  300 ms guard alone, and keys pressed within the guard are dropped:
+  they answer nothing and don't reach the input box either. An ask
+  shown under a menu or beside the focused diff viewer is never held:
+  the keys go to what is in front.
 - **What was asked stays:** the request's text wraps whole, a long command
-  scrolls with the transcript (a row marks the options when the command
-  is above them), and edits show their diff. Answering leaves one line in
+  scrolls with the transcript (scrolled up, a row over the options reads
+  `↓ the ask's command is below`, with the key that goes back down), and
+  edits show their diff. An option's label takes at most two rows: a
+  longer one keeps its start and end and loses its middle to "…". No and
+  at least one row of the request always stay in view. Answering leaves one line in
   the transcript: `✓ Allowed once · $ cargo test -p parser`,
   `✓ Allowed, and saved shell: cargo test * for this project`,
   `✗ Declined · $ rm -rf target · "use cargo clean"`, or, answered

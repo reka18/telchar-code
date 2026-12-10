@@ -153,11 +153,18 @@ impl AnswerBody {
                 "{name} cancelled this request for permission ({why}), so it's refused. {CARRY_ON}"
             )));
         }
+        // An approval's comment is the other user's: said as theirs.
+        let said = self
+            .comment()
+            .map(|c| crate::permission::peer_comment(name, &c));
         match self.reply.as_deref() {
-            Some("once") => Reply::Once(self.comment()),
-            Some("session") | Some("always") => Reply::Session(self.comment()),
+            Some("once") => Reply::Once(said),
+            Some("session") | Some("always") => Reply::Session(said),
             Some("reject") => Reply::Reject(Some(match &self.message {
-                Some(m) => format!("{name}'s user declined this: {m}"),
+                Some(m) => format!(
+                    "{name}'s user declined this: {}",
+                    crate::permission::capped(m, crate::permission::MAX_COMMENT)
+                ),
                 None => format!("{name}'s user declined this. {CARRY_ON}"),
             })),
             _ => Reply::Reject(Some(format!(

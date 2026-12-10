@@ -3518,6 +3518,9 @@ async fn run_in(
             } else {
                 r.app.busy_since = None;
             }
+            // A held ask whose pause passed takes keys from this frame on
+            // (D112), and asks for no more ticks.
+            r.app.settle_hold();
             terminal.draw(|f| view::draw(f, &r.app))?;
             // A selection just ended: copy what the draw found (D95).
             let copied = r.app.select_text.borrow_mut().take();

@@ -69,34 +69,45 @@ pub fn body(m: &Modal, width: usize) -> Vec<Line<'static>> {
 pub struct Choice {
     pub lines: Vec<Line<'static>>,
     /// For each row, the option it shows (a click there answers it).
-    pub rows: Vec<Option<usize>>,
+    pub rows: Vec<Option<Pick>>,
 }
 
 /// How a row of the choice may be left out when the window is short:
-/// options never are; the rest go in this order, first first.
+/// the rest go in this order, first first; an option's first row never
+/// does, nor No's.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Keep {
     Blank,
     Tip,
     Question,
-    Footer,
     Reason,
     Marker,
+    /// An option label's later rows, and the comment's earlier rows.
+    More,
+    Footer,
     Always,
 }
 
-/// The choice of ask `m` at `width` columns, in at most `room` rows
-/// (always its options): the question, the options with the highlight,
-/// the comment field, and the footer. For a Claude Code prompt, option 2
-/// shows every rule it saves (D108, never dropped for room); when they
-/// can't all fit in the window less four rows of transcript (`avail` is
-/// the transcript's rows without the ask), option 2 isn't offered and a
-/// row says why (`fits`, which the keys read).
+/// Most rows an option's label takes: a longer one loses its middle, so
+/// its start and its end (where it says "(this project)") both show.
+const LABEL_ROWS: usize = 2;
+
+/// Most rows of the comment shown: its end, where you type.
+const COMMENT_ROWS: usize = 3;
+
+/// The choice of ask `m` at `width` columns, in at most `avail - 1` rows
+/// (so at least one row of the body shows): the question, the options
+/// with the highlight, the comment field, and the footer. For a Claude
+/// Code prompt, option 2 shows every rule it saves (D108, never dropped
+/// for room); when they can't all fit in the window less four rows of
+/// transcript (`avail` is the transcript's rows without the ask), option 2
+/// isn't offered and a row says why (`fits`, which the keys read).
 pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) -> Choice {
     let Modal::Permission {
         req,
         cursor,
         comment,
+        comments,
         by,
         relayed,
         fits,
@@ -120,19 +131,20 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
         .iter()
         .filter(|h| matches!(h, Modal::Permission { .. } | Modal::Question { .. }))
         .count();
+    let comment = comment.as_ref().filter(|_| comments.on(*cursor));
+    let amend = comments.on(*cursor) && !held;
+    let show = |opts: &[Opt], reason: bool, scrolled: bool, tip: bool| {
+        let flags = Flags {
+            held,
+            amend,
+            reason,
+            scrolled,
+            tip,
+        };
+        rows_for(app, opts, *cursor, comment, w, waiting, flags)
+    };
     // D108: a Claude Code prompt's rules fit, or option 2 goes.
-    let full = rows_for(
-        app,
-        &shape.options(true),
-        *cursor,
-        comment,
-        w,
-        held,
-        waiting,
-        false,
-        false,
-        false,
-    );
+    let full = show(&shape.options(true), false, false, false);
     let room_for_rules = avail.saturating_sub(4);
     let fit = !*relayed
         || shape.remember().is_none()
@@ -140,32 +152,26 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
     fits.set(fit);
     let opts = shape.options(fit);
     let reason = *relayed && !fit;
-    let mut rows = rows_for(
-        app,
-        &opts,
-        *cursor,
-        comment,
-        w,
-        held,
-        waiting,
-        reason,
-        scrolled,
-        app.tip_showing,
-    );
+    let mut rows = show(&opts, reason, scrolled, app.tip_showing);
     // Short of room: the optional rows go, least needed first.
     let room = avail.saturating_sub(1).max(1);
     for shed in [
         Keep::Blank,
         Keep::Tip,
         Keep::Question,
-        Keep::Footer,
         Keep::Reason,
         Keep::Marker,
+        Keep::More,
+        Keep::Footer,
     ] {
         if rows.len() <= room {
             break;
         }
         rows.retain(|(_, k, _)| *k != shed);
+    }
+    // Still too tall (a tiny window): the top goes, so No stays in view.
+    if rows.len() > room {
+        rows.drain(..rows.len() - room);
     }
     Choice {
         rows: rows.iter().map(|(_, _, o)| *o).collect(),
@@ -173,22 +179,56 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// `text` in at most `rows` rows of `w` columns: a longer one keeps its
+/// start and its end, with "…" in place of its middle.
+fn squeezed(text: &str, w: usize, rows: usize) -> Vec<String> {
+    let all = wrap(text, w);
+    if all.len() <= rows {
+        return all;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let keep = (w * rows).saturating_sub(rows + 1).max(2);
+    let head: String = chars[..keep / 2].iter().collect();
+    let tail: String = chars[chars.len() - (keep - keep / 2)..].iter().collect();
+    let mut out = hard_wrap(&format!("{head}…{tail}"), w);
+    out.truncate(rows);
+    out
+}
+
+/// What the choice's rows show besides the options.
+#[derive(Clone, Copy)]
+struct Flags {
+    /// Held back while you type.
+    held: bool,
+    /// Tab opens a comment on the highlighted option.
+    amend: bool,
+    /// Option 2 left out for room: say why.
+    reason: bool,
+    /// The transcript is scrolled: mark where the command is.
+    scrolled: bool,
+    /// The one-time tip.
+    tip: bool,
+}
+
 fn rows_for(
     app: &App,
     opts: &[Opt],
-    cursor: usize,
-    comment: &Option<String>,
+    cursor: Pick,
+    comment: Option<&String>,
     w: usize,
-    held: bool,
     waiting: usize,
-    reason: bool,
-    scrolled: bool,
-    tip: bool,
-) -> Vec<(Line<'static>, Keep, Option<usize>)> {
+    f: Flags,
+) -> Vec<(Line<'static>, Keep, Option<Pick>)> {
+    let Flags {
+        held,
+        amend,
+        reason,
+        scrolled,
+        tip,
+    } = f;
     let p = theme::current();
     let dim = Style::default().fg(p.muted);
-    let mut out: Vec<(Line<'static>, Keep, Option<usize>)> = Vec::new();
+    let mut out: Vec<(Line<'static>, Keep, Option<Pick>)> = Vec::new();
     if scrolled {
         let key = match app.keymap.hint("session.last") {
             h if h.is_empty() => "End".to_string(),
@@ -218,9 +258,14 @@ fn rows_for(
         Keep::Question,
         None,
     ));
-    let cursor = cursor.min(opts.len().saturating_sub(1));
+    // Option 2 gone since (a resize): the highlight is on Yes.
+    let cursor = if opts.iter().any(|o| o.pick == cursor) {
+        cursor
+    } else {
+        Pick::Once
+    };
     for (i, o) in opts.iter().enumerate() {
-        let on = i == cursor && !held;
+        let on = o.pick == cursor && !held;
         let style = if held {
             dim
         } else if on {
@@ -232,13 +277,16 @@ fn rows_for(
         let label = display_safe(&o.label).replace('\n', " ");
         let first = format!("{}. ", i + 1);
         let pad = 2 + first.chars().count();
-        for (j, row) in wrap(&label, w.saturating_sub(pad)).into_iter().enumerate() {
-            let text = if j == 0 {
-                format!("{lead}{first}{row}")
+        for (j, row) in squeezed(&label, w.saturating_sub(pad), LABEL_ROWS)
+            .into_iter()
+            .enumerate()
+        {
+            let (text, keep) = if j == 0 {
+                (format!("{lead}{first}{row}"), Keep::Always)
             } else {
-                format!("{}{row}", " ".repeat(pad))
+                (format!("{}{row}", " ".repeat(pad)), Keep::More)
             };
-            out.push((Line::from(Span::styled(text, style)), Keep::Always, Some(i)));
+            out.push((Line::from(Span::styled(text, style)), keep, Some(o.pick)));
         }
         // What a Claude Code prompt's option 2 saves, each rule where it
         // applies first, none left out (D108).
@@ -254,21 +302,25 @@ fn rows_for(
                         },
                     )),
                     Keep::Always,
-                    Some(i),
+                    Some(o.pick),
                 ));
             }
         }
-        if on && matches!(o.pick, Pick::Once | Pick::No) {
+        if on {
             if let Some(c) = comment {
                 let text = display_safe(&format!("> {c}"));
-                for row in hard_wrap(&text, w.saturating_sub(pad)) {
+                let all = hard_wrap(&text, w.saturating_sub(pad));
+                // Its end, where you type; earlier rows scroll away.
+                let from = all.len().saturating_sub(COMMENT_ROWS);
+                let n = all.len();
+                for (j, row) in all.into_iter().enumerate().skip(from) {
                     out.push((
                         Line::from(Span::styled(
                             format!("{}{row}", " ".repeat(pad)),
                             Style::default().fg(p.warning),
                         )),
-                        Keep::Always,
-                        Some(i),
+                        if j + 1 == n { Keep::Always } else { Keep::More },
+                        Some(o.pick),
                     ));
                 }
             }
@@ -297,8 +349,10 @@ fn rows_for(
     out.push((Line::default(), Keep::Blank, None));
     let mut footer = if comment.is_some() {
         "Enter to send · Tab to close".to_string()
-    } else {
+    } else if amend {
         "Tab to amend · Esc to cancel".to_string()
+    } else {
+        "Esc to cancel".to_string()
     };
     if waiting > 0 {
         footer.push_str(&format!(" · {waiting} more waiting"));

@@ -143,7 +143,7 @@ impl Runner {
             let args = match r {
                 asks::Received::Permission { request, offer } => {
                     let (otx, orx) = tokio::sync::oneshot::channel();
-                    if tx.send(Ev::Permission(request, otx)).is_err() {
+                    if tx.send(Ev::Uncommented(request, otx)).is_err() {
                         return;
                     }
                     let reply = orx.await.unwrap_or(Reply::Reject(None));

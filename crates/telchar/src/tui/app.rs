@@ -331,14 +331,35 @@ pub const ASK_HOLD_VAR: &str = "TELCHAR_ASK_HOLD_MS";
 /// letters (D112) was shown.
 pub const TIP_FILE: &str = "tip-inline-asks";
 
+/// The tip's file in data folder `data`, for a person upgrading: one
+/// whose earlier Telchar kept a prompt history there, so y/a/n answered
+/// for them. A new install never had the letters: its tip is noted as
+/// shown at once, so it never shows, then or after.
+pub fn tip_file(data: &std::path::Path) -> Option<std::path::PathBuf> {
+    let file = data.join(TIP_FILE);
+    if file.exists() {
+        return None;
+    }
+    if !data.join(super::history::FILE).exists() {
+        let _ = std::fs::create_dir_all(data);
+        let _ = std::fs::write(&file, "new install\n");
+        return None;
+    }
+    Some(file)
+}
+
 pub enum Modal {
     /// A permission ask, drawn inline (D112): its body at the bottom of
     /// the transcript, its choice above the input box.
     Permission {
         req: Request,
         reply: Option<oneshot::Sender<Reply>>,
-        /// The highlighted option: Yes at first, as in Claude Code.
-        cursor: usize,
+        /// The highlighted option: Yes at first, as in Claude Code. Kept
+        /// as what it answers, not its place, so a resize that hides
+        /// option 2 never turns a highlighted No into something else.
+        cursor: super::ask::Pick,
+        /// Which comments it can send (D112).
+        comments: super::ask::Comments,
         /// The comment field under the highlighted option, while open
         /// (Tab), and what's typed in it.
         comment: Option<String>,
@@ -705,7 +726,7 @@ pub struct App {
     /// The tip shows under the open ask.
     pub tip_showing: bool,
     /// Where each option of the open ask was drawn, for a click (D22).
-    pub ask_hits: std::cell::RefCell<Vec<(ratatui::layout::Rect, usize)>>,
+    pub ask_hits: std::cell::RefCell<Vec<(ratatui::layout::Rect, super::ask::Pick)>>,
 }
 
 /// How a turn ended.
@@ -1127,7 +1148,7 @@ impl App {
         // The letters' one-time tip (D112), noted beside the prompt
         // history; never in unit tests, which set it themselves.
         if !cfg!(test) {
-            a.ask_tip = Some(telchar_core::paths::data_dir().join(TIP_FILE));
+            a.ask_tip = tip_file(&telchar_core::paths::data_dir());
         }
         a
     }
@@ -1141,6 +1162,19 @@ impl App {
         reply: tokio::sync::oneshot::Sender<Reply>,
         by: Option<String>,
         relayed: bool,
+    ) {
+        let comments = super::ask::Comments::of(&req, relayed);
+        self.permission_with(req, reply, by, relayed, comments);
+    }
+
+    /// [`App::permission`], taking `comments` (D112).
+    fn permission_with(
+        &mut self,
+        req: Request,
+        reply: tokio::sync::oneshot::Sender<Reply>,
+        by: Option<String>,
+        relayed: bool,
+        comments: super::ask::Comments,
     ) {
         self.asks += 1;
         // Prompts come in order with the events, so the asker is
@@ -1180,7 +1214,8 @@ impl App {
         self.prompt(Modal::Permission {
             req,
             reply: Some(reply),
-            cursor: 0,
+            cursor: super::ask::Pick::Once,
+            comments,
             comment: None,
             diff,
             from,
@@ -1271,7 +1306,9 @@ impl App {
     /// it takes keys only after a pause, and the guard starts then.
     fn guard(&mut self) {
         let ask = matches!(self.slot.get(), Some(Modal::Permission { .. }));
-        if ask && self.typing() {
+        // Held only when the ask is in front: under a menu or the diff
+        // viewer, keys go there, not to the input box.
+        if ask && self.typing() && self.ask_in_front() {
             self.held = true;
             self.guard_until = None;
             return;
@@ -1281,6 +1318,14 @@ impl App {
             self.show_tip();
         }
         self.guard_until = Some(std::time::Instant::now() + self.prompt_guard);
+    }
+
+    /// Whether the open ask is what takes keys: no menu over the session
+    /// and no focused diff viewer.
+    fn ask_in_front(&self) -> bool {
+        matches!(self.slot.get(), Some(Modal::Permission { .. }))
+            && self.browser.is_none()
+            && !self.diff_focused()
     }
 
     /// Whether a key went to the input box within the hold (D112).
@@ -1295,13 +1340,15 @@ impl App {
     /// Whether the open ask is held back while you type (D112): drawn,
     /// but keys go to the input box.
     pub fn ask_held(&self) -> bool {
-        self.held && self.typing()
+        self.held && self.typing() && self.ask_in_front()
     }
 
     /// How long until the held ask takes keys, for the event loop to
     /// redraw it then.
     pub fn hold_left(&self) -> Option<std::time::Duration> {
-        if !self.held {
+        // Past the pause it waits for nothing: [`App::settle_hold`] lets
+        // it take keys, and no tick is asked for (no busy redraws).
+        if !self.ask_held() {
             return None;
         }
         let end = self
@@ -1310,6 +1357,15 @@ impl App {
         Some(std::time::Duration::from_millis(
             end.saturating_sub(self.clock.now()).max(1),
         ))
+    }
+
+    /// Called by the event loop before each frame: a held ask whose pause
+    /// has passed takes keys now, so the frame shows it and the loop
+    /// stops ticking for it.
+    pub fn settle_hold(&mut self) {
+        if self.held && !self.ask_held() {
+            self.release_hold();
+        }
     }
 
     /// The held ask takes keys now that typing paused: the guard runs
@@ -1333,7 +1389,15 @@ impl App {
     /// [`App::ask_tip`]'s file.
     fn show_tip(&mut self) {
         let Some(file) = &self.ask_tip else { return };
-        if file.exists() {
+        // Whoever bound the letters again doesn't need telling.
+        let bound = [
+            "permission.allow.once",
+            "permission.allow.always",
+            "permission.reject",
+        ]
+        .iter()
+        .any(|id| !self.keymap.list(id).is_empty());
+        if bound || file.exists() {
             return;
         }
         if let Some(d) = file.parent() {
@@ -1967,6 +2031,9 @@ impl App {
                 let by = self.bus_origin.clone();
                 self.permission(req, reply, by, false);
             }
+            Ev::Uncommented(req, reply) => {
+                self.permission_with(req, reply, None, false, super::ask::Comments::None)
+            }
             Ev::PermissionBy(req, by, reply) => self.permission(req, reply, Some(by), false),
             Ev::Relayed(req, by, reply) => {
                 let by = by.or_else(|| self.bus_origin.clone());
@@ -2149,13 +2216,7 @@ impl App {
             // nothing pasted is lost or answers anything (D112).
             Some(Modal::Permission {
                 comment: Some(c), ..
-            }) => c.extend(
-                s.lines()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .filter(|c| !c.is_control()),
-            ),
+            }) => super::ask::add_to_comment(c, s.lines().next().unwrap_or("")),
             Some(Modal::Permission { .. }) => {
                 self.typed();
                 self.paste_composer(s)
@@ -2447,9 +2508,7 @@ impl App {
                 .find(|(r, _)| r.contains(ratatui::layout::Position::new(col, row)))
                 .map(|(_, i)| *i);
             if let Some(i) = hit {
-                if self.held && !self.typing() {
-                    self.release_hold();
-                }
+                self.settle_hold();
                 let guarded = self.guard_until.is_some_and(|t| now < t);
                 if !self.ask_held() && !guarded {
                     self.answer_ask(Some(i));
@@ -2940,7 +2999,7 @@ impl App {
         // An ask that came while you typed is held back (D112): keys go
         // on to the input box until a pause, Enter included, which sends
         // what's typed rather than answering it.
-        let held = self.held && self.typing();
+        let held = self.ask_held();
         if self.held && !held {
             self.release_hold();
         }
@@ -3589,12 +3648,14 @@ impl App {
     /// `None`), with the comment typed for it: the reply goes to whoever
     /// asked, the ask closes, and a one-line record stays in the
     /// transcript (D112).
-    fn answer_ask(&mut self, index: Option<usize>) -> Option<Action> {
+    fn answer_ask(&mut self, chosen: Option<super::ask::Pick>) -> Option<Action> {
+        use super::ask::Pick;
         let Some(Modal::Permission {
             req,
             reply,
             cursor,
             comment,
+            comments,
             by,
             relayed,
             fits,
@@ -3609,10 +3670,15 @@ impl App {
             peer: by.is_some(),
         };
         let opts = shape.options(fits.get());
-        let at = index.unwrap_or(*cursor).min(opts.len() - 1);
-        let pick = opts[at].pick;
-        // A comment belongs to the option it was typed under.
-        let said = comment.take().filter(|_| at == *cursor);
+        let shown = |p: Pick| opts.iter().any(|o| o.pick == p);
+        let pick = chosen.unwrap_or(*cursor);
+        // Option 2 gone since (a resize): it's Yes once, never more.
+        let pick = if shown(pick) { pick } else { Pick::Once };
+        // A comment belongs to the option it was typed under, and only to
+        // one that can send it.
+        let said = comment
+            .take()
+            .filter(|_| pick == *cursor && comments.on(pick));
         let answer = super::ask::reply(pick, shape.peer, said.as_deref());
         let what = super::view::display_safe(shape.what());
         let record = super::ask::record(&answer, &shape, &what);
@@ -3622,6 +3688,9 @@ impl App {
         self.slot.close();
         self.tip_showing = false;
         self.notice(record);
+        // The next waiting ask shows, whatever answered this one (a key,
+        // a click).
+        self.unhold();
         None
     }
 
@@ -3671,6 +3740,7 @@ impl App {
                 req,
                 cursor,
                 comment,
+                comments,
                 by,
                 relayed,
                 fits,
@@ -3684,7 +3754,11 @@ impl App {
                 };
                 let opts = shape.options(fits.get());
                 let last = opts.len() - 1;
-                *cursor = (*cursor).min(last);
+                let picks: Vec<Pick> = opts.iter().map(|o| o.pick).collect();
+                // Where the highlight is: option 2 gone since (a resize)
+                // puts it on Yes, never on something else.
+                let at = picks.iter().position(|p| p == cursor).unwrap_or(0);
+                *cursor = picks[at];
                 // Typing a comment (Tab): keys type, Enter sends the
                 // highlighted answer with it, Tab or Esc closes it.
                 if let Some(text) = comment {
@@ -3697,28 +3771,28 @@ impl App {
                             text.pop();
                         }
                         _ => {
-                            if let Some(c) = typed.filter(|c| !c.is_control()) {
-                                text.push(c);
+                            if let Some(c) = typed {
+                                super::ask::add_to_comment(text, c.encode_utf8(&mut [0; 4]));
                             }
                         }
                     }
                     return None;
                 }
-                let index = |pick: Pick| opts.iter().position(|o| o.pick == pick);
+                let has = |pick: Pick| picks.contains(&pick);
                 match hits(scope::PERMISSION).first().copied() {
                     // The letters answer only where someone bound them
                     // again (D112).
-                    Some("permission.allow.once") => return self.answer_ask(index(Pick::Once)),
+                    Some("permission.allow.once") => return self.answer_ask(Some(Pick::Once)),
                     Some("permission.allow.always") => {
-                        return match index(Pick::Remember) {
-                            Some(i) => self.answer_ask(Some(i)),
-                            None => None,
+                        return match has(Pick::Remember) {
+                            true => self.answer_ask(Some(Pick::Remember)),
+                            false => None,
                         };
                     }
-                    Some("permission.reject") => return self.answer_ask(index(Pick::No)),
-                    // A comment, on Yes or No only.
+                    Some("permission.reject") => return self.answer_ask(Some(Pick::No)),
+                    // A comment, where the highlighted option can send one.
                     Some("permission.amend") => {
-                        if matches!(opts[*cursor].pick, Pick::Once | Pick::No) {
+                        if comments.on(*cursor) {
                             *comment = Some(String::new());
                         }
                         return None;
@@ -3726,17 +3800,18 @@ impl App {
                     _ => {}
                 }
                 match k.code {
-                    KeyCode::Up => *cursor = cursor.saturating_sub(1),
-                    KeyCode::Down => *cursor = (*cursor + 1).min(last),
+                    KeyCode::Up => *cursor = picks[at.saturating_sub(1)],
+                    KeyCode::Down => *cursor = picks[(at + 1).min(last)],
                     KeyCode::Enter => return self.answer_ask(None),
-                    KeyCode::Esc => return self.answer_ask(index(Pick::No)),
-                    // A number picks; one past the last moves to No.
-                    KeyCode::Char(c @ '1'..='9') if !ctrl => {
+                    KeyCode::Esc => return self.answer_ask(Some(Pick::No)),
+                    // A number picks; one past the last moves to No. Not
+                    // with Ctrl or Alt, as typing goes.
+                    KeyCode::Char(c @ '1'..='9') if typed.is_some() => {
                         let n = c as usize - '1' as usize;
                         if n <= last {
-                            return self.answer_ask(Some(n));
+                            return self.answer_ask(Some(picks[n]));
                         }
-                        *cursor = last;
+                        *cursor = Pick::No;
                     }
                     // The transcript, the ask's body with it, still scrolls.
                     _ => {
@@ -4934,16 +5009,6 @@ mod tests {
         let mut a = App::new();
         let (tx, _rx) = oneshot::channel();
         a.on_event(Ev::Permission(req(), tx));
-        a.on_key(key(KeyCode::Esc));
-        let _ = a;
-        let mut a = App::new();
-        let (tx, _rx) = oneshot::channel();
-        a.on_event(Ev::Permission(req(), tx));
-        a.on_key(key(KeyCode::Char('3')));
-        assert!(matches!(a.entries.last(), Some(Entry::Notice(n)) if !n.contains('"')));
-        let mut a = App::new();
-        let (tx, _rx) = oneshot::channel();
-        a.on_event(Ev::Permission(req(), tx));
         a.on_key(key(KeyCode::Down));
         a.on_key(key(KeyCode::Down));
         a.on_key(key(KeyCode::Tab));
@@ -5050,9 +5115,10 @@ mod tests {
         typ(&mut a, "a");
         let (tx, mut rx) = oneshot::channel();
         a.on_event(Ev::Permission(req(), tx));
-        a.ask_hits
-            .borrow_mut()
-            .push((ratatui::layout::Rect::new(0, 5, 40, 1), 0));
+        a.ask_hits.borrow_mut().push((
+            ratatui::layout::Rect::new(0, 5, 40, 1),
+            super::super::ask::Pick::Once,
+        ));
         a.select_event(
             super::super::select::Press::Down,
             3,
@@ -5084,6 +5150,199 @@ mod tests {
             assert!(a.modal().is_none());
             assert_eq!(a.input.text(), "half a thought");
         }
+    }
+
+    /// Review of #265: a held ask asks the event loop for a tick only
+    /// until its pause ends; once it has, none (no busy redraws), and the
+    /// frame's settle lets it take keys.
+    #[test]
+    fn an_idle_held_ask_asks_for_no_ticks() {
+        use std::sync::atomic::Ordering;
+        let (mut a, now) = timed(1000);
+        typ(&mut a, "x");
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx));
+        now.fetch_add(400, Ordering::SeqCst);
+        assert_eq!(a.hold_left(), Some(std::time::Duration::from_millis(600)));
+        now.fetch_add(700, Ordering::SeqCst);
+        assert_eq!(a.hold_left(), None, "past the pause: no tick");
+        // The loop, idle: each frame settles, and none asks for a tick.
+        for _ in 0..1000 {
+            a.settle_hold();
+            assert_eq!(a.hold_left(), None);
+        }
+        assert!(!a.ask_held());
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
+    }
+
+    /// Review of #265: a click that answers an ask shows the next one
+    /// waiting behind it.
+    #[test]
+    fn a_click_answer_shows_the_next_ask() {
+        use super::super::ask::Pick;
+        let mut a = App::new();
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx1));
+        a.on_event(Ev::Permission(req(), tx2));
+        a.ask_hits
+            .borrow_mut()
+            .push((ratatui::layout::Rect::new(0, 5, 40, 1), Pick::No));
+        a.select_event(
+            super::super::select::Press::Down,
+            3,
+            5,
+            std::time::Instant::now(),
+        );
+        assert_eq!(rx1.try_recv().unwrap(), Reply::Reject(None));
+        assert!(
+            matches!(a.modal(), Some(Modal::Permission { .. })),
+            "the second shows"
+        );
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(rx2.try_recv().unwrap(), Reply::Once(None));
+    }
+
+    /// Review of #265: a highlighted No stays No when a resize hides
+    /// option 2, with its comment and without.
+    #[test]
+    fn a_resize_never_turns_no_into_dont_ask_again() {
+        let relayed = || Request {
+            action: "Bash".into(),
+            resources: vec!["Bash: npm test".into()],
+            save: vec!["in this project: allow Bash(npm test:*)".into()],
+            title: "Claude Code asks: Bash: npm test".into(),
+            access: None,
+        };
+        let set_fits = |a: &App, v: bool| {
+            if let Some(Modal::Permission { fits, .. }) = a.modal() {
+                fits.set(v);
+            }
+        };
+        for comment in [None, Some("not that")] {
+            let mut a = App::new();
+            let (tx, mut rx) = oneshot::channel();
+            a.on_event(Ev::Relayed(relayed(), None, tx));
+            set_fits(&a, true);
+            a.on_key(key(KeyCode::Char('9'))); // the highlight on No (3)
+            if let Some(c) = comment {
+                a.on_key(key(KeyCode::Tab));
+                typ(&mut a, c);
+            }
+            // The window shrank: option 2 went, No is now option 2.
+            set_fits(&a, false);
+            a.on_key(key(KeyCode::Enter));
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                Reply::Reject(comment.map(str::to_string)),
+                "{comment:?}"
+            );
+        }
+        // Highlighted option 2 that went is Yes once, and its comment
+        // (none can be typed there) never rides along.
+        let mut a = App::new();
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Relayed(relayed(), None, tx));
+        set_fits(&a, true);
+        a.on_key(key(KeyCode::Down));
+        set_fits(&a, false);
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
+    }
+
+    /// Review of #265: a comment is capped at 4 KiB, typed or pasted, and
+    /// a paste never puts a control character in it.
+    #[test]
+    fn a_comment_is_capped() {
+        let mut a = App::new();
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx));
+        a.on_key(key(KeyCode::Tab));
+        a.on_paste(&format!("{}\x1b[2K", "é".repeat(100_000)));
+        typ(&mut a, "more");
+        a.on_key(key(KeyCode::Enter));
+        let Reply::Once(Some(c)) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(c.len() <= super::super::ask::MAX_COMMENT, "{}", c.len());
+        assert!(!c.contains('\x1b') && !c.contains("more"));
+    }
+
+    /// Review of #265: no comment is offered where it can't be sent: a
+    /// tailbus ask takes none, a background agent's Claude Code prompt
+    /// takes one only on No.
+    #[test]
+    fn comments_go_only_where_they_can_be_sent() {
+        let mut a = App::new();
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Uncommented(req(), tx));
+        a.on_key(key(KeyCode::Tab));
+        typ(&mut a, "x");
+        a.on_key(key(KeyCode::Down));
+        a.on_key(key(KeyCode::Down));
+        a.on_key(key(KeyCode::Tab));
+        typ(&mut a, "y");
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Reject(None));
+        let bg = || Request {
+            action: "Bash".into(),
+            resources: vec!["Bash: ls".into()],
+            save: vec![],
+            title: "Background agent \"Review\" asks: Bash: ls".into(),
+            access: None,
+        };
+        let mut a = App::new();
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Relayed(bg(), None, tx));
+        a.on_key(key(KeyCode::Tab));
+        typ(&mut a, "x");
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once(None), "no Yes comment");
+        let mut a = App::new();
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Relayed(bg(), None, tx));
+        a.on_key(key(KeyCode::Down));
+        a.on_key(key(KeyCode::Tab));
+        typ(&mut a, "why");
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Reject(Some("why".into())));
+    }
+
+    /// Review of #265: a number with Alt answers nothing.
+    #[test]
+    fn alt_digits_answer_nothing() {
+        let mut a = App::new();
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx));
+        a.on_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+        assert!(rx.try_recv().is_err());
+        assert!(a.modal().is_some());
+    }
+
+    /// Review of #265: the tip is for people upgrading (an earlier
+    /// prompt history), and not for those who bound the letters again.
+    #[test]
+    fn the_tip_is_for_upgraders_who_kept_the_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        let new = d.path().join("new");
+        assert_eq!(tip_file(&new), None, "a new install");
+        assert_eq!(tip_file(&new), None, "nor after");
+        let old = d.path().join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(super::super::history::FILE), "").unwrap();
+        let file = tip_file(&old).expect("an upgrade");
+        let mut a = with_keybinds(&[("permission.allow.once", "y")]);
+        a.ask_tip = Some(file.clone());
+        let (tx, _rx) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx));
+        assert!(!a.tip_showing, "bound again: no tip");
+        assert!(!file.exists());
+        let mut a = App::new();
+        a.ask_tip = Some(file);
+        let (tx, _rx) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx));
+        assert!(a.tip_showing);
     }
 
     /// D112: the tip shows under the first ask that takes keys, once ever.

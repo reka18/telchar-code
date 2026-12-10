@@ -191,21 +191,23 @@ fn an_ask_that_cant_be_read_isnt_shown() {
 }
 
 /// D112: a comment on an approval goes across with it and comes back on
-/// the same answer; a blank one is none; "always" stays "session".
+/// the same answer, worded as the other user's and capped; a blank one is
+/// none; "always" stays "session".
 #[test]
 fn an_approvals_comment_goes_across() {
+    let theirs = |c: &str| Some(crate::permission::peer_comment("ui", c));
     for (r, want) in [
         (
             Reply::Once(Some("use -v".into())),
-            Reply::Once(Some("use -v".into())),
+            Reply::Once(theirs("use -v")),
         ),
         (
             Reply::Session(Some("ok".into())),
-            Reply::Session(Some("ok".into())),
+            Reply::Session(theirs("ok")),
         ),
         (
             Reply::Always(Some(" ok ".into())),
-            Reply::Session(Some("ok".into())),
+            Reply::Session(theirs("ok")),
         ),
         (Reply::Once(Some("  ".into())), Reply::Once(None)),
     ] {
@@ -214,6 +216,46 @@ fn an_approvals_comment_goes_across() {
         let back: AnswerBody = serde_json::from_str(&wire).unwrap();
         assert_eq!(back.to_reply("ui"), want, "{wire}");
     }
+    // The model reads it as the other user's words, never "the user".
+    let Reply::Once(Some(c)) =
+        AnswerBody::of_reply(&Reply::Once(Some("use -v".into()))).to_reply("worker")
+    else {
+        panic!()
+    };
+    let note = crate::permission::approved_note(&c);
+    assert_eq!(note, "worker's user approved this and said: use -v");
+    assert!(!note.contains("The user"));
+    assert_eq!(
+        telchar_ai::claude_agent::relay::approved_message("Bash", &c),
+        "worker's user approved this and said: use -v (about the Bash call)"
+    );
+    // However long it is, what reaches the model is capped.
+    let long = AnswerBody {
+        reply: Some("once".into()),
+        message: Some("é".repeat(100_000)),
+        ..Default::default()
+    };
+    let Reply::Once(Some(c)) = long.to_reply("worker") else {
+        panic!()
+    };
+    assert!(
+        c.len() <= crate::permission::MAX_COMMENT + 64,
+        "{}",
+        c.len()
+    );
+    let refused = AnswerBody {
+        reply: Some("reject".into()),
+        message: Some("x".repeat(100_000)),
+        ..Default::default()
+    };
+    let Reply::Reject(Some(why)) = refused.to_reply("worker") else {
+        panic!()
+    };
+    assert!(
+        why.len() <= crate::permission::MAX_COMMENT + 64,
+        "{}",
+        why.len()
+    );
     // An old peer's answer, with no message, reads as before.
     let old: AnswerBody = serde_json::from_str(r#"{"reply": "once"}"#).unwrap();
     assert_eq!(old.to_reply("ui"), Reply::Once(None));

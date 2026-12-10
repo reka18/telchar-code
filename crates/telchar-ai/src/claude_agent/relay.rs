@@ -135,16 +135,28 @@ impl Answer {
 /// answer has no room for text. Control characters other than line
 /// breaks are dropped.
 pub fn approved_message(tool: &str, comment: &str) -> String {
-    let said: String = comment
-        .chars()
-        .filter(|c| *c == '\n' || !c.is_control())
-        .collect();
-    let tool: String = tool.chars().filter(|c| !c.is_control()).collect();
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|c| *c == '\n' || !c.is_control())
+            .collect()
+    };
+    let tool = clean(tool).replace('\n', " ");
+    // Another session's user said it: worded as theirs already.
+    if let Some(theirs) = comment.strip_prefix(SAID_BY_PEER) {
+        return format!("{} (about the {tool} call)", clean(theirs).trim());
+    }
     format!(
         "The user approved the {tool} call and said: {}",
-        said.trim()
+        clean(comment).trim()
     )
 }
+
+/// Leads an approval's comment that is already worded as whose it is,
+/// another session's user's (`worker's user approved this and said: …`,
+/// D112): passed on as it is, never as this session's user's words. A
+/// character of Unicode's private use area, so no model text spells it
+/// by chance; it is taken off before anything shows the comment.
+pub const SAID_BY_PEER: char = '\u{E000}';
 
 /// How a relay's questions were answered.
 #[derive(Debug, Clone, PartialEq)]
