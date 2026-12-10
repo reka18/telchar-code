@@ -601,3 +601,56 @@ fn a_cut_result_and_a_dropped_start_are_told_apart() {
     let o = m.call_output("c1", None).unwrap();
     assert_eq!((o.running, o.gone, o.text.as_str()), (false, 0, "done"));
 }
+
+/// D113: the permission mode goes out as `session_status` once per
+/// change, rides on the idle `session_status` and the snapshot, and is
+/// in the session's info for the list.
+#[test]
+fn the_permission_mode_is_told_once_per_change() {
+    let (m, seen) = mirror(instant());
+    m.permission_mode("build");
+    m.permission_mode("build");
+    m.permission_mode("plan");
+    let ev = events(&seen);
+    let status: Vec<&Value> = ev
+        .iter()
+        .filter(|e| e["type"] == "session_status")
+        .collect();
+    assert_eq!(status.len(), 2, "{ev:?}");
+    assert_eq!(status[0]["permission_mode"], "build");
+    assert_eq!(status[1]["permission_mode"], "plan");
+    assert_eq!(status[1]["busy"], false);
+    let infos: Vec<Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|o| match o {
+            Out::Info { info, .. } => Some(info.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(infos.last().unwrap()["permission_mode"], "plan");
+    // A turn's end says it again with `busy: false`.
+    m.turn_start(&Origin::terminal(), Some("hi"));
+    m.done(None, json!({}), 1, None);
+    m.idle();
+    let last = events(&seen)
+        .into_iter()
+        .rev()
+        .find(|e| e["type"] == "session_status")
+        .unwrap();
+    assert_eq!(last["busy"], false);
+    assert_eq!(last["permission_mode"], "plan");
+    assert_eq!(m.snapshot().permission_mode.as_deref(), Some("plan"));
+}
+
+/// Before any mode is known, `session_status` is as it was: no
+/// `permission_mode` key at all.
+#[test]
+fn no_mode_known_no_permission_mode_key() {
+    let (m, seen) = mirror(instant());
+    m.idle();
+    let ev = events(&seen);
+    let s = ev.iter().find(|e| e["type"] == "session_status").unwrap();
+    assert!(s.get("permission_mode").is_none(), "{s}");
+}

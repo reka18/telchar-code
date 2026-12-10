@@ -854,3 +854,86 @@ async fn unused_prewarmed_and_spare_processes_stop_after_the_idle_time() {
     t.close().await;
     check(&t.fake);
 }
+
+/// A start-up answer from a Claude Code that registered Telchar's hooks
+/// (Claude Code's own tools), in permission mode `mode`.
+fn own_startup(mode: &str) -> Step {
+    let mut s = expect_startup();
+    s.reply["hooks_applied"] = json!(true);
+    s.reply["hook_on_failure_supported"] = json!(true);
+    s.reply["current_permission_mode"] = json!(mode);
+    s
+}
+
+/// Telchar's `set_permission_mode` request, answered with `mode`.
+fn mode_set(mode: &str) -> Step {
+    let mut s = replay("tools")
+        .into_iter()
+        .find(|s| s.kind == claude_fake::Kind::Exchange)
+        .unwrap();
+    s.input = json!({"type": "control_request", "request_id": "rec-mode",
+        "request": {"subtype": "set_permission_mode"}});
+    s.replies = vec![json!({"type": "control_response", "response": {
+        "subtype": "success", "request_id": "rec-mode", "response": {"mode": mode}}})];
+    s
+}
+
+impl Ask {
+    /// On Claude Code's own tools, in permission mode `mode` (D113).
+    fn own(mut self, mode: Option<&str>) -> Ask {
+        self.options
+            .insert(agent::TOOLS_OPTION.into(), json!(agent::OWN_TOOLS));
+        if let Some(m) = mode {
+            self.options
+                .insert(agent::PERMISSION_MODE_OPTION.into(), json!(m));
+        }
+        self
+    }
+}
+
+// D113: a spare never carries one tab's permission mode into another
+// session. It starts in none; the session that claims it has its own set
+// on it (or keeps Claude Code's own default when it chose none).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spare_starts_in_no_permission_mode_and_takes_its_claimers() {
+    for (b_mode, set) in [(Some("acceptEdits"), true), (None, false)] {
+        let mut script = vec![
+            own_startup("auto"),    // A's process, launched in auto
+            expect_turn(),          // A
+            own_startup("default"), // the spare
+        ];
+        if set {
+            script.push(mode_set("acceptEdits")); // B's mode, on claiming
+        }
+        script.extend([expect_turn(), expect_interrupt(), expect_interrupt()]);
+        let t = Test::new(script, pool(false, 1, 2), Timing::default()).await;
+        answered(
+            &t.reply(Ask::new("session-a", vec![user(A_TEXT)]).own(Some("auto")))
+                .await,
+        );
+        t.settled().await;
+        assert_eq!(t.registry.spares(), 1);
+        let (ra, spare) = (t.fake.run(0), t.fake.run(1));
+        assert_eq!(ra.arg("--permission-mode=").as_deref(), Some("auto"));
+        assert_eq!(spare.arg("--permission-mode="), None, "A's auto stays A's");
+
+        answered(
+            &t.reply(Ask::new("session-b", vec![user(B_TEXT)]).own(b_mode))
+                .await,
+        );
+        assert_eq!(t.fake.runs().len(), 2, "B claimed the spare");
+        let asked: Vec<Value> = spare
+            .requests("set_permission_mode")
+            .iter()
+            .map(|m| m["request"]["mode"].clone())
+            .collect();
+        if set {
+            assert_eq!(asked, [json!("acceptEdits")]);
+        } else {
+            // Chose none: nothing set, and nothing of A's carried over.
+            assert!(asked.is_empty(), "{asked:?}");
+        }
+        t.close().await;
+        check(&t.fake);
+    }
+}

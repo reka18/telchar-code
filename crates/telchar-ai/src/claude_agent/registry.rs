@@ -64,6 +64,24 @@ use tokio::sync::watch;
 /// The error of a request that was cancelled.
 pub const CANCELLED: &str = "cancelled";
 
+/// What the user is told when Claude Code refused permission mode `mode`
+/// (D113): its own reason, and that the mode stays as it was.
+pub fn mode_refused(mode: &str, reason: &str) -> String {
+    let name = match mode {
+        "default" => "build mode",
+        "plan" => "plan mode",
+        "auto" => "auto mode",
+        "acceptEdits" => "accept edits",
+        _ => "that mode",
+    };
+    let reason: String = reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    format!("Claude Code didn't switch to {name}: {reason}")
+}
+
 /// Why a session left Claude Code's own tools for Telchar's (D96): its
 /// Claude Code did not register Telchar's guard on the hosting files.
 pub const GUARD_REFUSED: &str = "This Claude Code did not register Telchar's guard on the hosting files, so this session uses Telchar's tools instead of Claude Code's own. Update Claude Code (`claude update`) to use its own tools.";
@@ -95,6 +113,11 @@ pub struct Request {
     /// Show the next turn Claude Code started by itself (D109, see
     /// [`super::ADOPT_OPTION`]) instead of sending anything.
     pub adopt: bool,
+    /// With Claude Code's own tools: the permission mode the session is in
+    /// (D113), as Claude Code names it. A new process starts in it, and a
+    /// running one is switched to it before the turn's input; it never
+    /// needs a new process. `None`: Claude Code's own settings decide.
+    pub permission_mode: Option<String>,
 }
 
 impl Request {
@@ -162,6 +185,9 @@ struct Live {
     /// spare takes its place, so the spare's start never competes with
     /// this turn's.
     refill: bool,
+    /// The permission mode it was launched in (`--permission-mode`, D113).
+    /// Spares have none, so one tab's mode never reaches another session.
+    mode_launched: Option<String>,
 }
 
 /// A never-used process, waiting for a new session launched like it.
@@ -330,6 +356,9 @@ struct Inner {
     /// Notices for sessions, taken by Telchar's session (the guard's
     /// fallback).
     notices: Mutex<HashMap<String, String>>,
+    /// Per session: why Claude Code refused the session's permission mode
+    /// at the last turn's start (D113), once.
+    mode_notices: Mutex<HashMap<String, String>>,
     /// Notices that a change waits for background agents to end (D109,
     /// Q6), taken by Telchar's session.
     deferred: Mutex<HashMap<String, String>>,
@@ -846,6 +875,7 @@ impl Registry {
             prewarmed: AtomicUsize::new(0),
             queued: watch::channel(0).0,
             notices: Mutex::default(),
+            mode_notices: Mutex::default(),
             deferred: Mutex::default(),
         }))
     }
@@ -1139,6 +1169,7 @@ impl Registry {
         let fresh = resume.is_none();
         launch.resume = resume;
         launch.own = request.own.clone();
+        launch.permission_mode = request.permission_mode.clone();
         let own = request.own.as_ref().map(|o| {
             let home = launch
                 .env
@@ -1181,6 +1212,7 @@ impl Registry {
             fresh,
             reported: false,
             refill: true,
+            mode_launched: launch.permission_mode.clone(),
         })
     }
 
@@ -1190,7 +1222,11 @@ impl Registry {
         let launch = request.launch();
         let mut spares = self.0.spares.lock().unwrap();
         spares.retain(|s| !s.live.session.ended());
-        let i = spares.iter().position(|s| s.live.launch == launch)?;
+        // A spare is launched in no permission mode (D113): the claiming
+        // session's own is set on it as its request starts.
+        let i = spares
+            .iter()
+            .position(|s| s.live.launch == launch && s.live.mode_launched.is_none())?;
         let mut live = spares.remove(i).live;
         debug_assert!(!live.session.used());
         live.refill = true;
@@ -1221,7 +1257,11 @@ impl Registry {
         let Some(slot) = self.try_slot() else {
             return;
         };
-        let Ok(mut live) = self.spawn(request, base, None, slot) else {
+        // Never the session's permission mode (D113): the spare is for
+        // another session, which sets its own once it claims it.
+        let mut request = request.clone();
+        request.permission_mode = None;
+        let Ok(mut live) = self.spawn(&request, base, None, slot) else {
             return;
         };
         live.refill = false;
@@ -1542,6 +1582,39 @@ impl Registry {
     /// Telchar's tools.
     pub fn take_notice(&self, session_id: &str) -> Option<String> {
         self.0.notices.lock().unwrap().remove(session_id)
+    }
+
+    /// A notice for `session_id`'s user, once: why Claude Code refused the
+    /// session's permission mode as its last turn started (D113).
+    pub fn take_mode_notice(&self, session_id: &str) -> Option<String> {
+        self.0.mode_notices.lock().unwrap().remove(session_id)
+    }
+
+    /// Claude Code's permission mode in `session_id`'s process, as Claude
+    /// Code last said (D113): `None` with no process, or before it said.
+    pub fn permission_mode(&self, session_id: &str) -> Option<String> {
+        self.current(session_id)
+            .filter(|s| !s.ended())
+            .and_then(|s| s.mode())
+    }
+
+    /// Switch `session_id`'s running Claude Code to permission mode `mode`
+    /// now (D113), a turn running or not: the mode now in effect, or
+    /// Claude Code's reason for refusing it. `None` when no process runs:
+    /// the next one starts in the mode its request carries.
+    pub async fn set_permission_mode(
+        &self,
+        session_id: &str,
+        mode: &str,
+    ) -> Option<Result<String, String>> {
+        if !super::query::settable(mode) {
+            return Some(Err(format!("{mode} isn't a mode Telchar sets")));
+        }
+        let session = self.current(session_id).filter(|s| !s.ended())?;
+        if session.ready().await.is_err() {
+            return None;
+        }
+        Some(session.set_permission_mode(mode).await)
     }
 
     /// A notice for `session_id`'s user, once: a change that needs a new
@@ -2284,6 +2357,27 @@ impl Registry {
             live.session.set_effort(request.effort.as_deref()).await?;
             live.effort = request.effort.clone();
         }
+        // The session's mode (D113): Claude Code started in it, or is
+        // switched to it now. A refusal (auto mode its account or model
+        // doesn't allow) leaves Claude Code's mode as it was, and the turn
+        // goes on in it: the user is told why.
+        if live.own {
+            if let Some(m) = &request.permission_mode {
+                let session = live.session.clone();
+                if session.mode().as_deref() != Some(m.as_str()) {
+                    if let Err(e) = session.set_permission_mode(m).await {
+                        if let Some(id) = &request.session_id {
+                            self.0
+                                .mode_notices
+                                .lock()
+                                .unwrap()
+                                .insert(id.clone(), mode_refused(m, &e));
+                        }
+                    }
+                }
+            }
+        }
+        let live = st.process.as_mut().unwrap();
         Ok((live.session.clone(), live.pending.clone()))
     }
 

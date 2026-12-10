@@ -99,6 +99,16 @@ impl Own {
     }
 }
 
+/// The permission modes Telchar sets on Claude Code (D113): Build, Plan,
+/// Auto and accept edits as Claude Code names them. Telchar never sets
+/// `bypassPermissions` or `dontAsk`.
+pub const SETTABLE_MODES: &[&str] = &["default", "plan", "auto", "acceptEdits"];
+
+/// Whether Telchar sets mode `m` on Claude Code.
+pub fn settable(m: &str) -> bool {
+    SETTABLE_MODES.contains(&m)
+}
+
 /// Claude Code's deny rule for every MCP tool of every server: a bare-name
 /// glob, which takes them out of Claude's context and outranks any allow
 /// rule in every mode.
@@ -148,6 +158,9 @@ pub struct Launch {
     pub session_id: Option<String>,
     /// Claude Code's own tools instead of Telchar's (D96).
     pub own: Option<Own>,
+    /// With Claude Code's own tools: the permission mode it starts in, as
+    /// Claude Code names it (D113). `None`: its own settings decide.
+    pub permission_mode: Option<String>,
 }
 
 impl Launch {
@@ -207,6 +220,9 @@ impl Launch {
         if own.read_only {
             a.push("--permission-mode=plan".into());
             a.push(format!("--tools={READ_ONLY_TOOLS}"));
+        } else if let Some(m) = self.permission_mode.as_deref().filter(|m| settable(m)) {
+            // The mode Telchar's session is in (D113).
+            a.push(format!("--permission-mode={m}"));
         }
         if self.chat {
             a.push("--include-partial-messages".into());
@@ -495,6 +511,53 @@ mod tests {
         let a = chat(Some(own(false))).args();
         assert!(!a.iter().any(|x| x.starts_with("--permission-mode")));
         assert!(!a.iter().any(|x| x.starts_with("--tools")));
+    }
+
+    /// D113: Telchar's mode is Claude Code's starting `--permission-mode`
+    /// on its own tools; a read-only run stays plan mode whatever the mode,
+    /// and Telchar's tools never take one.
+    #[test]
+    fn the_permission_mode_is_passed_to_claude_codes_own_tools() {
+        let modes = |l: &Launch| -> Vec<String> {
+            l.args()
+                .into_iter()
+                .filter(|a| a.starts_with("--permission-mode"))
+                .collect()
+        };
+        for m in SETTABLE_MODES {
+            let mut l = chat(Some(own(false)));
+            l.permission_mode = Some(m.to_string());
+            assert_eq!(modes(&l), vec![format!("--permission-mode={m}")]);
+        }
+        // Read-only is absolute: plan mode, once.
+        let mut l = chat(Some(own(true)));
+        l.permission_mode = Some("auto".into());
+        assert_eq!(modes(&l), vec!["--permission-mode=plan".to_string()]);
+        // Telchar's tools: Claude Code asks nothing, whatever the mode.
+        let mut l = chat(None);
+        l.permission_mode = Some("auto".into());
+        assert_eq!(modes(&l), vec!["--permission-mode=dontAsk".to_string()]);
+    }
+
+    /// Negative: a mode Telchar never sets, or text that isn't a mode, is
+    /// never passed on.
+    #[test]
+    fn modes_telchar_never_sets_are_not_passed() {
+        for m in [
+            "bypassPermissions",
+            "dontAsk",
+            "",
+            "auto --dangerously-skip-permissions",
+            "Default",
+        ] {
+            let mut l = chat(Some(own(false)));
+            l.permission_mode = Some(m.to_string());
+            assert!(
+                !l.args().iter().any(|a| a.starts_with("--permission-mode")),
+                "{m:?}"
+            );
+            assert!(!settable(m), "{m:?}");
+        }
     }
 
     #[test]

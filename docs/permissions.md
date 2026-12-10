@@ -605,6 +605,37 @@ checked before every other rule and lasts as long as the process.
 Normal rules still apply inside that: a read your config denies stays
 denied.
 
+## Accept edits
+
+In accept edits mode ([D113](decisions/d113.md)) on Telchar's own tools,
+edits inside the project run without asking where only a blanket ask
+rule would have asked: `edit: ask` or `*: ask` with resource `*`. So do
+plain `mkdir`, `touch`, `mv` and `cp` commands whose every path is
+inside the project and not protected, written as plain words: no shell
+operators, redirection, substitution, quotes, globs, `~` or variables,
+and only the options `mkdir -p -v`, `mv -n -v` and `cp -r -R -p -n -v`.
+Any other command goes through the normal rules.
+
+Still asked about, in accept edits mode too:
+
+- an ask rule narrower than the blanket one (`edit: src/*`, `shell:
+  mkdir *`);
+- the [secret files](#secret-files);
+- the protected paths, wherever they are in the project and in any
+  case: the folders `.git/`, `.claude/`, `.telchar/`, `.vscode/`,
+  `.idea/`, `.husky/` and `.devcontainer/`, and the files `AGENTS.md`,
+  `CLAUDE.md`, `telchar.json`, `telchar.jsonc`, `.gitconfig`, `.npmrc`,
+  `.mcp.json` and the shell rc and profile files (`.bashrc`, `.zshrc`,
+  `.profile`, `config.fish` and the like). The list follows Claude
+  Code's [permission modes](https://code.claude.com/docs/en/permission-modes);
+- paths outside the project, `..`, and symlinks that lead out of it or
+  onto a protected path.
+
+Deny rules, [policies](#policies), [read-only runs](#read-only-runs) and
+[the host's files](#the-hosts-files) refuse as they always do. A
+subagent runs in its session's mode. On Claude Code's own tools accept
+edits is Claude Code's `acceptEdits`, with Claude Code's own rules.
+
 ## Paths outside the project
 
 The project is the nearest folder with `.git` (or `.hg`) above the working directory, or

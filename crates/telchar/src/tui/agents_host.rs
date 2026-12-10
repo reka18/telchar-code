@@ -218,6 +218,32 @@ pub(crate) fn stopped_notice(description: &str, how: &Result<AgentStop, String>)
     }
 }
 
+/// Ask `prompts` on `tx`: `go` sends `then`; any other answer (or none)
+/// sends `otherwise`, if given.
+pub(super) async fn confirm_with(
+    tx: tokio::sync::mpsc::UnboundedSender<Ev>,
+    prompts: Vec<Prompt>,
+    go: &'static str,
+    then: Ev,
+    otherwise: Option<Ev>,
+) {
+    let (otx, orx) = tokio::sync::oneshot::channel();
+    if tx.send(Ev::Question(prompts, otx)).is_err() {
+        return;
+    }
+    let yes = orx
+        .await
+        .ok()
+        .flatten()
+        .and_then(|a| a.into_iter().next())
+        .is_some_and(|a| a.first().is_some_and(|l| l == go));
+    if yes {
+        let _ = tx.send(then);
+    } else if let Some(o) = otherwise {
+        let _ = tx.send(o);
+    }
+}
+
 /// The question for leaving, with the answer that goes ahead first.
 pub(crate) fn yes_no(header: &str, question: String, go: &str, go_says: &str) -> Vec<Prompt> {
     vec![Prompt {
@@ -302,22 +328,7 @@ impl Runner {
 
     /// Ask `prompts`; when the first answer is `go`, send `then`.
     pub(super) fn confirm(&self, prompts: Vec<Prompt>, go: &'static str, then: Ev) {
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let (otx, orx) = tokio::sync::oneshot::channel();
-            if tx.send(Ev::Question(prompts, otx)).is_err() {
-                return;
-            }
-            let yes = orx
-                .await
-                .ok()
-                .flatten()
-                .and_then(|a| a.into_iter().next())
-                .is_some_and(|a| a.first().is_some_and(|l| l == go));
-            if yes {
-                let _ = tx.send(then);
-            }
-        });
+        tokio::spawn(confirm_with(self.tx.clone(), prompts, go, then, None));
     }
 
     /// The panel's ctrl+d on a background agent: ask, then stop it.
@@ -392,7 +403,16 @@ impl Runner {
             _ => restart_question(n, &what),
         };
         let prompts = yes_no("Background agents", question, go, says);
-        self.confirm(prompts, go, Ev::Restart(Box::new(what)));
+        // Stay on an agent switch: the mode it would have taken goes too
+        // (D113), so no later switch picks it up.
+        let stay = matches!(what, Restart::Agent(_)).then_some(Ev::SwitchStayed);
+        tokio::spawn(confirm_with(
+            self.tx.clone(),
+            prompts,
+            go,
+            Ev::Restart(Box::new(what)),
+            stay,
+        ));
         true
     }
 

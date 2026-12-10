@@ -134,6 +134,14 @@ pub enum Ev {
     },
     /// A change that restarts Claude Code, confirmed (D109, Q6).
     Restart(Box<super::agents_host::Restart>),
+    /// Claude Code answered a permission mode change asked before the
+    /// mode switched (D113): the mode now in effect, its reason for
+    /// refusing, or `None` with no process.
+    ModeAsked {
+        session: String,
+        mode: telchar_core::permission_mode::Mode,
+        result: Option<Result<telchar_core::permission_mode::Mode, String>>,
+    },
     /// Close the tab of `session`, confirmed (D109, Q3).
     CloseTab(String),
     /// Leave session `from` for another in the same tab, confirmed (D109,
@@ -210,6 +218,14 @@ pub enum Ev {
     AnswerBeaten {
         by: String,
     },
+    /// The permission answer given here stands: it went to whoever asked
+    /// (no phone's came first, nobody withdrew the prompt). What it
+    /// switches (D113's "allow all edits during this session") applies
+    /// now.
+    AnswerStood,
+    /// "Stay" on the question before an agent switch restarts Claude
+    /// Code: the switch, and the mode it would have taken, are dropped.
+    SwitchStayed,
     /// A prompt event, with the id its asker may withdraw it by.
     Tagged(u64, Box<Ev>),
     /// This UI's place on the bus changed.
@@ -475,6 +491,14 @@ impl ChanPrompter {
         });
     }
 
+    /// Say an answer here stood, and pass it on.
+    fn stood(&self, answer: Option<Reply>) -> Option<Reply> {
+        if answer.is_some() {
+            let _ = self.tx.send(Ev::AnswerStood);
+        }
+        answer
+    }
+
     /// A new prompt id, for an event its asker may withdraw.
     fn tag(&self) -> u64 {
         self.next.fetch_add(1, Ordering::SeqCst)
@@ -532,7 +556,7 @@ impl Asker for ChanPrompter {
         {
             return Reply::Reject(None);
         }
-        self.wait(rx).unwrap_or(Reply::Reject(None))
+        self.stood(self.wait(rx)).unwrap_or(Reply::Reject(None))
     }
 
     fn ask_for(&self, req: &Request, by: &str) -> Reply {
@@ -542,7 +566,7 @@ impl Asker for ChanPrompter {
         {
             return Reply::Reject(None);
         }
-        self.wait(rx).unwrap_or(Reply::Reject(None))
+        self.stood(self.wait(rx)).unwrap_or(Reply::Reject(None))
     }
 
     fn ask_racing(&self, req: &Request, by: Option<&str>, race: &Race<Reply>) -> Option<Reply> {
@@ -553,7 +577,10 @@ impl Asker for ChanPrompter {
             return Some(Reply::Reject(None));
         }
         let r = match self.wait_racing(rx, Some(race)) {
-            Waited::Answer(r) => self.claim(race, r),
+            Waited::Answer(r) => {
+                let won = self.claim(race, r);
+                self.stood(won)
+            }
             Waited::Stopped => Some(Reply::Reject(None)),
             Waited::Elsewhere(by) => {
                 let how = race.won().map(|(r, _)| super::ask::answered(&r));
@@ -623,10 +650,14 @@ mod tests {
     use std::sync::Arc;
 
     /// The next event, its tag taken off.
+    /// The next event that isn't an earlier answer standing.
     fn recv(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Ev>) -> Option<Ev> {
-        match rx.blocking_recv()? {
-            Ev::Tagged(_, ev) => Some(*ev),
-            ev => Some(ev),
+        loop {
+            match rx.blocking_recv()? {
+                Ev::AnswerStood => continue,
+                Ev::Tagged(_, ev) => return Some(*ev),
+                ev => return Some(ev),
+            }
         }
     }
 
@@ -840,6 +871,7 @@ mod tests {
         };
         reply.send(Reply::Once(None)).unwrap();
         assert_eq!(asking.join().unwrap(), Some(Reply::Once(None)));
+        assert!(matches!(rx.try_recv(), Ok(Ev::AnswerStood)));
         assert!(rx.try_recv().is_err(), "answered, nothing to say yet");
         assert!(race.revoke(Answerer::withdrawn("Claude Code")));
         let Ok(Ev::AnswerWithdrawn { by }) = rx.try_recv() else {

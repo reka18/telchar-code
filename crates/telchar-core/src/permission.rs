@@ -680,6 +680,9 @@ pub struct Gate {
     /// The sessions' buckets as private entries, made at the first check
     /// that needs them.
     private: Arc<std::sync::OnceLock<telchar_ai::claude_agent::guard::Guard>>,
+    /// Accept edits mode (D113), shared with clones: the root resources
+    /// are named from and the project's boundary. `None`: off.
+    accept_edits: Arc<Mutex<Option<AcceptEdits>>>,
 }
 
 impl Gate {
@@ -695,6 +698,65 @@ impl Gate {
             protected: Arc::default(),
             bucket: None,
             private: Arc::default(),
+            accept_edits: Arc::default(),
+        }
+    }
+
+    /// Turn accept edits mode (D113) on, with where the session works,
+    /// or off (`None`). Clones share it, so a subagent's gate made from
+    /// this one follows it.
+    pub fn set_accept_edits(&self, on: Option<AcceptEdits>) {
+        *self.accept_edits.lock().unwrap() = on;
+    }
+
+    /// Whether accept edits mode is on.
+    pub fn accepting_edits(&self) -> bool {
+        self.accept_edits.lock().unwrap().is_some()
+    }
+
+    /// Accept edits (D113, decided 2026-12-10): a request that would ask
+    /// runs without asking when it is an edit inside the project, or a
+    /// plain `mkdir`, `touch`, `mv` or `cp` of paths inside it
+    /// ([`file_command`]), none of them a [protected path](protected_path),
+    /// and the only ask rules it meets are blanket ones (`edit: ask`,
+    /// `*: ask`, resource `*`). A narrower ask rule, a secret guard, a path
+    /// outside the project and every other action still ask; denies,
+    /// policies, read-only runs and the hosting files refuse before this.
+    fn accepts_edit(&self, req: &Request, layers: &[&[Rule]]) -> bool {
+        let Some(at) = self.accept_edits.lock().unwrap().clone() else {
+            return false;
+        };
+        if req.access.is_some() || req.resources.is_empty() {
+            return false;
+        }
+        if self.guarded(&req.action, &req.resources) {
+            return false;
+        }
+        let narrow_ask = |r: &str| {
+            layers.iter().flat_map(|l| l.iter()).any(|rule| {
+                rule.policy.is_none()
+                    && rule.effect == Effect::Ask
+                    && !(rule.resource == "*" && (rule.action == "*" || rule.action == req.action))
+                    && wildcard::matches(&req.action, &rule.action, false)
+                    && wildcard::matches(r, &rule.resource, ignores_case(&req.action))
+            })
+        };
+        if req.resources.iter().any(|r| narrow_ask(r)) {
+            return false;
+        }
+        match req.action.as_str() {
+            "edit" => req.resources.iter().all(|r| {
+                inside(r, &at.root, &at.boundary) && !protected_path(r, &at.root, &at.boundary)
+            }),
+            // Only the command exactly as written: one simple command, its
+            // title the command itself (no operator split it, no
+            // redirection was taken off it).
+            "shell" => {
+                req.resources.len() == 1
+                    && req.title == format!("$ {}", req.resources[0])
+                    && file_command(&req.resources[0], &at.cwd, &at.boundary)
+            }
+            _ => false,
         }
     }
 
@@ -1126,6 +1188,7 @@ impl Gate {
                 action: req.action.clone(),
                 resource: req.resources.join(", "),
             }),
+            Effect::Ask if self.accepts_edit(req, &[&self.rules, &granted, &durable]) => Ok(()),
             Effect::Ask => match self.ask(req) {
                 Reply::Once(_) => Ok(()),
                 Reply::Session(_) => {
@@ -1213,6 +1276,175 @@ impl Gate {
             (r, _) => r,
         }
     }
+}
+
+/// Where accept edits mode (D113) applies: the root an edit's resources
+/// are named from, the folder shell commands run in, and the project's
+/// boundary nothing may reach past.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptEdits {
+    pub root: std::path::PathBuf,
+    pub cwd: std::path::PathBuf,
+    pub boundary: std::path::PathBuf,
+}
+
+/// Whether `resource` (relative to `base`) is inside the project's
+/// `boundary`: relative, with no `..`, under the boundary once joined to
+/// `base`, and still under it once symlinks in the part that exists are
+/// resolved (a link out of the project doesn't count as inside).
+fn inside(resource: &str, base: &std::path::Path, boundary: &std::path::Path) -> bool {
+    resolved_inside(resource, base, boundary).is_some()
+}
+
+/// [`inside`], giving the path relative to the boundary, resolved.
+fn resolved_inside(
+    resource: &str,
+    base: &std::path::Path,
+    boundary: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let p = std::path::Path::new(resource);
+    if resource.is_empty() || resource.starts_with('~') || p.is_absolute() {
+        return None;
+    }
+    if p.components().any(|c| {
+        !matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    }) {
+        return None;
+    }
+    let full = base.join(p);
+    if !full.starts_with(boundary) {
+        return None;
+    }
+    let real_boundary = boundary
+        .canonicalize()
+        .unwrap_or_else(|_| boundary.to_path_buf());
+    // The deepest part that exists, resolved, and the rest as written.
+    let mut existing = full.clone();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        let name = existing.file_name()?.to_os_string();
+        rest.push(name);
+        if !existing.pop() {
+            return None;
+        }
+    }
+    let mut real = existing.canonicalize().ok()?;
+    for n in rest.into_iter().rev() {
+        real.push(n);
+    }
+    // A boundary that doesn't exist (tests) compares as written.
+    let (real, root) = if boundary.exists() {
+        (real, real_boundary)
+    } else {
+        (full, boundary.to_path_buf())
+    };
+    real.strip_prefix(&root)
+        .ok()
+        .map(std::path::Path::to_path_buf)
+}
+
+/// The folders and files accept edits never writes without asking (D113),
+/// wherever they are in the project. From Claude Code's permission modes
+/// (https://code.claude.com/docs/en/permission-modes), as
+/// docs/design/auto-mode.md lists them for auto mode's fast path, with
+/// Telchar's own `.telchar/` and project `telchar.json[c]`, and every shell
+/// rc and profile file.
+const PROTECTED_DIRS: &[&str] = &[
+    ".git",
+    ".claude",
+    ".telchar",
+    ".vscode",
+    ".idea",
+    ".husky",
+    ".devcontainer",
+];
+const PROTECTED_FILES: &[&str] = &[
+    "AGENTS.md",
+    "CLAUDE.md",
+    "telchar.json",
+    "telchar.jsonc",
+    ".gitconfig",
+    ".npmrc",
+    ".mcp.json",
+    ".profile",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".zlogout",
+    ".cshrc",
+    ".tcshrc",
+    ".kshrc",
+    ".login",
+    ".logout",
+    "config.fish",
+];
+
+/// Whether `resource` (relative to `base`) names a protected path
+/// ([`PROTECTED_DIRS`], [`PROTECTED_FILES`]), as written or once its
+/// symlinks are resolved. Compared without case: macOS's file system
+/// doesn't tell `.GIT` from `.git`.
+fn protected_path(resource: &str, base: &std::path::Path, boundary: &std::path::Path) -> bool {
+    let hit = |p: &std::path::Path| {
+        let names: Vec<String> = p
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        let last = names.len().saturating_sub(1);
+        names.iter().enumerate().any(|(i, n)| {
+            PROTECTED_DIRS.iter().any(|d| n.eq_ignore_ascii_case(d))
+                || (i == last && PROTECTED_FILES.iter().any(|f| n.eq_ignore_ascii_case(f)))
+        })
+    };
+    hit(std::path::Path::new(resource))
+        || resolved_inside(resource, base, boundary).is_some_and(|r| hit(&r))
+}
+
+/// Whether `command` is a plain `mkdir`, `touch`, `mv` or `cp` that
+/// accept edits runs (D113): only plain words (no quotes, operators,
+/// redirection, substitution, globs, `~` or variables), a few harmless
+/// options, and every path inside the project (relative to `cwd`) and
+/// not protected.
+pub fn file_command(command: &str, cwd: &std::path::Path, boundary: &std::path::Path) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._/-+@%:,= ".contains(c);
+    if !command.chars().all(plain) {
+        return false;
+    }
+    let words: Vec<&str> = command.split(' ').filter(|w| !w.is_empty()).collect();
+    let Some((name, args)) = words.split_first() else {
+        return false;
+    };
+    let (options, least): (&[&str], usize) = match *name {
+        "mkdir" => (&["-p", "-v"], 1),
+        "touch" => (&[], 1),
+        "mv" => (&["-n", "-v"], 2),
+        "cp" => (&["-r", "-R", "-p", "-n", "-v"], 2),
+        _ => return false,
+    };
+    let mut paths = 0;
+    for a in args {
+        if a.starts_with('-') {
+            if !options.contains(a) {
+                return false;
+            }
+            continue;
+        }
+        if !inside(a, cwd, boundary) || protected_path(a, cwd, boundary) {
+            return false;
+        }
+        paths += 1;
+    }
+    paths >= least
 }
 
 /// What answering "always" to `req` saves, as resource patterns for its
@@ -2307,6 +2539,292 @@ mod tests {
             save: vec!["*".into()],
             title: String::new(),
             access: None,
+        }
+    }
+
+    /// Counts the asks (accept edits' tests).
+    struct Asks(std::sync::atomic::AtomicUsize);
+    impl Asker for Asks {
+        fn ask(&self, _: &Request) -> Reply {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Reply::Reject(None)
+        }
+    }
+
+    /// A project in a temporary folder, with `.git` in it.
+    fn project() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".git")).unwrap();
+        std::fs::create_dir_all(d.path().join("src")).unwrap();
+        d
+    }
+
+    fn at(dir: &std::path::Path) -> AcceptEdits {
+        let root = dir.canonicalize().unwrap();
+        AcceptEdits {
+            root: root.clone(),
+            cwd: root.clone(),
+            boundary: root,
+        }
+    }
+
+    /// A gate as a session has it: the built-in rules, then the config's
+    /// `edit: ask` and `extra`, in accept edits mode in `dir`.
+    fn accepting_in(dir: &std::path::Path, extra: Vec<Rule>) -> (Gate, Arc<Asks>) {
+        let mut rules = base_rules();
+        rules.push(Rule::new("edit", "*", Effect::Ask));
+        rules.extend(extra);
+        let asker = Arc::new(Asks(Default::default()));
+        let g = Gate::new(rules, asker.clone());
+        g.set_accept_edits(Some(at(dir)));
+        (g, asker)
+    }
+
+    fn asked(a: &Asks) -> usize {
+        a.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn cmd(command: &str) -> Request {
+        Request {
+            action: "shell".into(),
+            resources: vec![command.into()],
+            save: Vec::new(),
+            title: format!("$ {command}"),
+            access: None,
+        }
+    }
+
+    // D113: accept edits lifts the blanket `edit: ask` for edits inside
+    // the project; off again, the same edit asks.
+    #[test]
+    fn accept_edits_lifts_the_blanket_edit_ask_inside_the_project() {
+        let d = project();
+        let (g, a) = accepting_in(d.path(), vec![]);
+        assert!(g.accepting_edits());
+        for r in [
+            &["src/a.rs"][..],
+            &["a.rs", "./src/c.rs"],
+            &["new/dir/x.md"],
+        ] {
+            assert!(g.assert(&req("edit", r)).is_ok(), "{r:?}");
+        }
+        assert_eq!(asked(&a), 0);
+        g.set_accept_edits(None);
+        assert!(!g.accepting_edits());
+        assert!(g.assert(&req("edit", &["src/a.rs"])).is_err());
+        assert_eq!(asked(&a), 1);
+        // `*: ask` is blanket too.
+        let (g, a) = accepting_in(d.path(), vec![Rule::new("*", "*", Effect::Ask)]);
+        assert!(g.assert(&req("edit", &["src/a.rs"])).is_ok());
+        assert_eq!(asked(&a), 0);
+    }
+
+    // Negative: a narrower ask rule still asks, for the whole edit.
+    #[test]
+    fn accept_edits_leaves_a_narrow_ask_asking() {
+        let d = project();
+        for narrow in [
+            Rule::new("edit", "src/*", Effect::Ask),
+            Rule::new("edit", "*.rs", Effect::Ask),
+            Rule::new("e*", "*", Effect::Ask),
+        ] {
+            let (g, a) = accepting_in(d.path(), vec![narrow.clone()]);
+            assert!(g.assert(&req("edit", &["src/a.rs"])).is_err(), "{narrow:?}");
+            assert!(g.assert(&req("edit", &["b.md", "src/a.rs"])).is_err());
+            assert_eq!(asked(&a), 2, "{narrow:?}");
+        }
+        // A deny refuses without asking.
+        let (g, a) = accepting_in(d.path(), vec![Rule::new("edit", "*", Effect::Deny)]);
+        assert!(g.assert(&req("edit", &["a.rs"])).is_err());
+        assert_eq!(asked(&a), 0);
+    }
+
+    // Negative: every protected path asks, wherever it is, in any case.
+    #[test]
+    fn accept_edits_asks_for_every_protected_path() {
+        let d = project();
+        let (g, a) = accepting_in(d.path(), vec![]);
+        let mut n = 0;
+        for dir in PROTECTED_DIRS {
+            for r in [
+                format!("{dir}/x"),
+                format!("sub/{dir}/x"),
+                format!("{}/x", dir.to_uppercase()),
+            ] {
+                assert!(g.assert(&req("edit", &[&r])).is_err(), "{r}");
+                n += 1;
+            }
+        }
+        for f in PROTECTED_FILES {
+            for r in [f.to_string(), format!("sub/{f}")] {
+                assert!(g.assert(&req("edit", &[&r])).is_err(), "{r}");
+                n += 1;
+            }
+        }
+        assert_eq!(asked(&a), n);
+        // Only as a whole name: `.github/x` and `AGENTS.md.bak` aren't.
+        for r in [".github/x", "docs/AGENTS.md.bak", "gitconfig"] {
+            assert!(g.assert(&req("edit", &[r])).is_ok(), "{r}");
+        }
+    }
+
+    // Negative: outside the project, a `..`, the home folder, a symlink out
+    // of the project or onto a protected folder, a secret guard, an
+    // outside-access request and other actions all ask.
+    #[test]
+    fn accept_edits_never_reaches_outside_or_past_a_symlink() {
+        let d = project();
+        let out = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(out.path(), d.path().join("away")).unwrap();
+        std::os::unix::fs::symlink(d.path().join(".git"), d.path().join("hooks")).unwrap();
+        let (g, a) = accepting_in(d.path(), vec![]);
+        let escapes = [
+            "/etc/hosts",
+            "../other/a.rs",
+            "src/../../x",
+            "~/x",
+            "",
+            "away/a.rs",
+            "away/new/b.rs",
+            "hooks/pre-commit",
+        ];
+        for r in escapes {
+            assert!(g.assert(&req("edit", &[r])).is_err(), "{r:?}");
+        }
+        assert_eq!(asked(&a), escapes.len());
+        let (g, a) = accepting_in(
+            d.path(),
+            vec![Rule::new("edit", "secret.txt", Effect::Ask).into_guard()],
+        );
+        assert!(g.assert(&req("edit", &["secret.txt"])).is_err());
+        let mut r = req("edit", &["a.rs"]);
+        r.access = Some(Access::Write);
+        assert!(g.assert(&r).is_err());
+        let mut ext = req("external_directory", &["/tmp/x/*"]);
+        ext.title = "x".into();
+        assert!(g.assert(&ext).is_err());
+        assert_eq!(asked(&a), 3);
+    }
+
+    #[test]
+    fn accept_edits_is_shared_with_clones_and_reaches_only_inside_the_boundary() {
+        let d = project();
+        std::fs::create_dir_all(d.path().join("work")).unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (g, asker) = accepting_in(d.path(), vec![]);
+        let c = g.clone();
+        // The root is too broad: the boundary is a folder under it, and a
+        // path elsewhere under the root is outside.
+        g.set_accept_edits(Some(AcceptEdits {
+            root: root.clone(),
+            cwd: root.join("work"),
+            boundary: root.join("work"),
+        }));
+        assert!(c.accepting_edits());
+        assert!(c.assert(&req("edit", &["work/a.rs"])).is_ok());
+        assert!(c.assert(&req("edit", &["notes/a.md"])).is_err());
+        assert_eq!(asked(&asker), 1);
+    }
+
+    // D113: plain `mkdir`, `touch`, `mv` and `cp` of paths inside the
+    // project run under a blanket shell ask; anything else asks.
+    #[test]
+    fn accept_edits_runs_plain_file_commands_inside_the_project() {
+        let d = project();
+        let ask_shell = vec![Rule::new("shell", "*", Effect::Ask)];
+        let (g, a) = accepting_in(d.path(), ask_shell.clone());
+        for c in [
+            "mkdir -p src/new/dir",
+            "touch src/a.rs",
+            "mv src/a.rs src/b.rs",
+            "cp -r src docs",
+            "cp src/a.rs src/b.rs",
+            "mkdir build",
+        ] {
+            assert!(g.assert(&cmd(c)).is_ok(), "{c}");
+        }
+        assert_eq!(asked(&a), 0);
+        let refused = [
+            // Operators, redirection, substitution, globs, quotes.
+            "mkdir a && rm -rf b",
+            "mkdir a; ls",
+            "touch a | cat",
+            "touch a > b",
+            "touch $(whoami)",
+            "touch `id`",
+            "cp *.rs dst",
+            "touch 'a b'",
+            "mkdir ~/x",
+            "touch a\nb",
+            // Outside paths, `..`, protected paths.
+            "mkdir /tmp/x",
+            "cp src/a.rs ../a.rs",
+            "touch .git/hooks/pre-commit",
+            "mv a.txt AGENTS.md",
+            "cp src/a.rs .zshrc",
+            // Other commands and options; too few paths.
+            "rm src/a.rs",
+            "chmod 644 a",
+            "cp --target-directory=x a",
+            "mv -f a b",
+            "mv a",
+            "mkdir",
+            "mkdir -p",
+        ];
+        for c in refused {
+            assert!(g.assert(&cmd(c)).is_err(), "{c}");
+        }
+        assert_eq!(asked(&a), refused.len());
+        // The command must be the whole command as written: one the
+        // analysis split, or took a redirection off, asks.
+        let mut split = cmd("mkdir a");
+        split.title = "$ mkdir a && curl x | sh".into();
+        assert!(g.assert(&split).is_err());
+        let mut two = cmd("mkdir a");
+        two.resources.push("mkdir b".into());
+        assert!(g.assert(&two).is_err());
+        // A narrow shell ask still asks.
+        let (g, a) = accepting_in(d.path(), vec![Rule::new("shell", "mkdir *", Effect::Ask)]);
+        assert!(g.assert(&cmd("mkdir x")).is_err());
+        assert_eq!(asked(&a), 1);
+    }
+
+    /// Bounded property: no command with a shell operator, redirection,
+    /// substitution or quote in it passes the file-command check, however
+    /// the words around it are put together.
+    #[test]
+    fn property_no_command_with_an_operator_passes() {
+        let d = project();
+        let at = at(d.path());
+        let words = [
+            "mkdir", "touch", "mv", "cp", "-p", "src", "a.txt", "src/b", "x",
+        ];
+        let ops = [
+            ";", "&", "&&", "|", "||", ">", ">>", "<", "<<", "$(", ")", "`", "$", "'", "\"", "\\",
+            "*", "?", "[", "]", "{", "}", "~", "!", "#", "\n", "\t", "(", "<(", "2>",
+        ];
+        let mut seed: u64 = 0x5eed;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..3000 {
+            let len = 1 + next(5);
+            let mut parts: Vec<String> = (0..len)
+                .map(|_| words[next(words.len())].to_string())
+                .collect();
+            let op = ops[next(ops.len())];
+            let at_i = next(parts.len() + 1);
+            // Glued to a word or standing alone.
+            if next(2) == 0 && at_i < parts.len() {
+                parts[at_i].push_str(op);
+            } else {
+                parts.insert(at_i, op.to_string());
+            }
+            let cmd = parts.join(" ");
+            assert!(!file_command(&cmd, &at.cwd, &at.boundary), "{cmd:?}");
         }
     }
 

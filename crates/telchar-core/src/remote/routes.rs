@@ -37,7 +37,8 @@ use tokio::sync::mpsc;
 /// low data mode's parts (`?detail=low`, a tool's output on demand, and
 /// `?limit=` on the snapshot, D63), compression (framed event streams
 /// and coded output pages, D64), and Claude Code's background agents
-/// (`agents`, D109); no `terminal` or `push` yet.
+/// (`agents`, D109), and the permission mode on `session_status`
+/// (`permission_mode`, D113); no `terminal` or `push` yet.
 pub const FEATURES: &[&str] = &[
     "watch",
     "control",
@@ -58,6 +59,7 @@ pub const FEATURES: &[&str] = &[
     "claude_always",
     "agents",
     "ask_comment",
+    "permission_mode",
 ];
 
 /// The most photos one message may carry.
@@ -937,10 +939,15 @@ async fn delete_upload(ctx: Arc<Ctx>, id: &str, aid: &str) -> Reply {
 /// A session as the lists and snapshots show it. `scope` is always
 /// `control` (D62): kept so the apps that read it needn't change.
 pub(super) fn item(id: &str, info: &Value, busy: bool, owner: &str) -> Value {
-    json!({"id": id, "title": info["title"], "agent": info["agent"], "model": info["model"],
+    let mut v = json!({"id": id, "title": info["title"], "agent": info["agent"], "model": info["model"],
            "directory": info["directory"], "busy": busy, "owner": owner,
            "scope": super::store::Control,
-           "agents": info["agents"].as_u64().unwrap_or(0)})
+           "agents": info["agents"].as_u64().unwrap_or(0)});
+    // A held session's permission mode (D113), once its owner said.
+    if let Some(m) = info["permission_mode"].as_str() {
+        v["permission_mode"] = json!(m);
+    }
+    v
 }
 
 fn stored_info(i: &crate::store::Info) -> Value {

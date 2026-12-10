@@ -1789,6 +1789,8 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
                 fg(p.agent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!(" · {} · ", app.header.model), fg(p.muted)),
+            mode_label(app, &p),
+            Span::styled(mode_hint(app), fg(p.muted)),
             Span::styled(title, fg(p.text).add_modifier(Modifier::BOLD)),
         ])),
         head,
@@ -2066,6 +2068,29 @@ pub fn prompt_footer(f: &Footer, hint: &dyn Fn(&str) -> String) -> (String, Stri
         String::new()
     };
     (left, right)
+}
+
+/// The permission mode's label (D113): `⏸ build mode on`, and the modes
+/// that ask less (`⏵⏵ auto mode on`) in the warning colour.
+fn mode_label(app: &App, p: &theme::Palette) -> Span<'static> {
+    let label = display_safe(&app.modes.label());
+    let colour = if label.starts_with('⏵') {
+        p.warning
+    } else {
+        p.agent
+    };
+    Span::styled(label, fg(colour))
+}
+
+/// What follows the mode's label: `(shift+tab to cycle)` while a key
+/// cycles it, then the separator before the title.
+fn mode_hint(app: &App) -> String {
+    let key = app.keymap.hint("permission.mode.cycle");
+    if key.is_empty() {
+        " · ".into()
+    } else {
+        format!(" ({key} to cycle) · ")
+    }
 }
 
 /// The input box's title: the agent and what tab switches it to, or how to
@@ -3673,6 +3698,8 @@ mod tests {
             let until = std::time::Instant::now() + WAIT;
             loop {
                 match rx.try_recv() {
+                    // The last answer stood: not a prompt.
+                    Ok(Ev::AnswerStood) => {}
                     Ok(ev) => return ev,
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty)
                         if std::time::Instant::now() < until =>
@@ -4396,6 +4423,53 @@ mod tests {
         }
     }
 
+    /// D113: the header shows each mode's label and how to cycle it, the
+    /// key as bound, and only the label once the key is unbound.
+    #[test]
+    fn the_header_shows_the_permission_mode() {
+        use super::super::mode::Mode;
+        let mut a = App::new();
+        a.header.agent = "Reviewer".into();
+        a.header.model = "p/m".into();
+        a.modes.agent = "reviewer".into();
+        for (m, label) in [
+            (Mode::Build, "⏸ reviewer mode on"),
+            (Mode::Plan, "⏸ plan mode on"),
+            (Mode::Auto, "⏵⏵ auto mode on"),
+            (Mode::AcceptEdits, "⏵⏵ accept edits on"),
+            (Mode::Bypass, "⏵⏵ bypass permissions on"),
+        ] {
+            a.modes.mode = m;
+            let s = screen(&a, 120, 8);
+            assert!(
+                s[0].contains(&format!("Reviewer · p/m · {label} (shift+tab to cycle) · ")),
+                "{}",
+                s[0]
+            );
+        }
+        // Bound elsewhere, the hint names that key; unbound, none.
+        let binds = serde_json::json!({"permission.mode.cycle": "ctrl+y"});
+        a.keymap = std::sync::Arc::new(super::super::keymap::Keymap::new(
+            binds.as_object().unwrap(),
+            2000,
+            true,
+        ));
+        let s = screen(&a, 120, 8);
+        assert!(s[0].contains("(ctrl+y to cycle)"), "{}", s[0]);
+        let binds = serde_json::json!({"permission.mode.cycle": "none"});
+        a.keymap = std::sync::Arc::new(super::super::keymap::Keymap::new(
+            binds.as_object().unwrap(),
+            2000,
+            true,
+        ));
+        let s = screen(&a, 120, 8);
+        assert!(
+            s[0].contains("⏵⏵ bypass permissions on · ") && !s[0].contains("to cycle"),
+            "{}",
+            s[0]
+        );
+    }
+
     #[test]
     fn the_input_title_names_what_tab_switches_to_in_the_text_colour() {
         let p = theme::current();
@@ -4430,9 +4504,11 @@ mod tests {
         a.header.context_limit = Some(200_000);
         a.context = 50_000;
         a.usage.input = 1_500;
-        let s = screen(&a, 100, 10);
+        a.modes.agent = "build".into();
+        let s = screen(&a, 120, 10);
         assert!(
-            s[0].contains("Telchar") && s[0].contains("Build · p/m · Fix tests"),
+            s[0].contains("Telchar")
+                && s[0].contains("Build · p/m · ⏸ build mode on (shift+tab to cycle) · Fix tests"),
             "{}",
             s[0]
         );

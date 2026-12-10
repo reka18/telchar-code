@@ -36,6 +36,8 @@ pub(crate) mod dirs;
 mod editor;
 pub(crate) mod effort;
 mod leave;
+mod mode;
+mod mode_host;
 mod quit;
 mod select;
 mod shared_host;
@@ -141,6 +143,8 @@ pub struct Opts {
     pub auto: bool,
     /// `--any-folder`: start outside a repository without asking.
     pub any_folder: bool,
+    /// `--permission-mode` (D113): the mode the UI starts in.
+    pub permission_mode: Option<telchar_core::permission_mode::Mode>,
 }
 
 struct Runner {
@@ -389,7 +393,11 @@ impl Runner {
             // one closed.
             self.tap_slot.get().release();
         }
+        self.mode_installed(&mut s);
         self.tap_slot.set(self.hub.tap(&s));
+        self.tap_slot
+            .get()
+            .permission_mode(self.app.modes.mode.wire());
         self.selections.record(&s.id, &s.agent.id, &s.model_spec);
         self.app.header.agent = s.agent.name.clone();
         self.app.header.next_agent = self
@@ -813,6 +821,7 @@ impl Runner {
     /// redraw; a turn in progress reports finished commands itself.
     fn watch_background(&mut self) {
         self.watch_agents();
+        self.watch_mode();
         let Some(s) = &self.session else {
             // The session is on a turn's task: keep the last count.
             self.stop_waiting();
@@ -1075,6 +1084,7 @@ impl Runner {
                     self.app
                         .open(Modal::Picker(Picker::new(Pick::Agent, "Agents", items)));
                 } else {
+                    self.app.modes.after_plan = None;
                     self.set_agent(args)?;
                 }
             }
@@ -1567,7 +1577,11 @@ impl Runner {
             return Ok(());
         }
         match self.next_agent(&self.current_agent(), dir) {
-            Some(next) => self.set_agent(&next),
+            Some(next) => {
+                // Leaving plan by Tab is Build with that agent (D113).
+                self.app.modes.after_plan = None;
+                self.set_agent(&next)
+            }
             None => Ok(()),
         }
     }
@@ -1667,7 +1681,10 @@ impl Runner {
                     self.fork_now(id)?;
                 }
             }
-            Pick::Agent if self.idle_or_say() => self.set_agent(&id)?,
+            Pick::Agent if self.idle_or_say() => {
+                self.app.modes.after_plan = None;
+                self.set_agent(&id)?
+            }
             Pick::Theme => {
                 self.theme_before = None;
                 self.set_theme(&id, true);
@@ -2726,6 +2743,7 @@ impl Runner {
                         Ok(())
                     }
                     Some(Action::CycleAgent(d)) => self.cycle_agent(d),
+                    Some(Action::CycleMode) => self.cycle_mode(),
                     Some(Action::StopAgent { id, description }) => {
                         self.ask_stop_agent(id, description);
                         Ok(())
@@ -2772,6 +2790,11 @@ impl Runner {
                 description,
             } => self.stop_agent(session, id, description),
             Ev::Restart(what) => self.restart_now(*what),
+            Ev::ModeAsked {
+                session,
+                mode,
+                result,
+            } => self.mode_asked(&session, mode, result),
             Ev::CloseTab(session) => self.close_tab_confirmed(&session),
             Ev::LeaveSession { from, away } => {
                 if let Err(e) = self.leave_session_confirmed(from, away) {
@@ -2881,6 +2904,7 @@ impl Runner {
             Ev::Done { result, session } => {
                 self.task = None;
                 self.app.busy = false;
+                self.app.modes.turns += 1;
                 self.app.drop_forming();
                 self.app.ended = Some(match &result {
                     Ok(()) => app::TurnEnd::Done,
@@ -2910,6 +2934,7 @@ impl Runner {
                     _ => {}
                 }
                 self.install(*session, false);
+                self.mode_after_turn();
                 self.app.diff_turn_done();
                 self.apply_remote_pending();
                 self.bus_turn_done();
@@ -3397,6 +3422,7 @@ async fn run_in(
         prompt: opts.prompt.clone(),
         auto: opts.auto,
         any_folder: opts.any_folder,
+        permission_mode: opts.permission_mode,
     };
     // Before the UI takes the terminal: a folder outside any repository
     // is asked about.
@@ -3546,6 +3572,13 @@ async fn run_in(
         }),
     };
     r.app.background_session = background_session();
+    // The starting permission mode (D113): `--permission-mode`, else the
+    // global `permissionMode`. Plan starts in the plan agent.
+    let start = r.starting_mode(opts.permission_mode);
+    let (modes, agent) = mode::fresh_tab(start, r.agent.take(), opts.resume.is_none());
+    r.agent = agent;
+    r.app.modes = modes;
+    r.tabs.set_start_mode(start);
     let keymap = keymap::Keymap::new(&tui.keybinds, tui.leader_timeout, cfg!(unix));
     for w in tui_warnings
         .iter()
@@ -3718,7 +3751,23 @@ async fn run_in(
             // A plan approved goes on in Build once its turn is over.
             if !r.app.busy {
                 if let Some(a) = r.app.agent_next.take() {
+                    // "Use auto mode" or "accept edits" goes on in that
+                    // mode instead of Build (D113).
+                    r.app.modes.after_plan = r.app.mode_next.take();
                     r.plan_approved(&a);
+                    // No plan agent to leave (Claude Code planned by
+                    // itself): the mode is set as it is.
+                    if let Some(m) = r.app.modes.after_plan.take() {
+                        r.mode_now(m);
+                    }
+                }
+            }
+            // An edit ask's "allow all edits" applies at once (D113).
+            if r.app.agent_next.is_none() {
+                if let Some(m) = r.app.mode_next.take() {
+                    if let Err(e) = r.request_mode(m) {
+                        r.app.error(format!("{e:#}"));
+                    }
                 }
             }
             terminal.draw(|f| view::draw(f, &r.app))?;

@@ -772,3 +772,50 @@ fn a_waiting_report_keeps_the_front_end_watching() {
     feed(&mut s, &board, [result(Some("u1"))]);
     assert!(!board.expecting_report() && !board.wakeful());
 }
+
+/// D113: the mode Claude Code reports is read from its own top-level
+/// system messages only, as a plain mode name.
+#[test]
+fn the_reported_mode_comes_only_from_top_level_system_messages() {
+    let sys = |mode: Value, parent: Value| {
+        json!({"type": "system", "subtype": "status", "permissionMode": mode,
+            "parent_tool_use_id": parent})
+    };
+    assert_eq!(
+        reported_mode(&sys(json!("auto"), Value::Null)).as_deref(),
+        Some("auto")
+    );
+    // A subagent's says nothing of the session's mode.
+    assert_eq!(reported_mode(&sys(json!("plan"), json!("toolu_1"))), None);
+    // Not a system message, not a name, too long, or with controls.
+    assert_eq!(
+        reported_mode(&json!({"type": "assistant", "permissionMode": "auto"})),
+        None
+    );
+    for bad in [
+        json!(""),
+        json!(3),
+        json!("a".repeat(33)),
+        json!("plan\u{1b}[0m"),
+        json!("plan mode"),
+    ] {
+        assert_eq!(reported_mode(&sys(bad.clone(), Value::Null)), None, "{bad}");
+    }
+}
+
+/// D113: a refusal names the mode in Telchar's words and carries Claude
+/// Code's reason, bounded and without control characters.
+#[test]
+fn a_refused_mode_is_said_in_telchars_words() {
+    use crate::claude_agent::registry::mode_refused;
+    assert_eq!(
+        mode_refused("auto", "not on this plan"),
+        "Claude Code didn't switch to auto mode: not on this plan"
+    );
+    assert!(mode_refused("default", "x").contains("build mode"));
+    assert!(mode_refused("acceptEdits", "x").contains("accept edits"));
+    let long = mode_refused("plan", &format!("\u{7}{}", "y".repeat(1000)));
+    assert!(long.starts_with("Claude Code didn't switch to plan mode: yyy"));
+    assert!(long.chars().count() < 400, "{}", long.len());
+    assert!(!long.contains('\u{7}'));
+}

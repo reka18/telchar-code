@@ -34,7 +34,12 @@ impl Comments {
     pub fn on(self, pick: Pick) -> bool {
         !matches!(
             (self, pick),
-            (_, Pick::Remember) | (Comments::None, _) | (Comments::NoOnly, Pick::Once)
+            (_, Pick::Remember)
+                | (Comments::None, _)
+                | (
+                    Comments::NoOnly,
+                    Pick::Once | Pick::AutoMode | Pick::AcceptEdits
+                )
         )
     }
 
@@ -77,7 +82,45 @@ pub enum Pick {
     Remember,
     /// Refuse.
     No,
+    /// Allow once, and switch to auto mode (a plan approval, D113).
+    AutoMode,
+    /// Allow once, and switch to accept edits (a plan approval, or an
+    /// edit ask's "allow all edits during this session", D113).
+    AcceptEdits,
 }
+
+impl Pick {
+    /// The permission mode the answer switches to (D113), if any.
+    pub fn mode(self) -> Option<telchar_core::permission_mode::Mode> {
+        use telchar_core::permission_mode::Mode;
+        match self {
+            Pick::AutoMode => Some(Mode::Auto),
+            Pick::AcceptEdits => Some(Mode::AcceptEdits),
+            Pick::Once | Pick::Remember | Pick::No => None,
+        }
+    }
+}
+
+/// What the tab's permission mode lets an ask offer (D113).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Offer {
+    /// Auto mode is available: a plan approval offers "use auto mode".
+    pub auto: bool,
+    /// Edits are accepted already: no "allow all edits" to offer.
+    pub accepting: bool,
+}
+
+/// A plan approval's "Yes, and use auto mode" (D113).
+pub const PLAN_AUTO: &str = "Yes, and use auto mode";
+/// A plan approval's "Yes, and accept edits" (D113).
+pub const PLAN_EDITS: &str = "Yes, and accept edits";
+/// An edit ask's option that switches to accept edits, as Claude Code's
+/// file prompts word it (D112, D113).
+pub const ALL_EDITS: &str = "Yes, allow all edits during this session (shift+tab)";
+
+/// Claude Code's tools that edit files: their relayed asks offer
+/// [`ALL_EDITS`].
+const CLAUDE_EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
 /// One option of the choice: its label, the rows under it (what a
 /// Claude Code prompt's "don't ask again" saves, D108), and what it
@@ -125,22 +168,45 @@ impl Shape<'_> {
 
     /// The options, in order: Yes, "don't ask again" when there is
     /// anything to remember and `remember` (it fits, D108), and No.
+    #[cfg(test)]
     pub fn options(&self, remember: bool) -> Vec<Opt> {
-        // A plan approval: Claude Code's plan options (D112), but for auto
-        // mode and accepting edits, which come with D113.
+        self.options_in(remember, Offer::default())
+    }
+
+    /// Whether this is an edit ask that may switch the session to accept
+    /// edits (D113): one of Claude Code's edit tools, relayed for this
+    /// session's own turn. Telchar's own edit asks don't offer it in
+    /// stage 1: their asks come from `ask` rules, which accept edits
+    /// leaves asking.
+    pub fn edit_ask(&self) -> bool {
+        self.relayed
+            && !self.peer
+            && CLAUDE_EDIT_TOOLS.contains(&self.req.action.as_str())
+            && self.req.title.starts_with(CLAUDE_CODE_ASKS)
+    }
+
+    /// [`Shape::options`] with what the tab's mode offers (D113): a plan
+    /// approval's "use auto mode" (where auto mode is available) and
+    /// "accept edits", and an edit ask's "allow all edits during this
+    /// session", for this session's own turn only.
+    pub fn options_in(&self, remember: bool, offer: Offer) -> Vec<Opt> {
+        let opt = |label: &str, pick: Pick| Opt {
+            label: label.into(),
+            rows: Vec::new(),
+            pick,
+        };
+        // A plan approval: Claude Code's plan options (D112, D113).
         if self.plan().is_some() {
-            return vec![
-                Opt {
-                    label: telchar_core::permission::PLAN_YES.into(),
-                    rows: Vec::new(),
-                    pick: Pick::Once,
-                },
-                Opt {
-                    label: telchar_core::permission::PLAN_NO.into(),
-                    rows: Vec::new(),
-                    pick: Pick::No,
-                },
-            ];
+            let mut out = Vec::new();
+            if self.own_plan() {
+                if offer.auto {
+                    out.push(opt(PLAN_AUTO, Pick::AutoMode));
+                }
+                out.push(opt(PLAN_EDITS, Pick::AcceptEdits));
+            }
+            out.push(opt(telchar_core::permission::PLAN_YES, Pick::Once));
+            out.push(opt(telchar_core::permission::PLAN_NO, Pick::No));
+            return out;
         }
         let mut out = vec![Opt {
             label: "Yes".into(),
@@ -153,6 +219,9 @@ impl Shape<'_> {
                 rows,
                 pick: Pick::Remember,
             });
+        }
+        if self.edit_ask() && !offer.accepting {
+            out.push(opt(ALL_EDITS, Pick::AcceptEdits));
         }
         out.push(Opt {
             label: "No".into(),
@@ -214,10 +283,29 @@ pub fn reply(pick: Pick, peer: bool, comment: Option<&str>) -> Reply {
         .filter(|c| !c.is_empty())
         .map(str::to_string);
     match pick {
-        Pick::Once => Reply::Once(c),
+        Pick::Once | Pick::AutoMode | Pick::AcceptEdits => Reply::Once(c),
         Pick::Remember if peer => Reply::Session(c),
         Pick::Remember => Reply::Always(c),
         Pick::No => Reply::Reject(c),
+    }
+}
+
+/// [`record`] for an answer chosen as `pick`: one that switches the mode
+/// says so (D113), `✓ Plan approved: auto mode on`.
+pub fn record_pick(pick: Pick, reply: &Reply, shape: &Shape<'_>, what: &str) -> String {
+    let said = match reply {
+        Reply::Once(Some(c)) if !c.trim().is_empty() => format!(" · \"{}\"", one_line(c, 80)),
+        _ => String::new(),
+    };
+    let plan = shape.plan().is_some();
+    match (pick, plan) {
+        (Pick::AutoMode, _) => format!("✓ Plan approved: auto mode on{said}"),
+        (Pick::AcceptEdits, true) => format!("✓ Plan approved: accept edits on{said}"),
+        (Pick::AcceptEdits, false) => format!(
+            "✓ Allowed · {} · accept edits on for this session{said}",
+            one_line(what, 80)
+        ),
+        _ => record(reply, shape, what),
     }
 }
 

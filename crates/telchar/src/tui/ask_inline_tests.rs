@@ -193,8 +193,8 @@ fn tall_questions_keep_their_keys_in_view() {
 }
 
 /// D112: Claude Code's plan approval shows the plan as markdown, not raw
-/// JSON, with its plan options but for auto mode and accepting edits
-/// (D113), and no "don't ask again".
+/// JSON, with its plan options (D113's accept edits among them, auto mode
+/// only where it is available), and no "don't ask again".
 #[test]
 fn a_plan_is_shown_as_markdown_with_the_plan_options() {
     let mut a = App::new();
@@ -209,14 +209,204 @@ fn a_plan_is_shown_as_markdown_with_the_plan_options() {
     assert!(s.contains("Fix the parser") && !s.contains("# Fix"), "{s}");
     assert!(s.contains("Read the tests") && !s.contains("**"), "{s}");
     assert!(s.contains("Would you like to proceed?"), "{s}");
+    assert!(s.contains("1. Yes, and accept edits"), "{s}");
+    assert!(s.contains("2. Yes, and manually approve edits"), "{s}");
+    assert!(s.contains("3. No, keep planning"), "{s}");
+    assert!(!s.contains("use auto mode"), "{s}");
+    assert!(!s.contains("don't ask again"), "{s}");
+    assert!(!s.contains("{\"plan\""), "{s}");
+    // The highlight starts on manual approval, as before.
+    assert!(s.contains("❯ 2. Yes, and manually approve edits"), "{s}");
+
+    // Auto mode available: Claude Code's four options.
+    let mut a = App::new();
+    a.modes.auto_ok = true;
+    let (tx, _rx) = oneshot::channel();
+    a.on_event(Ev::Relayed(plan("do it"), None, tx));
+    let s = screen(&a, 100, 40).join("\n");
+    assert!(s.contains("1. Yes, and use auto mode"), "{s}");
+    assert!(s.contains("2. Yes, and accept edits"), "{s}");
+    assert!(s.contains("3. Yes, and manually approve edits"), "{s}");
+    assert!(s.contains("4. No, keep planning"), "{s}");
+}
+
+/// D113: "use auto mode" and "accept edits" allow the plan, go on in
+/// Build's agent, and switch the mode once the answer stands.
+#[test]
+fn a_plans_mode_options_switch_the_mode() {
+    use super::super::mode::Mode;
+    for (n, mode, said) in [
+        ('1', Mode::Auto, "auto mode on"),
+        ('2', Mode::AcceptEdits, "accept edits on"),
+    ] {
+        let mut a = App::new();
+        a.modes.auto_ok = true;
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Relayed(plan("do it"), None, tx));
+        a.guard_until = None;
+        a.on_key(key(KeyCode::Char(n)));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
+        assert_eq!(a.agent_next.as_deref(), Some("build"));
+        assert_eq!(a.mode_next, Some(mode));
+        assert!(
+            notices(&a).iter().any(|x| x.contains(said)),
+            "{:?}",
+            notices(&a)
+        );
+        // A later plain answer to another ask keeps the switch.
+        let (tx, _rx) = oneshot::channel();
+        a.on_event(Ev::Permission(edit_ask("a.rs"), tx));
+        a.guard_until = None;
+        a.on_key(key(KeyCode::Char('1')));
+        assert_eq!(a.mode_next, Some(mode));
+    }
+    // Manual approval switches no mode.
+    let mut a = App::new();
+    let (tx, _rx) = oneshot::channel();
+    a.on_event(Ev::Relayed(plan("do it"), None, tx));
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(a.agent_next.as_deref(), Some("build"));
+    assert_eq!(a.mode_next, None);
+}
+
+/// D113: a peer's or a background agent's plan offers no mode switch.
+#[test]
+fn a_peers_plan_offers_no_mode() {
+    let mut a = App::new();
+    a.modes.auto_ok = true;
+    let (tx, _rx) = oneshot::channel();
+    a.on_event(Ev::Relayed(plan("do it"), Some("worker".into()), tx));
+    let s = screen(&a, 100, 40).join("\n");
     assert!(s.contains("1. Yes, and manually approve edits"), "{s}");
-    assert!(s.contains("2. No, keep planning"), "{s}");
     assert!(
         !s.contains("auto mode") && !s.contains("accept edits"),
         "{s}"
     );
-    assert!(!s.contains("don't ask again"), "{s}");
-    assert!(!s.contains("{\"plan\""), "{s}");
+}
+
+fn edit_ask(path: &str) -> Request {
+    Request {
+        action: "edit".into(),
+        resources: vec![path.into()],
+        save: Vec::new(),
+        title: format!("Edit {path}"),
+        access: None,
+    }
+}
+
+fn claude_edit(path: &str) -> Request {
+    Request {
+        action: "Edit".into(),
+        resources: vec![path.into()],
+        save: Vec::new(),
+        title: format!("{}Edit {path}", telchar_core::permission::CLAUDE_CODE_ASKS),
+        access: None,
+    }
+}
+
+/// D112/D113: Claude Code's edit asks offer "allow all edits during this
+/// session (shift+tab)", which Shift+Tab or its number answers: allowed
+/// once, and the session switches to accept edits.
+#[test]
+fn an_edit_ask_offers_all_edits_for_the_session() {
+    use super::super::mode::Mode;
+    for by_key in [true, false] {
+        let mut a = App::new();
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Relayed(claude_edit("src/a.rs"), None, tx));
+        let s = screen(&a, 100, 30).join("\n");
+        assert!(
+            s.contains("2. Yes, allow all edits during this session (shift+tab)"),
+            "{s}"
+        );
+        assert!(s.contains("3. No"), "{s}");
+        a.guard_until = None;
+        a.on_key(if by_key {
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)
+        } else {
+            key(KeyCode::Char('2'))
+        });
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
+        // Not yet: only once the answer is known to stand (D113).
+        assert_eq!(a.mode_next, None);
+        assert_eq!(a.mode_pending, Some(Mode::AcceptEdits));
+        assert!(
+            notices(&a).iter().any(|n| n.contains("accept edits on")),
+            "{:?}",
+            notices(&a)
+        );
+        a.on_event(Ev::AnswerStood);
+        assert_eq!(a.mode_next, Some(Mode::AcceptEdits));
+        assert_eq!(a.mode_pending, None);
+    }
+}
+
+/// "Allow all edits" that didn't stand switches nothing: a phone answered
+/// first, or Claude Code withdrew the prompt (#238), and a late
+/// `AnswerStood` from an earlier ask doesn't bring it back.
+#[test]
+fn all_edits_that_did_not_stand_switches_nothing() {
+    use super::super::mode::Mode;
+    for beaten in [true, false] {
+        let mut a = App::new();
+        let (tx, _rx) = oneshot::channel();
+        a.on_event(Ev::Relayed(claude_edit("src/a.rs"), None, tx));
+        a.guard_until = None;
+        a.on_key(key(KeyCode::Char('2')));
+        assert_eq!(a.mode_pending, Some(Mode::AcceptEdits));
+        a.on_event(if beaten {
+            Ev::AnswerBeaten { by: "Phone".into() }
+        } else {
+            Ev::AnswerWithdrawn {
+                by: "Claude Code".into(),
+            }
+        });
+        assert_eq!(a.mode_pending, None, "beaten: {beaten}");
+        a.on_event(Ev::AnswerStood);
+        assert_eq!(a.mode_next, None, "beaten: {beaten}");
+        assert_eq!(a.modes.mode, Mode::Build, "beaten: {beaten}");
+    }
+}
+
+/// Not offered where it would mean nothing or reach too far: edits are
+/// accepted already, another session's turn, a Bash ask, Telchar's own
+/// edit ask (asked by an `ask` rule, which accept edits leaves asking).
+/// Shift+Tab there answers nothing.
+#[test]
+fn all_edits_is_offered_only_on_this_turns_claude_edit_asks() {
+    use super::super::mode::Mode;
+    let bash = Request {
+        action: "Bash".into(),
+        resources: vec!["make".into()],
+        save: Vec::new(),
+        title: format!("{}Bash make", telchar_core::permission::CLAUDE_CODE_ASKS),
+        access: None,
+    };
+    let cases: Vec<(Request, Option<String>, bool, bool)> = vec![
+        (claude_edit("a.rs"), None, true, true),
+        (claude_edit("a.rs"), Some("worker".into()), false, true),
+        (bash, None, false, true),
+        (edit_ask("a.rs"), None, false, false),
+    ];
+    for (req, by, accepting, relayed) in cases {
+        let mut a = App::new();
+        if accepting {
+            a.modes.mode = Mode::AcceptEdits;
+        }
+        let (tx, mut rx) = oneshot::channel();
+        if relayed {
+            a.on_event(Ev::Relayed(req.clone(), by.clone(), tx));
+        } else {
+            a.on_event(Ev::Permission(req.clone(), tx));
+        }
+        let s = screen(&a, 100, 30).join("\n");
+        assert!(!s.contains("allow all edits"), "{}: {s}", req.action);
+        a.guard_until = None;
+        a.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert!(rx.try_recv().is_err(), "{}: Shift+Tab answered", req.action);
+        assert_eq!(a.mode_next, None);
+    }
 }
 
 /// Yes allows the plan and the work goes on in Build once the turn
@@ -227,9 +417,10 @@ fn approving_a_plan_goes_on_in_build() {
     let (tx, mut rx) = oneshot::channel();
     a.on_event(Ev::Relayed(plan("do it"), None, tx));
     a.guard_until = None;
-    a.on_key(key(KeyCode::Char('1')));
+    a.on_key(key(KeyCode::Char('2')));
     assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
     assert_eq!(a.agent_next.as_deref(), Some("build"));
+    assert_eq!(a.mode_next, None);
     assert!(
         notices(&a).iter().any(|n| n.contains("Plan approved")),
         "{:?}",
@@ -238,7 +429,7 @@ fn approving_a_plan_goes_on_in_build() {
 }
 
 /// No keeps planning, with a comment that says what to change; nothing
-/// switches. `2` is No: there is no option 2 to remember.
+/// switches. `3` is No: there is no option to remember.
 #[test]
 fn no_keeps_planning_with_what_to_change() {
     let mut a = App::new();
@@ -261,7 +452,7 @@ fn no_keeps_planning_with_what_to_change() {
     let (tx, mut rx) = oneshot::channel();
     a.on_event(Ev::Relayed(plan("do it"), None, tx));
     a.guard_until = None;
-    a.on_key(key(KeyCode::Char('2')));
+    a.on_key(key(KeyCode::Char('3')));
     assert_eq!(rx.try_recv().unwrap(), Reply::Reject(None));
     assert_eq!(a.agent_next, None);
 }
@@ -366,6 +557,8 @@ fn a_yes_that_did_not_stand_switches_nothing() {
             }
         });
         assert_eq!(a.agent_next, None, "beaten: {beaten}");
+        // '1' was "accept edits": its switch goes too (D113).
+        assert_eq!(a.mode_next, None, "beaten: {beaten}");
     }
     // One beaten after another ask was answered leaves the plan's alone.
     let mut a = App::new();

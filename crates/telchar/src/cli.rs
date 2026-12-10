@@ -43,6 +43,10 @@ struct Cli {
     /// and --headless).
     #[arg(long)]
     auto: bool,
+    /// The permission mode the interactive UI starts in: build, plan,
+    /// auto or acceptEdits (Shift+Tab cycles build, plan and auto).
+    #[arg(long, value_name = "MODE", value_parser = permission_mode, conflicts_with = "headless")]
+    permission_mode: Option<telchar_core::permission_mode::Mode>,
     /// Run one long-lived session with no terminal, on the local bus
     /// under --name (never on tailbus): what a `telchar headless` agent's
     /// service runs. Continues its last session (or --session).
@@ -62,6 +66,11 @@ struct Cli {
     /// --headless and `telchar run`.
     #[arg(long, global = true)]
     read_only: bool,
+}
+
+/// `--permission-mode`: a mode Telchar can start in (D113).
+fn permission_mode(s: &str) -> std::result::Result<telchar_core::permission_mode::Mode, String> {
+    telchar_core::permission_mode::Mode::parse_or_err(s)
 }
 
 /// `--name`: a name the local bus takes.
@@ -1672,6 +1681,7 @@ async fn run(cli: Cli) -> Result<()> {
                     model: cli.model,
                     prompt: cli.prompt,
                     auto: cli.auto,
+                    permission_mode: cli.permission_mode,
                 },
             ))
             .await

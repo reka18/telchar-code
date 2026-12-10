@@ -49,6 +49,7 @@ pub mod nearby;
 pub mod paths;
 pub mod per_repo;
 pub mod permission;
+pub mod permission_mode;
 pub mod plugin;
 pub mod prompt;
 pub mod providers;

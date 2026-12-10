@@ -26,6 +26,11 @@ lines = [json.loads(l) for l in open(os.environ["FAKE_REC"]) if l.strip()]
 init = next(l["message"]["response"]["response"] for l in lines
             if l.get("from") == "claude" and l["message"].get("type") == "control_response"
             and "models" in (l["message"]["response"].get("response") or {}))
+# The mode it was started in, as Claude Code reports it: the recording
+# was made on Telchar's tools, in dontAsk, which these runs aren't.
+mode = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--permission-mode=")), "default")
+if "current_permission_mode" in init:
+    init["current_permission_mode"] = mode
 turn, found = [], False
 for l in lines[1:]:
     if l.get("from") == "sdk":
@@ -38,6 +43,8 @@ for l in lines[1:]:
         # Telchar's tool server, connected.
         if m.get("type") == "system" and m.get("subtype") == "init":
             m["mcp_servers"] = [{"name": "telchar", "status": "connected"}]
+        if "permissionMode" in m:
+            m["permissionMode"] = mode
         turn.append(m)
 old = next(m["session_id"] for m in turn if "session_id" in m)
 new = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--session-id=")), None)
@@ -611,24 +618,46 @@ async fn a_plan_is_approved_inline_and_goes_on_in_build() {
     };
     ui.wait_for("Ready to code? Here is Claude's plan:").await;
     ui.wait_for("Fix the parser").await;
-    ui.wait_for("2. No, keep planning").await;
+    // Claude Code's own tools: auto mode is there, first (D113).
+    ui.wait_for("4. No, keep planning").await;
     let s = crate::tui::plain(&ui.screen);
-    assert!(s.contains("1. Yes, and manually approve edits"), "{s}");
+    assert!(s.contains("1. Yes, and use auto mode"), "{s}");
+    assert!(s.contains("2. Yes, and accept edits"), "{s}");
+    assert!(s.contains("❯ 3. Yes, and manually approve edits"), "{s}");
     assert!(!s.contains("{\"plan\"") && !s.contains("**Read**"), "{s}");
-    assert!(
-        !s.contains("auto mode") && !s.contains("don't ask again"),
-        "{s}"
-    );
+    assert!(!s.contains("don't ask again"), "{s}");
     assert!(!s.contains("Build"), "still planning: {s}");
     // Claude Code's reason, on its own line.
     assert!(s.contains("Claude is ready to code"), "{s}");
-    ui.send(b"1").await;
+    ui.send(b"3").await;
     let p1 = fake.answered("p1").await;
     assert_eq!(p1.len(), 1, "{p1:?}");
     assert_eq!(behavior(&p1[0]), "allow", "{}", p1[0]);
     ui.wait_for("Plan approved").await;
     ui.wait_for(REPLY).await;
     ui.wait_for("Build").await;
+    ui.quit().await;
+}
+
+// D113: where auto mode isn't available (a read-only run) the plan
+// approval doesn't offer it: accept edits, manual, No.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_plan_approval_offers_no_auto_mode() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(&e, json!([{"plan": "p3"}, {"answered": "p3"}])) else {
+        return;
+    };
+    let Some(mut ui) = start_ui_with(&e, &fake, "--read-only") else {
+        return;
+    };
+    ui.wait_for("3. No, keep planning").await;
+    let s = crate::tui::plain(&ui.screen);
+    assert!(s.contains("1. Yes, and accept edits"), "{s}");
+    assert!(s.contains("2. Yes, and manually approve edits"), "{s}");
+    assert!(!s.contains("auto mode"), "{s}");
+    ui.send(b"3").await;
+    let p3 = fake.answered("p3").await;
+    assert_eq!(behavior(&p3[0]), "deny", "{}", p3[0]);
     ui.quit().await;
 }
 
@@ -642,7 +671,14 @@ async fn no_keeps_planning_with_what_to_change() {
     let Some(mut ui) = start_ui(&e, &fake) else {
         return;
     };
-    ui.wait_for("2. No, keep planning").await;
+    ui.wait_for("4. No, keep planning").await;
+    // The header shows the mode Claude Code was started in (default),
+    // never one carried over from elsewhere (D113).
+    assert!(
+        !crate::tui::plain(&ui.screen).contains("don't ask on"),
+        "{}",
+        crate::tui::plain(&ui.screen)
+    );
     ui.send(b"\x1b[B").await;
     ui.send(b"\t").await;
     ui.wait_for("Enter to send").await;

@@ -523,6 +523,9 @@ impl Hub {
             self.watch_agents(&s.id);
         }
         t.config(&info.agent, &info.model, info.effort.as_deref());
+        if let Some(m) = s.permission_mode() {
+            t.permission_mode(m.wire());
+        }
         t.title(info.title);
         // A session rebuilt after a stopped turn (an abort, a cancel, an
         // interrupt) has that turn in the store: snapshots cover it now.
@@ -1630,6 +1633,13 @@ impl Tap {
         }
     }
 
+    /// The session's permission mode (D113), by its `session_status` name.
+    pub fn permission_mode(&self, mode: &str) {
+        if let Some(t) = &self.0 {
+            t.mirror.permission_mode(mode);
+        }
+    }
+
     pub fn title(&self, title: Option<String>) {
         if let Some(t) = &self.0 {
             t.mirror.title(title);
@@ -2414,6 +2424,9 @@ mod link {
                         let s = m.snapshot();
                         let mut info = s.info.json();
                         info["agents"] = json!(s.agents);
+                        if let Some(m) = &s.permission_mode {
+                            info["permission_mode"] = json!(m);
+                        }
                         json!({"op": "snapshot", "req": req, "snapshot": {
                             "epoch": s.epoch, "events_seq": s.events_seq, "turn": s.turn,
                             "busy": s.busy, "history_seq": s.history_seq, "info": info}})

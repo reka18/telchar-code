@@ -327,7 +327,7 @@
           "const": 1
         },
         "features": {
-          "description": "What this machine supports; a client hides what isn't listed. \"watch\": the read routes and event streams (a feature, not a grant: every grant may use every feature listed); \"control\": abort, prompt answers and config; \"session_reply\": sending messages and slash commands; \"attachments\": photos with a message. \"undo\", \"diff\", \"jobs\", \"read_state\": undo and redo, a session's changes, its commands, and the device's read state. \"media_meta\": ?media=meta on the snapshot and messages routes, and GET /v1/sessions/{id}/media/{ref}. \"detail_low\": ?detail=low on the event streams, the snapshot and the messages route; \"tool_output\": GET /v1/sessions/{id}/tools/{call_id}/output; \"snapshot_limit\": ?limit=N on the snapshot. \"compression\": event streams as frames with each event compressed on its own (Accept: application/x-telchar-events-1), and Accept-Encoding on the two output routes. \"session_files\": HEAD and GET /v1/sessions/{id}/files/open, opening the session's files (D105); \"share_upload\": POST /v1/sessions/{id}/uploads and its pieces, sharing a file into the session's shared folder, and \"shared\" on a message (D105). \"artifacts\": the session's bucket, GET /v1/sessions/{id}/artifacts and its routes, the artifact event, the snapshot's artifacts and bucket in session lists (D106). \"claude_always\": a permission event with \"always\": true (a prompt Claude Code asks) may be answered \"always\" (D108). \"agents\": Claude Code's background agents (D109): agents in session lists and the snapshot, GET /v1/sessions/{id}/agents, POST /v1/sessions/{id}/agents/{aid}/stop, the agent_started, agent_progress and agent_ended events, and report on a notice. \"ask_comment\": a permission event's options, and a comment with any answer to it (D112). Later ones include terminal and push.",
+          "description": "What this machine supports; a client hides what isn't listed. \"watch\": the read routes and event streams (a feature, not a grant: every grant may use every feature listed); \"control\": abort, prompt answers and config; \"session_reply\": sending messages and slash commands; \"attachments\": photos with a message. \"undo\", \"diff\", \"jobs\", \"read_state\": undo and redo, a session's changes, its commands, and the device's read state. \"media_meta\": ?media=meta on the snapshot and messages routes, and GET /v1/sessions/{id}/media/{ref}. \"detail_low\": ?detail=low on the event streams, the snapshot and the messages route; \"tool_output\": GET /v1/sessions/{id}/tools/{call_id}/output; \"snapshot_limit\": ?limit=N on the snapshot. \"compression\": event streams as frames with each event compressed on its own (Accept: application/x-telchar-events-1), and Accept-Encoding on the two output routes. \"session_files\": HEAD and GET /v1/sessions/{id}/files/open, opening the session's files (D105); \"share_upload\": POST /v1/sessions/{id}/uploads and its pieces, sharing a file into the session's shared folder, and \"shared\" on a message (D105). \"artifacts\": the session's bucket, GET /v1/sessions/{id}/artifacts and its routes, the artifact event, the snapshot's artifacts and bucket in session lists (D106). \"claude_always\": a permission event with \"always\": true (a prompt Claude Code asks) may be answered \"always\" (D108). \"agents\": Claude Code's background agents (D109): agents in session lists and the snapshot, GET /v1/sessions/{id}/agents, POST /v1/sessions/{id}/agents/{aid}/stop, the agent_started, agent_progress and agent_ended events, and report on a notice. \"ask_comment\": a permission event's options, and a comment with any answer to it (D112). \"permission_mode\": the session's permission mode, permission_mode on session_status and on held sessions in lists and the snapshot (D113). Later ones include terminal and push.",
           "type": "array",
           "items": {
             "type": "string"
@@ -417,6 +417,11 @@
           "description": "How many of Claude Code's background agents run in the session (D109); 0 for a closed session and on other providers. Absent from machines without the agents feature.",
           "type": "integer",
           "minimum": 0
+        },
+        "permission_mode": {
+          "description": "A held session's permission mode, as session_status names it (D113, feature permission_mode). Absent for a closed session, until the machine knows it, and from machines without the feature.",
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -1970,6 +1975,7 @@
           }
         },
         "session_status": {
+          "description": "busy: false when the session really is idle; also sent, with busy as it is, when the permission mode changed (D113).",
           "type": "object",
           "required": [
             "busy"
@@ -1977,6 +1983,18 @@
           "properties": {
             "busy": {
               "type": "boolean"
+            },
+            "permission_mode": {
+              "description": "The session's permission mode (D113, feature permission_mode): build (Claude Code's default; the agent in the Build slot is the session's agent), plan, auto, acceptEdits, or auto_paused (auto mode went back to asking after too many blocks). A mode only Claude Code's own settings start in comes by Claude Code's name (bypassPermissions, dontAsk): show it as given. Absent until the machine knows it, and from machines without the feature.",
+              "type": "string",
+              "minLength": 1,
+              "examples": [
+                "build",
+                "plan",
+                "auto",
+                "acceptEdits",
+                "auto_paused"
+              ]
             }
           }
         },
