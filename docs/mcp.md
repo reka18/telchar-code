@@ -88,6 +88,12 @@ permissions under that name with resource `*`:
 }
 ```
 
+A tool whose name would be one of Telchar's own (a built-in tool such as
+`bus_send`, `list_mcp_resources`, or the `bus_receive` and
+`tailbus_receive` checks of taking in a request: a server `bus` with a
+tool `receive`, say) isn't offered, so no rule or check meant for
+Telchar's own applies to it. The same goes for a plugin's tools.
+
 Names keep only `[A-Za-z0-9_-]`, so two tools can end up with the same name
 (server `x` with tool `y_z`, and server `x_y` with tool `z`, are both
 `x_y_z`). Then neither gets it: each is named with a suffix from a hash of

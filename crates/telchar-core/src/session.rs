@@ -1311,7 +1311,7 @@ impl Session {
             access: None,
         };
         self.gate.set_origin(Some(m.from.clone()));
-        let r = tokio::task::block_in_place(|| self.gate.assert(&req));
+        let r = tokio::task::block_in_place(|| self.gate.assert_receive(&req));
         self.gate.set_origin(None);
         r.map_err(|e| e.to_string())
     }
@@ -2590,6 +2590,8 @@ impl Session {
             .filter(|t| {
                 crate::permission::evaluate(t.name(), "*", rules) != crate::permission::Effect::Deny
             })
+            // A name Telchar's own tools or intake checks use (D113).
+            .filter(|t| !tool::reserved(t.name()))
             .collect()
     }
 
@@ -4813,6 +4815,8 @@ impl Session {
             .tools()
             .into_iter()
             .filter(|t| !denied(&t.name) && !denied(&t.shared_name()))
+            // A name Telchar's own tools or intake checks use (D113).
+            .filter(|t| !tool::reserved(&t.name))
             // tailbus's tools that only the runtime calls (D91).
             .filter(|t| {
                 !crate::tailbus_peer::runtime_only(
@@ -6056,27 +6060,48 @@ impl Session {
             })
             .unwrap_or_default();
         use tool::subagent::{report, State};
+        let judge = self.gate.auto();
+        // In auto mode the body is fenced, so it can't forge auto mode's
+        // note from inside the report (D113).
+        let body = |b: &str| -> String {
+            if judge.is_some() {
+                tool::subagent::fenced(b)
+            } else {
+                b.to_string()
+            }
+        };
+        let cancelled = matches!(outcome, Ok(()) if child.stopped().is_some());
         let delivered = match outcome {
-            Ok(()) if child.stopped().is_some() => Err(report(
+            Ok(()) if cancelled => Err(report(
                 &child.id,
                 State::Cancelled,
                 &label,
-                if answer.is_empty() {
+                &body(if answer.is_empty() {
                     "Subagent cancelled"
                 } else {
                     &answer
-                },
+                }),
             )),
-            Ok(()) => Ok(report(&child.id, State::Completed, &label, &answer)),
-            Err(e) => Err(report(&child.id, State::Error, &label, &format!("{e:#}"))),
+            Ok(()) => Ok(report(&child.id, State::Completed, &label, &body(&answer))),
+            Err(e) => Err(report(
+                &child.id,
+                State::Error,
+                &label,
+                &body(&format!("{e:#}")),
+            )),
         };
         // Auto mode (D113, stage 3): the classifier reviews the subagent's
         // work and report before this session reads it, as Claude Code
-        // does. Flagged, or with no usable answer, it is still delivered,
-        // after a warning.
-        let Some(judge) = self.gate.auto() else {
+        // does. Flagged, or not checked, it is still delivered, after a
+        // note. A cancelled subagent's report isn't reviewed.
+        let Some(judge) = judge else {
             return delivered;
         };
+        if cancelled {
+            let reviewed = judge.unreviewed(&agent_id, crate::auto_mode::Unseen::Cancelled);
+            self.auto_notices(sink);
+            return delivered.map_err(|r| reviewed.deliver(&r));
+        }
         let actions: Vec<(String, serde_json::Value)> = child
             .messages
             .iter()

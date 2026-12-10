@@ -355,7 +355,7 @@ pub const AUTO_MODE_HINT: &str = "A classifier model judges what the rules would
 /// Said beside auto mode's choice when the agent's provider can't be its
 /// classifier: auto mode then isn't available, and what would ask goes
 /// to the sender.
-pub const AUTO_MODE_NO_CLASSIFIER: &str = "Auto mode needs the agent's model on Anthropic, Claude Code (claude-agent) or Fireworks: with this provider it isn't available, and what would ask goes to the sender.";
+pub const AUTO_MODE_NO_CLASSIFIER: &str = "This agent has no classifier model yet: its own model can be one only on Anthropic, Claude Code (claude-agent) or Fireworks, so auto mode isn't available and what would ask goes to the sender.";
 
 /// What saving and the test request came to, for the last screen.
 #[derive(Debug, Clone, PartialEq)]

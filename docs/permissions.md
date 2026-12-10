@@ -730,6 +730,11 @@ resumes it. After 3 in a row the ask counts down: unanswered for two
 minutes, the call is blocked; any arrow key stops the countdown. After
 20 in the session, each further block pauses it again.
 
+**Taking in a request** from another session (`bus_receive`,
+`tailbus_receive`) is no model's call: it is judged as in Build, by your
+rules, before any turn. A tool call is never judged that way, whatever
+its name.
+
 **With nobody watching:** `telchar run --permission-mode auto`,
 `telchar --headless --permission-mode auto` and a [headless
 agent](headless-agents.md#its-asks) whose asks are `auto-mode` run auto
@@ -756,7 +761,11 @@ As Claude Code checks a subagent's work at three points:
    the task it delegates, so a task that breaks a rule is blocked at the
    spawn (`subagent blocked by auto mode · <rule>`) and no subagent runs.
    A narrow allow rule for it (`subagent explore`) runs it without the
-   check; the built-in `* *` and `subagent *` don't.
+   check; the built-in `* *` and `subagent *` don't. A task longer than
+   the check shows the classifier (8 KiB) is never judged on its start:
+   you're asked instead (`subagent too long for auto mode's check ·
+   asking`), and with nobody to ask it is refused. The same goes for any
+   call whose input or resource is longer than the check shows.
 2. **While it runs,** each of its calls goes through the order above, with
    its own deny rules and its session's mode; its blocks show in its
    session's transcript.
@@ -776,9 +785,16 @@ As Claude Code checks a subagent's work at three points:
    answer (an error, a timeout, an answer that isn't the expected JSON)
    never drops the report either: it is delivered after a note to verify
    the subagent's work (`explore subagent's report not checked · auto
-   mode's check had no usable answer`). A review isn't a block: it
-   doesn't count toward pausing auto mode, and it runs while auto mode is
-   paused too.
+   mode's check had no usable answer`). A report longer than the review
+   shows (24 KiB) isn't judged on its start: it is delivered after that
+   note, unchecked (`… not checked · too long for auto mode's check`), and
+   so is a cancelled subagent's (`… not checked · it was cancelled`). A
+   clean report comes after a short note that nothing was flagged. Each
+   note ends saying everything inside the report's `<subagent>` tags is
+   the subagent's own text, and in auto mode the report's body can't
+   close those tags, so a note forged inside it reads as inside it. A
+   review isn't a block: it doesn't count toward pausing auto mode, and
+   it runs while auto mode is paused too.
 
 A subagent a command runs (a command with `"subagent": true`, or whose
 agent is a subagent) is your own request, so it isn't checked at the

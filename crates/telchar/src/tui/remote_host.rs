@@ -6,7 +6,7 @@
 
 use super::app::Entry;
 use super::bridge::Ev;
-use super::mode::Mode;
+use super::mode::{self, Mode};
 use super::Runner;
 use serde_json::{json, Value};
 use telchar_core::command::{self, Invoked};
@@ -377,7 +377,9 @@ impl Runner {
 
     /// A device's change of agent, model or effort (C3), and of the
     /// permission mode (D113): now when idle, else when the turn ends.
-    /// Everything it asks for is checked before anything changes.
+    /// Everything it asks for is checked before anything changes, and the
+    /// mode, the one part that can still be refused once tried (auto mode
+    /// the session refuses), changes first.
     fn remote_change(
         &mut self,
         device: &Device,
@@ -388,30 +390,61 @@ impl Runner {
             permission_mode: None,
             ..change
         };
-        if !selection.is_empty() {
+        // Plan mode is the plan agent: an agent given with a mode must agree.
+        if let (Some(m), Some(a)) = (mode, &selection.agent) {
+            if (m == Mode::Plan) != (a == mode::PLAN_AGENT) {
+                return Err(Refusal::bad(format!(
+                    "plan mode is the {} agent: give agent {a:?} without permission_mode {:?}, or one that agrees",
+                    mode::PLAN_AGENT,
+                    m.wire()
+                )));
+            }
+        }
+        let next = if selection.is_empty() {
+            None
+        } else {
             let (agent, model) = self
                 .remote_pending
                 .clone()
                 .unwrap_or_else(|| self.selected());
-            let next =
+            Some(
                 telchar_core::selection::apply(&self.loaded.config, &selection, &agent, &model)
-                    .map_err(|e| Refusal::bad(e.to_string()))?;
+                    .map_err(|e| Refusal::bad(e.to_string()))?,
+            )
+        };
+        // Auto mode with the model chosen with it: that model must have a
+        // classifier, checked now, before anything changes.
+        if let (Some(Mode::Auto), Some((_, model))) = (mode, &next) {
+            let config = &self.loaded.config;
+            if let Ok(r) = config.resolve_model(model) {
+                if let Err(why) = telchar_core::auto_mode::classifier_spec(config, model, &r) {
+                    return Err(Refusal::new(
+                        409,
+                        "mode_unavailable",
+                        format!("auto mode isn't available with {model}: {why}"),
+                    ));
+                }
+            }
+        }
+        if let Some(m) = mode {
+            self.remote_mode_change(device, m)?;
+        }
+        if let Some(next) = next {
             self.app
                 .notice(format!("📱 {} chose {} on {}", device.name, next.0, next.1));
             self.remote_pending = Some(next);
             self.apply_remote_pending();
         }
-        if let Some(m) = mode {
-            self.remote_mode_change(device, m)?;
-        }
         Ok(self.remote_config())
     }
 
-    /// A device's change of permission mode (D113, D43): at once when the
-    /// session is idle, else once the running turn ends (shown pending).
+    /// A device's change of permission mode (D113, D43), as Shift+Tab
+    /// changes it: at once, mid-turn too, except into or out of Plan,
+    /// which switches the agent and so waits for a running turn to end
+    /// (shown pending). Leaving auto mode is never held back.
     fn remote_mode_change(&mut self, device: &Device, m: Mode) -> Result<(), Refusal> {
-        let idle = !self.app.busy && self.task.is_none() && self.session.is_some();
-        if !idle {
+        let busy = self.app.busy || self.task.is_some() || self.session.is_none();
+        if busy && mode::waits_for_turn(self.app.modes.mode, m) {
             self.app.modes.pending = (m != self.app.modes.mode).then_some(m);
             self.app.notice(format!(
                 "📱 {} chose {} after this turn",

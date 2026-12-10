@@ -1386,18 +1386,25 @@ mode](#permission-modes), as `session_status` names it) and
 while the plan agent is there, `auto` where auto mode is available, and
 `acceptEdits`. The PUT may carry `permission_mode` (alone, or with the
 others): `build`, `plan`, `auto` or `acceptEdits`. Entering auto mode
-from a phone is allowed ([D62](../DECISIONLOG.md#d62)). Plan switches the
-session to the plan agent, and leaving it goes back to the agent the
-Build slot had, as Shift+Tab does.
+from a phone is allowed ([D62](../DECISIONLOG.md#d62)). It changes as
+Shift+Tab changes it: a change among `build`, `auto` and `acceptEdits`
+applies at once, mid-turn too (so a phone can always leave auto mode at
+once); `plan` switches the session to the plan agent, and leaving it goes
+back to the agent the Build slot had, so a change into or out of Plan
+waits for a running turn to end. An `agent` given with it must agree:
+`plan` with `plan`, another agent with another mode (400 otherwise).
 
 | Status | |
 |---|---|
 | 400 `bad_request` | A mode that isn't one, or `bypassPermissions` or `dontAsk`, which only Claude Code's own settings start in: Telchar never sets them. |
-| 409 `mode_unavailable` | `auto` where auto mode isn't available (no classifier model for the session's provider, a read-only run, or `autoMode.disable`), or `plan` with the plan agent turned off. The `message` says why, as the terminal does; nothing changes. |
-| 409 `unsupported` | The session is held by `telchar serve` or an editor (ACP): only the terminal app's sessions have permission modes. |
+| 409 `mode_unavailable` | `auto` where auto mode isn't available (no classifier model for the session's provider, or for the `model` given with it, a read-only run, or `autoMode.disable`), or `plan` with the plan agent turned off. The `message` says why, as the terminal does; nothing changes. |
+| 409 `unsupported` | The session is held by `telchar serve` or an editor (ACP): only the terminal app's sessions have permission modes. Also when the session's owner is an older Telchar that ignores `permission_mode` (its answer says nothing of the mode): the mode didn't change, though an `agent`, `model` or `effort` given with it may have, so GET the config. |
 | 409 `busy` | A change into auto mode is waiting for Claude Code's answer. |
 
-Everything a PUT asks for is checked before anything changes. On Claude
+Everything a PUT asks for is checked before anything changes, and the
+mode changes before the agent, model and effort. Read the answer's
+`permission_mode` and `pending.permission_mode`: they say what the mode
+is now and what waits. On Claude
 Code's own tools Claude Code may still refuse auto mode after the 200
 (its account, model or settings don't allow it): the mode then stays,
 the terminal says why, and `session_status` keeps the mode it has.
@@ -1406,11 +1413,11 @@ A change made while the session is idle takes effect at once. One made
 while a turn runs is pending until that turn ends: the GET's `pending`
 has it meanwhile, and the running turn keeps the selection it started
 with. When the turn ends, the change takes effect, a `config` event
-comes, and `pending` is null again. A permission mode is the same: while
-a turn runs it waits in `pending.permission_mode` (`pending` holds only
-that when nothing else waits), the running turn keeps its mode, and when
-the turn ends (an abort included) the mode changes and `session_status`
-says so. (Messages sent while the turn runs
+comes, and `pending` is null again. A change into or out of Plan is the
+same: while a turn runs it waits in `pending.permission_mode` (`pending`
+holds only that when nothing else waits), and when the turn ends (an
+abort included) the mode changes and `session_status` says so. Other
+mode changes apply at once, with a `session_status` saying `busy: true`. (Messages sent while the turn runs
 are 409 `busy`, so the next message to run, after `session_status
 {busy: false}`, runs with the new selection.) A second change while one
 is pending replaces it, applied on top of the pending values.

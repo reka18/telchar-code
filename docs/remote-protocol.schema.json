@@ -1325,7 +1325,7 @@
           "minLength": 1
         },
         "permission_mode": {
-          "description": "The permission mode to change to (D113, feature permission_mode_change): build, plan, auto or acceptEdits (default and manual are build). At once while idle, else when the running turn ends. bypassPermissions, dontAsk and anything else are 400 bad_request; auto where auto mode isn't available, or plan without the plan agent, is 409 mode_unavailable; a session held by telchar serve or an editor is 409 unsupported.",
+          "description": "The permission mode to change to (D113, feature permission_mode_change): build, plan, auto or acceptEdits (default and manual are build). Among build, auto and acceptEdits at once, mid-turn too; into or out of plan when the running turn ends. An agent given with it must agree (plan with plan), else 400. bypassPermissions, dontAsk and anything else are 400 bad_request; auto where auto mode isn't available, or plan without the plan agent, is 409 mode_unavailable; a session held by telchar serve or an editor, or an older owner that ignores the field, is 409 unsupported. Read permission_mode and pending.permission_mode in the answer.",
           "type": "string",
           "minLength": 1
         }

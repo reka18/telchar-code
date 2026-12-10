@@ -1041,7 +1041,7 @@ fn screen(
         access: None,
     };
     gate.set_origin(Some(m.from_name.clone()));
-    let allowed = tokio::task::block_in_place(|| gate.assert(&req));
+    let allowed = tokio::task::block_in_place(|| gate.assert_receive(&req));
     gate.set_origin(None);
     if let Err(e) = allowed {
         log(format!("refused a local request from {}: {e}", m.from_name));

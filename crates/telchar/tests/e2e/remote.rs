@@ -1179,21 +1179,45 @@ async fn a_phone_changes_the_terminal_apps_permission_mode() {
     .await;
     assert_eq!(r.status, 202, "{}", r.body);
     until(&|v| v["type"] == "text", "text").await;
+    // Leaving auto mode mid-turn applies at once, as Shift+Tab does.
     let r = send("PUT", config.clone(), json!({"permission_mode": "build"})).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.body["permission_mode"], "auto", "not yet: {}", r.body);
-    assert_eq!(r.body["pending"]["permission_mode"], "build", "{}", r.body);
-    let r = send("POST", format!("/v1/sessions/{sid}/abort"), json!({})).await;
-    assert_eq!(r.body["aborted"], true, "{}", r.body);
-    until(
+    assert_eq!(r.body["permission_mode"], "build", "at once: {}", r.body);
+    assert!(r.body["pending"].is_null(), "{}", r.body);
+    let st = until(
         &|v| v["type"] == "session_status" && v["permission_mode"] == "build",
         "session_status build",
     )
     .await;
-    ui.until(at, "build mode on").await;
+    assert_eq!(st["busy"], true, "mid-turn");
+    let at = ui.until(at, "build mode on").await;
+    // Into Plan switches the agent: pending until the turn ends (an abort
+    // included).
+    let r = send("PUT", config.clone(), json!({"permission_mode": "plan"})).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["permission_mode"], "build", "not yet: {}", r.body);
+    assert_eq!(r.body["pending"]["permission_mode"], "plan", "{}", r.body);
+    let r = send("POST", format!("/v1/sessions/{sid}/abort"), json!({})).await;
+    assert_eq!(r.body["aborted"], true, "{}", r.body);
+    until(
+        &|v| v["type"] == "session_status" && v["permission_mode"] == "plan",
+        "session_status plan",
+    )
+    .await;
+    ui.until(at, "plan mode on").await;
     let cfg = phone_get(&c, &config).await;
-    assert_eq!(cfg["permission_mode"], "build", "{cfg}");
+    assert_eq!(cfg["permission_mode"], "plan", "{cfg}");
     assert!(cfg["pending"].is_null(), "{cfg}");
+    // An agent that disagrees with the mode is refused, and nothing changes.
+    let r = send(
+        "PUT",
+        config.clone(),
+        json!({"agent": "plan", "permission_mode": "build"}),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let cfg = phone_get(&c, &config).await;
+    assert_eq!(cfg["permission_mode"], "plan", "{cfg}");
     drop(ui);
     let _ = run(&e, &["remote", "stop"]).await;
 }
@@ -1273,6 +1297,96 @@ async fn a_phone_asking_for_unavailable_auto_mode_is_told_why() {
     );
     let cfg = phone_get(&c, &config).await;
     assert_eq!(cfg["permission_mode"], "build", "{cfg}");
+    drop(ui);
+    let _ = run(&e, &["remote", "stop"]).await;
+}
+
+/// D113 review fix: a PUT with a model and auto mode is checked whole
+/// before anything changes: auto mode the chosen model can't classify for
+/// is refused, and the model stays as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_change_of_model_and_mode_is_checked_before_anything_changes() {
+    if !have_pty() {
+        eprintln!("skipped: no pseudo-terminals");
+        return;
+    }
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("Modes")).await;
+    let provider = |url: &str| {
+        json!({
+            "protocol": "openai-chat", "local": false,
+            "settings": {"baseURL": url, "apiKey": "test-key"},
+            "models": {"m": {"limit": {"context": 100000}}}
+        })
+    };
+    // The session's model classifies for itself (a tested provider's
+    // name); the other model can't, and no autoMode.model is set.
+    e.config(
+        &m.url,
+        json!({
+            "remote": {"enabled": true, "relay": "none"},
+            "model": "anthropic/m",
+            "providers": {"anthropic": provider(&m.url), "fake": provider(&m.url)}
+        }),
+    );
+    let phone = phone::Phone::new().await.unwrap();
+    let mut p = Pairing::start(
+        &e,
+        &["remote", "mobile", "--session", "ses_x", "--title", "x"],
+        &[],
+    );
+    let (l, at) = p.link(0).await;
+    let (status, body, _) = claim_and_answer(&mut p, &phone, &l, at, &["y\r"]).await;
+    assert_eq!(status, 200, "{body}");
+    tokio::time::timeout(WAIT, p.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let c = phone
+        .connect(
+            &l.node_id,
+            &addrs(&e.root.join("rm")).await,
+            telchar::core::remote::REMOTE_ALPN,
+        )
+        .await
+        .unwrap();
+    let mut ui = Pairing::app(&e, &[]);
+    mobile(&mut ui, &e).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let sid = loop {
+        let list = phone_get(&c, "/v1/sessions").await;
+        if let Some(s) = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["owner"] == "tui")
+        {
+            break s["id"].as_str().unwrap().to_string();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "not held: {list}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let config = format!("/v1/sessions/{sid}/config");
+    let cfg = phone_get(&c, &config).await;
+    assert_eq!(cfg["model"], "anthropic/m", "{cfg}");
+    assert!(
+        cfg["permission_modes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("auto")),
+        "{cfg}"
+    );
+    let b = serde_json::to_vec(&json!({"model": "fake/m", "permission_mode": "auto"})).unwrap();
+    let r = tokio::time::timeout(WAIT, phone::request(&c, "PUT", &config, &[], &b))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.body["error"]["code"], "mode_unavailable", "{}", r.body);
+    let cfg = phone_get(&c, &config).await;
+    assert_eq!(cfg["model"], "anthropic/m", "nothing changed: {cfg}");
+    assert_eq!(cfg["permission_mode"], "build", "{cfg}");
+    assert!(cfg["pending"].is_null(), "{cfg}");
     drop(ui);
     let _ = run(&e, &["remote", "stop"]).await;
 }

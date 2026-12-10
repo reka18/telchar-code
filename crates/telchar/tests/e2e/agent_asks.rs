@@ -569,21 +569,37 @@ async fn headless_auto_mode_without_a_classifier_asks_the_sender() {
     assert!(m.by("classifier").is_empty());
     let (out, said) = agent.stop().await;
     assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
-    for args in [
-        &[
-            "--headless",
-            "--name",
-            "api",
-            "--auto",
-            "--permission-mode",
-            "auto",
-        ][..],
-        &["--headless", "--name", "api", "--permission-mode", "plan"][..],
-        &["run", "--permission-mode", "acceptEdits", "hi"][..],
-        &["run", "--auto", "--permission-mode", "auto", "hi"][..],
+    let conflict = "the argument '--auto' cannot be used with '--permission-mode <MODE>'";
+    let unattended =
+        "telchar run and --headless take --permission-mode build or auto (plan is --agent plan)";
+    for (args, says) in [
+        (
+            &[
+                "--headless",
+                "--name",
+                "api",
+                "--auto",
+                "--permission-mode",
+                "auto",
+            ][..],
+            conflict,
+        ),
+        (
+            &["--headless", "--name", "api", "--permission-mode", "plan"][..],
+            unattended,
+        ),
+        (
+            &["run", "--permission-mode", "acceptEdits", "hi"][..],
+            unattended,
+        ),
+        (
+            &["run", "--auto", "--permission-mode", "auto", "hi"][..],
+            conflict,
+        ),
     ] {
         let out = e.run(args).await;
         assert_ne!(out.code, Some(0), "{args:?}: {}", out.both());
+        assert!(out.both().contains(says), "{args:?}: {}", out.both());
     }
 }
 
