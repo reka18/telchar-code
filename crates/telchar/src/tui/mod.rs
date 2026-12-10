@@ -3715,6 +3715,17 @@ async fn run_in(
             // A held ask whose pause passed takes keys from this frame on
             // (D112), and asks for no more ticks.
             r.app.settle_hold();
+            // A plan approved goes on in Build once its turn is over.
+            if !r.app.busy {
+                if let Some(a) = r.app.agent_next.take() {
+                    let known = telchar_core::agent::resolve(&r.loaded.config, &a).is_some();
+                    if known && r.current_agent() != a {
+                        if let Err(e) = r.set_agent(&a) {
+                            r.app.error(format!("{e:#}"));
+                        }
+                    }
+                }
+            }
             terminal.draw(|f| view::draw(f, &r.app))?;
             // A selection just ended: copy what the draw found (D95).
             let copied = r.app.select_text.borrow_mut().take();

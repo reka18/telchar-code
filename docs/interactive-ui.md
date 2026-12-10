@@ -134,10 +134,9 @@ whatever is under the pointer:
   a picker's list (the wheel moves its selection, as ↑/↓ do; it never
   picks), and the diff viewer.
 
-The wheel never answers anything: over a question dialog it only
-scrolls, and with the pointer outside the dialog it scrolls the
-transcript behind it. A permission request is part of the transcript
-([asks](#asks)), so the wheel scrolls it with the transcript. The tab strip, the header, the status line and the
+The wheel never answers anything. Permission requests and questions are
+part of the transcript ([asks](#asks)), so the wheel scrolls them with
+the transcript. The tab strip, the header, the status line and the
 completion list ignore it.
 
 **Selecting text** ([D95](../DECISIONLOG.md#d95)). With the mouse on,
@@ -1155,20 +1154,60 @@ agent did, with its options pinned above the input box
 
 See [answering a request](permissions.md#answering-a-request).
 
-The agent's questions open as dialogs:
+**A plan to approve.** On the Claude route, when Claude Code has planned
+in its plan mode and asks to start (`ExitPlanMode`), the ask shows the
+plan as markdown, not as raw JSON, and offers Claude Code's plan options
+([D112](decisions/d112.md)):
 
-- **Question:** the `question` tool's questions (and an MCP server's
-  requests for input) open as a form: a tab for each
-  question and a **Submit** tab with a summary of the answers. **←**/**→**
+```
+ Ready to code? Here is Claude's plan:
+   …the plan…
+
+ Would you like to proceed?
+ ❯ 1. Yes, and manually approve edits
+   2. No, keep planning
+
+ Tab to amend · Esc to cancel
+```
+
+**Yes** approves the plan, and once the turn ends the session switches to
+the **Build** agent, where each edit is asked about. **No** keeps Claude
+planning; **Tab** adds what to change. The record reads `✓ Plan
+approved: edits are approved one by one` or `✗ Kept planning · "…"`.
+Claude Code's options to go on in auto mode or accepting edits come with
+[D113](decisions/d113.md).
+
+**Questions** are drawn the same way, in the transcript with their
+choices pinned above the input box:
+
+```
+ ☐ Parser  ☐ Tests  ✔ Submit
+ Which parser should the fix target?
+
+ ❯ 1. The streaming parser
+      Used by the TUI and the server
+   2. The batch parser
+   3. Type something
+
+ Enter to select · ↑/↓ to navigate · ←/→ questions · Esc to cancel
+```
+
+- **Question:** the `question` tool's questions, Claude Code's
+  `AskUserQuestion` (and an MCP server's requests for input) show as a
+  form: a tab for each question, ticked `✔` once answered, and a
+  **Submit** tab with a summary of the answers. **←**/**→**
   (or **h**/**l**, **Tab**/**Shift+Tab**) move between tabs, **↑**/**↓** (or
   **j**/**k**) between choices, a number picks one, and **Enter**
   (`dialog.prompt.submit`) picks the highlighted one. Where several may be
-  picked, **Space** or Enter ticks them (`[✓]`). The last row, **Type your
-  own answer**, takes your own text: start typing on it, or press Enter,
+  picked, **Space** or Enter ticks them (`[✓]`). The last row, **Type
+  something**, takes your own text: start typing on it, or press Enter,
   and Enter again to keep it (pasting on a choice question opens it too).
   Free-form questions are a text field. **Esc** closes an answer you are
   typing, or dismisses the form; **ctrl+c** clears the typed answer first.
   A link to open (an MCP server's) says when it is opened (Enter) or copied
   (**c**), and must be confirmed with Enter before the form submits. A
   question that comes while a picker or the help is open waits until it
-  closes.
+  closes. Questions taller than the window keep their keys at the bottom
+  and scroll to keep the highlighted choice in view. Like a permission
+  ask, questions that arrive while you type wait until you pause, and
+  keys pressed in their first 300 ms are dropped.

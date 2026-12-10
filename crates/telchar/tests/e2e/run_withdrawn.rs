@@ -76,6 +76,14 @@ def play(plan):
                                 {"label": "No", "description": "Parser only"}],
                     "multiSelect": False}]},
                 "tool_use_id": "toolu_" + i}})
+        elif "plan" in step:
+            i = step["plan"]
+            send({"type": "control_request", "request_id": i, "request": {
+                "subtype": "can_use_tool", "tool_name": "ExitPlanMode",
+                "input": {"plan": "\x23 Fix the parser\n\n- **Read** the failing test\n- Change `parse_expr`"},
+                "permission_suggestions": [{"type": "setMode", "mode": "default",
+                                            "destination": "session"}],
+                "tool_use_id": "toolu_" + i}})
         elif "wait" in step:
             until(lambda: os.path.exists(os.path.join(D, step["wait"])), 30)
         elif "cancel" in step:
@@ -495,12 +503,20 @@ async fn with_no_terminal_a_request_is_refused_at_once() {
 /// The interactive UI with the fake, its first prompt given. No title
 /// request: the fake plays its plan in the first turn it's sent.
 fn start_ui(e: &Env, fake: &Fake) -> Option<Ui> {
+    start_ui_with(e, fake, "")
+}
+
+fn start_ui_with(e: &Env, fake: &Fake, args: &str) -> Option<Ui> {
     std::fs::write(
         e.config_dir.join("telchar.json"),
         json!({"model": "claude-agent/haiku", "permissions": [], "title": false}).to_string(),
     )
     .unwrap();
-    Ui::start_with(e, "--prompt 'Remember the marker.'", &fake.vars())
+    Ui::start_with(
+        e,
+        &format!("{args} --prompt 'Remember the marker.'"),
+        &fake.vars(),
+    )
 }
 
 /// The user messages Telchar sent the fake.
@@ -577,5 +593,98 @@ async fn a_withdrawn_inline_ask_closes_unanswered() {
     ui.wait_gone("Do you want to proceed?").await;
     ui.wait_for(REPLY).await;
     assert!(fake.answers_to("w1").is_empty());
+    ui.quit().await;
+}
+
+// D112: Claude Code's plan approval is asked inline with the plan as
+// markdown and its plan options; Yes allows ExitPlanMode and the session
+// goes on in Build once the turn ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_is_approved_inline_and_goes_on_in_build() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(&e, json!([{"plan": "p1"}, {"answered": "p1"}])) else {
+        return;
+    };
+    let Some(mut ui) = start_ui_with(&e, &fake, "--agent plan") else {
+        return;
+    };
+    ui.wait_for("Ready to code? Here is Claude's plan:").await;
+    ui.wait_for("Fix the parser").await;
+    ui.wait_for("2. No, keep planning").await;
+    let s = crate::tui::plain(&ui.screen);
+    assert!(s.contains("1. Yes, and manually approve edits"), "{s}");
+    assert!(!s.contains("{\"plan\"") && !s.contains("**Read**"), "{s}");
+    assert!(
+        !s.contains("auto mode") && !s.contains("don't ask again"),
+        "{s}"
+    );
+    assert!(!s.contains("Build"), "still planning: {s}");
+    ui.send(b"1").await;
+    let p1 = fake.answered("p1").await;
+    assert_eq!(p1.len(), 1, "{p1:?}");
+    assert_eq!(behavior(&p1[0]), "allow", "{}", p1[0]);
+    ui.wait_for("Plan approved").await;
+    ui.wait_for(REPLY).await;
+    ui.wait_for("Build").await;
+    ui.quit().await;
+}
+
+// D112: No keeps Claude planning, with a comment that says what to change.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_keeps_planning_with_what_to_change() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(&e, json!([{"plan": "p2"}, {"answered": "p2"}])) else {
+        return;
+    };
+    let Some(mut ui) = start_ui(&e, &fake) else {
+        return;
+    };
+    ui.wait_for("2. No, keep planning").await;
+    ui.send(b"\x1b[B").await;
+    ui.send(b"\t").await;
+    ui.wait_for("Enter to send").await;
+    ui.send(b"test first").await;
+    ui.wait_for("> test first").await;
+    ui.send(b"\r").await;
+    let p2 = fake.answered("p2").await;
+    assert_eq!(p2.len(), 1, "{p2:?}");
+    assert_eq!(behavior(&p2[0]), "deny", "{}", p2[0]);
+    assert!(p2[0].to_string().contains("test first"), "{}", p2[0]);
+    ui.wait_for("Kept planning").await;
+    ui.quit().await;
+}
+
+// D112: Claude Code's AskUserQuestion is asked inline, with the decided
+// layout, and a number answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_codes_question_is_asked_inline() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(&e, json!([{"question": "q9"}, {"answered": "q9"}])) else {
+        return;
+    };
+    let Some(mut ui) = start_ui(&e, &fake) else {
+        return;
+    };
+    ui.wait_for("Review the lexer too?").await;
+    ui.wait_for("Esc to cancel").await;
+    let s = crate::tui::plain(&ui.screen);
+    assert!(
+        s.contains("❯ 1. Yes") && s.contains("3. Type something"),
+        "{s}"
+    );
+    assert!(s.contains("Parser only"), "{s}");
+    // Drawn above the input box, not in a dialog over it: the keys come
+    // before the box's last row.
+    let keys = s.rfind("Esc to cancel").unwrap();
+    assert!(s[keys..].contains('└'), "{s}");
+    ui.send(b"2").await;
+    let q9 = fake.answered("q9").await;
+    assert_eq!(q9.len(), 1, "{q9:?}");
+    assert!(
+        q9[0].to_string().contains("Parser only") || q9[0].to_string().contains("\"No\""),
+        "{}",
+        q9[0]
+    );
+    ui.wait_for(REPLY).await;
     ui.quit().await;
 }

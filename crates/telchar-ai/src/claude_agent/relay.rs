@@ -847,6 +847,15 @@ pub fn always_updates(request: &Value) -> Vec<Value> {
 
 /// One line about a call, for the prompt.
 pub fn title(tool: &str, input: &Value) -> String {
+    // A plan to approve (D112): the plan itself, whole up to a bound,
+    // for the prompt to show as markdown.
+    if tool == "ExitPlanMode" {
+        if let Some(plan) = input["plan"].as_str() {
+            let cut: String = plan.chars().take(MAX_PLAN).collect();
+            let more = if cut.len() < plan.len() { "…" } else { "" };
+            return format!("{tool}: {cut}{more}");
+        }
+    }
     let pick = [
         "command",
         "file_path",
@@ -875,6 +884,9 @@ pub fn title(tool: &str, input: &Value) -> String {
         text
     }
 }
+
+/// The most of a plan a plan approval's title holds, in characters.
+pub const MAX_PLAN: usize = 64 * 1024;
 
 /// The request Claude Code's `can_use_tool` makes.
 pub fn ask_of(request: &Value) -> Ask {
@@ -1880,6 +1892,21 @@ mod tests {
         let long = "x".repeat(10_000);
         assert!(title("Bash", &json!({"command": long})).chars().count() <= 2001);
         assert_eq!(title("ExitPlanMode", &json!({})), "ExitPlanMode");
+        // D112: a plan's title is the plan, not its JSON, bounded.
+        assert_eq!(
+            title("ExitPlanMode", &json!({"plan": "# Plan\n\n- one"})),
+            "ExitPlanMode: # Plan\n\n- one"
+        );
+        let big = "é".repeat(MAX_PLAN + 10);
+        let t = title("ExitPlanMode", &json!({"plan": big}));
+        assert_eq!(t.chars().count(), "ExitPlanMode: ".len() + MAX_PLAN + 1);
+        assert!(t.ends_with('…'));
+        let exact = "y".repeat(MAX_PLAN);
+        assert!(!title("ExitPlanMode", &json!({"plan": exact})).ends_with('…'));
+        assert_eq!(
+            title("ExitPlanMode", &json!({"plan": 3})),
+            "ExitPlanMode: {\"plan\":3}"
+        );
 
         struct Never;
         impl Relay for Never {

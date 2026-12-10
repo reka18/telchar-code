@@ -57,6 +57,7 @@ pub const FEATURES: &[&str] = &[
     "artifacts",
     "claude_always",
     "agents",
+    "ask_comment",
 ];
 
 /// The most photos one message may carry.
@@ -474,18 +475,24 @@ fn control_request(method: &str, rest: &[&str], body: &[u8]) -> Result<Option<Dr
         }
         ("POST", ["permissions", pid]) => {
             let o = o()?;
-            let message = match o.get("message") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(m)) if m.len() <= MAX_REJECT_MESSAGE => Some(m.clone()),
-                _ => return Err(bad("message is a string of at most 4 KiB")),
+            let text = |k: &str| match o.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(m)) if m.len() <= MAX_REJECT_MESSAGE => {
+                    Ok(Some(m.clone()).filter(|m| !m.trim().is_empty()))
+                }
+                _ => Err(bad(&format!("{k} is a string of at most 4 KiB"))),
             };
+            let message = text("message")?;
+            // What the person said with the answer (D112, `ask_comment`):
+            // on a reject it is the reason, as `message` is.
+            let comment = text("comment")?;
             let reply = match o.get("reply").and_then(Value::as_str) {
-                Some("once") => PermissionReply::Once(None),
-                Some("session") => PermissionReply::Session(None),
-                Some("reject") => PermissionReply::Reject(message),
+                Some("once") => PermissionReply::Once(comment),
+                Some("session") => PermissionReply::Session(comment),
+                Some("reject") => PermissionReply::Reject(message.or(comment)),
                 // Only for a prompt Claude Code asks (D108): the session
                 // that holds the prompt refuses it for any other.
-                Some("always") => PermissionReply::Always(None),
+                Some("always") => PermissionReply::Always(comment),
                 _ => return Err(bad("reply must be once, session, always or reject")),
             };
             Drive::Answer(pid.to_string(), Answer::Permission(reply))

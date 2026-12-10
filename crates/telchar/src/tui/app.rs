@@ -727,6 +727,9 @@ pub struct App {
     pub tip_showing: bool,
     /// Where each option of the open ask was drawn, for a click (D22).
     pub ask_hits: std::cell::RefCell<Vec<(ratatui::layout::Rect, super::ask::Pick)>>,
+    /// The agent to switch to once no turn runs: Build, after a plan is
+    /// approved (D112). The runner applies it.
+    pub agent_next: Option<String>,
 }
 
 /// How a turn ended.
@@ -1305,7 +1308,10 @@ impl App {
     /// or, for an ask that comes while you type, the hold first (D112):
     /// it takes keys only after a pause, and the guard starts then.
     fn guard(&mut self) {
-        let ask = matches!(self.slot.get(), Some(Modal::Permission { .. }));
+        let ask = matches!(
+            self.slot.get(),
+            Some(Modal::Permission { .. } | Modal::Question { .. })
+        );
         // Held only when the ask is in front: under a menu or the diff
         // viewer, keys go there, not to the input box.
         if ask && self.typing() && self.ask_in_front() {
@@ -1323,8 +1329,10 @@ impl App {
     /// Whether the open ask is what takes keys: no menu over the session
     /// and no focused diff viewer.
     fn ask_in_front(&self) -> bool {
-        matches!(self.slot.get(), Some(Modal::Permission { .. }))
-            && self.browser.is_none()
+        matches!(
+            self.slot.get(),
+            Some(Modal::Permission { .. } | Modal::Question { .. })
+        ) && self.browser.is_none()
             && !self.diff_focused()
     }
 
@@ -1388,6 +1396,10 @@ impl App {
     /// answering (D112), the tip shows under it, once ever: noted in
     /// [`App::ask_tip`]'s file.
     fn show_tip(&mut self) {
+        // Only a permission ask shows it: the letters answered those.
+        if !matches!(self.slot.get(), Some(Modal::Permission { .. })) {
+            return;
+        }
         let Some(file) = &self.ask_tip else { return };
         // Whoever bound the letters again doesn't need telling.
         let bound = [
@@ -1419,28 +1431,39 @@ impl App {
     /// it was (D112): `📱 Answered on Phone: allowed once · $ make`.
     pub fn prompt_closed(&mut self, by: &str, answer: Option<&str>) {
         self.slot.retain_held(|m| !abandoned(m));
-        let what = match self.slot.get() {
+        let (what, plan) = match self.slot.get() {
             Some(Modal::Permission {
                 req,
                 relayed,
                 by: b,
                 ..
-            }) => Some(super::view::display_safe(
-                super::ask::Shape {
+            }) => {
+                let shape = super::ask::Shape {
                     req,
                     relayed: *relayed,
                     peer: b.is_some(),
-                }
-                .what(),
-            )),
-            _ => None,
+                };
+                (
+                    Some(super::view::display_safe(shape.what())),
+                    shape.plan().is_some(),
+                )
+            }
+            _ => (None, false),
         };
         if self.slot.drop_open_if(abandoned) {
+            // A plan a phone approved goes on in Build too (D112).
+            if plan && answer.is_some_and(|a| a.starts_with("allowed")) {
+                self.agent_next = Some("build".into());
+            }
             self.tip_showing = false;
             self.unhold();
             self.guard();
             self.notice(match (by.is_empty(), answer, what) {
                 (true, _, _) => "Nobody answered in time: refused.".to_string(),
+                (false, Some(how), Some(_)) if plan => format!(
+                    "📱 Answered on {}: plan {how}",
+                    super::view::display_safe(by)
+                ),
                 (false, Some(how), Some(what)) => format!(
                     "📱 Answered on {}: {how} · {}",
                     super::view::display_safe(by),
@@ -2496,7 +2519,10 @@ impl App {
         let band = (!in_transcript).then(|| areas.band(col, row)).flatten();
         // Dialogs, menus and the diff viewer keep their own clicks; an ask
         // drawn inline (D112) leaves the transcript free to select.
-        let inline = matches!(self.slot.get(), Some(Modal::Permission { .. }));
+        let inline = matches!(
+            self.slot.get(),
+            Some(Modal::Permission { .. } | Modal::Question { .. })
+        );
         let free = (self.slot.get().is_none() || inline) && self.diff.is_none();
         // A click on one of the ask's options answers with it (D22), once
         // it takes keys: not while held back or within the guard.
@@ -3682,6 +3708,11 @@ impl App {
         let answer = super::ask::reply(pick, shape.peer, said.as_deref());
         let what = super::view::display_safe(shape.what());
         let record = super::ask::record(&answer, &shape, &what);
+        // A plan approved: the work goes on in Build, where edits are
+        // approved one by one (D112).
+        if shape.plan().is_some() && answer.allows() {
+            self.agent_next = Some("build".into());
+        }
         if let Some(r) = reply.take() {
             let _ = r.send(answer);
         }
@@ -5706,6 +5737,10 @@ fn replay_ends(messages: &[telchar_ai::Message]) -> (Vec<Entry>, Vec<usize>) {
 #[cfg(test)]
 #[path = "app_prompt_tests.rs"]
 mod prompt_tests;
+
+#[cfg(test)]
+#[path = "ask_inline_tests.rs"]
+mod ask_inline_tests;
 
 #[cfg(test)]
 #[path = "app_cover_tests.rs"]

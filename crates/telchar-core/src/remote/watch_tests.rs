@@ -296,7 +296,8 @@ async fn the_machine_and_the_granted_sessions() {
             "share_upload",
             "artifacts",
             "claude_always",
-            "agents"
+            "agents",
+            "ask_comment"
         ])
     );
     let l = get(&c, "/v1/sessions").await;

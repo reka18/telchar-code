@@ -1665,7 +1665,9 @@ fn draw_frame(f: &mut Frame, app: &App) {
         if draw_browser(f, main, app) {
             // A permission or question that came meanwhile stays on top.
             match app.modal() {
-                Some(m @ Modal::Permission { .. }) => super::ask_view::draw_over(f, main, app, m),
+                Some(m @ (Modal::Permission { .. } | Modal::Question { .. })) => {
+                    super::ask_view::draw_over(f, main, app, m)
+                }
                 Some(m) => draw_modal(f, main, m, app),
                 None => {}
             }
@@ -1808,7 +1810,7 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
     });
     let (body, choice_area) = match &choice {
         Some(c) => {
-            let h = (c.lines.len() as u16).min(body.height.saturating_sub(1));
+            let h = (c.height() as u16).min(body.height.saturating_sub(1));
             (
                 Rect {
                     height: body.height - h,
@@ -1927,7 +1929,11 @@ fn draw_main(f: &mut Frame, app: &App, area: Rect) {
             }
         }
         *app.ask_hits.borrow_mut() = hits;
-        f.render_widget(Paragraph::new(c.lines), r);
+        if c.wrap.is_some() {
+            super::ask_view::draw_form(f, r, c.lines);
+        } else {
+            f.render_widget(Paragraph::new(c.lines), r);
+        }
     } else {
         app.ask_hits.borrow_mut().clear();
     }
@@ -2641,19 +2647,7 @@ fn draw_modal(f: &mut Frame, area: Rect, m: &Modal, app: &App) {
     let room = area.height.saturating_sub(4) as usize;
     let (title, body, color): (String, Vec<Line>, Color) = match m {
         // Drawn inline, in the transcript and above the input box (D112).
-        Modal::Permission { .. } => return,
-        Modal::Question { form, .. } => {
-            let width = MODAL_WIDTH
-                .min(area.width.saturating_sub(2))
-                .saturating_sub(2);
-            let term = (area.width, area.height);
-            let title = display_safe(&form.title);
-            (
-                title,
-                form.lines(width as usize, term, &app.keymap),
-                p.accent,
-            )
-        }
+        Modal::Permission { .. } | Modal::Question { .. } => return,
         Modal::Panel(panel) => {
             let width = MODAL_WIDTH
                 .min(area.width.saturating_sub(2))

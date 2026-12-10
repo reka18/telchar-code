@@ -845,6 +845,16 @@ impl HubInner {
                         "\"always\" is only given at the terminal, but for a prompt Claude Code asks (its event says \"always\": true)",
                     ));
                 }
+                // An approval's comment (D112, `ask_comment`) is said as the
+                // device's user's, as another session's is on the bus.
+                let said =
+                    |c: Option<String>| c.map(|c| crate::permission::peer_comment(&by.name, &c));
+                let r = match r {
+                    Reply::Once(c) => Reply::Once(said(c)),
+                    Reply::Session(c) => Reply::Session(said(c)),
+                    Reply::Always(c) => Reply::Always(said(c)),
+                    Reply::Reject(m) => Reply::Reject(m),
+                };
                 race.settle(r, Answerer::device(&by.name))
             }
             (
@@ -966,7 +976,13 @@ impl Answer {
                     Reply::Reject(m) => m.clone(),
                     _ => None,
                 };
-                json!({"kind": "permission", "reply": reply_name(r), "message": message})
+                let mut v =
+                    json!({"kind": "permission", "reply": reply_name(r), "message": message});
+                // An approval's comment (D112, `ask_comment`).
+                if let Some(c) = r.comment().filter(|_| r.allows()) {
+                    v["comment"] = json!(c);
+                }
+                v
             }
             Answer::Question(a) => json!({"kind": "question", "answers": a}),
         }
@@ -974,12 +990,17 @@ impl Answer {
 
     pub fn from_json(v: &Value) -> Option<Answer> {
         match v["kind"].as_str()? {
-            "permission" => Some(Answer::Permission(match v["reply"].as_str()? {
-                "once" => Reply::Once(None),
-                "session" => Reply::Session(None),
-                "always" => Reply::Always(None),
-                "reject" => Reply::Reject(v["message"].as_str().map(str::to_string)),
-                _ => return None,
+            "permission" => Some(Answer::Permission({
+                let comment = v["comment"].as_str().map(|c| {
+                    crate::permission::capped(c, crate::permission::MAX_COMMENT).to_string()
+                });
+                match v["reply"].as_str()? {
+                    "once" => Reply::Once(comment),
+                    "session" => Reply::Session(comment),
+                    "always" => Reply::Always(comment),
+                    "reject" => Reply::Reject(v["message"].as_str().map(str::to_string)),
+                    _ => return None,
+                }
             })),
             "question" => Some(Answer::Question(
                 serde_json::from_value(v["answers"].clone()).ok()?,
@@ -1803,6 +1824,10 @@ impl SlotAsker {
         if always {
             ev["always"] = json!(true);
         }
+        // The options as the terminal words them (D112): "once" answers
+        // the first, "always" (or "session") a second of three, "reject"
+        // the last.
+        ev["options"] = json!(crate::permission::option_labels(req, relayed, by.is_some()));
         if let Some((d, cut)) = tap.diff_for(req) {
             ev["diff"] = json!(d);
             if cut {

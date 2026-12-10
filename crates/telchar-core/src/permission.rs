@@ -1263,6 +1263,73 @@ pub fn asked_between_turns() -> bool {
     BETWEEN.with(|r| r.get())
 }
 
+/// The plan a prompt Claude Code asks to leave its plan mode with
+/// (`ExitPlanMode`, D112): shown as markdown, and answered with the plan
+/// options. `None` for any other prompt; only a relayed one is a plan.
+pub fn plan_of(req: &Request, relayed: bool) -> Option<&str> {
+    if !relayed || req.action != "ExitPlanMode" {
+        return None;
+    }
+    let t = req
+        .title
+        .strip_prefix(CLAUDE_CODE_ASKS)
+        .unwrap_or(&req.title);
+    t.strip_prefix("ExitPlanMode: ")
+}
+
+/// A plan approval's options (D112): Claude Code's, but for auto mode and
+/// accepting edits, which arrive with D113.
+pub const PLAN_YES: &str = "Yes, and manually approve edits";
+/// A plan approval's No: Claude keeps planning, told what to change by a
+/// comment.
+pub const PLAN_NO: &str = "No, keep planning";
+
+/// Option 2 of a permission ask (D112), "don't ask again", when anything
+/// would be remembered: its label and the rows under it (what a Claude
+/// Code prompt saves, each where it applies, D108). `None` when nothing
+/// would be (no rule matches only this call, the signing plan, a Claude
+/// Code prompt it suggests nothing for, or a plan approval): then only
+/// Yes and No are offered. `peer`: a turn another session started, or a
+/// headless agent's ask, where it is "for this session", never saved
+/// (D24).
+pub fn remember_option(req: &Request, relayed: bool, peer: bool) -> Option<(String, Vec<String>)> {
+    let saves = always_saves(req);
+    if req.save.is_empty() || saves.is_empty() || plan_of(req, relayed).is_some() {
+        return None;
+    }
+    if relayed {
+        let rows = if peer {
+            telchar_ai::claude_agent::relay::for_session(&saves)
+        } else {
+            saves
+        };
+        return (!rows.is_empty()).then(|| ("Yes, and don't ask again for:".to_string(), rows));
+    }
+    let rule = format!("{}: {}", req.action, saves.join(", "));
+    Some(if peer {
+        (format!("Yes, for this session: {rule}"), Vec::new())
+    } else {
+        (
+            format!("Yes, and don't ask again for: {rule} (this project)"),
+            Vec::new(),
+        )
+    })
+}
+
+/// The labels of a permission ask's options, as the terminal shows them
+/// (D112), first first: for a phone to word its own the same.
+pub fn option_labels(req: &Request, relayed: bool, peer: bool) -> Vec<String> {
+    if plan_of(req, relayed).is_some() {
+        return vec![PLAN_YES.into(), PLAN_NO.into()];
+    }
+    let mut out = vec!["Yes".to_string()];
+    if let Some((label, _)) = remember_option(req, relayed, peer) {
+        out.push(label);
+    }
+    out.push("No".into());
+    out
+}
+
 /// How the title of a prompt Claude Code asks (D96) starts. Only for
 /// people to read: what Telchar does with a prompt goes by [`relayed`],
 /// never by its title.
@@ -1839,6 +1906,52 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// D112: only Claude Code's own `ExitPlanMode`, relayed, is a plan;
+    /// its options are the plan options, with nothing to remember.
+    #[test]
+    fn plans_and_option_labels() {
+        let r = |action: &str, save: &[&str], title: &str| Request {
+            action: action.into(),
+            resources: vec![action.into()],
+            save: save.iter().map(|s| s.to_string()).collect(),
+            title: title.into(),
+            access: None,
+        };
+        let plan = r(
+            "ExitPlanMode",
+            &["in this project: allow ExitPlanMode"],
+            "Claude Code asks: ExitPlanMode: # Do it",
+        );
+        assert_eq!(plan_of(&plan, true), Some("# Do it"));
+        assert_eq!(plan_of(&plan, false), None, "only when relayed");
+        assert_eq!(remember_option(&plan, true, false), None);
+        assert_eq!(option_labels(&plan, true, false), [PLAN_YES, PLAN_NO]);
+        // Not relayed: Telchar's own prompt, with its usual options.
+        let own = option_labels(&plan, false, false);
+        assert_eq!((own[0].as_str(), own.len()), ("Yes", 3));
+        // A plan with no plan text (`{}`) is still asked, as a plain
+        // prompt.
+        let bare = r("ExitPlanMode", &[], "Claude Code asks: ExitPlanMode");
+        assert_eq!(plan_of(&bare, true), None);
+        // Another tool's title that looks like a plan is not one.
+        let other = r("Bash", &[], "Claude Code asks: ExitPlanMode: x");
+        assert_eq!(plan_of(&other, true), None);
+        // The usual options, for a phone as the terminal shows them.
+        let mcp = r(
+            "mcp__a__b",
+            &["in every folder: allow mcp__a__b"],
+            "Claude Code asks: mcp__a__b",
+        );
+        assert_eq!(
+            option_labels(&mcp, true, false),
+            ["Yes", "Yes, and don't ask again for:", "No"]
+        );
+        assert_eq!(
+            option_labels(&r("x", &[], "t"), false, false),
+            ["Yes", "No"]
+        );
+    }
 
     /// The judgment `Gate::allows` made before saved approvals could be
     /// read once per search: every layer concatenated, read afresh.
