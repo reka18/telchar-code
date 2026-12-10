@@ -325,7 +325,22 @@ telchar auth logout PROVIDER
 Without a provider, `auth login` is the [sign-in picker](getting-started.md#signing-in)
 in the terminal: a numbered list of providers with their state, then the
 provider's ways in (a browser or device login, a key read without echo,
-Claude Code's login, …) and **Sign out** for a saved login. Its last row,
+Claude Code's login, …) and **Sign out** for a saved login. Claude Code's
+own login comes before the token, and runs `claude auth login` on the
+terminal when Claude Code isn't logged in.
+
+**Claude without Claude Code** ([D114](decisions/d114.md)): at a terminal,
+`telchar auth login claude-agent`, `telchar auth login anthropic` and the
+picker's Anthropic or Claude Pro/Max row ask *How do you want to use
+Claude?*: a subscription through Claude Code, which Telchar installs after
+a confirmation (default no) and verifies against Anthropic's signed
+release manifest, or an API key. Piped input can't answer: without a
+terminal, `telchar auth login claude-agent` says what to run at one, and
+`anthropic` reads a key. With `--read-only` the manual steps are shown
+instead; as root it refuses. See
+[Claude without Claude Code](getting-started.md#claude-without-claude-code).
+`telchar auth list` names the `claude` used, and says when it is the
+`~/.local/bin/claude` that isn't on your `PATH`. Its last row,
 **For another home or a file…**, runs the picker again with `--home` or
 `--to-file`. Without an interactive
 terminal it asks nothing: it prints each provider with its state and the

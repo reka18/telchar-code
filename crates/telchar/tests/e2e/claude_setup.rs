@@ -1,0 +1,408 @@
+//! Choosing Claude without Claude Code (D114), through the real binary:
+//! `telchar auth login claude-agent` and `/login` on a pseudo-terminal,
+//! against a fake release server (a loopback copy of downloads.claude.ai,
+//! signed with a test key only a test build can swap in) whose binary is
+//! a fake installer that puts a fake `claude` in the test's own
+//! `$HOME/.local/bin`. Nothing reaches the network, the real Claude Code,
+//! or your own home, config, keychain or PATH.
+
+use crate::harness::Env;
+use crate::tui::{no_claude_path, Ui};
+use serde_json::json;
+use telchar_test_support::claude_release::{self as fake, Server, TestKey};
+
+const VERSION: &str = "2.1.300";
+const API_KEY: &str = "sk-ant-api03-claude-setup-e2e-secret-4f1c";
+
+/// A world with no `claude` anywhere it looks, and a fake release.
+struct Setup {
+    e: Env,
+    server: Server,
+    vars: Vec<(String, String)>,
+}
+
+impl Setup {
+    /// `None` (skipped) where a `claude` sits in the system folders or
+    /// `python3` is missing (the fake `claude`'s login check uses it).
+    fn new() -> Option<Setup> {
+        let (path_var, path) = no_claude_path()?;
+        if crate::harness::python().is_none() {
+            eprintln!("skipped: python3 is not installed");
+            return None;
+        }
+        let e = Env::new();
+        e.config("http://127.0.0.1:9/v1", json!({}));
+        let key = TestKey::new("E2E Release Signing");
+        let key_file = e.root.join("release-key.asc");
+        std::fs::write(&key_file, key.public_armored()).unwrap();
+        let server = Server::start();
+        server.release(&key, VERSION, &fake::installer(VERSION, VERSION, "e2e"));
+        let codesign = fake::fake_codesign(&e.root, &e.root.join("codesign.log"), true);
+        let p = |p: &std::path::Path| p.display().to_string();
+        let vars = vec![
+            (path_var.to_string(), path.to_string()),
+            ("TELCHAR_CLAUDE_DOWNLOADS_URL".into(), server.url.clone()),
+            ("TELCHAR_CLAUDE_TEST_KEY".into(), p(&key_file)),
+            ("TELCHAR_CLAUDE_TEST_CODESIGN".into(), p(&codesign)),
+        ];
+        Some(Setup { e, server, vars })
+    }
+
+    fn with(&mut self, k: &str, v: &str) -> &mut Self {
+        self.vars.push((k.into(), v.into()));
+        self
+    }
+
+    fn ui(&self, args: &str) -> Option<Ui> {
+        let vars: Vec<(&str, &str)> = self
+            .vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        Ui::start_with(&self.e, args, &vars)
+    }
+
+    fn installed(&self) -> bool {
+        self.e.home.join(".local/bin/claude").exists()
+    }
+
+    fn installer_ran(&self) -> Option<String> {
+        std::fs::read_to_string(self.e.home.join("installer-ran")).ok()
+    }
+
+    fn auth(&self) -> serde_json::Value {
+        std::fs::read_to_string(self.e.data.join("telchar/auth.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_login_installs_after_yes_then_logs_in_and_saves_the_models() {
+    let Some(mut s) = Setup::new() else { return };
+    // A proxy reaches `claude install` (the loopback server is exempt).
+    s.with("HTTPS_PROXY", "http://proxy.invalid:3128")
+        .with("NO_PROXY", "127.0.0.1,localhost");
+    let Some(mut ui) = s.ui("auth login claude-agent") else {
+        return;
+    };
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.wait_for("Which (number, Enter for 1):").await;
+    ui.send(b"1\r").await;
+    ui.wait_for(&format!("Telchar will download Claude Code {VERSION}"))
+        .await;
+    ui.wait_for("31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE")
+        .await;
+    ui.wait_for("Install it? [y/N]").await;
+    assert!(!s.server.binary_fetched(), "downloaded before yes");
+    ui.send(b"y\r").await;
+    ui.wait_for("Claude Code successfully installed!").await;
+    ui.wait_for("isn't on your PATH").await;
+    // Claude Code's own login first, and the default.
+    ui.wait_for("Sign in to your Claude subscription").await;
+    ui.wait_for("1. Use Claude Code's own login").await;
+    ui.send(b"\r").await;
+    ui.wait_for("fake claude auth login").await;
+    ui.wait_for(&format!(
+        "Claude Code {VERSION} is signed in; 2 models saved"
+    ))
+    .await;
+    ui.read_to_end().await;
+    assert!(s.installed());
+    let ran = s.installer_ran().unwrap();
+    assert!(ran.contains("args=install latest"), "{ran}");
+    assert!(ran.contains("proxy=http://proxy.invalid:3128"), "{ran}");
+    let models = std::fs::read_to_string(s.e.data.join("telchar/claude-agent/models.json"))
+        .expect("the models were saved");
+    assert!(models.contains("opus"), "{models}");
+    // The version check and the install ran in this order.
+    let calls = std::fs::read_to_string(s.e.home.join("claude-calls")).unwrap_or_default();
+    assert!(calls.contains("auth login"), "{calls}");
+    // `auth list` names the copy and the PATH note.
+    let vars: Vec<(&str, &str)> = s
+        .vars
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let mut c = s.e.command(&["auth", "list"]);
+    c.envs(vars.iter().copied());
+    let out = crate::harness::finish(c.spawn().unwrap()).await;
+    let launcher = s.e.home.join(".local/bin/claude");
+    assert!(
+        out.stdout
+            .contains(&format!("Claude Code at {}", launcher.display())),
+        "{}",
+        out.both()
+    );
+    assert!(out.stdout.contains("isn't on your PATH"), "{}", out.both());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_and_ctrl_c_install_nothing() {
+    for answer in [&b"n\r"[..], b"\r", b"\x03"] {
+        let Some(s) = Setup::new() else { return };
+        let Some(mut ui) = s.ui("auth login claude-agent") else {
+            return;
+        };
+        ui.wait_for("How do you want to use Claude?").await;
+        ui.send(b"1\r").await;
+        ui.wait_for("Install it? [y/N]").await;
+        ui.send(answer).await;
+        ui.read_to_end().await;
+        assert!(!s.installed(), "{answer:?}");
+        assert_eq!(s.installer_ran(), None, "{answer:?}");
+        assert!(!s.server.binary_fetched(), "{answer:?}");
+        assert!(
+            crate::tui::plain(&ui.screen).contains("Claude wasn't set up"),
+            "{answer:?}: {}",
+            crate::tui::plain(&ui.screen)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn use_the_api_reaches_the_key_entry_and_saves_it() {
+    let Some(s) = Setup::new() else { return };
+    let Some(mut ui) = s.ui("auth login claude-agent") else {
+        return;
+    };
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"2\r").await;
+    ui.wait_for("Open it in the browser? [y/N]").await;
+    ui.send(b"n\r").await;
+    ui.wait_for("API key for anthropic:").await;
+    ui.send(API_KEY.as_bytes()).await;
+    ui.send(b"\r").await;
+    ui.wait_for("Saved a key for anthropic").await;
+    ui.read_to_end().await;
+    assert_eq!(s.auth()["anthropic"]["key"], API_KEY);
+    assert!(!ui.screen.contains(API_KEY), "the key was echoed");
+    assert!(
+        s.server.hits().is_empty(),
+        "the API path contacted the downloads"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sign_in_picker_asks_too_and_installs_nothing_on_no() {
+    let Some(s) = Setup::new() else { return };
+    let Some(mut ui) = s.ui("auth login") else {
+        return;
+    };
+    ui.wait_for("Provider to sign in to").await;
+    ui.send(b"anthropic\r").await;
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"1\r").await;
+    ui.wait_for("Install it? [y/N]").await;
+    ui.send(b"no\r").await;
+    ui.wait_for("Nothing was installed.").await;
+    ui.read_to_end().await;
+    assert!(!s.installed());
+    assert!(!s.server.binary_fetched());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn piped_input_cannot_answer_and_nothing_is_fetched() {
+    let Some(s) = Setup::new() else { return };
+    let mut c = s.e.command(&["auth", "login", "claude-agent"]);
+    c.envs(s.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    c.stdin(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut stdin = child.stdin.take().unwrap();
+        let _ = stdin.write_all(b"1\ny\ny\n").await;
+    }
+    let out = crate::harness::finish(child).await;
+    assert_eq!(out.code, Some(1), "{}", out.both());
+    assert!(
+        out.stderr
+            .contains("At a terminal, run `telchar auth login claude-agent`"),
+        "{}",
+        out.both()
+    );
+    assert!(s.server.hits().is_empty());
+    assert!(!s.installed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_process_shows_the_manual_steps() {
+    let Some(s) = Setup::new() else { return };
+    let Some(mut ui) = s.ui("--read-only auth login claude-agent") else {
+        return;
+    };
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"1\r").await;
+    ui.wait_for("started with --read-only").await;
+    ui.wait_for("curl -fsSL https://claude.ai/install.sh | bash")
+        .await;
+    ui.read_to_end().await;
+    assert!(s.server.hits().is_empty());
+    assert!(!s.installed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn running_as_root_is_refused() {
+    let Some(mut s) = Setup::new() else { return };
+    s.with("TELCHAR_CLAUDE_TEST_ROOT", "1");
+    let Some(mut ui) = s.ui("auth login claude-agent") else {
+        return;
+    };
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"1\r").await;
+    ui.wait_for("Run Telchar as yourself").await;
+    ui.wait_for("Use an Anthropic API key instead? [y/N]").await;
+    ui.send(b"n\r").await;
+    ui.read_to_end().await;
+    assert!(s.server.hits().is_empty(), "nothing is fetched as root");
+    assert!(!s.installed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_claude_install_offers_retry_the_api_and_the_manual_steps() {
+    let Some(s) = Setup::new() else { return };
+    std::fs::write(s.e.home.join("fail-install"), "").unwrap();
+    let Some(mut ui) = s.ui("auth login claude-agent") else {
+        return;
+    };
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"1\r").await;
+    ui.wait_for("Install it? [y/N]").await;
+    ui.send(b"y\r").await;
+    ui.wait_for("fake installer failed on purpose").await;
+    ui.wait_for("Claude Code wasn't installed: claude install exited")
+        .await;
+    ui.wait_for("1. Try again").await;
+    ui.wait_for("2. Use the API instead").await;
+    ui.wait_for("3. Show the manual steps").await;
+    ui.send(b"3\r").await;
+    ui.wait_for("curl -fsSL https://claude.ai/install.sh | bash")
+        .await;
+    ui.read_to_end().await;
+    assert!(!s.installed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_signature_runs_nothing_through_the_binary() {
+    let Some(s) = Setup::new() else { return };
+    // The release re-signed by a key the test build wasn't given.
+    let other = TestKey::new("Not The Release Key");
+    s.server
+        .release(&other, VERSION, &fake::installer(VERSION, VERSION, "e2e"));
+    let Some(mut ui) = s.ui("auth login claude-agent") else {
+        return;
+    };
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"1\r").await;
+    ui.wait_for("isn't signed by the key Telchar knows").await;
+    ui.wait_for("Which (number, Enter to stop):").await;
+    ui.send(b"\r").await;
+    ui.read_to_end().await;
+    assert!(!s.server.binary_fetched());
+    assert!(!s.installed());
+    assert!(!crate::tui::plain(&ui.screen).contains("Install it?"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn installed_but_logged_out_goes_straight_to_claude_codes_login() {
+    let Some(s) = Setup::new() else { return };
+    let launcher = s.e.home.join(".local/bin/claude");
+    std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    telchar_test_support::write_executable(&launcher, fake::fake_claude(VERSION));
+    let Some(mut ui) = s.ui("auth login claude-agent") else {
+        return;
+    };
+    ui.wait_for("fake claude auth login").await;
+    ui.wait_for("is signed in").await;
+    ui.read_to_end().await;
+    let shown = crate::tui::plain(&ui.screen);
+    assert!(!shown.contains("How do you want to use Claude?"), "{shown}");
+    assert!(s.server.hits().is_empty(), "nothing was installed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_headless_run_never_installs() {
+    let Some(s) = Setup::new() else { return };
+    std::fs::write(
+        s.e.config_dir.join("telchar.json"),
+        json!({"model": "claude-agent/haiku", "permissions": []}).to_string(),
+    )
+    .unwrap();
+    let mut c = s.e.command(&["run", "say hello"]);
+    c.envs(s.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let out = crate::harness::finish(c.spawn().unwrap()).await;
+    assert_ne!(out.code, Some(0), "{}", out.both());
+    assert!(out.both().contains("Install Claude Code"), "{}", out.both());
+    assert!(
+        s.server.hits().is_empty(),
+        "a headless run fetched something"
+    );
+    assert!(!s.installed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ui_asks_installs_on_the_terminal_and_comes_back_to_the_models() {
+    let Some(s) = Setup::new() else { return };
+    let Some(mut ui) = s.ui("") else { return };
+    ui.wait_for("fake/m").await;
+    ui.send(b"/login\r").await;
+    ui.wait_for("type to filter").await;
+    ui.send(b"claude").await;
+    ui.wait_for("Claude Pro/Max (Claude Code)").await;
+    ui.send(b"\r").await;
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.wait_for("Use your Claude subscription").await;
+    ui.wait_for("billed per token").await;
+    // Enter: the subscription, on the terminal.
+    ui.send(b"\r").await;
+    ui.wait_for("Install it? [y/N]").await;
+    ui.send(b"y\r").await;
+    ui.wait_for("Sign in to your Claude subscription").await;
+    ui.send(b"\r").await;
+    ui.wait_for("Press Enter to go back to Telchar").await;
+    ui.send(b"\r").await;
+    // Back in the UI: the check saved the models, and the picker opens.
+    ui.wait_for("Models · Claude Agent").await;
+    ui.wait_for("claude-agent/opus").await;
+    assert!(s.installed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ui_read_only_shows_the_manual_steps_and_installs_nothing() {
+    let Some(s) = Setup::new() else { return };
+    let Some(mut ui) = s.ui("--read-only") else {
+        return;
+    };
+    ui.wait_for("fake/m").await;
+    ui.send(b"/login\r").await;
+    ui.wait_for("type to filter").await;
+    ui.send(b"claude").await;
+    ui.wait_for("Claude Pro/Max (Claude Code)").await;
+    ui.send(b"\r").await;
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"\r").await;
+    ui.wait_for("--read-only").await;
+    ui.wait_for("install.sh").await;
+    assert!(s.server.hits().is_empty());
+    assert!(!s.installed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_failing_for_a_missing_claude_points_to_login() {
+    let Some(s) = Setup::new() else { return };
+    std::fs::write(
+        s.e.config_dir.join("telchar.json"),
+        json!({"model": "claude-agent/haiku", "permissions": []}).to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = s.ui("--prompt 'say hello'") else {
+        return;
+    };
+    ui.wait_for("Install Claude Code").await;
+    ui.wait_for("Set up Claude: /login").await;
+    assert!(
+        s.server.hits().is_empty(),
+        "the turn's failure fetched something"
+    );
+}

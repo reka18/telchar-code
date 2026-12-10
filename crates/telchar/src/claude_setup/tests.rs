@@ -1,0 +1,766 @@
+//! The install's checks against a fake release server (a test key, a fake
+//! installer that writes a fake `claude` into a temp home), the pinned
+//! key against a real release's manifest, and the questions' answers.
+//! Nothing reaches the network or the real home, PATH or Claude Code.
+
+use super::*;
+use std::collections::BTreeMap;
+use telchar_test_support::claude_release::{self as fake, Route, Server, TestKey};
+
+const REAL_MANIFEST: &[u8] =
+    include_bytes!("../../tests/fixtures/claude-code-release/manifest.json");
+const REAL_SIGNATURE: &str =
+    include_str!("../../tests/fixtures/claude-code-release/manifest.json.sig");
+
+/// Answers typed in turn (`None`: Ctrl-C or end of input), and what was
+/// said.
+struct FakeTerm {
+    answers: Vec<Option<String>>,
+    said: String,
+    asked: Vec<String>,
+}
+
+impl FakeTerm {
+    fn new(answers: &[Option<&str>]) -> FakeTerm {
+        FakeTerm {
+            answers: answers
+                .iter()
+                .rev()
+                .map(|a| a.map(str::to_string))
+                .collect(),
+            said: String::new(),
+            asked: Vec::new(),
+        }
+    }
+}
+
+impl Term for FakeTerm {
+    fn say(&mut self, text: &str) {
+        self.said.push_str(text);
+        self.said.push('\n');
+    }
+
+    fn ask(&mut self, prompt: &str) -> Option<String> {
+        self.asked.push(prompt.to_string());
+        self.answers.pop().flatten()
+    }
+}
+
+/// A world: a temp home and empty PATH, the fake server with one release
+/// signed by the test key, and a setup pointing at them.
+struct World {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    server: Server,
+    key: TestKey,
+    setup: Setup,
+    marker: String,
+    codesign_log: PathBuf,
+}
+
+const VERSION: &str = "2.1.300";
+
+fn linux() -> release::System {
+    release::System {
+        os: "linux",
+        arch: "x86_64",
+        rosetta: false,
+        musl: false,
+    }
+}
+
+fn rand_marker() -> String {
+    use rand::Rng;
+    format!("{:016x}", rand::thread_rng().gen::<u64>())
+}
+
+impl World {
+    fn new() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let key = TestKey::new("Test Release Signing");
+        let key_file = root.join("key.asc");
+        std::fs::write(&key_file, key.public_armored()).unwrap();
+        let codesign_log = root.join("codesign.log");
+        let codesign = fake::fake_codesign(&root, &codesign_log, true);
+        let server = Server::start();
+        let marker = format!("marker-{}", rand_marker());
+        server.release(&key, VERSION, &fake::installer(VERSION, VERSION, &marker));
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), home.display().to_string());
+        env.insert("PATH".to_string(), bin.display().to_string());
+        let setup = Setup {
+            base: server.url.clone(),
+            home: home.clone(),
+            lock: root.join("state/claude-install.lock"),
+            system: linux(),
+            root: false,
+            read_only: false,
+            env,
+            hooks: Hooks {
+                base: Some(server.url.clone()),
+                key: Some(key_file),
+                codesign: Some(codesign),
+                root: false,
+            },
+        };
+        World {
+            _dir: dir,
+            home,
+            server,
+            key,
+            setup,
+            marker,
+            codesign_log,
+        }
+    }
+
+    fn installer_ran(&self) -> Option<String> {
+        std::fs::read_to_string(self.home.join("installer-ran")).ok()
+    }
+
+    /// No download of this world's binary is left in the temp folder.
+    fn nothing_left(&self) {
+        for e in std::fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with("telchar-claude-") {
+                continue;
+            }
+            if let Ok(b) = std::fs::read(e.path().join("claude")) {
+                assert!(
+                    !String::from_utf8_lossy(&b).contains(&self.marker),
+                    "a download was left behind in {}",
+                    e.path().display()
+                );
+            }
+        }
+    }
+
+    /// The install was refused before running anything.
+    fn refused(&self, r: Result<Found, Failure>, why: &str) {
+        let e = match r {
+            Err(Failure::Failed(e)) | Err(Failure::Refused(e)) => e,
+            other => panic!("expected a failure ({why}), got {other:?}"),
+        };
+        assert!(e.contains(why), "{e}");
+        assert_eq!(self.installer_ran(), None, "the installer ran");
+        assert!(!self.home.join(".local/bin/claude").exists());
+        self.nothing_left();
+    }
+
+    fn bin_path(&self) -> String {
+        format!("/{VERSION}/linux-x64/claude")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn yes_installs_the_verified_release_as_the_installer_does() {
+    let w = World::new();
+    let mut t = FakeTerm::new(&[Some("y")]);
+    let found = install(&mut t, &w.setup).await.unwrap();
+    assert_eq!(found.path, w.home.join(".local/bin/claude"));
+    assert!(found.fallback, "~/.local/bin isn't on this PATH");
+    let ran = w.installer_ran().unwrap();
+    assert!(ran.contains("args=install latest"), "{ran}");
+    // The confirmation showed everything, and its default is no.
+    for want in [
+        "Install Claude Code",
+        &format!("Claude Code {VERSION} for linux-x64"),
+        &format!("{}/{VERSION}/linux-x64/claude", w.server.url),
+        "31DD DE24 DDFA B679 F42D  7BD2 BAA9 29FF 1A7E CACE",
+        "claude install latest",
+        "as you, not as root",
+        "~/.local/bin/claude -> ~/.local/share/claude/versions/2.1.300",
+        "Claude Code updates itself (claude update)",
+        "rm -f ~/.local/bin/claude && rm -rf ~/.local/share/claude",
+        "512 MB of free memory",
+    ] {
+        assert!(t.said.contains(want), "{want:?} not in:\n{}", t.said);
+    }
+    assert_eq!(t.asked, ["Install it? [y/N] "]);
+    // The last lines name the copy and the PATH note.
+    assert!(
+        t.said.contains(&format!(
+            "Claude Code {VERSION} at {}",
+            found.path.display()
+        )),
+        "{}",
+        t.said
+    );
+    assert!(t.said.contains("isn't on your PATH"), "{}", t.said);
+    // Every request stayed on the release server's paths.
+    assert_eq!(
+        w.server.hits(),
+        [
+            "/claude-code-releases/latest".to_string(),
+            format!("/claude-code-releases/{VERSION}/manifest.json"),
+            format!("/claude-code-releases/{VERSION}/manifest.json.sig"),
+            format!("/claude-code-releases/{VERSION}/linux-x64/claude"),
+        ]
+    );
+    // The macOS check runs only on macOS, requiring Anthropic's team.
+    assert_eq!(w.codesign_log.exists(), cfg!(target_os = "macos"));
+    if cfg!(target_os = "macos") {
+        let log = std::fs::read_to_string(&w.codesign_log).unwrap();
+        assert!(log.contains("--verify --strict"), "{log}");
+        assert!(log.contains("Q6L2SF6YDW"), "{log}");
+    }
+    w.nothing_left();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_enter_and_ctrl_c_at_the_question_install_nothing() {
+    for answer in [Some("n"), Some(""), Some("yess"), Some("  no "), None] {
+        let w = World::new();
+        let mut t = FakeTerm::new(&[answer]);
+        let r = install(&mut t, &w.setup).await;
+        assert_eq!(r, Err(Failure::Declined), "{answer:?}");
+        assert_eq!(w.installer_ran(), None, "{answer:?}");
+        assert!(
+            !w.server.binary_fetched(),
+            "{answer:?}: downloaded before yes"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_signature_stops_before_any_download() {
+    let w = World::new();
+    w.server.route(
+        &format!("/{VERSION}/manifest.json.sig"),
+        Route::Body(w.key.sign(b"another manifest").into_bytes()),
+    );
+    let mut t = FakeTerm::new(&[Some("y")]);
+    let r = install(&mut t, &w.setup).await;
+    w.refused(r, "isn't signed by the key Telchar knows");
+    assert!(!w.server.binary_fetched());
+    assert!(t.asked.is_empty(), "asked before verifying: {:?}", t.asked);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signature_by_another_key_is_refused() {
+    let w = World::new();
+    let other = TestKey::new("Someone Else");
+    w.server.release(
+        &other,
+        VERSION,
+        &fake::installer(VERSION, VERSION, &w.marker),
+    );
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "isn't signed by the key Telchar knows");
+    assert!(!w.server.binary_fetched());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn garbage_for_a_signature_is_refused() {
+    let w = World::new();
+    w.server.route(
+        &format!("/{VERSION}/manifest.json.sig"),
+        Route::Body(
+            b"-----BEGIN PGP SIGNATURE-----\n\nAAAA\n-----END PGP SIGNATURE-----\n".to_vec(),
+        ),
+    );
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "isn't signed by the key Telchar knows");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_that_doesnt_match_the_manifest_is_refused() {
+    let w = World::new();
+    w.server.route(
+        &w.bin_path(),
+        // The same size, one byte different.
+        Route::Body(fake::installer(
+            VERSION,
+            VERSION,
+            &w.marker.replace("marker-", "MARKER-"),
+        )),
+    );
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "SHA256 doesn't match");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_reporting_another_version_is_refused() {
+    let w = World::new();
+    w.server.release(
+        &w.key,
+        VERSION,
+        &fake::installer(VERSION, "2.1.299", &w.marker),
+    );
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "it reports \"2.1.299\", not 2.1.300");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manifest_naming_another_version_is_refused() {
+    let w = World::new();
+    let m = fake::manifest("2.1.299", &fake::installer(VERSION, VERSION, &w.marker));
+    w.server.route(
+        &format!("/{VERSION}/manifest.json.sig"),
+        Route::Body(w.key.sign(&m).into_bytes()),
+    );
+    w.server
+        .route(&format!("/{VERSION}/manifest.json"), Route::Body(m));
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "not 2.1.300");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_to_another_host_is_refused() {
+    let w = World::new();
+    w.server.route(
+        &w.bin_path(),
+        Route::Redirect("http://localhost.invalid/claude".into()),
+    );
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "another host");
+    // The version pointer redirected elsewhere too.
+    let w = World::new();
+    w.server.route(
+        "/latest",
+        Route::Redirect("https://example.com/latest".into()),
+    );
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "another host");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_same_host_redirect_is_followed() {
+    let w = World::new();
+    let body = fake::installer(VERSION, VERSION, &w.marker);
+    w.server.route("/moved/claude", Route::Body(body));
+    w.server.route(
+        &w.bin_path(),
+        Route::Redirect(format!("{}/moved/claude", w.server.url)),
+    );
+    install(&mut FakeTerm::new(&[Some("y")]), &w.setup)
+        .await
+        .unwrap();
+    assert!(w.installer_ran().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oversized_download_is_refused() {
+    let w = World::new();
+    let mut big = fake::installer(VERSION, VERSION, &w.marker);
+    big.extend_from_slice(&[b'#'; 4096]);
+    w.server.route(&w.bin_path(), Route::Body(big));
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "larger than the manifest says");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_download_is_refused_and_removed() {
+    let w = World::new();
+    let body = fake::installer(VERSION, VERSION, &w.marker);
+    w.server.route(
+        &w.bin_path(),
+        Route::Truncated {
+            declared: body.len(),
+            body: body[..body.len() / 2].to_vec(),
+        },
+    );
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "interrupted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oversized_or_bogus_manifest_or_version_is_refused() {
+    let w = World::new();
+    w.server.route("/latest", Route::Body(vec![b'1'; 4096]));
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "larger than expected");
+    let w = World::new();
+    w.server
+        .route("/latest", Route::Body(b"<html>blocked</html>".to_vec()));
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "didn't name a version");
+    let w = World::new();
+    w.server.route(
+        &format!("/{VERSION}/manifest.json"),
+        Route::Body(vec![b' '; 300 * 1024]),
+    );
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "larger than expected");
+    let w = World::new();
+    w.server
+        .route(&format!("/{VERSION}/manifest.json.sig"), Route::Status(404));
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "HTTP 404");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_server_says_so_and_offers_retry_the_api_and_the_manual_steps() {
+    let mut w = World::new();
+    w.setup.base = "http://127.0.0.1:9/claude-code-releases".into();
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "finding the newest release");
+    let mut t = FakeTerm::new(&[Some("2")]);
+    let o = install_with_retry(&mut t, &w.setup).await;
+    assert_eq!(o, Some(Err(Outcome::UseApi)));
+    for want in ["Try again", "Use the API instead", "Show the manual steps"] {
+        assert!(t.said.contains(want), "{}", t.said);
+    }
+    let mut t = FakeTerm::new(&[Some("1"), Some("3")]);
+    assert_eq!(install_with_retry(&mut t, &w.setup).await, None);
+    assert_eq!(t.said.matches("wasn't installed").count(), 2, "{}", t.said);
+    assert!(
+        t.said
+            .contains("curl -fsSL https://claude.ai/install.sh | bash"),
+        "{}",
+        t.said
+    );
+    // Enter (or Ctrl-C) at the menu stops.
+    let mut t = FakeTerm::new(&[Some("")]);
+    assert_eq!(install_with_retry(&mut t, &w.setup).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_claude_install_says_so_and_leaves_nothing() {
+    let w = World::new();
+    std::fs::write(w.home.join("fail-install"), "").unwrap();
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    match r {
+        Err(Failure::Failed(e)) => assert!(e.contains("claude install exited"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(w.installer_ran().is_some());
+    assert!(!w.home.join(".local/bin/claude").exists());
+    w.nothing_left();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn root_read_only_and_unsupported_systems_are_refused_first() {
+    let mut w = World::new();
+    w.setup.root = true;
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "Run Telchar as yourself");
+    assert!(w.server.hits().is_empty(), "nothing is fetched as root");
+
+    let mut w = World::new();
+    w.setup.read_only = true;
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+    w.refused(r, "--read-only");
+    assert!(w.server.hits().is_empty());
+    // The retry wrapper shows the manual steps, and asks nothing.
+    let mut t = FakeTerm::new(&[Some("y")]);
+    assert_eq!(install_with_retry(&mut t, &w.setup).await, None);
+    assert!(
+        t.said
+            .contains("curl -fsSL https://claude.ai/install.sh | bash"),
+        "{}",
+        t.said
+    );
+    assert!(t.asked.is_empty());
+
+    let mut w = World::new();
+    w.setup.system = release::System {
+        os: "freebsd",
+        arch: "x86_64",
+        rosetta: false,
+        musl: false,
+    };
+    let mut t = FakeTerm::new(&[Some("y")]);
+    let o = install_with_retry(&mut t, &w.setup).await;
+    assert_eq!(o, Some(Err(Outcome::UseApi)), "the API is offered");
+    assert!(t.said.contains("doesn't support this system"), "{}", t.said);
+    assert!(w.server.hits().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_musl_system_gets_the_musl_build() {
+    let mut w = World::new();
+    w.setup.system.musl = true;
+    if !has_shell() {
+        let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup).await;
+        w.refused(r, "apk add bash");
+        return;
+    }
+    install(&mut FakeTerm::new(&[Some("y")]), &w.setup)
+        .await
+        .unwrap();
+    assert!(
+        w.server
+            .hits()
+            .iter()
+            .any(|h| h.ends_with("/linux-x64-musl/claude")),
+        "{:?}",
+        w.server.hits()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_already_found_is_used_without_installing() {
+    let w = World::new();
+    let p = w.home.join(".local/bin/claude");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    telchar_test_support::write_executable(&p, fake::fake_claude(VERSION));
+    let f = install(&mut FakeTerm::new(&[]), &w.setup).await.unwrap();
+    assert_eq!(f.path, p);
+    assert!(w.server.hits().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_install_waits_for_the_first_then_finds_claude() {
+    use std::os::unix::io::AsRawFd;
+    let w = World::new();
+    std::fs::create_dir_all(w.setup.lock.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&w.setup.lock)
+        .unwrap();
+    // SAFETY: flock on a descriptor this test owns.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let setup = w.setup.clone();
+    let second = tokio::spawn(async move {
+        let mut t = FakeTerm::new(&[]);
+        let r = install(&mut t, &setup).await;
+        (r, t.said)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(!second.is_finished(), "the second didn't wait");
+    // The first finishes: claude is in place, and the lock is let go.
+    let p = w.home.join(".local/bin/claude");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    telchar_test_support::write_executable(&p, fake::fake_claude(VERSION));
+    drop(held);
+    let (r, said) = tokio::time::timeout(std::time::Duration::from_secs(10), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.unwrap().path, p);
+    assert!(
+        said.contains("Another Telchar is installing Claude Code"),
+        "{said}"
+    );
+    assert!(w.server.hits().is_empty(), "the second downloaded nothing");
+}
+
+#[test]
+fn the_pinned_key_is_anthropics_and_verifies_a_real_release() {
+    let key = pinned_key().unwrap();
+    assert_eq!(
+        key.fingerprint(),
+        "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
+    );
+    assert_eq!(
+        fingerprint_shown(),
+        "31DD DE24 DDFA B679 F42D  7BD2 BAA9 29FF 1A7E CACE"
+    );
+    key.verify(REAL_MANIFEST, REAL_SIGNATURE).unwrap();
+    // Without a test key swapped in, the pinned one is used.
+    assert_eq!(
+        trusted_key(&Hooks::default()).unwrap().fingerprint(),
+        FINGERPRINT
+    );
+}
+
+#[test]
+fn a_changed_manifest_or_signature_fails_against_the_pinned_key() {
+    let key = pinned_key().unwrap();
+    let mut changed = REAL_MANIFEST.to_vec();
+    let at = changed.windows(5).position(|w| w == b"d8764").unwrap();
+    changed[at] = b'e';
+    assert!(key.verify(&changed, REAL_SIGNATURE).is_err());
+    let mut longer = REAL_MANIFEST.to_vec();
+    longer.push(b'\n');
+    assert!(key.verify(&longer, REAL_SIGNATURE).is_err());
+    // The signature's body with one character changed.
+    let mut sig: Vec<String> = REAL_SIGNATURE.lines().map(str::to_string).collect();
+    let i = sig.iter().position(|l| l.len() > 40).unwrap();
+    let flipped = if sig[i].starts_with('A') { "B" } else { "A" };
+    sig[i].replace_range(0..1, flipped);
+    assert!(key.verify(REAL_MANIFEST, &sig.join("\n")).is_err());
+    // A test key's signature over the real manifest isn't Anthropic's.
+    let other = TestKey::new("Not Anthropic");
+    assert!(key
+        .verify(REAL_MANIFEST, &other.sign(REAL_MANIFEST))
+        .is_err());
+    assert!(key.verify(REAL_MANIFEST, "").is_err());
+    assert!(key.verify(REAL_MANIFEST, &"x".repeat(70_000)).is_err());
+}
+
+/// Bounded property: a one-byte change anywhere in the real manifest
+/// fails verification (64 positions spread over it).
+#[test]
+fn any_one_byte_change_to_the_manifest_fails() {
+    let key = pinned_key().unwrap();
+    let n = REAL_MANIFEST.len();
+    for k in 0..64usize {
+        let at = (k * 7919 + 13) % n;
+        let mut m = REAL_MANIFEST.to_vec();
+        m[at] ^= 1 + (k as u8 % 127);
+        assert!(key.verify(&m, REAL_SIGNATURE).is_err(), "byte {at} changed");
+    }
+}
+
+/// Bounded property: whatever text `latest` returns, an accepted version
+/// makes URLs that stay in the release folder.
+#[test]
+fn accepted_versions_never_leave_the_release_folder() {
+    let alphabet: Vec<char> = "0123456789.-/a%?#\\ \n~bZ".chars().collect();
+    let mut seed: u64 = 0x5eed;
+    let mut accepted = 0;
+    for _ in 0..5000 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let len = (seed >> 60) as usize + 1;
+        let mut v = String::new();
+        for _ in 0..len {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            v.push(alphabet[(seed >> 33) as usize % alphabet.len()]);
+        }
+        if release::valid_version(&v) {
+            accepted += 1;
+            let u = release::manifest_url(release::DOWNLOADS, &v);
+            let rest = u.strip_prefix(release::DOWNLOADS).unwrap();
+            assert_eq!(rest.matches('/').count(), 2, "{u}");
+            assert!(
+                !v.contains(['/', '\\', '?', '#', '%', ' ', '\n', '~']),
+                "{v:?}"
+            );
+            assert!(!v.starts_with('.') && !v.contains(".."), "{v:?}");
+        }
+    }
+    // A few generated by hand, so the property is exercised.
+    for v in ["1.2.3", "10.0.0-rc.1"] {
+        assert!(release::valid_version(v));
+    }
+    let _ = accepted;
+}
+
+#[test]
+fn the_choice_defaults_to_the_subscription_and_can_be_left() {
+    let mut t = FakeTerm::new(&[Some("")]);
+    assert_eq!(choose(&mut t), Some(true));
+    assert!(t.said.contains(CHOICE_TITLE));
+    assert!(
+        t.said.contains("1. Use your Claude subscription"),
+        "{}",
+        t.said
+    );
+    assert!(t.said.contains("2. Use the API"), "{}", t.said);
+    assert!(t.said.contains("(installs it)"));
+    assert!(t.said.contains("billed per token"));
+    assert_eq!(choose(&mut FakeTerm::new(&[Some("2")])), Some(false));
+    assert_eq!(choose(&mut FakeTerm::new(&[Some(" 1 ")])), Some(true));
+    // A wrong answer asks again; Ctrl-C leaves.
+    let mut t = FakeTerm::new(&[Some("7"), Some("x"), Some("2")]);
+    assert_eq!(choose(&mut t), Some(false));
+    assert_eq!(t.said.matches("Type a number from 1 to 2").count(), 2);
+    assert_eq!(choose(&mut FakeTerm::new(&[None])), None);
+}
+
+#[test]
+fn the_login_after_the_install_puts_claude_codes_own_first() {
+    assert!(LOGIN_ROWS[0].0.contains("Claude Code's own login"));
+    assert!(LOGIN_ROWS[0].1.contains("claude auth login"));
+    assert!(LOGIN_ROWS[1].0.contains("token"));
+}
+
+#[test]
+fn a_logged_in_claude_goes_straight_through_and_an_old_one_is_told_to_update() {
+    let w = World::new();
+    let p = w.home.join("claude");
+    telchar_test_support::write_executable(
+        &p,
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n'--version ') echo '{VERSION} (Claude Code)';;\n'auth status') exit 0;;\nesac\n"
+        ),
+    );
+    let f = Found {
+        path: p.clone(),
+        fallback: false,
+    };
+    let mut t = FakeTerm::new(&[]);
+    assert_eq!(login(&mut t, &f), Outcome::SignedIn(f.clone()));
+    assert!(t.asked.is_empty());
+    telchar_test_support::write_executable(&p, "#!/bin/sh\necho '2.0.1 (Claude Code)'\n");
+    let mut t = FakeTerm::new(&[]);
+    assert_eq!(login(&mut t, &f), Outcome::Stopped);
+    assert!(t.said.contains("Run `claude update`"), "{}", t.said);
+}
+
+#[test]
+fn the_manual_steps_name_anthropics_line_and_homebrew_only_with_brew() {
+    let s = manual_steps(false);
+    assert!(s.contains("curl -fsSL https://claude.ai/install.sh | bash"));
+    assert!(s.contains(SETUP_URL));
+    assert!(!s.contains("brew"));
+    assert!(manual_steps(true).contains("brew install --cask claude-code"));
+    assert!(read_only_steps().contains("--read-only"));
+}
+
+#[test]
+fn with_no_hooks_set_the_real_server_and_key_are_used() {
+    let h = Hooks::default();
+    assert!(h.base.is_none() && h.key.is_none() && h.codesign.is_none() && !h.root);
+    assert_eq!(trusted_key(&h).unwrap().fingerprint(), FINGERPRINT);
+}
+
+/// Only the user's own picks reach the installer: `telchar auth login`
+/// (cli.rs) and the sign-in picker (the TUI's host and its login view).
+/// No tool, bus or tailbus handler, phone route (serve), hook, headless
+/// run or config code names it, so a model, a bus message or a phone can
+/// at most cause the turn's error, never an install.
+#[test]
+fn only_the_sign_in_paths_reach_the_installer() {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for c in ["telchar", "telchar-core", "telchar-ai"] {
+        walk(&crates.join(c).join("src"), &mut files);
+    }
+    let allowed = [
+        "telchar/src/lib.rs",
+        "telchar/src/cli.rs",
+        "telchar/src/tui/mod.rs",
+        "telchar/src/tui/login_view.rs",
+    ];
+    let mut reaching = Vec::new();
+    for f in &files {
+        let rel = f.strip_prefix(&crates).unwrap().display().to_string();
+        if rel.starts_with("telchar/src/claude_setup/") {
+            continue;
+        }
+        let text = std::fs::read_to_string(f).unwrap();
+        if text.contains("claude_setup") || text.contains("\"install\", \"latest\"") {
+            reaching.push(rel);
+        }
+    }
+    reaching.sort();
+    for r in &reaching {
+        assert!(allowed.contains(&r.as_str()), "{r} reaches the installer");
+    }
+    // The paths that must not, by name.
+    for r in &reaching {
+        for banned in [
+            "tool", "bus", "tailbus", "serve", "remote", "headless", "hook", "agent",
+        ] {
+            assert!(!r.contains(banned), "{r}");
+        }
+    }
+    // And the sign-in paths do.
+    assert!(reaching.contains(&"telchar/src/cli.rs".to_string()));
+    assert!(reaching.contains(&"telchar/src/tui/mod.rs".to_string()));
+}

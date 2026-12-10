@@ -34,6 +34,8 @@ const NOT_PAGES: &[&str] = &[
     "https://auth.openai.com",
     "https://chatgpt.com/backend-api",
     "https://models.dev",
+    // Claude Code's release files (D114): downloads, not pages.
+    "https://downloads.claude.ai/",
     // Remote access's relays: iroh endpoints, not pages.
     "https://relay-us.codesmith.skepticdogsoftware.com",
     "https://mcp.",

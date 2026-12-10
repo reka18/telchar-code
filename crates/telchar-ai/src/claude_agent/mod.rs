@@ -175,6 +175,9 @@ pub fn keychain_locked() -> bool {
     }
 }
 
+/// A turn's error when no `claude` is found.
+pub const MISSING: &str = "Install Claude Code and run `claude auth login` first";
+
 /// Picks the `claude` to run.
 pub const PATH_VAR: &str = "TELCHAR_CLAUDE_PATH";
 
@@ -289,16 +292,66 @@ impl std::fmt::Debug for Io {
     }
 }
 
-/// `$TELCHAR_CLAUDE_PATH`, else `claude` on `PATH`.
+/// `$TELCHAR_CLAUDE_PATH`, else `claude` on `PATH`, else the native
+/// installer's `~/.local/bin/claude` (D114).
 pub fn which(env: &BTreeMap<String, String>) -> Option<PathBuf> {
-    if let Some(p) = env.get(PATH_VAR).filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(p));
-    }
-    let path = env.get("PATH")?;
-    std::env::split_paths(path)
-        .map(|d| d.join("claude"))
-        .find(|p| is_executable(p))
+    locate(env).map(|f| f.path)
 }
+
+/// The `claude` Telchar runs, and where it was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub path: PathBuf,
+    /// Found only at `~/.local/bin/claude`, which isn't on `PATH`.
+    pub fallback: bool,
+}
+
+/// The native installer's launcher under `home`.
+pub fn native_launcher(home: &std::path::Path) -> PathBuf {
+    home.join(".local/bin/claude")
+}
+
+/// [`which`], saying whether the copy is the `~/.local/bin` fallback: the
+/// native installer doesn't change `PATH`, so a fresh install is often
+/// only there (D114). `$HOME` is read from `env`.
+pub fn locate(env: &BTreeMap<String, String>) -> Option<Found> {
+    if let Some(p) = env.get(PATH_VAR).filter(|p| !p.is_empty()) {
+        return Some(Found {
+            path: PathBuf::from(p),
+            fallback: false,
+        });
+    }
+    if let Some(path) = env.get("PATH") {
+        if let Some(p) = std::env::split_paths(path)
+            .map(|d| d.join("claude"))
+            .find(|p| is_executable(p))
+        {
+            return Some(Found {
+                path: p,
+                fallback: false,
+            });
+        }
+    }
+    let home = env.get("HOME").filter(|h| !h.is_empty())?;
+    let p = native_launcher(std::path::Path::new(home));
+    is_executable(&p).then_some(Found {
+        path: p,
+        fallback: true,
+    })
+}
+
+/// What is said of the `claude` Telchar uses: its full path, and for the
+/// `~/.local/bin` fallback how to run it yourself.
+pub fn describe_found(found: &Found) -> String {
+    let mut s = format!("Claude Code at {}", found.path.display());
+    if found.fallback {
+        s.push_str(&format!(". {}", PATH_NOTE));
+    }
+    s
+}
+
+/// The note for a `claude` found only at `~/.local/bin/claude`.
+pub const PATH_NOTE: &str = "Claude Code is at ~/.local/bin/claude, which isn't on your PATH. Telchar uses it from there; add ~/.local/bin to PATH to run `claude` yourself.";
 
 fn is_executable(p: &std::path::Path) -> bool {
     let Ok(m) = std::fs::metadata(p) else {
@@ -697,5 +750,72 @@ mod keychain_tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         #[cfg(not(target_os = "macos"))]
         assert!(!keychain_locked());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod locate_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn exe(p: &std::path::Path) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn env(pairs: &[(&str, &std::path::Path)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.display().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn the_local_bin_fallback_is_used_only_when_path_has_none() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // Nothing anywhere.
+        assert_eq!(locate(&env(&[("PATH", &bin), ("HOME", &home)])), None);
+        // Only the native installer's copy: found, and marked.
+        exe(&native_launcher(&home));
+        let f = locate(&env(&[("PATH", &bin), ("HOME", &home)])).unwrap();
+        assert_eq!(f.path, home.join(".local/bin/claude"));
+        assert!(f.fallback);
+        let said = describe_found(&f);
+        assert!(said.contains(&f.path.display().to_string()), "{said}");
+        assert!(said.contains("isn't on your PATH"), "{said}");
+        // One on PATH wins, with no note.
+        exe(&bin.join("claude"));
+        let f = locate(&env(&[("PATH", &bin), ("HOME", &home)])).unwrap();
+        assert_eq!(f.path, bin.join("claude"));
+        assert!(!f.fallback);
+        assert!(!describe_found(&f).contains("PATH"));
+        // $TELCHAR_CLAUDE_PATH wins over both.
+        let chosen = d.path().join("chosen");
+        let mut e = env(&[("PATH", &bin), ("HOME", &home)]);
+        e.insert(PATH_VAR.into(), chosen.display().to_string());
+        assert_eq!(which(&e), Some(chosen));
+    }
+
+    #[test]
+    fn a_fallback_that_isnt_executable_or_no_home_finds_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let p = native_launcher(&home);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "not a program").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(locate(&env(&[("HOME", &home)])), None);
+        // A folder named claude isn't a program either.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir_all(&p).unwrap();
+        assert_eq!(locate(&env(&[("HOME", &home)])), None);
+        assert_eq!(locate(&BTreeMap::new()), None);
+        let mut empty = BTreeMap::new();
+        empty.insert("HOME".to_string(), String::new());
+        assert_eq!(locate(&empty), None);
     }
 }

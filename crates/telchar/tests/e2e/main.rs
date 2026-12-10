@@ -42,6 +42,11 @@
 //! - `auth_elsewhere`: signing in for another home or a file (`auth login
 //!   --home` and `--to-file`), and `bridge` and `bus relay` as unknown
 //!   commands (D101).
+//! - `claude_setup`: choosing Claude without Claude Code (D114): the API
+//!   or a subscription, the confirmed install from a fake release server
+//!   (test key, fake installer, fake `claude`), the login after it, and
+//!   every refusal (no, piped input, root, `--read-only`, a bad signature,
+//!   a headless run).
 //! - `headless`: `--headless --name` on the local bus only, never on
 //!   tailbus (D101).
 //! - `bifrost`: `run` on a fake Bifrost gateway: its model list per key,
@@ -94,6 +99,7 @@ mod automation;
 mod background;
 mod bifrost;
 mod catalog;
+mod claude_setup;
 mod configure;
 mod context;
 mod context_claude;

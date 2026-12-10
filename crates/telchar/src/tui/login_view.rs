@@ -60,6 +60,25 @@ pub enum Outcome {
     /// --home DIR`, `auth login --to-file PATH`), and take it back when
     /// that ends.
     Handoff(Vec<String>),
+    /// The subscription was chosen with no Claude Code here: hand the
+    /// terminal to the confirmed install and its login (D114), for this
+    /// choice.
+    InstallClaude {
+        choice: usize,
+    },
+    /// Claude Code's own login for this choice: `claude auth login` on the
+    /// terminal when it isn't logged in, then the check (D114).
+    ClaudeLogin {
+        choice: usize,
+    },
+}
+
+/// The rows of "How do you want to use Claude?" (D114).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SetupRow {
+    Subscription,
+    Api,
+    SignOut,
 }
 
 /// The ways to sign in elsewhere, each with what it asks and the
@@ -154,6 +173,17 @@ pub enum Stage {
         value: String,
         error: Option<String>,
     },
+    /// Claude picked with no Claude Code here: the API or a subscription
+    /// (D114).
+    Setup {
+        choice: usize,
+        sel: usize,
+    },
+    /// The manual steps, where Telchar won't install (`--read-only`).
+    Manual {
+        choice: usize,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -166,6 +196,10 @@ pub struct LoginView {
     /// The selected row of the filtered list.
     pub sel: usize,
     pub stage: Stage,
+    /// No `claude` is found: picking Claude asks the API or a subscription.
+    pub claude_missing: bool,
+    /// A `--read-only` process: the subscription shows the manual steps.
+    pub read_only: bool,
 }
 
 /// Masked text: one bullet a character, at most 24.
@@ -192,7 +226,80 @@ impl LoginView {
             filter: String::new(),
             sel: 0,
             stage: Stage::List,
+            claude_missing: false,
+            read_only: false,
         }
+    }
+
+    /// Whether Claude Code is missing, and the process read-only.
+    pub fn with_claude(mut self, missing: bool, read_only: bool) -> LoginView {
+        self.claude_missing = missing;
+        self.read_only = read_only;
+        self
+    }
+
+    /// Whether picking `choice` asks "How do you want to use Claude?".
+    fn asks_setup(&self, choice: usize) -> bool {
+        self.claude_missing
+            && matches!(
+                self.choices[choice].id.as_str(),
+                "anthropic" | telchar_core::providers::claude_agent::ID
+            )
+    }
+
+    fn setup_rows(&self, choice: usize) -> Vec<SetupRow> {
+        let mut rows = vec![SetupRow::Subscription, SetupRow::Api];
+        if self.choices[choice].state.saved() {
+            rows.push(SetupRow::SignOut);
+        }
+        rows
+    }
+
+    /// Open a provider's menu: the setup question for Claude without
+    /// Claude Code, else its ways in.
+    fn open_choice(&mut self, choice: usize) {
+        self.stage = if self.asks_setup(choice) {
+            Stage::Setup { choice, sel: 0 }
+        } else {
+            Stage::Methods { choice, sel: 0 }
+        };
+    }
+
+    /// Start Claude Code's check for `choice` (after its own login, or
+    /// once it is installed): the waiting stage, and the request to run.
+    pub fn check_claude(&mut self, choice: usize) -> Option<LoginRequest> {
+        let m = self
+            .choices
+            .get(choice)?
+            .methods
+            .iter()
+            .position(|m| m.kind == Kind::ClaudeCode)?;
+        match self.start(choice, m, Vec::new()) {
+            Outcome::Login(req) => Some(req),
+            _ => None,
+        }
+    }
+
+    /// The API from the setup question: Anthropic's key entry.
+    fn use_api(&mut self) -> Outcome {
+        let Some(choice) = self.choices.iter().position(|c| c.id == "anthropic") else {
+            self.stage = Stage::List;
+            return Outcome::Nothing;
+        };
+        match self.choices[choice]
+            .methods
+            .iter()
+            .position(|m| m.kind == Kind::Key)
+        {
+            Some(m) => self.pick_method(choice, m),
+            None => Outcome::Nothing,
+        }
+    }
+
+    /// Anthropic's key entry (after "Use the API instead" at the
+    /// terminal).
+    pub fn ask_api_key(&mut self) {
+        let _ = self.use_api();
     }
 
     /// The choices the filter keeps, by index.
@@ -235,7 +342,7 @@ impl LoginView {
         self.sel = choice;
         let c = &self.choices[choice];
         if !c.methods.is_empty() || c.state.saved() {
-            self.stage = Stage::Methods { choice, sel: 0 };
+            self.open_choice(choice);
         }
         true
     }
@@ -363,6 +470,9 @@ impl LoginView {
         let method = &c.methods[m];
         if method.kind == (Kind::ClaudeToken { create: true }) {
             return Outcome::SetupToken { choice };
+        }
+        if method.kind == Kind::ClaudeCode {
+            return Outcome::ClaudeLogin { choice };
         }
         let mut inputs = Vec::new();
         let help = match method.kind {
@@ -528,7 +638,7 @@ impl LoginView {
                         {
                             return Outcome::Nothing;
                         }
-                        self.stage = Stage::Methods { choice, sel: 0 };
+                        self.open_choice(choice);
                     }
                 } else if k.code == KeyCode::Backspace {
                     self.filter.pop();
@@ -654,6 +764,56 @@ impl LoginView {
                 }
                 Outcome::Nothing
             }
+            Stage::Setup { choice, sel } => {
+                let (choice, cur) = (*choice, *sel);
+                let rows = self.setup_rows(choice);
+                if k.code == KeyCode::Esc {
+                    self.stage = Stage::List;
+                } else if k.code == KeyCode::Up || hit("dialog.select.prev") {
+                    self.stage = Stage::Setup {
+                        choice,
+                        sel: cur.saturating_sub(1),
+                    };
+                } else if k.code == KeyCode::Down || hit("dialog.select.next") {
+                    self.stage = Stage::Setup {
+                        choice,
+                        sel: (cur + 1).min(rows.len() - 1),
+                    };
+                } else if k.code == KeyCode::Enter {
+                    return match rows.get(cur) {
+                        Some(SetupRow::Subscription) if self.read_only => {
+                            self.stage = Stage::Manual {
+                                choice,
+                                text: crate::claude_setup::read_only_steps(),
+                            };
+                            Outcome::Nothing
+                        }
+                        Some(SetupRow::Subscription) => Outcome::InstallClaude { choice },
+                        Some(SetupRow::Api) => self.use_api(),
+                        Some(SetupRow::SignOut) => {
+                            self.stage = Stage::Waiting {
+                                choice,
+                                label: "Signing out…".into(),
+                                paste: false,
+                                url: None,
+                                device: None,
+                                typed: String::new(),
+                                notes: Vec::new(),
+                            };
+                            Outcome::Logout(self.choices[choice].id.clone())
+                        }
+                        None => Outcome::Nothing,
+                    };
+                }
+                Outcome::Nothing
+            }
+            Stage::Manual { choice, .. } => {
+                let choice = *choice;
+                if matches!(k.code, KeyCode::Esc | KeyCode::Enter) {
+                    self.stage = Stage::Setup { choice, sel: 0 };
+                }
+                Outcome::Nothing
+            }
             Stage::Elsewhere { sel } => {
                 let cur = *sel;
                 if k.code == KeyCode::Esc {
@@ -706,6 +866,9 @@ impl LoginView {
             Stage::List | Stage::Done { .. } => "Sign in".into(),
             Stage::Elsewhere { .. } | Stage::ElsewhereAsk { .. } => {
                 "Sign in · for another home or a file".into()
+            }
+            Stage::Setup { .. } | Stage::Manual { .. } => {
+                format!("Sign in · {}", crate::claude_setup::CHOICE_TITLE)
             }
             Stage::Methods { choice, .. }
             | Stage::Ask { choice, .. }
@@ -970,6 +1133,44 @@ impl LoginView {
                 keys.extend(hint("esc", "back"));
                 out.push(Line::from(keys));
             }
+            Stage::Setup { choice, sel } => {
+                use crate::claude_setup::{API, CHOICE_TITLE, SUBSCRIPTION};
+                out.push(Line::from(Span::styled(
+                    format!("{CHOICE_TITLE} Claude Code isn't installed here."),
+                    fg(p.dialog_muted),
+                )));
+                out.push(Line::default());
+                for (i, r) in self.setup_rows(*choice).into_iter().enumerate() {
+                    let (label, detail) = match r {
+                        SetupRow::Subscription => SUBSCRIPTION,
+                        SetupRow::Api => API,
+                        SetupRow::SignOut => ("Sign out", "remove the saved login"),
+                    };
+                    let mark = if i == *sel { "> " } else { "  " };
+                    out.push(Line::from(vec![
+                        Span::styled(
+                            format!("{mark}{label:<30}"),
+                            if i == *sel {
+                                selected
+                            } else {
+                                fg(p.dialog_text)
+                            },
+                        ),
+                        Span::styled(format!(" {detail}"), fg(p.dialog_muted)),
+                    ]));
+                }
+                out.push(Line::default());
+                let mut keys = hint("enter", "choose");
+                keys.extend(hint("esc", "back"));
+                out.push(Line::from(keys));
+            }
+            Stage::Manual { text, .. } => {
+                for l in safe(text).split('\n') {
+                    out.push(Line::from(Span::styled(l.to_string(), fg(p.dialog_text))));
+                }
+                out.push(Line::default());
+                out.push(Line::from(hint("esc", "back")));
+            }
             Stage::Done { ok, message } => {
                 let color = if *ok { p.success } else { p.error };
                 for l in safe(message).split('\n') {
@@ -1014,7 +1215,6 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use std::sync::Arc;
-    use telchar_core::providers::signin;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -1395,20 +1595,30 @@ mod tests {
         assert!(!frame(&a).contains("whatever"));
     }
 
+    /// Pick the Anthropic row's Claude Code login entry (second, after
+    /// the key): the TUI hands it to `claude auth login` when needed, then
+    /// starts the check.
+    fn claude_code_login(a: &mut App) -> LoginRequest {
+        type_text(a, "anthropic");
+        a.on_key(key(KeyCode::Enter));
+        a.on_key(key(KeyCode::Down));
+        let Some(Action::Login(Outcome::ClaudeLogin { choice })) = a.on_key(key(KeyCode::Enter))
+        else {
+            panic!("no Claude Code login")
+        };
+        view_mut(a).check_claude(choice).expect("the check")
+    }
+
     #[test]
     fn the_claude_code_entry_runs_the_claude_agent_check() {
         let (mut a, _d) = picker();
         type_text(&mut a, "anthropic");
         a.on_key(key(KeyCode::Enter));
         let f = frame(&a);
-        assert!(f.contains(signin::CLAUDE_CODE_LABEL), "{f}");
-        // Past the API key and the two token entries.
-        for _ in 0..3 {
-            a.on_key(key(KeyCode::Down));
-        }
-        let Some(Action::Login(Outcome::Login(req))) = a.on_key(key(KeyCode::Enter)) else {
-            panic!("no login")
-        };
+        assert!(f.contains("use your Claude Code login (browser;"), "{f}");
+        view_mut(&mut a).stage = Stage::List;
+        view_mut(&mut a).filter.clear();
+        let req = claude_code_login(&mut a);
         assert_eq!(req.provider, "claude-agent");
         assert_eq!(req.kind, Kind::ClaudeCode);
         assert_eq!(req.key, None);
@@ -1432,10 +1642,13 @@ mod tests {
         type_text(&mut a, "anthropic");
         a.on_key(key(KeyCode::Enter));
         let f = frame(&a);
-        assert!(f.contains(signin::CLAUDE_TOKEN_LABEL), "{f}");
-        assert!(f.contains("works over SSH"), "{f}");
+        assert!(f.contains("create a Claude Code token"), "{f}");
+        assert!(f.contains("recommended for headless agents"), "{f}");
+        assert!(!f.contains("works over SSH"), "the old label: {f}");
+        // Past the key and Claude Code's own login.
         a.on_key(key(KeyCode::Down));
-        // The first token entry hands the terminal to `claude setup-token`.
+        a.on_key(key(KeyCode::Down));
+        // The token entry hands the terminal to `claude setup-token`.
         let Some(Action::Login(Outcome::SetupToken { choice })) = a.on_key(key(KeyCode::Enter))
         else {
             panic!("no setup-token")
@@ -1475,15 +1688,7 @@ mod tests {
     #[test]
     fn a_successful_login_says_which_model_it_selected() {
         let (mut a, _d) = picker();
-        type_text(&mut a, "anthropic");
-        a.on_key(key(KeyCode::Enter));
-        // Past the API key and the two token entries.
-        for _ in 0..3 {
-            a.on_key(key(KeyCode::Down));
-        }
-        let Some(Action::Login(Outcome::Login(_))) = a.on_key(key(KeyCode::Enter)) else {
-            panic!("no login")
-        };
+        let _ = claude_code_login(&mut a);
         view_mut(&mut a).event(LoginEv::Done(Ok("Claude Code 2.0 is signed in.".into())));
         view_mut(&mut a).add_note("Now using claude-agent/opus (saved as the default).");
         let f = frame(&a);
@@ -1630,5 +1835,149 @@ mod tests {
         let f = frame(&a);
         assert!(!f.contains('\x1b') && !f.contains('\x07'), "{f:?}");
         assert!(f.contains("Evil"), "{f}");
+    }
+
+    /// The picker with Claude Code missing (`read_only` as given).
+    fn picker_without_claude(read_only: bool) -> (App, tempfile::TempDir) {
+        let (mut a, d) = picker();
+        let v = std::mem::replace(
+            view_mut(&mut a),
+            LoginView::new(Vec::new(), BTreeMap::new()),
+        );
+        *view_mut(&mut a) = v.with_claude(true, read_only);
+        (a, d)
+    }
+
+    #[test]
+    fn claude_without_claude_code_asks_the_api_or_a_subscription() {
+        for name in ["anthropic", "Claude Pro/Max"] {
+            let (mut a, _d) = picker_without_claude(false);
+            type_text(&mut a, name);
+            a.on_key(key(KeyCode::Enter));
+            let Stage::Setup { choice, sel: 0 } = view(&a).stage else {
+                panic!("{name}: no setup question: {:?}", view(&a).stage)
+            };
+            let f = frame(&a);
+            for want in [
+                "How do you want to use Claude?",
+                "> Use your Claude subscription",
+                "Pro, Max, Team or Enterprise, through Claude Code (installs it)",
+                "Use the API",
+                "An Anthropic API key, billed per token",
+                "choose",
+                "back",
+            ] {
+                assert!(f.contains(want), "{name}: {want:?} in {f}");
+            }
+            // Enter on the first row (the default) hands over to the install.
+            assert_eq!(
+                a.on_key(key(KeyCode::Enter)),
+                Some(Action::Login(Outcome::InstallClaude { choice }))
+            );
+            // Down, then Enter: Anthropic's key entry.
+            a.on_key(key(KeyCode::Down));
+            assert_eq!(a.on_key(key(KeyCode::Enter)), None);
+            let Stage::Ask {
+                choice: c, inputs, ..
+            } = &view(&a).stage
+            else {
+                panic!("{name}: no key entry")
+            };
+            assert_eq!(view(&a).choices[*c].id, "anthropic");
+            assert!(inputs[0].secret);
+        }
+    }
+
+    #[test]
+    fn esc_at_the_question_goes_back_and_installs_nothing() {
+        let (mut a, _d) = picker_without_claude(false);
+        type_text(&mut a, "Claude Pro/Max");
+        a.on_key(key(KeyCode::Enter));
+        assert!(matches!(view(&a).stage, Stage::Setup { .. }));
+        assert_eq!(a.on_key(key(KeyCode::Esc)), None);
+        assert_eq!(view(&a).stage, Stage::List);
+        // Up and down stop at the ends.
+        a.on_key(key(KeyCode::Enter));
+        for _ in 0..5 {
+            a.on_key(key(KeyCode::Down));
+        }
+        assert!(matches!(view(&a).stage, Stage::Setup { sel: 1, .. }));
+        for _ in 0..5 {
+            a.on_key(key(KeyCode::Up));
+        }
+        assert!(matches!(view(&a).stage, Stage::Setup { sel: 0, .. }));
+    }
+
+    #[test]
+    fn a_read_only_ui_shows_the_manual_steps_instead_of_installing() {
+        let (mut a, _d) = picker_without_claude(true);
+        type_text(&mut a, "Claude Pro/Max");
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            None,
+            "no install in --read-only"
+        );
+        let f = frame(&a);
+        assert!(f.contains("--read-only"), "{f}");
+        assert!(
+            f.contains("curl -fsSL https://claude.ai/install.sh | bash"),
+            "{f}"
+        );
+        a.on_key(key(KeyCode::Esc));
+        assert!(matches!(view(&a).stage, Stage::Setup { .. }));
+        // The API still works: saving a login isn't a session action.
+        a.on_key(key(KeyCode::Down));
+        a.on_key(key(KeyCode::Enter));
+        assert!(matches!(view(&a).stage, Stage::Ask { .. }));
+    }
+
+    #[test]
+    fn with_claude_code_found_there_is_no_question() {
+        let (mut a, _d) = picker();
+        type_text(&mut a, "Claude Pro/Max");
+        a.on_key(key(KeyCode::Enter));
+        assert!(matches!(view(&a).stage, Stage::Methods { .. }));
+        // Claude Code's own login is the first entry, so Enter picks it.
+        assert!(matches!(
+            a.on_key(key(KeyCode::Enter)),
+            Some(Action::Login(Outcome::ClaudeLogin { .. }))
+        ));
+    }
+
+    #[test]
+    fn the_provider_picker_focus_asks_the_question_too() {
+        let (mut a, _d) = picker_without_claude(false);
+        assert!(view_mut(&mut a).focus("claude-agent"));
+        assert!(matches!(view(&a).stage, Stage::Setup { .. }));
+        // Other providers are unaffected.
+        assert!(view_mut(&mut a).focus("groq"));
+        assert!(matches!(view(&a).stage, Stage::Methods { .. }));
+    }
+
+    #[test]
+    fn a_saved_claude_login_can_still_be_signed_out_of_from_the_question() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("auth.json");
+        telchar_core::providers::claude_agent::save_token_in(
+            &file,
+            "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-xyzAA",
+            1,
+        )
+        .unwrap();
+        let (choices, help) = load(&telchar_core::config::Config::default(), &file, &env(&[]));
+        let mut a = App::new();
+        a.set_modal(Some(Modal::Login(Box::new(
+            LoginView::new(choices, help).with_claude(true, false),
+        ))));
+        type_text(&mut a, "Claude Pro/Max");
+        a.on_key(key(KeyCode::Enter));
+        assert!(frame(&a).contains("Sign out"));
+        a.on_key(key(KeyCode::Down));
+        a.on_key(key(KeyCode::Down));
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter)),
+            Some(Action::Login(Outcome::Logout("claude-agent".into())))
+        );
     }
 }

@@ -2204,7 +2204,7 @@ impl Registry {
         if st.process.is_none() {
             let Some(launch) = self.launch_base(&request.connection) else {
                 self.report(State::Missing, &request.connection);
-                return Err("Install Claude Code and run `claude auth login` first".into());
+                return Err(super::MISSING.into());
             };
             let resume = st.record.as_ref().map(|r| r.claude_session_id.clone());
             let live = match resume.is_none().then(|| self.claim(request)).flatten() {

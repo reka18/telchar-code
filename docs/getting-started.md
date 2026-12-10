@@ -185,10 +185,12 @@ telchar auth login poe --oauth --client-id <your Poe OAuth client>
 **Your Claude Code login.** With [Claude Code](https://code.claude.com/docs/en/setup)
 installed and signed in (`claude auth login`), the `claude-agent` provider
 runs it as the model, with Telchar's tools, permissions and history.
-Telchar never sees or stores its credentials:
+Telchar never sees or stores its credentials. Without Claude Code,
+`telchar auth login claude-agent` offers to install it, or the API
+([Claude without Claude Code](#claude-without-claude-code)):
 
 ```sh
-telchar auth login claude-agent      # checks claude and saves its model list
+telchar auth login claude-agent      # signs Claude Code in (installs it first, if you say yes) and saves its models
 telchar -m claude-agent/sonnet
 ```
 
@@ -268,12 +270,16 @@ for the one you choose:
   data folder's `auth.json` (readable only by you). For providers with a
   well-known key page (Anthropic, OpenAI, Google, OpenRouter, Groq,
   Mistral, DeepSeek, Fireworks, Poe) the dialog offers to open it.
-- **Claude Pro/Max, through your Claude Code login**: listed under
-  Anthropic and as *Claude Pro/Max (Claude Code)*. It checks that
-  [Claude Code](https://code.claude.com/docs/en/setup) is installed and
-  signed in, and saves the models it lists; Telchar stores no key for
-  it and never signs in as Claude Code. When Claude Code is missing or
-  signed out it says what to run (install it, then `claude auth login`).
+- **Claude Pro/Max, through Claude Code**: listed under Anthropic and as
+  *Claude Pro/Max (Claude Code)*. Claude Code's own login comes first
+  (browser; it keeps Remote Control and the claude.ai connectors): when
+  Claude Code isn't logged in, Telchar runs `claude auth login` on the
+  terminal (over SSH it shows a URL, and you paste back the code), then
+  checks it and saves the models it lists. A Claude Code token comes
+  second, recommended for headless agents and SSH-only use. Telchar
+  stores no key for Claude Code's own login and never signs in as
+  Claude Code. See [Claude without Claude Code](#claude-without-claude-code)
+  for a machine that doesn't have it.
 - An AWS profile (`amazon-bedrock`), a Google Cloud project
   (`google-vertex`) or the Azure CLI (`azure`).
 
@@ -284,6 +290,51 @@ client id. A provider with a saved login also offers **Sign out**. Keys and
 pasted URLs never reach the prompt, the model or the transcript, and are
 never drawn. Without a terminal, `telchar auth login` prints the list and
 the command for each provider instead (see [`telchar auth`](cli.md#telchar-auth)).
+
+### Claude without Claude Code
+
+Picking Claude (the *Anthropic* row, *Claude Pro/Max (Claude Code)*,
+`claude-agent` in `/provider`, a `claude-agent/…` model in `/model`, or
+`telchar auth login anthropic` or `claude-agent` at a terminal) on a
+machine with no `claude` asks first ([D114](decisions/d114.md)):
+
+```
+How do you want to use Claude?
+
+> Use your Claude subscription   Pro, Max, Team or Enterprise, through Claude Code (installs it)
+  Use the API                    An Anthropic API key, billed per token
+```
+
+*Use the API* goes to Anthropic's key entry. *Use your Claude
+subscription* installs Claude Code on the terminal (the UI steps aside
+and comes back), only after a confirmation whose default is no. It shows
+the version, the download URL on `downloads.claude.ai`, Anthropic's key
+fingerprint (`31DD DE24 DDFA B679 F42D  7BD2 BAA9 29FF 1A7E CACE`), where
+it goes (`~/.local/bin/claude`, into `~/.local/share/claude/versions/`),
+that Claude Code updates itself, and how to remove it. On yes, Telchar
+does what `https://claude.ai/install.sh` does, doing the checks itself:
+
+1. it downloads the release's `manifest.json` and checks its OpenPGP
+   signature against Anthropic's key, compiled into Telchar;
+2. it downloads this platform's binary into a new owner-only folder and
+   checks its SHA256 against the manifest (on macOS also its code
+   signature, by Anthropic PBC);
+3. it checks the version the binary reports, then runs its own
+   `claude install latest`, as you;
+4. it removes the download folder, whatever happened.
+
+Nothing is piped into a shell. Ctrl-C stops the install, not Telchar.
+Then comes the login: Claude Code's own (`claude auth login`, the
+default) or a Claude Code token, and the models. A failure says which
+step failed and offers to try again, the API, or the manual steps.
+
+It never installs as root or with `sudo`, from piped input, in a
+`--read-only` process (which shows the manual steps instead), in a
+headless run (`telchar run`, `--headless`), or because a model, a tool,
+the bus or a phone asked: a turn on `claude-agent` without `claude` fails,
+and the UI's notice points to `/login`. A `claude` that isn't on `PATH`
+is still found at `~/.local/bin/claude`, and `/login` and `telchar auth
+list` say which copy is used.
 
 The list ends with **For another home or a file…**: a login saved in
 another Telchar home (`--home DIR`), or a key or Claude Code token

@@ -190,6 +190,15 @@ struct Runner {
     /// Run `claude setup-token` before the next frame, for this sign-in
     /// choice (see `create_token`).
     setup_token: Option<usize>,
+    /// Install Claude Code on the terminal before the next frame, for
+    /// this sign-in choice (D114, see `setup_claude`).
+    claude_setup: Option<usize>,
+    /// Claude Code's own login before the next frame, for this choice
+    /// (see `claude_login`).
+    claude_login: Option<usize>,
+    /// Claude Code was just installed: its check's end opens the model
+    /// picker on its models.
+    after_claude_setup: bool,
     /// Hand the terminal to `telchar` with these arguments before the
     /// next frame (the sign-in picker's ways to sign in elsewhere).
     handoff: Option<Vec<String>>,
@@ -1312,6 +1321,16 @@ impl Runner {
         }
     }
 
+    /// The model picker on Claude Code's models (after its install).
+    fn open_claude_models(&mut self) {
+        let pid = telchar_core::providers::claude_agent::ID;
+        let items = provider_pick::model_items(&self.loaded.config, &self.app.header.model, pid);
+        let title = format!("Models · {}", self.provider_name(pid));
+        self.app
+            .open(Modal::Picker(Picker::new(Pick::Model, &title, items)));
+        refresh_claude_models(&self.loaded.config, self.tx.clone());
+    }
+
     /// A provider's display name.
     fn provider_name(&self, pid: &str) -> String {
         self.loaded
@@ -1679,6 +1698,17 @@ impl Runner {
             Pick::ArtifactOverwrite => self.artifact_overwrite_picked(&id),
             // A provider without listed models: let the user type the model.
             Pick::Model if id.ends_with('/') => self.app.input.set(format!("/model {id}")),
+            // A Claude Code model with no Claude Code here: the API or a
+            // subscription first (D114).
+            Pick::Model
+                if provider_pick::provider_of(&id) == telchar_core::providers::claude_agent::ID
+                    && crate::claude_setup::find().is_none() =>
+            {
+                self.open_login();
+                if let Some(Modal::Login(v)) = self.app.modal_mut() {
+                    v.focus(telchar_core::providers::claude_agent::ID);
+                }
+            }
             Pick::Model if self.idle_or_say() => {
                 // A model without a variant gets the one chosen for it last.
                 let remembered = (!id.contains('#'))
@@ -1972,10 +2002,11 @@ impl Runner {
             &telchar_core::paths::auth_file(),
             &telchar_core::providers::process_env(),
         );
-        self.app
-            .open(Modal::Login(Box::new(login_view::LoginView::new(
-                choices, help,
-            ))));
+        let v = login_view::LoginView::new(choices, help).with_claude(
+            crate::claude_setup::find().is_none(),
+            telchar_core::permission::read_only(),
+        );
+        self.app.open(Modal::Login(Box::new(v)));
     }
 
     /// The sign-in picker's states again, after a sign-in or out.
@@ -1987,6 +2018,7 @@ impl Runner {
                 &telchar_core::providers::process_env(),
             );
             v.refresh(choices, help);
+            v.claude_missing = crate::claude_setup::find().is_none();
         }
     }
 
@@ -2049,6 +2081,8 @@ impl Runner {
         match out {
             Outcome::Login(req) => self.start_login(req),
             Outcome::SetupToken { choice } => self.setup_token = Some(choice),
+            Outcome::InstallClaude { choice } => self.claude_setup = Some(choice),
+            Outcome::ClaudeLogin { choice } => self.claude_login = Some(choice),
             Outcome::Handoff(args) => self.handoff = Some(args),
             Outcome::Logout(id) => {
                 let r = crate::cli::logout(&telchar_core::paths::auth_file(), &id)
@@ -2176,6 +2210,137 @@ impl Runner {
                 );
                 self.ask_token(choice);
             }
+        }
+    }
+
+    /// Leave the UI for the terminal (as `create_token` does), run `f`
+    /// there, then take the terminal back.
+    async fn on_terminal<T: Send + 'static>(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        cursor: settings::Cursor,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        pause_input(true);
+        let r = tokio::task::spawn_blocking(move || {
+            term::write(&term::MODES.leave());
+            ratatui::restore();
+            f()
+        })
+        .await
+        .ok();
+        let _ = ratatui::crossterm::terminal::enable_raw_mode();
+        let _ = execute!(
+            std::io::stdout(),
+            ratatui::crossterm::terminal::EnterAlternateScreen
+        );
+        term::write(&term::MODES.enter());
+        if let Some(c) = cursor_style(cursor) {
+            let _ = execute!(std::io::stdout(), c);
+        }
+        let _ = terminal.clear();
+        pause_input(false);
+        r
+    }
+
+    /// The subscription with no Claude Code (D114): the confirmed install
+    /// and its login on the terminal, then back in the sign-in picker for
+    /// the check (or the token, or the API key).
+    async fn setup_claude(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        cursor: settings::Cursor,
+        choice: usize,
+    ) {
+        use crate::claude_setup::{self, Outcome};
+        let rt = tokio::runtime::Handle::current();
+        let outcome = self
+            .on_terminal(terminal, cursor, move || {
+                let Some(mut tty) = claude_setup::Tty::open() else {
+                    return Outcome::Stopped;
+                };
+                eprintln!();
+                let o = rt.block_on(claude_setup::subscription(
+                    &mut tty,
+                    &claude_setup::Setup::here(),
+                ));
+                use claude_setup::Term;
+                let _ = tty.ask("\nPress Enter to go back to Telchar. ");
+                o
+            })
+            .await
+            .unwrap_or(Outcome::Stopped);
+        self.refresh_login();
+        match outcome {
+            Outcome::SignedIn(_) => {
+                self.after_claude_setup = true;
+                self.check_claude(choice);
+            }
+            Outcome::Token(t) => {
+                let file = telchar_core::paths::auth_file();
+                match crate::claude_token::save(&file, &t.0) {
+                    Ok(done) => {
+                        crate::claude_token::restart_claude_code().await;
+                        self.app.notice(done);
+                        self.after_claude_setup = true;
+                        self.check_claude(choice);
+                    }
+                    Err(e) => {
+                        self.app.error(format!("{e:#}"));
+                        self.ask_token(choice);
+                    }
+                }
+            }
+            Outcome::PasteToken => self.ask_token(choice),
+            Outcome::NotSignedIn(f) => self.app.notice(format!(
+                "Claude Code is installed ({}) but not signed in: /login, then Claude Pro/Max.",
+                f.path.display()
+            )),
+            Outcome::UseApi => {
+                if let Some(Modal::Login(v)) = self.app.modal_mut() {
+                    v.ask_api_key();
+                }
+            }
+            Outcome::Stopped => self.app.notice("Claude wasn't set up."),
+        }
+    }
+
+    /// Claude Code's own login entry: `claude auth login` on the terminal
+    /// when it isn't logged in (and no token is saved), then the check.
+    async fn claude_login(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        cursor: settings::Cursor,
+        choice: usize,
+    ) {
+        let token =
+            telchar_core::providers::claude_agent::token_in(&telchar_core::paths::auth_file())
+                .is_some();
+        if let Some(found) = crate::claude_setup::find().filter(|_| !token) {
+            let path = found.path.clone();
+            let logged_in =
+                tokio::task::spawn_blocking(move || crate::claude_setup::logged_in(&path))
+                    .await
+                    .unwrap_or(false);
+            if !logged_in {
+                let path = found.path.clone();
+                self.on_terminal(terminal, cursor, move || {
+                    crate::claude_setup::auth_login_on_terminal(&path)
+                })
+                .await;
+            }
+        }
+        self.check_claude(choice);
+    }
+
+    /// Run Claude Code's check for sign-in `choice`, shown in the picker.
+    fn check_claude(&mut self, choice: usize) {
+        let req = match self.app.modal_mut() {
+            Some(Modal::Login(v)) => v.check_claude(choice),
+            _ => None,
+        };
+        if let Some(req) = req {
+            self.start_login(req);
         }
     }
 
@@ -2630,12 +2795,19 @@ impl Runner {
                         }
                         // Signing in selects the provider, unless a model
                         // was chosen.
+                        let claude = ok
+                            && provider.as_deref()
+                                == Some(telchar_core::providers::claude_agent::ID);
                         let adopted = provider.filter(|_| ok).and_then(|p| self.adopt_login(&p));
                         if let (Some(line), Some(Modal::Login(v))) = (adopted, self.app.modal_mut())
                         {
                             v.add_note(&line);
                         }
                         self.refresh_login();
+                        // Just installed: pick among Claude Code's models.
+                        if std::mem::take(&mut self.after_claude_setup) && claude {
+                            self.open_claude_models();
+                        }
                     }
                 }
             }
@@ -2713,7 +2885,17 @@ impl Runner {
                 }
                 match (result, self.shell_command.take()) {
                     (Err(e), Some(command)) => self.app.shell_failed(&command, &e),
-                    (Err(e), None) => self.app.error(e),
+                    (Err(e), None) => {
+                        // No Claude Code: the error, and where to set it up
+                        // (D114).
+                        let missing = e.contains(telchar_ai::claude_agent::MISSING);
+                        self.app.error(e);
+                        if missing {
+                            self.app.notice(
+                                "Set up Claude: /login (your subscription through Claude Code, or an API key)",
+                            );
+                        }
+                    }
                     _ => {}
                 }
                 self.install(*session, false);
@@ -3310,6 +3492,9 @@ async fn run_in(
         suspend: false,
         edit: false,
         setup_token: None,
+        claude_setup: None,
+        claude_login: None,
+        after_claude_setup: false,
         handoff: None,
         pending_base: Default::default(),
         connecting: 0,
@@ -3566,6 +3751,12 @@ async fn run_in(
             }
             if let Some(choice) = r.setup_token.take() {
                 r.create_token(&mut terminal, tui.cursor, choice).await;
+            }
+            if let Some(choice) = r.claude_setup.take() {
+                r.setup_claude(&mut terminal, tui.cursor, choice).await;
+            }
+            if let Some(choice) = r.claude_login.take() {
+                r.claude_login(&mut terminal, tui.cursor, choice).await;
             }
             if let Some(args) = r.handoff.take() {
                 r.hand_off(&mut terminal, tui.cursor, args).await;

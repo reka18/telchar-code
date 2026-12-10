@@ -1,0 +1,785 @@
+//! Choosing Claude without Claude Code (D114): the API or a subscription,
+//! and for a subscription Claude Code installed with consent, then its
+//! login.
+//!
+//! The install does the native installer's steps (`install.sh`), with
+//! Telchar doing the checks: the release manifest's OpenPGP signature
+//! against Anthropic's key pinned here ([`pgp`]), the binary's SHA256
+//! against the manifest, its macOS code signature, and the version it
+//! reports. Only then is the binary's own `claude install latest` run,
+//! as the user. Nothing is piped into a shell and `install.sh` is never
+//! run.
+//!
+//! Only the user's own pick starts it, at a terminal: the answer is read
+//! from the terminal and the default is no. Never as root, never with
+//! `sudo`, never in a `--read-only` process. Nothing from it is logged
+//! or put in the transcript: its output goes to the terminal only.
+
+mod pgp;
+pub mod release;
+
+use anyhow::{anyhow, Result};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use telchar_ai::claude_agent::Found;
+
+/// Anthropic's Claude Code release key, from
+/// `https://downloads.claude.ai/keys/claude-code.asc` (fetched 2026-12-09).
+const PINNED_KEY: &str = include_str!("claude-code.asc");
+/// Its fingerprint, as Claude Code's setup page gives it.
+pub const FINGERPRINT: &str = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE";
+/// The Apple team that signs Claude Code's macOS binaries ("Developer ID
+/// Application: Anthropic PBC (Q6L2SF6YDW)", read from a release with
+/// `codesign -dvv` on 2026-12-09).
+const APPLE_TEAM: &str = "Q6L2SF6YDW";
+
+pub const SETUP_URL: &str = telchar_ai::claude_agent::catalog::SETUP_URL;
+
+/// The question asked when Claude is picked and no `claude` is found.
+pub const CHOICE_TITLE: &str = "How do you want to use Claude?";
+/// Its rows: label and what it means.
+pub const SUBSCRIPTION: (&str, &str) = (
+    "Use your Claude subscription",
+    "Pro, Max, Team or Enterprise, through Claude Code (installs it)",
+);
+pub const API: (&str, &str) = ("Use the API", "An Anthropic API key, billed per token");
+
+/// What is said when a run without a terminal can't ask (`--headless`,
+/// `telchar run`, `telchar auth login` piped).
+pub const NO_TERMINAL: &str = "Claude Code isn't installed. At a terminal, run `telchar auth login claude-agent` to install it and sign in, or use `anthropic/…` with an API key.";
+
+/// Refused as root.
+pub const ROOT: &str = "Run Telchar as yourself to install Claude Code: it installs into your home folder, never as root.";
+
+/// The manual steps: Anthropic's own install line, Homebrew's on macOS
+/// with `brew`, and the setup page.
+pub fn manual_steps(brew: bool) -> String {
+    let mut s = String::from(
+        "To install Claude Code yourself, run in a terminal:\n  curl -fsSL https://claude.ai/install.sh | bash\n",
+    );
+    if brew {
+        s.push_str("or, with Homebrew:\n  brew install --cask claude-code\n");
+    }
+    s.push_str(&format!(
+        "then sign in with `claude auth login`. Other ways (apt, dnf, apk, npm): {SETUP_URL}"
+    ));
+    s
+}
+
+/// The manual steps for this machine.
+pub fn manual_steps_here() -> String {
+    manual_steps(cfg!(target_os = "macos") && telchar_core::format::which("brew").is_some())
+}
+
+/// What a read-only process says instead of installing (D97).
+pub fn read_only_steps() -> String {
+    format!(
+        "This Telchar was started with --read-only, so it doesn't install anything.\n{}",
+        manual_steps_here()
+    )
+}
+
+/// The `claude` Telchar uses here.
+pub fn find() -> Option<Found> {
+    telchar_ai::claude_agent::locate(&telchar_ai::claude_agent::process_env())
+}
+
+/// Test builds only: what a test swaps in (a fake release server, its
+/// key, a fake `codesign`, running as root). A release build reads none of
+/// these.
+#[derive(Debug, Default, Clone)]
+struct Hooks {
+    base: Option<String>,
+    key: Option<PathBuf>,
+    codesign: Option<PathBuf>,
+    root: bool,
+}
+
+fn hooks() -> Hooks {
+    if !cfg!(debug_assertions) {
+        return Hooks::default();
+    }
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    Hooks {
+        base: var("TELCHAR_CLAUDE_DOWNLOADS_URL"),
+        key: var("TELCHAR_CLAUDE_TEST_KEY").map(PathBuf::from),
+        codesign: var("TELCHAR_CLAUDE_TEST_CODESIGN").map(PathBuf::from),
+        root: var("TELCHAR_CLAUDE_TEST_ROOT").is_some(),
+    }
+}
+
+/// The key manifests must be signed with: the pinned one, its fingerprint
+/// checked; a test build may swap in a test key.
+fn trusted_key(h: &Hooks) -> Result<pgp::Key> {
+    if let Some(p) = &h.key {
+        let text = std::fs::read_to_string(p)?;
+        return pgp::Key::from_armored(&text).map_err(|e| anyhow!(e));
+    }
+    pinned_key()
+}
+
+fn pinned_key() -> Result<pgp::Key> {
+    let key = pgp::Key::from_armored(PINNED_KEY).map_err(|e| anyhow!(e))?;
+    if key.fingerprint() != FINGERPRINT {
+        return Err(anyhow!(
+            "the Claude Code release key compiled into Telchar has the wrong fingerprint"
+        ));
+    }
+    Ok(key)
+}
+
+/// The key's fingerprint as shown.
+pub fn fingerprint_shown() -> String {
+    pgp::grouped(FINGERPRINT)
+}
+
+/// Talking to the person at the terminal.
+pub trait Term: Send {
+    fn say(&mut self, text: &str);
+    /// A line typed after `prompt`; `None` when input ended or Ctrl-C was
+    /// pressed.
+    fn ask(&mut self, prompt: &str) -> Option<String>;
+}
+
+/// Whether `a` is a yes.
+pub fn is_yes(a: &str) -> bool {
+    crate::cli::is_yes(a)
+}
+
+/// The numbered rows `rows` with `prompt`: the index picked, `default`
+/// for an empty answer, `None` to stop.
+fn pick(
+    term: &mut dyn Term,
+    rows: &[(&str, &str)],
+    prompt: &str,
+    default: Option<usize>,
+) -> Option<usize> {
+    let w = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0);
+    for (i, (label, detail)) in rows.iter().enumerate() {
+        term.say(&format!("  {}. {label:<w$}   {detail}", i + 1));
+    }
+    loop {
+        let a = term.ask(prompt)?;
+        let a = a.trim();
+        if a.is_empty() {
+            return default;
+        }
+        match a.parse::<usize>() {
+            Ok(n) if (1..=rows.len()).contains(&n) => return Some(n - 1),
+            _ => term.say(&format!("Type a number from 1 to {}.", rows.len())),
+        }
+    }
+}
+
+/// The choice: `true` for the subscription, `false` for the API, `None`
+/// to stop. Enter takes the subscription, which still asks before
+/// installing.
+pub fn choose(term: &mut dyn Term) -> Option<bool> {
+    term.say(CHOICE_TITLE);
+    term.say("");
+    pick(
+        term,
+        &[SUBSCRIPTION, API],
+        "Which (number, Enter for 1): ",
+        Some(0),
+    )
+    .map(|i| i == 0)
+}
+
+/// How the subscription path ended.
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    /// Claude Code is installed and signed in with its own login.
+    SignedIn(Found),
+    /// A Claude Code token to save (from `claude setup-token`, or pasted).
+    Token(crate::cli::Secret),
+    /// Installed (or found), not signed in.
+    NotSignedIn(Found),
+    /// `claude setup-token` printed no token Telchar could read: ask for
+    /// it to be pasted.
+    PasteToken,
+    /// The person chose the API instead.
+    UseApi,
+    /// Stopped, refused or declined: nothing more to do.
+    Stopped,
+}
+
+/// Set by Ctrl-C while the install runs.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// Ctrl-C stops the install, not Telchar: while this lives, an interrupt
+/// only sets [`STOP`] (and breaks a prompt's read).
+struct Interrupts {
+    #[cfg(unix)]
+    before: libc::sigaction,
+}
+
+impl Interrupts {
+    fn catch() -> Interrupts {
+        STOP.store(false, Ordering::SeqCst);
+        #[cfg(unix)]
+        // SAFETY: installing a handler that only stores to an atomic; no
+        // SA_RESTART, so a blocked read returns EINTR.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_interrupt as *const () as usize;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+            let mut before: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGINT, &sa, &mut before);
+            Interrupts { before }
+        }
+        #[cfg(not(unix))]
+        Interrupts {}
+    }
+}
+
+impl Drop for Interrupts {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        // SAFETY: restoring the disposition saved in `catch`.
+        unsafe {
+            libc::sigaction(libc::SIGINT, &self.before, std::ptr::null_mut());
+        }
+    }
+}
+
+fn stopped() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
+/// The terminal: messages on stderr, answers read from standard input,
+/// which must be a terminal (piped input can't answer).
+pub struct Tty {
+    _interrupts: Interrupts,
+}
+
+impl Tty {
+    /// `None` when standard input isn't a terminal.
+    pub fn open() -> Option<Tty> {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal().then(|| Tty {
+            _interrupts: Interrupts::catch(),
+        })
+    }
+}
+
+impl Term for Tty {
+    fn say(&mut self, text: &str) {
+        eprintln!("{text}");
+    }
+
+    fn ask(&mut self, prompt: &str) -> Option<String> {
+        use std::io::Write;
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let mut line = Vec::new();
+        loop {
+            if stopped() {
+                eprintln!();
+                return None;
+            }
+            let mut b = [0u8; 1];
+            // SAFETY: reading one byte from standard input into `b`.
+            let n = unsafe { libc::read(0, b.as_mut_ptr().cast(), 1) };
+            match n {
+                1 if b[0] == b'\n' => break,
+                1 => line.push(b[0]),
+                0 => return None,
+                _ => {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        && !stopped()
+                    {
+                        continue;
+                    }
+                    eprintln!();
+                    return None;
+                }
+            }
+            if line.len() > 4096 {
+                return None;
+            }
+        }
+        Some(
+            String::from_utf8_lossy(&line)
+                .trim_end_matches('\r')
+                .to_string(),
+        )
+    }
+}
+
+/// Where things are, and what may be swapped in a test.
+#[derive(Debug, Clone)]
+pub struct Setup {
+    pub base: String,
+    pub home: PathBuf,
+    pub lock: PathBuf,
+    pub system: release::System,
+    pub root: bool,
+    pub read_only: bool,
+    /// The environment `claude` is looked for with (`PATH`, `HOME`,
+    /// `$TELCHAR_CLAUDE_PATH`).
+    pub env: std::collections::BTreeMap<String, String>,
+    hooks: Hooks,
+}
+
+impl Setup {
+    /// This machine's.
+    pub fn here() -> Setup {
+        let h = hooks();
+        Setup {
+            base: h
+                .base
+                .clone()
+                .unwrap_or_else(|| release::DOWNLOADS.to_string()),
+            home: std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_default(),
+            lock: telchar_core::paths::state_dir().join("claude-install.lock"),
+            system: release::this_system(),
+            // SAFETY: geteuid has no preconditions.
+            root: h.root || unsafe { libc::geteuid() } == 0,
+            read_only: telchar_core::permission::read_only(),
+            env: telchar_ai::claude_agent::process_env(),
+            hooks: h,
+        }
+    }
+
+    /// The `claude` this setup finds.
+    pub fn find(&self) -> Option<Found> {
+        telchar_ai::claude_agent::locate(&self.env)
+    }
+}
+
+/// The subscription path at the terminal: install Claude Code when it's
+/// missing (after the confirmation), then sign it in.
+pub async fn subscription(term: &mut dyn Term, setup: &Setup) -> Outcome {
+    let found = match setup.find() {
+        Some(f) => f,
+        None => match install_with_retry(term, setup).await {
+            Some(Ok(f)) => f,
+            Some(Err(o)) => return o,
+            None => return Outcome::Stopped,
+        },
+    };
+    login(term, &found)
+}
+
+/// Install, offering after a failure to try again, the API, or the manual
+/// steps.
+async fn install_with_retry(term: &mut dyn Term, setup: &Setup) -> Option<Result<Found, Outcome>> {
+    if setup.read_only {
+        term.say(&read_only_steps());
+        return None;
+    }
+    loop {
+        match install(term, setup).await {
+            Ok(f) => return Some(Ok(f)),
+            Err(Failure::Declined) => {
+                term.say("Nothing was installed.");
+                return None;
+            }
+            Err(Failure::Refused(why)) => {
+                term.say(&why);
+                let a = term.ask("Use an Anthropic API key instead? [y/N] ")?;
+                return is_yes(&a).then_some(Err(Outcome::UseApi));
+            }
+            Err(Failure::Failed(why)) => {
+                term.say(&format!("\nClaude Code wasn't installed: {why}"));
+                let rows = [
+                    ("Try again", ""),
+                    ("Use the API instead", "an Anthropic API key"),
+                    ("Show the manual steps", ""),
+                ];
+                match pick(term, &rows, "Which (number, Enter to stop): ", None)? {
+                    0 => continue,
+                    1 => return Some(Err(Outcome::UseApi)),
+                    _ => {
+                        term.say(&manual_steps_here());
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Why an install didn't happen.
+#[derive(Debug, PartialEq)]
+pub enum Failure {
+    /// The person said no (or stopped at the question).
+    Declined,
+    /// It can't happen here (root, an unsupported system): no retry.
+    Refused(String),
+    /// A step failed: which and why.
+    Failed(String),
+}
+
+/// Removes the download folder however the install ends.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An exclusive lock on `path`, waiting while another Telchar holds it.
+struct Lock(#[allow(dead_code)] std::fs::File);
+
+async fn lock(path: &Path, term: &mut dyn Term) -> Result<Lock, Failure> {
+    if let Some(dir) = path.parent() {
+        let _ = telchar_core::paths::private_dir(dir);
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| Failure::Failed(format!("couldn't create {}: {e}", path.display())))?;
+    let mut said = false;
+    loop {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: flock on a file descriptor this function owns.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Lock(f));
+            }
+        }
+        #[cfg(not(unix))]
+        return Ok(Lock(f));
+        #[allow(unreachable_code)]
+        {
+            if !said {
+                term.say("Another Telchar is installing Claude Code; waiting for it…");
+                said = true;
+            }
+            if stopped() {
+                return Err(Failure::Declined);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// Free bytes on the file system holding `path`.
+fn free_space(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: statvfs on a NUL-terminated path into a zeroed struct.
+        unsafe {
+            let mut s: libc::statvfs = std::mem::zeroed();
+            (libc::statvfs(c.as_ptr(), &mut s) == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn megabytes(n: u64) -> String {
+    format!("{} MB", n.div_ceil(1024 * 1024))
+}
+
+/// Whether a shell Claude Code can use is installed (it needs bash or
+/// zsh).
+fn has_shell() -> bool {
+    ["bash", "zsh"]
+        .iter()
+        .any(|s| telchar_core::format::which(s).is_some())
+}
+
+/// The confirmation's text.
+pub fn confirmation(build: &release::Build, url: &str) -> String {
+    format!(
+        "\
+Install Claude Code
+
+Telchar will download Claude Code {v} for {p} from
+  {url}
+check it against Anthropic's signed release manifest
+  (key {fp})
+and run its own installer, `claude install latest`, as you, not as root.
+This is what https://claude.ai/install.sh does.
+
+  Installs to   ~/.local/bin/claude -> ~/.local/share/claude/versions/{v}
+  Updates       Claude Code updates itself (claude update)
+  Remove it     rm -f ~/.local/bin/claude && rm -rf ~/.local/share/claude
+  Needs         {size} of disk and 512 MB of free memory
+",
+        v = build.version,
+        p = build.platform,
+        fp = fingerprint_shown(),
+        size = megabytes(build.size),
+    )
+}
+
+/// One install: work out the release, verify its manifest, ask, then
+/// download, check and run `claude install latest`.
+pub async fn install(term: &mut dyn Term, setup: &Setup) -> Result<Found, Failure> {
+    if setup.read_only {
+        return Err(Failure::Refused(read_only_steps()));
+    }
+    if setup.root {
+        return Err(Failure::Refused(ROOT.into()));
+    }
+    let platform = release::platform(setup.system).map_err(Failure::Refused)?;
+    if platform.ends_with("-musl") && !has_shell() {
+        return Err(Failure::Refused(
+            "Claude Code needs bash: `apk add bash`, then try again.".into(),
+        ));
+    }
+    let _lock = lock(&setup.lock, term).await?;
+    // Another Telchar may have installed it meanwhile.
+    if let Some(f) = setup.find() {
+        return Ok(f);
+    }
+    let failed = |step: &str, e: anyhow::Error| Failure::Failed(format!("{step}: {e:#}"));
+    term.say("Looking up the newest Claude Code release…");
+    let client = release::client(&setup.base).map_err(|e| failed("downloading", e))?;
+    let version = release::latest(&client, &setup.base)
+        .await
+        .map_err(|e| failed("finding the newest release", e))?;
+    let (manifest, signature) = release::manifest(&client, &setup.base, &version)
+        .await
+        .map_err(|e| failed("downloading the release manifest", e))?;
+    let key = trusted_key(&setup.hooks).map_err(|e| failed("reading Anthropic's key", e))?;
+    if let Err(why) = key.verify(&manifest, &signature) {
+        return Err(Failure::Failed(format!(
+            "the release manifest isn't signed by the key Telchar knows ({why}). Nothing was downloaded.\n{}",
+            manual_steps_here()
+        )));
+    }
+    let build = release::build(&manifest, &version, &platform)
+        .map_err(|e| failed("reading the signed manifest", e))?;
+    let url = release::binary_url(&setup.base, &build.version, &build.platform);
+    term.say("");
+    term.say(&confirmation(&build, &url));
+    match term.ask("Install it? [y/N] ") {
+        Some(a) if is_yes(&a) => {}
+        _ => return Err(Failure::Declined),
+    }
+    let dir = telchar_core::paths::new_private_temp_dir("telchar-claude-")
+        .map_err(|e| failed("making a private folder for the download", e.into()))?;
+    let _scratch = Scratch(dir.clone());
+    if let Some(free) = free_space(&dir) {
+        if free < build.size.saturating_mul(2) {
+            return Err(Failure::Failed(format!(
+                "not enough disk space: {} free in {}, about {} needed",
+                megabytes(free),
+                dir.display(),
+                megabytes(build.size.saturating_mul(2))
+            )));
+        }
+    }
+    let binary = dir.join("claude");
+    term.say(&format!(
+        "Downloading Claude Code {} ({})…",
+        build.version,
+        megabytes(build.size)
+    ));
+    release::download(
+        &client,
+        &url,
+        &binary,
+        build.size,
+        &build.checksum,
+        &stopped,
+    )
+    .await
+    .map_err(|e| failed("downloading Claude Code", e))?;
+    term.say("Checked its SHA256 against the signed manifest.");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| failed("making it runnable", e.into()))?;
+    }
+    if cfg!(target_os = "macos") {
+        codesign(&binary, setup.hooks.codesign.as_deref())
+            .map_err(|e| failed("checking its code signature", e))?;
+        term.say("Checked its code signature (Anthropic PBC).");
+    }
+    let reported = reported_version(&binary).map_err(|e| failed("running it", e))?;
+    if reported != build.version {
+        return Err(Failure::Failed(format!(
+            "checking its version: it reports {reported:?}, not {}",
+            build.version
+        )));
+    }
+    term.say(&format!(
+        "It reports version {reported}. Running `claude install latest`…\n"
+    ));
+    let mut cmd = std::process::Command::new(&binary);
+    cmd.args(["install", "latest"])
+        .current_dir(&dir)
+        .env("HOME", &setup.home);
+    let status =
+        crate::upgrade::retry_while_busy(|| crate::claude_token::run_interruptible(&mut cmd))
+            .map_err(|e| failed("running claude install", e.into()))?;
+    if !status.success() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if status.signal().is_some() {
+                return Err(Failure::Failed("claude install was stopped".into()));
+            }
+            if status.code() == Some(137) {
+                return Err(Failure::Failed("claude install was killed (exit 137): the system may have run out of memory; Claude Code needs about 512 MB free to install".into()));
+            }
+        }
+        return Err(Failure::Failed(format!(
+            "claude install exited with {status}; its output is above"
+        )));
+    }
+    drop(_scratch);
+    let Some(found) = setup.find() else {
+        return Err(Failure::Failed(format!(
+            "claude install finished, but no claude is at {}",
+            telchar_ai::claude_agent::native_launcher(&setup.home).display()
+        )));
+    };
+    term.say(&format!(
+        "\nClaude Code {} at {}",
+        build.version,
+        found.path.display()
+    ));
+    if found.fallback {
+        term.say(telchar_ai::claude_agent::PATH_NOTE);
+    }
+    Ok(found)
+}
+
+/// `codesign --verify --strict`, requiring Anthropic's Apple team.
+fn codesign(binary: &Path, program: Option<&Path>) -> Result<()> {
+    let program = program.unwrap_or(Path::new("/usr/bin/codesign"));
+    let out = std::process::Command::new(program)
+        .arg("--verify")
+        .arg("--strict")
+        .arg(format!(
+            "-R=anchor apple generic and certificate leaf[subject.OU] = \"{APPLE_TEAM}\""
+        ))
+        .arg(binary)
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!(
+            "it isn't signed by Anthropic PBC ({})",
+            crate::render::safe(why.trim())
+        ));
+    }
+    Ok(())
+}
+
+/// The version `<binary> --version` reports (`2.1.341 (Claude Code)`).
+fn reported_version(binary: &Path) -> Result<String> {
+    let out = crate::upgrade::retry_while_busy(|| {
+        std::process::Command::new(binary)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+    })?;
+    if !out.status.success() {
+        return Err(anyhow!("{} --version failed", binary.display()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(64)
+        .collect())
+}
+
+/// Whether Claude Code says it's logged in (`claude auth status` exits 0).
+pub fn logged_in(claude: &Path) -> bool {
+    std::process::Command::new(claude)
+        .args(["auth", "status"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Run `claude auth login` on this terminal (Claude Code's own browser
+/// flow, with the pasted code over SSH), then check `claude auth status`.
+pub fn auth_login_on_terminal(claude: &Path) -> Result<bool> {
+    eprintln!("\nSigning in with Claude Code's own login (`claude auth login`)…\n");
+    let mut cmd = std::process::Command::new(claude);
+    cmd.args(["auth", "login"]);
+    crate::claude_token::run_interruptible(&mut cmd)?;
+    Ok(logged_in(claude))
+}
+
+/// The login rows after the install: Claude Code's own first.
+pub const LOGIN_ROWS: [(&str, &str); 2] = [
+    (
+        "Use Claude Code's own login",
+        "claude auth login; keeps Remote Control and claude.ai connectors",
+    ),
+    (
+        "Create a Claude Code token",
+        "works over SSH with no keychain; saved by Telchar",
+    ),
+];
+
+/// Sign in a working `claude`: its version checked first.
+pub fn login(term: &mut dyn Term, found: &Found) -> Outcome {
+    let version = reported_version(&found.path).ok();
+    if let Some(why) = telchar_ai::claude_agent::probe::version_error(version.as_deref()) {
+        term.say(&why);
+        return Outcome::Stopped;
+    }
+    if logged_in(&found.path) {
+        term.say("Claude Code is signed in.");
+        return Outcome::SignedIn(found.clone());
+    }
+    term.say("\nSign in to your Claude subscription\n");
+    match pick(term, &LOGIN_ROWS, "Which (number, Enter for 1): ", Some(0)) {
+        None => Outcome::NotSignedIn(found.clone()),
+        Some(0) => match auth_login_on_terminal(&found.path) {
+            Ok(true) => Outcome::SignedIn(found.clone()),
+            Ok(false) => {
+                term.say(&telchar_ai::claude_agent::login_hint(
+                    "Claude Code isn't signed in.",
+                    false,
+                    telchar_ai::claude_agent::keychain_locked,
+                ));
+                Outcome::NotSignedIn(found.clone())
+            }
+            Err(e) => {
+                term.say(&format!("couldn't run claude auth login: {e}"));
+                Outcome::NotSignedIn(found.clone())
+            }
+        },
+        Some(_) => {
+            match crate::claude_token::create_on_terminal() {
+                Ok(Some(t)) => Outcome::Token(crate::cli::Secret(t)),
+                Ok(None) => {
+                    term.say("Telchar couldn't find the token in Claude Code's output; paste it instead.");
+                    Outcome::PasteToken
+                }
+                Err(e) => {
+                    term.say(&format!("{e:#}"));
+                    Outcome::NotSignedIn(found.clone())
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

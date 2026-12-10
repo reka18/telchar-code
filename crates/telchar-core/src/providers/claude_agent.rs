@@ -123,12 +123,24 @@ pub fn route(input: &Input) -> Route {
 /// Whether `claude` can be found.
 pub fn available(env: &super::Env) -> bool {
     let mut vars = BTreeMap::new();
-    for k in [telchar_ai::claude_agent::PATH_VAR, "PATH"] {
+    for k in [telchar_ai::claude_agent::PATH_VAR, "PATH", "HOME"] {
         if let Some(v) = env(k) {
             vars.insert(k.to_string(), v);
         }
     }
     telchar_ai::claude_agent::which(&vars).is_some()
+}
+
+/// The `claude` Telchar uses with `env` (`$TELCHAR_CLAUDE_PATH`, `PATH`,
+/// then `~/.local/bin/claude`), and where it was found (D114).
+pub fn locate(env: &super::Env) -> Option<telchar_ai::claude_agent::Found> {
+    let mut vars = BTreeMap::new();
+    for k in [telchar_ai::claude_agent::PATH_VAR, "PATH", "HOME"] {
+        if let Some(v) = env(k) {
+            vars.insert(k.to_string(), v);
+        }
+    }
+    telchar_ai::claude_agent::locate(&vars)
 }
 
 /// A model's effort variants, as Claude Code listed them.

@@ -47,6 +47,7 @@ nucleo-matcher.workspace = true
 syntect.workspace = true
 sha2.workspace = true
 minisign-verify.workspace = true
+pgp.workspace = true
 flate2.workspace = true
 base64.workspace = true
 libc.workspace = true
@@ -94,3 +95,5 @@ rusqlite.workspace = true
 # Test-only minisign signer (ring Ed25519 over a BLAKE2b-512 prehash).
 ring.workspace = true
 blake2 = "0.10"
+# Test-only OpenPGP keys and signatures for the fake Claude Code releases.
+rand.workspace = true
