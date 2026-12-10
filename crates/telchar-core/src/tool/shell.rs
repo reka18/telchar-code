@@ -2190,12 +2190,17 @@ pub fn authorize_grants(ctx: &Ctx<'_>, command: &str, dir: &Path) -> Result<Gran
     // when they change the outcome: a deny, or an ask where the command as
     // written is allowed. Otherwise "always" just saves their rules too.
     let written_allowed = ctx.gate.allows("shell", &resources);
+    // In auto mode (D113) every spelling is judged: `allows` reads the
+    // rules auto mode drops (the built-in `* *`), so a narrow allow of
+    // the command as written (`find *`) would otherwise hide what it runs
+    // (`-exec sh -c '…'`) from the classifier.
+    let auto = ctx.gate.auto().is_some();
     for (r, s) in &analysis.delegated {
         if resources.contains(r) {
             continue;
         }
         let one = std::slice::from_ref(r);
-        if ctx.check_not_denied("shell", one).is_err() {
+        if auto || ctx.check_not_denied("shell", one).is_err() {
             resources.push(r.clone());
             save.push(s.clone());
         } else if !ctx.gate.allows("shell", one) {

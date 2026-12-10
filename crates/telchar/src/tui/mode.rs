@@ -55,6 +55,12 @@ pub struct Modes {
     /// Plan): it waits for the turn to end, as a phone's agent change
     /// does (D43), and the label shows it as pending.
     pub pending: Option<Mode>,
+    /// Why auto mode isn't available in this tab, when it isn't: what the
+    /// notices say ([`telchar_core::permission_mode::auto_unavailable`]).
+    pub auto_why: Option<String>,
+    /// Telchar's own auto mode is paused after too many blocks (D113):
+    /// the label says so, and the phones get `auto_paused`.
+    pub paused: bool,
 }
 
 /// What installing a session did to the tab's mode
@@ -80,8 +86,18 @@ impl Modes {
     /// What the mode lets a permission ask offer (D113).
     pub fn offer(&self) -> super::ask::Offer {
         super::ask::Offer {
-            auto: self.auto_ok,
+            auto: self.auto_ok && self.mode != Mode::Auto,
             accepting: self.mode == Mode::AcceptEdits,
+        }
+    }
+
+    /// The mode on the remote protocol: `auto_paused` while Telchar's own
+    /// auto mode is paused (D113), else the mode's own name.
+    pub fn wire(&self) -> &'static str {
+        if self.mode == Mode::Auto && self.paused {
+            telchar_core::permission_mode::PAUSED_WIRE
+        } else {
+            self.mode.wire()
         }
     }
 
@@ -89,7 +105,11 @@ impl Modes {
     /// and a mode waiting for the turn to end (`⏸ build mode on → ⏸ plan
     /// mode on after this turn`).
     pub fn label(&self) -> String {
-        let now = self.mode.label(&self.agent);
+        let now = if self.mode == Mode::Auto && self.paused {
+            telchar_core::permission_mode::PAUSED_LABEL.to_string()
+        } else {
+            self.mode.label(&self.agent)
+        };
         match self.pending.filter(|p| *p != self.mode) {
             Some(p) => format!("{now} → {} after this turn", p.label(&self.agent)),
             None => now,
@@ -606,5 +626,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// D113: a paused auto mode says so on the status line and to the
+    /// phones; resumed, it's auto mode again.
+    #[test]
+    fn a_paused_auto_mode_says_so() {
+        let mut m = installed_in("build", Mode::Auto);
+        m.auto_ok = true;
+        assert_eq!(m.wire(), "auto");
+        m.paused = true;
+        assert!(
+            m.label().starts_with("⏸ auto mode paused · asking"),
+            "{}",
+            m.label()
+        );
+        assert_eq!(m.wire(), "auto_paused");
+        // Only in auto mode.
+        m.set(Mode::Build);
+        assert_eq!(m.wire(), Mode::Build.wire());
+        assert!(!m.label().contains("paused"));
     }
 }

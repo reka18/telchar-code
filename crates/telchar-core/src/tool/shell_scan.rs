@@ -4024,6 +4024,82 @@ fn has_option(opts: &[String], short: char, long: &str) -> bool {
     })
 }
 
+/// Every program the scan reads as a wrapper of another command
+/// ([`wrapped_command`], plus `find -exec` and `xargs`), by name: auto
+/// mode's dropped rules (D113) match a wildcard program against them, so
+/// the two lists can't drift apart (a test checks each one is a wrapper).
+pub(crate) const WRAPPER_NAMES: &[&str] = &[
+    "env",
+    "sudo",
+    "sudoedit",
+    "doas",
+    "su",
+    "runuser",
+    "pkexec",
+    "nice",
+    "timeout",
+    "gtimeout",
+    "stdbuf",
+    "ionice",
+    "chrt",
+    "taskset",
+    "setsid",
+    "flock",
+    "lockf",
+    "chroot",
+    "script",
+    "unbuffer",
+    "caffeinate",
+    "arch",
+    "watch",
+    "parallel",
+    "sem",
+    "xargs",
+    "find",
+    "strace",
+    "ltrace",
+    "dtruss",
+    "fakeroot",
+    "setpriv",
+    "unshare",
+    "nsenter",
+    "numactl",
+    "prlimit",
+    "cgexec",
+    "proxychains",
+    "proxychains4",
+    "torsocks",
+    "sandbox-exec",
+    "xvfb-run",
+    "nohup",
+    "time",
+    "command",
+    "builtin",
+    "exec",
+    "busybox",
+    "toybox",
+    "noglob",
+    "nocorrect",
+    "repeat",
+    "catchsegv",
+    "valgrind",
+    "dbus-run-session",
+    "entr",
+    "faketime",
+];
+
+/// What wrapper `words[0]` (a basename) runs, for auto mode's dropped
+/// rules (D113): `Some(Some(i))`, the command starting at word `i`;
+/// `Some(None)`, code in a word or a command the words don't show; `None`
+/// when it is no wrapper ([`wrapped_command`]'s own reading).
+pub(crate) fn wrapper_runs(words: &[String]) -> Option<Option<usize>> {
+    let base = words.first()?;
+    Some(match wrapped_command(base, words)? {
+        Wrapped::At(i) => Some(i),
+        Wrapped::Script(_) | Wrapped::Joined(..) | Wrapped::Unknown | Wrapped::Nothing => None,
+    })
+}
+
 /// Wrappers whose GNU and BSD builds parse options differently (`--iP`).
 const DUAL_GETOPT: &[&str] = &[
     "env", "xargs", "nice", "time", "timeout", "stdbuf", "nohup", "chroot",
@@ -8599,5 +8675,20 @@ mod tests {
             paths,
             [Some(home().display().to_string()), Some("~".into())]
         );
+    }
+
+    /// Auto mode's wrapper list (D113) is the scan's own: each name is
+    /// read as a wrapper of the command after it.
+    #[test]
+    fn every_wrapper_name_is_one_the_scan_reads() {
+        for name in WRAPPER_NAMES {
+            if *name == "find" {
+                continue; // `find -exec`, read where commands are.
+            }
+            let words: Vec<String> = [*name, "rm", "x"].iter().map(|w| w.to_string()).collect();
+            assert!(wrapper_runs(&words).is_some(), "{name}");
+        }
+        let words: Vec<String> = ["ls", "x"].iter().map(|w| w.to_string()).collect();
+        assert!(wrapper_runs(&words).is_none());
     }
 }

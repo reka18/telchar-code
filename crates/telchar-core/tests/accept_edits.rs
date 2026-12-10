@@ -25,7 +25,7 @@ async fn accept_edits_lifts_the_blanket_edit_ask_for_the_session() {
     for on in [true, false] {
         let mut t = world().await;
         if on {
-            t.s.set_permission_mode(Some(Mode::AcceptEdits));
+            t.s.set_permission_mode(Some(Mode::AcceptEdits)).unwrap();
         }
         t.push([
             call(
@@ -45,7 +45,7 @@ async fn a_subagent_inherits_accept_edits() {
     for on in [true, false] {
         let mut t = world().await;
         if on {
-            t.s.set_permission_mode(Some(Mode::AcceptEdits));
+            t.s.set_permission_mode(Some(Mode::AcceptEdits)).unwrap();
         }
         t.push([
             call(

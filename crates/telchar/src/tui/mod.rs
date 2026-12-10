@@ -395,9 +395,7 @@ impl Runner {
         }
         self.mode_installed(&mut s);
         self.tap_slot.set(self.hub.tap(&s));
-        self.tap_slot
-            .get()
-            .permission_mode(self.app.modes.mode.wire());
+        self.tap_slot.get().permission_mode(self.app.modes.wire());
         self.selections.record(&s.id, &s.agent.id, &s.model_spec);
         self.app.header.agent = s.agent.name.clone();
         self.app.header.next_agent = self
@@ -3791,7 +3789,10 @@ async fn run_in(
             let quit = r.app.quit_hint_left();
             // An ask held while you type takes keys at the pause (D112).
             let hold = r.app.hold_left();
+            // A paused auto mode's ask counts down by the second (D113).
+            let countdown = r.app.countdown_left();
             let tick = [
+                countdown,
                 following.then_some(SHELL_POLL),
                 toast,
                 anim,

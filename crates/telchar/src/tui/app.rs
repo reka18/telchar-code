@@ -383,6 +383,9 @@ pub enum Modal {
         fits: std::cell::Cell<bool>,
         /// The asker's id for it, when it may withdraw it (#203).
         tag: Option<u64>,
+        /// The countdown a paused auto mode's ask runs (D113): the call
+        /// is blocked when it runs out; an arrow key stops it.
+        countdown: Option<telchar_core::permission::Countdown>,
     },
     /// A question form (the question tool's, or an MCP server's).
     Question {
@@ -542,6 +545,9 @@ pub struct App {
     pub header: Header,
     /// The tab's permission mode (D113).
     pub modes: super::mode::Modes,
+    /// Switches the mode of the tab's session while a turn runs on it
+    /// (D113), taken when the session was installed.
+    pub mode_switch: Option<telchar_core::session::ModeSwitch>,
     pub usage: Usage,
     /// The session's spending: billed costs, and tokens to price.
     pub spend: telchar_core::stats::Spend,
@@ -683,6 +689,9 @@ pub struct App {
     /// The asker's id for the prompt being shown or held now, while its
     /// tagged event is applied ([`Ev::Tagged`]).
     tag: Option<u64>,
+    /// The countdown of the prompt being shown now, while its event is
+    /// applied ([`Ev::Counting`], D113).
+    counting: Option<telchar_core::permission::Countdown>,
     /// Paste chips (`[Pasted ~4 lines]`) and what each stands for, sent
     /// in their place while the chip is whole in the prompt.
     pub pasted: Vec<(String, String)>,
@@ -1234,6 +1243,7 @@ impl App {
             (Some(b), None) => Some(format!("requested by {b}")),
             (None, f) => f,
         };
+        let countdown = self.counting.take();
         self.prompt(Modal::Permission {
             req,
             reply: Some(reply),
@@ -1248,6 +1258,7 @@ impl App {
             // hasn't shown (D108).
             fits: std::cell::Cell::new(!relayed),
             tag: self.tag,
+            countdown,
         });
     }
 
@@ -1369,6 +1380,25 @@ impl App {
     /// but keys go to the input box.
     pub fn ask_held(&self) -> bool {
         self.held && self.typing() && self.ask_in_front()
+    }
+
+    /// How long until the open ask's countdown (D113) shows another
+    /// second, for the event loop to redraw it then; `None` without one
+    /// running.
+    pub fn countdown_left(&self) -> Option<std::time::Duration> {
+        let Some(Modal::Permission {
+            countdown: Some(c), ..
+        }) = self.slot.get()
+        else {
+            return None;
+        };
+        let left = c.left()?;
+        let into = left.subsec_millis() as u64;
+        Some(std::time::Duration::from_millis(if into == 0 {
+            1000
+        } else {
+            into
+        }))
     }
 
     /// How long until the held ask takes keys, for the event loop to
@@ -2116,6 +2146,11 @@ impl App {
                 self.tag = Some(id);
                 self.on_event(*ev);
                 self.tag = None;
+            }
+            Ev::Counting(countdown, ev) => {
+                self.counting = Some(countdown);
+                self.on_event(*ev);
+                self.counting = None;
             }
             Ev::Question(prompts, reply) => {
                 let form = super::form::Form::questions(&prompts);
@@ -3847,9 +3882,20 @@ impl App {
                 by,
                 relayed,
                 fits,
+                countdown,
                 ..
             } => {
                 use super::ask::Pick;
+                // An arrow key stops a paused auto mode's countdown (D113):
+                // the ask waits for the answer.
+                if matches!(
+                    k.code,
+                    KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+                ) {
+                    if let Some(c) = countdown {
+                        c.stop();
+                    }
+                }
                 let shape = super::ask::Shape {
                     req,
                     relayed: *relayed,

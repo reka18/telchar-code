@@ -42,7 +42,7 @@ Opens the [interactive UI](interactive-ui.md).
 | `--prompt TEXT` | Send this prompt as soon as the UI opens. |
 | `-w, --worktree[=NAME]` | Start in a new git [worktree](sessions.md#worktrees). |
 | `--auto` | Approve every permission request that no rule denies. |
-| `--permission-mode MODE` | The [permission mode](interactive-ui.md#permission-modes) to start in: `build` (or `default`, `manual`), `plan`, `auto` or `acceptEdits` (otherwise [`permissionMode`](configuration.md#permission-mode), else Build). `auto` is only for Claude Code's own tools for now: elsewhere the UI starts in Build and says why. Any other value exits with an error listing these. Not with `--headless`. |
+| `--permission-mode MODE` | The [permission mode](interactive-ui.md#permission-modes) to start in: `build` (or `default`, `manual`), `plan`, `auto` or `acceptEdits` (otherwise [`permissionMode`](configuration.md#permission-mode), else Build). `auto` needs a classifier model on Telchar's own tools ([auto mode](permissions.md#auto-mode)): without one the UI starts in Build and says why. Any other value exits with an error listing these. Not with `--headless`. |
 | `--read-only` | A [read-only run](permissions.md#read-only-runs): the model may read, search and run read-only git commands, and nothing else, whatever the agent, config or `--auto` say. |
 | `--headless --name NAME` | One long-lived session with no terminal, on the [local bus](bus.md) under `NAME` (lowercase letters, digits and single hyphens, starting with a letter), never on tailbus. It's what a [`telchar headless`](#telchar-headless) agent's service runs ([D101](../DECISIONLOG.md#d101)), not something to start by hand. It continues the last session that ran under `NAME`; `--session`, `-m`, `--agent`, `--read-only` and `--auto` apply (with `--auto`, a permission no rule denies is approved instead of asking the sender). It takes requests only from your foreground sessions (the interactive UI and phone-started background sessions); a `telchar run`'s is refused. What would ask (a permission, a question) asks the session that sent the request ([details](headless-agents.md#its-asks)). `--name` is required with `--headless` and allowed only with it. If a running session already has `NAME` on the bus, it exits with status 1, saying which. `TAILBUS_AGENT` is taken out of its environment, so nothing it runs sees it. |
 | `--any-folder` | Start outside a repository without asking (see [below](#starting-outside-a-repository)). Accepted by `run` too. |
@@ -281,6 +281,20 @@ What "always" answers saved for the project (see
 [saved approvals](permissions.md#saved-approvals)). An edit or removal
 applies to running sessions at their next request.
 
+## `telchar auto-mode`
+
+```sh
+telchar auto-mode defaults   # Telchar's default classifier rules
+telchar auto-mode config     # the rules auto mode uses here
+```
+
+[Auto mode](permissions.md#auto-mode)'s classifier rules as JSON, the
+four lists `environment`, `allow`, `soft_deny` and `hard_deny`:
+Telchar's defaults, or what [`autoMode`](configuration.md#auto-mode) in
+your global `telchar.json` makes of them (with the defaults where a list
+says `"$defaults"`). A per-repo file's `autoMode` is ignored, with a
+warning on stderr.
+
 ## `telchar models`
 
 `telchar models` lists the built-in and configured providers with their
@@ -500,7 +514,7 @@ touch the network.
 | `debug paths` | The config, data, tool-output, scratch and cache folders, and the session database (`db`): its full path, whether `TELCHAR_DB` set it, and whether it's been created yet. |
 | `debug config` | The merged config, the files it came from (per-repo files marked with the `path` that matched), and warnings such as equally specific per-repo files. |
 | `debug sandbox` | Whether this machine can sandbox shell commands (and why not), what happens to commands with the config here, and the policy a command in this folder would get; `--profile` adds the macOS Seatbelt profile. See [Sandbox](sandbox.md#telchar-debug-sandbox). |
-| `debug agents` | Every agent, its tools and its final permission rules. |
+| `debug agents` | Every agent, its tools and its final permission rules, with the broad allows [auto mode](permissions.md#auto-mode) drops listed as `(dropped in auto mode)`. |
 | `debug plugins` | The plugins compiled into this binary, and whether config turns them off. |
 | `debug model [provider/model[#variant]]` | What a model resolves to: provider, URL, protocol, limits, extra body, provider options (JSON), the selected variant, and every variant with its options. |
 | `debug prompt [-m MODEL] [--agent ID]` | The system prompt an agent would get here. |

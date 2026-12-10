@@ -209,7 +209,9 @@ pub fn copied(entries: &[Entry], boundary: Boundary) -> Vec<Entry> {
 /// The message a record was kept with, for one that belongs to a message.
 fn kept_with(r: &Record) -> Option<i64> {
     match r {
-        Record::Metadata { seq, .. } | Record::Typed { seq, .. } => Some(*seq),
+        Record::Metadata { seq, .. } | Record::Typed { seq, .. } | Record::Said { seq, .. } => {
+            Some(*seq)
+        }
         _ => None,
     }
 }

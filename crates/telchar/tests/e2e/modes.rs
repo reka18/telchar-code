@@ -1,8 +1,8 @@
-//! The permission modes in the interactive UI (D113, stage 1), through the
-//! real binary in a pseudo-terminal: the header's label, Shift+Tab's
-//! cycle on Telchar's own providers (Build and Plan, Auto skipped while
-//! only Claude Code's own tools have it), `--permission-mode` and
-//! `"permissionMode"`. Claude Code's route is covered with a scripted
+//! The permission modes in the interactive UI (D113), through the real
+//! binary in a pseudo-terminal: the header's label, Shift+Tab's cycle on
+//! Telchar's own providers (Build and Plan, and Auto once a classifier
+//! model is set), `--permission-mode` and `"permissionMode"`, and
+//! `telchar auto-mode`. Claude Code's route is covered with a scripted
 //! `claude` in telchar-core's `claude_agent_permission_mode` tests.
 
 use crate::harness::Env;
@@ -31,7 +31,8 @@ async fn shift_tab_cycles_build_and_plan_and_skips_auto_here() {
     // Plan is the plan agent.
     ui.wait_on_screen("Plan · fake/m · ⏸ plan mode on").await;
     ui.send(SHIFT_TAB).await;
-    // No auto on Telchar's own providers yet: back to Build's agent.
+    // No classifier model for this provider: Auto is skipped, back to
+    // Build's agent.
     ui.wait_on_screen("Build · fake/m · ⏸ build mode on").await;
     assert!(!ui.term.screen().contents().contains("auto mode on"));
     // Tab onto plan is Plan mode too, and off it Build again.
@@ -82,7 +83,7 @@ async fn auto_from_the_flag_starts_in_build_saying_why() {
     let Some(mut ui) = Ui::start(&e, "--permission-mode auto") else {
         return;
     };
-    ui.wait_for("Back to build mode: auto mode is available only with Claude Code's own tools")
+    ui.wait_for("Back to build mode: auto mode needs a classifier model")
         .await;
     ui.wait_on_screen("⏸ build mode on").await;
     ui.quit().await;
@@ -121,4 +122,77 @@ async fn a_mode_that_isnt_one_is_refused() {
         .await;
     ui.wait_on_screen("⏸ build mode on").await;
     ui.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_a_classifier_model_shift_tab_reaches_auto() {
+    let (e, _m) = world(json!({"autoMode": {"model": "fake/m"}})).await;
+    let Some(mut ui) = Ui::start(&e, "") else {
+        return;
+    };
+    ui.wait_on_screen("⏸ build mode on (shift+tab to cycle)")
+        .await;
+    ui.send(SHIFT_TAB).await;
+    ui.wait_on_screen("⏸ plan mode on").await;
+    ui.send(SHIFT_TAB).await;
+    ui.wait_on_screen("Build · fake/m · ⏵⏵ auto mode on").await;
+    ui.send(SHIFT_TAB).await;
+    ui.wait_on_screen("⏸ build mode on").await;
+    ui.quit().await;
+    // And from the flag.
+    let Some(mut ui) = Ui::start(&e, "--permission-mode auto") else {
+        return;
+    };
+    ui.wait_on_screen("⏵⏵ auto mode on").await;
+    ui.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_mode_disabled_in_the_global_config_is_skipped() {
+    let (e, _m) = world(json!({"autoMode": {"model": "fake/m", "disable": true}})).await;
+    let Some(mut ui) = Ui::start(&e, "--permission-mode auto") else {
+        return;
+    };
+    ui.wait_for("Back to build mode: auto mode is turned off")
+        .await;
+    ui.wait_on_screen("⏸ build mode on").await;
+    ui.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_mode_prints_the_defaults_and_the_global_lists() {
+    let (e, _m) =
+        world(json!({"autoMode": {"soft_deny": ["Mine: no deploys", "$defaults"]}})).await;
+    let out = e.run(&["auto-mode", "defaults"]).await;
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    for k in ["environment", "allow", "soft_deny", "hard_deny"] {
+        assert!(v[k].as_array().is_some_and(|a| !a.is_empty()), "{k}: {v}");
+    }
+    let defaults = v["soft_deny"].as_array().unwrap().len();
+    // A per-repo file's autoMode is ignored, with a warning.
+    let repo = e
+        .config_dir
+        .join(telchar_core::per_repo::DIR)
+        .join("here.json");
+    std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
+    std::fs::write(
+        &repo,
+        json!({"path": e.project, "autoMode": {"soft_deny": []}}).to_string(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let out = e.run(&["auto-mode", "config"]).await;
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let soft = v["soft_deny"].as_array().unwrap();
+    assert_eq!(soft[0], "Mine: no deploys");
+    assert_eq!(soft.len(), 1 + defaults);
+    assert!(
+        out.stderr.contains("autoMode is read only from the global"),
+        "{}",
+        out.stderr
+    );
 }

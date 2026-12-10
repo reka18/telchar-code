@@ -188,6 +188,7 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
         by,
         relayed,
         fits,
+        countdown,
         ..
     } = m
     else {
@@ -233,6 +234,26 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
     let opts = shape.options_in(fit, offer);
     let reason = *relayed && !fit;
     let mut rows = show(&opts, reason, scrolled, app.tip_showing);
+    // A paused auto mode's countdown (D113), above the footer: `blocked
+    // in 1:42 unless you answer · ↑/↓ to wait`.
+    if let Some(label) = countdown.as_ref().and_then(|c| c.label()) {
+        let p = theme::current();
+        let at = rows
+            .iter()
+            .position(|(_, k, _)| *k == Keep::Footer)
+            .unwrap_or(rows.len());
+        rows.insert(
+            at,
+            (
+                Line::from(Span::styled(
+                    cut(&format!("{label} · ↑/↓ to wait"), w),
+                    Style::default().fg(p.warning),
+                )),
+                Keep::Always,
+                None,
+            ),
+        );
+    }
     // Short of room: the optional rows go, least needed first.
     let room = avail.saturating_sub(1).max(1);
     for shed in [

@@ -41,7 +41,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use telchar_ai::{Event, FinishReason, Message, Part, Request, Role, Usage};
 
@@ -520,9 +520,106 @@ pub struct Session {
     /// edits is a check in the gate. `None`: Claude Code starts in the mode
     /// its own settings give it.
     permission_mode: Option<crate::permission_mode::Mode>,
+    /// Auto mode's judge (D113), made when auto mode is entered on
+    /// Telchar's own tools (here or through a [`ModeSwitch`]), with the
+    /// session model spec it was made for.
+    auto_cell: AutoCell,
+    /// What auto mode's classifier reads besides the call (D113), kept
+    /// current each turn whether or not auto mode is on (no git: the
+    /// judge reads the repository at its first check): the words in this
+    /// conversation labelled with whose they are (the user's prompts,
+    /// requests from the user's own local sessions, external messages;
+    /// never a tool's result or text the engine wrote), the instruction
+    /// files and the working folder.
+    auto_ctx: Arc<Mutex<crate::auto_mode::Context>>,
     /// The provider search assumed instead of detecting it from the base
     /// URL ([`Session::set_provider_search`]).
     provider_search: Option<Option<&'static str>>,
+}
+
+/// Switches a session's permission mode while a turn runs on it (D113),
+/// from [`Session::mode_switch`]: accept edits and auto mode are checks in
+/// the gate it shares. The session takes the mode for good when it is
+/// next given it ([`Session::set_permission_mode`]).
+#[derive(Clone)]
+pub struct ModeSwitch {
+    gate: Gate,
+    edits: Option<crate::permission::AcceptEdits>,
+    recipe: Option<AutoRecipe>,
+}
+
+impl ModeSwitch {
+    /// Apply `mode` to the running turn's checks, its subagents' included.
+    /// Auto with no classifier model changes nothing and says why.
+    pub fn apply(
+        &self,
+        mode: Option<crate::permission_mode::Mode>,
+    ) -> std::result::Result<(), String> {
+        use crate::permission_mode::Mode;
+        let judge = match (mode == Some(Mode::Auto), &self.recipe) {
+            (true, Some(r)) => Some(r.judge()),
+            (true, None) => return Err(crate::auto_mode::NO_CLASSIFIER.into()),
+            (false, _) => None,
+        };
+        let edits = (mode == Some(Mode::AcceptEdits))
+            .then(|| self.edits.clone())
+            .flatten();
+        self.gate.set_accept_edits(edits);
+        if let Some(j) = &judge {
+            j.entering();
+        }
+        self.gate.set_auto(judge);
+        Ok(())
+    }
+}
+
+/// A session's auto mode judge, shared with its [`ModeSwitch`]: the
+/// session model spec it was made for, and the judge.
+type AutoCell = Arc<Mutex<Option<(String, Arc<crate::auto_mode::Judge>)>>>;
+
+/// What makes a session's auto mode judge, from config alone, so it is
+/// made only when auto mode is entered (D113).
+#[derive(Clone)]
+struct AutoRecipe {
+    session_model: String,
+    spec: String,
+    model: crate::config::ModelRef,
+    client: reqwest::Client,
+    lists: crate::auto_mode::Lists,
+    state: Arc<crate::auto_mode::State>,
+    at: Option<crate::permission::AcceptEdits>,
+    context: Arc<Mutex<crate::auto_mode::Context>>,
+    cell: AutoCell,
+}
+
+impl AutoRecipe {
+    /// The session's judge: the one made before for the same model, or a
+    /// new one.
+    fn judge(&self) -> Arc<crate::auto_mode::Judge> {
+        use crate::auto_mode as am;
+        let mut cell = self.cell.lock().unwrap();
+        if let Some((m, j)) = cell.as_ref() {
+            if *m == self.session_model {
+                return j.clone();
+            }
+        }
+        let classifier = Arc::new(am::ModelClassifier {
+            client: self.client.clone(),
+            model: self.model.clone(),
+            timeout: am::TIMEOUT,
+        });
+        let j = Arc::new(am::Judge::sharing(
+            classifier,
+            self.spec.clone(),
+            self.lists.clone(),
+            self.state.clone(),
+            self.at.clone(),
+            self.context.clone(),
+            self.model.local,
+        ));
+        *cell = Some((self.session_model.clone(), j.clone()));
+        j
+    }
 }
 
 /// What keeps a session consistent with other processes using the same
@@ -782,6 +879,7 @@ impl Session {
         let mut ran_with = None;
         let mut instruction = None;
         let mut metadata = std::collections::HashMap::new();
+        let mut said_marks = std::collections::HashMap::new();
         // A fixed id that is already stored is continued, like `resume`.
         let adopt = match (&opts.resume, &opts.id, &store) {
             (Some(r), _, _) => Some(r.clone()),
@@ -800,6 +898,7 @@ impl Session {
                         metadata.insert(*seq, m.clone());
                     }
                 }
+                said_marks = crate::auto_mode::marks(&entries);
                 // A native window replays only on the model that made it.
                 let model = opts.model.as_deref().unwrap_or(&info.model);
                 let history = store::history_for(&entries, Some(model));
@@ -936,6 +1035,8 @@ impl Session {
                 false,
             ),
         };
+        // What auto mode's classifier reads of a conversation opened again.
+        let said = crate::auto_mode::said_in(&seqs, &said_marks);
         let unbilled = match (&store, stored) {
             (Some(st), true) => stored_unbilled(st, &id, &usage),
             _ => Usage::default(),
@@ -1108,6 +1209,11 @@ impl Session {
             claude_adopt: false,
             claude_history_urgent: false,
             permission_mode: None,
+            auto_cell: Arc::default(),
+            auto_ctx: Arc::new(Mutex::new(crate::auto_mode::Context {
+                said,
+                ..Default::default()
+            })),
             provider_search: None,
         })
     }
@@ -1567,6 +1673,10 @@ impl Session {
                     .unzip();
                 self.messages = messages;
                 self.seqs = seqs;
+                // Another process moved the conversation on: its marked
+                // words are what auto mode's classifier reads (D113).
+                let marks = crate::auto_mode::marks(&entries);
+                self.auto_ctx.lock().unwrap().said = crate::auto_mode::said_in(&self.seqs, &marks);
                 self.ran_with = last_step_model(&entries);
                 self.instruction = crate::instruction_state::fold(&entries);
                 if let Some(info) = st.get(&self.id)? {
@@ -2267,17 +2377,159 @@ impl Session {
     /// The permission mode (D113): passed to Claude Code on its own
     /// tools, and accept edits checked in the gate. `None` leaves Claude
     /// Code's own settings to choose (Build on Telchar's tools).
-    pub fn set_permission_mode(&mut self, mode: Option<crate::permission_mode::Mode>) {
+    ///
+    /// Auto mode on Telchar's own tools needs a classifier model: without
+    /// one the mode stays as it was and `Err` says why (D113). A subagent
+    /// takes its session's ([`Session::pass_mode_to`]).
+    pub fn set_permission_mode(
+        &mut self,
+        mode: Option<crate::permission_mode::Mode>,
+    ) -> std::result::Result<(), String> {
+        use crate::permission_mode::Mode;
+        let auto = mode == Some(Mode::Auto) && !self.claude_own_tools() && self.parent.is_none();
+        let judge = if auto {
+            if let Some(why) = self.auto_unavailable() {
+                return Err(why);
+            }
+            Some(self.auto_recipe()?.judge())
+        } else {
+            None
+        };
         self.permission_mode = mode;
-        let edits = mode == Some(crate::permission_mode::Mode::AcceptEdits);
+        let edits = mode == Some(Mode::AcceptEdits);
         self.gate
             .set_accept_edits(edits.then(|| self.gate_boundary()).flatten());
+        // Auto mode on Telchar's own tools (D113): the classifier judges.
+        // On Claude Code's own tools Claude Code's own auto mode decides.
+        if self.parent.is_none() {
+            if let Some(j) = &judge {
+                j.entering();
+            }
+            self.gate.set_auto(judge);
+        }
+        Ok(())
     }
 
     /// Give a subagent's session this one's permission mode (D113): its
-    /// gate is its own, so accept edits is set on it too.
+    /// gate is its own, so accept edits is set on it too, and it follows
+    /// this session's auto mode, switching with it mid-turn, judged with
+    /// this session's conversation and counts.
     fn pass_mode_to(&self, child: &mut Session) {
-        child.set_permission_mode(self.permission_mode);
+        let _ = child.set_permission_mode(self.permission_mode);
+        if !self.claude_own_tools() {
+            let at = child.gate_boundary();
+            let agent = child.agent.id.clone();
+            child.gate.follow_auto(&self.gate, &agent, at);
+        }
+    }
+
+    /// Why auto mode isn't available in this session, or `None` when it
+    /// is (D113): read-only, `autoMode.disable`, and on Telchar's own
+    /// tools no classifier model.
+    pub fn auto_unavailable(&self) -> Option<String> {
+        use crate::permission_mode::{auto_unavailable, Route};
+        let config = &self.loaded.config;
+        let route = self.mode_route();
+        let classifier = match route {
+            Route::Telchar => {
+                crate::auto_mode::classifier_spec(config, &self.model_spec, &self.model).err()
+            }
+            Route::ClaudeCode => None,
+        };
+        auto_unavailable(
+            route,
+            crate::permission::read_only(),
+            crate::auto_mode::disabled(config),
+            classifier.as_deref(),
+        )
+    }
+
+    /// What makes this session's judge when auto mode is entered (D113),
+    /// or why there is none. Reads only config: no request, no git.
+    fn auto_recipe(&self) -> std::result::Result<AutoRecipe, String> {
+        use crate::auto_mode as am;
+        if self.claude_own_tools() {
+            return Err("Claude Code's own auto mode decides on its own tools".into());
+        }
+        if let Some(why) = self.auto_unavailable() {
+            return Err(why);
+        }
+        let config = &self.loaded.config;
+        let spec = am::classifier_spec(config, &self.model_spec, &self.model)?;
+        let model = if spec == self.model_spec {
+            self.model.clone()
+        } else {
+            config.resolve_model(&spec).map_err(|e| format!("{e:#}"))?
+        };
+        Ok(AutoRecipe {
+            session_model: self.model_spec.clone(),
+            spec,
+            model,
+            client: self.client.clone(),
+            lists: am::Lists::of(config.auto_mode.as_ref()),
+            state: am::state(&self.id),
+            at: self.gate_boundary(),
+            context: self.auto_ctx.clone(),
+            cell: self.auto_cell.clone(),
+        })
+    }
+
+    /// Bring what auto mode's classifier reads up to date: the
+    /// instruction files and where the session works (the words are added
+    /// as prompts are recorded).
+    fn refresh_auto(&self) {
+        let instructions = self
+            .system
+            .strip_prefix(&self.base_system)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut ctx = self.auto_ctx.lock().unwrap();
+        ctx.instructions = instructions;
+        ctx.cwd = self.cwd.display().to_string();
+    }
+
+    /// Whether this session made its auto mode judge yet (tests: it is made
+    /// only when auto mode is entered).
+    #[doc(hidden)]
+    pub fn auto_judge_made(&self) -> bool {
+        self.auto_cell.lock().unwrap().is_some()
+    }
+
+    /// The words auto mode's classifier reads (tests).
+    pub fn said(&self) -> Vec<crate::auto_mode::Said> {
+        self.auto_ctx.lock().unwrap().said.clone()
+    }
+
+    /// A handle that switches this session's mode while a turn runs on it
+    /// (D113: Build, Auto and accept edits switch at once): it shares the
+    /// session's gate, and makes the judge only if Auto is entered.
+    pub fn mode_switch(&mut self) -> ModeSwitch {
+        let recipe = if self.parent.is_none() {
+            self.auto_recipe().ok()
+        } else {
+            None
+        };
+        self.refresh_auto();
+        ModeSwitch {
+            gate: self.gate.clone(),
+            edits: self.gate_boundary(),
+            recipe,
+        }
+    }
+
+    /// Show auto mode's notices (blocks, a pause) and count what its
+    /// classifier spent.
+    fn auto_notices(&mut self, sink: &mut dyn Sink) {
+        let Some(j) = self.gate.auto() else {
+            return;
+        };
+        let state = j.state();
+        for n in state.take_notices() {
+            sink.notice(&n);
+        }
+        let usage = state.take_usage();
+        let _ = self.count_side_call_for(j.spec().to_string(), usage);
     }
 
     /// The mode [`Session::set_permission_mode`] set.
@@ -3045,6 +3297,16 @@ impl Session {
     ) -> Result<()> {
         // Only this turn's prompt was typed so.
         let as_typed = self.typed.take();
+        // Whose words these are, for auto mode's classifier (D113): the
+        // user's own, a request from one of the user's local sessions, or
+        // external; text anything else wrote counts as nobody's.
+        let said = match origin {
+            Origin::User => Some(crate::auto_mode::Said::User(text.to_string())),
+            Origin::Engine if self.bus_turn.is_some() || self.tailbus_turn.is_some() => {
+                Some(crate::auto_mode::Said::of_prompt(text))
+            }
+            Origin::Engine => None,
+        };
         let _lease = self.take_turn(sink).await?;
         self.take_interrupted()?;
         // A turn Claude Code started by itself that nobody showed yet comes
@@ -3177,6 +3439,21 @@ impl Session {
         user.parts.extend(attached);
         let as_typed = as_typed.filter(|t| *t != crate::store::stored_text(&user));
         self.push(user)?;
+        if let Some(s) = said {
+            // Recorded whose words they are (D113), so a conversation
+            // opened again shows auto mode's classifier only those
+            // ([`crate::auto_mode::said_in`]).
+            if let Some(Some(seq)) = self.seqs.last().copied() {
+                self.record(&Record::Said {
+                    seq,
+                    mark: s.mark().to_string(),
+                    text: s.text().to_string(),
+                })?;
+            }
+            self.auto_ctx.lock().unwrap().said.push(s);
+        }
+        self.refresh_auto();
+        self.auto_notices(sink);
         // Shared files the prompt names (D105) are placed here (D106).
         if let Some(Some(seq)) = self.seqs.last().copied() {
             for c in self.name_shared(text, seq) {
@@ -3588,6 +3865,11 @@ impl Session {
                 // Changes already settled per inner call (`execute`'s).
                 let mut settled: Vec<tool::Before> = Vec::new();
                 let mut media = Vec::new();
+                // Auto mode's classifier is shown the call (D113).
+                let auto = self.gate.auto();
+                if let Some(j) = &auto {
+                    j.set_call(Some((name.clone(), input.clone())));
+                }
                 let (content, is_error) = match Tool::from_name(&name).filter(|t| t.session_level())
                 {
                     _ if final_step => (runner::TOOLS_DISABLED.into(), true),
@@ -3707,6 +3989,10 @@ impl Session {
                     }
                 };
                 let (mut content, mut is_error) = (content, is_error);
+                if let Some(j) = &auto {
+                    j.set_call(None);
+                }
+                self.auto_notices(sink);
                 if self.turn.declined.swap(false, Ordering::SeqCst) {
                     content = runner::DECLINED.into();
                     is_error = true;

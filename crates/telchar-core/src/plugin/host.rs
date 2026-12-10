@@ -511,7 +511,8 @@ pub(crate) async fn assert_live(input: AssertPermission) -> Result<(), Permissio
             .map_err(|_| PermissionError::Declined)?;
         r.map_err(|e| match e {
             crate::permission::Denied::Blocked { .. }
-            | crate::permission::Denied::Policy { .. } => PermissionError::Blocked(e.to_string()),
+            | crate::permission::Denied::Policy { .. }
+            | crate::permission::Denied::Auto { .. } => PermissionError::Blocked(e.to_string()),
             crate::permission::Denied::Declined { feedback: Some(f) } => {
                 PermissionError::Corrected(f)
             }

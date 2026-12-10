@@ -228,6 +228,9 @@ pub enum Ev {
     SwitchStayed,
     /// A prompt event, with the id its asker may withdraw it by.
     Tagged(u64, Box<Ev>),
+    /// A prompt event whose ask runs a countdown (a paused auto mode's,
+    /// D113).
+    Counting(telchar_core::permission::Countdown, Box<Ev>),
     /// This UI's place on the bus changed.
     BusStatus(telchar_core::bus::Joined),
     /// A `/context-import` read finished.
@@ -238,7 +241,7 @@ impl Ev {
     /// The event a [`Ev::Tagged`] one carries; any other is itself.
     pub fn untagged(&self) -> &Ev {
         match self {
-            Ev::Tagged(_, ev) => ev.untagged(),
+            Ev::Tagged(_, ev) | Ev::Counting(_, ev) => ev.untagged(),
             ev => ev,
         }
     }
@@ -539,6 +542,15 @@ impl<T> Waited<T> {
 /// The event showing `req`, as asked by `by` when given: a Claude Code
 /// prompt when Telchar's relay asks it on this thread.
 fn permission_ev(req: &Request, by: Option<&str>, tx: oneshot::Sender<Reply>) -> Ev {
+    // A paused auto mode's ask counts down (D113).
+    if let Some(c) = telchar_core::permission::countdown() {
+        return Ev::Counting(c, Box::new(plain_permission_ev(req, by, tx)));
+    }
+    plain_permission_ev(req, by, tx)
+}
+
+/// [`permission_ev`] without a countdown.
+fn plain_permission_ev(req: &Request, by: Option<&str>, tx: oneshot::Sender<Reply>) -> Ev {
     if telchar_core::permission::relayed() {
         return Ev::Relayed(req.clone(), by.map(str::to_string), tx);
     }

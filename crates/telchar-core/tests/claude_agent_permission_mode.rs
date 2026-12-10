@@ -195,7 +195,10 @@ async fn the_starting_mode_is_passed_as_claude_codes_flag() {
     ] {
         let e = start(vec![startup_in(flag), turn(flag, "HI"), expect_interrupt()]);
         let mut s = session(&e);
-        s.set_permission_mode(Some(mode));
+        s.set_permission_mode(Some(mode)).unwrap();
+        // Claude Code's own auto mode decides on its tools: Telchar's
+        // classifier is never set on its gate (D113).
+        assert!(s.gate_for_bus().auto().is_none(), "{mode:?}");
         let seen = prompt(&mut s, "Say hi.").await;
         assert_eq!(seen.text, "HI");
         let run = &sessions(&e.fake)[0];
@@ -245,13 +248,13 @@ async fn a_change_mid_session_is_a_control_request_on_the_running_process() {
     let mut s = session(&e);
     assert_eq!(prompt(&mut s, "One.").await.text, "ONE");
     assert_eq!(claude_agents::permission_mode(&s.id), Some(Mode::Build));
-    s.set_permission_mode(Some(Mode::AcceptEdits));
+    s.set_permission_mode(Some(Mode::AcceptEdits)).unwrap();
     assert_eq!(prompt(&mut s, "Two.").await.text, "TWO");
     assert_eq!(
         claude_agents::permission_mode(&s.id),
         Some(Mode::AcceptEdits)
     );
-    s.set_permission_mode(Some(Mode::Plan));
+    s.set_permission_mode(Some(Mode::Plan)).unwrap();
     let seen = prompt(&mut s, "Three.").await;
     assert_eq!(seen.text, "THREE");
     assert!(seen.notices.is_empty(), "{:?}", seen.notices);
@@ -290,7 +293,7 @@ async fn the_ui_switches_the_running_process_between_turns() {
     assert_eq!(answer, Some(Ok(Mode::Auto)));
     assert_eq!(claude_agents::permission_mode(&s.id), Some(Mode::Auto));
     // The next turn asks nothing more.
-    s.set_permission_mode(Some(Mode::Auto));
+    s.set_permission_mode(Some(Mode::Auto)).unwrap();
     assert_eq!(prompt(&mut s, "Two.").await.text, "TWO");
     assert_eq!(
         sessions(&e.fake)[0].requests("set_permission_mode").len(),
@@ -319,7 +322,7 @@ async fn a_refused_auto_mode_stays_where_it_was_with_claude_codes_reason() {
     ]);
     let mut s = session(&e);
     prompt(&mut s, "One.").await;
-    s.set_permission_mode(Some(Mode::Auto));
+    s.set_permission_mode(Some(Mode::Auto)).unwrap();
     let seen = prompt(&mut s, "Two.").await;
     assert_eq!(seen.text, "TWO");
     assert_eq!(seen.notices.len(), 1, "{:?}", seen.notices);
@@ -375,7 +378,7 @@ async fn a_mode_claude_code_changed_by_itself_is_read_back() {
     ];
     let e = start(vec![startup_in("auto"), t, expect_interrupt()]);
     let mut s = session(&e);
-    s.set_permission_mode(Some(Mode::Auto));
+    s.set_permission_mode(Some(Mode::Auto)).unwrap();
     prompt(&mut s, "Say hi.").await;
     assert_eq!(claude_agents::permission_mode(&s.id), Some(Mode::Build));
     close().await;
@@ -419,7 +422,7 @@ async fn a_process_on_telchars_tools_is_never_read_or_switched() {
         expect_interrupt(),
     ]);
     let mut s = session(&e);
-    s.set_permission_mode(Some(Mode::Auto));
+    s.set_permission_mode(Some(Mode::Auto)).unwrap();
     prompt(&mut s, "Say hi.").await;
     assert_eq!(
         s.mode_route(),
@@ -449,7 +452,7 @@ async fn auto_claude_code_dropped_at_launch_is_said_and_the_turn_goes_on() {
         expect_interrupt(),
     ]);
     let mut s = session(&e);
-    s.set_permission_mode(Some(Mode::Auto));
+    s.set_permission_mode(Some(Mode::Auto)).unwrap();
     let seen = prompt(&mut s, "Say hi.").await;
     assert_eq!(seen.text, "HI");
     let run = &sessions(&e.fake)[0];

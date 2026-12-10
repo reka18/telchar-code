@@ -663,3 +663,100 @@ fn typing_an_answer_the_keys_drop_the_question_arrows() {
         "{s}"
     );
 }
+
+fn shell_ask(cmd: &str) -> Request {
+    Request {
+        action: "shell".into(),
+        resources: vec![cmd.into()],
+        save: vec![format!("{cmd} *")],
+        title: format!("$ {cmd}"),
+        access: None,
+    }
+}
+
+/// D112's option 3 (D113): Telchar's own shell ask offers "Yes, and
+/// switch to auto mode" when auto mode is available; choosing it allows
+/// the call and switches once the answer stands.
+#[test]
+fn a_shell_ask_offers_switching_to_auto_mode() {
+    use super::super::mode::Mode;
+    let mut a = App::new();
+    a.modes.auto_ok = true;
+    let (tx, mut rx) = oneshot::channel();
+    a.on_event(Ev::Permission(shell_ask("git push"), tx));
+    let s = screen(&a, 100, 30).join("\n");
+    assert!(s.contains("3. Yes, and switch to auto mode"), "{s}");
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Char('3')));
+    assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
+    assert_eq!(a.mode_pending, Some(Mode::Auto));
+    assert!(
+        notices(&a).iter().any(|n| n.contains("auto mode on")),
+        "{:?}",
+        notices(&a)
+    );
+}
+
+#[test]
+fn switching_to_auto_mode_is_offered_only_where_it_can_be() {
+    use super::super::mode::Mode;
+    let shown = |a: &App| {
+        screen(a, 100, 30)
+            .join("\n")
+            .contains("switch to auto mode")
+    };
+    // Not available.
+    let mut a = App::new();
+    let (tx, _rx) = oneshot::channel();
+    a.on_event(Ev::Permission(shell_ask("git push"), tx));
+    assert!(!shown(&a));
+    // Already in auto mode (a paused auto mode's ask).
+    let mut a = App::new();
+    a.modes.auto_ok = true;
+    a.modes.set(Mode::Auto);
+    let (tx, _rx) = oneshot::channel();
+    a.on_event(Ev::Permission(shell_ask("git push"), tx));
+    assert!(!shown(&a));
+    // Not a shell command, one only a person may approve, or a peer's.
+    for (req, by) in [
+        (edit_ask("a.rs"), None),
+        (shell_ask("telchar headless sign"), None),
+        (shell_ask("git push"), Some("worker")),
+    ] {
+        let mut a = App::new();
+        a.modes.auto_ok = true;
+        let (tx, _rx) = oneshot::channel();
+        match by {
+            Some(b) => a.on_event(Ev::PermissionBy(req.clone(), b.into(), tx)),
+            None => a.on_event(Ev::Permission(req.clone(), tx)),
+        }
+        assert!(!shown(&a), "{}", req.title);
+    }
+}
+
+/// D113: a paused auto mode's ask shows its countdown; an arrow key stops
+/// it, and the ask then waits for the answer.
+#[test]
+fn a_paused_asks_countdown_shows_and_an_arrow_stops_it() {
+    let mut a = App::new();
+    let c = telchar_core::permission::Countdown::new(std::time::Duration::from_secs(120));
+    let (tx, _rx) = oneshot::channel();
+    a.on_event(Ev::Counting(
+        c.clone(),
+        Box::new(Ev::Permission(shell_ask("git push"), tx)),
+    ));
+    let s = screen(&a, 100, 30).join("\n");
+    assert!(s.contains("blocked in 2:00 unless you answer"), "{s}");
+    assert!(a.countdown_left().is_some());
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Down));
+    assert!(c.stopped());
+    let s = screen(&a, 100, 30).join("\n");
+    assert!(!s.contains("unless you answer"), "{s}");
+    assert!(a.countdown_left().is_none());
+    // A plain ask has none.
+    let mut a = App::new();
+    let (tx, _rx) = oneshot::channel();
+    a.on_event(Ev::Permission(shell_ask("git push"), tx));
+    assert!(a.countdown_left().is_none());
+}

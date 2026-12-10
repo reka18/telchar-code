@@ -7,9 +7,9 @@
 //!   your own primary agents).
 //! - **Plan** is the `plan` agent.
 //! - **Auto** has a model judge what the rules would ask about. On Claude
-//!   Code's own tools (D96) it is Claude Code's own auto mode; Telchar's
-//!   own classifier is a later stage, so on Telchar's tools it isn't
-//!   available yet ([`auto_unavailable`]).
+//!   Code's own tools (D96) it is Claude Code's own auto mode; on Telchar's
+//!   tools it is Telchar's own classifier ([`crate::auto_mode`]), available
+//!   where a classifier model resolves ([`auto_unavailable`]).
 //! - **Accept edits** runs edits inside the project that would ask
 //!   without asking; reached by `--permission-mode acceptEdits`, the
 //!   `permissionMode` config and D112's two answers that ask for it.
@@ -43,6 +43,13 @@ pub enum Mode {
     /// start in: shown, never set by Telchar.
     DontAsk,
 }
+
+/// The status line while auto mode is paused after too many blocks
+/// (D113): the next call it would have classified asks instead.
+pub const PAUSED_LABEL: &str = "⏸ auto mode paused · asking";
+
+/// Auto mode paused, on the remote protocol's `session_status`.
+pub const PAUSED_WIRE: &str = "auto_paused";
 
 /// What `--permission-mode` and `permissionMode` take, for messages.
 pub const NAMES: &str = "build (or default, manual), plan, auto, acceptEdits";
@@ -161,31 +168,37 @@ pub enum Route {
 }
 
 /// Why auto mode isn't available here, or `None` when it is: the single
-/// check the cycle, `--permission-mode auto` and the plan approval's
-/// "use auto mode" ask (D113).
+/// check the cycle, `--permission-mode auto` and the asks' "auto mode"
+/// options make (D113).
 ///
 /// - A read-only run ([D97](../../../DECISIONLOG.md#d97)) is absolute:
 ///   auto would approve nothing more.
+/// - `autoMode.disable` in the global config turns it off (`disabled`).
 /// - On Claude Code's own tools, Claude Code's own classifier decides, so
 ///   it is available (Claude Code may still refuse it, and says why).
-/// - On Telchar's own tools it needs Telchar's classifier, which isn't
-///   built yet (D113's second stage switches it on here).
-pub fn auto_unavailable(route: Route, read_only: bool) -> Option<&'static str> {
+/// - On Telchar's own tools it needs a classifier model: `classifier` is
+///   why there is none ([`crate::auto_mode::classifier_spec`]), `None`
+///   when there is one.
+pub fn auto_unavailable(
+    route: Route,
+    read_only: bool,
+    disabled: bool,
+    classifier: Option<&str>,
+) -> Option<String> {
     if read_only {
-        return Some(READ_ONLY_NO_AUTO);
+        return Some(READ_ONLY_NO_AUTO.into());
+    }
+    if disabled {
+        return Some(crate::auto_mode::DISABLED.into());
     }
     match route {
         Route::ClaudeCode => None,
-        Route::Telchar => Some(TELCHAR_NO_AUTO),
+        Route::Telchar => classifier.map(str::to_string),
     }
 }
 
 /// Why auto mode isn't available in a read-only run.
 pub const READ_ONLY_NO_AUTO: &str = "auto mode isn't available in a read-only run";
-
-/// Why auto mode isn't available on Telchar's own tools yet.
-pub const TELCHAR_NO_AUTO: &str =
-    "auto mode is available only with Claude Code's own tools for now (claude-agent)";
 
 #[cfg(test)]
 mod tests {
@@ -306,19 +319,28 @@ mod tests {
     }
 
     #[test]
-    fn auto_is_available_only_on_claude_codes_own_tools_and_never_read_only() {
-        assert_eq!(auto_unavailable(Route::ClaudeCode, false), None);
+    fn auto_is_available_where_a_classifier_decides_and_never_read_only() {
+        use crate::auto_mode::{DISABLED, NO_CLASSIFIER};
+        let none = |r, ro, d, c| auto_unavailable(r, ro, d, c);
+        assert_eq!(none(Route::ClaudeCode, false, false, None), None);
+        // Claude Code's own classifier decides there, whatever Telchar's.
         assert_eq!(
-            auto_unavailable(Route::ClaudeCode, true),
-            Some(READ_ONLY_NO_AUTO)
+            none(Route::ClaudeCode, false, false, Some(NO_CLASSIFIER)),
+            None
         );
+        assert_eq!(none(Route::Telchar, false, false, None), None);
         assert_eq!(
-            auto_unavailable(Route::Telchar, false),
-            Some(TELCHAR_NO_AUTO)
+            none(Route::Telchar, false, false, Some(NO_CLASSIFIER)).as_deref(),
+            Some(NO_CLASSIFIER)
         );
-        assert_eq!(
-            auto_unavailable(Route::Telchar, true),
-            Some(READ_ONLY_NO_AUTO)
-        );
+        // Read-only and `autoMode.disable` hold on both routes, read-only
+        // first.
+        for r in [Route::ClaudeCode, Route::Telchar] {
+            assert_eq!(
+                none(r, true, true, None).as_deref(),
+                Some(READ_ONLY_NO_AUTO)
+            );
+            assert_eq!(none(r, false, true, None).as_deref(), Some(DISABLED));
+        }
     }
 }
