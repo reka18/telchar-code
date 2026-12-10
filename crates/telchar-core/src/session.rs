@@ -515,6 +515,11 @@ pub struct Session {
     /// request held for them stops them instead (D109, Q6; #212). A
     /// compaction at the ceiling waits, as `/compact` does.
     claude_history_urgent: bool,
+    /// The permission mode the front end chose (D113), when it chose one:
+    /// on Claude Code's own tools it is passed to Claude Code, and accept
+    /// edits is a check in the gate. `None`: Claude Code starts in the mode
+    /// its own settings give it.
+    permission_mode: Option<crate::permission_mode::Mode>,
     /// The provider search assumed instead of detecting it from the base
     /// URL ([`Session::set_provider_search`]).
     provider_search: Option<Option<&'static str>>,
@@ -1102,6 +1107,7 @@ impl Session {
             claude_turn: Arc::default(),
             claude_adopt: false,
             claude_history_urgent: false,
+            permission_mode: None,
             provider_search: None,
         })
     }
@@ -2250,12 +2256,49 @@ impl Session {
             if self.claude_adopt {
                 o.set(ca::ADOPT_OPTION, true.into());
             }
+            // The mode Telchar chose is Claude Code's (D113); without one,
+            // Claude Code's own settings decide.
+            if let Some(m) = self.permission_mode.filter(|m| m.settable()) {
+                o.set(ca::PERMISSION_MODE_OPTION, m.claude().into());
+            }
         }
+    }
+
+    /// The permission mode (D113): passed to Claude Code on its own
+    /// tools, and accept edits checked in the gate. `None` leaves Claude
+    /// Code's own settings to choose (Build on Telchar's tools).
+    pub fn set_permission_mode(&mut self, mode: Option<crate::permission_mode::Mode>) {
+        self.permission_mode = mode;
+        let edits = mode == Some(crate::permission_mode::Mode::AcceptEdits);
+        self.gate
+            .set_accept_edits(edits.then(|| self.gate_boundary()).flatten());
+    }
+
+    /// The mode [`Session::set_permission_mode`] set.
+    pub fn permission_mode(&self) -> Option<crate::permission_mode::Mode> {
+        self.permission_mode
+    }
+
+    /// Whose checks this session's tool calls go through, for whether
+    /// auto mode is available (D113).
+    pub fn mode_route(&self) -> crate::permission_mode::Route {
+        if self.claude_own_tools() {
+            crate::permission_mode::Route::ClaudeCode
+        } else {
+            crate::permission_mode::Route::Telchar
+        }
+    }
+
+    /// The root resources are named from, and the folder paths are
+    /// inside the project under, for accept edits.
+    fn gate_boundary(&self) -> Option<(PathBuf, PathBuf)> {
+        let b = crate::tool::boundary_of(&self.root, &self.cwd)?;
+        Some((self.root.clone(), b))
     }
 
     /// Whether this session's model is Claude Code running its own tools
     /// (D96).
-    fn claude_own_tools(&self) -> bool {
+    pub fn claude_own_tools(&self) -> bool {
         self.model.provider.protocol == telchar_ai::Protocol::ClaudeAgent
             && !self
                 .claude_fell_back
@@ -6302,6 +6345,10 @@ impl Session {
             // A change that needs a new process waits for the background
             // agents (D109, Q6).
             if let Some(n) = telchar_ai::claude_agent::global().take_deferred(&self.id) {
+                sink.notice(&n);
+            }
+            // Claude Code refused the session's permission mode (D113).
+            if let Some(n) = telchar_ai::claude_agent::global().take_mode_notice(&self.id) {
                 sink.notice(&n);
             }
         }

@@ -820,12 +820,23 @@ pub const DEFINITIONS: &[Def] = &[
         "tab",
         "Add a comment to a permission answer (on Yes or No)",
     ),
+    d(
+        "permission.edits_session",
+        "shift+tab",
+        "Allow all edits during this session (on an edit ask)",
+    ),
+    // D113: Shift+Tab cycles Build, Plan and Auto, as Claude Code's does.
+    d(
+        "permission.mode.cycle",
+        "shift+tab",
+        "Cycle the permission mode: build, plan, auto",
+    ),
     // No default key: Ctrl+X m stays the model picker.
     d("tui.mouse.toggle", "none", "Turn mouse reporting off or on"),
 ];
 
 /// Where Telchar's default differs from OpenCode's, to keep its own keys:
-/// Tab and Shift+Tab cycle agents both ways, Ctrl+X h opens the help, Ctrl+X
+/// Tab cycles the agents (Shift+Tab cycles the permission modes, D113), Ctrl+X h opens the help, Ctrl+X
 /// b backgrounds commands, Ctrl+End follows the transcript, Tab moves
 /// down a picker, and Ctrl+X Shift+T reopens a tab (terminals without the
 /// kitty keyboard protocol send Ctrl+Shift+T as Ctrl+T). Ctrl+O stays the
@@ -845,7 +856,6 @@ pub const DEFINITIONS: &[Def] = &[
 pub const TELCHAR_DEFAULTS: &[(&str, &str)] = &[
     ("session.tab.reopen", "ctrl+shift+t,<leader>shift+t"),
     ("agent.cycle", "tab"),
-    ("agent.cycle.reverse", "shift+tab"),
     ("help.show", "<leader>h"),
     ("session.background", "ctrl+b,<leader>b"),
     ("session.page.up", "pageup,kppageup"),
@@ -1676,6 +1686,7 @@ pub mod scope {
         "model.cycle_favorite_reverse",
         "agent.cycle",
         "agent.cycle.reverse",
+        "permission.mode.cycle",
         "agent.list",
         "model.list",
         "variant.cycle",
@@ -1786,6 +1797,7 @@ pub mod scope {
         "permission.allow.always",
         "permission.reject",
         "permission.amend",
+        "permission.edits_session",
     ];
     /// The subagent and shell panel.
     pub const PANEL: &[&str] = &[

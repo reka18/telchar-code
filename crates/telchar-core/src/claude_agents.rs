@@ -92,6 +92,42 @@ pub fn allow_restart_now(id: &str) {
     }
 }
 
+/// The permission mode session `id`'s Claude Code says it is in (D113),
+/// when a process runs and said: Claude Code's name for it, read into
+/// Telchar's [`crate::permission_mode::Mode`] (`None` for a name it
+/// doesn't know).
+pub fn permission_mode(id: &str) -> Option<crate::permission_mode::Mode> {
+    if id.is_empty() {
+        return None;
+    }
+    telchar_ai::claude_agent::global()
+        .permission_mode(id)
+        .and_then(|m| crate::permission_mode::Mode::from_claude(&m))
+}
+
+/// Switch session `id`'s running Claude Code to `mode` now (D113): the mode
+/// now in effect, or Claude Code's words for why it refused (the mode then
+/// unchanged). `None` when no process runs, or for a mode Telchar never
+/// sets: the next process starts in the session's mode.
+pub async fn set_permission_mode(
+    id: &str,
+    mode: crate::permission_mode::Mode,
+) -> Option<Result<crate::permission_mode::Mode, String>> {
+    if id.is_empty() || !mode.settable() {
+        return None;
+    }
+    let r = telchar_ai::claude_agent::global()
+        .set_permission_mode(id, mode.claude())
+        .await?;
+    Some(match r {
+        Ok(m) => Ok(crate::permission_mode::Mode::from_claude(&m).unwrap_or(mode)),
+        Err(e) => Err(telchar_ai::claude_agent::registry::mode_refused(
+            mode.claude(),
+            &e,
+        )),
+    })
+}
+
 /// `1 background agent`, `2 background agents`.
 pub fn count_words(n: usize) -> String {
     format!("{n} background agent{}", if n == 1 { "" } else { "s" })

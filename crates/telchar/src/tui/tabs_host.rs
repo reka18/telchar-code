@@ -102,6 +102,8 @@ pub(super) struct Host {
     written: Option<Vec<Saved>>,
     /// The column's line under each title.
     detail: String,
+    /// The permission mode new tabs start in (D113).
+    start_mode: Option<super::mode::Mode>,
 }
 
 impl Host {
@@ -126,6 +128,7 @@ impl Host {
             auto,
             cwd,
             written: None,
+            start_mode: None,
         }
     }
 
@@ -169,10 +172,17 @@ impl Host {
         )
     }
 
+    /// The permission mode new tabs start in (D113).
+    pub(super) fn set_start_mode(&mut self, mode: Option<super::mode::Mode>) {
+        self.start_mode = mode;
+    }
+
     fn slot(&mut self, agent: Option<String>, model: Option<String>) -> (u64, Box<Slot>) {
         let (id, p) = self.parts();
+        let mut app = App::new();
+        app.modes = super::mode::Modes::starting(self.start_mode);
         let slot = Slot {
-            app: App::new(),
+            app,
             tx: p.tx,
             asker: p.asker,
             questioner: p.questioner,

@@ -169,6 +169,8 @@ pub struct Snapshot {
     pub info: Info,
     /// How many of Claude Code's background agents run (D109).
     pub agents: usize,
+    /// The session's permission mode (D113), once the owner said.
+    pub permission_mode: Option<String>,
 }
 
 /// What a resume gives a new subscriber, before it joins the live stream.
@@ -262,6 +264,9 @@ struct State {
     released: bool,
     /// How many of Claude Code's background agents run (D109).
     agents: usize,
+    /// The session's permission mode as `session_status` names it (D113),
+    /// once the owner said.
+    permission_mode: Option<String>,
 }
 
 pub struct Mirror {
@@ -389,6 +394,7 @@ impl Mirror {
                 out: None,
                 released: false,
                 agents: 0,
+                permission_mode: None,
             }),
         }
     }
@@ -632,12 +638,35 @@ impl Mirror {
         }
         st.busy = false;
         st.open.clear();
-        self.record(&mut st, json!({"type": "session_status", "busy": false}));
+        let ev = status_event(false, st.permission_mode.as_deref());
+        self.record(&mut st, ev);
         self.send(
             &st,
             Out::Info {
                 info: info_json(&st),
                 busy: false,
+            },
+        );
+    }
+
+    /// The session's permission mode changed (D113): `session_status` with
+    /// `busy` as it is and `permission_mode` (`build`, `plan`, `auto`,
+    /// `acceptEdits`, `auto_paused`, or a mode only Claude Code sets, by
+    /// its name), once per change.
+    pub fn permission_mode(&self, mode: &str) {
+        let mut st = self.state.lock().unwrap();
+        if st.permission_mode.as_deref() == Some(mode) {
+            return;
+        }
+        self.flush_locked(&mut st);
+        st.permission_mode = Some(mode.to_string());
+        let ev = status_event(st.busy, Some(mode));
+        self.record(&mut st, ev);
+        self.send(
+            &st,
+            Out::Info {
+                info: info_json(&st),
+                busy: st.busy,
             },
         );
     }
@@ -883,6 +912,7 @@ impl Mirror {
             history_seq: st.history_seq,
             info: st.info.clone(),
             agents: st.agents,
+            permission_mode: st.permission_mode.clone(),
         }
     }
 
@@ -1037,7 +1067,20 @@ fn info_json(st: &State) -> Value {
     let mut v = st.info.json();
     v["history_seq"] = json!(st.history_seq);
     v["agents"] = json!(st.agents);
+    if let Some(m) = &st.permission_mode {
+        v["permission_mode"] = json!(m);
+    }
     v
+}
+
+/// A `session_status` event: `busy`, and the permission mode when known
+/// (D113).
+fn status_event(busy: bool, mode: Option<&str>) -> Value {
+    let mut ev = json!({"type": "session_status", "busy": busy});
+    if let Some(m) = mode {
+        ev["permission_mode"] = json!(m);
+    }
+    ev
 }
 
 /// Merge the delta `e` into `last` (consecutive, one block): the last

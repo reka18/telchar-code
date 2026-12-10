@@ -452,6 +452,8 @@ pub enum Action {
     Picked(Pick, String),
     /// Switch to the next (+1) or previous (-1) primary agent.
     CycleAgent(i32),
+    /// Switch to the next permission mode (D113): Build, Plan, Auto.
+    CycleMode,
     /// A picker's selection moved (the theme picker previews it).
     Preview(Pick, String),
     /// A picker closed without a choice.
@@ -538,6 +540,8 @@ pub struct App {
     /// first frame.
     pub busy_since: Option<Instant>,
     pub header: Header,
+    /// The tab's permission mode (D113).
+    pub modes: super::mode::Modes,
     pub usage: Usage,
     /// The session's spending: billed costs, and tokens to price.
     pub spend: telchar_core::stats::Spend,
@@ -730,9 +734,15 @@ pub struct App {
     /// The agent to switch to once no turn runs: Build, after a plan is
     /// approved (D112). The runner applies it.
     pub agent_next: Option<String>,
+    /// The permission mode an answer here switches to (D113): set once
+    /// the answer stands, after `agent_next` when a plan was approved.
+    pub mode_next: Option<super::mode::Mode>,
     /// The last answer given here was to a plan approval of this
     /// session's own turn: if it turns out unsent, `agent_next` goes.
     plan_answered: bool,
+    /// The last answer given here switches the mode (`mode_next`): if it
+    /// turns out unsent, the switch goes too.
+    mode_answered: bool,
 }
 
 /// How a turn ended.
@@ -862,6 +872,10 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("app.exit", "quit (on an empty prompt)"),
     ("agent.cycle", "next primary agent"),
     ("agent.cycle.reverse", "previous primary agent"),
+    (
+        "permission.mode.cycle",
+        "next permission mode: build, plan, auto",
+    ),
     ("agent.list", "pick an agent"),
     ("model.list", "pick a model"),
     ("variant.cycle", "next model variant"),
@@ -1505,6 +1519,9 @@ impl App {
         if std::mem::take(&mut self.plan_answered) {
             self.agent_next = None;
         }
+        if std::mem::take(&mut self.mode_answered) {
+            self.mode_next = None;
+        }
     }
 
     /// Set the autocomplete commands: the built-ins plus `extra`.
@@ -2123,6 +2140,7 @@ impl App {
             | Ev::Leave(_)
             | Ev::StopAgent { .. }
             | Ev::Restart(_)
+            | Ev::ModeAsked { .. }
             | Ev::CloseTab(_)
             | Ev::LeaveSession { .. }
             | Ev::Select { .. }
@@ -2174,6 +2192,7 @@ impl App {
         self.slot.close();
         // The last answer given here is no plan's now.
         self.plan_answered = false;
+        self.mode_answered = false;
         self.unhold();
     }
 
@@ -2838,6 +2857,7 @@ impl App {
             }
             "agent.cycle" => return Some(Some(Action::CycleAgent(1))),
             "agent.cycle.reverse" => return Some(Some(Action::CycleAgent(-1))),
+            "permission.mode.cycle" => return Some(Some(Action::CycleMode)),
             "agent.list" => return Self::slash("agent"),
             "model.list" => return Self::slash("model"),
             "variant.cycle" => return Self::slash("variant"),
@@ -3723,7 +3743,7 @@ impl App {
             relayed: *relayed,
             peer: by.is_some(),
         };
-        let opts = shape.options(fits.get());
+        let opts = shape.options_in(fits.get(), self.modes.offer());
         let shown = |p: Pick| opts.iter().any(|o| o.pick == p);
         let pick = chosen.unwrap_or(*cursor);
         // Option 2 gone since (a resize): it's Yes once, never more.
@@ -3735,7 +3755,13 @@ impl App {
             .filter(|_| pick == *cursor && comments.on(pick));
         let answer = super::ask::reply(pick, shape.peer, said.as_deref());
         let what = super::view::display_safe(shape.what());
-        let record = super::ask::record(&answer, &shape, &what);
+        let record = super::ask::record_pick(pick, &answer, &shape, &what);
+        // The mode the answer switches to (D113), set by Telchar's own
+        // switch once the answer stands.
+        if let Some(m) = pick.mode() {
+            self.mode_next = Some(m);
+        }
+        self.mode_answered = pick.mode().is_some();
         // A plan this session's own turn asked approved: the work goes on
         // in Build, where edits are approved one by one (D112). Only once
         // the answer stands: a phone's that came first, or Claude Code
@@ -3815,7 +3841,7 @@ impl App {
                     relayed: *relayed,
                     peer: by.is_some(),
                 };
-                let opts = shape.options(fits.get());
+                let opts = shape.options_in(fits.get(), self.modes.offer());
                 let last = opts.len() - 1;
                 let picks: Vec<Pick> = opts.iter().map(|o| o.pick).collect();
                 // Where the highlight is: option 2 gone since (a resize)
@@ -3853,6 +3879,14 @@ impl App {
                         };
                     }
                     Some("permission.reject") => return self.answer_ask(Some(Pick::No)),
+                    // An edit ask's "allow all edits during this session"
+                    // (D113): Shift+Tab, as Claude Code's file prompts.
+                    Some("permission.edits_session") => {
+                        return match shape.edit_ask() && has(Pick::AcceptEdits) {
+                            true => self.answer_ask(Some(Pick::AcceptEdits)),
+                            false => None,
+                        };
+                    }
                     // A comment, where the highlighted option can send one.
                     Some("permission.amend") => {
                         if comments.on(*cursor) {
@@ -4619,10 +4653,8 @@ mod tests {
     fn tab_cycles_agents_and_leader_keys() {
         let mut a = App::new();
         assert_eq!(a.on_key(key(KeyCode::Tab)), Some(Action::CycleAgent(1)));
-        assert_eq!(
-            a.on_key(key(KeyCode::BackTab)),
-            Some(Action::CycleAgent(-1))
-        );
+        // Shift+Tab cycles the permission modes now (D113).
+        assert_eq!(a.on_key(key(KeyCode::BackTab)), Some(Action::CycleMode));
         assert_eq!(a.on_key(ctrl('x')), None);
         assert_eq!(
             a.on_key(key(KeyCode::Char('m'))),

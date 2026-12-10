@@ -230,6 +230,11 @@ pub const KEEP_OPTION: &str = "claudeCodeKeep";
 /// reports the turn took, [`report::message`]).
 pub const ADOPT_OPTION: &str = "claudeCodeAdopt";
 
+/// With Claude Code's own tools: the permission mode Telchar's session is
+/// in (D113), as Claude Code names it (`default`, `plan`, `auto` or
+/// `acceptEdits`). Unset: Claude Code's own settings decide. A read-only
+/// run ignores it.
+pub const PERMISSION_MODE_OPTION: &str = "claudeCodePermissionMode";
 /// The value of [`TOOLS_OPTION`] for Claude Code's own tools.
 pub const OWN_TOOLS: &str = "claude";
 /// The value of [`TOOLS_OPTION`] for Telchar's tools.
@@ -530,6 +535,13 @@ pub fn agent_request(p: &Provider, req: &Request) -> Result<registry::Request, E
         read_only: o.bool(READ_ONLY_OPTION).unwrap_or(false),
         protected: o.strings(PROTECTED_OPTION).unwrap_or_default(),
     });
+    // Only a mode Telchar sets, and never in a read-only run (D97, D113).
+    let permission_mode = own
+        .as_ref()
+        .filter(|own| !own.read_only)
+        .and_then(|_| o.str(PERMISSION_MODE_OPTION))
+        .filter(|m| query::settable(m))
+        .map(str::to_string);
     // A turn being shown calls none of Telchar's tools: its calls were
     // refused (D109), so none is read as one.
     let (tools, fallback_tools) = match &own {
@@ -598,6 +610,7 @@ pub fn agent_request(p: &Provider, req: &Request) -> Result<registry::Request, E
         own,
         fallback_tools,
         adopt,
+        permission_mode,
     })
 }
 

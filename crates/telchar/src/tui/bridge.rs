@@ -134,6 +134,14 @@ pub enum Ev {
     },
     /// A change that restarts Claude Code, confirmed (D109, Q6).
     Restart(Box<super::agents_host::Restart>),
+    /// Claude Code answered a permission mode change asked before the
+    /// mode switched (D113): the mode now in effect, its reason for
+    /// refusing, or `None` with no process.
+    ModeAsked {
+        session: String,
+        mode: telchar_core::permission_mode::Mode,
+        result: Option<Result<telchar_core::permission_mode::Mode, String>>,
+    },
     /// Close the tab of `session`, confirmed (D109, Q3).
     CloseTab(String),
     /// Leave session `from` for another in the same tab, confirmed (D109,

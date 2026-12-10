@@ -59,7 +59,8 @@ See [CLI](cli.md#telchar) for every flag.
   **ctrl+o** opens the per-step table.
 - **Tabs.** The open [session tabs](#session-tabs) along the top: each
   one's title, its status, and `+ New session` for a new one.
-- **Header.** The agent, model, session id and title.
+- **Header.** The agent, model, [permission mode](#permission-modes)
+  (`⏸ build mode on (shift+tab to cycle)`), and title.
 - **Status line.** First what runs beside
   the turn (`1 subagent · 2 shells`: a running subagent and the
   [background commands](#background-commands)), then context in use (the last call's tokens, and the share of
@@ -206,7 +207,8 @@ printing escape codes when the mouse moves: run `reset`.
 
 | Key | Action |
 |---|---|
-| **tab** / **shift+tab** | Next or previous primary agent (`build`, `plan`, your own). |
+| **tab** | Next primary agent (`build`, `plan`, your own). |
+| **shift+tab** | Next [permission mode](#permission-modes): build, plan, auto. |
 | **esc** | Interrupt the running turn; when idle, clear the prompt. |
 | **ctrl+c** | Interrupt a running turn; on an empty prompt, quit (pressed twice, below); otherwise clear the prompt. |
 | **ctrl+d** on an empty prompt | Quit (pressed twice, below). |
@@ -287,7 +289,7 @@ The commands Telchar runs, by where they apply:
   `app.toggle.paste_summary`.
 - **Session:** `app.exit`, `session.interrupt`, `session.background`,
   `command.palette.show`, `agent.cycle`, `agent.cycle.reverse`,
-  `agent.list`, `model.list`, `model.cycle_recent` and
+  `permission.mode.cycle`, `agent.list`, `model.list`, `model.cycle_recent` and
   `model.cycle_favorite` (and their `_reverse`), `variant.cycle`,
   `session.list`, `open.menu`, `session.move`, `session.new`,
   `session.copy.id`, `session.child.first`, `mcp.list`, `session.compact`,
@@ -1088,6 +1090,48 @@ On exit the UI prints the session and the command that continues it:
   Continue  telchar -s ses_19a4b2c3d4e123abc
 ```
 
+## Permission modes
+
+Each session tab runs in a permission mode ([D113](decisions/d113.md)),
+shown in the header beside the agent and model, and **shift+tab**
+cycles them: **Build → Plan → Auto → Build**.
+
+| Mode | Header | What it does |
+|---|---|---|
+| Build | `⏸ build mode on` | Your rules as they are: what they ask, you're asked. With one of your own primary agents current, the label names it (`⏸ review mode on`). |
+| Plan | `⏸ plan mode on` | The `plan` agent: it looks and plans, and doesn't edit. |
+| Auto | `⏵⏵ auto mode on` | Only with Claude Code's own tools (`claude-agent`) for now: Claude Code's own auto mode, where its classifier decides instead of asking you. |
+| Accept edits | `⏵⏵ accept edits on` | Outside the cycle. Edits inside the project run without asking; on Claude Code's route this is its `acceptEdits`. |
+
+- **Plan is the `plan` agent.** Entering it switches to `plan`, and
+  leaving it goes back to the agent you had, your own included. **tab**
+  still cycles the primary agents: landing on `plan` is Plan mode, and
+  the agent it lands on next fills the Build slot.
+- **Auto** shows in the cycle only where it is available: on Claude
+  Code's own tools, and never in a [read-only](permissions.md#read-only-runs) run. On
+  Telchar's own providers **shift+tab** skips it (Telchar's own auto mode
+  comes later). From Auto the next press goes to Build. If Claude Code
+  refuses auto mode (its account, plan or model doesn't allow it), the
+  mode stays where it was and Claude Code's reason is shown.
+- **Accept edits** isn't in the cycle: start in it with
+  `--permission-mode acceptEdits` or `"permissionMode": "acceptEdits"`,
+  or choose it in an answer (below). **shift+tab** from it goes to Plan.
+  On Telchar's own tools it lets an edit inside the project run when
+  no rule decides it; an `ask` rule, a secret-file guard and paths
+  outside the project still ask.
+- **Starting mode:** [`--permission-mode`](cli.md) for this run, else
+  `"permissionMode"` in the global
+  [`telchar.json`](configuration.md#permission-mode), else Build. With
+  neither, Claude Code's route leaves the mode to Claude Code's own
+  settings and shows the mode it says it is in. A mode that isn't
+  available (auto on Telchar's own providers) starts in Build and says
+  why. New tabs start in the starting mode; each tab keeps its own.
+- **Claude Code's own changes** show too: when Claude Code moves on by
+  itself (its plan approval, or its own fallback out of auto), the header
+  follows it.
+- The key is `permission.mode.cycle` in [key bindings](#key-bindings);
+  `agent.cycle.reverse` has no key by default.
+
 ## Asks
 
 A permission request is drawn in the transcript, under the last thing the
@@ -1164,14 +1208,21 @@ plan as markdown, not as raw JSON, and offers Claude Code's plan options
    …the plan…
 
  Would you like to proceed?
- ❯ 1. Yes, and manually approve edits
-   2. No, keep planning
+   1. Yes, and use auto mode
+   2. Yes, and accept edits
+ ❯ 3. Yes, and manually approve edits
+   4. No, keep planning
 
  Tab to amend · Esc to cancel
 ```
 
-**Yes** approves the plan, and once the turn ends a session in Telchar's
-**Plan** agent switches to **Build**, where each edit is asked about. An
+Each **Yes** approves the plan, and once the turn ends a session in
+Telchar's **Plan** agent switches to the Build slot's agent: **use auto
+mode** goes on in [Auto](#permission-modes) (offered only where auto mode
+is available), **accept edits** in accept edits, and **manually approve
+edits** in Build, where each edit is asked about. The mode is set by
+Telchar's own switch ([D113](decisions/d113.md)). The highlight starts on
+manual approval. An
 agent you chose yourself stays; with background agents running, the
 switch waits for them without asking, as other agent changes do
 ([D109](decisions/d109.md)). A plan a headless agent, another session or
@@ -1180,9 +1231,15 @@ and neither does an answer that didn't stand (a phone's came first, or
 Claude Code withdrew the ask). The ask says who asks when it isn't your
 turn, and Claude Code's reason, if it gave one, shows under the plan. **No** keeps Claude
 planning; **Tab** adds what to change. The record reads `✓ Plan
-approved: edits are approved one by one` or `✗ Kept planning · "…"`.
-Claude Code's options to go on in auto mode or accepting edits come with
-[D113](decisions/d113.md).
+approved: edits are approved one by one` (`✓ Plan approved: auto mode
+on`, `✓ Plan approved: accept edits on`) or `✗ Kept planning · "…"`. A
+plan someone else's turn asks offers only manual approval and No.
+
+**An edit to approve.** Claude Code's file edits (`Edit`, `Write`,
+`MultiEdit`, `NotebookEdit`) in your own turn also offer `Yes, allow all
+edits during this session (shift+tab)`: **shift+tab** or its number
+allows the edit and switches the tab to accept edits. It isn't offered
+when edits are accepted already.
 
 **Questions** are drawn the same way, in the transcript with their
 choices pinned above the input box:

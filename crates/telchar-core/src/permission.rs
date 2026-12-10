@@ -680,6 +680,9 @@ pub struct Gate {
     /// The sessions' buckets as private entries, made at the first check
     /// that needs them.
     private: Arc<std::sync::OnceLock<telchar_ai::claude_agent::guard::Guard>>,
+    /// Accept edits mode (D113), shared with clones: the root resources
+    /// are named from and the project's boundary. `None`: off.
+    accept_edits: Arc<Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>>,
 }
 
 impl Gate {
@@ -695,7 +698,46 @@ impl Gate {
             protected: Arc::default(),
             bucket: None,
             private: Arc::default(),
+            accept_edits: Arc::default(),
         }
+    }
+
+    /// Turn accept edits mode (D113) on, with the root resources are named
+    /// from and the project's boundary, or off (`None`). Clones share it.
+    pub fn set_accept_edits(&self, on: Option<(std::path::PathBuf, std::path::PathBuf)>) {
+        *self.accept_edits.lock().unwrap() = on;
+    }
+
+    /// Whether accept edits mode is on.
+    pub fn accepting_edits(&self) -> bool {
+        self.accept_edits.lock().unwrap().is_some()
+    }
+
+    /// Accept edits (D113): an edit, write or patch inside the project
+    /// that would ask only because no rule decides it runs without asking.
+    /// A rule that asks (configured, an agent's or a saved one), a secret
+    /// guard, a path outside the project, and every other action still
+    /// ask, as Claude Code's ask rules still prompt in its `acceptEdits`.
+    fn accepts_edit(&self, req: &Request, layers: &[&[Rule]]) -> bool {
+        let Some((root, boundary)) = self.accept_edits.lock().unwrap().clone() else {
+            return false;
+        };
+        if req.action != "edit" || req.access.is_some() || req.resources.is_empty() {
+            return false;
+        }
+        if self.guarded(&req.action, &req.resources) {
+            return false;
+        }
+        req.resources.iter().all(|r| {
+            inside(r, &root, &boundary)
+                && !layers.iter().flat_map(|l| l.iter()).any(|rule| {
+                    rule.policy.is_none() && rule.effect == Effect::Ask && {
+                        let ic = ignores_case(&req.action);
+                        wildcard::matches(&req.action, &rule.action, false)
+                            && wildcard::matches(r, &rule.resource, ic)
+                    }
+                })
+        })
     }
 
     /// Let this gate's agent read session `owner`'s shared folder without
@@ -1126,6 +1168,7 @@ impl Gate {
                 action: req.action.clone(),
                 resource: req.resources.join(", "),
             }),
+            Effect::Ask if self.accepts_edit(req, &[&self.rules, &granted, &durable]) => Ok(()),
             Effect::Ask => match self.ask(req) {
                 Reply::Once(_) => Ok(()),
                 Reply::Session(_) => {
@@ -1213,6 +1256,25 @@ impl Gate {
             (r, _) => r,
         }
     }
+}
+
+/// Whether a resource of an edit (named relative to `root` inside it,
+/// absolute outside) is inside the project's `boundary`: relative, with no
+/// `..`, and under the boundary once joined to the root.
+fn inside(resource: &str, root: &std::path::Path, boundary: &std::path::Path) -> bool {
+    let p = std::path::Path::new(resource);
+    if resource.is_empty() || resource.starts_with('~') || p.is_absolute() {
+        return false;
+    }
+    if p.components().any(|c| {
+        !matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    }) {
+        return false;
+    }
+    root.join(p).starts_with(boundary)
 }
 
 /// What answering "always" to `req` saves, as resource patterns for its
@@ -2308,6 +2370,96 @@ mod tests {
             title: String::new(),
             access: None,
         }
+    }
+
+    /// Counts the asks (accept edits' tests).
+    struct Asks(std::sync::atomic::AtomicUsize);
+    impl Asker for Asks {
+        fn ask(&self, _: &Request) -> Reply {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Reply::Reject(None)
+        }
+    }
+
+    fn accepting(rules: Vec<Rule>) -> (Gate, Arc<Asks>) {
+        let asker = Arc::new(Asks(Default::default()));
+        let g = Gate::new(rules, asker.clone());
+        let root = std::path::PathBuf::from("/nonexistent/proj");
+        g.set_accept_edits(Some((root.clone(), root)));
+        (g, asker)
+    }
+
+    fn asked(a: &Asks) -> usize {
+        a.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    // D113: accept edits lets an edit inside the project that only asked
+    // because no rule decided it run without asking.
+    #[test]
+    fn accept_edits_runs_an_unruled_edit_inside_the_project() {
+        let (g, a) = accepting(vec![]);
+        assert!(g.accepting_edits());
+        for r in [&["src/a.rs"][..], &["a.rs", "./b/c.rs"], &["."]] {
+            assert!(g.assert(&req("edit", r)).is_ok(), "{r:?}");
+        }
+        assert_eq!(asked(&a), 0);
+        // Off again: it asks.
+        g.set_accept_edits(None);
+        assert!(!g.accepting_edits());
+        assert!(g.assert(&req("edit", &["src/a.rs"])).is_err());
+        assert_eq!(asked(&a), 1);
+    }
+
+    // Negative: what still asks in accept edits.
+    #[test]
+    fn accept_edits_still_asks_rules_guards_other_actions_and_outside_paths() {
+        // A configured ask rule asks, as Claude Code's ask rules do.
+        let (g, a) = accepting(vec![Rule::new("edit", "src/*", Effect::Ask)]);
+        assert!(g.assert(&req("edit", &["src/a.rs"])).is_err());
+        assert_eq!(asked(&a), 1);
+        // One resource under an ask rule asks for the whole edit.
+        assert!(g.assert(&req("edit", &["b.rs", "src/a.rs"])).is_err());
+        assert_eq!(asked(&a), 2);
+        // A deny refuses without asking.
+        let (g, a) = accepting(vec![Rule::new("edit", "*", Effect::Deny)]);
+        assert!(g.assert(&req("edit", &["a.rs"])).is_err());
+        assert_eq!(asked(&a), 0);
+        // Outside the project, a parent step, the home folder: asked.
+        let (g, a) = accepting(vec![]);
+        for r in ["/etc/hosts", "../other/a.rs", "src/../../x", "~/x", ""] {
+            assert!(g.assert(&req("edit", &[r])).is_err(), "{r:?}");
+        }
+        assert_eq!(asked(&a), 5);
+        // Shell commands, reads and fetches aren't edits.
+        let (g, a) = accepting(vec![]);
+        for action in ["shell", "webfetch", "external_directory", "read"] {
+            assert!(g.assert(&req(action, &["x"])).is_err(), "{action}");
+        }
+        assert_eq!(asked(&a), 4);
+        // A secret guard is a floor.
+        let (g, a) = accepting(vec![Rule::new("edit", ".env", Effect::Ask).into_guard()]);
+        assert!(g.assert(&req("edit", &[".env"])).is_err());
+        assert_eq!(asked(&a), 1);
+        // A request about outside paths is never an edit inside.
+        let (g, a) = accepting(vec![]);
+        let mut r = req("edit", &["a.rs"]);
+        r.access = Some(Access::Write);
+        assert!(g.assert(&r).is_err());
+        assert_eq!(asked(&a), 1);
+    }
+
+    #[test]
+    fn accept_edits_is_shared_with_clones_and_reaches_only_inside_the_boundary() {
+        let asker = Arc::new(Asks(Default::default()));
+        let g = Gate::new(vec![], asker.clone());
+        let c = g.clone();
+        // The root is the home folder, too broad: the boundary is a folder
+        // under it, and a path elsewhere under the root is outside.
+        g.set_accept_edits(Some(("/h".into(), "/h/work".into())));
+        assert!(c.accepting_edits());
+        assert!(c.assert(&req("edit", &["work/a.rs"])).is_ok());
+        assert!(c.assert(&req("edit", &["notes/a.md"])).is_err());
+        assert_eq!(asked(&asker), 1);
     }
 
     #[test]

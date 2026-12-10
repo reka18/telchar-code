@@ -117,8 +117,8 @@ same keys as the global config, plus `path`, the repositories it applies to:
   (group or world writable, or owned by another user) is refused with an
   error naming it. A symlink must be yours, and so must what it leads to.
 - **Not settable here.** The global-only settings above (`swap`,
-  `claude_agent`, `shell.env.pass`, `update`) are ignored in a per-repo
-  file, with a warning in `telchar debug config`.
+  `claude_agent`, `shell.env.pass`, `update`, `permissionMode`) are
+  ignored in a per-repo file, with a warning in `telchar debug config`.
 
 A per-repo file is yours, in your own folder, so nothing in it is asked
 about: its `{env:}` and `{file:}`, providers, MCP servers and programs apply
@@ -155,6 +155,7 @@ is parsed:
 | `model` | none | Default model as `provider/model` (or `provider/model#variant`), or `{"providerID": "...", "model": "...", "variant": "..."}`. Unset (or on a disabled provider), a session runs the newest available chat model that takes and makes text: of a configured provider, a provider with a key, or a local server, by catalog release date. A configured `model` is used as given, even when its provider has no key. |
 | `disabled_providers` | `[]` | Providers never to use, by id: their models are not listed or picked, a model naming one is refused, and a default `model` on one is passed over. Every config file's list counts; a later file cannot turn a provider back on. |
 | `default_agent` | `build` | Primary agent for new sessions. |
+| `permissionMode` | none | The permission mode the interactive UI starts in: `build` (or `default`, `manual`), `plan`, `auto` or `acceptEdits`. Read only from your global `telchar.json`. See [Permission mode](#permission-mode). |
 | `small_model` | the session's model | The model that writes session titles, as `provider/model[#variant]`. See [Session titles](#session-titles). |
 | `title` | `true` | `false` names sessions after their first line, with no model request. See [Session titles](#session-titles). |
 | `shell` | `$SHELL`, else `/bin/zsh` on macOS and Bash (else `/bin/sh`) elsewhere | Shell the `shell` tool runs commands with (`<shell> -c`) and terminals start. A bare name is looked up on `PATH`; a shell that cannot be found falls back to the default, and so do Fish and Nushell for the `shell` tool, which needs POSIX `-c` scripts (terminals still start them). Also `{"path": ..., "env": {"pass": [...], "remove": [...]}}`: see [what commands see of your environment](#what-commands-see-of-your-environment). |
@@ -198,6 +199,31 @@ is parsed:
 
 Unknown keys are ignored, so a config written for a newer Telchar still
 loads.
+
+## Permission mode
+
+`"permissionMode"` sets the [permission mode](interactive-ui.md#permission-modes)
+the interactive UI starts in ([D113](decisions/d113.md)):
+
+```jsonc
+// ~/.config/telchar/telchar.json
+{ "permissionMode": "acceptEdits" }
+```
+
+- `build` (also `default` or `manual`): your rules as they are.
+- `plan`: the `plan` agent.
+- `auto`: auto mode, only with Claude Code's own tools (`claude-agent`)
+  for now. Elsewhere the UI starts in Build and says why.
+- `acceptEdits`: edits inside the project run without asking (outside
+  the Shift+Tab cycle).
+
+[`--permission-mode`](cli.md) overrides it for one run. It is read only
+from your global `telchar.json`: in a per-repo file, the file
+`$TELCHAR_CONFIG` names, or `$TELCHAR_CONFIG_CONTENT` it is ignored with
+a warning, so a repository's settings never choose how much is asked. A
+value that isn't a mode is reported when the UI starts, which then
+starts in Build. Unset, Claude Code's route leaves the mode to Claude
+Code's own settings.
 
 ## Providers and models
 

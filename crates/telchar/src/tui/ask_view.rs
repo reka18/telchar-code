@@ -223,13 +223,14 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
         rows_for(app, opts, *cursor, comment, w, waiting, flags)
     };
     // D108: a Claude Code prompt's rules fit, or option 2 goes.
-    let full = show(&shape.options(true), false, false, false);
+    let offer = app.modes.offer();
+    let full = show(&shape.options_in(true, offer), false, false, false);
     let room_for_rules = avail.saturating_sub(4);
     let fit = !*relayed
         || shape.remember().is_none()
         || full.iter().filter(|(_, k, _)| *k >= Keep::Question).count() <= room_for_rules;
     fits.set(fit);
-    let opts = shape.options(fit);
+    let opts = shape.options_in(fit, offer);
     let reason = *relayed && !fit;
     let mut rows = show(&opts, reason, scrolled, app.tip_showing);
     // Short of room: the optional rows go, least needed first.

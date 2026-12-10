@@ -520,6 +520,10 @@ struct State {
     stopping: bool,
     /// The start-up answer said the hooks it carried were registered.
     hooks_applied: bool,
+    /// Claude Code's permission mode as it last said (D113): its start-up
+    /// answer's `current_permission_mode`, a `system` message's
+    /// `permissionMode` (`init`, `status`), or its answer to a mode change.
+    mode: Option<String>,
 }
 
 impl State {
@@ -598,6 +602,24 @@ fn pop_running(q: &mut VecDeque<OwnTurn>) -> Option<OwnTurn> {
     }
 }
 
+/// The permission mode a top-level `system` message (`init`, `status`)
+/// says Claude Code is in (D113).
+fn reported_mode(m: &Value) -> Option<String> {
+    if m["type"] != "system" || !m["parent_tool_use_id"].is_null() {
+        return None;
+    }
+    m["permissionMode"]
+        .as_str()
+        .filter(|s| valid_mode(s))
+        .map(str::to_string)
+}
+
+/// A mode name as Claude Code writes them: a short word of letters, never
+/// text to show as it came.
+fn valid_mode(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
 fn bounded_push(v: &mut Vec<Report>, r: Report) {
     if v.len() >= report::MAX_REPORTS {
         v.remove(0);
@@ -609,6 +631,9 @@ fn bounded_push(v: &mut Vec<Report>, r: Report) {
 /// belongs to.
 fn take(s: &mut State, board: &Board, m: Value) {
     let kind = m["type"].as_str().unwrap_or_default().to_string();
+    if let Some(mode) = reported_mode(&m) {
+        s.mode = Some(mode);
+    }
     if kind == "assistant" || kind == "result" {
         s.persisted = true;
     }
@@ -749,8 +774,18 @@ impl Session {
             handler,
             guard,
         )?);
+        // The mode it was started in, until it says otherwise (D113).
+        let mode = match &launch.own {
+            Some(o) if o.read_only => Some("plan".to_string()),
+            Some(_) => launch
+                .permission_mode
+                .clone()
+                .filter(|m| super::query::settable(m)),
+            None => None,
+        };
         let state = Arc::new(Mutex::new(State {
             claude_id: id.clone(),
+            mode,
             ..State::default()
         }));
         let wake = Arc::new(Notify::new());
@@ -764,6 +799,12 @@ impl Session {
                 let r = process.request(init).await.and_then(|init| {
                     if init["hooks_applied"] == true {
                         state.lock().unwrap().hooks_applied = true;
+                    }
+                    if let Some(m) = init["current_permission_mode"]
+                        .as_str()
+                        .filter(|m| valid_mode(m))
+                    {
+                        state.lock().unwrap().mode = Some(m.to_string());
                     }
                     let probe = Probe::from_init(&init);
                     if let Some(e) = version_error_at(probe.version.as_deref(), &executable) {
@@ -1189,6 +1230,41 @@ impl Session {
             .map(|_| ())
     }
 
+    /// Claude Code's permission mode as it last said (D113), if it said.
+    pub fn mode(&self) -> Option<String> {
+        self.state.lock().unwrap().mode.clone()
+    }
+
+    /// Change Claude Code's permission mode (`set_permission_mode`, the
+    /// Agent SDK's `setPermissionMode`, D113): the mode now in effect,
+    /// which Claude Code may name (and which can differ from the one asked
+    /// for), else `mode`; or Claude Code's reason for refusing it (auto
+    /// mode its plan, model or settings don't allow, say), the mode then
+    /// unchanged. An answer that doesn't come within [`MODE_WAIT`] is a
+    /// refusal.
+    pub async fn set_permission_mode(&self, mode: &str) -> Result<String, String> {
+        let asked = self
+            .process
+            .request(json!({"subtype": "set_permission_mode", "mode": mode}));
+        let answer = match tokio::time::timeout(MODE_WAIT, asked).await {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(format!(
+                    "Claude Code didn't answer within {} seconds",
+                    MODE_WAIT.as_secs()
+                ))
+            }
+        };
+        let now = ["mode", "permission_mode", "permissionMode"]
+            .iter()
+            .find_map(|k| answer[*k].as_str())
+            .filter(|m| valid_mode(m))
+            .unwrap_or(mode)
+            .to_string();
+        self.state.lock().unwrap().mode = Some(now.clone());
+        Ok(now)
+    }
+
     pub async fn set_effort(&self, effort: Option<&str>) -> Result<(), String> {
         self.process
             .request(json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": effort}}))
@@ -1200,6 +1276,9 @@ impl Session {
 /// How long stopping waits for Claude Code to drain and exit before
 /// killing it.
 const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a mode change waits for Claude Code's answer.
+pub const MODE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long an interrupt waits for the turn to drain to its result.
 const DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);

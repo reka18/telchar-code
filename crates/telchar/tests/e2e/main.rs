@@ -54,6 +54,8 @@
 //!   serves only Bifrost's integration routes.
 //! - `worktree`: `run -w`.
 //! - `tui`: the interactive UI in a pseudo-terminal.
+//! - `modes`: the permission modes (D113): the label, Shift+Tab's cycle,
+//!   `--permission-mode` and `"permissionMode"`.
 //! - `mouse`: the UI's mouse modes on every path that hands the terminal
 //!   over (exit, `$EDITOR`, Ctrl+Z, a hand-off, a relaunch, a panic), and
 //!   the wheel.
@@ -109,6 +111,7 @@ mod headless;
 mod leave;
 mod limits;
 mod mcp;
+mod modes;
 mod mouse;
 mod oc_cli;
 mod omlx;

@@ -72,6 +72,12 @@ pub struct Config {
     /// its first message, with no model request.
     pub title: Option<bool>,
     pub default_agent: Option<String>,
+    /// The permission mode the interactive UI starts in (D113): `build`
+    /// (`default` and `manual` too), `plan`, `auto` or `acceptEdits`, as
+    /// `--permission-mode` takes them. Read only from the global config
+    /// file: a project can't choose how much is asked.
+    #[serde(rename = "permissionMode")]
+    pub permission_mode: Option<String>,
     /// Shell for the `shell` tool; defaults to `$SHELL`, then `/bin/sh`.
     /// Written as a path, or as `{"path": ..., "env": {...}}` where `env`
     /// is [`ShellEnv`] (which [`load_from`] takes out into `shell_env`).
@@ -1351,6 +1357,19 @@ pub fn strip_remote(v: &mut Value, source: &str, warnings: &mut Vec<String>) {
     }
 }
 
+/// Drop `permissionMode` (D113) from a source other than the global
+/// config file: a repository mustn't choose how much is asked.
+pub fn strip_permission_mode(v: &mut Value, source: &str, warnings: &mut Vec<String>) {
+    if v.as_object_mut()
+        .and_then(|o| o.remove("permissionMode"))
+        .is_some()
+    {
+        warnings.push(format!(
+            "{source}: permissionMode is read only from the global telchar.json, so it is ignored here"
+        ));
+    }
+}
+
 /// One config source [`load_from`] reads, in order.
 enum Entry {
     /// A config folder of your own whose agent and command files are read.
@@ -1461,6 +1480,7 @@ pub fn load_from(cwd: &Path, sources: &Sources) -> Result<Loaded> {
                 .is_some_and(|g| canonical.parent() == Some(g));
         if !global_file {
             strip_remote(&mut v, &path.display().to_string(), &mut warnings);
+            strip_permission_mode(&mut v, &path.display().to_string(), &mut warnings);
             strip_swap(&mut v, &path.display().to_string(), &mut swap_ignored);
             strip_tools(&mut v, &path.display().to_string(), &mut warnings);
             strip_claude_agent(
@@ -1488,6 +1508,7 @@ pub fn load_from(cwd: &Path, sources: &Sources) -> Result<Loaded> {
         }
         let mut v = parse(text, cwd).context("in $TELCHAR_CONFIG_CONTENT")?;
         strip_remote(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut warnings);
+        strip_permission_mode(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut warnings);
         strip_swap(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut swap_ignored);
         strip_tools(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut warnings);
         strip_claude_agent(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut claude_agent_ignored);
@@ -3453,6 +3474,52 @@ mod tests {
             l.warnings
         );
         assert!(crate::remote::settings::load_from(&global).unwrap().enabled);
+    }
+
+    // D113: the starting permission mode comes only from the global config
+    // file. A per-repo file, $TELCHAR_CONFIG and $TELCHAR_CONFIG_CONTENT
+    // can't start a session in auto mode, and each that tries is named in a
+    // warning (the repository's own file is never read at all).
+    #[test]
+    fn permission_mode_comes_only_from_the_global_config_file() {
+        let (_d, t) = tmp();
+        let (global, project) = (t.join("global"), project(&t));
+        let l = load_from(&project, &sources(&global)).unwrap();
+        assert_eq!(l.config.permission_mode, None);
+        write(
+            &global.join("telchar.json"),
+            r#"{"permissionMode": "acceptEdits"}"#,
+        );
+        let l = load_from(&project, &sources(&global)).unwrap();
+        assert_eq!(l.config.permission_mode.as_deref(), Some("acceptEdits"));
+        assert!(
+            !l.warnings.iter().any(|w| w.contains("permissionMode")),
+            "{:?}",
+            l.warnings
+        );
+        per_repo(&global, "a.json", &project, r#"{"permissionMode": "auto"}"#);
+        write(
+            &project.join(".telchar/telchar.json"),
+            r#"{"permissionMode": "auto"}"#,
+        );
+        let explicit = t.join("custom.json");
+        write(&explicit, r#"{"permissionMode": "auto"}"#);
+        let src = Sources {
+            file: Some(explicit),
+            content: Some(r#"{"permissionMode": "auto"}"#.into()),
+            ..sources(&global)
+        };
+        let l = load_from(&project, &src).unwrap();
+        assert_eq!(l.config.permission_mode.as_deref(), Some("acceptEdits"));
+        let warned: Vec<&String> = l
+            .warnings
+            .iter()
+            .filter(|w| w.contains("permissionMode is read only from the global"))
+            .collect();
+        assert_eq!(warned.len(), 3, "{:?}", l.warnings);
+        assert!(warned.iter().any(|w| w.contains("a.json")));
+        assert!(warned.iter().any(|w| w.contains("custom.json")));
+        assert!(warned.iter().any(|w| w.contains("TELCHAR_CONFIG_CONTENT")));
     }
 
     /// D96: whose tools Claude Code runs is set only in the global file; a

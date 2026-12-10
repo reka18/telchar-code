@@ -352,7 +352,7 @@ a grant on the session may use all of them: every grant is control.
  "features": ["watch", "control", "session_reply", "attachments", "undo", "diff", "jobs", "read_state",
               "media_meta", "detail_low", "tool_output", "snapshot_limit", "compression",
               "session_files", "share_upload", "artifacts", "claude_always", "agents",
-              "ask_comment"],
+              "ask_comment", "permission_mode"],
  "relay": "https://relay.example.com/",
  "addrs": ["192.168.1.20:61823", "100.64.0.7:61823"]}
 ```
@@ -397,6 +397,7 @@ listed:
 | `claude_always` | Answering `always` to a prompt Claude Code asks, one whose `permission` event has `"always": true` ([Answering prompts](#answering-prompts), [D108](decisions/d108.md)). |
 | `ask_comment` | A `permission` event's `options`, and a `comment` with any answer to it ([Answering prompts](#answering-prompts), [D112](decisions/d112.md)). |
 | `agents` | Claude Code's background agents ([D109](decisions/d109.md)): `agents` on each session, the [agents routes](#background-agents), the `agent_started`, `agent_progress` and `agent_ended` events, and `report` on a recorded report's `notice`. |
+| `permission_mode` | The session's permission mode ([D113](decisions/d113.md)): `permission_mode` on `session_status`, on each session in the list and in the snapshot. Changing it from a phone comes later. |
 | `sessions_host` | Starting, reopening and stopping background sessions ([Background sessions](#background-sessions)). Listed only while the host can start them. |
 
 With `sessions_host`, the machine also says what a phone may start
@@ -442,6 +443,8 @@ this device marked read (`null` before it marked any): see
 of Claude Code's background agents run in it ([Background
 agents](#background-agents)): 0 for a closed session and on other
 providers, so the list can say a session is still working.
+`permission_mode` is the session's [permission mode](#permission-modes)
+while a process holds it and knows it (absent otherwise).
 
 `GET /v1/sessions/{id}` adds:
 
@@ -456,6 +459,7 @@ providers, so the list can say a session is still working.
 | `last_seq` | As in the list: the newest stored record's seq, `null` with none. |
 | `history_changed_seq` | The record seq of the newest compaction, undo or redo in the stored history, 0 with none: see [Paging](#paging). |
 | `artifacts` | The session's bucket, newest first, as [records](#the-record); `[]` with none. A [low detail](#low-detail) snapshot has it too. |
+| `permission_mode` | The session's [permission mode](#permission-modes), when known. |
 
 While a turn runs, `messages` has the finished turns only, and
 `events_seq` is the seq just before the turn's `turn_start`: the running
@@ -629,12 +633,22 @@ Every event has an envelope:
 | `artifact` | `action` (`created`, `updated` or `removed`) and `artifact`, the item's [record](#the-record). Low detail streams carry it unchanged. |
 | `queued` | `count`, `next`: prompts waiting for the running turn. Reserved: nothing queues prompts yet (a device's message while a turn runs is 409 `busy`), so no machine sends it today. |
 | `done` | `error`: `null` when the turn ended cleanly, else why (`aborted`, `interrupted`, `cancelled`, or the failure). |
-| `session_status` | `busy: false`: the session really is idle now. It can come a little after `done`, for example after an abort. |
+| `session_status` | `busy: false`: the session really is idle now. It can come a little after `done`, for example after an abort. With `permission_mode` in `features`, it also carries `permission_mode` once the mode is known, and comes when the mode changes, with `busy` as it is then (`true` mid-turn). |
 | `reset` | `reason`. See [Resuming](#resuming). |
 | `session_granted` | Only on `GET /v1/events`, without an SSE id or seq ([D81](../DECISIONLOG.md#d81)): the device was just granted the envelope's `session` (`/mobile` typed in it). Load it with `GET /v1/sessions/{id}`; from now on this stream carries its events too. A client that isn't on `GET /v1/events` sees the session at its next `GET /v1/sessions`. |
 
 Clients ignore types and fields they don't know. Every boolean is a JSON
 boolean.
+
+### Permission modes
+
+`permission_mode` ([D113](decisions/d113.md)) is one of `build` (the
+user's rules as they are), `plan` (the plan agent), `auto` (auto mode),
+`acceptEdits` (edits in the project run without asking) or `auto_paused`
+(auto mode paused after its classifier blocked too much; Telchar doesn't
+send it yet). On Claude Code's own tools a mode Telchar never sets can
+show by Claude Code's name (`bypassPermissions`, `dontAsk`): a client
+shows an unknown value as given.
 
 **Merging.** Consecutive `text`, `reasoning`, `tool_output` (of one call),
 `child_text` and `child_reasoning` deltas are sent at most ten a second per
