@@ -77,10 +77,19 @@ pub(crate) fn run_interruptible(
             });
         }
         // SAFETY: swapping this process's SIGINT disposition and back.
-        let before = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        // `sigaction`, not `signal`: `signal` would put the handler back
+        // with SA_RESTART, so a prompt's `read` would restart on Ctrl-C
+        // instead of failing with EINTR.
+        let mut before: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+        ignore.sa_sigaction = libc::SIG_IGN;
+        unsafe {
+            libc::sigemptyset(&mut ignore.sa_mask);
+            libc::sigaction(libc::SIGINT, &ignore, &mut before);
+        }
         let status = cmd.status();
         unsafe {
-            libc::signal(libc::SIGINT, before);
+            libc::sigaction(libc::SIGINT, &before, std::ptr::null_mut());
         }
         status
     }

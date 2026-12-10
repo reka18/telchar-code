@@ -1255,6 +1255,7 @@ async fn run_turn(
     match ended {
         Ended::Done(r) => {
             if let Err(e) = r {
+                let e = crate::claude_setup::without_terminal(e);
                 log(format!("{} failed: {e:#}", m.id));
             }
             if let Some(b) = b {

@@ -237,7 +237,7 @@ from `settings.apiKey` in config.
 | `digitalocean` | per model: OpenAI Chat, Responses or Anthropic Messages | `DIGITALOCEAN_ACCESS_TOKEN`, or `telchar auth login digitalocean --oauth`; see [DigitalOcean](#digitalocean) | untested |
 | `snowflake-cortex` | per model: OpenAI Chat or Anthropic Messages | `SNOWFLAKE_CORTEX_TOKEN`, `SNOWFLAKE_CORTEX_PAT` (and `SNOWFLAKE_ACCOUNT`), or a login; see [Snowflake Cortex](#snowflake-cortex) | untested |
 | `sap-ai-core` | OpenAI Chat | `AICORE_SERVICE_KEY` (the service key JSON) and the deployment; see [SAP AI Core](#sap-ai-core) | untested |
-| `claude-agent` | your installed Claude Code | a Claude Code token (recommended, works over SSH) or Claude Code's own login; see [Claude Agent](#claude-agent-your-claude-code-login) | yes |
+| `claude-agent` | your installed Claude Code | Claude Code's own login, or a Claude Code token (recommended for headless agents and SSH-only use); see [Claude Agent](#claude-agent-your-claude-code-login) | yes |
 
 Only `anthropic`, `claude-agent`, `fireworks` and `omlx` have been tested
 with Telchar. The rest, and any provider you add or run locally, are marked
@@ -1433,7 +1433,13 @@ settings are not used and `settings.baseURL` takes a plain key.
 ### Claude Agent (your Claude Code login)
 
 `claude-agent` runs the `claude` you installed and signed in to (Claude
-Code, found on `PATH`, or set `TELCHAR_CLAUDE_PATH`). Telchar speaks to
+Code: `TELCHAR_CLAUDE_PATH`, else the first `claude` on `PATH`, else the
+native installer's `~/.local/bin/claude`, which Claude Code's installer
+doesn't put on `PATH`; `/login` and `telchar auth list` name the copy
+used). Without Claude Code, picking it offers to install it, verified
+against Anthropic's signed release manifest, or the API
+([Claude without Claude Code](getting-started.md#claude-without-claude-code),
+[D114](decisions/d114.md)). Telchar speaks to
 it the stream-json protocol
 the Claude Agent SDK uses: one long-running process per session, which
 stops after five minutes idle and resumes its Claude session next time (at
@@ -1441,8 +1447,19 @@ most four processes at once by default; see
 [Claude Code processes](#claude-code-processes-claude_agent)).
 Claude Code signs in one of two ways.
 
-**A Claude Code token (recommended).** `/login`, then Claude Pro/Max, then
-*Claude Code token*: Telchar runs `claude setup-token` on your terminal,
+**Claude Code's own login (first).** Any login Claude Code has works (a
+subscription, an API key, a cloud account), and Telchar never reads,
+stores or passes it. It keeps what a token can't: Remote Control and the
+claude.ai connectors. `/login`, then Claude Pro/Max, then *use your
+Claude Code login*: when Claude Code isn't logged in, Telchar runs
+`claude auth login` on your terminal (over SSH Claude Code shows a URL
+and you paste back the code it gives), then checks `claude auth status`
+and saves the models. On macOS the login is in the keychain, which an
+SSH session can't open: there, use a token.
+
+**A Claude Code token (recommended for headless agents and SSH-only
+use).** `/login`, then Claude Pro/Max, then *create a Claude Code token*:
+Telchar runs `claude setup-token` on your terminal,
 you approve it in the browser, and Telchar saves the token it prints and
 hands it to Claude Code as `CLAUDE_CODE_OAUTH_TOKEN` every time it starts
 `claude`. It works where Claude Code's own login can't be read, such as
@@ -1459,17 +1476,11 @@ password.
 - Telchar warns two weeks before it expires. *Paste a Claude Code token*
   saves one made elsewhere, and Sign out in `/login` removes it.
 
-**Claude Code's own login.** Any login Claude Code has works (a
-subscription, an API key, a cloud account), and Telchar never reads,
-stores or passes it. On macOS it is in the keychain, which an SSH session
-can't open: there, use a token.
-
 ```sh
 telchar auth login claude-agent --token   # runs claude setup-token, saves the token
 echo "$TOKEN" | telchar auth login claude-agent --token   # or saves one piped in
 telchar auth logout claude-agent          # removes the saved token
-claude auth login                           # or: Claude Code's own login, once
-telchar auth login claude-agent           # checks Claude Code and saves its models
+telchar auth login claude-agent           # Claude Code's own login (claude auth login when needed), then its models
 telchar models claude-agent               # the same check, then the model list
 telchar -m claude-agent/sonnet#high       # efforts are the variants Claude Code lists
 ```

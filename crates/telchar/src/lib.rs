@@ -26,6 +26,7 @@ mod agent_main;
 #[cfg(unix)]
 mod attach;
 mod busctl;
+mod claude_setup;
 mod claude_token;
 mod cli;
 #[cfg(unix)]

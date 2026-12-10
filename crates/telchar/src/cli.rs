@@ -3199,6 +3199,119 @@ fn read_token(create: bool) -> Result<String> {
     Ok(s)
 }
 
+/// Whether `provider` is one of Claude's rows: the API (`anthropic`) or
+/// Claude Code (`claude-agent`).
+fn is_claude(provider: &str) -> bool {
+    provider == "anthropic" || provider == telchar_core::providers::claude_agent::ID
+}
+
+/// `telchar auth login` for an Anthropic key, at the terminal: the key
+/// page offered, the key read without echo, saved and adopted.
+fn anthropic_key_login(cwd: &std::path::Path, file: &std::path::Path) -> Result<()> {
+    let url = telchar_core::providers::signin::key_page("anthropic");
+    if let Some(url) = url {
+        eprintln!("Create a key at {url}");
+        let open = read_line("Open it in the browser? [y/N] ")?.unwrap_or_default();
+        if is_yes(&open) {
+            telchar_core::mcp::oauth::open_browser(url);
+        }
+    }
+    let key = read_secret("API key for anthropic: ")?;
+    let loaded = login_config(cwd, None)?;
+    println!(
+        "{}",
+        save_key_login(file, &loaded, "anthropic", &key, Default::default(), true)?
+    );
+    adopt_after_login(cwd, "anthropic");
+    Ok(())
+}
+
+/// After Claude Code's login: the check, its models saved, and the
+/// newest adopted.
+async fn claude_code_checked(cwd: &std::path::Path, file: &std::path::Path) -> Result<()> {
+    let login = PluginLogin {
+        cwd: cwd.to_path_buf(),
+        ..Default::default()
+    };
+    let done = plugin_login(file, telchar_core::providers::claude_agent::ID, login)
+        .await?
+        .ok_or_else(|| anyhow!("Claude Code could not be checked"))?;
+    println!("{done}");
+    adopt_after_login(cwd, telchar_core::providers::claude_agent::ID);
+    Ok(())
+}
+
+/// Choosing Claude without Claude Code, at `telchar auth login` (D114):
+/// the API or a subscription, and for a subscription the confirmed
+/// install, then the login. Only at a terminal; piped input can't answer.
+/// `sign_out` is the provider whose saved login the picker offers to
+/// remove, as its other rows do.
+async fn claude_setup_at_terminal(
+    cwd: &std::path::Path,
+    file: &std::path::Path,
+    sign_out: Option<&str>,
+) -> Result<()> {
+    use crate::claude_setup::{self, Choice, Outcome};
+    let Some(mut tty) = claude_setup::Tty::open() else {
+        return Err(anyhow!("{}", claude_setup::NO_TERMINAL));
+    };
+    let outcome = match claude_setup::choose(&mut tty, sign_out.is_some()) {
+        Some(Choice::Subscription(picked)) => {
+            claude_setup::subscription(&mut tty, &claude_setup::Setup::here(), picked).await
+        }
+        Some(Choice::Api) => Outcome::UseApi,
+        Some(Choice::SignOut) => {
+            drop(tty);
+            let provider = sign_out.unwrap_or_default();
+            println!("{}", logout(file, provider)?);
+            return Ok(());
+        }
+        None => return Err(anyhow!("nothing was chosen")),
+    };
+    drop(tty);
+    match outcome {
+        Outcome::SignedIn(_) => claude_code_checked(cwd, file).await,
+        Outcome::Token(t) => {
+            println!("{}", crate::claude_token::save(file, &t.0)?);
+            crate::claude_token::restart_claude_code().await;
+            adopt_after_login(cwd, telchar_core::providers::claude_agent::ID);
+            Ok(())
+        }
+        Outcome::PasteToken => {
+            let t = read_secret(
+                "Claude Code token (paste the one `claude setup-token` printed; it is not shown): ",
+            )?;
+            println!("{}", crate::claude_token::save(file, &t)?);
+            adopt_after_login(cwd, telchar_core::providers::claude_agent::ID);
+            Ok(())
+        }
+        Outcome::NotSignedIn(f) => Err(anyhow!(
+            "Claude Code is installed ({}) but not signed in: run `telchar auth login claude-agent` again",
+            f.path.display()
+        )),
+        Outcome::UseApi => anthropic_key_login(cwd, file),
+        Outcome::Stopped => Err(anyhow!("Claude wasn't set up")),
+    }
+}
+
+/// Claude Code's own login entry at a terminal: `claude auth login` on
+/// it first when Claude Code isn't logged in (and no token is saved).
+fn claude_login_first(file: &std::path::Path) {
+    if !std::io::stdin().is_terminal()
+        || telchar_core::providers::claude_agent::token_in(file).is_some()
+    {
+        return;
+    }
+    let Some(found) = crate::claude_setup::find() else {
+        return;
+    };
+    if !crate::claude_setup::logged_in(&found.path) {
+        if let Err(e) = crate::claude_setup::auth_login_on_terminal(&found.path) {
+            eprintln!("couldn't run claude auth login: {e}");
+        }
+    }
+}
+
 /// `telchar auth login claude-agent --token`.
 fn token_login(file: &std::path::Path) -> Result<String> {
     let t = read_token(true)?;
@@ -3636,6 +3749,15 @@ async fn login_picker(cwd: &std::path::Path, target: &Target) -> Result<()> {
                 .unwrap_or_else(|| "nothing to sign in to".into())
         ));
     }
+    // Claude with no Claude Code here: the API or a subscription (D114).
+    if *target == Target::Own
+        && is_claude(&c.id)
+        && std::io::stdin().is_terminal()
+        && crate::claude_setup::find().is_none()
+    {
+        let sign_out = c.state.saved().then_some(c.id.as_str());
+        return claude_setup_at_terminal(cwd, &file, sign_out).await;
+    }
     // The ways in, then signing out when a login is saved.
     let mut rows: Vec<String> = c.methods.iter().map(|m| m.label.clone()).collect();
     if c.state.saved() && !matches!(target, Target::File(_)) {
@@ -3739,6 +3861,9 @@ async fn login_picker(cwd: &std::path::Path, target: &Target) -> Result<()> {
     };
     if let Target::Home(h) = target {
         paths::private_dir(&telchar_core::home::data_dir(h))?;
+    }
+    if *target == Target::Own && m.kind == signin::Kind::ClaudeCode {
+        claude_login_first(&file);
     }
     let done = run_login(&file, cwd, target.home(), req, LoginIo::terminal()).await?;
     println!("{done}");
@@ -3896,6 +4021,30 @@ async fn auth_cmd(cwd: &std::path::Path, what: AuthCmd) -> Result<()> {
                 }
                 return Ok(());
             }
+            let flagged = profile.is_some()
+                || enterprise.is_some()
+                || project.is_some()
+                || location.is_some()
+                || client_id.is_some()
+                || oauth
+                || register
+                || cli
+                || !fields.is_empty();
+            // Claude picked with no Claude Code here: the API or a
+            // subscription (D114).
+            if elsewhere.is_none() && !flagged && is_claude(&provider) {
+                if crate::claude_setup::find().is_none() {
+                    let terminal = std::io::stdin().is_terminal();
+                    if terminal {
+                        return claude_setup_at_terminal(cwd, &file, None).await;
+                    }
+                    if provider != "anthropic" {
+                        return Err(anyhow!("{}", crate::claude_setup::NO_TERMINAL));
+                    }
+                } else if provider != "anthropic" {
+                    claude_login_first(&file);
+                }
+            }
             let login = PluginLogin {
                 profile,
                 enterprise,
@@ -4003,7 +4152,19 @@ async fn auth_cmd(cwd: &std::path::Path, what: AuthCmd) -> Result<()> {
                 } else {
                     format!(" · {}", telchar_core::providers::verified::TAG)
                 };
+                // Which Claude Code is used, and where (D114).
+                let source = match crate::claude_setup::find() {
+                    Some(f) if id == telchar_core::providers::claude_agent::ID => {
+                        format!("{source} · Claude Code at {}", f.path.display())
+                    }
+                    _ => source,
+                };
                 println!("{id:<12} {source}{tag}");
+                if id == telchar_core::providers::claude_agent::ID
+                    && crate::claude_setup::find().is_some_and(|f| f.fallback)
+                {
+                    println!("             {}", telchar_ai::claude_agent::PATH_NOTE);
+                }
             }
         }
         AuthCmd::Logout { provider } => {
@@ -5040,6 +5201,9 @@ async fn run_one(cwd: PathBuf, args: RunArgs) -> Result<()> {
             db.set_meta(&session.id, store::ARCHIVED_META, None)?;
         }
     }
+    // Nobody can be asked here: a missing Claude Code says where to set
+    // it up (D114).
+    let result = result.map_err(crate::claude_setup::without_terminal);
     sink.done(
         &session.usage,
         result.as_ref().err().map(|e| e.to_string()),

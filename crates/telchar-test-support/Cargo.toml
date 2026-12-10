@@ -9,6 +9,11 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+# The fake Claude Code release server (D114): test keys, signatures, a
+# loopback HTTP server.
+pgp.workspace = true
+rand.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

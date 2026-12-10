@@ -51,6 +51,10 @@ pub fn all() -> Vec<Link> {
             "the project (web fetch user agent, gateway referer)",
         ),
         link(crate::upgrade::RELEASES, "releases (telchar upgrade)"),
+        link(
+            "https://claude.ai/install.sh",
+            "Claude Code's installer (manual steps when Telchar doesn't install it)",
+        ),
     ]);
     #[cfg(all(unix, feature = "remote"))]
     out.extend([

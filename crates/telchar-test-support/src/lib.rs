@@ -21,6 +21,8 @@
 //! [`retry_busy`] retries a spawn for a bounded time while it fails with
 //! [`std::io::ErrorKind::ExecutableFileBusy`].
 
+pub mod claude_release;
+
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};

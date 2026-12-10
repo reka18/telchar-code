@@ -1893,10 +1893,10 @@ async fn the_sign_in_picker_saves_a_masked_key_and_signs_out() {
     // Dropping the UI hangs up its terminal, which closes it.
 }
 
-// The sign-in picker's Claude Code entry runs the claude-agent check; with
-// no Claude Code installed it says what to install and run.
+// The sign-in picker with no Claude Code installed: picking Claude asks
+// the API or a subscription (D114), and Esc goes back.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_sign_in_picker_reports_a_missing_claude_code() {
+async fn the_sign_in_picker_asks_the_api_or_a_subscription_without_claude_code() {
     let Some(path) = no_claude_path() else {
         return;
     };
@@ -1911,39 +1911,15 @@ async fn the_sign_in_picker_reports_a_missing_claude_code() {
     ui.send(b"claude").await;
     ui.wait_for("Claude Pro/Max (Claude Code)").await;
     ui.send(b"\r").await;
-    ui.wait_for("use your Claude Code login").await;
-    // Past the two token entries to Claude Code's own login.
-    for _ in 0..2 {
-        ui.send(b"\x1b[B").await;
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    }
-    ui.send(b"\r").await;
-    ui.wait_for("Claude Code is not installed").await;
-    ui.wait_for("claude auth login").await;
-}
-
-// The token entry with no Claude Code: the terminal is handed over and
-// taken back, the error says to install it, and a token can be pasted.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_token_entry_without_claude_code_says_so_and_takes_a_paste() {
-    let Some(path) = no_claude_path() else {
-        return;
-    };
-    let e = Env::new();
-    e.config("http://127.0.0.1:9/v1", json!({}));
-    let Some(mut ui) = Ui::start_with(&e, "", &[path]) else {
-        return;
-    };
-    ui.wait_for("fake/m").await;
-    ui.send(b"/login\r").await;
-    ui.wait_for("type to filter").await;
-    ui.send(b"claude").await;
-    ui.wait_for("Claude Pro/Max (Claude Code)").await;
-    ui.send(b"\r").await;
-    ui.wait_for("works over SSH").await;
-    ui.send(b"\r").await;
-    ui.wait_for("isn't installed").await;
-    ui.wait_for("paste the token").await;
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.wait_for("Use your Claude subscription").await;
+    ui.wait_for("Use the API").await;
+    // Esc alone, or the terminal reads it with the next key as alt+key.
+    ui.send(b"\x1b").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Back in the list (its keys say so), with nothing installed.
+    ui.wait_on_screen("close esc").await;
+    assert!(!e.home.join(".local/bin/claude").exists());
 }
 
 // `telchar auth login` in a terminal, without a provider: the numbered

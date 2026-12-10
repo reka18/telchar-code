@@ -122,12 +122,15 @@ pub fn key_page(id: &str) -> Option<&'static str> {
     KEY_PAGES.iter().find(|(p, _)| *p == id).map(|(_, u)| *u)
 }
 
-/// The label of the Claude Code entry.
-pub const CLAUDE_CODE_LABEL: &str = "Claude Pro/Max: use your Claude Code login";
+/// The label of the Claude Code entry: Claude Code's own browser login,
+/// first among the Claude Pro/Max entries (D114).
+pub const CLAUDE_CODE_LABEL: &str =
+    "Claude Pro/Max: use your Claude Code login (browser; keeps Remote Control and connectors)";
 
-/// The label of the Claude Code token entry (recommended: no keychain).
+/// The label of the Claude Code token entry (no keychain: the default for
+/// headless agents).
 pub const CLAUDE_TOKEN_LABEL: &str =
-    "Claude Pro/Max: Claude Code token (recommended; works over SSH)";
+    "Claude Pro/Max: create a Claude Code token (recommended for headless agents and SSH-only use)";
 
 /// The label of the entry for pasting a token made elsewhere.
 pub const CLAUDE_TOKEN_PASTE_LABEL: &str = "Claude Pro/Max: paste a Claude Code token";
@@ -154,6 +157,24 @@ fn method(kind: Kind, label: &str, fields: Vec<Field>) -> Method {
     }
 }
 
+/// The Claude Pro/Max entries: Claude Code's own login first, then the
+/// token, then pasting one (D114).
+fn claude_methods() -> Vec<Method> {
+    vec![
+        method(Kind::ClaudeCode, CLAUDE_CODE_LABEL, vec![]),
+        method(
+            Kind::ClaudeToken { create: true },
+            CLAUDE_TOKEN_LABEL,
+            vec![],
+        ),
+        method(
+            Kind::ClaudeToken { create: false },
+            CLAUDE_TOKEN_PASTE_LABEL,
+            vec![],
+        ),
+    ]
+}
+
 /// The ways to sign in to `id`, first the one a pick runs by default.
 pub fn methods(id: &str, p: &ProviderConfig, env: &Env) -> Vec<Method> {
     let key = || {
@@ -163,33 +184,13 @@ pub fn methods(id: &str, p: &ProviderConfig, env: &Env) -> Vec<Method> {
         method(Kind::Key, "Paste an API key", fields)
     };
     match id {
-        "anthropic" => vec![
-            key(),
-            method(
-                Kind::ClaudeToken { create: true },
-                CLAUDE_TOKEN_LABEL,
-                vec![],
-            ),
-            method(
-                Kind::ClaudeToken { create: false },
-                CLAUDE_TOKEN_PASTE_LABEL,
-                vec![],
-            ),
-            method(Kind::ClaudeCode, CLAUDE_CODE_LABEL, vec![]),
-        ],
-        claude_agent::ID => vec![
-            method(
-                Kind::ClaudeToken { create: true },
-                CLAUDE_TOKEN_LABEL,
-                vec![],
-            ),
-            method(
-                Kind::ClaudeToken { create: false },
-                CLAUDE_TOKEN_PASTE_LABEL,
-                vec![],
-            ),
-            method(Kind::ClaudeCode, CLAUDE_CODE_LABEL, vec![]),
-        ],
+        // The API key first: this row is the API provider (D114).
+        "anthropic" => {
+            let mut out = vec![key()];
+            out.extend(claude_methods());
+            out
+        }
+        claude_agent::ID => claude_methods(),
         chatgpt::ID => vec![
             method(Kind::Browser { paste: true }, chatgpt::LABEL, vec![]),
             key(),
@@ -270,9 +271,13 @@ pub fn methods(id: &str, p: &ProviderConfig, env: &Env) -> Vec<Method> {
     }
 }
 
-/// What `id` needs instead of a login here.
-fn note(id: &str) -> Option<String> {
+/// What `id` needs instead of a login here, or for Claude Code which
+/// copy is used (D114).
+fn note(id: &str, env: &Env) -> Option<String> {
     match id {
+        claude_agent::ID => {
+            claude_agent::locate(env).map(|f| telchar_ai::claude_agent::describe_found(&f))
+        }
         sap::ID => Some(format!(
             "SAP AI Core takes a service key: set {} or settings.serviceKey",
             sap::KEY_VAR
@@ -397,7 +402,7 @@ pub fn choices(config: &Config, file: &Path, env: &Env) -> Vec<Choice> {
             Some(Choice {
                 methods: methods(&id, &p, env),
                 key_page: key_page(&id),
-                note: note(&id),
+                note: note(&id, env),
                 state: st,
                 name,
                 id,
@@ -498,10 +503,11 @@ mod tests {
         let kinds =
             |id: &str| -> Vec<Kind> { find(&c, id).methods.iter().map(|m| m.kind).collect() };
         assert_eq!(kinds("openai"), [Kind::Browser { paste: true }, Kind::Key]);
+        // Claude Code's own login first, then the token (D114).
         let token = [
+            Kind::ClaudeCode,
             Kind::ClaudeToken { create: true },
             Kind::ClaudeToken { create: false },
-            Kind::ClaudeCode,
         ];
         let mut anthropic = vec![Kind::Key];
         anthropic.extend(token);
@@ -548,5 +554,72 @@ mod tests {
             client_id_missing("snowflake-cortex", &p, &file, &env(&[])),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_codes_row_names_the_copy_used_and_its_login_comes_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("auth.json");
+        let home = d.path().join("home");
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let h = home.display().to_string();
+        let b = bin.display().to_string();
+        // No claude: no note.
+        let c = choices(
+            &Config::default(),
+            &file,
+            &env(&[("HOME", &h), ("PATH", &b)]),
+        );
+        assert_eq!(find(&c, "claude-agent").note, None);
+        assert_eq!(find(&c, "claude-agent").state, State::None);
+        // Only ~/.local/bin/claude: found, named, with the PATH note.
+        let launcher = home.join(".local/bin/claude");
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let c = choices(
+            &Config::default(),
+            &file,
+            &env(&[("HOME", &h), ("PATH", &b)]),
+        );
+        let row = find(&c, "claude-agent");
+        let note = row.note.clone().unwrap();
+        assert!(note.contains(&launcher.display().to_string()), "{note}");
+        assert!(note.contains("isn't on your PATH"), "{note}");
+        assert!(
+            row.state.signed_in(),
+            "Claude Code was found: {:?}",
+            row.state
+        );
+        // Claude Code's own login first, then the token, with its new label.
+        let labels: Vec<&str> = row.methods.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                CLAUDE_CODE_LABEL,
+                CLAUDE_TOKEN_LABEL,
+                CLAUDE_TOKEN_PASTE_LABEL
+            ]
+        );
+        assert!(CLAUDE_CODE_LABEL.contains("browser; keeps Remote Control and connectors"));
+        assert!(CLAUDE_TOKEN_LABEL.contains("recommended for headless agents and SSH-only use"));
+        let a = find(&c, "anthropic");
+        assert_eq!(a.methods[0].kind, Kind::Key, "the API key stays first");
+        assert_eq!(a.methods[1].kind, Kind::ClaudeCode);
+        // One on PATH: named, no note about PATH.
+        let on_path = bin.join("claude");
+        std::fs::write(&on_path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&on_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let c = choices(
+            &Config::default(),
+            &file,
+            &env(&[("HOME", &h), ("PATH", &b)]),
+        );
+        let note = find(&c, "claude-agent").note.clone().unwrap();
+        assert!(note.contains(&on_path.display().to_string()), "{note}");
+        assert!(!note.contains("PATH"), "{note}");
     }
 }

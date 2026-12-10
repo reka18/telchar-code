@@ -512,9 +512,8 @@ async fn auth_login_without_a_provider_or_terminal_prints_how_to_sign_in() {
     assert!(out.stderr.contains("name the provider"), "{}", out.both());
 }
 
-// `telchar auth login claude-agent` (the sign-in picker's Claude Code
-// entry) with no Claude Code installed: what to install and run, and
-// nothing saved.
+// `telchar auth login claude-agent` with no Claude Code installed and no
+// terminal to ask at: what to run at one (D114), and nothing saved.
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_code_login_reports_a_missing_claude_code() {
     if ["/usr/bin", "/bin"]
@@ -534,8 +533,9 @@ async fn claude_code_login_reports_a_missing_claude_code() {
     .await;
     assert_eq!(out.code, Some(1), "{}", out.both());
     assert!(
-        out.stderr.contains("Claude Code is not installed")
-            && out.stderr.contains("claude auth login"),
+        out.stderr.contains("Claude Code isn't installed")
+            && out.stderr.contains("telchar auth login claude-agent")
+            && out.stderr.contains("API key"),
         "{}",
         out.both()
     );
