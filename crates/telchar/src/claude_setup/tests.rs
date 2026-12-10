@@ -1034,7 +1034,8 @@ async fn a_failed_brew_offers_retry_the_api_and_the_manual_steps() {
     );
     // The manual steps name Homebrew's line, since brew is here.
     assert!(
-        t.said.contains("brew install --cask claude-code\n"),
+        t.said
+            .contains("or, with Homebrew:\n  brew install --cask claude-code\n"),
         "{}",
         t.said
     );
@@ -1106,4 +1107,50 @@ async fn a_cask_below_the_minimum_is_told_to_brew_upgrade() {
         t.said
     );
     assert!(!t.said.contains("claude update"), "{}", t.said);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn for_an_agent_a_cask_below_the_minimum_is_refused_before_any_token() {
+    let mut w = World::new();
+    w.with_brew("2.0.1");
+    let mut t = FakeTerm::new(&[Some("2"), Some("y")]);
+    let r = install_for_agent(&mut t, &w.setup, Picked(())).await;
+    let Err(ForAgent::TooOld(why)) = r else {
+        panic!("{r:?}: {}", t.said);
+    };
+    assert!(why.contains("2.0.1 is too old"), "{why}");
+    assert!(why.contains("Run `brew upgrade claude-code`."), "{why}");
+    assert!(t.said.contains(&why), "{}", t.said);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn for_an_agent_an_old_copy_already_there_is_refused_and_a_new_one_used() {
+    let w = World::new();
+    let p = w.home.join(".local/bin/claude");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    telchar_test_support::write_executable(&p, fake::fake_claude("2.0.1"));
+    let mut t = FakeTerm::new(&[]);
+    let r = install_for_agent(&mut t, &w.setup, Picked(())).await;
+    let Err(ForAgent::TooOld(why)) = r else {
+        panic!("{r:?}");
+    };
+    assert!(why.contains("Run `claude update`."), "{why}");
+    assert!(w.server.hits().is_empty(), "nothing is installed over it");
+    // A copy new enough is used as it is, asking nothing.
+    telchar_test_support::write_executable(&p, fake::fake_claude(VERSION));
+    let mut t = FakeTerm::new(&[]);
+    let f = install_for_agent(&mut t, &w.setup, Picked(()))
+        .await
+        .unwrap();
+    assert_eq!(f.path, p);
+    assert!(t.asked.is_empty());
+}
+
+#[test]
+fn one_brew_lookup_serves_the_row_and_the_manual_steps() {
+    let w = World::new();
+    let bin = PathBuf::from(w.setup.env["PATH"].clone());
+    telchar_test_support::write_executable(bin.join("brew"), "#!/bin/sh\nexit 0\n");
+    assert_eq!(find_brew(&w.setup.env, "macos"), Some(bin.join("brew")));
+    assert_eq!(find_brew(&w.setup.env, "linux"), None);
 }

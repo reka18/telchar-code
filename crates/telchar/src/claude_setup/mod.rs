@@ -83,7 +83,14 @@ pub fn manual_steps(brew: bool) -> String {
 
 /// The manual steps for this machine.
 pub fn manual_steps_here() -> String {
-    manual_steps(cfg!(target_os = "macos") && telchar_core::format::which("brew").is_some())
+    let env = telchar_ai::claude_agent::process_env();
+    manual_steps(find_brew(&env, std::env::consts::OS).is_some())
+}
+
+/// Homebrew's `brew` on `env`'s `PATH`, looked for on macOS only: the one
+/// lookup for the Homebrew row and the manual steps.
+fn find_brew(env: &std::collections::BTreeMap<String, String>, os: &str) -> Option<PathBuf> {
+    (os == "macos").then(|| on_path(env, "brew")).flatten()
 }
 
 /// What a read-only process says instead of installing (D97).
@@ -453,9 +460,7 @@ impl Setup {
 
     /// `brew` looked for on this setup's `PATH`, on macOS only.
     fn with_brew(mut self) -> Setup {
-        self.brew = (self.system.os == "macos")
-            .then(|| on_path(&self.env, "brew"))
-            .flatten();
+        self.brew = find_brew(&self.env, self.system.os);
         self
     }
 
@@ -482,15 +487,43 @@ pub async fn subscription(term: &mut dyn Term, setup: &Setup, picked: Picked) ->
 /// For a headless agent (the wizard): Claude Code installed when it's
 /// missing (the same confirmation, and the Homebrew row), without its
 /// login: the agent signs in with a token the wizard creates next.
+/// Its copy is then checked as [`login`] checks it: one below Telchar's
+/// minimum is refused, naming how that copy updates.
 pub async fn install_for_agent(
     term: &mut dyn Term,
     setup: &Setup,
     picked: Picked,
-) -> Option<Result<Found, Outcome>> {
-    match setup.find() {
-        Some(f) => Some(Ok(f)),
-        None => install_with_retry(term, setup, &picked).await,
+) -> Result<Found, ForAgent> {
+    let found = match setup.find() {
+        Some(f) => f,
+        None => match install_with_retry(term, setup, &picked).await {
+            Some(Ok(f)) => f,
+            Some(Err(Outcome::UseApi)) => return Err(ForAgent::UseApi),
+            _ => return Err(ForAgent::Stopped),
+        },
+    };
+    if let Some(why) = version_problem(&found) {
+        term.say(&why);
+        return Err(ForAgent::TooOld(why));
     }
+    Ok(found)
+}
+
+/// Why [`install_for_agent`] didn't give a usable copy.
+#[derive(Debug, PartialEq)]
+pub enum ForAgent {
+    UseApi,
+    Stopped,
+    /// Below Telchar's minimum version: what to run.
+    TooOld(String),
+}
+
+/// Why the copy at `found` can't be used: its version below Telchar's
+/// minimum (or unknown), with `brew upgrade claude-code` for a Homebrew
+/// cask and `claude update` otherwise.
+pub fn version_problem(found: &Found) -> Option<String> {
+    let version = reported_version(&found.path).ok();
+    telchar_ai::claude_agent::probe::version_error_at(version.as_deref(), &found.path)
 }
 
 /// Install, offering after a failure to try again, the API, or the manual
@@ -1031,10 +1064,7 @@ pub const LOGIN_ROWS: [(&str, &str); 2] = [
 
 /// Sign in a working `claude`: its version checked first.
 pub fn login(term: &mut dyn Term, found: &Found) -> Outcome {
-    let version = reported_version(&found.path).ok();
-    if let Some(why) =
-        telchar_ai::claude_agent::probe::version_error_at(version.as_deref(), &found.path)
-    {
+    if let Some(why) = version_problem(found) {
         term.say(&why);
         return Outcome::Stopped;
     }

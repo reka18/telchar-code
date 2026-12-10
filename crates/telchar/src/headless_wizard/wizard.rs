@@ -119,6 +119,9 @@ pub trait Backend {
     fn worktrees(&self, agent: &str, repo: &Path) -> Vec<WorktreeRow>;
     /// The `claude` Telchar would run, if Claude Code is installed (D114).
     fn claude(&self) -> Option<telchar_ai::claude_agent::Found>;
+    /// Why that copy can't be used: its version below Telchar's minimum,
+    /// with how it updates.
+    fn claude_problem(&self, found: &telchar_ai::claude_agent::Found) -> Option<String>;
     /// The user's per-repo config files that match repository `repo`, by
     /// file name.
     fn repo_config(&self, repo: &Path) -> Result<Vec<String>, String>;
@@ -392,9 +395,18 @@ pub struct Wizard {
     /// The review's per-repo config files: repository, file name, and
     /// whether it's copied.
     pub repo_files: Vec<(String, String, bool)>,
-    /// The folder added to the agent's saved `PATH` so its service finds
-    /// Claude Code (D114), said on the review.
-    pub path_added: Option<PathBuf>,
+}
+
+/// What the agent's saved `PATH` needs for its service to find Claude
+/// Code (D114), worked out from the final answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudePath {
+    /// Nothing to change.
+    Fine,
+    /// Add this folder.
+    Add(PathBuf),
+    /// It can't be put right on `PATH`: why, for the review.
+    Note(String),
 }
 
 fn key_is(k: &KeyEvent, code: KeyCode) -> bool {
@@ -545,7 +557,6 @@ impl Wizard {
             to_review: false,
             prune: Vec::new(),
             repo_files: Vec::new(),
-            path_added: None,
             a,
         };
         if w.a.path.is_none() {
@@ -1166,7 +1177,12 @@ impl Wizard {
                     // Claude with no Claude Code here: ask first (D114).
                     None if claude => self.go(b, Screen::ClaudeChoice),
                     Some(found) if p.id == telchar_core::providers::claude_agent::ID => {
-                        self.claude_on_path(&found);
+                        // Too old to run: say how to update it, and go no
+                        // further (no token is made, nothing is saved).
+                        if let Some(why) = b.claude_problem(&found) {
+                            self.note = why;
+                            return Action::None;
+                        }
                         self.after_provider(b);
                     }
                     _ => self.after_provider(b),
@@ -1885,34 +1901,46 @@ impl Wizard {
         self.go(b, Screen::Credential);
     }
 
-    /// Make sure the agent's saved `PATH` has the folder `claude` is in,
-    /// so its service finds it; the review says so when it's added.
-    fn claude_on_path(&mut self, found: &telchar_ai::claude_agent::Found) {
-        let Some(dir) = found.path.parent() else {
-            return;
+    /// What the agent's saved `PATH` needs so its service finds the
+    /// `claude` Telchar uses, from the final provider: only for
+    /// `claude-agent`, only an absolute folder holding a file named
+    /// `claude`, and never a folder with a `:` (it can't go on `PATH`).
+    pub fn claude_path(&self, b: &dyn Backend) -> ClaudePath {
+        if self.a.provider.as_deref() != Some(telchar_core::providers::claude_agent::ID) {
+            return ClaudePath::Fine;
+        }
+        let Some(found) = b.claude() else {
+            return ClaudePath::Fine;
         };
+        let (Some(dir), true) = (found.path.parent(), found.path.is_absolute()) else {
+            return ClaudePath::Fine;
+        };
+        let home = b.home();
+        if found.path.file_name().is_none_or(|n| n != "claude") {
+            return ClaudePath::Note(format!(
+                "Claude Code here is {}, not a file named claude, so the agent's service won't find it on PATH; set TELCHAR_CLAUDE_PATH for it",
+                shown(&found.path, &home)
+            ));
+        }
+        if dir.to_string_lossy().contains(':') {
+            return ClaudePath::Note(format!(
+                "Claude Code's folder {} has a ':' in its name, so it can't go on PATH",
+                shown(dir, &home)
+            ));
+        }
         let path = self.a.path.clone().unwrap_or_default();
         if std::env::split_paths(&path).any(|d| d == dir) {
-            return;
+            return ClaudePath::Fine;
         }
-        self.a.path = Some(if path.is_empty() {
-            dir.display().to_string()
-        } else {
-            format!("{path}:{}", dir.display())
-        });
-        self.path_added = Some(dir.to_path_buf());
+        ClaudePath::Add(dir.to_path_buf())
     }
 
     /// Claude Code was installed for the subscription: the agent uses
     /// `claude-agent` with a Claude Code token (the default for headless
     /// agents, D114 Q4), from `token` (`claude setup-token` run after the
-    /// install), and its `PATH` finds the copy.
-    pub fn claude_installed(
-        &mut self,
-        b: &dyn Backend,
-        found: &telchar_ai::claude_agent::Found,
-        token: Result<Option<String>, String>,
-    ) {
+    /// install). Its saved `PATH` gets the copy's folder at the review
+    /// ([`Wizard::claude_path`]).
+    pub fn claude_installed(&mut self, b: &dyn Backend, token: Result<Option<String>, String>) {
         let id = telchar_core::providers::claude_agent::ID;
         let Some(p) = self.providers.iter().find(|p| p.id == id).cloned() else {
             self.note = "Claude Code is installed, but its provider isn't offered here".into();
@@ -1935,7 +1963,14 @@ impl Wizard {
                     .position(|m| matches!(m.kind, Kind::ClaudeToken { .. }))
             })
             .unwrap_or(0);
-        self.claude_on_path(found);
+        // Esc from here goes back to the provider, not to the question
+        // about installing.
+        if self.screen == Screen::ClaudeChoice {
+            if self.history.last() == Some(&Screen::Provider) {
+                self.history.pop();
+            }
+            self.screen = Screen::Provider;
+        }
         self.go(b, Screen::Credential);
         self.token_made(b, token);
     }
@@ -1943,6 +1978,19 @@ impl Wizard {
     /// The plan the review screen saves, checked.
     pub fn plan(&self, b: &dyn Backend) -> Result<Plan, String> {
         let mut a = self.a.clone();
+        if a.provider.as_deref() == Some(telchar_core::providers::claude_agent::ID) {
+            if let Some(why) = b.claude().and_then(|f| b.claude_problem(&f)) {
+                return Err(why);
+            }
+        }
+        if let ClaudePath::Add(dir) = self.claude_path(b) {
+            let path = a.path.clone().unwrap_or_default();
+            a.path = Some(if path.is_empty() {
+                dir.display().to_string()
+            } else {
+                format!("{path}:{}", dir.display())
+            });
+        }
         let sign = match self.sign {
             SignChoice::Keep => SignPlan::Keep,
             SignChoice::YouSign => SignPlan::YouSign,
@@ -2035,11 +2083,13 @@ impl Wizard {
             out.push(format!("Gateway       {u}"));
         }
         out.push(format!("Sign-in       {}", self.cred.describe()));
-        if let Some(d) = &self.path_added {
-            out.push(format!(
+        match self.claude_path(b) {
+            ClaudePath::Add(d) => out.push(format!(
                 "PATH          adds {}, where Claude Code is, to its saved PATH",
-                shown(d, &home)
-            ));
+                shown(&d, &home)
+            )),
+            ClaudePath::Note(why) => out.push(format!("PATH          not changed: {why}")),
+            ClaudePath::Fine => {}
         }
         out.push(format!(
             "Agent         {}{}",

@@ -346,8 +346,8 @@ pub fn fake_codesign(dir: &Path, log: &Path, ok: bool) -> std::path::PathBuf {
 /// A fake Homebrew `brew` at `dir/brew`: it records each run's arguments
 /// in `log`; `install --cask claude-code` puts the fake `claude` (reporting
 /// `version`) into `prefix/Caskroom/claude-code/<version>/claude` and links
-/// it from `bin/claude`, as the cask does. It fails when `log` ends in a
-/// line `fail`. It never touches `$HOME`.
+/// it from `bin/claude`, as the cask does. It fails when `log` has a line
+/// that is just `fail` (write one there first). It never touches `$HOME`.
 pub fn fake_brew(
     dir: &Path,
     version: &str,

@@ -32,6 +32,8 @@ struct Fake {
     asked: RefCell<Vec<(Answers, Cred)>>,
     /// The `claude` found, if Claude Code is installed.
     claude: Option<telchar_ai::claude_agent::Found>,
+    /// Why that copy can't be used (too old), if it can't.
+    claude_problem: Option<String>,
 }
 
 fn fake() -> Fake {
@@ -136,6 +138,7 @@ fn fake() -> Fake {
             path: PathBuf::from("/opt/bin/claude"),
             fallback: false,
         }),
+        claude_problem: None,
         _dir: dir,
     }
 }
@@ -249,6 +252,9 @@ impl Backend for Fake {
     }
     fn claude(&self) -> Option<telchar_ai::claude_agent::Found> {
         self.claude.clone()
+    }
+    fn claude_problem(&self, _: &telchar_ai::claude_agent::Found) -> Option<String> {
+        self.claude_problem.clone()
     }
 }
 
@@ -1447,42 +1453,138 @@ fn with_claude_code_installed_nothing_is_asked() {
     enter(&mut w, &b);
     assert_eq!(w.screen, Screen::Credential);
     assert!(!w.subscription_picked());
-    // /opt/bin is on the saved PATH already: nothing added.
-    assert_eq!(w.path_added, None);
-    assert_eq!(w.a.path.as_deref(), Some("/opt/bin:/usr/bin:/bin"));
+    // /opt/bin is on the saved PATH already: nothing to add.
+    assert_eq!(w.claude_path(&b), ClaudePath::Fine);
+}
+
+fn found_at(path: PathBuf) -> Option<telchar_ai::claude_agent::Found> {
+    Some(telchar_ai::claude_agent::Found {
+        path,
+        fallback: true,
+    })
+}
+
+/// To the review on claude-agent with a pasted token.
+fn claude_to_review(w: &mut Wizard, b: &Fake) {
+    to_providers(w, b);
+    typed(w, b, "claude");
+    enter(w, b);
+    assert_eq!(w.screen, Screen::Credential, "{}", w.note);
+    w.token_made(b, Ok(Some("sk-ant-oat01-made".into())));
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+    while w.screen != Screen::Review {
+        let at = w.screen;
+        enter(w, b);
+        assert_ne!(w.screen, at, "stuck on {at:?}: {}", w.note);
+    }
 }
 
 #[test]
-fn a_claude_off_the_saved_path_is_added_to_it_and_the_review_says_so() {
+fn a_claude_off_the_saved_path_is_added_at_saving_and_the_review_says_so() {
     let mut b = fake();
-    let launcher = b.home.join(".local/bin/claude");
-    b.claude = Some(telchar_ai::claude_agent::Found {
-        path: launcher.clone(),
-        fallback: true,
-    });
+    b.claude = found_at(b.home.join(".local/bin/claude"));
     let mut w = Wizard::new(&b, Some("worker"), None);
-    to_providers(&mut w, &b);
-    typed(&mut w, &b, "claude");
-    enter(&mut w, &b);
-    assert_eq!(w.screen, Screen::Credential);
+    claude_to_review(&mut w, &b);
     let dir = b.home.join(".local/bin");
-    assert_eq!(w.path_added.as_deref(), Some(dir.as_path()));
-    assert_eq!(
-        w.a.path,
-        Some(format!("/opt/bin:/usr/bin:/bin:{}", dir.display()))
-    );
+    assert_eq!(w.claude_path(&b), ClaudePath::Add(dir.clone()));
     let review = w.review(&b).join("\n");
     assert!(
         review.contains("PATH          adds ~/.local/bin, where Claude Code is"),
         "{review}"
     );
-    // Picking it again adds nothing twice.
-    press(&mut w, &b, KeyCode::Esc);
-    enter(&mut w, &b);
+    // The draft is untouched; the plan saves the addition, once.
+    assert_eq!(w.a.path.as_deref(), Some("/opt/bin:/usr/bin:/bin"));
+    let plan = w.plan(&b).unwrap();
     assert_eq!(
-        w.a.path.as_deref().unwrap().matches(".local/bin").count(),
-        1
+        plan.answers.path,
+        Some(format!("/opt/bin:/usr/bin:/bin:{}", dir.display()))
     );
+}
+
+#[test]
+fn going_back_to_another_provider_adds_nothing_to_the_path() {
+    let mut b = fake();
+    b.claude = found_at(b.home.join(".local/bin/claude"));
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_providers(&mut w, &b);
+    typed(&mut w, &b, "claude");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Credential);
+    // Esc to the providers, and another one.
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Provider);
+    typed(&mut w, &b, "gate");
+    enter(&mut w, &b);
+    assert_eq!(w.a.provider.as_deref(), Some("gateway"));
+    assert_eq!(w.claude_path(&b), ClaudePath::Fine);
+    typed(&mut w, &b, "sk-pasted-SECRET");
+    while w.screen != Screen::Review {
+        let at = w.screen;
+        enter(&mut w, &b);
+        assert_ne!(w.screen, at, "stuck on {at:?}: {}", w.note);
+    }
+    let review = w.review(&b).join("\n");
+    assert!(!review.contains("PATH  "), "{review}");
+    assert_eq!(
+        w.plan(&b).unwrap().answers.path.as_deref(),
+        Some("/opt/bin:/usr/bin:/bin")
+    );
+}
+
+#[test]
+fn only_an_absolute_folder_holding_claude_without_a_colon_is_added() {
+    // A $TELCHAR_CLAUDE_PATH copy with another name: said, not added.
+    let mut b = fake();
+    b.claude = found_at(b.home.join("tools/claude-code-2"));
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    claude_to_review(&mut w, &b);
+    let ClaudePath::Note(why) = w.claude_path(&b) else {
+        panic!("{:?}", w.claude_path(&b));
+    };
+    assert!(why.contains("TELCHAR_CLAUDE_PATH"), "{why}");
+    assert!(w
+        .review(&b)
+        .join("\n")
+        .contains("PATH          not changed:"));
+    assert_eq!(
+        w.plan(&b).unwrap().answers.path.as_deref(),
+        Some("/opt/bin:/usr/bin:/bin")
+    );
+    // A folder with a ':' can't go on PATH.
+    let mut b = fake();
+    b.claude = found_at(b.home.join("odd:dir/claude"));
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    claude_to_review(&mut w, &b);
+    assert!(matches!(w.claude_path(&b), ClaudePath::Note(n) if n.contains("':'")));
+    // A relative path: nothing.
+    let mut b = fake();
+    b.claude = found_at(PathBuf::from("bin/claude"));
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    claude_to_review(&mut w, &b);
+    assert_eq!(w.claude_path(&b), ClaudePath::Fine);
+}
+
+#[test]
+fn an_old_claude_already_there_goes_no_further_and_isnt_saved() {
+    let mut b = fake();
+    b.claude_problem = Some(
+        "Claude Code 2.0.1 is too old; 2.1.248 or later is required. Run `claude update`.".into(),
+    );
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_providers(&mut w, &b);
+    typed(&mut w, &b, "claude");
+    assert_eq!(enter(&mut w, &b), Action::None);
+    assert_eq!(w.screen, Screen::Provider, "no token is asked for");
+    assert!(w.note.contains("Run `claude update`"), "{}", w.note);
+    // An agent already on claude-agent can't be saved either.
+    let mut b = fake();
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    claude_to_review(&mut w, &b);
+    b.claude_problem = Some("too old. Run `brew upgrade claude-code`.".into());
+    let e = w.plan(&b).unwrap_err();
+    assert!(e.contains("brew upgrade claude-code"), "{e}");
+    assert_eq!(enter(&mut w, &b), Action::None);
+    assert!(w.note.contains("brew upgrade claude-code"), "{}", w.note);
 }
 
 #[test]
@@ -1493,29 +1595,29 @@ fn after_the_install_the_agent_takes_a_claude_code_token() {
     typed(&mut w, &b, "anthropic");
     enter(&mut w, &b);
     assert_eq!(enter(&mut w, &b), Action::InstallClaude);
-    let found = telchar_ai::claude_agent::Found {
-        path: b.home.join(".local/bin/claude"),
-        fallback: true,
-    };
     // `claude setup-token` printed a token: the subscription through
-    // claude-agent, with the token, and the PATH finds the copy.
-    w.claude_installed(&b, &found, Ok(Some("sk-ant-oat01-made".into())));
+    // claude-agent, with the token.
+    w.claude_installed(&b, Ok(Some("sk-ant-oat01-made".into())));
     assert_eq!(w.a.provider.as_deref(), Some("claude-agent"));
     assert_eq!(w.screen, Screen::Model, "{}", w.note);
     assert_eq!(w.cred, Cred::Token(Secret("sk-ant-oat01-made".into())));
-    assert!(w.path_added.is_some());
     // Esc from the model goes to the token's screen, the default source
-    // being the token Claude Code makes.
+    // being the token Claude Code makes; Esc again goes to the providers,
+    // not back to the question about installing.
     press(&mut w, &b, KeyCode::Esc);
     assert_eq!(w.screen, Screen::Credential);
     assert_eq!(w.sources(&b).first(), Some(&Source::SetupToken));
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Provider);
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Repository);
 
     // No token Telchar could read: paste one.
     let mut w = Wizard::new(&b, Some("worker"), None);
     to_providers(&mut w, &b);
     typed(&mut w, &b, "claude");
     enter(&mut w, &b);
-    w.claude_installed(&b, &found, Ok(None));
+    w.claude_installed(&b, Ok(None));
     assert_eq!(w.screen, Screen::Credential);
     assert_eq!(w.source, Source::Paste);
     assert!(w.note.contains("paste it"), "{}", w.note);
