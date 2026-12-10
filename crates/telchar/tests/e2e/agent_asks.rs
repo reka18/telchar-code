@@ -404,7 +404,9 @@ async fn the_ui_shows_an_agents_ask_as_its_permission_prompt() {
     ui.wait_for("/help for commands").await;
     ui.send(b"ask-api\r").await;
     ui.wait_for("requested by api (headless agent)").await;
-    ui.wait_for("asked by api, working on your request").await;
+    // The ask wraps wherever the temp path ends, even inside a word, so
+    // only its short start is waited for.
+    ui.wait_for("(asked by api").await;
     // Allow once: Enter starts on Yes (D112).
     ui.wait_for("Do you want to proceed?").await;
     ui.send(b"\r").await;
