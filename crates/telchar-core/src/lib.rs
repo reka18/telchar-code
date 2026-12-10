@@ -9,6 +9,7 @@ pub mod approvals;
 pub mod artifact;
 pub mod attachment;
 pub mod auth;
+pub mod auto_mode;
 pub mod automation;
 pub mod blob;
 pub mod bus;

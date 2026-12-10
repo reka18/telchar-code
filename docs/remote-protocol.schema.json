@@ -1985,7 +1985,7 @@
               "type": "boolean"
             },
             "permission_mode": {
-              "description": "The session's permission mode (D113, feature permission_mode): build (Claude Code's default; the agent in the Build slot is the session's agent), plan, auto, acceptEdits, or auto_paused (auto mode went back to asking after too many blocks). A mode only Claude Code's own settings start in comes by Claude Code's name (bypassPermissions, dontAsk): show it as given. Absent until the machine knows it, and from machines without the feature.",
+              "description": "The session's permission mode (D113, feature permission_mode): build (Claude Code's default; the agent in the Build slot is the session's agent), plan, auto, acceptEdits, or auto_paused (Telchar's own auto mode went back to asking after 3 blocks in a row or 20 in the session, until a call is approved). A mode only Claude Code's own settings start in comes by Claude Code's name (bypassPermissions, dontAsk): show it as given. Absent until the machine knows it, and from machines without the feature.",
               "type": "string",
               "minLength": 1,
               "examples": [

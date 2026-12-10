@@ -196,6 +196,9 @@ async fn the_starting_mode_is_passed_as_claude_codes_flag() {
         let e = start(vec![startup_in(flag), turn(flag, "HI"), expect_interrupt()]);
         let mut s = session(&e);
         s.set_permission_mode(Some(mode));
+        // Claude Code's own auto mode decides on its tools: Telchar's
+        // classifier is never set on its gate (D113).
+        assert!(s.gate_for_bus().auto().is_none(), "{mode:?}");
         let seen = prompt(&mut s, "Say hi.").await;
         assert_eq!(seen.text, "HI");
         let run = &sessions(&e.fake)[0];

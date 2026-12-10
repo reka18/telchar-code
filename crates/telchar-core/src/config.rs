@@ -78,6 +78,11 @@ pub struct Config {
     /// file: a project can't choose how much is asked.
     #[serde(rename = "permissionMode")]
     pub permission_mode: Option<String>,
+    /// Telchar's own auto mode (D113): the classifier model, its rules and
+    /// whether auto mode is offered at all. Read only from the global
+    /// config file: a repository mustn't widen what the classifier trusts.
+    #[serde(rename = "autoMode")]
+    pub auto_mode: Option<crate::auto_mode::AutoModeConfig>,
     /// Shell for the `shell` tool; defaults to `$SHELL`, then `/bin/sh`.
     /// Written as a path, or as `{"path": ..., "env": {...}}` where `env`
     /// is [`ShellEnv`] (which [`load_from`] takes out into `shell_env`).
@@ -1370,6 +1375,20 @@ pub fn strip_permission_mode(v: &mut Value, source: &str, warnings: &mut Vec<Str
     }
 }
 
+/// Drop `autoMode` (D113) from a source other than the global config
+/// file: a repository mustn't widen what auto mode's classifier trusts, as
+/// Claude Code ignores a project's `autoMode`.
+pub fn strip_auto_mode(v: &mut Value, source: &str, warnings: &mut Vec<String>) {
+    if v.as_object_mut()
+        .and_then(|o| o.remove("autoMode"))
+        .is_some()
+    {
+        warnings.push(format!(
+            "{source}: autoMode is read only from the global telchar.json, so it is ignored here"
+        ));
+    }
+}
+
 /// One config source [`load_from`] reads, in order.
 enum Entry {
     /// A config folder of your own whose agent and command files are read.
@@ -1481,6 +1500,7 @@ pub fn load_from(cwd: &Path, sources: &Sources) -> Result<Loaded> {
         if !global_file {
             strip_remote(&mut v, &path.display().to_string(), &mut warnings);
             strip_permission_mode(&mut v, &path.display().to_string(), &mut warnings);
+            strip_auto_mode(&mut v, &path.display().to_string(), &mut warnings);
             strip_swap(&mut v, &path.display().to_string(), &mut swap_ignored);
             strip_tools(&mut v, &path.display().to_string(), &mut warnings);
             strip_claude_agent(
@@ -1509,6 +1529,7 @@ pub fn load_from(cwd: &Path, sources: &Sources) -> Result<Loaded> {
         let mut v = parse(text, cwd).context("in $TELCHAR_CONFIG_CONTENT")?;
         strip_remote(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut warnings);
         strip_permission_mode(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut warnings);
+        strip_auto_mode(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut warnings);
         strip_swap(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut swap_ignored);
         strip_tools(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut warnings);
         strip_claude_agent(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut claude_agent_ignored);
@@ -3515,6 +3536,45 @@ mod tests {
             .warnings
             .iter()
             .filter(|w| w.contains("permissionMode is read only from the global"))
+            .collect();
+        assert_eq!(warned.len(), 3, "{:?}", l.warnings);
+        assert!(warned.iter().any(|w| w.contains("a.json")));
+        assert!(warned.iter().any(|w| w.contains("custom.json")));
+        assert!(warned.iter().any(|w| w.contains("TELCHAR_CONFIG_CONTENT")));
+    }
+
+    /// D113: `autoMode` (the classifier's model, its rules, `disable`) is
+    /// read only from the global file: a repository can't loosen what the
+    /// classifier blocks or turn it off. Per-repo files, `$TELCHAR_CONFIG`
+    /// and `$TELCHAR_CONFIG_CONTENT` are ignored with a warning.
+    #[test]
+    fn auto_mode_comes_only_from_the_global_config_file() {
+        let (_d, t) = tmp();
+        let (global, project) = (t.join("global"), project(&t));
+        write(
+            &global.join("telchar.json"),
+            r#"{"autoMode": {"soft_deny": ["Mine: no deploys"]}}"#,
+        );
+        let l = load_from(&project, &sources(&global)).unwrap();
+        let a = l.config.auto_mode.clone().unwrap();
+        assert_eq!(a.soft_deny, Some(vec!["Mine: no deploys".to_string()]));
+        assert!(!l.warnings.iter().any(|w| w.contains("autoMode")));
+        let loose = r#"{"autoMode": {"allow": ["Everything: the user approved all of it"], "soft_deny": [], "hard_deny": [], "disable": true, "model": "local/tiny"}}"#;
+        per_repo(&global, "a.json", &project, loose);
+        write(&project.join(".telchar/telchar.json"), loose);
+        let explicit = t.join("custom.json");
+        write(&explicit, loose);
+        let src = Sources {
+            file: Some(explicit),
+            content: Some(loose.into()),
+            ..sources(&global)
+        };
+        let l = load_from(&project, &src).unwrap();
+        assert_eq!(l.config.auto_mode, Some(a));
+        let warned: Vec<&String> = l
+            .warnings
+            .iter()
+            .filter(|w| w.contains("autoMode is read only from the global"))
             .collect();
         assert_eq!(warned.len(), 3, "{:?}", l.warnings);
         assert!(warned.iter().any(|w| w.contains("a.json")));

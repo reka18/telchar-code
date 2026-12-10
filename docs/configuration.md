@@ -117,7 +117,8 @@ same keys as the global config, plus `path`, the repositories it applies to:
   (group or world writable, or owned by another user) is refused with an
   error naming it. A symlink must be yours, and so must what it leads to.
 - **Not settable here.** The global-only settings above (`swap`,
-  `claude_agent`, `shell.env.pass`, `update`, `permissionMode`) are
+  `claude_agent`, `shell.env.pass`, `update`, `permissionMode`,
+  `autoMode`) are
   ignored in a per-repo file, with a warning in `telchar debug config`.
 
 A per-repo file is yours, in your own folder, so nothing in it is asked
@@ -156,6 +157,7 @@ is parsed:
 | `disabled_providers` | `[]` | Providers never to use, by id: their models are not listed or picked, a model naming one is refused, and a default `model` on one is passed over. Every config file's list counts; a later file cannot turn a provider back on. |
 | `default_agent` | `build` | Primary agent for new sessions. |
 | `permissionMode` | none | The permission mode the interactive UI starts in: `build` (or `default`, `manual`), `plan`, `auto` or `acceptEdits`. Read only from your global `telchar.json`. See [Permission mode](#permission-mode). |
+| `autoMode` | none | Auto mode's classifier on Telchar's own tools: its `model`, its rules (`environment`, `allow`, `soft_deny`, `hard_deny`) and `disable`. Read only from your global `telchar.json`. See [Auto mode](#auto-mode). |
 | `small_model` | the session's model | The model that writes session titles, as `provider/model[#variant]`. See [Session titles](#session-titles). |
 | `title` | `true` | `false` names sessions after their first line, with no model request. See [Session titles](#session-titles). |
 | `shell` | `$SHELL`, else `/bin/zsh` on macOS and Bash (else `/bin/sh`) elsewhere | Shell the `shell` tool runs commands with (`<shell> -c`) and terminals start. A bare name is looked up on `PATH`; a shell that cannot be found falls back to the default, and so do Fish and Nushell for the `shell` tool, which needs POSIX `-c` scripts (terminals still start them). Also `{"path": ..., "env": {"pass": [...], "remove": [...]}}`: see [what commands see of your environment](#what-commands-see-of-your-environment). |
@@ -212,8 +214,10 @@ the interactive UI starts in ([D113](decisions/d113.md)):
 
 - `build` (also `default` or `manual`): your rules as they are.
 - `plan`: the `plan` agent.
-- `auto`: auto mode, only with Claude Code's own tools (`claude-agent`)
-  for now. Elsewhere the UI starts in Build and says why.
+- `auto`: [auto mode](permissions.md#auto-mode), where a classifier
+  model decides what your rules would ask about. Where there is no
+  classifier model (see [Auto mode](#auto-mode)) the UI starts in Build
+  and says why.
 - `acceptEdits`: edits inside the project, and plain `mkdir`, `touch`,
   `mv` and `cp` there, run where a blanket `edit: ask` or `*: ask` rule
   would ask; narrower ask rules, secret files and protected paths such
@@ -227,6 +231,40 @@ a warning, so a repository's settings never choose how much is asked. A
 value that isn't a mode is reported when the UI starts, which then
 starts in Build. Unset, Claude Code's route leaves the mode to Claude
 Code's own settings.
+
+## Auto mode
+
+`"autoMode"` configures [auto mode](permissions.md#auto-mode)'s
+classifier on Telchar's own tools ([D113](decisions/d113.md)):
+
+```jsonc
+// ~/.config/telchar/telchar.json
+{
+  "autoMode": {
+    "model": "anthropic/your-model",
+    "environment": ["$defaults", "Trusted: the git remote origin on git.example.com"],
+    "allow": ["$defaults", "Staging deploys: `make deploy-staging` is routine"],
+    "soft_deny": ["$defaults", "Database migrations: never run them"]
+  }
+}
+```
+
+- `model`: the classifier, as `provider/model`. Unset, the session's own
+  model classifies when its provider is Anthropic, Claude Code
+  (`claude-agent`) or Fireworks; with any other provider auto mode isn't
+  available until this is set.
+- `environment`, `allow`, `soft_deny`, `hard_deny`: lists of prose
+  rules the classifier reads, `Name: description`. A list replaces
+  Telchar's defaults for it, unless it has the entry `"$defaults"`,
+  where the defaults go. A list not given is Telchar's.
+  `telchar auto-mode defaults` prints the defaults, and `telchar
+  auto-mode config` the lists as yours make them ([CLI](cli.md#telchar-auto-mode)).
+- `disable`: `true` turns auto mode off, on Claude Code's own tools too.
+
+Like `permissionMode`, it is read only from your global `telchar.json`:
+in a per-repo file, the file `$TELCHAR_CONFIG` names, or
+`$TELCHAR_CONFIG_CONTENT` it is ignored with a warning, so a repository
+can't loosen what the classifier blocks.
 
 ## Providers and models
 

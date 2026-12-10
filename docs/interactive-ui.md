@@ -1100,7 +1100,7 @@ cycles them: **Build → Plan → Auto → Build**.
 |---|---|---|
 | Build | `⏸ build mode on` | Your rules as they are: what they ask, you're asked. With one of your own primary agents current, the label names it (`⏸ review mode on`). |
 | Plan | `⏸ plan mode on` | The `plan` agent: it looks and plans, and doesn't edit. |
-| Auto | `⏵⏵ auto mode on` | Only with Claude Code's own tools (`claude-agent`) for now: Claude Code's own auto mode, where its classifier decides instead of asking you. |
+| Auto | `⏵⏵ auto mode on` | A classifier model decides what your rules would ask about, instead of asking you ([Auto mode](permissions.md#auto-mode)). On Claude Code's own tools (`claude-agent`) it is Claude Code's own auto mode. While paused after too many blocks: `⏸ auto mode paused · asking`. |
 | Accept edits | `⏵⏵ accept edits on` | Outside the cycle. Edits inside the project run without asking; on Claude Code's route this is its `acceptEdits`. |
 
 - **Plan is the `plan` agent.** Entering it switches to `plan`, and
@@ -1108,11 +1108,21 @@ cycles them: **Build → Plan → Auto → Build**.
   still cycles the primary agents: landing on `plan` is Plan mode, and
   the agent it lands on next fills the Build slot.
 - **Auto** shows in the cycle only where it is available: on Claude
-  Code's own tools, and never in a [read-only](permissions.md#read-only-runs) run. On
-  Telchar's own providers **shift+tab** skips it (Telchar's own auto mode
-  comes later). From Auto the next press goes to Build. If Claude Code
-  refuses auto mode (its account, plan or model doesn't allow it), the
-  mode stays where it was and Claude Code's reason is shown.
+  Code's own tools, and on Telchar's own providers where a classifier
+  model is set (`autoMode.model`) or the session's model is Anthropic's,
+  Claude Code's or Fireworks'; never in a
+  [read-only](permissions.md#read-only-runs) run or with
+  `"autoMode": {"disable": true}`. Elsewhere **shift+tab** skips it. From
+  Auto the next press goes to Build. If Claude Code refuses auto mode
+  (its account, plan or model doesn't allow it), the mode stays where it
+  was and Claude Code's reason is shown.
+- **Auto mode's blocks** show in the transcript (`shell blocked by auto
+  mode · Destructive git`). After 3 blocks in a row or 20 in the session
+  it pauses: the header says `⏸ auto mode paused · asking`, and calls
+  are asked about until you approve one. After 3 in a row the ask counts
+  down, `blocked in 1:42 unless you answer · ↑/↓ to wait`: unanswered,
+  the call is blocked after two minutes, and an arrow key stops the
+  countdown.
 - **Accept edits** isn't in the cycle: start in it with
   `--permission-mode acceptEdits` or `"permissionMode": "acceptEdits"`,
   or choose it in an answer (below). **shift+tab** from it goes to Plan.
@@ -1131,7 +1141,7 @@ cycles them: **Build → Plan → Auto → Build**.
   [`telchar.json`](configuration.md#permission-mode), else Build. With
   neither, Claude Code's route leaves the mode to Claude Code's own
   settings and shows the mode it says it is in. A mode that isn't
-  available (auto on Telchar's own providers) starts in Build and says
+  available (auto without a classifier model) starts in Build and says
   why. New tabs start in the starting mode; each tab keeps its own.
 - **Claude Code's own changes** show too: when Claude Code moves on by
   itself (its plan approval, or its own fallback out of auto), the header
@@ -1247,6 +1257,13 @@ plan someone else's turn asks offers only manual approval and No.
 edits during this session (shift+tab)`: **shift+tab** or its number
 allows the edit and switches the tab to accept edits. It isn't offered
 when edits are accepted already.
+
+**A shell command to approve.** Telchar's own shell asks in your own
+turn also offer `Yes, and switch to auto mode` where auto mode is
+available and not on ([D112](decisions/d112.md)'s option 3): it allows
+the command and switches the tab to Auto, `✓ Allowed · $ … · auto mode
+on`. Not for `telchar headless sign`, which only you may approve, nor
+for another session's or a headless agent's ask.
 
 **Questions** are drawn the same way, in the transcript with their
 choices pinned above the input box:

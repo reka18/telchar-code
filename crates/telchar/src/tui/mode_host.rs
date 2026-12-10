@@ -7,7 +7,7 @@ use super::mode::{self, Mode, PLAN_AGENT};
 use super::Runner;
 use anyhow::Result;
 use telchar_core::claude_agents;
-use telchar_core::permission_mode::{auto_unavailable, Route};
+use telchar_core::permission_mode::Route;
 
 /// Said when Shift+Tab has nowhere to go.
 const NOWHERE: &str =
@@ -16,14 +16,13 @@ const NOWHERE: &str =
 impl Runner {
     /// Why auto mode isn't available in the shown tab, or `None` when it
     /// is: the one check for the cycle, `--permission-mode auto` and the
-    /// plan approval's "use auto mode" (D113).
-    pub(super) fn auto_unavailable(&self) -> Option<&'static str> {
-        let route = if self.app.modes.claude_route {
-            Route::ClaudeCode
-        } else {
-            Route::Telchar
-        };
-        auto_unavailable(route, telchar_core::permission::read_only())
+    /// asks' "auto mode" options (D113), as the session said when it was
+    /// installed ([`telchar_core::session::Session::auto_unavailable`]).
+    pub(super) fn auto_unavailable(&self) -> Option<String> {
+        if telchar_core::permission::read_only() {
+            return Some(telchar_core::permission_mode::READ_ONLY_NO_AUTO.into());
+        }
+        self.app.modes.auto_why.clone()
     }
 
     /// Whether the `plan` agent is there to switch to.
@@ -207,10 +206,11 @@ impl Runner {
         let told = self.app.modes.told();
         if let Some(s) = self.session.as_mut() {
             s.set_permission_mode(told);
+        } else if let Some(switch) = &self.app.mode_switch {
+            // A turn runs on the session: its checks switch at once.
+            switch.apply(told);
         }
-        self.tap_slot
-            .get()
-            .permission_mode(self.app.modes.mode.wire());
+        self.tap_slot.get().permission_mode(self.app.modes.wire());
     }
 
     /// A session is installed in the tab (a reload, a new session, a
@@ -220,7 +220,10 @@ impl Runner {
     pub(super) fn mode_installed(&mut self, s: &mut telchar_core::session::Session) {
         let claude_route = s.mode_route() == Route::ClaudeCode;
         self.app.modes.claude_route = claude_route;
-        self.app.modes.auto_ok = self.auto_unavailable().is_none();
+        let why = s.auto_unavailable();
+        self.app.modes.auto_ok = why.is_none();
+        self.app.modes.auto_why = why;
+        self.app.mode_switch = Some(s.mode_switch());
         let said = claude_agents::permission_mode(&s.id);
         let done = self.app.modes.installed(&s.agent.id, claude_route, said);
         if done.auto_dropped {
@@ -232,9 +235,7 @@ impl Runner {
         // in; Claude Code's own modes stay Claude Code's.
         s.set_permission_mode(self.app.modes.told());
         if done.changed {
-            self.tap_slot
-                .get()
-                .permission_mode(self.app.modes.mode.wire());
+            self.tap_slot.get().permission_mode(self.app.modes.wire());
         }
     }
 
@@ -243,6 +244,14 @@ impl Runner {
     /// its own fallback), unless a change made here is on its way.
     pub(super) fn watch_mode(&mut self) {
         if !self.app.modes.claude_route {
+            // Telchar's own auto mode paused after too many blocks, or
+            // resumed (D113): the label and the phones follow.
+            let paused = self.app.modes.mode == Mode::Auto
+                && telchar_core::auto_mode::state(&self.session_id).paused();
+            if paused != self.app.modes.paused {
+                self.app.modes.paused = paused;
+                self.tap_slot.get().permission_mode(self.app.modes.wire());
+            }
             return;
         }
         let said = claude_agents::permission_mode(&self.session_id);

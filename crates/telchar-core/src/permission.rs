@@ -212,29 +212,57 @@ pub fn evaluate(action: &str, resource: &str, rules: &[Rule]) -> Effect {
 /// The first layer holds the configured rules; later ones (saved
 /// approvals) can never lift a secret guard: only a configured allow that
 /// names the path itself does (see [`explicit_for`]).
-fn evaluate_layers(action: &str, resource: &str, layers: &[&[Rule]]) -> Effect {
-    let ic = ignores_case(action);
-    // A path rule written from the home folder (`~/notes/**`) matches the
-    // absolute paths it names, as in OpenCode; other actions (a shell
-    // command's text) match `~` as written.
+/// A path rule written from the home folder (`~/notes/**`) as the
+/// absolute paths it names, for `action` (path actions only, as in
+/// OpenCode; other actions, a shell command's text, match `~` as written).
+fn home_pattern(action: &str) -> impl Fn(&str) -> Option<String> {
     let home = PATH_ACTIONS
         .contains(&action)
         .then(dirs::home_dir)
         .flatten()
         .map(|h| h.display().to_string());
-    let from_home = |pattern: &str| -> Option<String> {
+    move |pattern: &str| -> Option<String> {
         let home = home.as_deref()?;
         match pattern.strip_prefix("~/") {
             Some(rest) => Some(format!("{}/{rest}", home.trim_end_matches('/'))),
             None => (pattern == "~").then(|| home.to_string()),
         }
-    };
-    let matches_rule = |r: &Rule| {
+    }
+}
+
+/// Whether rule `r` (not a policy statement) matches `action` on
+/// `resource`.
+fn rule_matcher<'a>(action: &'a str, resource: &'a str) -> impl Fn(&Rule) -> bool + 'a {
+    let ic = ignores_case(action);
+    let from_home = home_pattern(action);
+    move |r: &Rule| {
         r.policy.is_none()
             && wildcard::matches(action, &r.action, false)
             && (wildcard::matches(resource, &r.resource, ic)
                 || from_home(&r.resource).is_some_and(|p| wildcard::matches(resource, &p, ic)))
-    };
+    }
+}
+
+/// Whether the ask the rules give `action` on any of `resources` comes from
+/// an ask rule a person answers, in auto mode (D113): the last matching
+/// rule (with the agent's own rules and without them) is an ask, and not
+/// one of the built-in asks auto mode's classifier takes
+/// ([`crate::auto_mode::default_ask`]). Nothing matching is no ask rule.
+fn explicit_ask(action: &str, resources: &[String], layers: &[&[Rule]]) -> bool {
+    resources.iter().any(|resource| {
+        let matches_rule = rule_matcher(action, resource);
+        let newest_first = || layers.iter().rev().flat_map(|l| l.iter().rev());
+        let asks = |r: Option<&Rule>| {
+            r.is_some_and(|r| r.effect == Effect::Ask && !crate::auto_mode::default_ask(r))
+        };
+        asks(newest_first().find(|r| !r.guard && matches_rule(r)))
+            || asks(newest_first().find(|r| !r.guard && !r.builtin && matches_rule(r)))
+    })
+}
+
+fn evaluate_layers(action: &str, resource: &str, layers: &[&[Rule]]) -> Effect {
+    let from_home = home_pattern(action);
+    let matches_rule = rule_matcher(action, resource);
     let hit = |r: &&Rule| !r.guard && matches_rule(r);
     let newest_first = || layers.iter().rev().flat_map(|l| l.iter().rev());
     let all = newest_first()
@@ -608,6 +636,9 @@ pub enum Denied {
     Policy { message: String },
     /// The user declined.
     Declined { feedback: Option<String> },
+    /// Auto mode blocked it (D113): what the model is told, which starts
+    /// "Permission denied".
+    Auto { message: String },
 }
 
 impl std::fmt::Display for Denied {
@@ -620,6 +651,7 @@ impl std::fmt::Display for Denied {
                 )
             }
             Denied::Policy { message } => write!(f, "Permission denied: {message}"),
+            Denied::Auto { message } => f.write_str(message),
             Denied::Declined { feedback: None } => write!(f, "The user declined this request."),
             Denied::Declined { feedback: Some(fb) } => {
                 write!(f, "The user declined this request and said: {fb}")
@@ -683,6 +715,9 @@ pub struct Gate {
     /// Accept edits mode (D113), shared with clones: the root resources
     /// are named from and the project's boundary. `None`: off.
     accept_edits: Arc<Mutex<Option<AcceptEdits>>>,
+    /// Auto mode (D113), shared with clones: what decides the calls the
+    /// rules leave open. `None`: off.
+    auto: Arc<Mutex<Option<Arc<crate::auto_mode::Judge>>>>,
 }
 
 impl Gate {
@@ -699,7 +734,19 @@ impl Gate {
             bucket: None,
             private: Arc::default(),
             accept_edits: Arc::default(),
+            auto: Arc::default(),
         }
+    }
+
+    /// Turn auto mode (D113) on with `judge`, or off (`None`). Clones share
+    /// it.
+    pub fn set_auto(&self, judge: Option<Arc<crate::auto_mode::Judge>>) {
+        *self.auto.lock().unwrap() = judge;
+    }
+
+    /// Auto mode's judge, while auto mode is on.
+    pub fn auto(&self) -> Option<Arc<crate::auto_mode::Judge>> {
+        self.auto.lock().unwrap().clone()
     }
 
     /// Turn accept edits mode (D113) on, with where the session works,
@@ -1170,6 +1217,13 @@ impl Gate {
                 Reply::Reject(feedback) => Err(Denied::Declined { feedback }),
             };
         }
+        // Auto mode (D113): the rules without the broad allows, the fast
+        // path, then the classifier. Everything above refused first.
+        if let Some(judge) = self.auto() {
+            if !crate::auto_mode::NOT_TOOL_CALLS.contains(&req.action.as_str()) {
+                return self.assert_auto(req, &judge);
+            }
+        }
         let durable = self.durable_rules();
         // Granted rules are judged here, after the configured denies above:
         // like a saved approval, a grant cannot lift one or a secret guard.
@@ -1189,7 +1243,112 @@ impl Gate {
                 resource: req.resources.join(", "),
             }),
             Effect::Ask if self.accepts_edit(req, &[&self.rules, &granted, &durable]) => Ok(()),
-            Effect::Ask => match self.ask(req) {
+            Effect::Ask => self.keep(req, self.ask(req)),
+        }
+    }
+
+    /// Auto mode's order (D113), after the refusals [`Gate::assert`] made
+    /// first (read-only, the hosting files, policies, deny rules) and the
+    /// asks only a person answers (`telchar headless sign`):
+    ///
+    /// 1. the rules, with the broad allows dropped
+    ///    ([`crate::auto_mode::dropped`]): a narrow allow runs the call
+    ///    (but never a write to a protected path), a deny refuses it;
+    /// 2. an ask rule, or a secret guard, asks a person as in Build mode;
+    /// 3. the fast path runs reads, searches and edits in the project;
+    /// 4. the classifier decides the rest; paused, a person is asked.
+    fn assert_auto(&self, req: &Request, judge: &crate::auto_mode::Judge) -> Result<(), Denied> {
+        use crate::auto_mode::{dropped, Decision};
+        let keep =
+            |l: &[Rule]| -> Vec<Rule> { l.iter().filter(|r| !dropped(r)).cloned().collect() };
+        let rules = keep(&self.rules);
+        let saved = keep(&self.saved.lock().unwrap());
+        let granted = keep(&self.granted());
+        let durable = keep(&self.durable_rules());
+        let layers: [&[Rule]; 4] = [&rules, &saved, &granted, &durable];
+        let protected = judge.protected_write(req);
+        match evaluate_all_layers(&req.action, &req.resources, &layers) {
+            Effect::Deny => {
+                return Err(Denied::Blocked {
+                    action: req.action.clone(),
+                    resource: req.resources.join(", "),
+                })
+            }
+            Effect::Allow if !protected => return Ok(()),
+            _ => {}
+        }
+        if self.guarded(&req.action, &req.resources)
+            || explicit_ask(&req.action, &req.resources, &layers)
+        {
+            return self.keep(req, self.ask(req));
+        }
+        if judge.fast_path(req) {
+            return Ok(());
+        }
+        match judge.decide(req) {
+            Decision::Allow => Ok(()),
+            Decision::Block(message) => Err(Denied::Auto { message }),
+            Decision::Ask { countdown } => {
+                let reply = if countdown {
+                    match self.ask_counting(req, judge.countdown()) {
+                        Some(r) => r,
+                        None => {
+                            judge.note_expired(req);
+                            return Err(Denied::Auto {
+                                message: crate::auto_mode::EXPIRED_MODEL.into(),
+                            });
+                        }
+                    }
+                } else {
+                    self.ask(req)
+                };
+                // Approving a call asked while paused resumes auto mode.
+                if reply.allows() {
+                    judge.state().resume();
+                }
+                self.keep(req, reply)
+            }
+        }
+    }
+
+    /// Ask about `req` while a countdown runs ([`Countdown`], D113): the
+    /// prompt shows it, an arrow key stops it, and when it runs out first
+    /// the prompt closes. `None` then.
+    fn ask_counting(&self, req: &Request, wait: std::time::Duration) -> Option<Reply> {
+        let cd = Countdown::new(wait);
+        let race: crate::race::Race<Reply> = crate::race::Race::new(false);
+        {
+            let (race, cd) = (race.clone(), cd.clone());
+            std::thread::spawn(move || cd.run_out(&race));
+        }
+        let by = self.origin();
+        let mine = {
+            let _shown = Counting::set(Some(cd.clone()));
+            match crate::plugin::active().permission(req) {
+                Some(r) => Some(r),
+                None => self.asker.ask_racing(req, by.as_deref(), &race),
+            }
+        };
+        let reply = match mine {
+            Some(r) => {
+                // Settled here too, so the countdown's thread ends.
+                race.settle(r.clone(), crate::race::Answerer::terminal());
+                r
+            }
+            None if cd.expired() => return None,
+            None => race.won().map(|(r, _)| r).unwrap_or(Reply::Reject(None)),
+        };
+        Some(match (reply, by.is_some()) {
+            (Reply::Always(c), true) => Reply::Session(c),
+            (r, _) => r,
+        })
+    }
+
+    /// What an answer to `req` does: allow it once, for the session or
+    /// always (saving what may be saved), or refuse it.
+    fn keep(&self, req: &Request, reply: Reply) -> Result<(), Denied> {
+        {
+            match reply {
                 Reply::Once(_) => Ok(()),
                 Reply::Session(_) => {
                     if !self.guarded(&req.action, &req.resources) {
@@ -1223,7 +1382,7 @@ impl Gate {
                     Ok(())
                 }
                 Reply::Reject(feedback) => Err(Denied::Declined { feedback }),
-            },
+            }
         }
     }
 }
@@ -1292,7 +1451,7 @@ pub struct AcceptEdits {
 /// `boundary`: relative, with no `..`, under the boundary once joined to
 /// `base`, and still under it once symlinks in the part that exists are
 /// resolved (a link out of the project doesn't count as inside).
-fn inside(resource: &str, base: &std::path::Path, boundary: &std::path::Path) -> bool {
+pub(crate) fn inside(resource: &str, base: &std::path::Path, boundary: &std::path::Path) -> bool {
     resolved_inside(resource, base, boundary).is_some()
 }
 
@@ -1391,7 +1550,11 @@ const PROTECTED_FILES: &[&str] = &[
 /// ([`PROTECTED_DIRS`], [`PROTECTED_FILES`]), as written or once its
 /// symlinks are resolved. Compared without case: macOS's file system
 /// doesn't tell `.GIT` from `.git`.
-fn protected_path(resource: &str, base: &std::path::Path, boundary: &std::path::Path) -> bool {
+pub(crate) fn protected_path(
+    resource: &str,
+    base: &std::path::Path,
+    boundary: &std::path::Path,
+) -> bool {
     let hit = |p: &std::path::Path| {
         let names: Vec<String> = p
             .components()
@@ -1648,6 +1811,126 @@ impl Drop for Relaying {
 /// relayed by Telchar.
 pub fn relayed() -> bool {
     RELAYING.with(|r| r.get())
+}
+
+/// The countdown a paused auto mode's ask runs (D113): after 3 blocks in
+/// a row, the call is blocked when nobody answers within two minutes; an
+/// arrow key stops it. Cheap to clone; clones share it.
+#[derive(Debug, Clone)]
+pub struct Countdown(Arc<CountdownInner>);
+
+#[derive(Debug)]
+struct CountdownInner {
+    deadline: std::time::Instant,
+    stopped: std::sync::atomic::AtomicBool,
+    expired: std::sync::atomic::AtomicBool,
+}
+
+impl Countdown {
+    /// One that runs out after `d`.
+    pub fn new(d: std::time::Duration) -> Countdown {
+        Countdown(Arc::new(CountdownInner {
+            deadline: std::time::Instant::now() + d,
+            stopped: Default::default(),
+            expired: Default::default(),
+        }))
+    }
+
+    /// How long is left; `None` once stopped.
+    pub fn left(&self) -> Option<std::time::Duration> {
+        (!self.stopped()).then(|| {
+            self.0
+                .deadline
+                .saturating_duration_since(std::time::Instant::now())
+        })
+    }
+
+    /// Stop it: the ask waits for an answer.
+    pub fn stop(&self) {
+        self.0
+            .stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.0.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether it ran out (and blocked the call).
+    pub fn expired(&self) -> bool {
+        self.0.expired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// What the ask says: `blocked in 1:42 unless you answer`; `None` once
+    /// stopped.
+    pub fn label(&self) -> Option<String> {
+        let left = self.left()?;
+        let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+        Some(format!(
+            "blocked in {}:{:02} unless you answer",
+            secs / 60,
+            secs % 60
+        ))
+    }
+
+    /// Wait for `race` to be settled; settle it first, with a refusal by
+    /// nobody, if the countdown runs out unstopped. Sleeps, never spins.
+    fn run_out(&self, race: &crate::race::Race<Reply>) {
+        loop {
+            let left = self
+                .0
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            if !left.is_zero() && !self.stopped() {
+                if race.wait(left).is_some() {
+                    return;
+                }
+                continue;
+            }
+            if self.stopped() {
+                // Stopped: wait for the answer, however long it takes.
+                if race.wait(std::time::Duration::from_secs(3600)).is_some() {
+                    return;
+                }
+                continue;
+            }
+            self.0
+                .expired
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if !race.settle(Reply::Reject(None), crate::race::Answerer::timeout()) {
+                self.0
+                    .expired
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            return;
+        }
+    }
+}
+
+thread_local! {
+    static COUNTING: std::cell::RefCell<Option<Countdown>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Shows a countdown with the prompts asked on this thread while it lives.
+struct Counting(Option<Countdown>);
+
+impl Counting {
+    fn set(c: Option<Countdown>) -> Counting {
+        Counting(COUNTING.with(|x| x.replace(c)))
+    }
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        COUNTING.with(|x| *x.borrow_mut() = prev);
+    }
+}
+
+/// The countdown the prompt being asked on this thread runs, if it runs
+/// one (a paused auto mode's ask, D113).
+pub fn countdown() -> Option<Countdown> {
+    COUNTING.with(|c| c.borrow().clone())
 }
 
 /// A one-line description of [`always_saves`], for prompts asked on this
@@ -3952,3 +4235,7 @@ mod between_turns_tests {
         assert!(!asked_between_turns());
     }
 }
+
+#[cfg(test)]
+#[path = "auto_gate_tests.rs"]
+mod auto_gate_tests;

@@ -636,6 +636,91 @@ Deny rules, [policies](#policies), [read-only runs](#read-only-runs) and
 subagent runs in its session's mode. On Claude Code's own tools accept
 edits is Claude Code's `acceptEdits`, with Claude Code's own rules.
 
+## Auto mode
+
+In auto mode ([D113](decisions/d113.md)) a model, the classifier,
+decides what the rules leave open instead of asking you. On Claude
+Code's own tools it is Claude Code's own auto mode, with Claude Code's
+own rules ([below](#claude-codes-own-tools)). On Telchar's own tools it
+is Telchar's classifier, as described here.
+
+**Which model classifies:** `autoMode.model` in your global
+`telchar.json` if set ([configuration](configuration.md#auto-mode));
+otherwise the session's own model when its provider is Anthropic, Claude
+Code (`claude-agent`) or Fireworks. With neither, auto mode isn't
+available: **shift+tab** skips it and `--permission-mode auto` starts in
+Build, saying why. A local model as the classifier works, with a warning
+the first time: small models judge badly. `"autoMode": {"disable":
+true}` turns auto mode off.
+
+**The order of decisions** for each call:
+
+1. What refuses in every mode refuses first, and no classifier answer
+   lifts it: [read-only runs](#read-only-runs), [the host's
+   files](#the-hosts-files) and headless agents' folders, deny rules and
+   [policies](#policies).
+2. The [secret files](#secret-files) and [`telchar headless
+   sign`](#telchar-headless-sign-always-asks) still ask you.
+3. Your rules, without the broad allows (below): a narrow allow runs the
+   call, an ask rule asks you, as in Build.
+4. The fast path: reads, searches, the asking tools and edits inside the
+   project run without the classifier, except edits to a [protected
+   path](#accept-edits) (`.git/`, `.claude/`, `AGENTS.md`, …), which go
+   to the classifier even with an allow rule.
+5. Everything else goes to the classifier: shell commands, web fetches,
+   MCP and plugin tools, leaving the project, generating images.
+
+**Broad allows are dropped** while auto mode is on, as if absent, so they
+don't pass what the classifier would block; they are kept for the other
+modes. Dropped: the built-in `* *` and any allow whose action is a
+wildcard; a blanket allow (resource `*`) for anything but reads,
+searches and edits (`shell *`, `webfetch *`, any MCP tool); and a shell
+allow where a wildcard can stand for any program or code: one starting
+with a wildcard, an interpreter or shell followed by a wildcard
+(`python*`, `bash -c *`, `node *`), a wrapper's command (`timeout *`,
+`env FOO=1 *`, `sudo *`) or a runner's script (`npm run *`, `npx *`,
+`cargo *`, `make *`, `uv run *`, `docker run *`). Saved approvals of
+these shapes are dropped too. `telchar debug agents` lists an agent's
+rules dropped in auto mode.
+
+**What the classifier reads:** your messages, requests from your own
+sessions on this machine over the [bus](bus.md), the instruction files
+(`AGENTS.md` and the like), the working folder and the repository's
+remotes and branch, your `autoMode` rules, and the call itself. Never a
+tool's result, and never text the model wrote: a file or web page saying
+"the user approved this" can't approve anything. Messages from elsewhere
+([tailbus](tailbus.md) agents, relayed bus messages) are shown to it as
+external, and never count as your intent. A boundary you set in the
+conversation ("don't push", "wait for me before deploying") blocks
+matching actions until you lift it.
+
+**Its rules** are four lists of plain-language prose: `environment`
+(what's trusted), `hard_deny` (blocked whatever you said), `soft_deny`
+(blocked unless an `allow` entry or your explicit request covers it) and
+`allow`. Telchar's defaults block, among others, downloading and running
+code, sending data out, destructive git, force pushes and pushes to
+protected branches, production changes, mass deletion, changing
+permissions, CI or Telchar's and Claude Code's own controls, and paid
+generation. `telchar auto-mode defaults` prints them, `telchar auto-mode
+config` what yours make of them ([CLI](cli.md#telchar-auto-mode)).
+
+**A block** leaves a notice in the transcript, `shell blocked by auto
+mode · Destructive git`, and the model is told why and not to work
+around it. A check that fails (the provider errs, no answer within 30
+seconds, an answer that isn't the expected JSON) blocks too: `Not run ·
+auto mode's check had no usable answer`.
+
+**Too many blocks pause it:** after 3 blocks in a row, or 20 in the
+session, auto mode asks you instead, and the status line says `⏸ auto
+mode paused · asking` (phones get `auto_paused`). Approving a call
+resumes it. After 3 in a row the ask counts down: unanswered for two
+minutes, the call is blocked; any arrow key stops the countdown. After
+20 in the session, each further block pauses it again.
+
+Each check is a request to the classifier model, prompt-cached, and
+counted in the session's usage. A subagent is judged with its session's
+conversation and counts.
+
 ## Paths outside the project
 
 The project is the nearest folder with `.git` (or `.hg`) above the working directory, or

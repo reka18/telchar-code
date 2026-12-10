@@ -242,6 +242,13 @@ enum Command {
         #[command(subcommand)]
         what: Option<PermissionsCmd>,
     },
+    /// Auto mode's classifier rules (D113), as JSON: Telchar's defaults,
+    /// or the lists your global telchar.json gives them.
+    #[command(name = "auto-mode")]
+    AutoMode {
+        #[command(subcommand)]
+        what: AutoModeCmd,
+    },
     /// Inspect configuration and internals.
     Debug {
         #[command(subcommand)]
@@ -275,6 +282,16 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
+}
+
+#[derive(Subcommand, Clone, Copy, PartialEq, Debug)]
+enum AutoModeCmd {
+    /// Print Telchar's default environment, allow, soft_deny and
+    /// hard_deny lists.
+    Defaults,
+    /// Print the lists auto mode uses: the global telchar.json's
+    /// `autoMode`, with Telchar's defaults where it says "$defaults".
+    Config,
 }
 
 #[derive(Subcommand)]
@@ -2096,6 +2113,7 @@ async fn run(cli: Cli) -> Result<()> {
                 json: false,
             }),
         ),
+        Some(Command::AutoMode { what }) => auto_mode_cmd(&cwd, what),
         Some(Command::Debug {
             what: Debug::Links { check },
         }) => crate::links::run(check).await,
@@ -2179,6 +2197,25 @@ fn debug_sandbox(cwd: &std::path::Path, profile: bool) -> Result<String> {
         out.push_str(&text);
     }
     Ok(out)
+}
+
+/// `telchar auto-mode defaults|config` (D113): the four lists as JSON, as
+/// Claude Code's `claude auto-mode` prints them. A per-repo file's
+/// `autoMode` is ignored, and its warning goes to stderr.
+fn auto_mode_cmd(cwd: &std::path::Path, what: AutoModeCmd) -> Result<()> {
+    use telchar_core::auto_mode::Lists;
+    let lists = match what {
+        AutoModeCmd::Defaults => Lists::defaults(),
+        AutoModeCmd::Config => {
+            let loaded = config::load(cwd)?;
+            for w in loaded.warnings.iter().filter(|w| w.contains("autoMode")) {
+                eprintln!("warning: {w}");
+            }
+            telchar_core::auto_mode::configured(&loaded.config)
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&lists)?);
+    Ok(())
 }
 
 fn debug(cwd: PathBuf, what: Debug) -> Result<()> {
@@ -2366,6 +2403,18 @@ fn debug(cwd: PathBuf, what: Debug) -> Result<()> {
                 println!("{id} ({}{hidden}): {}", a.mode, a.description);
                 println!("  tools: {}", tools.join(", "));
                 println!("  rules: {}", serde_json::to_string(&a.permissions)?);
+                // The broad allows auto mode skips (D113).
+                let dropped: Vec<&telchar_core::permission::Rule> = a
+                    .permissions
+                    .iter()
+                    .filter(|r| telchar_core::auto_mode::dropped(r))
+                    .collect();
+                if !dropped.is_empty() {
+                    println!(
+                        "  (dropped in auto mode): {}",
+                        serde_json::to_string(&dropped)?
+                    );
+                }
             }
         }
         Debug::Prompt {

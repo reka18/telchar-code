@@ -645,8 +645,9 @@ boolean.
 `permission_mode` ([D113](decisions/d113.md)) is one of `build` (the
 user's rules as they are), `plan` (the plan agent), `auto` (auto mode),
 `acceptEdits` (edits in the project run without asking) or `auto_paused`
-(auto mode paused after its classifier blocked too much; Telchar doesn't
-send it yet). On Claude Code's own tools a mode Telchar never sets can
+(Telchar's own auto mode paused after its classifier blocked 3 calls in
+a row or 20 in the session: calls are asked about until one is
+approved, and then it is `auto` again). On Claude Code's own tools a mode Telchar never sets can
 show by Claude Code's name (`bypassPermissions`, `dontAsk`): a client
 shows an unknown value as given.
 

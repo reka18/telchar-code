@@ -82,7 +82,8 @@ pub enum Pick {
     Remember,
     /// Refuse.
     No,
-    /// Allow once, and switch to auto mode (a plan approval, D113).
+    /// Allow once, and switch to auto mode (a plan approval, or a shell
+    /// ask's option 3, D113).
     AutoMode,
     /// Allow once, and switch to accept edits (a plan approval, or an
     /// edit ask's "allow all edits during this session", D113).
@@ -104,12 +105,15 @@ impl Pick {
 /// What the tab's permission mode lets an ask offer (D113).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Offer {
-    /// Auto mode is available: a plan approval offers "use auto mode".
+    /// Auto mode is available and not on: a plan approval offers "use
+    /// auto mode", and a shell ask "switch to auto mode".
     pub auto: bool,
     /// Edits are accepted already: no "allow all edits" to offer.
     pub accepting: bool,
 }
 
+/// A shell ask's "Yes, and switch to auto mode" (D112's option 3, D113).
+pub const SWITCH_AUTO: &str = "Yes, and switch to auto mode";
 /// A plan approval's "Yes, and use auto mode" (D113).
 pub const PLAN_AUTO: &str = "Yes, and use auto mode";
 /// A plan approval's "Yes, and accept edits" (D113).
@@ -185,6 +189,17 @@ impl Shape<'_> {
             && self.req.title.starts_with(CLAUDE_CODE_ASKS)
     }
 
+    /// Whether this is a shell ask that may switch the session to auto
+    /// mode (D112's option 3, D113): Telchar's own, for this session's own
+    /// turn, and not one only a person may approve (`telchar headless
+    /// sign`).
+    pub fn auto_ask(&self) -> bool {
+        !self.relayed
+            && !self.peer
+            && self.req.action == "shell"
+            && !telchar_core::permission::person_only(&self.req.action, &self.req.resources)
+    }
+
     /// [`Shape::options`] with what the tab's mode offers (D113): a plan
     /// approval's "use auto mode" (where auto mode is available) and
     /// "accept edits", and an edit ask's "allow all edits during this
@@ -222,6 +237,9 @@ impl Shape<'_> {
         }
         if self.edit_ask() && !offer.accepting {
             out.push(opt(ALL_EDITS, Pick::AcceptEdits));
+        }
+        if self.auto_ask() && offer.auto {
+            out.push(opt(SWITCH_AUTO, Pick::AutoMode));
         }
         out.push(Opt {
             label: "No".into(),
@@ -299,7 +317,10 @@ pub fn record_pick(pick: Pick, reply: &Reply, shape: &Shape<'_>, what: &str) -> 
     };
     let plan = shape.plan().is_some();
     match (pick, plan) {
-        (Pick::AutoMode, _) => format!("✓ Plan approved: auto mode on{said}"),
+        (Pick::AutoMode, true) => format!("✓ Plan approved: auto mode on{said}"),
+        (Pick::AutoMode, false) => {
+            format!("✓ Allowed · {} · auto mode on{said}", one_line(what, 80))
+        }
         (Pick::AcceptEdits, true) => format!("✓ Plan approved: accept edits on{said}"),
         (Pick::AcceptEdits, false) => format!(
             "✓ Allowed · {} · accept edits on for this session{said}",
