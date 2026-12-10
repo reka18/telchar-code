@@ -53,7 +53,7 @@ mod group;
 mod history;
 pub(crate) mod keymap;
 mod local_host;
-mod login_view;
+pub(crate) mod login_view;
 mod markdown;
 mod mcp_view;
 mod mention;
@@ -2253,6 +2253,14 @@ impl Runner {
         choice: usize,
     ) {
         use crate::claude_setup::{self, Outcome};
+        // Only the dialog's own pick can install.
+        let picked = match self.app.modal_mut() {
+            Some(Modal::Login(v)) => claude_setup::picked_in_dialog(v, choice),
+            _ => None,
+        };
+        let Some(picked) = picked else {
+            return;
+        };
         let rt = tokio::runtime::Handle::current();
         let outcome = self
             .on_terminal(terminal, cursor, move || {
@@ -2263,6 +2271,7 @@ impl Runner {
                 let o = rt.block_on(claude_setup::subscription(
                     &mut tty,
                     &claude_setup::Setup::here(),
+                    picked,
                 ));
                 use claude_setup::Term;
                 let _ = tty.ask("\nPress Enter to go back to Telchar. ");

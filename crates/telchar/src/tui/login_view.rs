@@ -247,6 +247,22 @@ impl LoginView {
             )
     }
 
+    /// Whether the dialog shows "Use your Claude subscription" picked for
+    /// `choice` (the setup question open on it, that row selected, and
+    /// not read-only): what [`crate::claude_setup::picked_in_dialog`]
+    /// requires before an install.
+    pub fn subscription_picked(&self, choice: usize) -> bool {
+        match self.stage {
+            Stage::Setup { choice: c, sel } => {
+                c == choice
+                    && !self.read_only
+                    && self.asks_setup(c)
+                    && self.setup_rows(c).get(sel) == Some(&SetupRow::Subscription)
+            }
+            _ => false,
+        }
+    }
+
     fn setup_rows(&self, choice: usize) -> Vec<SetupRow> {
         let mut rows = vec![SetupRow::Subscription, SetupRow::Api];
         if self.choices[choice].state.saved() {

@@ -52,10 +52,12 @@ pub fn valid_version(v: &str) -> bool {
             .iter()
             .all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
         && suffix.is_none_or(|s| {
-            !s.is_empty()
-                && s.len() <= 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            // Dot-separated identifiers, as semver's pre-release: no empty
+            // one, so no `..` and no leading or trailing dot.
+            s.len() <= 64
+                && s.split('.').all(|id| {
+                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
         })
 }
 
@@ -251,7 +253,40 @@ pub fn explain(e: &reqwest::Error) -> String {
 }
 
 /// GET `url` into memory, at most `max` bytes.
-pub async fn fetch(client: &reqwest::Client, url: &str, max: usize) -> Result<Vec<u8>> {
+/// How long a small file (`latest`, the manifest, its signature) may take
+/// in all.
+pub const SMALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A stop check polled while waiting.
+pub type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// Fetch a small file whole: at most `max` bytes, within
+/// [`SMALL_TIMEOUT`], ended early when `stop` says so (Ctrl-C).
+pub async fn fetch(
+    client: &reqwest::Client,
+    url: &str,
+    max: usize,
+    stop: Stop<'_>,
+) -> Result<Vec<u8>> {
+    let body = fetch_whole(client, url, max);
+    tokio::pin!(body);
+    let deadline = tokio::time::sleep(SMALL_TIMEOUT);
+    tokio::pin!(deadline);
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            r = &mut body => return r,
+            _ = &mut deadline => bail!("{url} took longer than {} seconds", SMALL_TIMEOUT.as_secs()),
+            _ = tick.tick() => {
+                if stop() {
+                    bail!("stopped");
+                }
+            }
+        }
+    }
+}
+
+async fn fetch_whole(client: &reqwest::Client, url: &str, max: usize) -> Result<Vec<u8>> {
     let mut r = client
         .get(url)
         .send()
@@ -278,9 +313,9 @@ pub async fn fetch(client: &reqwest::Client, url: &str, max: usize) -> Result<Ve
 }
 
 /// The newest version on the `latest` channel.
-pub async fn latest(client: &reqwest::Client, base: &str) -> Result<String> {
+pub async fn latest(client: &reqwest::Client, base: &str, stop: Stop<'_>) -> Result<String> {
     let url = format!("{}/latest", base.trim_end_matches('/'));
-    let body = fetch(client, &url, MAX_VERSION).await?;
+    let body = fetch(client, &url, MAX_VERSION, stop).await?;
     let v = String::from_utf8_lossy(&body).trim().to_string();
     if !valid_version(&v) {
         bail!("{url} didn't name a version (a blocked download service, or a region it doesn't serve?)");
@@ -293,9 +328,10 @@ pub async fn manifest(
     client: &reqwest::Client,
     base: &str,
     version: &str,
+    stop: Stop<'_>,
 ) -> Result<(Vec<u8>, String)> {
-    let m = fetch(client, &manifest_url(base, version), MAX_MANIFEST).await?;
-    let s = fetch(client, &signature_url(base, version), MAX_SIGNATURE).await?;
+    let m = fetch(client, &manifest_url(base, version), MAX_MANIFEST, stop).await?;
+    let s = fetch(client, &signature_url(base, version), MAX_SIGNATURE, stop).await?;
     let s = String::from_utf8(s).map_err(|_| anyhow!("the manifest's signature isn't text"))?;
     Ok((m, s))
 }
@@ -309,7 +345,7 @@ pub async fn download(
     dest: &Path,
     size: u64,
     checksum: &str,
-    stop: &(dyn Fn() -> bool + Sync),
+    stop: Stop<'_>,
 ) -> Result<()> {
     use sha2::Digest;
     use std::io::Write;
@@ -389,6 +425,9 @@ mod tests {
             "2.1.3-a b",
             "../2.1.3",
             "2.1.3/../../x",
+            "2.1.3-a..b",
+            "2.1.3-.a",
+            "2.1.3-a.",
             "<html>",
             "2.1.3\n",
         ] {

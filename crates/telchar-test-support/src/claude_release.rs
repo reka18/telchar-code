@@ -1,7 +1,7 @@
 //! A fake Claude Code release (D114): an OpenPGP test key that signs its
 //! manifests, a loopback HTTP server laid out as `downloads.claude.ai`
 //! (`latest`, `<version>/manifest.json`, `.sig`, `<platform>/claude`),
-//! a fake installer binary (a script: `--version`, and `install latest`
+//! a fake installer binary (a script: `--version`, and `install <version>`
 //! puts a fake `claude` in `$HOME/.local/bin`) and that fake `claude`
 //! (`--version`, `auth status`, `auth login`, `setup-token`).
 //!
@@ -11,7 +11,7 @@ use pgp::composed::{
     ArmorOptions, DetachedSignature, EncryptionCaps, KeyType, SecretKeyParamsBuilder,
     SignedPublicKey, SignedSecretKey,
 };
-use pgp::crypto::hash::HashAlgorithm;
+pub use pgp::crypto::hash::HashAlgorithm;
 use pgp::types::Password;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -38,6 +38,23 @@ impl TestKey {
         TestKey(key)
     }
 
+    /// A new RSA key of `bits` (for hashes Ed25519 can't sign with, such
+    /// as SHA-1).
+    pub fn rsa(name: &str, bits: u32) -> TestKey {
+        let mut p = SecretKeyParamsBuilder::default();
+        p.key_type(KeyType::Rsa(bits))
+            .can_certify(true)
+            .can_sign(true)
+            .can_encrypt(EncryptionCaps::None)
+            .primary_user_id(format!("{name} <test@example.invalid>"));
+        let key = p
+            .build()
+            .unwrap()
+            .generate(rand::thread_rng())
+            .expect("generating a test key");
+        TestKey(key)
+    }
+
     /// The armored public key.
     pub fn public_armored(&self) -> String {
         SignedPublicKey::from(self.0.clone())
@@ -45,18 +62,23 @@ impl TestKey {
             .unwrap()
     }
 
-    /// An armored detached signature of `data`.
+    /// An armored detached signature of `data` (binary, SHA-256).
     pub fn sign(&self, data: &[u8]) -> String {
-        DetachedSignature::sign_binary_data(
-            rand::thread_rng(),
-            &self.0.primary_key,
-            &Password::empty(),
-            HashAlgorithm::Sha256,
-            data,
-        )
-        .unwrap()
-        .to_armored_string(ArmorOptions::default())
-        .unwrap()
+        self.sign_as(data, false, HashAlgorithm::Sha256)
+    }
+
+    /// An armored detached signature of `data`: a text signature when
+    /// `text`, with `hash` (for the signatures Telchar must refuse).
+    pub fn sign_as(&self, data: &[u8], text: bool, hash: HashAlgorithm) -> String {
+        let (key, pw) = (&self.0.primary_key, Password::empty());
+        let sig = if text {
+            DetachedSignature::sign_text_data(rand::thread_rng(), key, &pw, hash, data)
+        } else {
+            DetachedSignature::sign_binary_data(rand::thread_rng(), key, &pw, hash, data)
+        };
+        sig.unwrap()
+            .to_armored_string(ArmorOptions::default())
+            .unwrap()
     }
 }
 
@@ -161,6 +183,8 @@ case "$1" in
 install)
   echo "args=$*" >> "$HOME/installer-ran"
   echo "proxy=${{HTTPS_PROXY:-}}" >> "$HOME/installer-ran"
+  echo "self=$0" >> "$HOME/installer-ran"
+  echo "cwd=$(pwd)" >> "$HOME/installer-ran"
   if [ -f "$HOME/fail-install" ]; then echo "fake installer failed on purpose" >&2; exit 3; fi
   mkdir -p "$HOME/.local/bin" "$HOME/.local/share/claude/versions"
   cat > "$HOME/.local/share/claude/versions/{version}" <<'CLAUDE'
@@ -189,6 +213,8 @@ pub enum Route {
         body: Vec<u8>,
     },
     Status(u16),
+    /// Never answers (the connection is held for a minute, then closed).
+    Stall,
 }
 
 /// The loopback release server.
@@ -288,6 +314,10 @@ fn serve(
             .write_all(head("200 OK", declared, "").as_bytes())
             .and_then(|_| conn.write_all(&body)),
         Some(Route::Status(n)) => conn.write_all(head(&format!("{n} X"), 0, "").as_bytes()),
+        Some(Route::Stall) => {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            Ok(())
+        }
         None => conn.write_all(head("404 Not Found", 0, "").as_bytes()),
     };
     let _ = conn.flush();

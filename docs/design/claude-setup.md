@@ -295,7 +295,7 @@ Telchar will download Claude Code 2.1.270 for darwin-arm64 from
   https://downloads.claude.ai/claude-code-releases/2.1.270/…
 check it against Anthropic's signed release manifest
   (key 31DD DE24 DDFA B679 F42D  7BD2 BAA9 29FF 1A7E CACE)
-and run its own installer, `claude install latest`, as you, not as root.
+and run its own installer, `claude install 2.1.270`, as you, not as root.
 This is what https://claude.ai/install.sh does.
 
   Installs to   ~/.local/bin/claude -> ~/.local/share/claude/versions/2.1.270
@@ -318,14 +318,18 @@ doing the checks:
    [Q1](#q1-how-the-download-is-verified); the verifier is in
    [How it's built](#how-its-built)). A signature that doesn't verify
    stops everything.
-3. Download this platform's binary into a new owner-only temporary
-   folder, and check its SHA256 against the manifest. On macOS, also
+3. Download this platform's binary into a new owner-only folder in
+   `~/.claude/downloads`, where `install.sh` downloads too
+   (`DOWNLOAD_DIR="$HOME/.claude/downloads"`), not the system's
+   temporary folder, which may be mounted noexec. Check its SHA256
+   against the manifest. On macOS, also
    check its code signature (`codesign --verify --strict`, signed by
    Anthropic PBC).
 4. Run `<binary> --version`, which must report the expected version.
-   Then run `<binary> install latest` as the user. That puts the launcher
+   Then run `<binary> install <version>` as the user: exactly the
+   version the confirmation showed, not whatever `latest` names by then. That puts the launcher
    and the versions folder in place, as `install.sh` does.
-5. Delete the temporary folder, whatever happened.
+5. Delete the download folder, whatever happened.
 
 Nothing is piped into a shell, and no script is run that wasn't shown.
 `install.sh` itself is never run (decided:
@@ -490,8 +494,10 @@ change.
 - **Plain downloads.** HTTPS GETs with Telchar's user agent and no
   cookies or credentials, as `telchar upgrade` sends. Only
   `downloads.claude.ai` is contacted.
-- **A clean temporary folder.** The download goes into an owner-only
-  temporary folder (`paths::new_private_temp_dir`) that is removed
+- **A clean download folder.** The download goes into a new owner-only
+  (0700) folder in `~/.claude/downloads` (`paths::new_private_dir_in`;
+  `~/.claude/downloads` itself must be the user's and writable by no one
+  else, and not a symlink) that is removed
   afterwards, so another local user can't swap the binary between the
   check and the run.
 
@@ -564,7 +570,15 @@ No test touches the network or installs the real Claude Code.
   signature verification: it reads the pinned public key and the
   detached `manifest.json.sig`, then verifies the manifest's bytes. It
   never signs, decrypts or touches a keyring. One small module wraps it,
-  so nothing else in Telchar sees the crate.
+  so nothing else in Telchar sees the crate. It accepts only what
+  Anthropic's release signatures are: v4, a binary document signature,
+  SHA-256, -384 or -512.
+  - **RUSTSEC-2023-0071** (the `rsa` crate's Marvin timing side channel)
+    is in rPGP's dependency tree and has no fixed version. It affects
+    decryption and signing with an RSA private key, where timing can
+    leak the key. Telchar only verifies signatures with a public key,
+    so there's no secret to leak: it's not affected. An audit will still
+    list it.
   - **Not chosen: `sequoia-openpgp`.** It's LGPL-2.0-or-later, and its
     default crypto backend is Nettle, a C library. Its pure-Rust backend
     (`crypto-rust`) has to be switched on together with its

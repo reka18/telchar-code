@@ -196,7 +196,12 @@ pub fn owned_private_dir(dir: &Path) -> std::io::Result<()> {
 /// can have made it, or a symlink at its name, first. The caller removes
 /// it.
 pub fn new_private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
-    let base = std::env::temp_dir();
+    new_private_dir_in(&std::env::temp_dir(), prefix)
+}
+
+/// A new, empty, owner-only (0700) folder in `base`, named `prefix` and a
+/// random token; never an existing one.
+pub fn new_private_dir_in(base: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     for _ in 0..16 {
         let dir = base.join(format!("{prefix}{}", random_token(8)));
         let mut b = std::fs::DirBuilder::new();

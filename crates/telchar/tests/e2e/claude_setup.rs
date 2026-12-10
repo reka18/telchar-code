@@ -111,7 +111,7 @@ async fn auth_login_installs_after_yes_then_logs_in_and_saves_the_models() {
     ui.read_to_end().await;
     assert!(s.installed());
     let ran = s.installer_ran().unwrap();
-    assert!(ran.contains("args=install latest"), "{ran}");
+    assert!(ran.contains(&format!("args=install {VERSION}")), "{ran}");
     assert!(ran.contains("proxy=http://proxy.invalid:3128"), "{ran}");
     let models = std::fs::read_to_string(s.e.data.join("telchar/claude-agent/models.json"))
         .expect("the models were saved");
@@ -333,7 +333,14 @@ async fn a_headless_run_never_installs() {
     c.envs(s.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let out = crate::harness::finish(c.spawn().unwrap()).await;
     assert_ne!(out.code, Some(0), "{}", out.both());
-    assert!(out.both().contains("Install Claude Code"), "{}", out.both());
+    // Nobody can be asked here: it says where to set Claude up.
+    assert!(
+        out.both().contains(
+            "Claude Code isn't installed. At a terminal, run `telchar auth login claude-agent`"
+        ),
+        "{}",
+        out.both()
+    );
     assert!(
         s.server.hits().is_empty(),
         "a headless run fetched something"
@@ -405,4 +412,90 @@ async fn a_turn_failing_for_a_missing_claude_points_to_login() {
         s.server.hits().is_empty(),
         "the turn's failure fetched something"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_at_the_login_menu_after_the_install_runs_nothing() {
+    let Some(s) = Setup::new() else { return };
+    let Some(mut ui) = s.ui("auth login claude-agent") else {
+        return;
+    };
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"1\r").await;
+    ui.wait_for("Install it? [y/N]").await;
+    ui.send(b"y\r").await;
+    ui.wait_for("Sign in to your Claude subscription").await;
+    ui.wait_for("Which (number, Enter for 1):").await;
+    // Ctrl-C stops there: no default taken (the process ends before an
+    // Enter could matter).
+    ui.send(b"\x03").await;
+    ui.read_to_end().await;
+    let shown = crate::tui::plain(&ui.screen);
+    assert!(!shown.contains("fake claude auth login"), "{shown}");
+    assert!(!shown.contains("Your OAuth token"), "{shown}");
+    assert!(!s.e.home.join("claude-logged-in").exists());
+    assert!(shown.contains("not signed in"), "{shown}");
+    assert!(s.installed(), "the install itself finished");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_at_the_uis_terminal_prompt_installs_nothing_and_waits_to_go_back() {
+    let Some(s) = Setup::new() else { return };
+    let Some(mut ui) = s.ui("") else { return };
+    ui.wait_for("fake/m").await;
+    ui.send(b"/login\r").await;
+    ui.wait_for("type to filter").await;
+    ui.send(b"claude").await;
+    ui.wait_for("Claude Pro/Max (Claude Code)").await;
+    ui.send(b"\r").await;
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"\r").await;
+    ui.wait_for("Install it? [y/N]").await;
+    // Ctrl-C (read on a thread the signal may miss), then Enter.
+    ui.send(b"\x03").await;
+    ui.wait_for("Nothing was installed.").await;
+    // "Press Enter to go back" waits for the Enter, not the Ctrl-C.
+    ui.wait_for("Press Enter to go back to Telchar").await;
+    ui.wait_still(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !crate::tui::plain(&ui.screen).contains("Claude wasn't set up"),
+        "went back without waiting"
+    );
+    ui.send(b"\r").await;
+    ui.wait_for("Claude wasn't set up").await;
+    assert!(!s.installed());
+    assert!(!s.server.binary_fetched());
+    assert_eq!(s.installer_ran(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_piped_anthropic_key_is_saved_and_the_picker_offers_sign_out() {
+    let Some(s) = Setup::new() else { return };
+    // Piped: no question, the key is read from standard input.
+    let mut c = s.e.command(&["auth", "login", "anthropic"]);
+    c.envs(s.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    c.stdin(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(API_KEY.as_bytes()).await.unwrap();
+    }
+    let out = crate::harness::finish(child).await;
+    assert_eq!(out.code, Some(0), "{}", out.both());
+    assert!(!out.both().contains("How do you want"), "{}", out.both());
+    assert_eq!(s.auth()["anthropic"]["key"], API_KEY);
+    assert!(s.server.hits().is_empty());
+    // At a terminal, the picker's question offers to sign out of it.
+    let Some(mut ui) = s.ui("auth login") else {
+        return;
+    };
+    ui.wait_for("Provider to sign in to").await;
+    ui.send(b"anthropic\r").await;
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.wait_for("3. Sign out").await;
+    ui.send(b"3\r").await;
+    ui.read_to_end().await;
+    assert!(s.auth().get("anthropic").is_none(), "{}", s.auth());
+    assert!(s.server.hits().is_empty());
 }

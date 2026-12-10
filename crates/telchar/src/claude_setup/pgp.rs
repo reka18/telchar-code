@@ -4,6 +4,8 @@
 //! It never signs, decrypts or keeps a keyring (D114).
 
 use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
+use pgp::crypto::hash::HashAlgorithm;
+use pgp::packet::{SignatureType, SignatureVersion};
 use pgp::types::KeyDetails;
 
 /// The most of an armored key or signature that is parsed.
@@ -42,6 +44,30 @@ impl Key {
         }
         let (sig, _) = DetachedSignature::from_string(signature)
             .map_err(|e| format!("the signature could not be read: {e}"))?;
+        let s = &sig.signature;
+        // Only what Anthropic's release signatures are: a v4 signature over
+        // the bytes as they are (not text, whose line endings may change),
+        // with a SHA-2 hash.
+        if s.version() != SignatureVersion::V4 {
+            return Err(format!(
+                "the signature is a {:?} signature, not v4",
+                s.version()
+            ));
+        }
+        if s.typ() != Some(SignatureType::Binary) {
+            return Err(format!(
+                "the signature is of type {:?}, not a binary document signature",
+                s.typ()
+            ));
+        }
+        match s.hash_alg() {
+            Some(HashAlgorithm::Sha256 | HashAlgorithm::Sha384 | HashAlgorithm::Sha512) => {}
+            h => {
+                return Err(format!(
+                    "the signature's hash {h:?} isn't SHA-256, -384 or -512"
+                ))
+            }
+        }
         sig.verify(&self.0.primary_key, data)
             .map_err(|e| format!("the signature doesn't verify: {e}"))
     }

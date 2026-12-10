@@ -316,11 +316,12 @@ does what `https://claude.ai/install.sh` does, doing the checks itself:
 
 1. it downloads the release's `manifest.json` and checks its OpenPGP
    signature against Anthropic's key, compiled into Telchar;
-2. it downloads this platform's binary into a new owner-only folder and
+2. it downloads this platform's binary into a new owner-only folder in
+   `~/.claude/downloads` (where `install.sh` downloads too) and
    checks its SHA256 against the manifest (on macOS also its code
    signature, by Anthropic PBC);
 3. it checks the version the binary reports, then runs its own
-   `claude install latest`, as you;
+   `claude install <version>` for the version it showed, as you;
 4. it removes the download folder, whatever happened.
 
 Nothing is piped into a shell. Ctrl-C stops the install, not Telchar.

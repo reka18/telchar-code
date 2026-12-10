@@ -6,7 +6,7 @@
 //! Telchar doing the checks: the release manifest's OpenPGP signature
 //! against Anthropic's key pinned here ([`pgp`]), the binary's SHA256
 //! against the manifest, its macOS code signature, and the version it
-//! reports. Only then is the binary's own `claude install latest` run,
+//! reports. Only then is the binary's own `claude install <version>` run,
 //! as the user. Nothing is piped into a shell and `install.sh` is never
 //! run.
 //!
@@ -18,7 +18,7 @@
 mod pgp;
 pub mod release;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use telchar_ai::claude_agent::Found;
@@ -47,6 +47,22 @@ pub const API: (&str, &str) = ("Use the API", "An Anthropic API key, billed per 
 /// What is said when a run without a terminal can't ask (`--headless`,
 /// `telchar run`, `telchar auth login` piped).
 pub const NO_TERMINAL: &str = "Claude Code isn't installed. At a terminal, run `telchar auth login claude-agent` to install it and sign in, or use `anthropic/…` with an API key.";
+
+/// A turn's error where nobody can be asked (`telchar run`,
+/// `--headless`): the missing-Claude-Code one becomes [`NO_TERMINAL`],
+/// which says where the install can happen. The interactive UI keeps the
+/// turn's own text and adds its `/login` notice; the phone's message is
+/// stage 2's.
+pub fn without_terminal(e: anyhow::Error) -> anyhow::Error {
+    if format!("{e:#}").contains(telchar_ai::claude_agent::MISSING) {
+        anyhow!("{NO_TERMINAL}")
+    } else {
+        e
+    }
+}
+
+/// Refused with no home folder to install into.
+pub const NO_HOME: &str = "HOME isn't set, so there's no home folder to install Claude Code into. Set HOME, then try again.";
 
 /// Refused as root.
 pub const ROOT: &str = "Run Telchar as yourself to install Claude Code: it installs into your home folder, never as root.";
@@ -171,19 +187,52 @@ fn pick(
     }
 }
 
-/// The choice: `true` for the subscription, `false` for the API, `None`
-/// to stop. Enter takes the subscription, which still asks before
-/// installing.
-pub fn choose(term: &mut dyn Term) -> Option<bool> {
+/// Proof that the person picked "Use your Claude subscription" in the
+/// sign-in picker: [`install`] takes one, and only [`choose`] (`telchar
+/// auth login` at a terminal) and [`picked_in_dialog`] (`/login`) make
+/// one, from that pick. No tool, bus or phone route can make one, so none
+/// can start an install.
+#[derive(Debug)]
+pub struct Picked(());
+
+/// What was picked at "How do you want to use Claude?".
+#[derive(Debug)]
+pub enum Choice {
+    Subscription(Picked),
+    Api,
+    /// Sign out of the saved login (offered when there is one).
+    SignOut,
+}
+
+/// The sign-out row, offered when the provider has a saved login.
+pub const SIGN_OUT: (&str, &str) = ("Sign out", "remove the saved login");
+
+/// The choice at the terminal; `None` to stop. Enter takes the
+/// subscription, which still asks before installing.
+pub fn choose(term: &mut Tty, sign_out: bool) -> Option<Choice> {
+    choose_on(term, sign_out)
+}
+
+fn choose_on(term: &mut dyn Term, sign_out: bool) -> Option<Choice> {
     term.say(CHOICE_TITLE);
     term.say("");
-    pick(
-        term,
-        &[SUBSCRIPTION, API],
-        "Which (number, Enter for 1): ",
-        Some(0),
+    let mut rows = vec![SUBSCRIPTION, API];
+    if sign_out {
+        rows.push(SIGN_OUT);
+    }
+    Some(
+        match pick(term, &rows, "Which (number, Enter for 1): ", Some(0))? {
+            0 => Choice::Subscription(Picked(())),
+            1 => Choice::Api,
+            _ => Choice::SignOut,
+        },
     )
-    .map(|i| i == 0)
+}
+
+/// `/login`'s pick: a [`Picked`] only when the dialog shows "Use your
+/// Claude subscription" picked for `choice`.
+pub fn picked_in_dialog(view: &crate::tui::login_view::LoginView, choice: usize) -> Option<Picked> {
+    view.subscription_picked(choice).then_some(Picked(()))
 }
 
 /// How the subscription path ended.
@@ -252,6 +301,12 @@ fn stopped() -> bool {
     STOP.load(Ordering::SeqCst)
 }
 
+/// Forget a Ctrl-C once it has been acted on, so the next question waits
+/// for an answer.
+fn clear_stop() {
+    STOP.store(false, Ordering::SeqCst);
+}
+
 /// The terminal: messages on stderr, answers read from standard input,
 /// which must be a terminal (piped input can't answer).
 pub struct Tty {
@@ -275,11 +330,34 @@ impl Term for Tty {
 
     fn ask(&mut self, prompt: &str) -> Option<String> {
         use std::io::Write;
+        // A Ctrl-C before this question was for what ran before it (a
+        // download, the previous question), and has been handled.
+        clear_stop();
         eprint!("{prompt}");
         let _ = std::io::stderr().flush();
         let mut line = Vec::new();
         loop {
             if stopped() {
+                eprintln!();
+                return None;
+            }
+            // Wait for input a tenth of a second at a time: the signal may
+            // go to another thread (the TUI reads here on a blocking
+            // thread), so a read alone could miss the Ctrl-C.
+            let mut fd = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: polling one valid pollfd.
+            let ready = unsafe { libc::poll(&mut fd, 1, 100) };
+            if ready == 0 {
+                continue;
+            }
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
                 eprintln!();
                 return None;
             }
@@ -291,9 +369,7 @@ impl Term for Tty {
                 1 => line.push(b[0]),
                 0 => return None,
                 _ => {
-                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                        && !stopped()
-                    {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
                     eprintln!();
@@ -303,6 +379,12 @@ impl Term for Tty {
             if line.len() > 4096 {
                 return None;
             }
+        }
+        // A Ctrl-C that came with the line (or just before its Enter)
+        // still stops: the Enter mustn't take the default.
+        if stopped() {
+            eprintln!();
+            return None;
         }
         Some(
             String::from_utf8_lossy(&line)
@@ -358,10 +440,10 @@ impl Setup {
 
 /// The subscription path at the terminal: install Claude Code when it's
 /// missing (after the confirmation), then sign it in.
-pub async fn subscription(term: &mut dyn Term, setup: &Setup) -> Outcome {
+pub async fn subscription(term: &mut dyn Term, setup: &Setup, picked: Picked) -> Outcome {
     let found = match setup.find() {
         Some(f) => f,
-        None => match install_with_retry(term, setup).await {
+        None => match install_with_retry(term, setup, &picked).await {
             Some(Ok(f)) => f,
             Some(Err(o)) => return o,
             None => return Outcome::Stopped,
@@ -372,13 +454,17 @@ pub async fn subscription(term: &mut dyn Term, setup: &Setup) -> Outcome {
 
 /// Install, offering after a failure to try again, the API, or the manual
 /// steps.
-async fn install_with_retry(term: &mut dyn Term, setup: &Setup) -> Option<Result<Found, Outcome>> {
+async fn install_with_retry(
+    term: &mut dyn Term,
+    setup: &Setup,
+    picked: &Picked,
+) -> Option<Result<Found, Outcome>> {
     if setup.read_only {
         term.say(&read_only_steps());
         return None;
     }
     loop {
-        match install(term, setup).await {
+        match install(term, setup, picked).await {
             Ok(f) => return Some(Ok(f)),
             Err(Failure::Declined) => {
                 term.say("Nothing was installed.");
@@ -509,7 +595,7 @@ Telchar will download Claude Code {v} for {p} from
   {url}
 check it against Anthropic's signed release manifest
   (key {fp})
-and run its own installer, `claude install latest`, as you, not as root.
+and run its own installer, `claude install {v}`, as you, not as root.
 This is what https://claude.ai/install.sh does.
 
   Installs to   ~/.local/bin/claude -> ~/.local/share/claude/versions/{v}
@@ -524,14 +610,71 @@ This is what https://claude.ai/install.sh does.
     )
 }
 
+/// Where downloads go: a new owner-only folder in `~/.claude/downloads`,
+/// where Anthropic's `install.sh` downloads too (`DOWNLOAD_DIR=
+/// "$HOME/.claude/downloads"`, read 2026-12-09), not the temporary folder,
+/// which may be mounted noexec. The folder above it must be yours and
+/// writable by you alone, so nobody else can swap the new folder.
+fn download_dir(home: &Path) -> Result<PathBuf> {
+    let parent = home.join(".claude").join("downloads");
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(&parent)
+        .with_context(|| format!("creating {}", parent.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(&parent)?;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if !m.is_dir() || m.uid() != me || m.mode() & 0o022 != 0 {
+            anyhow::bail!(
+                "{} must be a folder of yours that only you can write to",
+                parent.display()
+            );
+        }
+    }
+    Ok(telchar_core::paths::new_private_dir_in(
+        &parent, "telchar-",
+    )?)
+}
+
+/// Explain a refusal to run the download (a folder mounted noexec).
+fn noexec(e: anyhow::Error, dir: &Path) -> anyhow::Error {
+    let denied = e
+        .chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|io| io.kind() == std::io::ErrorKind::PermissionDenied);
+    if denied {
+        anyhow!(
+            "{e:#}: the system won't run programs from {} (is it on a file system mounted noexec?)",
+            dir.display()
+        )
+    } else {
+        e
+    }
+}
+
 /// One install: work out the release, verify its manifest, ask, then
-/// download, check and run `claude install latest`.
-pub async fn install(term: &mut dyn Term, setup: &Setup) -> Result<Found, Failure> {
+/// download, check and run `claude install <version>`.
+pub async fn install(
+    term: &mut dyn Term,
+    setup: &Setup,
+    _picked: &Picked,
+) -> Result<Found, Failure> {
     if setup.read_only {
         return Err(Failure::Refused(read_only_steps()));
     }
     if setup.root {
         return Err(Failure::Refused(ROOT.into()));
+    }
+    if !setup.home.is_absolute() {
+        return Err(Failure::Refused(NO_HOME.into()));
     }
     let platform = release::platform(setup.system).map_err(Failure::Refused)?;
     if platform.ends_with("-musl") && !has_shell() {
@@ -547,10 +690,15 @@ pub async fn install(term: &mut dyn Term, setup: &Setup) -> Result<Found, Failur
     let failed = |step: &str, e: anyhow::Error| Failure::Failed(format!("{step}: {e:#}"));
     term.say("Looking up the newest Claude Code release…");
     let client = release::client(&setup.base).map_err(|e| failed("downloading", e))?;
-    let version = release::latest(&client, &setup.base)
+    let version = release::latest(&client, &setup.base, &stopped)
         .await
         .map_err(|e| failed("finding the newest release", e))?;
-    let (manifest, signature) = release::manifest(&client, &setup.base, &version)
+    if let Some(why) = telchar_ai::claude_agent::probe::version_error(Some(&version)) {
+        return Err(Failure::Failed(format!(
+            "the newest release on downloads.claude.ai is {version}, which Telchar can't use: {why} Nothing was downloaded."
+        )));
+    }
+    let (manifest, signature) = release::manifest(&client, &setup.base, &version, &stopped)
         .await
         .map_err(|e| failed("downloading the release manifest", e))?;
     let key = trusted_key(&setup.hooks).map_err(|e| failed("reading Anthropic's key", e))?;
@@ -569,8 +717,8 @@ pub async fn install(term: &mut dyn Term, setup: &Setup) -> Result<Found, Failur
         Some(a) if is_yes(&a) => {}
         _ => return Err(Failure::Declined),
     }
-    let dir = telchar_core::paths::new_private_temp_dir("telchar-claude-")
-        .map_err(|e| failed("making a private folder for the download", e.into()))?;
+    let dir = download_dir(&setup.home)
+        .map_err(|e| failed("making a private folder for the download", e))?;
     let _scratch = Scratch(dir.clone());
     if let Some(free) = free_space(&dir) {
         if free < build.size.saturating_mul(2) {
@@ -610,7 +758,7 @@ pub async fn install(term: &mut dyn Term, setup: &Setup) -> Result<Found, Failur
             .map_err(|e| failed("checking its code signature", e))?;
         term.say("Checked its code signature (Anthropic PBC).");
     }
-    let reported = reported_version(&binary).map_err(|e| failed("running it", e))?;
+    let reported = reported_version(&binary).map_err(|e| failed("running it", noexec(e, &dir)))?;
     if reported != build.version {
         return Err(Failure::Failed(format!(
             "checking its version: it reports {reported:?}, not {}",
@@ -618,15 +766,17 @@ pub async fn install(term: &mut dyn Term, setup: &Setup) -> Result<Found, Failur
         )));
     }
     term.say(&format!(
-        "It reports version {reported}. Running `claude install latest`…\n"
+        "It reports version {reported}. Running `claude install {reported}`…\n"
     ));
     let mut cmd = std::process::Command::new(&binary);
-    cmd.args(["install", "latest"])
+    // Exactly the version the confirmation showed, not whatever `latest`
+    // names by now.
+    cmd.args(["install", build.version.as_str()])
         .current_dir(&dir)
         .env("HOME", &setup.home);
     let status =
         crate::upgrade::retry_while_busy(|| crate::claude_token::run_interruptible(&mut cmd))
-            .map_err(|e| failed("running claude install", e.into()))?;
+            .map_err(|e| failed("running claude install", noexec(e.into(), &dir)))?;
     if !status.success() {
         #[cfg(unix)]
         {

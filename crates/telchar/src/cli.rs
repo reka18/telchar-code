@@ -3244,19 +3244,29 @@ async fn claude_code_checked(cwd: &std::path::Path, file: &std::path::Path) -> R
 /// Choosing Claude without Claude Code, at `telchar auth login` (D114):
 /// the API or a subscription, and for a subscription the confirmed
 /// install, then the login. Only at a terminal; piped input can't answer.
-async fn claude_setup_at_terminal(cwd: &std::path::Path, file: &std::path::Path) -> Result<()> {
-    use crate::claude_setup::{self, Outcome};
+/// `sign_out` is the provider whose saved login the picker offers to
+/// remove, as its other rows do.
+async fn claude_setup_at_terminal(
+    cwd: &std::path::Path,
+    file: &std::path::Path,
+    sign_out: Option<&str>,
+) -> Result<()> {
+    use crate::claude_setup::{self, Choice, Outcome};
     let Some(mut tty) = claude_setup::Tty::open() else {
         return Err(anyhow!("{}", claude_setup::NO_TERMINAL));
     };
-    let subscription = match claude_setup::choose(&mut tty) {
-        Some(s) => s,
+    let outcome = match claude_setup::choose(&mut tty, sign_out.is_some()) {
+        Some(Choice::Subscription(picked)) => {
+            claude_setup::subscription(&mut tty, &claude_setup::Setup::here(), picked).await
+        }
+        Some(Choice::Api) => Outcome::UseApi,
+        Some(Choice::SignOut) => {
+            drop(tty);
+            let provider = sign_out.unwrap_or_default();
+            println!("{}", logout(file, provider)?);
+            return Ok(());
+        }
         None => return Err(anyhow!("nothing was chosen")),
-    };
-    let outcome = if subscription {
-        claude_setup::subscription(&mut tty, &claude_setup::Setup::here()).await
-    } else {
-        Outcome::UseApi
     };
     drop(tty);
     match outcome {
@@ -3740,8 +3750,13 @@ async fn login_picker(cwd: &std::path::Path, target: &Target) -> Result<()> {
         ));
     }
     // Claude with no Claude Code here: the API or a subscription (D114).
-    if *target == Target::Own && is_claude(&c.id) && crate::claude_setup::find().is_none() {
-        return claude_setup_at_terminal(cwd, &file).await;
+    if *target == Target::Own
+        && is_claude(&c.id)
+        && std::io::stdin().is_terminal()
+        && crate::claude_setup::find().is_none()
+    {
+        let sign_out = c.state.saved().then_some(c.id.as_str());
+        return claude_setup_at_terminal(cwd, &file, sign_out).await;
     }
     // The ways in, then signing out when a login is saved.
     let mut rows: Vec<String> = c.methods.iter().map(|m| m.label.clone()).collect();
@@ -4021,7 +4036,7 @@ async fn auth_cmd(cwd: &std::path::Path, what: AuthCmd) -> Result<()> {
                 if crate::claude_setup::find().is_none() {
                     let terminal = std::io::stdin().is_terminal();
                     if terminal {
-                        return claude_setup_at_terminal(cwd, &file).await;
+                        return claude_setup_at_terminal(cwd, &file, None).await;
                     }
                     if provider != "anthropic" {
                         return Err(anyhow!("{}", crate::claude_setup::NO_TERMINAL));
@@ -5186,6 +5201,9 @@ async fn run_one(cwd: PathBuf, args: RunArgs) -> Result<()> {
             db.set_meta(&session.id, store::ARCHIVED_META, None)?;
         }
     }
+    // Nobody can be asked here: a missing Claude Code says where to set
+    // it up (D114).
+    let result = result.map_err(crate::claude_setup::without_terminal);
     sink.done(
         &session.usage,
         result.as_ref().err().map(|e| e.to_string()),
