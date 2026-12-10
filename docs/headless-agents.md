@@ -113,6 +113,23 @@ agent, each screen shows its answers; its name can't change.
      taken from an environment variable you name;
    - for `claude-agent`, a Claude Code token: Telchar runs `claude
      setup-token` on this terminal, or you paste one;
+   - choosing `claude-agent` or `anthropic` with no Claude Code installed
+     asks *How do you want to use Claude?* ([D114](decisions/d114.md)):
+     *Use the API* goes to Anthropic's key entry; *Use your Claude
+     subscription* installs Claude Code on the terminal, with the same
+     confirmation as `telchar auth login` (default no; on macOS with
+     `brew`, the Homebrew row too), then runs `claude setup-token` for
+     the agent's token, the sign-in an agent can use on its own. Claude
+     Code is yours, never in the agent's home: the installer puts it in
+     your own `~/.local/bin`, Homebrew in its own `bin` (such as
+     `/opt/homebrew/bin`). When the agent is on `claude-agent` and the
+     folder its `claude` is in isn't on the `PATH` saved for its
+     service, the wizard adds it when saving and the review says so
+     (only a folder holding a file named `claude`; a copy named
+     otherwise through `TELCHAR_CLAUDE_PATH` is pointed out instead). A
+     copy below Telchar's minimum version stops here, with
+     `claude update` or `brew upgrade claude-code` to run. A running agent never installs anything: without Claude
+     Code its answers say what to run at a terminal;
    - an OAuth login runs in the browser when you save;
    - changing an agent, "keep its saved sign-in" is offered;
    - then the model, newest first (type to narrow the list, or type an

@@ -214,6 +214,8 @@ impl Opener {
         )?;
         // Never on tailbus, whatever `TAILBUS_AGENT` says (D101).
         s.set_tailbus_server(None);
+        // Nobody attends it: a missing Claude Code says where to set it up.
+        s.set_unattended(true);
         // A grant for the session that a secret's guard covers is kept
         // for no one (see `bus::ask`).
         let gate = s.gate_for_bus();

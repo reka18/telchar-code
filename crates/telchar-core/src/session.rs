@@ -478,6 +478,10 @@ pub struct Session {
     /// The line a headless agent writes first in a request's frame: where
     /// it runs (D110).
     bus_place: Option<String>,
+    /// Nobody attends this session (a headless agent): an answer for a
+    /// missing Claude Code says where to set it up, not "at its terminal"
+    /// (D114).
+    unattended: bool,
     /// Requests this session answered with `bus_send`.
     bus_answered: std::collections::HashSet<String>,
     /// The tailbus message the current turn answers, if one started it
@@ -1084,6 +1088,7 @@ impl Session {
             bus_tools,
             bus_turn: None,
             bus_place: None,
+            unattended: false,
             bus_answered: Default::default(),
             tailbus_turn: None,
             tailbus_answered: Default::default(),
@@ -1124,6 +1129,22 @@ impl Session {
     /// request's own text can't tell the model another.
     pub fn set_bus_place(&mut self, place: Option<String>) {
         self.bus_place = place;
+    }
+
+    /// The answer to a request this session couldn't finish. Where nobody
+    /// attends it, a missing Claude Code says where to set it up (D114).
+    fn request_failed(&self, e: &anyhow::Error) -> String {
+        let e = format!("{e:#}");
+        let e = match telchar_ai::claude_agent::unattended(&e) {
+            Some(t) if self.unattended => t.to_string(),
+            _ => e,
+        };
+        format!("The session couldn't finish this request: {e}")
+    }
+
+    /// Mark the session as one nobody attends (a headless agent).
+    pub fn set_unattended(&mut self, unattended: bool) {
+        self.unattended = unattended;
     }
 
     /// The session's permission gate (a clone sharing its approvals and
@@ -1232,7 +1253,7 @@ impl Session {
                         a
                     }
                 }
-                Err(e) => format!("The session couldn't finish this request: {e:#}"),
+                Err(e) => self.request_failed(e),
             };
             self.answer_tailbus(m, &body).await;
         }
@@ -1315,7 +1336,7 @@ impl Session {
                         a
                     }
                 }
-                Err(e) => format!("The session couldn't finish this request: {e:#}"),
+                Err(e) => self.request_failed(e),
             };
             if let Some(bus) = &self.bus {
                 let body = cap_body(&body);

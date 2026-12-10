@@ -406,7 +406,9 @@ async fn a_turn_failing_for_a_missing_claude_points_to_login() {
     let Some(mut ui) = s.ui("--prompt 'say hello'") else {
         return;
     };
-    ui.wait_for("Install Claude Code").await;
+    // What to do at the computer, as a phone shows it too.
+    ui.wait_for("Claude Code isn't installed on this computer")
+        .await;
     ui.wait_for("Set up Claude: /login").await;
     assert!(
         s.server.hits().is_empty(),
@@ -498,4 +500,158 @@ async fn a_piped_anthropic_key_is_saved_and_the_picker_offers_sign_out() {
     ui.read_to_end().await;
     assert!(s.auth().get("anthropic").is_none(), "{}", s.auth());
     assert!(s.server.hits().is_empty());
+}
+
+/// The served session's turn (what a phone shows for a session it moved
+/// to `claude-agent`, D114): the machine's message says what to do at
+/// its terminal, and nothing is fetched or installed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_turn_without_claude_says_what_to_do_at_the_computer() {
+    use futures_util::StreamExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let Some(s) = Setup::new() else { return };
+    std::fs::write(
+        s.e.config_dir.join("telchar.json"),
+        json!({"model": "claude-agent/haiku", "permissions": []}).to_string(),
+    )
+    .unwrap();
+    let mut c = s.e.command(&["serve", "--port", "0"]);
+    c.envs(s.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let mut child = c.spawn().unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap()).lines();
+    let url = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while let Some(line) = err.next_line().await.unwrap() {
+            if let Some(at) = line.find("http://") {
+                return line[at..].split_whitespace().next().unwrap().to_string();
+            }
+        }
+        panic!("serve exited before listening");
+    })
+    .await
+    .expect("serve did not start");
+    tokio::spawn(async move { while let Ok(Some(_)) = err.next_line().await {} });
+    let token = std::fs::read_to_string(s.e.data.join("telchar/serve-token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let http = reqwest::Client::new();
+    let created: serde_json::Value = http
+        .post(format!("{url}/sessions"))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["id"].as_str().unwrap().to_string();
+    let r = http
+        .post(format!("{url}/sessions/{sid}/messages"))
+        .bearer_auth(&token)
+        .json(&json!({"text": "say hello"}))
+        .send()
+        .await
+        .unwrap();
+    let mut body = r.bytes_stream();
+    let mut seen = String::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while let Some(Ok(chunk)) = body.next().await {
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+            if seen.contains("event: done") || seen.contains("event:done") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(seen.contains(telchar_ai::claude_agent::MISSING), "{seen}");
+    assert!(
+        s.server.hits().is_empty(),
+        "the served turn fetched something"
+    );
+    assert!(!s.installed());
+    let _ = child.kill().await;
+}
+
+/// A headless agent (nobody attends it) answers a request with where to
+/// set Claude Code up, and installs nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_headless_agent_answers_with_where_to_set_claude_up() {
+    use telchar::core::bus::SessionKind;
+    let Some(s) = Setup::new() else { return };
+    std::fs::write(
+        s.e.config_dir.join("telchar.json"),
+        json!({"model": "claude-agent/haiku", "permissions": []}).to_string(),
+    )
+    .unwrap();
+    let vars: Vec<(&str, &str)> = s
+        .vars
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let agent = crate::headless::start(&s.e, "claudeless", &vars);
+    agent.wait_for("started as claudeless").await;
+    let b = crate::headless::member(&s.e, "ses_uiclaudeless", Some(SessionKind::Interactive)).await;
+    let answer = crate::headless::request(&b, "claudeless", "say hello").await;
+    assert!(
+        answer.contains(telchar_ai::claude_agent::MISSING_UNATTENDED),
+        "{answer}"
+    );
+    assert!(!answer.contains("At its terminal"), "{answer}");
+    let (_, said) = agent.stop().await;
+    assert!(
+        said.contains("At a terminal, run `telchar auth login claude-agent`"),
+        "{said}"
+    );
+    assert!(s.server.hits().is_empty(), "the agent fetched something");
+    assert!(!s.installed());
+}
+
+/// The Homebrew row (D114 Q3), on a Mac with a fake `brew` on PATH: it
+/// comes second, defaults to no, and runs exactly `brew install --cask
+/// claude-code`; the downloads are never contacted.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_mac_with_brew_the_homebrew_row_runs_brew_install_cask() {
+    let Some(mut s) = Setup::new() else { return };
+    let brew_dir = s.e.root.join("homebrew/bin");
+    let cask_bin = s.e.root.join("cask-bin");
+    std::fs::create_dir_all(&brew_dir).unwrap();
+    let log = s.e.root.join("brew.log");
+    fake::fake_brew(
+        &brew_dir,
+        VERSION,
+        &log,
+        &s.e.root.join("homebrew"),
+        &cask_bin,
+    );
+    let path = s.vars[0].1.clone();
+    s.vars[0].1 = format!("{}:{}:{path}", brew_dir.display(), cask_bin.display());
+    let Some(mut ui) = s.ui("auth login claude-agent") else {
+        return;
+    };
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"1\r").await;
+    ui.wait_for("1. Claude Code's installer").await;
+    ui.wait_for("2. Homebrew").await;
+    ui.send(b"2\r").await;
+    ui.wait_for("Install Claude Code with Homebrew").await;
+    ui.wait_for("Homebrew's copy doesn't update itself").await;
+    ui.wait_for("Install it? [y/N]").await;
+    ui.send(b"y\r").await;
+    ui.wait_for("Installing Cask claude-code").await;
+    ui.wait_for("Sign in to your Claude subscription").await;
+    ui.send(b"\r").await;
+    ui.wait_for("is signed in").await;
+    ui.read_to_end().await;
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "install --cask claude-code\n"
+    );
+    assert!(cask_bin.join("claude").exists());
+    assert!(
+        s.server.hits().is_empty(),
+        "Homebrew's row used the downloads"
+    );
+    assert!(!s.installed(), "the native installer ran too");
 }

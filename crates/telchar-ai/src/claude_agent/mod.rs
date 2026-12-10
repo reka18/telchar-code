@@ -175,8 +175,19 @@ pub fn keychain_locked() -> bool {
     }
 }
 
-/// A turn's error when no `claude` is found.
-pub const MISSING: &str = "Install Claude Code and run `claude auth login` first";
+/// A turn's error when no `claude` is found: what to do at the computer,
+/// as a phone shows it too (D114). A phone can't start the install.
+pub const MISSING: &str = "Claude Code isn't installed on this computer. At its terminal, type /login and choose Claude to install it or use an API key.";
+
+/// The same where nobody can be asked (`telchar run`, `--headless` and a
+/// headless agent's answers): where the install can happen.
+pub const MISSING_UNATTENDED: &str = "Claude Code isn't installed. At a terminal, run `telchar auth login claude-agent` to install it and sign in, or use `anthropic/…` with an API key.";
+
+/// `error` for a run nobody attends: [`MISSING`] becomes
+/// [`MISSING_UNATTENDED`]; any other error is kept.
+pub fn unattended(error: &str) -> Option<&'static str> {
+    error.contains(MISSING).then_some(MISSING_UNATTENDED)
+}
 
 /// Picks the `claude` to run.
 pub const PATH_VAR: &str = "TELCHAR_CLAUDE_PATH";

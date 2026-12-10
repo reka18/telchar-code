@@ -30,6 +30,10 @@ struct Fake {
     repo_files: HashMap<PathBuf, Vec<String>>,
     /// What `models` was asked with.
     asked: RefCell<Vec<(Answers, Cred)>>,
+    /// The `claude` found, if Claude Code is installed.
+    claude: Option<telchar_ai::claude_agent::Found>,
+    /// Why that copy can't be used (too old), if it can't.
+    claude_problem: Option<String>,
 }
 
 fn fake() -> Fake {
@@ -130,6 +134,11 @@ fn fake() -> Fake {
         worktrees: HashMap::new(),
         repo_files: HashMap::new(),
         asked: RefCell::new(Vec::new()),
+        claude: Some(telchar_ai::claude_agent::Found {
+            path: PathBuf::from("/opt/bin/claude"),
+            fallback: false,
+        }),
+        claude_problem: None,
         _dir: dir,
     }
 }
@@ -240,6 +249,12 @@ impl Backend for Fake {
     }
     fn repo_config(&self, repo: &Path) -> Result<Vec<String>, String> {
         Ok(self.repo_files.get(repo).cloned().unwrap_or_default())
+    }
+    fn claude(&self) -> Option<telchar_ai::claude_agent::Found> {
+        self.claude.clone()
+    }
+    fn claude_problem(&self, _: &telchar_ai::claude_agent::Found) -> Option<String> {
+        self.claude_problem.clone()
     }
 }
 
@@ -1358,4 +1373,266 @@ fn a_listed_repository_that_no_longer_passes_stops_the_screen() {
     press(&mut w, &b, KeyCode::Char('d'));
     enter(&mut w, &b);
     assert_eq!(w.screen, Screen::Review, "{}", w.note);
+}
+
+/// A fake with an Anthropic row (a key, and the Claude Code token rows an
+/// agent can use) and no Claude Code installed.
+fn without_claude() -> Fake {
+    let mut b = fake();
+    b.claude = None;
+    b.providers.push(ProviderRow {
+        id: "anthropic".into(),
+        name: "Anthropic".into(),
+        untested: false,
+        methods: vec![
+            MethodRow {
+                label: "Claude Code token".into(),
+                kind: Kind::ClaudeToken { create: true },
+            },
+            MethodRow {
+                label: "API key".into(),
+                kind: Kind::Key,
+            },
+        ],
+        key_page: Some("https://console.anthropic.com/settings/keys".into()),
+        env_var: Some("ANTHROPIC_API_KEY".into()),
+    });
+    b
+}
+
+fn to_providers(w: &mut Wizard, b: &Fake) {
+    for _ in 0..3 {
+        enter(w, b);
+    }
+    assert_eq!(w.screen, Screen::Provider, "{}", w.note);
+}
+
+#[test]
+fn claude_without_claude_code_asks_the_api_or_a_subscription() {
+    for provider in ["claude-agent", "anthropic"] {
+        let b = without_claude();
+        let mut w = Wizard::new(&b, Some("worker"), None);
+        to_providers(&mut w, &b);
+        typed(&mut w, &b, provider);
+        enter(&mut w, &b);
+        assert_eq!(w.screen, Screen::ClaudeChoice, "{provider}");
+        assert_eq!(w.screen.step(), 4);
+        let shown = text(&w, &b);
+        for want in [
+            "How do you want to use Claude?",
+            "Use your Claude subscription",
+            "(installs it)",
+            "Use the API",
+            "billed per token",
+        ] {
+            assert!(shown.contains(want), "{want:?} in {shown}");
+        }
+        // The subscription is the default, and only it asks to install.
+        assert!(w.subscription_picked());
+        assert_eq!(enter(&mut w, &b), Action::InstallClaude, "{provider}");
+        // The API: Anthropic's key entry.
+        press(&mut w, &b, KeyCode::Down);
+        assert!(!w.subscription_picked());
+        assert_eq!(enter(&mut w, &b), Action::None);
+        assert_eq!(w.screen, Screen::Credential);
+        assert_eq!(w.a.provider.as_deref(), Some("anthropic"));
+        assert_eq!(w.source, Source::Paste);
+        assert!(text(&w, &b).contains("Key"), "{}", text(&w, &b));
+        // Esc goes back to the question.
+        press(&mut w, &b, KeyCode::Esc);
+        assert_eq!(w.screen, Screen::ClaudeChoice);
+    }
+}
+
+#[test]
+fn with_claude_code_installed_nothing_is_asked() {
+    let b = fake();
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_providers(&mut w, &b);
+    typed(&mut w, &b, "claude");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Credential);
+    assert!(!w.subscription_picked());
+    // /opt/bin is on the saved PATH already: nothing to add.
+    assert_eq!(w.claude_path(&b), ClaudePath::Fine);
+}
+
+fn found_at(path: PathBuf) -> Option<telchar_ai::claude_agent::Found> {
+    Some(telchar_ai::claude_agent::Found {
+        path,
+        fallback: true,
+    })
+}
+
+/// To the review on claude-agent with a pasted token.
+fn claude_to_review(w: &mut Wizard, b: &Fake) {
+    to_providers(w, b);
+    typed(w, b, "claude");
+    enter(w, b);
+    assert_eq!(w.screen, Screen::Credential, "{}", w.note);
+    w.token_made(b, Ok(Some("sk-ant-oat01-made".into())));
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+    while w.screen != Screen::Review {
+        let at = w.screen;
+        enter(w, b);
+        assert_ne!(w.screen, at, "stuck on {at:?}: {}", w.note);
+    }
+}
+
+#[test]
+fn a_claude_off_the_saved_path_is_added_at_saving_and_the_review_says_so() {
+    let mut b = fake();
+    b.claude = found_at(b.home.join(".local/bin/claude"));
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    claude_to_review(&mut w, &b);
+    let dir = b.home.join(".local/bin");
+    assert_eq!(w.claude_path(&b), ClaudePath::Add(dir.clone()));
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains("PATH          adds ~/.local/bin, where Claude Code is"),
+        "{review}"
+    );
+    // The draft is untouched; the plan saves the addition, once.
+    assert_eq!(w.a.path.as_deref(), Some("/opt/bin:/usr/bin:/bin"));
+    let plan = w.plan(&b).unwrap();
+    assert_eq!(
+        plan.answers.path,
+        Some(format!("/opt/bin:/usr/bin:/bin:{}", dir.display()))
+    );
+}
+
+#[test]
+fn going_back_to_another_provider_adds_nothing_to_the_path() {
+    let mut b = fake();
+    b.claude = found_at(b.home.join(".local/bin/claude"));
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_providers(&mut w, &b);
+    typed(&mut w, &b, "claude");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Credential);
+    // Esc to the providers, and another one.
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Provider);
+    typed(&mut w, &b, "gate");
+    enter(&mut w, &b);
+    assert_eq!(w.a.provider.as_deref(), Some("gateway"));
+    assert_eq!(w.claude_path(&b), ClaudePath::Fine);
+    typed(&mut w, &b, "sk-pasted-SECRET");
+    while w.screen != Screen::Review {
+        let at = w.screen;
+        enter(&mut w, &b);
+        assert_ne!(w.screen, at, "stuck on {at:?}: {}", w.note);
+    }
+    let review = w.review(&b).join("\n");
+    assert!(!review.contains("PATH  "), "{review}");
+    assert_eq!(
+        w.plan(&b).unwrap().answers.path.as_deref(),
+        Some("/opt/bin:/usr/bin:/bin")
+    );
+}
+
+#[test]
+fn only_an_absolute_folder_holding_claude_without_a_colon_is_added() {
+    // A $TELCHAR_CLAUDE_PATH copy with another name: said, not added.
+    let mut b = fake();
+    b.claude = found_at(b.home.join("tools/claude-code-2"));
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    claude_to_review(&mut w, &b);
+    let ClaudePath::Note(why) = w.claude_path(&b) else {
+        panic!("{:?}", w.claude_path(&b));
+    };
+    assert!(why.contains("TELCHAR_CLAUDE_PATH"), "{why}");
+    assert!(w
+        .review(&b)
+        .join("\n")
+        .contains("PATH          not changed:"));
+    assert_eq!(
+        w.plan(&b).unwrap().answers.path.as_deref(),
+        Some("/opt/bin:/usr/bin:/bin")
+    );
+    // A folder with a ':' can't go on PATH.
+    let mut b = fake();
+    b.claude = found_at(b.home.join("odd:dir/claude"));
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    claude_to_review(&mut w, &b);
+    assert!(matches!(w.claude_path(&b), ClaudePath::Note(n) if n.contains("':'")));
+    // A relative path: nothing.
+    let mut b = fake();
+    b.claude = found_at(PathBuf::from("bin/claude"));
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    claude_to_review(&mut w, &b);
+    assert_eq!(w.claude_path(&b), ClaudePath::Fine);
+}
+
+#[test]
+fn an_old_claude_already_there_goes_no_further_and_isnt_saved() {
+    let mut b = fake();
+    b.claude_problem = Some(
+        "Claude Code 2.0.1 is too old; 2.1.248 or later is required. Run `claude update`.".into(),
+    );
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_providers(&mut w, &b);
+    typed(&mut w, &b, "claude");
+    assert_eq!(enter(&mut w, &b), Action::None);
+    assert_eq!(w.screen, Screen::Provider, "no token is asked for");
+    assert!(w.note.contains("Run `claude update`"), "{}", w.note);
+    // An agent already on claude-agent can't be saved either.
+    let mut b = fake();
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    claude_to_review(&mut w, &b);
+    b.claude_problem = Some("too old. Run `brew upgrade claude-code`.".into());
+    let e = w.plan(&b).unwrap_err();
+    assert!(e.contains("brew upgrade claude-code"), "{e}");
+    assert_eq!(enter(&mut w, &b), Action::None);
+    assert!(w.note.contains("brew upgrade claude-code"), "{}", w.note);
+}
+
+#[test]
+fn after_the_install_the_agent_takes_a_claude_code_token() {
+    let b = without_claude();
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_providers(&mut w, &b);
+    typed(&mut w, &b, "anthropic");
+    enter(&mut w, &b);
+    assert_eq!(enter(&mut w, &b), Action::InstallClaude);
+    // `claude setup-token` printed a token: the subscription through
+    // claude-agent, with the token.
+    w.claude_installed(&b, Ok(Some("sk-ant-oat01-made".into())));
+    assert_eq!(w.a.provider.as_deref(), Some("claude-agent"));
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+    assert_eq!(w.cred, Cred::Token(Secret("sk-ant-oat01-made".into())));
+    // Esc from the model goes to the token's screen, the default source
+    // being the token Claude Code makes; Esc again goes to the providers,
+    // not back to the question about installing.
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Credential);
+    assert_eq!(w.sources(&b).first(), Some(&Source::SetupToken));
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Provider);
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Repository);
+
+    // No token Telchar could read: paste one.
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_providers(&mut w, &b);
+    typed(&mut w, &b, "claude");
+    enter(&mut w, &b);
+    w.claude_installed(&b, Ok(None));
+    assert_eq!(w.screen, Screen::Credential);
+    assert_eq!(w.source, Source::Paste);
+    assert!(w.note.contains("paste it"), "{}", w.note);
+}
+
+#[test]
+fn only_the_question_with_the_subscription_selected_can_install() {
+    let b = without_claude();
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    assert!(crate::claude_setup::picked_in_wizard(&w).is_none());
+    to_providers(&mut w, &b);
+    assert!(crate::claude_setup::picked_in_wizard(&w).is_none());
+    typed(&mut w, &b, "claude");
+    enter(&mut w, &b);
+    assert!(crate::claude_setup::picked_in_wizard(&w).is_some());
+    press(&mut w, &b, KeyCode::Down);
+    assert!(crate::claude_setup::picked_in_wizard(&w).is_none());
 }

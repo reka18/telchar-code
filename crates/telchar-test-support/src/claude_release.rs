@@ -342,3 +342,41 @@ pub fn fake_codesign(dir: &Path, log: &Path, ok: bool) -> std::path::PathBuf {
     );
     p
 }
+
+/// A fake Homebrew `brew` at `dir/brew`: it records each run's arguments
+/// in `log`; `install --cask claude-code` puts the fake `claude` (reporting
+/// `version`) into `prefix/Caskroom/claude-code/<version>/claude` and links
+/// it from `bin/claude`, as the cask does. It fails when `log` has a line
+/// that is just `fail` (write one there first). It never touches `$HOME`.
+pub fn fake_brew(
+    dir: &Path,
+    version: &str,
+    log: &Path,
+    prefix: &Path,
+    bin: &Path,
+) -> std::path::PathBuf {
+    let p = dir.join("brew");
+    let cask = prefix.join("Caskroom/claude-code").join(version);
+    crate::write_executable(
+        &p,
+        format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+if [ "$*" != "install --cask claude-code" ]; then exit 1; fi
+if grep -qx fail '{log}'; then echo "fake brew failed on purpose" >&2; exit 1; fi
+mkdir -p '{cask}' '{bin}'
+cat > '{cask}/claude' <<'CLAUDE'
+{claude}
+CLAUDE
+chmod 755 '{cask}/claude'
+ln -sf '{cask}/claude' '{bin}/claude'
+echo "==> Installing Cask claude-code"
+"#,
+            log = log.display(),
+            cask = cask.display(),
+            bin = bin.display(),
+            claude = fake_claude(version),
+        ),
+    );
+    p
+}

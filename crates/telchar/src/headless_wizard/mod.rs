@@ -187,6 +187,22 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                             term.clear()?;
                             w.token_made(&real, r);
                         }
+                        wizard::Action::InstallClaude => {
+                            // Only the wizard's own pick can install.
+                            let Some(picked) = crate::claude_setup::picked_in_wizard(w) else {
+                                continue;
+                            };
+                            ratatui::restore();
+                            let done = install_claude(picked).await;
+                            term = ratatui::init();
+                            term.clear()?;
+                            match done {
+                                Installed::Yes(token) => w.claude_installed(&real, token),
+                                Installed::UseApi => w.use_api(&real),
+                                Installed::TooOld(why) => w.note = why,
+                                Installed::No => w.note = "Claude Code wasn't installed.".into(),
+                            }
+                        }
                         wizard::Action::Save(plan) => {
                             ratatui::restore();
                             eprintln!();
@@ -203,6 +219,41 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
     .await;
     ratatui::restore();
     r
+}
+
+/// How the install for a subscription ended.
+enum Installed {
+    /// Installed (or found, and new enough), with `claude setup-token`'s
+    /// outcome.
+    Yes(Result<Option<String>, String>),
+    UseApi,
+    /// Its version is below Telchar's minimum: what to run.
+    TooOld(String),
+    No,
+}
+
+/// On the terminal: Claude Code installed with consent (D114), then a
+/// Claude Code token created for the agent, then Enter to go back.
+async fn install_claude(picked: crate::claude_setup::Picked) -> Installed {
+    use crate::claude_setup::{self, ForAgent, Term};
+    let Some(mut tty) = claude_setup::Tty::open() else {
+        return Installed::No;
+    };
+    eprintln!();
+    let r = claude_setup::install_for_agent(&mut tty, &claude_setup::Setup::here(), picked).await;
+    let done = match r {
+        Ok(_) => {
+            tty.say("\nNow a Claude Code token for the agent (`claude setup-token`):\n");
+            let token = crate::claude_token::create_on_terminal().map_err(|e| format!("{e:#}"));
+            Installed::Yes(token)
+        }
+        Err(ForAgent::UseApi) => Installed::UseApi,
+        // Too old: no token is made, and the wizard says why.
+        Err(ForAgent::TooOld(why)) => Installed::TooOld(why),
+        Err(ForAgent::Stopped) => Installed::No,
+    };
+    let _ = tty.ask("\nPress Enter to go back to the wizard. ");
+    done
 }
 
 enum Screen {
@@ -574,6 +625,14 @@ impl Backend for Real {
             return false;
         };
         telchar_core::auth::entry_in(&telchar_core::home::auth_file(&l.home()), provider).is_some()
+    }
+
+    fn claude(&self) -> Option<telchar_ai::claude_agent::Found> {
+        crate::claude_setup::find()
+    }
+
+    fn claude_problem(&self, found: &telchar_ai::claude_agent::Found) -> Option<String> {
+        crate::claude_setup::version_problem(found)
     }
 
     fn worktrees(&self, agent: &str, repo: &Path) -> Vec<wizard::WorktreeRow> {
