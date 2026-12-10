@@ -39,13 +39,14 @@ struct Cli {
     /// Send this prompt as soon as the UI opens.
     #[arg(long)]
     prompt: Option<String>,
-    /// Approve every permission request that isn't denied (interactive UI
-    /// and --headless).
+    /// Approve every permission request that no rule denies, with no
+    /// checks (interactive UI and --headless).
     #[arg(long)]
     auto: bool,
     /// The permission mode the interactive UI starts in: build, plan,
-    /// auto or acceptEdits (Shift+Tab cycles build, plan and auto).
-    #[arg(long, value_name = "MODE", value_parser = permission_mode, conflicts_with = "headless")]
+    /// auto or acceptEdits (Shift+Tab cycles build, plan and auto). With
+    /// --headless: build or auto (auto mode's classifier decides).
+    #[arg(long, value_name = "MODE", value_parser = permission_mode, conflicts_with = "auto")]
     permission_mode: Option<telchar_core::permission_mode::Mode>,
     /// Run one long-lived session with no terminal, on the local bus
     /// under --name (never on tailbus): what a `telchar headless` agent's
@@ -72,6 +73,26 @@ struct Cli {
 fn permission_mode(s: &str) -> std::result::Result<telchar_core::permission_mode::Mode, String> {
     telchar_core::permission_mode::Mode::parse_or_err(s)
 }
+
+/// `--permission-mode` for a run nobody watches (`telchar run`,
+/// `--headless`, D113): build or auto.
+fn unattended_mode(s: &str) -> std::result::Result<telchar_core::permission_mode::Mode, String> {
+    use telchar_core::permission_mode::Mode;
+    match Mode::parse_or_err(s)? {
+        m @ (Mode::Build | Mode::Auto) => Ok(m),
+        _ => Err(UNATTENDED_MODES.into()),
+    }
+}
+
+/// What `telchar run` says when auto mode was asked for and isn't
+/// available.
+fn run_mode_refused(why: &str) -> String {
+    format!("not in auto mode, so what would ask is asked as without it: {why}")
+}
+
+/// Why `--permission-mode` was refused for a run nobody watches.
+const UNATTENDED_MODES: &str =
+    "telchar run and --headless take --permission-mode build or auto (plan is --agent plan)";
 
 /// `--name`: a name the local bus takes.
 fn headless_name(s: &str) -> std::result::Result<String, String> {
@@ -346,9 +367,15 @@ struct RunArgs {
     /// (`all`), or only the final answer (`final`), for a program reading it.
     #[arg(long, value_enum, default_value_t = Output::All)]
     output: Output,
-    /// Approve every permission request that isn't denied.
+    /// Approve every permission request that no rule denies, with no
+    /// checks.
     #[arg(long)]
     auto: bool,
+    /// The permission mode: build (the default: what the rules ask, you're
+    /// asked) or auto (auto mode: a classifier model decides what the
+    /// rules would ask; a block isn't run and the run carries on).
+    #[arg(long, value_name = "MODE", value_parser = unattended_mode, conflicts_with = "auto")]
+    permission_mode: Option<telchar_core::permission_mode::Mode>,
     /// Show the model's reasoning.
     #[arg(long)]
     thinking: bool,
@@ -893,6 +920,7 @@ impl RunArgs {
             format: Format::Default,
             output: Output::All,
             auto: true,
+            permission_mode: None,
             thinking: false,
             r#continue: false,
             session: None,
@@ -1665,6 +1693,11 @@ async fn run(cli: Cli) -> Result<()> {
                     agent: cli.agent,
                     any_folder: cli.any_folder,
                     auto: cli.auto,
+                    auto_mode: match cli.permission_mode {
+                        None | Some(telchar_core::permission_mode::Mode::Build) => false,
+                        Some(telchar_core::permission_mode::Mode::Auto) => true,
+                        Some(_) => return Err(anyhow!(UNATTENDED_MODES)),
+                    },
                     state_home: None,
                     repos: None,
                 },
@@ -5142,6 +5175,17 @@ async fn run_one(cwd: PathBuf, args: RunArgs) -> Result<()> {
     // A background agent's prompt between turns is asked as the turn's
     // are: refused unless --auto approves it (D109, Q2).
     session.answer_claude_between_turns();
+    // Auto mode (D113): a block isn't run and the run carries on; once it
+    // pauses, what would ask is asked as without it. Not available (no
+    // classifier model), the run goes on in Build, saying why.
+    if let Some(m) = args.permission_mode {
+        if let Err(why) = session.set_permission_mode(Some(m)) {
+            eprintln!(
+                "\x1b[33mwarning:\x1b[0m {}",
+                crate::render::safe(&run_mode_refused(&why))
+            );
+        }
+    }
     // On the bus if a broker is already running (a run never starts one:
     // with another `HOME` its folders aren't the user's), taking replies to
     // what it sends but no requests, which wait for the session to open.

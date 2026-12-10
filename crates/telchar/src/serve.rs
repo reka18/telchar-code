@@ -899,6 +899,10 @@ impl Server {
                 .await
                 .map_err(|e| Refusal::new(e.0.as_u16(), "internal", e.1)),
             Command::GetConfig => Ok(self.config_json(&*live.lock().await)),
+            // Permission modes (D113) are the terminal app's.
+            Command::Config(change) if change.permission_mode.is_some() => {
+                Err(Refusal::unsupported(telchar_core::selection::NO_MODES))
+            }
             Command::Config(change) => {
                 let mut g = live.lock().await;
                 if late() {

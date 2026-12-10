@@ -334,8 +334,28 @@ pub const WEBSEARCH: &[&str] = &[
 /// sign` is its subcommand.
 pub const RESERVED: &[&str] = &["sign"];
 
-/// The warning shown with "approve what no rule denies".
+/// The warning shown with "approve everything no rule denies".
 pub const AUTO_WARNING: &str = "Warning: it then does whatever no deny rule forbids, without asking anyone, for any request a session sends it.";
+
+/// The asks choices, as the Asks row cycles them.
+pub const ASKS: [Asks; 3] = [Asks::Sender, Asks::Auto, Asks::AutoMode];
+
+/// The Asks row's value for `asks`.
+pub fn asks_label(asks: Asks) -> &'static str {
+    match asks {
+        Asks::Sender => "ask the session that sent the request",
+        Asks::Auto => "approve everything no rule denies (no checks, --auto)",
+        Asks::AutoMode => "auto mode: a model decides (--permission-mode auto)",
+    }
+}
+
+/// Said beside auto mode's choice (D113).
+pub const AUTO_MODE_HINT: &str = "A classifier model judges what the rules would ask: a blocked action isn't run and the agent carries on; after too many blocks, the sender is asked.";
+
+/// Said beside auto mode's choice when the agent's provider can't be its
+/// classifier: auto mode then isn't available, and what would ask goes
+/// to the sender.
+pub const AUTO_MODE_NO_CLASSIFIER: &str = "Auto mode needs the agent's model on Anthropic, Claude Code (claude-agent) or Fireworks: with this provider it isn't available, and what would ask goes to the sender.";
 
 /// What saving and the test request came to, for the last screen.
 #[derive(Debug, Clone, PartialEq)]
@@ -451,6 +471,17 @@ fn opt(s: &str) -> Option<String> {
 }
 
 impl Wizard {
+    /// Whether auto mode can have a classifier on the agent's provider
+    /// (D113): the agent's config is written here and has no `autoMode`,
+    /// so its own model classifies, which needs a tested hosted provider.
+    /// An agent with no provider chosen yet isn't warned about.
+    pub fn auto_mode_possible(&self) -> bool {
+        self.a
+            .provider
+            .as_deref()
+            .is_none_or(|p| telchar_core::auto_mode::TESTED_PROVIDERS.contains(&p))
+    }
+
     /// A wizard for a new agent (`name` pre-filled when given), or for
     /// changing `existing`.
     pub fn new(b: &dyn Backend, name: Option<&str>, existing: Option<Answers>) -> Wizard {
@@ -1321,17 +1352,12 @@ impl Wizard {
                 push(
                     RowId::Asks,
                     "Asks",
-                    RowKind::Cycle(
-                        match self.a.asks {
-                            Asks::Sender => "ask the session that sent the request",
-                            Asks::Auto => "approve what no rule denies (--auto)",
-                        }
-                        .into(),
-                    ),
-                    if self.a.asks == Asks::Auto {
-                        AUTO_WARNING
-                    } else {
-                        "← → change"
+                    RowKind::Cycle(asks_label(self.a.asks).into()),
+                    match self.a.asks {
+                        Asks::Auto => AUTO_WARNING,
+                        Asks::AutoMode if !self.auto_mode_possible() => AUTO_MODE_NO_CLASSIFIER,
+                        Asks::AutoMode => AUTO_MODE_HINT,
+                        Asks::Sender => "← → change",
                     },
                 );
                 for (i, (d, on)) in self.deny.iter().enumerate() {
@@ -1528,12 +1554,7 @@ impl Wizard {
                 let v = [None, Some(ClaudeTools::Claude), Some(ClaudeTools::Telchar)];
                 self.a.claude_tools = cycle(&v, &self.a.claude_tools, by);
             }
-            RowId::Asks => {
-                self.a.asks = match self.a.asks {
-                    Asks::Sender => Asks::Auto,
-                    Asks::Auto => Asks::Sender,
-                }
-            }
+            RowId::Asks => self.a.asks = cycle(&ASKS, &self.a.asks, by),
             RowId::Deny(i) => {
                 if let Some(d) = self.deny.get_mut(i) {
                     d.1 = !d.1;
@@ -2109,7 +2130,12 @@ impl Wizard {
             "Asks          {}",
             match a.asks {
                 Asks::Sender => "go to the session that sent the request".to_string(),
-                Asks::Auto => format!("approved unless a rule denies them. {AUTO_WARNING}"),
+                Asks::Auto =>
+                    format!("approved unless a rule denies them, with no checks. {AUTO_WARNING}"),
+                Asks::AutoMode if !self.auto_mode_possible() => {
+                    format!("auto mode. {AUTO_MODE_NO_CLASSIFIER}")
+                }
+                Asks::AutoMode => format!("auto mode. {AUTO_MODE_HINT}"),
             }
         ));
         let deny: Vec<String> = self

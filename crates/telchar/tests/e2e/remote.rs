@@ -1010,6 +1010,273 @@ async fn a_phone_drives_the_terminal_app() {
     let _ = run(&e, &["remote", "stop"]).await;
 }
 
+/// D113 end to end: a phone changes the terminal app's permission mode
+/// with the selection change. Into auto mode at once while idle (the
+/// header and `session_status` follow); a block comes as an
+/// `auto_blocked` notice with the transcript's text; mid-turn a change is
+/// pending until the turn ends; a mode Telchar never sets is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_changes_the_terminal_apps_permission_mode() {
+    if !have_pty() {
+        eprintln!("skipped: no pseudo-terminals");
+        return;
+    }
+    let e = Env::new();
+    let block =
+        r#"{"decision":"block","rule":"Destructive git","reason":"it rewrites shared history"}"#;
+    let m = Model::start(
+        Script::new()
+            .titled("Modes")
+            .always(
+                "classifier",
+                M::system("permission check of Telchar's auto mode"),
+                Reply::text(block),
+            )
+            .then(
+                "push",
+                M::tools().and(M::prompt("push it")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "git push --force origin main", "description": "Push"}),
+                ),
+            )
+            .then(
+                "after",
+                M::tools().and(M::prompt("push it")).and(M::step(1)),
+                Reply::text("Not pushed."),
+            )
+            .then(
+                "slow",
+                M::tools().and(M::prompt("take your time")),
+                Reply::text("Thinking it over").then_stall(),
+            ),
+    )
+    .await;
+    e.config(
+        &m.url,
+        json!({"remote": {"enabled": true, "relay": "none"}, "autoMode": {"model": "fake/m"}}),
+    );
+    let phone = phone::Phone::new().await.unwrap();
+    let mut p = Pairing::start(
+        &e,
+        &["remote", "mobile", "--session", "ses_x", "--title", "x"],
+        &[],
+    );
+    let (l, at) = p.link(0).await;
+    let (status, body, _) = claim_and_answer(&mut p, &phone, &l, at, &["y\r"]).await;
+    assert_eq!(status, 200, "{body}");
+    tokio::time::timeout(WAIT, p.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let c = phone
+        .connect(
+            &l.node_id,
+            &addrs(&e.root.join("rm")).await,
+            telchar::core::remote::REMOTE_ALPN,
+        )
+        .await
+        .unwrap();
+    let mut ui = Pairing::app(&e, &[]);
+    mobile(&mut ui, &e).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let sid = loop {
+        let list = phone_get(&c, "/v1/sessions").await;
+        if let Some(s) = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["owner"] == "tui")
+        {
+            break s["id"].as_str().unwrap().to_string();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "not held: {list}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let snap = phone_get(&c, &format!("/v1/sessions/{sid}")).await;
+    let cursor = format!(
+        "{}:{}",
+        snap["epoch"].as_str().unwrap(),
+        snap["events_seq"].as_u64().unwrap()
+    );
+    let mut ev = tokio::time::timeout(
+        WAIT,
+        phone::events(&c, &format!("/v1/sessions/{sid}/events"), Some(&cursor)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut until = async |f: &dyn Fn(&Value) -> bool, what: &str| -> Value {
+        loop {
+            let (_, v) = tokio::time::timeout(WAIT, ev.event())
+                .await
+                .unwrap_or_else(|_| panic!("no {what}"))
+                .expect("the stream is open");
+            if f(&v) {
+                return v;
+            }
+        }
+    };
+    let send = |method: &'static str, path: String, body: Value| {
+        let c = c.clone();
+        async move {
+            let b = serde_json::to_vec(&body).unwrap();
+            tokio::time::timeout(WAIT, phone::request(&c, method, &path, &[], &b))
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let config = format!("/v1/sessions/{sid}/config");
+    let cfg = phone_get(&c, &config).await;
+    assert_eq!(cfg["permission_mode"], "build", "{cfg}");
+    assert_eq!(
+        cfg["permission_modes"],
+        json!(["build", "plan", "auto", "acceptEdits"]),
+        "{cfg}"
+    );
+    // Modes Telchar never sets are refused, and nothing changes.
+    for never in ["bypassPermissions", "dontAsk"] {
+        let r = send("PUT", config.clone(), json!({"permission_mode": never})).await;
+        assert_eq!(r.status, 400, "{}", r.body);
+    }
+    // Idle: at once.
+    let r = send("PUT", config.clone(), json!({"permission_mode": "auto"})).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["permission_mode"], "auto", "{}", r.body);
+    let st = until(
+        &|v| v["type"] == "session_status" && v["permission_mode"] == "auto",
+        "session_status auto",
+    )
+    .await;
+    assert_eq!(st["busy"], false);
+    let at = ui.until(0, "auto mode on").await;
+    // A block reaches the phone apart, with the transcript's text.
+    let r = send(
+        "POST",
+        format!("/v1/sessions/{sid}/messages"),
+        json!({"text": "push it"}),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let n = until(
+        &|v| v["type"] == "notice" && v["kind"] == "auto_blocked",
+        "auto_blocked",
+    )
+    .await;
+    assert_eq!(n["message"], "shell blocked by auto mode · Destructive git");
+    assert_eq!(n["tool"], "shell");
+    assert_eq!(n["rule"], "Destructive git");
+    assert_eq!(n["reason"], "it rewrites shared history");
+    let at = ui.until(at, "shell blocked by auto mode").await;
+    until(&|v| v["type"] == "done", "done").await;
+    // Mid-turn: pending until the turn ends.
+    let r = send(
+        "POST",
+        format!("/v1/sessions/{sid}/messages"),
+        json!({"text": "take your time"}),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    until(&|v| v["type"] == "text", "text").await;
+    let r = send("PUT", config.clone(), json!({"permission_mode": "build"})).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["permission_mode"], "auto", "not yet: {}", r.body);
+    assert_eq!(r.body["pending"]["permission_mode"], "build", "{}", r.body);
+    let r = send("POST", format!("/v1/sessions/{sid}/abort"), json!({})).await;
+    assert_eq!(r.body["aborted"], true, "{}", r.body);
+    until(
+        &|v| v["type"] == "session_status" && v["permission_mode"] == "build",
+        "session_status build",
+    )
+    .await;
+    ui.until(at, "build mode on").await;
+    let cfg = phone_get(&c, &config).await;
+    assert_eq!(cfg["permission_mode"], "build", "{cfg}");
+    assert!(cfg["pending"].is_null(), "{cfg}");
+    drop(ui);
+    let _ = run(&e, &["remote", "stop"]).await;
+}
+
+/// D113: auto mode a session can't enter (no classifier model for its
+/// provider) is refused to a phone with why, and the mode stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_asking_for_unavailable_auto_mode_is_told_why() {
+    if !have_pty() {
+        eprintln!("skipped: no pseudo-terminals");
+        return;
+    }
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("Modes")).await;
+    e.config(
+        &m.url,
+        json!({"remote": {"enabled": true, "relay": "none"}}),
+    );
+    let phone = phone::Phone::new().await.unwrap();
+    let mut p = Pairing::start(
+        &e,
+        &["remote", "mobile", "--session", "ses_x", "--title", "x"],
+        &[],
+    );
+    let (l, at) = p.link(0).await;
+    let (status, body, _) = claim_and_answer(&mut p, &phone, &l, at, &["y\r"]).await;
+    assert_eq!(status, 200, "{body}");
+    tokio::time::timeout(WAIT, p.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let c = phone
+        .connect(
+            &l.node_id,
+            &addrs(&e.root.join("rm")).await,
+            telchar::core::remote::REMOTE_ALPN,
+        )
+        .await
+        .unwrap();
+    let mut ui = Pairing::app(&e, &[]);
+    mobile(&mut ui, &e).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let sid = loop {
+        let list = phone_get(&c, "/v1/sessions").await;
+        if let Some(s) = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["owner"] == "tui")
+        {
+            break s["id"].as_str().unwrap().to_string();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "not held: {list}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let config = format!("/v1/sessions/{sid}/config");
+    let cfg = phone_get(&c, &config).await;
+    assert_eq!(
+        cfg["permission_modes"],
+        json!(["build", "plan", "acceptEdits"]),
+        "{cfg}"
+    );
+    let b = serde_json::to_vec(&json!({"permission_mode": "auto"})).unwrap();
+    let r = tokio::time::timeout(WAIT, phone::request(&c, "PUT", &config, &[], &b))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.body["error"]["code"], "mode_unavailable", "{}", r.body);
+    assert!(
+        r.body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("auto mode needs a classifier model"),
+        "{}",
+        r.body
+    );
+    let cfg = phone_get(&c, &config).await;
+    assert_eq!(cfg["permission_mode"], "build", "{cfg}");
+    drop(ui);
+    let _ = run(&e, &["remote", "stop"]).await;
+}
+
 /// D51 end to end: a phone uploads a photo to a session the terminal app
 /// holds and sends it with a message; the terminal shows it under the
 /// phone's text, the stream's `user_message` lists it without its data,

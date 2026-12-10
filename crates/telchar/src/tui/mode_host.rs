@@ -26,7 +26,7 @@ impl Runner {
     }
 
     /// Whether the `plan` agent is there to switch to.
-    fn plan_agent_ok(&self) -> bool {
+    pub(super) fn plan_agent_ok(&self) -> bool {
         telchar_core::agent::resolve(&self.loaded.config, PLAN_AGENT)
             .is_some_and(|a| telchar_core::agent::selectable(&a))
     }

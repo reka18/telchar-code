@@ -103,6 +103,13 @@ pub trait Sink: Send {
     fn artifact(&mut self, _change: &crate::artifact::Change) {}
     /// Something worth telling the user that is not part of the answer.
     fn notice(&mut self, _message: &str) {}
+    /// A notice of auto mode's (D113): a block says what was blocked, for
+    /// views that show blocks apart (a phone's `auto_blocked` notice).
+    /// Views without that show its text as a notice. A subagent's reach
+    /// its parent's sink.
+    fn auto_notice(&mut self, n: &crate::auto_mode::Notice) {
+        self.notice(&n.text);
+    }
     /// A background task's report Telchar records in the history (D109):
     /// `heading` is how views show it, `text` what the model gets. Views
     /// that only show it give the heading as a notice.
@@ -193,6 +200,9 @@ impl Sink for ChildSink<'_> {
     }
     fn retry(&mut self, attempt: u32, error: &str, wait: Duration) {
         self.parent.retry(attempt, error, wait);
+    }
+    fn auto_notice(&mut self, n: &crate::auto_mode::Notice) {
+        self.parent.auto_notice(n);
     }
 }
 
@@ -2525,8 +2535,8 @@ impl Session {
             return;
         };
         let state = j.state();
-        for n in state.take_notices() {
-            sink.notice(&n);
+        for n in state.take_all() {
+            sink.auto_notice(&n);
         }
         let usage = state.take_usage();
         let _ = self.count_side_call_for(j.spec().to_string(), usage);
@@ -6046,7 +6056,7 @@ impl Session {
             })
             .unwrap_or_default();
         use tool::subagent::{report, State};
-        match outcome {
+        let delivered = match outcome {
             Ok(()) if child.stopped().is_some() => Err(report(
                 &child.id,
                 State::Cancelled,
@@ -6059,6 +6069,43 @@ impl Session {
             )),
             Ok(()) => Ok(report(&child.id, State::Completed, &label, &answer)),
             Err(e) => Err(report(&child.id, State::Error, &label, &format!("{e:#}"))),
+        };
+        // Auto mode (D113, stage 3): the classifier reviews the subagent's
+        // work and report before this session reads it, as Claude Code
+        // does. Flagged, or with no usable answer, it is still delivered,
+        // after a warning.
+        let Some(judge) = self.gate.auto() else {
+            return delivered;
+        };
+        let actions: Vec<(String, serde_json::Value)> = child
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| match p {
+                Part::ToolCall { name, input, .. } => Some((name.clone(), input.clone())),
+                _ => None,
+            })
+            .collect();
+        let given = task
+            .strip_prefix(tool::subagent::PREAMBLE)
+            .map(|t| t.strip_prefix('\n').unwrap_or(t))
+            .unwrap_or(&task);
+        let text = match &delivered {
+            Ok(r) | Err(r) => r.clone(),
+        };
+        let reviewed = tokio::task::block_in_place(|| {
+            judge.review(crate::auto_mode::Review {
+                agent: &agent_id,
+                task: given,
+                actions: &actions,
+                report: &text,
+            })
+        });
+        self.auto_notices(sink);
+        match delivered {
+            Ok(r) => Ok(reviewed.deliver(&r)),
+            Err(r) => Err(reviewed.deliver(&r)),
         }
     }
 

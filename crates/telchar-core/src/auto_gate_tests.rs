@@ -241,6 +241,17 @@ fn taking_in_a_tailbus_request_is_judged_as_in_build() {
     assert_eq!(c.checks(), 0);
 }
 
+/// Stage 3: taking in a local bus request (`bus_receive`, before any
+/// turn) isn't a model's call either: a headless agent in auto mode
+/// takes its sender's request as in Build, and the classifier isn't asked.
+#[test]
+fn taking_in_a_local_bus_request_is_judged_as_in_build() {
+    let c = Answer::new(BLOCK);
+    let (g, _) = gate_with(base_rules(), c.clone(), Arc::default());
+    assert!(g.assert(&request("bus_receive", "ses-ui")).is_ok());
+    assert_eq!(c.checks(), 0);
+}
+
 // --- Floors: a classifier that allows everything lifts none ---
 
 #[test]

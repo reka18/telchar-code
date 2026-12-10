@@ -91,6 +91,7 @@ pub async fn run(l: Launch) -> i32 {
         // The folder was chosen in the wizard; nobody is here to confirm.
         any_folder: true,
         auto: l.auto,
+        auto_mode: l.auto_mode,
         state_home,
         // Its repositories (D110): each request works in a worktree of
         // the one it names.
