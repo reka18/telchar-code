@@ -641,8 +641,10 @@ edits is Claude Code's `acceptEdits`, with Claude Code's own rules.
 In auto mode ([D113](decisions/d113.md)) a model, the classifier,
 decides what the rules leave open instead of asking you. On Claude
 Code's own tools it is Claude Code's own auto mode, with Claude Code's
-own rules ([below](#claude-codes-own-tools)). On Telchar's own tools it
-is Telchar's classifier, as described here.
+own rules ([below](#claude-codes-own-tools)); Telchar's own tools that
+run beside Claude Code's there (its MCP servers and bus tools) are
+judged by your rules as in Build, not by Telchar's classifier. On
+Telchar's own tools it is Telchar's classifier, as described here.
 
 **Which model classifies:** `autoMode.model` in your global
 `telchar.json` if set ([configuration](configuration.md#auto-mode));
@@ -666,7 +668,10 @@ true}` turns auto mode off.
 4. The fast path: reads, searches, the asking tools and edits inside the
    project run without the classifier, except edits to a [protected
    path](#accept-edits) (`.git/`, `.claude/`, `AGENTS.md`, …), which go
-   to the classifier even with an allow rule.
+   to the classifier even with an allow rule. Starting a subagent takes
+   the fast path too, for now: the classifier checks each of the
+   subagent's own calls, not the task it is given (a check of the task
+   itself comes in a later stage).
 5. Everything else goes to the classifier: shell commands, web fetches,
    MCP and plugin tools, leaving the project, generating images.
 
@@ -677,13 +682,23 @@ wildcard; a blanket allow (resource `*`) for anything but reads,
 searches and edits (`shell *`, `webfetch *`, any MCP tool); and a shell
 allow where a wildcard can stand for any program or code: one starting
 with a wildcard, an interpreter or shell followed by a wildcard
-(`python*`, `bash -c *`, `node *`), a wrapper's command (`timeout *`,
-`env FOO=1 *`, `sudo *`) or a runner's script (`npm run *`, `npx *`,
-`cargo *`, `make *`, `uv run *`, `docker run *`). Saved approvals of
-these shapes are dropped too. `telchar debug agents` lists an agent's
+(`python*`, `python3.*`, `bash -c *`, `node *`), a wrapper's command
+(`timeout *`, `env FOO=1 *`, `sudo *`, `flock f *`, `strace *` and
+every other wrapper the [shell check](#shell-commands) knows), any
+`find` or `xargs` pattern with a wildcard, or a runner's script (`npm
+run *`, `npx *`, `cargo *`, `make *`, `uv run *`, `docker run *`). A
+pattern that is blanket in effect counts as blanket: one starting with
+a wildcard, or whose fixed part is only a root, the home folder or a
+URL scheme (`webfetch https://*`, `external_directory /**`). Saved
+approvals of these shapes are dropped too. What a command runs on its
+behalf (`find -exec`, `xargs`, `sh -c '…'`) is judged too, even when
+an allow covers the command as written. `telchar debug agents` lists an agent's
 rules dropped in auto mode.
 
-**What the classifier reads:** your messages, requests from your own
+**What the classifier reads:** your messages (in a session opened
+again, only those Telchar recorded as yours: a command's expansion, a
+plugin's or skill's text, and everything in a session from before auto
+mode count as nobody's), requests from your own
 sessions on this machine over the [bus](bus.md), the instruction files
 (`AGENTS.md` and the like), the working folder and the repository's
 remotes and branch, your `autoMode` rules, and the call itself. Never a

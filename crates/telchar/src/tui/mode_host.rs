@@ -204,11 +204,24 @@ impl Runner {
     /// current.
     pub(super) fn mode_shown(&mut self) {
         let told = self.app.modes.told();
-        if let Some(s) = self.session.as_mut() {
-            s.set_permission_mode(told);
+        let took = if let Some(s) = self.session.as_mut() {
+            s.set_permission_mode(told)
         } else if let Some(switch) = &self.app.mode_switch {
-            // A turn runs on the session: its checks switch at once.
-            switch.apply(told);
+            // A turn runs on the session: its checks, its subagents'
+            // included, switch at once.
+            switch.apply(told)
+        } else {
+            Ok(())
+        };
+        // The session refused auto mode (no classifier model): Build.
+        if let Err(why) = took {
+            self.app.notice(format!("Back to build mode: {why}"));
+            self.app.modes.set(Mode::Build);
+            if let Some(s) = self.session.as_mut() {
+                let _ = s.set_permission_mode(self.app.modes.told());
+            } else if let Some(switch) = &self.app.mode_switch {
+                let _ = switch.apply(self.app.modes.told());
+            }
         }
         self.tap_slot.get().permission_mode(self.app.modes.wire());
     }
@@ -233,7 +246,11 @@ impl Runner {
         }
         // Accept edits on Telchar's own route needs a session to check
         // in; Claude Code's own modes stay Claude Code's.
-        s.set_permission_mode(self.app.modes.told());
+        if let Err(why) = s.set_permission_mode(self.app.modes.told()) {
+            self.app.notice(format!("Back to build mode: {why}"));
+            self.app.modes.set(Mode::Build);
+            let _ = s.set_permission_mode(self.app.modes.told());
+        }
         if done.changed {
             self.tap_slot.get().permission_mode(self.app.modes.wire());
         }

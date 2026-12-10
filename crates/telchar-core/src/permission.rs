@@ -718,6 +718,18 @@ pub struct Gate {
     /// Auto mode (D113), shared with clones: what decides the calls the
     /// rules leave open. `None`: off.
     auto: Arc<Mutex<Option<Arc<crate::auto_mode::Judge>>>>,
+    /// A subagent's gate follows its session's auto mode (D113): the
+    /// session's slot, the subagent and where it works, and the judge made
+    /// for it from the session's last one. A switch mid-turn reaches it.
+    auto_from: Option<Arc<Follow>>,
+}
+
+/// What a subagent's gate follows of its session's auto mode.
+struct Follow {
+    slot: Arc<Mutex<Option<Arc<crate::auto_mode::Judge>>>>,
+    agent: String,
+    at: Option<AcceptEdits>,
+    made: Mutex<Option<(Arc<crate::auto_mode::Judge>, Arc<crate::auto_mode::Judge>)>>,
 }
 
 impl Gate {
@@ -735,6 +747,7 @@ impl Gate {
             private: Arc::default(),
             accept_edits: Arc::default(),
             auto: Arc::default(),
+            auto_from: None,
         }
     }
 
@@ -744,9 +757,37 @@ impl Gate {
         *self.auto.lock().unwrap() = judge;
     }
 
-    /// Auto mode's judge, while auto mode is on.
+    /// Auto mode's judge, while auto mode is on. A subagent's is made
+    /// from its session's current one, so it switches with it.
     pub fn auto(&self) -> Option<Arc<crate::auto_mode::Judge>> {
-        self.auto.lock().unwrap().clone()
+        let Some(f) = &self.auto_from else {
+            return self.auto.lock().unwrap().clone();
+        };
+        let parent = f.slot.lock().unwrap().clone()?;
+        let mut made = f.made.lock().unwrap();
+        if let Some((p, sub)) = made.as_ref() {
+            if Arc::ptr_eq(p, &parent) {
+                return Some(sub.clone());
+            }
+        }
+        let sub = Arc::new(parent.for_subagent(&f.agent, f.at.clone()));
+        *made = Some((parent, sub.clone()));
+        Some(sub)
+    }
+
+    /// Make this (a subagent's) gate follow `parent`'s auto mode, as
+    /// subagent `agent` working at `at` (D113).
+    pub fn follow_auto(&mut self, parent: &Gate, agent: &str, at: Option<AcceptEdits>) {
+        let slot = match &parent.auto_from {
+            Some(f) => f.slot.clone(),
+            None => parent.auto.clone(),
+        };
+        self.auto_from = Some(Arc::new(Follow {
+            slot,
+            agent: agent.to_string(),
+            at,
+            made: Mutex::default(),
+        }));
     }
 
     /// Turn accept edits mode (D113) on, with where the session works,

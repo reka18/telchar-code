@@ -120,6 +120,17 @@ pub enum Record {
         seq: i64,
         text: String,
     },
+    /// Whose words the prompt in the message at `seq` is (D113): `mark`
+    /// `user` for the user's own, `bus` for a bus or tailbus frame (whose
+    /// header says whose), with the words themselves. Auto mode's
+    /// classifier reads only these of a conversation opened again: a
+    /// command's expansion, a plugin's continuation or a skill's text has
+    /// none and counts as nobody's. Never sent to the model.
+    Said {
+        seq: i64,
+        mark: String,
+        text: String,
+    },
     /// Context imported from another session (see
     /// `docs/design/context-import.md` and [`crate::context`]): `text` is
     /// exactly what the model sees, as one user-role message at this place

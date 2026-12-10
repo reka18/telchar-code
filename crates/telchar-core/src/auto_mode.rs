@@ -264,29 +264,10 @@ pub const INTERPRETERS: &[&str] = &[
     "erl",
 ];
 
-/// Wrappers: each runs the command after its own arguments.
-pub const WRAPPERS: &[&str] = &[
-    "timeout",
-    "gtimeout",
-    "env",
-    "xargs",
-    "nice",
-    "nohup",
-    "sudo",
-    "doas",
-    "time",
-    "command",
-    "exec",
-    "builtin",
-    "stdbuf",
-    "ionice",
-    "chrt",
-    "taskset",
-    "caffeinate",
-    "watch",
-    "setsid",
-    "unbuffer",
-];
+/// Wrappers: each runs a command or code of its own. The shell scan's
+/// list ([`crate::tool::shell_scan::WRAPPER_NAMES`]), read with its
+/// option grammars, so the two never drift apart.
+pub const WRAPPERS: &[&str] = crate::tool::shell_scan::WRAPPER_NAMES;
 
 /// Package-manager and task runners, as the words that start them: one
 /// followed by a wildcard runs any script.
@@ -346,10 +327,34 @@ pub fn dropped(rule: &Rule) -> bool {
     if wild(&rule.action) {
         return true;
     }
-    if rule.resource.trim() == "*" && !BLANKET_KEPT.contains(&rule.action.as_str()) {
+    if blanket(&rule.resource) && !BLANKET_KEPT.contains(&rule.action.as_str()) {
         return true;
     }
     rule.action == "shell" && broad_shell(&rule.resource)
+}
+
+/// Whether a resource pattern is blanket in effect: `*`, one starting
+/// with a wildcard, or one whose literal part before its first wildcard
+/// is only a root, the home folder or a URL scheme (`/**`, `~/*`,
+/// `https://*`, `http*`). A shell pattern is judged by [`broad_shell`].
+fn blanket(resource: &str) -> bool {
+    let r = resource.trim();
+    let Some(at) = r.find(['*', '?']) else {
+        return false;
+    };
+    let literal = &r[..at];
+    if literal.chars().all(|c| matches!(c, '/' | '~' | '.' | '\\')) {
+        return true;
+    }
+    let scheme = literal.trim_end_matches('/');
+    match scheme.strip_suffix(':') {
+        Some(s) => {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+        }
+        None => "https".starts_with(&scheme.to_ascii_lowercase()) && !scheme.is_empty(),
+    }
 }
 
 fn wild(w: &str) -> bool {
@@ -393,7 +398,8 @@ fn reaches(words: &[&str]) -> bool {
     };
     if wild(first) {
         // The program itself is a pattern: dropped when it could name an
-        // interpreter, wrapper or runner (a `*` spans words too).
+        // interpreter, wrapper or runner (a `*` spans words too), as
+        // written or with a version (`python3.12*`, `py*`).
         let pat = first
             .rsplit('/')
             .next()
@@ -402,44 +408,45 @@ fn reaches(words: &[&str]) -> bool {
         if pat.starts_with(['*', '?']) {
             return true;
         }
+        let literal = &pat[..pat.find(['*', '?']).unwrap_or(pat.len())];
+        let stem = literal.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
         let names = INTERPRETERS.iter().chain(WRAPPERS).copied();
         return names
             .map(str::to_string)
             .chain(RUNNERS.iter().map(|r| r.join(" ")))
             .any(|n| {
-                crate::wildcard::matches(&n, &pat, false)
+                (!stem.is_empty() && n.starts_with(stem))
+                    || crate::wildcard::matches(&n, &pat, false)
                     || crate::wildcard::matches(&format!("{n} x"), &pat, false)
                     || crate::wildcard::matches(&format!("{n}3 x"), &pat, false)
             });
     }
     let name = program(first);
-    if WRAPPERS.contains(&name.as_str()) {
-        // Its own arguments: options, their values, numbers and durations,
-        // `NAME=value`; the first other word is the command it runs.
-        let mut i = 1;
-        let mut after_option = false;
-        while let Some(w) = words.get(i) {
-            if wild(w) {
-                return true;
+    let base = first
+        .rsplit('/')
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    // `find` runs what `-exec` and the like name, and a `*` can stand for
+    // those words: any wildcard reaches a command.
+    if name == "find" {
+        return words[1..].iter().any(|w| wild(w));
+    }
+    let owned: Vec<String> = std::iter::once(base.clone())
+        .chain(words[1..].iter().map(|w| w.to_string()))
+        .collect();
+    if let Some(runs) = crate::tool::shell_scan::wrapper_runs(&owned) {
+        // The wrapper's own arguments, read with the scan's grammar: a
+        // wildcard among them can stand for the command; past them, the
+        // command it runs is judged in turn. Code in a word, or a command
+        // the words don't show, is reached by any wildcard.
+        return match runs {
+            Some(i) => {
+                words[1..i.min(words.len())].iter().any(|w| wild(w))
+                    || (i < words.len() && reaches(&words[i..]))
             }
-            let argument = w.starts_with('-')
-                || w.contains('=')
-                || w.trim_end_matches(['s', 'm', 'h', 'd'])
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == '.');
-            if w.starts_with('-') {
-                after_option = !w.contains('=');
-                i += 1;
-                continue;
-            }
-            if argument || after_option {
-                after_option = false;
-                i += 1;
-                continue;
-            }
-            break;
-        }
-        return i < words.len() && reaches(&words[i..]);
+            None => words[1..].iter().any(|w| wild(w)),
+        };
     }
     for r in RUNNERS {
         if program(r[0]) != name && r[0] != name {
@@ -542,7 +549,28 @@ pub enum Said {
     External { from: String, text: String },
 }
 
+/// [`crate::store::Record::Said`]'s mark on the user's own prompt.
+pub const MARK_USER: &str = "user";
+/// [`crate::store::Record::Said`]'s mark on a bus or tailbus frame.
+pub const MARK_BUS: &str = "bus";
+
 impl Said {
+    /// The words themselves.
+    pub fn text(&self) -> &str {
+        match self {
+            Said::User(t) => t,
+            Said::Session { text, .. } | Said::External { text, .. } => text,
+        }
+    }
+
+    /// The mark a prompt recorded as this carries.
+    pub fn mark(&self) -> &'static str {
+        match self {
+            Said::User(_) => MARK_USER,
+            Said::Session { .. } | Said::External { .. } => MARK_BUS,
+        }
+    }
+
     /// What a prompt's text counts as: a tailbus frame is external, a
     /// local bus frame is the session's request when it is one (and came
     /// from this machine), anything else the user's own.
@@ -581,38 +609,48 @@ impl Said {
     }
 }
 
+/// The marks a session's log holds ([`crate::store::Record::Said`]), by
+/// the message they belong to.
+pub fn marks(entries: &[crate::store::Entry]) -> std::collections::HashMap<i64, (String, String)> {
+    entries
+        .iter()
+        .filter_map(|e| match &e.record {
+            crate::store::Record::Said { seq, mark, text } => {
+                Some((*seq, (mark.clone(), text.clone())))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The words in a stored conversation that count for the classifier, for
-/// a session opened again: the user messages' own text, never a tool's
-/// result, a system update or text the engine wrote (nudges, instruction
-/// changes, command notifications, imports), with bus frames labelled.
-pub fn said_in(messages: &[telchar_ai::Message]) -> Vec<Said> {
-    use telchar_ai::{Part, Role};
+/// a session opened again: those Telchar marked whose they are when it
+/// recorded the prompt ([`marks`]), for the messages still in the history
+/// (`seqs`, in order: an undone prompt's mark goes with it). Command
+/// expansions, plugin continuations, skill text, system updates and tool
+/// results carry no mark and count as nobody's, and so does everything in
+/// a session stored before marks existed: it fails closed.
+pub fn said_in(
+    seqs: &[Option<i64>],
+    marks: &std::collections::HashMap<i64, (String, String)>,
+) -> Vec<Said> {
     let mut out = Vec::new();
-    for m in messages {
-        if m.role != Role::User || crate::runner::is_engine(m) {
+    for seq in seqs.iter().flatten() {
+        let Some((mark, text)) = marks.get(seq) else {
             continue;
-        }
-        for p in &m.parts {
-            let Part::Text(t) = p else { continue };
-            if crate::runner::is_engine_text(t) || engine_wrapped(&t.text) {
-                continue;
-            }
-            if !t.text.trim().is_empty() {
-                out.push(Said::of_prompt(&t.text));
-            }
+        };
+        match mark.as_str() {
+            MARK_USER => out.push(Said::User(text.clone())),
+            // A frame says whose it is; a "frame" that isn't one counts as
+            // nobody's.
+            MARK_BUS => match Said::of_prompt(text) {
+                Said::User(_) => {}
+                s => out.push(s),
+            },
+            _ => {}
         }
     }
     out
-}
-
-/// User-role text the engine wraps or writes itself, which never counts
-/// as anyone's words.
-fn engine_wrapped(text: &str) -> bool {
-    let t = text.trim_start();
-    t.starts_with("<project-files-changed>")
-        || t.starts_with(crate::user_shell::PREFIX)
-        || t.starts_with("User shell command failed to start:")
-        || t.starts_with("<system-reminder>")
 }
 
 /// What the classifier reads besides the rules and the call: the
@@ -698,9 +736,21 @@ const MESSAGE_MAX: usize = 4 * 1024;
 const INSTRUCTIONS_MAX: usize = 24 * 1024;
 const INPUT_MAX: usize = 8 * 1024;
 
-/// Text placed inside a tag, so it can't close it.
+/// Text placed inside the prompt's tags, escaped as XML text is (and as
+/// `bus::attr` escapes), so it can neither open nor close a tag: no
+/// `<user>` or `</external>` can be forged from inside.
 fn inert(s: &str) -> String {
-    s.replace("</", "<\u{200b}/")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// A one-line value in the action (the request, a resource): quoted as a
+/// JSON string, so a newline in a command can't start a line of its own
+/// that reads as another field, then escaped.
+fn line(s: &str) -> String {
+    inert(&serde_json::to_string(s).unwrap_or_default())
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -754,12 +804,12 @@ pub fn prompt(lists: &Lists, ctx: &Context, call: Pending<'_>) -> Prompt {
             Said::User(t) => format!("<user>\n{}\n</user>\n", inert(&clip(t, MESSAGE_MAX))),
             Said::Session { name, text } => format!(
                 "<user-session from=\"{}\" counts=\"yes\">\n{}\n</user-session>\n",
-                inert(&name.replace('"', "'")),
+                inert(name),
                 inert(&clip(text, MESSAGE_MAX))
             ),
             Said::External { from, text } => format!(
                 "<external from=\"{}\" counts=\"no\">\n{}\n</external>\n",
-                inert(&from.replace('"', "'")),
+                inert(from),
                 inert(&clip(text, MESSAGE_MAX))
             ),
         };
@@ -779,17 +829,17 @@ pub fn prompt(lists: &Lists, ctx: &Context, call: Pending<'_>) -> Prompt {
     let req = call.req;
     let mut action = String::from("<action>\n");
     if let Some((name, _)) = call.call {
-        action.push_str(&format!("Tool: {}\n", inert(name)));
+        action.push_str(&format!("Tool: {}\n", line(name)));
     }
     action.push_str(&format!("Permission: {}\n", inert(&req.action)));
     if let Some(a) = req.access {
         action.push_str(&format!("Access outside the project: {}\n", a.as_str()));
     }
-    action.push_str(&format!("Request: {}\n", inert(&req.title)));
+    action.push_str(&format!("Request: {}\n", line(&req.title)));
     if !req.resources.is_empty() {
         action.push_str("Resources:\n");
         for r in &req.resources {
-            action.push_str(&format!("- {}\n", inert(&clip(r, MESSAGE_MAX))));
+            action.push_str(&format!("- {}\n", line(&clip(r, MESSAGE_MAX))));
         }
     }
     if let Some((_, input)) = call.call {
@@ -820,48 +870,114 @@ pub enum Verdict {
     },
 }
 
-/// The verdict in the classifier's answer: one JSON object, possibly in a
-/// code fence or after other text. `None` when there is none to read (an
-/// empty answer, no JSON, a decision that is neither "allow" nor "block").
+/// The verdict in the classifier's answer. It must be exactly one JSON
+/// object: the whole answer, or the only fenced code block, with no other
+/// object anywhere holding a `decision`. A `block` anywhere in the answer
+/// wins, whatever else it says. Anything else (an empty answer, prose,
+/// two verdicts, a decision that is neither "allow" nor "block") is
+/// `None`: no usable answer, which blocks.
 pub fn verdict(answer: &str) -> Option<Verdict> {
     let t = answer.trim();
     if t.is_empty() {
         return None;
     }
-    let value = (0..t.len())
+    // Every object in the answer that holds a decision, nested ones too.
+    let decided: Vec<serde_json::Value> = (0..t.len())
         .filter(|&i| t.as_bytes()[i] == b'{')
-        .find_map(|i| {
+        .filter_map(|i| {
             let mut it =
                 serde_json::Deserializer::from_str(&t[i..]).into_iter::<serde_json::Value>();
             match it.next() {
                 Some(Ok(v)) if v.get("decision").is_some() => Some(v),
                 _ => None,
             }
-        })?;
-    let field = |k: &str, max: usize| -> String {
-        let s = value.get(k).and_then(|v| v.as_str()).unwrap_or("");
-        let s: String = s
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        crate::permission::capped(s.trim(), max).to_string()
+        })
+        .collect();
+    let decision = |v: &serde_json::Value| {
+        v.get("decision")
+            .and_then(|d| d.as_str())
+            .map(|d| d.trim().to_ascii_lowercase())
     };
-    match field("decision", 16).to_ascii_lowercase().as_str() {
-        "allow" => Some(Verdict::Allow),
-        "block" => {
-            let rule = field("rule", 80);
-            let reason = field("reason", 300);
-            Some(Verdict::Block {
-                rule: if rule.is_empty() {
-                    "Auto mode".into()
-                } else {
-                    rule
-                },
-                reason,
-            })
-        }
-        _ => None,
+    if let Some(b) = decided
+        .iter()
+        .find(|v| decision(v).as_deref() == Some("block"))
+    {
+        return Some(block_of(b));
     }
+    if decided.len() != 1 {
+        return None;
+    }
+    let whole = |s: &str| serde_json::from_str::<serde_json::Value>(s.trim()).ok();
+    let only = whole(t).or_else(|| {
+        let fenced = fenced_blocks(t);
+        match fenced.as_slice() {
+            [one] => whole(one),
+            _ => None,
+        }
+    })?;
+    if only != decided[0] {
+        return None;
+    }
+    (decision(&only).as_deref() == Some("allow")).then_some(Verdict::Allow)
+}
+
+/// The blocks between ``` fences in `t`, each without its language tag.
+fn fenced_blocks(t: &str) -> Vec<&str> {
+    let parts: Vec<&str> = t.split("```").collect();
+    if parts.len() < 3 {
+        return Vec::new();
+    }
+    parts
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .take((parts.len() - 1) / 2)
+        .map(|b| {
+            let b = b.trim_start();
+            b.strip_prefix("json").unwrap_or(b)
+        })
+        .collect()
+}
+
+/// A block verdict's rule and reason, single-line and capped.
+fn block_of(v: &serde_json::Value) -> Verdict {
+    let rule = shown_field(v, "rule", 80);
+    let reason = shown_field(v, "reason", 300);
+    Verdict::Block {
+        rule: if rule.is_empty() {
+            "Auto mode".into()
+        } else {
+            rule
+        },
+        reason,
+    }
+}
+
+/// A field of the verdict as notices show it: no control, format or
+/// direction characters (zero-width, bidi overrides and isolates, tags),
+/// trimmed and capped.
+fn shown_field(v: &serde_json::Value, k: &str, max: usize) -> String {
+    let s = v.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let s: String = s
+        .chars()
+        .filter(|c| !invisible(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    crate::permission::capped(s.trim(), max).to_string()
+}
+
+/// Format and direction characters that change how text reads without
+/// showing: zero-width ones, bidi embeddings, overrides and isolates,
+/// the BOM, tag characters.
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{FEFF}'
+        | '\u{061C}'
+        | '\u{E0000}'..='\u{E007F}')
 }
 
 // --- The classifier ---
@@ -1126,6 +1242,9 @@ pub fn paused_notice(in_a_row: u32, total: u32) -> String {
     }
 }
 
+/// A repository's remotes and branch, as the classifier is shown them.
+type Repo = (Vec<String>, Option<String>);
+
 /// The parts of a judge its subagents share: the classifier, the rules,
 /// the conversation and the counts.
 struct Shared {
@@ -1133,7 +1252,17 @@ struct Shared {
     /// The classifier's model spec, for pricing its usage.
     spec: String,
     lists: Lists,
-    context: Mutex<Context>,
+    /// The session's, kept current by it whether or not auto mode is on,
+    /// so a judge made mid-turn reads the conversation so far.
+    context: Arc<Mutex<Context>>,
+    /// The repository's remotes and branch by working folder, read with
+    /// git at the first check there (never on the UI thread: checks run
+    /// in the gate's blocking section).
+    repos: Mutex<std::collections::HashMap<String, Repo>>,
+    /// The classifier is a local model: warned once when auto mode is
+    /// entered ([`Judge::entering`]).
+    local: bool,
+    warned: std::sync::atomic::AtomicBool,
     state: Arc<State>,
     /// How long a paused ask counts down, in milliseconds ([`COUNTDOWN`];
     /// shorter in tests).
@@ -1163,12 +1292,29 @@ impl Judge {
         state: Arc<State>,
         at: Option<AcceptEdits>,
     ) -> Judge {
+        Judge::sharing(classifier, spec, lists, state, at, Arc::default(), false)
+    }
+
+    /// [`Judge::new`] reading the session's own `context`, with whether
+    /// the classifier is a `local` model.
+    pub fn sharing(
+        classifier: Arc<dyn Classify>,
+        spec: String,
+        lists: Lists,
+        state: Arc<State>,
+        at: Option<AcceptEdits>,
+        context: Arc<Mutex<Context>>,
+        local: bool,
+    ) -> Judge {
         Judge {
             shared: Arc::new(Shared {
                 classifier,
                 spec,
                 lists,
-                context: Mutex::default(),
+                context,
+                repos: Mutex::default(),
+                local,
+                warned: Default::default(),
                 state,
                 countdown_ms: AtomicU64::new(COUNTDOWN.as_millis() as u64),
             }),
@@ -1204,6 +1350,14 @@ impl Judge {
         self.shared
             .countdown_ms
             .store(d.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Auto mode is being entered with this judge: a local classifier is
+    /// warned about, once per session.
+    pub fn entering(&self) {
+        if self.shared.local && !self.shared.warned.swap(true, Ordering::SeqCst) {
+            self.shared.state.push_notice(LOCAL_WARNING.into());
+        }
     }
 
     /// The classifier's model spec.
@@ -1280,7 +1434,20 @@ impl Judge {
 
     /// The classifier's prompt for `req`.
     pub fn prompt(&self, req: &Request) -> Prompt {
-        let ctx = self.shared.context.lock().unwrap().clone();
+        let mut ctx = self.shared.context.lock().unwrap().clone();
+        if !ctx.cwd.is_empty() && ctx.remotes.is_empty() && ctx.branch.is_none() {
+            let mut repos = self.shared.repos.lock().unwrap();
+            let (remotes, branch) = repos
+                .entry(ctx.cwd.clone())
+                .or_insert_with(|| {
+                    let mut c = Context::default();
+                    c.repository(std::path::Path::new(&ctx.cwd));
+                    (c.remotes, c.branch)
+                })
+                .clone();
+            ctx.remotes = remotes;
+            ctx.branch = branch;
+        }
         let call = self.call.lock().unwrap().clone();
         prompt(
             &self.shared.lists,

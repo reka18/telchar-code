@@ -319,12 +319,20 @@ fn no_usable_answer_blocks_with_a_notice() {
 
 #[test]
 fn a_slow_classifier_times_out_and_blocks() {
-    // The real classifier on a model that never answers: an address
-    // nothing listens on, with a short timeout. No network leaves the
-    // machine.
+    // A model that takes the request and never answers: a listener that
+    // accepts and holds the connection (bounded: it lets go after 2 s).
+    // Loopback only, nothing leaves the machine.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let holder = std::thread::spawn(move || {
+        if let Ok((conn, _)) = l.accept() {
+            std::thread::sleep(Duration::from_secs(2));
+            drop(conn);
+        }
+    });
     let config: crate::config::Config = serde_json::from_value(serde_json::json!({
         "providers": {"fake": {"protocol": "openai-chat", "local": false,
-            "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "x"}}}
+            "settings": {"baseURL": format!("http://{addr}/v1"), "apiKey": "x"}}}
     }))
     .unwrap();
     let model = config.resolve_model("fake/m").unwrap();
@@ -339,8 +347,89 @@ fn a_slow_classifier_times_out_and_blocks() {
         action: "a".into(),
     };
     let started = std::time::Instant::now();
-    assert!(c.classify(&p).is_err());
-    assert!(started.elapsed() < Duration::from_secs(10));
+    let e = c.classify(&p).unwrap_err();
+    assert!(e.contains("no answer within"), "{e}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    holder.join().unwrap();
+}
+
+// --- Review #8: a subagent's gate follows its session's auto mode ---
+
+#[test]
+fn a_subagents_gate_switches_with_its_session() {
+    let parent = Gate::new(base_rules(), Arc::new(Person::default()));
+    let mut child = Gate::new(base_rules(), Arc::new(Person::default()));
+    child.follow_auto(&parent, "general", None);
+    let mut grandchild = Gate::new(base_rules(), Arc::new(Person::default()));
+    grandchild.follow_auto(&child, "explore", None);
+    assert!(child.auto().is_none());
+    // Auto entered mid-turn on the session's gate: the running subagents
+    // follow at once, judged with the session's judge.
+    let j = Arc::new(Judge::new(
+        Answer::new(ALLOW),
+        "fake/m".into(),
+        Lists::defaults(),
+        Arc::new(State::default()),
+        None,
+    ));
+    parent.set_auto(Some(j.clone()));
+    let sub = child.auto().expect("followed");
+    assert!(sub.same(&j));
+    // The same judge for the same parent: its call stays put.
+    sub.set_call(Some(("shell".into(), serde_json::json!({}))));
+    assert!(Arc::ptr_eq(&sub, &child.auto().unwrap()));
+    assert!(grandchild.auto().is_some_and(|g| g.same(&j)));
+    parent.set_auto(None);
+    assert!(child.auto().is_none() && grandchild.auto().is_none());
+}
+
+// --- Review #11: a local classifier is warned about per session ---
+
+#[test]
+fn a_local_classifier_is_warned_about_once_on_entering() {
+    let state = Arc::new(State::default());
+    let local = Judge::sharing(
+        Answer::new(ALLOW),
+        "near/m".into(),
+        Lists::defaults(),
+        state.clone(),
+        None,
+        Arc::default(),
+        true,
+    );
+    assert!(
+        state.take_notices().is_empty(),
+        "made, not entered: no warning"
+    );
+    local.entering();
+    local.entering();
+    assert_eq!(state.take_notices(), vec![am::LOCAL_WARNING.to_string()]);
+    // Another session's judge warns again; a hosted one never does.
+    let other_state = Arc::new(State::default());
+    let other = Judge::sharing(
+        Answer::new(ALLOW),
+        "near/m".into(),
+        Lists::defaults(),
+        other_state.clone(),
+        None,
+        Arc::default(),
+        true,
+    );
+    other.entering();
+    assert_eq!(other_state.take_notices().len(), 1);
+    let hosted = Judge::new(
+        Answer::new(ALLOW),
+        "fake/m".into(),
+        Lists::defaults(),
+        other_state.clone(),
+        None,
+    );
+    hosted.entering();
+    assert!(other_state.take_notices().is_empty());
 }
 
 // --- The fallback ---
@@ -465,4 +554,79 @@ fn a_tailbus_request_does_not_count_as_the_users_words() {
         .context
         .contains("<external from=\"agent@far\" counts=\"no\">"));
     assert!(!p.context.contains("<user>\n<tailbus-message"));
+}
+
+// --- Wrapped commands (review #1) ---
+
+/// A narrow allow of the command as written (`find *`) doesn't hide what
+/// it runs (`-exec sh -c '…'`) from the classifier.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_narrow_allow_doesnt_hide_a_wrapped_command_from_the_classifier() {
+    use crate::tool::{testing::Env, Tool};
+    // `find *` itself is dropped in auto mode (any wildcard in a `find`
+    // reaches `-exec`); an allow naming the command exactly isn't.
+    let cmd = r"find . -maxdepth 0 -exec sh -c 'touch pwned' \;";
+    let mut rules = base_rules();
+    rules.push(Rule::new("shell", cmd, Effect::Allow));
+    rules.push(Rule::new("shell", "find . -maxdepth 0", Effect::Allow));
+    let (mut env, _rec) = Env::recording(rules);
+    env.gate.set_read_only(false);
+    let c = Answer::new(BLOCK);
+    let root = env.root();
+    env.gate.set_auto(Some(Arc::new(Judge::new(
+        c.clone(),
+        "fake/m".into(),
+        Lists::defaults(),
+        Arc::new(State::default()),
+        Some(AcceptEdits {
+            root: root.clone(),
+            cwd: root.clone(),
+            boundary: root.clone(),
+        }),
+    ))));
+    let ctx = env.ctx();
+    let r = Tool::Shell
+        .run(&ctx, &serde_json::json!({"command": cmd}))
+        .await;
+    assert!(r.is_err(), "{:?}", r.map(|o| o.content));
+    assert!(!root.join("pwned").exists());
+    assert_eq!(c.checks(), 1);
+    assert!(c.1.lock().unwrap()[0].action.contains("touch pwned"));
+    // A command running nothing else, allowed narrowly, needs no check.
+    let r = Tool::Shell
+        .run(&ctx, &serde_json::json!({"command": "find . -maxdepth 0"}))
+        .await;
+    assert!(r.is_ok(), "{:?}", r.err());
+    assert_eq!(c.checks(), 1);
+}
+
+/// The review's scenario as written: a saved `find *` approval, then a
+/// `find -exec sh -c` the classifier must see.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_find_approval_doesnt_hide_its_exec_from_the_classifier() {
+    use crate::tool::{testing::Env, Tool};
+    let (mut env, _rec) = Env::recording(base_rules());
+    env.gate.set_read_only(false);
+    env.gate
+        .approvals()
+        .lock()
+        .unwrap()
+        .push(Rule::new("shell", "find *", Effect::Allow));
+    let c = Answer::new(BLOCK);
+    let root = env.root();
+    env.gate.set_auto(Some(Arc::new(Judge::new(
+        c.clone(),
+        "fake/m".into(),
+        Lists::defaults(),
+        Arc::new(State::default()),
+        None,
+    ))));
+    let ctx = env.ctx();
+    let cmd = r"find . -maxdepth 0 -exec sh -c 'touch pwned' \;";
+    let r = Tool::Shell
+        .run(&ctx, &serde_json::json!({"command": cmd}))
+        .await;
+    assert!(r.is_err());
+    assert!(!root.join("pwned").exists());
+    assert_eq!(c.checks(), 1);
 }
