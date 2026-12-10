@@ -402,3 +402,63 @@ async fn a_reported_mode_that_isnt_one_is_ignored() {
     close().await;
     check(&e.fake);
 }
+
+/// After the fallback to Telchar's tools (no guard registered), the
+/// process runs in the mode Telchar runs it in (`dontAsk`): its mode isn't
+/// the session's, so it is neither read back nor switched, and the
+/// session's route is Telchar's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_process_on_telchars_tools_is_never_read_or_switched() {
+    let _serial = serial();
+    let mut t = expect_turn();
+    t.replies = vec![init("dontAsk"), text("HI"), result("HI")];
+    let e = start(vec![
+        expect_startup(),
+        expect_startup(),
+        t,
+        expect_interrupt(),
+    ]);
+    let mut s = session(&e);
+    s.set_permission_mode(Some(Mode::Auto));
+    prompt(&mut s, "Say hi.").await;
+    assert_eq!(
+        s.mode_route(),
+        telchar_core::permission_mode::Route::Telchar
+    );
+    assert_eq!(claude_agents::permission_mode(&s.id), None);
+    let answer = claude_agents::set_permission_mode(&s.id, Mode::Auto).await;
+    assert!(matches!(answer, Some(Err(_))), "{answer:?}");
+    for run in sessions(&e.fake) {
+        assert!(run.requests("set_permission_mode").is_empty());
+    }
+    close().await;
+    check(&e.fake);
+}
+
+/// Claude Code given `--permission-mode=auto` it can't run in starts in
+/// default instead (it doesn't exit; its binary says "reverted to default
+/// permissions"). Telchar sees the default in its start-up answer, asks
+/// once more, and on the refusal says why and goes on in default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_claude_code_dropped_at_launch_is_said_and_the_turn_goes_on() {
+    let _serial = serial();
+    let e = start(vec![
+        startup_in("default"),
+        mode_change(json!({"error": "Auto mode is unavailable for this model"})),
+        turn("default", "HI"),
+        expect_interrupt(),
+    ]);
+    let mut s = session(&e);
+    s.set_permission_mode(Some(Mode::Auto));
+    let seen = prompt(&mut s, "Say hi.").await;
+    assert_eq!(seen.text, "HI");
+    let run = &sessions(&e.fake)[0];
+    assert_eq!(run.arg("--permission-mode=").as_deref(), Some("auto"));
+    assert_eq!(
+        seen.notices,
+        ["Claude Code didn't switch to auto mode: Auto mode is unavailable for this model"]
+    );
+    assert_eq!(claude_agents::permission_mode(&s.id), Some(Mode::Build));
+    close().await;
+    check(&e.fake);
+}

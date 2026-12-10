@@ -328,17 +328,44 @@ fn an_edit_ask_offers_all_edits_for_the_session() {
             key(KeyCode::Char('2'))
         });
         assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
-        assert_eq!(a.mode_next, Some(Mode::AcceptEdits));
+        // Not yet: only once the answer is known to stand (D113).
+        assert_eq!(a.mode_next, None);
+        assert_eq!(a.mode_pending, Some(Mode::AcceptEdits));
         assert!(
             notices(&a).iter().any(|n| n.contains("accept edits on")),
             "{:?}",
             notices(&a)
         );
-        // Withdrawn before it was sent: no switch.
-        a.on_event(Ev::AnswerWithdrawn {
-            by: "Claude Code".into(),
+        a.on_event(Ev::AnswerStood);
+        assert_eq!(a.mode_next, Some(Mode::AcceptEdits));
+        assert_eq!(a.mode_pending, None);
+    }
+}
+
+/// "Allow all edits" that didn't stand switches nothing: a phone answered
+/// first, or Claude Code withdrew the prompt (#238), and a late
+/// `AnswerStood` from an earlier ask doesn't bring it back.
+#[test]
+fn all_edits_that_did_not_stand_switches_nothing() {
+    use super::super::mode::Mode;
+    for beaten in [true, false] {
+        let mut a = App::new();
+        let (tx, _rx) = oneshot::channel();
+        a.on_event(Ev::Relayed(claude_edit("src/a.rs"), None, tx));
+        a.guard_until = None;
+        a.on_key(key(KeyCode::Char('2')));
+        assert_eq!(a.mode_pending, Some(Mode::AcceptEdits));
+        a.on_event(if beaten {
+            Ev::AnswerBeaten { by: "Phone".into() }
+        } else {
+            Ev::AnswerWithdrawn {
+                by: "Claude Code".into(),
+            }
         });
-        assert_eq!(a.mode_next, None);
+        assert_eq!(a.mode_pending, None, "beaten: {beaten}");
+        a.on_event(Ev::AnswerStood);
+        assert_eq!(a.mode_next, None, "beaten: {beaten}");
+        assert_eq!(a.modes.mode, Mode::Build, "beaten: {beaten}");
     }
 }
 

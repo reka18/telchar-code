@@ -32,17 +32,38 @@ impl Runner {
             .is_some_and(|a| telchar_core::agent::selectable(&a))
     }
 
-    /// Shift+Tab: the next permission mode.
+    /// Shift+Tab: the next permission mode. Mid-turn, a change between
+    /// Build, Auto and accept edits applies at once, as Claude Code's
+    /// does; one into or out of Plan changes the agent, so it waits for
+    /// the turn to end (D43), shown as pending.
     pub(super) fn cycle_mode(&mut self) -> Result<()> {
-        if !self.idle_or_say() || self.app.modes.asking {
+        if self.app.modes.asking {
             return Ok(());
         }
         let auto = self.auto_unavailable().is_none();
-        match mode::cycled(self.app.modes.mode, auto, self.plan_agent_ok()) {
-            Some(next) => self.request_mode(next),
-            None => {
-                self.app.notice(NOWHERE);
-                Ok(())
+        let from = self.app.modes.pending.unwrap_or(self.app.modes.mode);
+        let Some(next) = mode::cycled(from, auto, self.plan_agent_ok()) else {
+            self.app.notice(NOWHERE);
+            return Ok(());
+        };
+        if self.app.busy
+            && (self.app.modes.pending.is_some() || mode::waits_for_turn(self.app.modes.mode, next))
+        {
+            self.app.modes.pending = (next != self.app.modes.mode).then_some(next);
+            return Ok(());
+        }
+        self.request_mode(next)
+    }
+
+    /// The turn ended: a mode chosen meanwhile that changes the agent
+    /// applies now.
+    pub(super) fn mode_after_turn(&mut self) {
+        if self.app.busy {
+            return;
+        }
+        if let Some(m) = self.app.modes.pending.take() {
+            if let Err(e) = self.request_mode(m) {
+                self.app.error(format!("{e:#}"));
             }
         }
     }
@@ -100,7 +121,10 @@ impl Runner {
             return;
         }
         match result {
-            Some(Err(why)) => self.app.notice(why),
+            Some(Err(why)) => {
+                self.app.notice(why);
+                self.refused();
+            }
             // Claude Code answered with another mode in effect: it stays
             // there, and the label follows it.
             Some(Ok(now)) if now != mode => {
@@ -109,6 +133,7 @@ impl Runner {
                         mode.claude(),
                         &format!("it is in {}", now.claude()),
                     ));
+                self.refused();
             }
             // Taken (or no process any more: the next one starts in it).
             Some(Ok(_)) | None => {
@@ -119,9 +144,19 @@ impl Runner {
         }
     }
 
+    /// Auto mode was refused: the mode stays, but Plan without the plan
+    /// agent goes to Build ([`mode::refused_fallback`]).
+    fn refused(&mut self) {
+        let agent = self.current_agent();
+        if let Some(m) = mode::refused_fallback(self.app.modes.mode, &agent) {
+            self.app.modes.set(m);
+            self.mode_shown();
+        }
+    }
+
     /// Switch to mode `next`: Plan switches to the `plan` agent and
     /// leaving it goes back to the Build slot's agent (the mode follows
-    /// once the agent changed, [`Runner::agent_moved`]); any other change
+    /// once the agent changed, [`mode::Modes::installed`]); any other change
     /// applies at once.
     pub(super) fn apply_mode(&mut self, next: Mode) -> Result<()> {
         let current = self.current_agent();
@@ -144,20 +179,6 @@ impl Runner {
         }
     }
 
-    /// The agent changed from `from` to `to` (Tab, `/agent`, the switch
-    /// Plan makes, a plan approval): `plan` is Plan mode, leaving it takes
-    /// the mode asked for (Build by default), and another agent fills the
-    /// Build slot in the mode as it is.
-    pub(super) fn agent_moved(&mut self, from: &str, to: &str) {
-        let after = self.app.modes.after_plan.take();
-        if to == PLAN_AGENT && from != PLAN_AGENT && !from.is_empty() {
-            self.app.modes.build_agent = Some(from.to_string());
-        }
-        if let Some(m) = mode::after_agent(self.app.modes.mode, from, to, after) {
-            self.mode_now(m);
-        }
-    }
-
     /// Set the mode now: the session, the label and the phones, and on
     /// Claude Code's route Claude Code itself (a turn running or not).
     pub(super) fn mode_now(&mut self, m: Mode) {
@@ -167,7 +188,9 @@ impl Runner {
         self.app.modes.set(m);
         self.mode_shown();
         let already = claude_agents::permission_mode(&self.session_id) == Some(m);
-        if self.app.modes.claude_route && m.settable() && !already {
+        // As at launch: never in a read-only run, which stays in plan.
+        let read_only = telchar_core::permission::read_only();
+        if self.app.modes.claude_route && m.settable() && !already && !read_only {
             let tx = self.tx.clone();
             let id = self.session_id.clone();
             tokio::spawn(async move {
@@ -190,25 +213,29 @@ impl Runner {
             .permission_mode(self.app.modes.mode.wire());
     }
 
-    /// A session is installed in the tab: it takes the tab's mode, and
-    /// auto mode where it is no longer available goes back to Build.
+    /// A session is installed in the tab (a reload, a new session, a
+    /// turn's end, a restored tab, one picked in `/sessions`): the mode is
+    /// brought in line with its agent and route ([`mode::Modes::installed`])
+    /// and the session takes it.
     pub(super) fn mode_installed(&mut self, s: &mut telchar_core::session::Session) {
-        self.app.modes.agent = s.agent.id.clone();
-        self.app.modes.claude_route = s.mode_route() == Route::ClaudeCode;
+        let claude_route = s.mode_route() == Route::ClaudeCode;
+        self.app.modes.claude_route = claude_route;
         self.app.modes.auto_ok = self.auto_unavailable().is_none();
-        // The plan agent is Plan mode, however it was chosen.
-        if s.agent.id == PLAN_AGENT && self.app.modes.mode != Mode::Plan {
-            self.app.modes.set(Mode::Plan);
-        }
-        if self.app.modes.mode == Mode::Auto {
+        let said = claude_agents::permission_mode(&s.id);
+        let done = self.app.modes.installed(&s.agent.id, claude_route, said);
+        if done.auto_dropped {
             if let Some(why) = self.auto_unavailable() {
-                self.app.modes.set(Mode::Build);
                 self.app.notice(format!("Back to build mode: {why}"));
             }
         }
         // Accept edits on Telchar's own route needs a session to check
         // in; Claude Code's own modes stay Claude Code's.
         s.set_permission_mode(self.app.modes.told());
+        if done.changed {
+            self.tap_slot
+                .get()
+                .permission_mode(self.app.modes.mode.wire());
+        }
     }
 
     /// Before each redraw: on Claude Code's route, adopt a mode Claude

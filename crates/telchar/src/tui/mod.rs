@@ -1180,7 +1180,6 @@ impl Runner {
     }
 
     fn apply_agent(&mut self, id: &str) -> Result<()> {
-        let from = self.current_agent();
         let prev = self.agent.replace(id.to_string());
         // The agent's model in this session, else its configured one.
         let configured =
@@ -1198,7 +1197,6 @@ impl Runner {
             return Err(e);
         }
         self.app.notice(format!("agent: {id}"));
-        self.agent_moved(&from, id);
         Ok(())
     }
 
@@ -2936,6 +2934,7 @@ impl Runner {
                     _ => {}
                 }
                 self.install(*session, false);
+                self.mode_after_turn();
                 self.app.diff_turn_done();
                 self.apply_remote_pending();
                 self.bus_turn_done();
@@ -3576,11 +3575,8 @@ async fn run_in(
     // The starting permission mode (D113): `--permission-mode`, else the
     // global `permissionMode`. Plan starts in the plan agent.
     let start = r.starting_mode(opts.permission_mode);
-    let mut modes = mode::Modes::starting(start);
-    if start == Some(mode::Mode::Plan) && r.agent.as_deref() != Some(mode::PLAN_AGENT) {
-        modes.build_agent = r.agent.clone();
-        r.agent = Some(mode::PLAN_AGENT.to_string());
-    }
+    let (modes, agent) = mode::fresh_tab(start, r.agent.take(), opts.resume.is_none());
+    r.agent = agent;
     r.app.modes = modes;
     r.tabs.set_start_mode(start);
     let keymap = keymap::Keymap::new(&tui.keybinds, tui.leader_timeout, cfg!(unix));

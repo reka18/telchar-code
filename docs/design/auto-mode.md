@@ -515,6 +515,23 @@ ask a person.
 - **Per-repo `autoMode` is ignored,** as in Claude Code (was Q9,
   option A).
 
+Decided 2026-12-10:
+
+- **Accept edits on Telchar's own tools lifts the blanket edit ask:** a
+  blanket `edit: ask` or `*: ask` rule (resource `*`) no longer asks for
+  edits inside the project, nor for plain `mkdir`, `touch`, `mv` and
+  `cp` whose every path is inside the project and not protected, with
+  no shell operators, redirection or substitution. Narrower ask rules,
+  the secret-file guards and the protected paths (the fast path's list
+  above, with `.telchar/` and the shell rc and profile files) still
+  ask; deny rules, policies, read-only runs, the D92/D101 hosting files
+  and paths outside the project are unchanged.
+- **Shift+Tab mid-turn:** Build, Auto and accept edits switch at once;
+  into or out of Plan waits for the turn to end (D43), shown as pending.
+- **Subagents inherit the session's mode,** accept edits included.
+- **Stay on "Switch anyway?"** drops the mode the switch would have
+  taken.
+
 ## Sources
 
 - https://code.claude.com/docs/en/permission-modes

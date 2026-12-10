@@ -633,7 +633,7 @@ Every event has an envelope:
 | `artifact` | `action` (`created`, `updated` or `removed`) and `artifact`, the item's [record](#the-record). Low detail streams carry it unchanged. |
 | `queued` | `count`, `next`: prompts waiting for the running turn. Reserved: nothing queues prompts yet (a device's message while a turn runs is 409 `busy`), so no machine sends it today. |
 | `done` | `error`: `null` when the turn ended cleanly, else why (`aborted`, `interrupted`, `cancelled`, or the failure). |
-| `session_status` | `busy: false`: the session really is idle now. It can come a little after `done`, for example after an abort. With `permission_mode` in `features`, it also carries `permission_mode` once the mode is known, and comes when the mode changes, with `busy` as it is then (`true` mid-turn). |
+| `session_status` | `busy`: whether a turn is running. `busy: false` means the session really is idle now; it can come a little after `done`, for example after an abort. With `permission_mode` in `features`, it also carries `permission_mode` once the mode is known, and comes when the mode changes, with `busy` as it is then, which is `true` when the mode changes mid-turn. Read `busy` from the field: a `session_status` event doesn't by itself mean the session is idle. |
 | `reset` | `reason`. See [Resuming](#resuming). |
 | `session_granted` | Only on `GET /v1/events`, without an SSE id or seq ([D81](../DECISIONLOG.md#d81)): the device was just granted the envelope's `session` (`/mobile` typed in it). Load it with `GET /v1/sessions/{id}`; from now on this stream carries its events too. A client that isn't on `GET /v1/events` sees the session at its next `GET /v1/sessions`. |
 

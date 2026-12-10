@@ -214,8 +214,11 @@ the interactive UI starts in ([D113](decisions/d113.md)):
 - `plan`: the `plan` agent.
 - `auto`: auto mode, only with Claude Code's own tools (`claude-agent`)
   for now. Elsewhere the UI starts in Build and says why.
-- `acceptEdits`: edits inside the project run without asking (outside
-  the Shift+Tab cycle).
+- `acceptEdits`: edits inside the project, and plain `mkdir`, `touch`,
+  `mv` and `cp` there, run where a blanket `edit: ask` or `*: ask` rule
+  would ask; narrower ask rules, secret files and protected paths such
+  as `.git/` still ask (outside the Shift+Tab cycle). See
+  [Accept edits](permissions.md#accept-edits).
 
 [`--permission-mode`](cli.md) overrides it for one run. It is read only
 from your global `telchar.json`: in a per-repo file, the file

@@ -2274,6 +2274,12 @@ impl Session {
             .set_accept_edits(edits.then(|| self.gate_boundary()).flatten());
     }
 
+    /// Give a subagent's session this one's permission mode (D113): its
+    /// gate is its own, so accept edits is set on it too.
+    fn pass_mode_to(&self, child: &mut Session) {
+        child.set_permission_mode(self.permission_mode);
+    }
+
     /// The mode [`Session::set_permission_mode`] set.
     pub fn permission_mode(&self) -> Option<crate::permission_mode::Mode> {
         self.permission_mode
@@ -2291,9 +2297,13 @@ impl Session {
 
     /// The root resources are named from, and the folder paths are
     /// inside the project under, for accept edits.
-    fn gate_boundary(&self) -> Option<(PathBuf, PathBuf)> {
-        let b = crate::tool::boundary_of(&self.root, &self.cwd)?;
-        Some((self.root.clone(), b))
+    fn gate_boundary(&self) -> Option<crate::permission::AcceptEdits> {
+        let boundary = crate::tool::boundary_of(&self.root, &self.cwd)?;
+        Some(crate::permission::AcceptEdits {
+            root: self.root.clone(),
+            cwd: self.cwd.clone(),
+            boundary,
+        })
     }
 
     /// Whether this session's model is Claude Code running its own tools
@@ -5698,6 +5708,7 @@ impl Session {
         .map_err(|e| format!("{e:#}"))?;
         child.depth = self.depth + 1;
         child.lsp = self.lsp.clone();
+        self.pass_mode_to(&mut child);
         child.turn.searches = self.turn.searches.clone();
         sink.child_start(&ChildSession {
             id: child.id.clone(),

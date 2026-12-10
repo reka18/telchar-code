@@ -737,6 +737,9 @@ pub struct App {
     /// The permission mode an answer here switches to (D113): set once
     /// the answer stands, after `agent_next` when a plan was approved.
     pub mode_next: Option<super::mode::Mode>,
+    /// The mode an edit ask's answer switches to, until the answer is
+    /// known to stand ([`Ev::AnswerStood`]); then `mode_next`.
+    pub mode_pending: Option<super::mode::Mode>,
     /// The last answer given here was to a plan approval of this
     /// session's own turn: if it turns out unsent, `agent_next` goes.
     plan_answered: bool,
@@ -1521,6 +1524,7 @@ impl App {
         }
         if std::mem::take(&mut self.mode_answered) {
             self.mode_next = None;
+            self.mode_pending = None;
         }
     }
 
@@ -2094,6 +2098,12 @@ impl App {
             Ev::PromptClosed { by, answer } => self.prompt_closed(&by, answer),
             Ev::PromptWithdrawn { id, by } => self.prompt_withdrawn(id, &by),
             Ev::AnswerWithdrawn { by } => self.answer_withdrawn(&by),
+            Ev::SwitchStayed => self.modes.after_plan = None,
+            Ev::AnswerStood => {
+                if let Some(m) = self.mode_pending.take() {
+                    self.mode_next = Some(m);
+                }
+            }
             Ev::AnswerBeaten { by } => {
                 self.unsent();
                 self.notice(if by.is_empty() {
@@ -3758,8 +3768,12 @@ impl App {
         let record = super::ask::record_pick(pick, &answer, &shape, &what);
         // The mode the answer switches to (D113), set by Telchar's own
         // switch once the answer stands.
-        if let Some(m) = pick.mode() {
-            self.mode_next = Some(m);
+        // A plan's mode goes with its agent switch at the turn's end; an
+        // edit ask's waits only until the answer is known to stand.
+        match pick.mode() {
+            Some(m) if shape.plan().is_some() => self.mode_next = Some(m),
+            Some(m) => self.mode_pending = Some(m),
+            None => {}
         }
         self.mode_answered = pick.mode().is_some();
         // A plan this session's own turn asked approved: the work goes on

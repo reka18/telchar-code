@@ -185,6 +185,9 @@ struct Live {
     /// spare takes its place, so the spare's start never competes with
     /// this turn's.
     refill: bool,
+    /// The permission mode it was launched in (`--permission-mode`, D113).
+    /// Spares have none, so one tab's mode never reaches another session.
+    mode_launched: Option<String>,
 }
 
 /// A never-used process, waiting for a new session launched like it.
@@ -1209,6 +1212,7 @@ impl Registry {
             fresh,
             reported: false,
             refill: true,
+            mode_launched: launch.permission_mode.clone(),
         })
     }
 
@@ -1218,7 +1222,11 @@ impl Registry {
         let launch = request.launch();
         let mut spares = self.0.spares.lock().unwrap();
         spares.retain(|s| !s.live.session.ended());
-        let i = spares.iter().position(|s| s.live.launch == launch)?;
+        // A spare is launched in no permission mode (D113): the claiming
+        // session's own is set on it as its request starts.
+        let i = spares
+            .iter()
+            .position(|s| s.live.launch == launch && s.live.mode_launched.is_none())?;
         let mut live = spares.remove(i).live;
         debug_assert!(!live.session.used());
         live.refill = true;
@@ -1249,7 +1257,11 @@ impl Registry {
         let Some(slot) = self.try_slot() else {
             return;
         };
-        let Ok(mut live) = self.spawn(request, base, None, slot) else {
+        // Never the session's permission mode (D113): the spare is for
+        // another session, which sets its own once it claims it.
+        let mut request = request.clone();
+        request.permission_mode = None;
+        let Ok(mut live) = self.spawn(&request, base, None, slot) else {
             return;
         };
         live.refill = false;

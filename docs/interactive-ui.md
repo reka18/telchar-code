@@ -1116,9 +1116,16 @@ cycles them: **Build → Plan → Auto → Build**.
 - **Accept edits** isn't in the cycle: start in it with
   `--permission-mode acceptEdits` or `"permissionMode": "acceptEdits"`,
   or choose it in an answer (below). **shift+tab** from it goes to Plan.
-  On Telchar's own tools it lets an edit inside the project run when
-  no rule decides it; an `ask` rule, a secret-file guard and paths
-  outside the project still ask.
+  On Telchar's own tools it lifts a blanket `edit: ask` or `*: ask`
+  rule for edits inside the project and for plain `mkdir`, `touch`,
+  `mv` and `cp` there; a narrower `ask` rule, a secret-file guard, the
+  protected paths (`.git/`, `AGENTS.md` and the rest) and paths outside
+  the project still ask ([Accept edits](permissions.md#accept-edits)).
+  Subagents run in their session's mode.
+- **Mid-turn,** **shift+tab** between Build, Auto and accept edits
+  applies at once. A change into or out of Plan switches the agent, so
+  it waits for the turn to end and the header shows it as pending
+  (`⏸ build mode on → ⏸ plan mode on after this turn`).
 - **Starting mode:** [`--permission-mode`](cli.md) for this run, else
   `"permissionMode"` in the global
   [`telchar.json`](configuration.md#permission-mode), else Build. With

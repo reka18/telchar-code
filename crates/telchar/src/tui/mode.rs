@@ -51,6 +51,20 @@ pub struct Modes {
     /// Auto mode is available in this tab (the route and `--read-only`
     /// allow it, [`telchar_core::permission_mode::auto_unavailable`]).
     pub auto_ok: bool,
+    /// A mode chosen mid-turn that changes the agent (into or out of
+    /// Plan): it waits for the turn to end, as a phone's agent change
+    /// does (D43), and the label shows it as pending.
+    pub pending: Option<Mode>,
+}
+
+/// What installing a session did to the tab's mode
+/// ([`Modes::installed`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Installed {
+    /// The mode changed.
+    pub changed: bool,
+    /// Auto mode was dropped because it isn't available any more.
+    pub auto_dropped: bool,
 }
 
 impl Modes {
@@ -71,9 +85,67 @@ impl Modes {
         }
     }
 
-    /// The status line's label: `⏸ build mode on`, `⏵⏵ auto mode on`.
+    /// The status line's label: `⏸ build mode on`, `⏵⏵ auto mode on`,
+    /// and a mode waiting for the turn to end (`⏸ build mode on → ⏸ plan
+    /// mode on after this turn`).
     pub fn label(&self) -> String {
-        self.mode.label(&self.agent)
+        let now = self.mode.label(&self.agent);
+        match self.pending.filter(|p| *p != self.mode) {
+            Some(p) => format!("{now} → {} after this turn", p.label(&self.agent)),
+            None => now,
+        }
+    }
+
+    /// A session running agent `to` was installed in the tab, on Claude
+    /// Code's own tools (`claude_route`) or Telchar's, with Claude Code
+    /// saying it is in `said`. Brings the mode in line with it:
+    ///
+    /// - an agent change from the one installed before moves the mode as
+    ///   [`after_agent`] says (into Plan on `plan`, out of it on leaving);
+    /// - on Claude Code's route, a mode Claude Code changed by itself is
+    ///   taken ([`Modes::heard`]), also in a tab not shown;
+    /// - the `plan` agent is always Plan mode, and Plan without it is
+    ///   Build, unless Claude Code itself says it is planning;
+    /// - on Telchar's route, a mode only Claude Code has (`dontAsk`,
+    ///   `bypassPermissions`) is Build, and so is auto mode where it isn't
+    ///   available (`auto_dropped`).
+    pub fn installed(&mut self, to: &str, claude_route: bool, said: Option<Mode>) -> Installed {
+        let before = self.mode;
+        let from = std::mem::replace(&mut self.agent, to.to_string());
+        self.claude_route = claude_route;
+        if !from.is_empty() && from != to {
+            let after = self.after_plan.take();
+            if to == PLAN_AGENT && from != PLAN_AGENT {
+                self.build_agent = Some(from.clone());
+            }
+            if let Some(m) = after_agent(self.mode, &from, to, after) {
+                self.set(m);
+            }
+        }
+        if claude_route {
+            if let Some(m) = self.heard(said) {
+                self.mode = m;
+                self.chosen = true;
+            }
+        }
+        let planning_by_itself = claude_route && self.claude_seen == Some(Mode::Plan);
+        if to == PLAN_AGENT && self.mode != Mode::Plan {
+            self.set(Mode::Plan);
+        } else if to != PLAN_AGENT && self.mode == Mode::Plan && !planning_by_itself {
+            self.set(Mode::Build);
+        }
+        if !claude_route && matches!(self.mode, Mode::Bypass | Mode::DontAsk) {
+            self.set(Mode::Build);
+        }
+        let mut auto_dropped = false;
+        if self.mode == Mode::Auto && !self.auto_ok {
+            self.set(Mode::Build);
+            auto_dropped = true;
+        }
+        Installed {
+            changed: self.mode != before,
+            auto_dropped,
+        }
     }
 
     /// The mode Claude Code is told, if any: `None` until one was chosen.
@@ -123,6 +195,37 @@ pub fn cycled(mode: Mode, auto: bool, plan: bool) -> Option<Mode> {
     (next != mode).then_some(next)
 }
 
+/// A new tab's modes and agent: starting in `start`, and for a new
+/// session (`fresh`) in Plan, the `plan` agent, with `agent` kept in the
+/// Build slot. A restored tab keeps its session's agent; installing it
+/// brings the mode in line ([`Modes::installed`]).
+pub fn fresh_tab(
+    start: Option<Mode>,
+    agent: Option<String>,
+    fresh: bool,
+) -> (Modes, Option<String>) {
+    let mut modes = Modes::starting(start);
+    if fresh && start == Some(Mode::Plan) && agent.as_deref() != Some(PLAN_AGENT) {
+        modes.build_agent = agent;
+        return (modes, Some(PLAN_AGENT.to_string()));
+    }
+    (modes, agent)
+}
+
+/// Where a refused auto mode leaves the tab (D113): where it was, but
+/// Plan without the `plan` agent (a plan approval's "use auto mode" after
+/// the agent left `plan`) is Build, so the next turn doesn't tell Claude
+/// Code to plan again.
+pub fn refused_fallback(mode: Mode, agent: &str) -> Option<Mode> {
+    (mode == Mode::Plan && agent != PLAN_AGENT).then_some(Mode::Build)
+}
+
+/// Whether going from `from` to `to` changes the agent (into or out of
+/// Plan), so a press mid-turn waits for the turn to end.
+pub fn waits_for_turn(from: Mode, to: Mode) -> bool {
+    from == Mode::Plan || to == Mode::Plan
+}
+
 /// How a change to mode `to` from agent `agent` moves the agent: to `plan`
 /// on entering Plan, back to the Build slot's agent (`build`, else
 /// `default`) on leaving it, else not at all.
@@ -157,6 +260,139 @@ pub fn after_agent(mode: Mode, from: &str, to: &str, after: Option<Mode>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn installed_in(agent: &str, mode: Mode) -> Modes {
+        let mut m = Modes::starting(Some(mode));
+        m.agent = agent.into();
+        m.auto_ok = true;
+        m
+    }
+
+    // Review #4: Plan with a non-plan agent on Telchar's route is Build
+    // (a phone's agent change, `/new` under permissionMode plan, a
+    // session picked in /sessions); the plan agent is always Plan.
+    #[test]
+    fn installing_brings_plan_in_line_with_the_agent() {
+        for (from, to) in [
+            ("plan", "build"),
+            ("", "build"),
+            ("build", "review"),
+            ("", "review"),
+        ] {
+            let mut m = installed_in(from, Mode::Plan);
+            let done = m.installed(to, false, None);
+            assert_eq!(m.mode, Mode::Build, "{from} -> {to}");
+            assert!(done.changed);
+            assert_eq!(m.agent, to);
+        }
+        for from in ["", "build"] {
+            let mut m = installed_in(from, Mode::Build);
+            m.installed("plan", false, None);
+            assert_eq!(m.mode, Mode::Plan, "{from}");
+        }
+        // Leaving plan takes the mode a plan approval chose.
+        let mut m = installed_in("plan", Mode::Plan);
+        m.after_plan = Some(Mode::AcceptEdits);
+        m.installed("build", false, None);
+        assert_eq!(m.mode, Mode::AcceptEdits);
+        assert_eq!(m.after_plan, None);
+        // Entering plan keeps the agent for Build.
+        let mut m = installed_in("review", Mode::Build);
+        m.installed("plan", false, None);
+        assert_eq!(m.build_agent.as_deref(), Some("review"));
+        // The same agent installed again (a turn's end) keeps a stored
+        // after_plan for the switch still to come.
+        let mut m = installed_in("plan", Mode::Plan);
+        m.after_plan = Some(Mode::Auto);
+        let done = m.installed("plan", true, None);
+        assert!(!done.changed);
+        assert_eq!(m.after_plan, Some(Mode::Auto));
+    }
+
+    // On Claude Code's route Plan without the plan agent stays while
+    // Claude Code itself says it is planning.
+    #[test]
+    fn claude_codes_own_plan_stays() {
+        let mut m = installed_in("build", Mode::Build);
+        m.chosen = false;
+        m.installed("build", true, Some(Mode::Plan));
+        assert_eq!(m.mode, Mode::Plan);
+        let mut m = installed_in("build", Mode::Plan);
+        m.installed("build", true, Some(Mode::Build));
+        assert_eq!(m.mode, Mode::Build);
+    }
+
+    // Review #5: a mode only Claude Code has is Build on Telchar's route,
+    // and Claude Code's word isn't read there; auto where it isn't
+    // available is Build and says so.
+    #[test]
+    fn telchars_route_never_keeps_claude_codes_own_modes() {
+        for mode in [Mode::DontAsk, Mode::Bypass] {
+            let mut m = installed_in("build", mode);
+            m.installed("build", false, Some(Mode::DontAsk));
+            assert_eq!(m.mode, Mode::Build, "{mode:?}");
+        }
+        let mut m = installed_in("build", Mode::Build);
+        m.chosen = false;
+        m.installed("build", false, Some(Mode::DontAsk));
+        assert_eq!(m.mode, Mode::Build);
+        assert_eq!(m.claude_seen, None);
+        let mut m = installed_in("build", Mode::Auto);
+        m.auto_ok = false;
+        let done = m.installed("build", false, None);
+        assert_eq!(m.mode, Mode::Build);
+        assert!(done.auto_dropped);
+    }
+
+    // Review #7: a tab not shown takes a mode Claude Code changed by
+    // itself when its session is installed.
+    #[test]
+    fn installing_hears_claude_code() {
+        let mut m = installed_in("build", Mode::Build);
+        m.claude_seen = Some(Mode::Build);
+        let done = m.installed("build", true, Some(Mode::AcceptEdits));
+        assert_eq!(m.mode, Mode::AcceptEdits);
+        assert!(done.changed);
+    }
+
+    // Review #6: a refused auto leaves Plan without the plan agent as
+    // Build; anything else stays.
+    #[test]
+    fn a_refused_auto_falls_back_to_build_off_the_plan_agent() {
+        assert_eq!(refused_fallback(Mode::Plan, "build"), Some(Mode::Build));
+        assert_eq!(refused_fallback(Mode::Plan, "plan"), None);
+        assert_eq!(refused_fallback(Mode::Build, "build"), None);
+        assert_eq!(refused_fallback(Mode::AcceptEdits, "build"), None);
+    }
+
+    // A new tab starting in Plan is in the plan agent; a restored one
+    // keeps its session's.
+    #[test]
+    fn a_fresh_tab_starting_in_plan_runs_the_plan_agent() {
+        let (m, a) = fresh_tab(Some(Mode::Plan), Some("review".into()), true);
+        assert_eq!(a.as_deref(), Some("plan"));
+        assert_eq!(m.build_agent.as_deref(), Some("review"));
+        let (_, a) = fresh_tab(Some(Mode::Plan), None, false);
+        assert_eq!(a, None);
+        let (_, a) = fresh_tab(Some(Mode::Build), Some("review".into()), true);
+        assert_eq!(a.as_deref(), Some("review"));
+    }
+
+    // Mid-turn: a change into or out of Plan waits, and the label says
+    // so; others don't.
+    #[test]
+    fn a_pending_mode_shows_in_the_label() {
+        assert!(waits_for_turn(Mode::Build, Mode::Plan));
+        assert!(waits_for_turn(Mode::Plan, Mode::Auto));
+        assert!(!waits_for_turn(Mode::Build, Mode::Auto));
+        assert!(!waits_for_turn(Mode::Auto, Mode::AcceptEdits));
+        let mut m = installed_in("build", Mode::Build);
+        assert_eq!(m.label(), Mode::Build.label("build"));
+        m.pending = Some(Mode::Plan);
+        let l = m.label();
+        assert!(l.contains("→") && l.ends_with("after this turn"), "{l}");
+        assert!(l.contains(&Mode::Plan.label("build")), "{l}");
+    }
 
     #[test]
     fn shift_tab_cycles_build_plan_auto_and_back() {

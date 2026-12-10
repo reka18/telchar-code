@@ -290,9 +290,6 @@ pub fn reply(pick: Pick, peer: bool, comment: Option<&str>) -> Reply {
     }
 }
 
-/// The one-line record an answer given here leaves in the transcript
-/// (D112): `✓ Allowed once · $ cargo test`, `✗ Declined · "use the
-/// alias"`. `what` is the call, made safe by the caller.
 /// [`record`] for an answer chosen as `pick`: one that switches the mode
 /// says so (D113), `✓ Plan approved: auto mode on`.
 pub fn record_pick(pick: Pick, reply: &Reply, shape: &Shape<'_>, what: &str) -> String {
@@ -312,6 +309,9 @@ pub fn record_pick(pick: Pick, reply: &Reply, shape: &Shape<'_>, what: &str) -> 
     }
 }
 
+/// The one-line record an answer given here leaves in the transcript
+/// (D112): `✓ Allowed once · $ cargo test`, `✗ Declined · "use the
+/// alias"`. `what` is the call, made safe by the caller.
 pub fn record(reply: &Reply, shape: &Shape<'_>, what: &str) -> String {
     let what = one_line(what, 80);
     let said = |c: &Option<String>| {

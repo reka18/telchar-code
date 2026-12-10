@@ -524,6 +524,13 @@ struct State {
     /// answer's `current_permission_mode`, a `system` message's
     /// `permissionMode` (`init`, `status`), or its answer to a mode change.
     mode: Option<String>,
+    /// Started with Claude Code's own tools and not read-only: the only
+    /// process whose mode is the session's, and the only one Telchar
+    /// switches (D113).
+    mode_settable: bool,
+    /// Started with Claude Code's own tools (a read-only run included):
+    /// what it says its mode is counts.
+    mode_own: bool,
 }
 
 impl State {
@@ -786,6 +793,8 @@ impl Session {
         let state = Arc::new(Mutex::new(State {
             claude_id: id.clone(),
             mode,
+            mode_settable: launch.own.as_ref().is_some_and(|o| !o.read_only),
+            mode_own: launch.own.is_some(),
             ..State::default()
         }));
         let wake = Arc::new(Notify::new());
@@ -1231,8 +1240,11 @@ impl Session {
     }
 
     /// Claude Code's permission mode as it last said (D113), if it said.
+    /// `None` for a process on Telchar's tools, whose mode isn't the
+    /// session's.
     pub fn mode(&self) -> Option<String> {
-        self.state.lock().unwrap().mode.clone()
+        let st = self.state.lock().unwrap();
+        st.mode.clone().filter(|_| st.mode_own)
     }
 
     /// Change Claude Code's permission mode (`set_permission_mode`, the
@@ -1243,6 +1255,16 @@ impl Session {
     /// unchanged. An answer that doesn't come within [`MODE_WAIT`] is a
     /// refusal.
     pub async fn set_permission_mode(&self, mode: &str) -> Result<String, String> {
+        // Only Claude Code's own tools outside a read-only run, as at
+        // launch: a read-only run stays in plan, and a process on
+        // Telchar's tools keeps the mode Telchar runs it in.
+        let settable = self.state.lock().unwrap().mode_settable;
+        if !settable {
+            return Err(
+                "this Claude Code process doesn't take a permission mode (read-only, or Telchar's tools)"
+                    .into(),
+            );
+        }
         let asked = self
             .process
             .request(json!({"subtype": "set_permission_mode", "mode": mode}));

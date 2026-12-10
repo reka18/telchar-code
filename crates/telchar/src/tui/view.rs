@@ -2070,10 +2070,6 @@ pub fn prompt_footer(f: &Footer, hint: &dyn Fn(&str) -> String) -> (String, Stri
     (left, right)
 }
 
-/// The input box's title: the agent and what tab switches it to, or how to
-/// stop a running turn, or the keys typed so far of a binding. It's drawn
-/// in the text colour, brighter than the input's placeholder and the usage
-/// line above, so it reads as the box's label.
 /// The permission mode's label (D113): `⏸ build mode on`, and the modes
 /// that ask less (`⏵⏵ auto mode on`) in the warning colour.
 fn mode_label(app: &App, p: &theme::Palette) -> Span<'static> {
@@ -2097,6 +2093,10 @@ fn mode_hint(app: &App) -> String {
     }
 }
 
+/// The input box's title: the agent and what tab switches it to, or how to
+/// stop a running turn, or the keys typed so far of a binding. It's drawn
+/// in the text colour, brighter than the input's placeholder and the usage
+/// line above, so it reads as the box's label.
 fn input_hint(app: &App, p: &theme::Palette) -> Line<'static> {
     let k = &app.keymap;
     if !app.pending().is_empty() {
@@ -3698,6 +3698,8 @@ mod tests {
             let until = std::time::Instant::now() + WAIT;
             loop {
                 match rx.try_recv() {
+                    // The last answer stood: not a prompt.
+                    Ok(Ev::AnswerStood) => {}
                     Ok(ev) => return ev,
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty)
                         if std::time::Instant::now() < until =>

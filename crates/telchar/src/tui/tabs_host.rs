@@ -177,10 +177,19 @@ impl Host {
         self.start_mode = mode;
     }
 
-    fn slot(&mut self, agent: Option<String>, model: Option<String>) -> (u64, Box<Slot>) {
+    /// A tab's state; `fresh` for a new session, which starts in the
+    /// starting mode's agent: Plan in the `plan` agent, as the first tab
+    /// does (D113).
+    fn slot(
+        &mut self,
+        agent: Option<String>,
+        model: Option<String>,
+        fresh: bool,
+    ) -> (u64, Box<Slot>) {
         let (id, p) = self.parts();
         let mut app = App::new();
-        app.modes = super::mode::Modes::starting(self.start_mode);
+        let (modes, agent) = super::mode::fresh_tab(self.start_mode, agent, fresh);
+        app.modes = modes;
         let slot = Slot {
             app,
             tx: p.tx,
@@ -609,7 +618,7 @@ impl Runner {
         let mut slot = match std::mem::replace(&mut self.tabs.entries[to].state, State::Shown) {
             State::Live(s) => s,
             _ => {
-                let (id, s) = self.tabs.slot(None, None);
+                let (id, s) = self.tabs.slot(None, None, false);
                 self.tabs.entries[to].id = id;
                 s
             }
@@ -794,7 +803,7 @@ impl Runner {
             Some(j) => self.select(j, false),
             None => {
                 // The last tab: a new session takes its place.
-                let (id, slot) = self.tabs.slot(self.agent.clone(), self.model.clone());
+                let (id, slot) = self.tabs.slot(self.agent.clone(), self.model.clone(), true);
                 self.tabs.entries.push(Entry {
                     id,
                     tab: Tab::new(""),
@@ -839,7 +848,7 @@ impl Runner {
             .as_ref()
             .map(|s| s.model_spec.clone())
             .or_else(|| self.model.clone());
-        let (id, slot) = self.tabs.slot(agent, model);
+        let (id, slot) = self.tabs.slot(agent, model, true);
         self.tabs.entries.push(Entry {
             id,
             tab: Tab::new(""),
