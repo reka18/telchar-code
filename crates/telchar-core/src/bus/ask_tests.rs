@@ -190,22 +190,93 @@ fn an_ask_that_cant_be_read_isnt_shown() {
     }
 }
 
+/// D112: a comment on an approval goes across with it and comes back on
+/// the same answer, worded as the other user's and capped; a blank one is
+/// none; "always" stays "session".
+#[test]
+fn an_approvals_comment_goes_across() {
+    let theirs = |c: &str| Some(crate::permission::peer_comment("ui", c));
+    for (r, want) in [
+        (
+            Reply::Once(Some("use -v".into())),
+            Reply::Once(theirs("use -v")),
+        ),
+        (
+            Reply::Session(Some("ok".into())),
+            Reply::Session(theirs("ok")),
+        ),
+        (
+            Reply::Always(Some(" ok ".into())),
+            Reply::Session(theirs("ok")),
+        ),
+        (Reply::Once(Some("  ".into())), Reply::Once(None)),
+    ] {
+        let a = AnswerBody::of_reply(&r);
+        let wire = serde_json::to_string(&a).unwrap();
+        let back: AnswerBody = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back.to_reply("ui"), want, "{wire}");
+    }
+    // The model reads it as the other user's words, never "the user".
+    let Reply::Once(Some(c)) =
+        AnswerBody::of_reply(&Reply::Once(Some("use -v".into()))).to_reply("worker")
+    else {
+        panic!()
+    };
+    let note = crate::permission::approved_note(&c);
+    assert_eq!(note, "worker's user approved this and said: use -v");
+    assert!(!note.contains("The user"));
+    assert_eq!(
+        telchar_ai::claude_agent::relay::approved_message("Bash", &c),
+        "worker's user approved this and said: use -v (about the Bash call)"
+    );
+    // However long it is, what reaches the model is capped.
+    let long = AnswerBody {
+        reply: Some("once".into()),
+        message: Some("é".repeat(100_000)),
+        ..Default::default()
+    };
+    let Reply::Once(Some(c)) = long.to_reply("worker") else {
+        panic!()
+    };
+    assert!(
+        c.len() <= crate::permission::MAX_COMMENT + 64,
+        "{}",
+        c.len()
+    );
+    let refused = AnswerBody {
+        reply: Some("reject".into()),
+        message: Some("x".repeat(100_000)),
+        ..Default::default()
+    };
+    let Reply::Reject(Some(why)) = refused.to_reply("worker") else {
+        panic!()
+    };
+    assert!(
+        why.len() <= crate::permission::MAX_COMMENT + 64,
+        "{}",
+        why.len()
+    );
+    // An old peer's answer, with no message, reads as before.
+    let old: AnswerBody = serde_json::from_str(r#"{"reply": "once"}"#).unwrap();
+    assert_eq!(old.to_reply("ui"), Reply::Once(None));
+}
+
 #[test]
 fn answers_read_as_the_gate_needs() {
     // "Always" from another session is for the session.
     for (r, want) in [
-        (Reply::Once, "once"),
-        (Reply::Session, "session"),
-        (Reply::Always, "session"),
+        (Reply::Once(None), "once"),
+        (Reply::Session(None), "session"),
+        (Reply::Always(None), "session"),
     ] {
         let a = AnswerBody::of_reply(&r);
         assert_eq!(a.reply.as_deref(), Some(want));
         assert_eq!(
             a.to_reply("ui"),
             if want == "once" {
-                Reply::Once
+                Reply::Once(None)
             } else {
-                Reply::Session
+                Reply::Session(None)
             }
         );
     }
@@ -317,7 +388,7 @@ fn a_withdrawn_asks_prompt_says_why_it_closed() {
         .lock()
         .unwrap()
         .insert("01REQ".into(), Open::Question(race.clone()));
-    let body = serde_json::to_string(&AnswerBody::of_reply(&Reply::Once)).unwrap();
+    let body = serde_json::to_string(&AnswerBody::of_reply(&Reply::Once(None))).unwrap();
     assert_eq!(asked.withdraw(&msg(Kind::Answer, &body, None)), None);
     assert!(!race.is_won());
 }

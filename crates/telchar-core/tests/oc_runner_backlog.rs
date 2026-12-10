@@ -271,7 +271,7 @@ impl Sink for Order {
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_session_reports_tool_progress_until_the_call_settles() {
     let mut t = start(Setup {
-        reply: telchar_core::permission::Reply::Always,
+        reply: telchar_core::permission::Reply::Always(None),
         ..Default::default()
     })
     .await;
@@ -451,7 +451,7 @@ async fn oc_session_consumes_the_whole_stream_before_running_local_tools() {
 async fn oc_session_returns_policy_blocks_to_the_model_and_continues() {
     let mut t = start(Setup {
         extra: json!({"policies": [{"action": "tool.use", "resource": "glob:*", "effect": "deny", "message": "Permission blocked"}]}),
-        reply: telchar_core::permission::Reply::Always,
+        reply: telchar_core::permission::Reply::Always(None),
         ..Default::default()
     })
     .await;

@@ -30,7 +30,14 @@ fn session(
 ) -> Session {
     let mut o = options();
     o.parent = parent.map(str::to_string);
-    Session::new(l, dir.to_path_buf(), o, Arc::new(Fixed(Reply::Once)), None).unwrap()
+    Session::new(
+        l,
+        dir.to_path_buf(),
+        o,
+        Arc::new(Fixed(Reply::Once(None))),
+        None,
+    )
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]

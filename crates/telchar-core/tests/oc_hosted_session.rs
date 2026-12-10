@@ -134,7 +134,7 @@ fn open(loaded: &Loaded, db: &std::path::Path, resume: Option<String>) -> Sessio
             questioner: None,
             mcp: None,
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(Store::open(db).unwrap()),
     )
     .unwrap();

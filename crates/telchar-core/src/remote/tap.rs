@@ -840,7 +840,7 @@ impl HubInner {
                 }),
                 Answer::Permission(r),
             ) if s == session => {
-                if r == Reply::Always && !always {
+                if matches!(r, Reply::Always(_)) && !always {
                     return Err(Refusal::bad(
                         "\"always\" is only given at the terminal, but for a prompt Claude Code asks (its event says \"always\": true)",
                     ));
@@ -975,9 +975,9 @@ impl Answer {
     pub fn from_json(v: &Value) -> Option<Answer> {
         match v["kind"].as_str()? {
             "permission" => Some(Answer::Permission(match v["reply"].as_str()? {
-                "once" => Reply::Once,
-                "session" => Reply::Session,
-                "always" => Reply::Always,
+                "once" => Reply::Once(None),
+                "session" => Reply::Session(None),
+                "always" => Reply::Always(None),
                 "reject" => Reply::Reject(v["message"].as_str().map(str::to_string)),
                 _ => return None,
             })),
@@ -1665,9 +1665,9 @@ impl TapSlot {
 
 fn reply_name(r: &Reply) -> &'static str {
     match r {
-        Reply::Once => "once",
-        Reply::Always => "always",
-        Reply::Session => "session",
+        Reply::Once(_) => "once",
+        Reply::Always(_) => "always",
+        Reply::Session(_) => "session",
         Reply::Reject(_) => "reject",
     }
 }
@@ -2582,7 +2582,7 @@ mod tests {
         let tap = hub.tap_for("ses_1", Info::default(), 0);
         let slot = TapSlot::default();
         slot.set(tap.clone());
-        let asker = slot.asker(Arc::new(Fixed(Reply::Session)));
+        let asker = slot.asker(Arc::new(Fixed(Reply::Session(None))));
         tap.turn_start(&Origin::terminal(), Some("x"));
         let req = Request {
             action: "edit".into(),
@@ -2591,7 +2591,7 @@ mod tests {
             title: "Edit a.rs".into(),
             access: None,
         };
-        assert_eq!(asker.ask(&req), Reply::Session);
+        assert_eq!(asker.ask(&req), Reply::Session(None));
         let r = tap.mirror().unwrap().subscribe(Some((hub.epoch(), 0)));
         let p = &r.events[2];
         assert_eq!(p["type"], "permission");
@@ -2616,18 +2616,17 @@ mod tests {
         ));
     }
 
-    /// D108: a Claude Code prompt Claude suggested no rule for reaches the
-    /// phone with the rule "always" would save and where, marked as one a
-    /// phone may answer "always"; a "session" answer adds that rule for
-    /// Claude Code's session only.
+    /// D112 amends D108: a Claude Code prompt it suggests nothing for
+    /// reaches the phone with an empty save and no "always"; a "session"
+    /// answer saves nothing, and "always" is refused.
     #[test]
-    fn a_relayed_claude_code_prompt_shows_the_phone_its_rule() {
+    fn a_relayed_prompt_with_no_suggestion_offers_the_phone_nothing_to_save() {
         use telchar_ai::claude_agent::relay::{self, Relay};
         let hub = on();
         let tap = hub.tap_for("ses_1", Info::default(), 0);
         let slot = TapSlot::default();
         slot.set(tap.clone());
-        let asker = slot.asker(Arc::new(Fixed(Reply::Session)));
+        let asker = slot.asker(Arc::new(Fixed(Reply::Session(None))));
         tap.turn_start(&Origin::terminal(), Some("x"));
         let request = json!({"tool_name": "mcp__plugin_tailbus_tailbus__msg_send",
             "input": {"to": "peer", "text": "done"}, "tool_use_id": "toolu_1"});
@@ -2638,7 +2637,44 @@ mod tests {
             between: false,
         };
         let answer = r.permission(&relay::ask_of(&request));
-        assert_eq!(answer, relay::Answer::Session);
+        let reply = relay::reply(&request, &answer);
+        assert_eq!(reply["behavior"], "allow");
+        assert!(reply.get("updatedPermissions").is_none(), "{reply}");
+        let evs = tap
+            .mirror()
+            .unwrap()
+            .subscribe(Some((hub.epoch(), 0)))
+            .events;
+        let p = evs.iter().find(|e| e["type"] == "permission").unwrap();
+        assert_eq!(p["save"], json!([]));
+        assert!(p.get("always").is_none(), "{p}");
+    }
+
+    /// D108: a Claude Code prompt reaches the phone with the rules its
+    /// suggestion would save and where, marked as one a phone may answer
+    /// "always"; a "session" answer adds those rules for Claude Code's
+    /// session only.
+    #[test]
+    fn a_relayed_claude_code_prompt_shows_the_phone_its_rule() {
+        use telchar_ai::claude_agent::relay::{self, Relay};
+        let hub = on();
+        let tap = hub.tap_for("ses_1", Info::default(), 0);
+        let slot = TapSlot::default();
+        slot.set(tap.clone());
+        let asker = slot.asker(Arc::new(Fixed(Reply::Session(None))));
+        tap.turn_start(&Origin::terminal(), Some("x"));
+        let request = json!({"tool_name": "mcp__plugin_tailbus_tailbus__msg_send",
+            "input": {"to": "peer", "text": "done"}, "tool_use_id": "toolu_1", "permission_suggestions": [{"type": "addRules", "behavior": "allow",
+                "destination": "localSettings",
+                "rules": [{"toolName": "mcp__plugin_tailbus_tailbus__msg_send"}]}]});
+        let r = crate::providers::claude_agent::SessionRelay {
+            gate: crate::permission::Gate::new(vec![], asker),
+            questioner: None,
+            turn: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            between: false,
+        };
+        let answer = r.permission(&relay::ask_of(&request));
+        assert_eq!(answer, relay::Answer::Session(None));
         let reply = relay::reply(&request, &answer);
         assert_eq!(reply["updatedPermissions"][0]["destination"], "session");
         assert_eq!(
@@ -2653,7 +2689,7 @@ mod tests {
         let p = evs.iter().find(|e| e["type"] == "permission").unwrap();
         assert_eq!(
             p["save"],
-            json!(["in every folder: allow mcp__plugin_tailbus_tailbus__msg_send"])
+            json!(["in this project: allow mcp__plugin_tailbus_tailbus__msg_send"])
         );
         // Telchar's relay marks it as Claude Code's: a phone may answer
         // "always" (D108). The same request asked any other way may not.
@@ -2678,12 +2714,18 @@ mod tests {
         let slot = TapSlot::default();
         slot.set(tap.clone());
         let declined = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let asker = crate::session::watch(slot.asker(Arc::new(Fixed(Reply::Always))), &declined);
+        let asker = crate::session::watch(
+            slot.asker(Arc::new(Fixed(Reply::Always(None)))),
+            &declined,
+            &Default::default(),
+        );
         let gate = crate::permission::Gate::new(vec![], asker);
         gate.set_origin(Some("worker".into()));
         tap.turn_start(&Origin::terminal(), Some("x"));
         let request = json!({"tool_name": "mcp__plugin_tailbus_tailbus__msg_send",
-            "input": {"to": "peer", "text": "done"}, "tool_use_id": "toolu_bus"});
+            "input": {"to": "peer", "text": "done"}, "tool_use_id": "toolu_bus", "permission_suggestions": [{"type": "addRules", "behavior": "allow",
+                "destination": "localSettings",
+                "rules": [{"toolName": "mcp__plugin_tailbus_tailbus__msg_send"}]}]});
         let r = crate::providers::claude_agent::SessionRelay {
             gate,
             questioner: None,
@@ -2692,7 +2734,7 @@ mod tests {
         };
         assert_eq!(
             r.permission(&relay::ask_of(&request)),
-            relay::Answer::Session
+            relay::Answer::Session(None)
         );
         let evs = tap
             .mirror()
@@ -2712,11 +2754,11 @@ mod tests {
     impl Asker for Whom {
         fn ask(&self, _: &Request) -> Reply {
             self.0.lock().unwrap().push(None);
-            Reply::Session
+            Reply::Session(None)
         }
         fn ask_for(&self, _: &Request, by: &str) -> Reply {
             self.0.lock().unwrap().push(Some(by.to_string()));
-            Reply::Session
+            Reply::Session(None)
         }
     }
 
@@ -2840,8 +2882,8 @@ mod tests {
         for (origin, reply, answer, lines) in [
             (
                 None,
-                Reply::Always,
-                relay::Answer::Always,
+                Reply::Always(None),
+                relay::Answer::Always(None),
                 json!([
                     "in this project: allow Bash(npm test:*)",
                     "in this project: add folder /w/lib"
@@ -2849,8 +2891,8 @@ mod tests {
             ),
             (
                 Some("worker"),
-                Reply::Always,
-                relay::Answer::Session,
+                Reply::Always(None),
+                relay::Answer::Session(None),
                 json!([
                     "for this session: allow Bash(npm test:*)",
                     "for this session: add folder /w/lib"
@@ -2891,7 +2933,8 @@ mod tests {
     }
 
     /// D109: a background agent's prompt between turns reaches the phone
-    /// headed with the agent, still one a phone may answer "always"; one
+    /// headed with the agent, still one a phone may answer "always" (with
+    /// Claude Code's suggestion to save, D112); one
     /// nobody answers in time is refused as nobody can answer now, which
     /// doesn't stop the agent.
     #[test]
@@ -2902,11 +2945,14 @@ mod tests {
         let slot = TapSlot::default();
         slot.set(tap.clone());
         let request = json!({"tool_name": "Bash", "input": {"command": "cargo test"},
-            "tool_use_id": "toolu_bg", "agent_id": "a1"});
+            "tool_use_id": "toolu_bg", "agent_id": "a1",
+            "permission_suggestions": [{"type": "addRules", "behavior": "allow",
+                "destination": "localSettings",
+                "rules": [{"toolName": "Bash", "ruleContent": "cargo test:*"}]}]});
         let mut ask = relay::ask_of(&request);
         ask.by = relay::By::Agent("Review the parser".into());
         for (reply, want) in [
-            (Reply::Once, relay::Answer::Once),
+            (Reply::Once(None), relay::Answer::Once(None)),
             (
                 Reply::Reject(Some(timeout_reason(Duration::from_secs(1800)))),
                 relay::Answer::Nobody,
@@ -2934,7 +2980,7 @@ mod tests {
         assert!(!crate::permission::asked_between_turns());
         // A session where nobody answers between turns asks nobody.
         let r = crate::providers::claude_agent::SessionRelay {
-            gate: crate::permission::Gate::new(vec![], Arc::new(Fixed(Reply::Once))),
+            gate: crate::permission::Gate::new(vec![], Arc::new(Fixed(Reply::Once(None)))),
             questioner: Some(Arc::new(Answers)),
             turn: Arc::default(),
             between: false,
@@ -2962,7 +3008,7 @@ mod tests {
         let tap = hub.tap_for("ses_1", Info::default(), 0);
         let slot = TapSlot::default();
         slot.set(tap.clone());
-        let asker = slot.asker(Arc::new(Fixed(Reply::Once)));
+        let asker = slot.asker(Arc::new(Fixed(Reply::Once(None))));
         let questioner = slot.questioner(Some(Arc::new(Answers))).unwrap();
         let req = Request {
             action: "edit".into(),
@@ -3134,7 +3180,7 @@ mod tests {
     #[test]
     fn a_slot_without_a_tap_just_asks() {
         let slot = TapSlot::default();
-        let asker = slot.asker(Arc::new(Fixed(Reply::Once)));
+        let asker = slot.asker(Arc::new(Fixed(Reply::Once(None))));
         let req = Request {
             action: "x".into(),
             resources: vec![],
@@ -3142,6 +3188,6 @@ mod tests {
             title: String::new(),
             access: None,
         };
-        assert_eq!(asker.ask(&req), Reply::Once);
+        assert_eq!(asker.ask(&req), Reply::Once(None));
     }
 }

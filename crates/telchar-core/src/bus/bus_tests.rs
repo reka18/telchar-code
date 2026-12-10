@@ -1069,24 +1069,27 @@ mod asks {
         assert!(q1.body.contains("build one"), "{}", q1.body);
         assert!(q2.body.contains("build two"), "{}", q2.body);
         // Two's answer settles two's ask only.
-        answer(&two, &q2, &AnswerBody::of_reply(&Reply::Session))
+        answer(&two, &q2, &AnswerBody::of_reply(&Reply::Session(None)))
             .await
             .unwrap();
-        assert_eq!(asking2.await.unwrap(), Reply::Once);
+        assert_eq!(asking2.await.unwrap(), Reply::Once(None));
         assert!(!asking1.is_finished());
         // One's sender can't answer two's (the broker refuses it).
-        assert!(answer(&one, &q2, &AnswerBody::of_reply(&Reply::Once))
+        assert!(answer(&one, &q2, &AnswerBody::of_reply(&Reply::Once(None)))
             .await
             .is_err());
-        answer(&one, &q1, &AnswerBody::of_reply(&Reply::Once))
+        answer(&one, &q1, &AnswerBody::of_reply(&Reply::Once(None)))
             .await
             .unwrap();
-        assert_eq!(asking1.await.unwrap(), Reply::Once);
+        assert_eq!(asking1.await.unwrap(), Reply::Once(None));
         // Two's grant covers two's next request, through another child.
         let m3 = request(&two, &mut a.rx, "third").await;
         let c3 = a.asks.child();
         c3.begin(&m3);
-        assert_eq!(ask(&c3, shell("build two")).await.unwrap(), Reply::Once);
+        assert_eq!(
+            ask(&c3, shell("build two")).await.unwrap(),
+            Reply::Once(None)
+        );
         // ... but never one's.
         let asking1 = ask(&c1, shell("build two"));
         let q = next(&mut one_rx).await;
@@ -1102,10 +1105,10 @@ mod asks {
         assert!(why.contains("called off"), "{why}");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!asking1.is_finished(), "one's ask stays open");
-        answer(&one, &q, &AnswerBody::of_reply(&Reply::Once))
+        answer(&one, &q, &AnswerBody::of_reply(&Reply::Once(None)))
             .await
             .unwrap();
-        assert_eq!(asking1.await.unwrap(), Reply::Once);
+        assert_eq!(asking1.await.unwrap(), Reply::Once(None));
         for c in [&c1, &c2, &c3] {
             c.end();
             assert_eq!(c.serving(), None);
@@ -1125,7 +1128,7 @@ mod asks {
         a.asks.begin(&m);
         // A grant for the session is the sender's, kept by the agent's
         // asks: the gate is told "once".
-        for (i, given) in [Reply::Once, Reply::Session, Reply::Always]
+        for (i, given) in [Reply::Once(None), Reply::Session(None), Reply::Always(None)]
             .into_iter()
             .enumerate()
         {
@@ -1141,19 +1144,19 @@ mod asks {
             answer(&ui, &q, &AnswerBody::of_reply(&given))
                 .await
                 .unwrap();
-            assert_eq!(asking.await.unwrap(), Reply::Once);
+            assert_eq!(asking.await.unwrap(), Reply::Once(None));
         }
         // Granted for the session ("always" too): not asked again.
         for cmd in ["make 1", "make 2"] {
-            assert_eq!(ask(&a.asks, shell(cmd)).await.unwrap(), Reply::Once);
+            assert_eq!(ask(&a.asks, shell(cmd)).await.unwrap(), Reply::Once(None));
         }
         // Allowed once: asked again.
         let asking = ask(&a.asks, shell("make 0"));
         let q = next(&mut ui_rx).await;
-        answer(&ui, &q, &AnswerBody::of_reply(&Reply::Once))
+        answer(&ui, &q, &AnswerBody::of_reply(&Reply::Once(None)))
             .await
             .unwrap();
-        assert_eq!(asking.await.unwrap(), Reply::Once);
+        assert_eq!(asking.await.unwrap(), Reply::Once(None));
         let asking = ask(&a.asks, shell("rm"));
         let q = next(&mut ui_rx).await;
         answer(
@@ -1234,7 +1237,7 @@ mod asks {
         let q = next(&mut ui_rx).await;
         assert_eq!((q.kind, q.to.as_str()), (Kind::Ask, "ses_ui"));
         // Only the session asked answers it, once.
-        let once = AnswerBody::of_reply(&Reply::Once);
+        let once = AnswerBody::of_reply(&Reply::Once(None));
         let e = answer(&other, &q, &once).await.unwrap_err();
         assert!(e.contains("isn't this session's"), "{e}");
         let e = answer(&ui, &m, &once).await.unwrap_err();
@@ -1291,10 +1294,10 @@ mod asks {
         assert_eq!(q.kind, Kind::Ask);
         let (any, about) = waiting.await.unwrap();
         assert!(any.is_none() && about.is_none(), "{any:?} {about:?}");
-        answer(&ui, &q, &AnswerBody::of_reply(&Reply::Once))
+        answer(&ui, &q, &AnswerBody::of_reply(&Reply::Once(None)))
             .await
             .unwrap();
-        assert_eq!(asking.await.unwrap(), Reply::Once);
+        assert_eq!(asking.await.unwrap(), Reply::Once(None));
         // An answer nobody waits for goes to `incoming` too.
         let late = ui
             .send("worker", Kind::Request, "again", None, 0)
@@ -1310,7 +1313,7 @@ mod asks {
             .unwrap();
         let q2 = next(&mut ui_rx).await;
         assert_eq!(q2.id, sent[0]["id"].as_str().unwrap());
-        answer(&ui, &q2, &AnswerBody::of_reply(&Reply::Once))
+        answer(&ui, &q2, &AnswerBody::of_reply(&Reply::Once(None)))
             .await
             .unwrap();
         let got = next(&mut a.rx).await;
@@ -1347,7 +1350,7 @@ mod asks {
             .unwrap()
             .contains("nobody answered within"));
         // Too late to answer now.
-        let e = answer(&ui, &q, &AnswerBody::of_reply(&Reply::Once))
+        let e = answer(&ui, &q, &AnswerBody::of_reply(&Reply::Once(None)))
             .await
             .unwrap_err();
         assert!(e.contains("already answered"), "{e}");
@@ -1468,7 +1471,9 @@ mod asks {
             race: &crate::race::Race<Reply>,
         ) -> Option<Reply> {
             assert_eq!(by, Some("worker (headless agent)"));
-            race.wait(T * 4).map(|_| None).unwrap_or(Some(Reply::Once))
+            race.wait(T * 4)
+                .map(|_| None)
+                .unwrap_or(Some(Reply::Once(None)))
         }
     }
 
@@ -1487,8 +1492,8 @@ mod asks {
         // Answered by a fixed asker (a UI started with --auto).
         let asking = ask(&a.asks, shell("x"));
         let q = next(&mut ui_rx).await;
-        asked.show(ui.clone(), q, Arc::new(Fixed(Reply::Session)), None);
-        assert_eq!(asking.await.unwrap(), Reply::Once);
+        asked.show(ui.clone(), q, Arc::new(Fixed(Reply::Session(None))), None);
+        assert_eq!(asking.await.unwrap(), Reply::Once(None));
         // No questioner: a question is cancelled with the reason.
         let asks = a.asks.clone();
         let asking = tokio::task::spawn_blocking(move || {
@@ -1586,7 +1591,7 @@ mod asks {
             assert!(start.elapsed() < T);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let e = answer(&ui, &q, &AnswerBody::of_reply(&Reply::Once))
+        let e = answer(&ui, &q, &AnswerBody::of_reply(&Reply::Once(None)))
             .await
             .unwrap_err();
         assert!(e.contains("already answered"), "{e}");
@@ -1630,10 +1635,10 @@ mod asks {
         // Without a race, as before: answered.
         let asking = ask(&a.asks, shell("z"));
         let q = next(&mut ui_rx).await;
-        answer(&ui, &q, &AnswerBody::of_reply(&Reply::Once))
+        answer(&ui, &q, &AnswerBody::of_reply(&Reply::Once(None)))
             .await
             .unwrap();
-        assert_eq!(asking.await.unwrap(), Reply::Once);
+        assert_eq!(asking.await.unwrap(), Reply::Once(None));
     }
 
     /// Two senders' requests, served one after the other: each one's asks
@@ -1675,11 +1680,11 @@ mod asks {
                 let r = if k == 1 {
                     Reply::Reject(None)
                 } else {
-                    Reply::Once
+                    Reply::Once(None)
                 };
                 answer(b, &q, &AnswerBody::of_reply(&r)).await.unwrap();
                 let got = asking.await.unwrap();
-                assert_eq!(matches!(got, Reply::Once), k != 1, "{i}.{k}: {got:?}");
+                assert_eq!(matches!(got, Reply::Once(None)), k != 1, "{i}.{k}: {got:?}");
             }
             a.asks.end();
         }
@@ -1765,8 +1770,8 @@ mod grants_and_cancels {
         for cmd in ["make", "cat .env"] {
             let asking = ask(&asks, shell(cmd));
             let q = next(&mut ra).await;
-            answer(&a, &q, &Reply::Session).await;
-            assert_eq!(asking.await.unwrap(), Reply::Once);
+            answer(&a, &q, &Reply::Session(None)).await;
+            assert_eq!(asking.await.unwrap(), Reply::Once(None));
         }
         asks.end();
         // A's next request: granted, so not asked; the guarded one is.
@@ -1775,11 +1780,11 @@ mod grants_and_cancels {
             .unwrap();
         let m = next_not_answer(&mut arx).await;
         asks.begin(&m);
-        assert_eq!(ask(&asks, shell("make")).await.unwrap(), Reply::Once);
+        assert_eq!(ask(&asks, shell("make")).await.unwrap(), Reply::Once(None));
         let asking = ask(&asks, shell("cat .env"));
         let q = next(&mut ra).await;
-        answer(&a, &q, &Reply::Once).await;
-        assert_eq!(asking.await.unwrap(), Reply::Once);
+        answer(&a, &q, &Reply::Once(None)).await;
+        assert_eq!(asking.await.unwrap(), Reply::Once(None));
         asks.end();
         // B's identical request asks B, and A hears nothing.
         b.send("ses-agent", Kind::Request, "three", None, 0)

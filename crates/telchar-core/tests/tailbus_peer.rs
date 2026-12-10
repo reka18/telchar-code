@@ -247,7 +247,7 @@ async fn telchar_starts_tailbus_mcp_with_its_name_billing_and_model() {
 async fn the_model_never_sees_the_runtimes_tools() {
     let Some(py) = python() else { return };
     let r = rig(py, false).await;
-    let mut s = r.session(Reply::Once);
+    let mut s = r.session(Reply::Once(None));
     let mut out = Collect(String::new());
     s.prompt("hello", &mut out).await.unwrap();
     let req = r.requests.lock().unwrap()[0].clone();
@@ -322,7 +322,7 @@ async fn an_older_tailbus_without_structured_messages_is_told_apart() {
 async fn a_request_the_model_doesnt_answer_gets_its_final_reply() {
     let Some(py) = python() else { return };
     let r = rig(py, false).await;
-    let mut s = r.session(Reply::Once);
+    let mut s = r.session(Reply::Once(None));
     let m = request("01A", "What's the status?");
     let mut out = Collect(String::new());
     s.prompt_from_tailbus(&m, &mut out).await.unwrap();
@@ -348,7 +348,7 @@ async fn a_request_the_model_doesnt_answer_gets_its_final_reply() {
 async fn a_request_the_model_answers_isnt_answered_twice() {
     let Some(py) = python() else { return };
     let r = rig(py, false).await;
-    let mut s = r.session(Reply::Once);
+    let mut s = r.session(Reply::Once(None));
     // A progress note first doesn't count as the answer…
     let m = request(
         "01A",
@@ -380,7 +380,7 @@ async fn a_request_the_model_answers_isnt_answered_twice() {
 async fn notices_and_responses_get_no_reply() {
     let Some(py) = python() else { return };
     let r = rig(py, false).await;
-    let mut s = r.session(Reply::Once);
+    let mut s = r.session(Reply::Once(None));
     for kind in [Kind::Notice, Kind::Response] {
         let mut m = request("01N", "fyi");
         m.kind = kind;
@@ -396,7 +396,7 @@ async fn notices_and_responses_get_no_reply() {
 async fn tailbus_receive_rules_say_who_may_send_requests() {
     let Some(py) = python() else { return };
     let r = rig(py, false).await;
-    let s = r.session(Reply::Once);
+    let s = r.session(Reply::Once(None));
     assert!(s.tailbus_allows(&request("01A", "x")).is_ok());
     // Allowed by default, as `bus_receive` is: no question.
     let s = r.session(Reply::Reject(None));
@@ -409,7 +409,7 @@ async fn tailbus_receive_rules_say_who_may_send_requests() {
     assert!(s.tailbus_allows(&request("01A", "x")).is_err());
     // Rules by sender address, without asking (the questioner says yes).
     let s = r.session_with(
-        Reply::Once,
+        Reply::Once(None),
         json!([{"action": "tailbus_receive", "resource": "helper@*", "effect": "deny"}]),
     );
     assert!(s.tailbus_allows(&request("01A", "x")).is_err());
@@ -431,7 +431,7 @@ async fn tailbus_receive_rules_say_who_may_send_requests() {
 async fn off_tailbus_a_tailbus_server_the_user_configured_keeps_its_tools() {
     let Some(py) = python() else { return };
     let r = rig(py, false).await;
-    let mut s = r.session(Reply::Once);
+    let mut s = r.session(Reply::Once(None));
     s.set_tailbus_server(None);
     s.prompt("hello", &mut Collect(String::new()))
         .await

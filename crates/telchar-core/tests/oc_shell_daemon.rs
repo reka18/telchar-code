@@ -971,7 +971,7 @@ impl Project {
             dir: tempfile::tempdir().unwrap(),
             gate: Gate::new(
                 vec![Rule::new("*", "*", Effect::Allow)],
-                Arc::new(Fixed(Reply::Once)),
+                Arc::new(Fixed(Reply::Once(None))),
             ),
             session: format!("ses_daemon_{}", telchar_core::paths::random_token(6)),
         }
@@ -1377,7 +1377,7 @@ fn oc_takes_its_commands_back_after_a_restart_and_leaves_other_locations_alone()
         // shell_5: a foreground call waits on it.
         let (ctx_jobs, root, session) = (jobs.clone(), p.root(), p.session.clone());
         tokio::spawn(async move {
-            let gate = Gate::new(vec![Rule::new("*", "*", Effect::Allow)], Arc::new(Fixed(Reply::Once)));
+            let gate = Gate::new(vec![Rule::new("*", "*", Effect::Allow)], Arc::new(Fixed(Reply::Once(None))));
             let ctx = Ctx {
                 cwd: root.clone(),
                 root,

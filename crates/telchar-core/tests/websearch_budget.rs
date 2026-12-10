@@ -146,7 +146,7 @@ async fn harness(replies: Vec<Vec<u8>>, hosted: Value, mut websearch: Value) -> 
             questioner: None,
             mcp: None,
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap();

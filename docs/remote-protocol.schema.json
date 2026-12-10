@@ -1681,13 +1681,14 @@
               "type": "string"
             },
             "save": {
+              "description": "What remembering it would save, one line each. For a prompt Claude Code asks, only its own suggestions; empty when it suggests none (D112).",
               "type": "array",
               "items": {
                 "type": "string"
               }
             },
             "always": {
-              "description": "Present and true for a prompt Claude Code asks in the session's own turn with a rule to save: the phone may answer always, and Claude Code saves the save lines' rules (D108). Absent otherwise.",
+              "description": "Present and true for a prompt Claude Code asks in the session's own turn with a rule to save: the phone may answer always, and Claude Code saves the save lines' rules (D108). Absent otherwise, and when Claude Code suggests no rule (D112).",
               "type": "boolean"
             },
             "origin": {

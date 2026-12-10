@@ -523,8 +523,8 @@ async fn a_phone_answers_a_permission_first() {
         202
     );
     for (reply, want) in [
-        ("once", Reply::Once),
-        ("session", Reply::Session),
+        ("once", Reply::Once(None)),
+        ("session", Reply::Session(None)),
         ("reject", Reply::Reject(Some("not that file".into()))),
     ] {
         let asking = ask_in_background(&a, edit("a.rs"));
@@ -645,7 +645,7 @@ async fn a_phone_answers_always_only_to_claude_codes_own_prompts() {
             assert_eq!(p["always"], true, "{p}");
             assert_eq!(p["save"], json!([rule]));
             assert_eq!((r.status, r.body.clone()), (200, json!({"ok": true})));
-            assert_eq!(asking.join().unwrap(), Reply::Always);
+            assert_eq!(asking.join().unwrap(), Reply::Always(None));
             let done = until(&mut e, "prompt_resolved").await;
             assert_eq!(done["reply"], "always");
             assert_eq!(done["by"]["kind"], "device");
@@ -661,8 +661,8 @@ async fn a_phone_answers_always_only_to_claude_codes_own_prompts() {
             }
             assert_eq!(code(&r), (400, Some("bad_request")), "{p}");
             // Still open: the terminal answers it.
-            shown.send(Reply::Once).unwrap();
-            assert_eq!(asking.join().unwrap(), Reply::Once);
+            shown.send(Reply::Once(None)).unwrap();
+            assert_eq!(asking.join().unwrap(), Reply::Once(None));
             let done = until(&mut e, "prompt_resolved").await;
             assert_eq!(done["by"]["kind"], "terminal");
         }
@@ -701,8 +701,8 @@ async fn the_terminal_answers_first() {
     let shown = terminal.recv().await.unwrap();
     let p = until(&mut e, "permission").await;
     assert_eq!(p["origin"]["kind"], "terminal");
-    shown.send(Reply::Once).unwrap();
-    assert_eq!(asking.join().unwrap(), Reply::Once);
+    shown.send(Reply::Once(None)).unwrap();
+    assert_eq!(asking.join().unwrap(), Reply::Once(None));
     let done = until(&mut e, "prompt_resolved").await;
     assert_eq!(done["by"]["kind"], "terminal");
     let r = post(
@@ -811,7 +811,7 @@ async fn an_edit_request_carries_its_diff() {
         "{p}"
     );
     assert!(p.get("diff_truncated").is_none());
-    shown.send(Reply::Once).unwrap();
+    shown.send(Reply::Once(None)).unwrap();
     asking.join().unwrap();
     // A huge write is cut.
     tap.push(json!({"type": "tool_end", "id": "c1", "name": "edit", "output": "", "error": false}));
@@ -824,7 +824,7 @@ async fn an_edit_request_carries_its_diff() {
     assert_eq!(p["diff_truncated"], true);
     let d = p["diff"].as_str().unwrap();
     assert!(d.len() <= super::diff::MAX && d.ends_with('\n'));
-    shown.send(Reply::Once).unwrap();
+    shown.send(Reply::Once(None)).unwrap();
     asking.join().unwrap();
     // A non-edit request has none.
     let asking = ask_in_background(
@@ -840,7 +840,7 @@ async fn an_edit_request_carries_its_diff() {
     let shown = terminal.recv().await.unwrap();
     let p = until(&mut e, "permission").await;
     assert!(p.get("diff").is_none());
-    shown.send(Reply::Once).unwrap();
+    shown.send(Reply::Once(None)).unwrap();
     asking.join().unwrap();
     w.stop().await;
 }
@@ -924,13 +924,13 @@ async fn a_prompt_won_by_the_callers_race_closes_everywhere() {
         std::thread::spawn(move || a.ask_racing(&edit("b.rs"), None, &outer))
     };
     let shown = terminal.recv().await.unwrap();
-    shown.send(Reply::Session).unwrap();
-    assert_eq!(asking.join().unwrap(), Some(Reply::Session));
+    shown.send(Reply::Session(None)).unwrap();
+    assert_eq!(asking.join().unwrap(), Some(Reply::Session(None)));
     // One answer settles both races (#238): the caller's is won by the
     // terminal, so a withdrawal now takes that answer back instead.
     assert_eq!(
         outer.won(),
-        Some((Reply::Session, crate::race::Answerer::terminal()))
+        Some((Reply::Session(None), crate::race::Answerer::terminal()))
     );
     assert!(!outer.settle(Reply::Reject(None), crate::race::Answerer::timeout()));
     w.stop().await;
@@ -969,8 +969,11 @@ async fn a_phone_answer_and_a_withdrawal_have_one_winner() {
     )
     .await;
     assert_eq!(r.status, 200);
-    assert_eq!(outer.won(), Some((Reply::Once, Answerer::device("Phone"))));
-    assert_eq!(asking.join().unwrap(), Some(Reply::Once));
+    assert_eq!(
+        outer.won(),
+        Some((Reply::Once(None), Answerer::device("Phone")))
+    );
+    assert_eq!(asking.join().unwrap(), Some(Reply::Once(None)));
     let done = until(&mut e, "prompt_resolved").await;
     assert_eq!(done["by"]["kind"], "device");
     // Claude Code withdrew it before the answer went.
@@ -1242,7 +1245,7 @@ async fn racing_answers_have_one_winner() {
             post(&c, &path, json!({"reply": "once"})),
             post(&c2, &path, json!({"reply": "reject"})),
             async {
-                let _ = shown.send(Reply::Session);
+                let _ = shown.send(Reply::Session(None));
             }
         );
         let reply = asking.join().unwrap();
@@ -1256,7 +1259,7 @@ async fn racing_answers_have_one_winner() {
             "device" => assert_eq!(wins, 1, "{round}"),
             "terminal" => {
                 assert_eq!(wins, 0, "{round}");
-                assert_eq!(reply, Reply::Session);
+                assert_eq!(reply, Reply::Session(None));
             }
             k => panic!("{k}"),
         }
@@ -1358,7 +1361,7 @@ async fn a_late_answer_can_never_win() {
     let r = w.hub.answer_before(
         "ses_a",
         id,
-        super::tap::Answer::Permission(Reply::Once),
+        super::tap::Answer::Permission(Reply::Once(None)),
         &phone,
         Some(past),
     );
@@ -1423,7 +1426,7 @@ async fn answers_at_the_deadline_are_won_or_refused_never_both() {
             hub.answer_before(
                 "ses_a",
                 &id,
-                super::tap::Answer::Permission(Reply::Once),
+                super::tap::Answer::Permission(Reply::Once(None)),
                 &Device {
                     id: "d".into(),
                     name: "Phone".into(),
@@ -1443,7 +1446,7 @@ async fn answers_at_the_deadline_are_won_or_refused_never_both() {
             .unwrap()["by"]["kind"]
             .clone();
         match ok {
-            Ok(()) => assert_eq!((by, reply), (json!("device"), Reply::Once), "{round}"),
+            Ok(()) => assert_eq!((by, reply), (json!("device"), Reply::Once(None)), "{round}"),
             Err(e) => {
                 assert!(matches!(e.status, 503 | 404), "{round}: {e:?}");
                 assert_eq!(by, "terminal", "{round}");

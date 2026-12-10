@@ -158,6 +158,7 @@ impl Env {
             // Tests answer a prompt as soon as it's drawn; the 300 ms key
             // guard has tests of its own.
             ("TELCHAR_PROMPT_GUARD_MS".into(), "0".into()),
+            ("TELCHAR_ASK_HOLD_MS".into(), "0".into()),
             ("TELCHAR_CONFIG_DIR".into(), p(&self.config_dir)),
             ("TELCHAR_DB".into(), p(&self.db)),
             // No test reaches models.dev; the bundled catalog serves.

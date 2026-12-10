@@ -1759,7 +1759,7 @@ fn authorize_unknown(
             })
     });
     match reply {
-        Reply::Once | Reply::Always | Reply::Session => Ok(()),
+        Reply::Once(_) | Reply::Always(_) | Reply::Session(_) => Ok(()),
         Reply::Reject(feedback) => Err(Denied::Declined { feedback }.to_string()),
     }
 }
@@ -4433,7 +4433,7 @@ mod tests {
         let marker = env.root().join("marker");
         let command = r#"export SCAN_TEST=$(printf hello); printf %s "$SCAN_TEST" > marker"#;
         let mut prompts = Vec::new();
-        for reply in [Reply::Reject(None), Reply::Once, Reply::Always] {
+        for reply in [Reply::Reject(None), Reply::Once(None), Reply::Always(None)] {
             let _ = std::fs::remove_file(&marker);
             asker.reply(reply.clone());
             let out = sh(&ctx, command).await;
@@ -4514,7 +4514,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn oc_shell_external_directory_rejection_stops_execution() {
         let (_o, out) = outside();
-        for reply in [Reply::Reject(None), Reply::Once] {
+        for reply in [Reply::Reject(None), Reply::Once(None)] {
             let (env, asker) = scripted(vec![allow("*")]);
             let marker = env.root().join("marker");
             let command = format!(
@@ -4528,7 +4528,7 @@ mod tests {
             assert_eq!(asked.len(), 1);
             assert_eq!(asked[0].action, "external_directory");
             assert_eq!(asked[0].resources, [format!("{}/*", out.display())]);
-            if reply == Reply::Once {
+            if reply == Reply::Once(None) {
                 assert_eq!(result.unwrap().content, out.display().to_string());
                 assert_eq!(std::fs::read_to_string(&marker).unwrap(), "reached");
             } else {
@@ -4660,7 +4660,7 @@ mod tests {
         );
         std::fs::remove_file(&marker).unwrap();
         let _ = sh(&ctx, command).await;
-        let always = reply == Reply::Always;
+        let always = reply == Reply::Always(None);
         assert_eq!(asker.take().len(), if always { 0 } else { 1 });
         if always {
             assert!(
@@ -4681,12 +4681,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn oc_shell_conditional_substitutions_respect_once() {
-        conditional_substitution(Reply::Once).await;
+        conditional_substitution(Reply::Once(None)).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn oc_shell_conditional_substitutions_respect_always() {
-        conditional_substitution(Reply::Always).await;
+        conditional_substitution(Reply::Always(None)).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4805,7 +4805,7 @@ mod tests {
         assert!(description.starts_with("Execute a shell command and return its output."));
         assert!(schema["properties"]["timeout"].get("maximum").is_none());
         let (env, asker) = scripted(vec![]);
-        asker.reply(Reply::Once);
+        asker.reply(Reply::Once(None));
         assert_eq!(
             sh(&env.ctx(), "printf hello").await.unwrap().content,
             "hello"
@@ -5137,7 +5137,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn oc_shell_permissions_compound_commands_separately() {
         let (env, asker) = scripted(vec![]);
-        asker.reply(Reply::Once);
+        asker.reply(Reply::Once(None));
         sh(&env.ctx(), "printf one && printf two").await.unwrap();
         let asked = asker.take();
         assert_eq!(asked.len(), 1);
@@ -5178,7 +5178,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        asker.reply(Reply::Once);
+        asker.reply(Reply::Once(None));
         let asker = Arc::new(asker);
         let env = Env {
             dir,
@@ -5202,8 +5202,8 @@ mod tests {
     async fn oc_shell_approves_an_explicit_external_workdir_first() {
         let (_o, out) = outside();
         let (env, asker) = scripted(vec![]);
-        asker.reply(Reply::Once);
-        asker.reply(Reply::Once);
+        asker.reply(Reply::Once(None));
+        asker.reply(Reply::Once(None));
         run(
             &env.ctx(),
             &json!({"command": "pwd", "workdir": out.display().to_string()}),
@@ -5225,8 +5225,8 @@ mod tests {
             json!({"command": command, "workdir": out.display().to_string()}),
         ] {
             let (env, asker) = scripted(vec![]);
-            asker.reply(Reply::Once);
-            asker.reply(Reply::Once);
+            asker.reply(Reply::Once(None));
+            asker.reply(Reply::Once(None));
             run(&env.ctx(), &input).await.unwrap();
             let asked = asker.take();
             let actions: Vec<_> = asked.iter().map(|r| r.action.as_str()).collect();
@@ -5238,8 +5238,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn oc_shell_approves_an_expanded_external_home() {
         let (env, asker) = scripted(vec![]);
-        asker.reply(Reply::Once);
-        asker.reply(Reply::Once);
+        asker.reply(Reply::Once(None));
+        asker.reply(Reply::Once(None));
         sh(&env.ctx(), "cd ~ && pwd").await.unwrap();
         let asked = asker.take();
         let actions: Vec<_> = asked.iter().map(|r| r.action.as_str()).collect();
@@ -6195,7 +6195,7 @@ mod secreview {
             "true | xargs '*'",
             "'r*' nothing-here",
         ] {
-            let env = env_with(rules.clone(), Reply::Always);
+            let env = env_with(rules.clone(), Reply::Always(None));
             let _ = run(&env.ctx(), &json!({"command": command})).await;
             assert!(
                 !env.gate.allows("shell", &["rm -rf ~".into()]),
@@ -6236,7 +6236,7 @@ mod secreview {
     async fn plan_agent_deny_survives_a_carried_over_approval() {
         let cfg = crate::config::Config::default();
         let plan = crate::agent::resolve(&cfg, "plan").unwrap();
-        let env = env_with(plan.permissions.clone(), Reply::Once);
+        let env = env_with(plan.permissions.clone(), Reply::Once(None));
         env.gate
             .approvals()
             .lock()

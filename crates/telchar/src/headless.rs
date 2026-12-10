@@ -206,7 +206,7 @@ impl Opener {
                 mcp: Some(self.mcp.clone()),
             },
             if self.auto {
-                Arc::new(Fixed(Reply::Once))
+                Arc::new(Fixed(Reply::Once(None)))
             } else {
                 asks.clone()
             },

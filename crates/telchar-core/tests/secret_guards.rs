@@ -252,7 +252,7 @@ fn saved_approvals_do_not_lift_the_guards() {
     .unwrap();
     for id in ["build", "plan"] {
         let a = agent::resolve(&config(json!({})), id).unwrap();
-        let asker = Arc::new(Counting(AtomicUsize::new(0), Reply::Once));
+        let asker = Arc::new(Counting(AtomicUsize::new(0), Reply::Once(None)));
         let mut g = Gate::new(a.permissions.clone(), asker.clone());
         g.set_durable(book.clone(), "p".into());
         assert!(!g.allows("read", std::slice::from_ref(&key)), "{id}");
@@ -272,7 +272,7 @@ fn always_on_a_guarded_read_saves_nothing() {
     let key = format!("{h}/.aws/credentials");
     let mut rules = telchar_core::permission::base_rules();
     rules.push(Rule::new("read", "*", Effect::Ask));
-    let asker = Arc::new(Counting(AtomicUsize::new(0), Reply::Always));
+    let asker = Arc::new(Counting(AtomicUsize::new(0), Reply::Always(None)));
     let g = Gate::new(rules, asker.clone());
     g.assert(&read_req(&key)).unwrap();
     assert!(g.saved().is_empty(), "{:?}", g.saved());

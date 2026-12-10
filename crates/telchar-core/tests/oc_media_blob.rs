@@ -496,7 +496,7 @@ async fn oc_blob_stores_media_refs_at_admission_when_config_enables_media_blob()
                 questioner: None,
                 mcp: None,
             },
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
             Some(Store::open(&dir.path().join("s.db")).unwrap()),
         )
         .unwrap();

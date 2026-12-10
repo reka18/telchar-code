@@ -15,7 +15,7 @@ struct Recorder(Mutex<Vec<Request>>);
 impl Asker for Recorder {
     fn ask(&self, req: &Request) -> Reply {
         self.0.lock().unwrap().push(req.clone());
-        Reply::Once
+        Reply::Once(None)
     }
 }
 

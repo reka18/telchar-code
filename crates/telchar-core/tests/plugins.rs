@@ -79,7 +79,7 @@ impl Plugin for Test {
         req.system.push_str("\nPLUGIN NOTE");
     }
     fn permission(&self, req: &Request) -> Option<Reply> {
-        (req.action == "shell").then_some(Reply::Once)
+        (req.action == "shell").then_some(Reply::Once(None))
     }
     fn event(&self, e: &Event) {
         let s = match e {

@@ -208,7 +208,7 @@ fn session(v: Value) -> anyhow::Result<Session> {
             mcp: None,
             id: None,
         },
-        Arc::new(Fixed(Reply::Always)),
+        Arc::new(Fixed(Reply::Always(None))),
         None,
     )
 }

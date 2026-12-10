@@ -634,7 +634,7 @@ async fn the_automation_tool_asks_and_keeps_agents_in_bounds() {
     assert!(asker.0.lock().unwrap().is_empty());
     assert_eq!(count(), 1);
     let deny = json!({"permissions": [{"action": "automation", "resource": "*", "effect": "deny"}, {"action": "*", "resource": "*", "effect": "allow"}]});
-    let (mut s, _) = session(deny, "build", Reply::Once);
+    let (mut s, _) = session(deny, "build", Reply::Once(None));
     let mut out = Collect(String::new());
     s.prompt(&create(None), &mut out).await.unwrap();
     assert!(out.0.contains("a rule blocks automation"), "{}", out.0);
@@ -643,7 +643,7 @@ async fn the_automation_tool_asks_and_keeps_agents_in_bounds() {
     // whatever the rules allow.
     let policy = json!({"policies": [{"action": "tool.use", "resource": "automation:create", "effect": "deny", "message": "no automations here"}],
         "permissions": [{"action": "automation", "resource": "*", "effect": "allow"}]});
-    let (mut s, asker) = session(policy, "build", Reply::Once);
+    let (mut s, asker) = session(policy, "build", Reply::Once(None));
     let mut out = Collect(String::new());
     s.prompt(&create(None), &mut out).await.unwrap();
     assert!(out.0.contains("no automations here"), "{}", out.0);
@@ -651,7 +651,7 @@ async fn the_automation_tool_asks_and_keeps_agents_in_bounds() {
     assert_eq!(count(), 1);
     let policy =
         json!({"policies": [{"action": "tool.use", "resource": "automation:*", "effect": "deny"}]});
-    let (mut s, asker) = session(policy, "build", Reply::Once);
+    let (mut s, asker) = session(policy, "build", Reply::Once(None));
     let mut out = Collect(String::new());
     s.prompt(&create(None), &mut out).await.unwrap();
     assert!(
@@ -663,7 +663,7 @@ async fn the_automation_tool_asks_and_keeps_agents_in_bounds() {
     assert_eq!(count(), 1);
 
     // The plan agent cannot schedule work for build; read-only targets are fine.
-    let (mut s, _) = session(rule, "plan", Reply::Once);
+    let (mut s, _) = session(rule, "plan", Reply::Once(None));
     let mut out = Collect(String::new());
     s.prompt(&create(Some("build")), &mut out).await.unwrap();
     assert!(
@@ -708,7 +708,7 @@ async fn a_busy_session_defers_runs_and_a_live_session_catches_up() {
             questioner: None,
             mcp: None,
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(Store::open(&dbp).unwrap()),
     )
     .unwrap();
@@ -877,7 +877,7 @@ async fn managing_automations_asks_and_unattended_runs_cannot() {
     assert_eq!(titles[1].1, ["remove"]);
 
     // Approved, each goes ahead; a paused automation's resume asks too.
-    let (mut s, asker) = session(Reply::Once);
+    let (mut s, asker) = session(Reply::Once(None));
     let mut out = Collect(String::new());
     s.prompt(&call("pause"), &mut out).await.unwrap();
     assert_eq!(status(), "paused", "{}", out.0);
@@ -1022,7 +1022,7 @@ async fn code_runs_keep_the_creating_sessions_rules() {
             mcp: None,
         },
         Arc::new(telchar_core::permission::Fixed(
-            telchar_core::permission::Reply::Once,
+            telchar_core::permission::Reply::Once(None),
         )),
         Some(Store::open(&dbp).unwrap()),
     )
@@ -1107,7 +1107,11 @@ async fn an_event_watch_request_shows_the_server_event_args_and_prompt() {
     let base = model().await;
     let loaded = (event_loader(base, py))(dir.path()).unwrap();
     let mcp = telchar_core::mcp::Mcp::connect(&loaded.config.mcp, dir.path()).await;
-    let asker = Arc::new(Record(Default::default(), Reply::Once, Default::default()));
+    let asker = Arc::new(Record(
+        Default::default(),
+        Reply::Once(None),
+        Default::default(),
+    ));
     let mut s = Session::new(
         &loaded,
         dir.path().to_path_buf(),
@@ -1163,7 +1167,11 @@ async fn runs_start_a_child_of_the_creating_session_unless_told_to_continue_it()
     let allow =
         json!({"permissions": [{"action": "automation", "resource": "*", "effect": "allow"}]});
     let loaded = (open_loader(base.clone(), allow))(dir.path()).unwrap();
-    let asker = Arc::new(Record(Default::default(), Reply::Once, Default::default()));
+    let asker = Arc::new(Record(
+        Default::default(),
+        Reply::Once(None),
+        Default::default(),
+    ));
     // A plan session on a model other than the configured default.
     let mut s = Session::new(
         &loaded,
@@ -1379,7 +1387,7 @@ async fn stored_targets_keep_their_meaning_and_children_run_unattended() {
             mcp: None,
         },
         Arc::new(telchar_core::permission::Fixed(
-            telchar_core::permission::Reply::Once,
+            telchar_core::permission::Reply::Once(None),
         )),
         Some(Store::open(&dbp).unwrap()),
     )

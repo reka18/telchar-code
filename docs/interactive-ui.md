@@ -130,13 +130,14 @@ whatever is under the pointer:
 - the transcript;
 - the prompt, when its text is taller than its box (otherwise the
   transcript above it);
-- a permission request's text, the help, a background command's output,
+- the help, a background command's output,
   a picker's list (the wheel moves its selection, as ↑/↓ do; it never
   picks), and the diff viewer.
 
-The wheel never answers anything: over a permission or question dialog it
-only scrolls, and with the pointer outside the dialog it scrolls the
-transcript behind it. The tab strip, the header, the status line and the
+The wheel never answers anything: over a question dialog it only
+scrolls, and with the pointer outside the dialog it scrolls the
+transcript behind it. A permission request is part of the transcript
+([asks](#asks)), so the wheel scrolls it with the transcript. The tab strip, the header, the status line and the
 completion list ignore it.
 
 **Selecting text** ([D95](../DECISIONLOG.md#d95)). With the mouse on,
@@ -162,7 +163,8 @@ installed twice", errors), the tab strip, the header and the status line:
 It copies through the terminal (OSC 52), and on a Mac also with
 `pbcopy` (Terminal.app doesn't take OSC 52; over SSH only OSC 52 is
 used, so it lands on your own machine's clipboard). Text in dialogs and
-the prompt isn't selected this way.
+the prompt isn't selected this way; a permission request's text is in
+the transcript and is.
 
 **Selecting with the terminal instead.** While Telchar has the mouse, the
 terminal passes plain drags to it. Hold a key to select natively, across
@@ -315,8 +317,11 @@ The commands Telchar runs, by where they apply:
   `session.tool.exit`, `session.toggle.tool_output`, and the scrolling
   commands (`session.page.up/down` and the rest).
 - **Questions:** `dialog.prompt.submit`.
-- **Permission dialog:** `permission.allow.once` (**y**),
-  `permission.allow.always` (**a**), `permission.reject` (**n**), Telchar's.
+- **Permission asks:** `permission.amend` (**Tab**) opens and closes the
+  comment. `permission.allow.once`, `permission.allow.always` and
+  `permission.reject` are unbound by default
+  ([D112](decisions/d112.md)); bind them (to **y**, **a**, **n**,
+  say) to answer with one key as before.
 
 - **Diff viewer:** `diff.open` (unbound by default), `diff.close`,
   `diff.down/up`, `diff.page.down/up`, `diff.half_page.down/up`,
@@ -1084,14 +1089,74 @@ On exit the UI prints the session and the command that continues it:
   Continue  telchar -s ses_19a4b2c3d4e123abc
 ```
 
-## Permission and question dialogs
+## Asks
 
-Permission requests and the agent's questions open as dialogs:
+A permission request is drawn in the transcript, under the last thing the
+agent did, with its options pinned above the input box
+([D112](decisions/d112.md)):
 
-- **Permission:** **y** allows once, **a** always allows (saved for the project),
-  and **n**, **Esc** or **Enter** reject. Type first, and Enter rejects with
-  your text as feedback to the model. Edits and writes show a diff preview.
-  See [answering a request](permissions.md#answering-a-request).
+```
+ Shell command
+   $ cargo test -p parser
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for: shell: cargo test * (this project)
+   3. No
+
+ Tab to amend · Esc to cancel
+```
+
+- **Enter** answers the highlighted option, and starts on **Yes**. **↑**/**↓**
+  move (they stop at the ends), a number answers that option at once (one
+  past the last moves the highlight to **No** without answering), and
+  **Esc** is **No**. Letters do nothing:
+  `permission.allow.once`, `.always` and `.reject` are unbound unless you
+  bind them. After upgrading from a Telchar where they answered, the
+  first ask that takes keys says so under it, once, unless you have
+  bound them again.
+- **Tab** on **Yes** or **No** opens a comment under it (`> `): type, and
+  **Enter** sends the answer with it, so the model gets "No, and here's
+  why" or "Yes, and do this too". **Tab** again closes it and keeps the
+  answer unsent. A comment holds at most 4 KiB (a longer paste is cut)
+  and shows its last three rows. Option 2 takes no comment, and neither
+  does an ask whose answer can't carry one: a tailbus ask takes none, and
+  a Claude Code background agent's prompt between turns takes one only
+  on No. The footer then doesn't offer **Tab**.
+- **Option 2** says exactly what it remembers and where: a rule for this
+  project, or, in a turn another session started, `Yes, for this
+  session: …`, never saved. A request with nothing to remember offers
+  only Yes and No. A Claude Code prompt shows Claude Code's own
+  suggestions under option 2; when it suggests nothing, only Yes and No
+  (see [Claude Code's own tools](permissions.md#claude-codes-own-tools)).
+  When the window is too short to show every line option 2 saves, it
+  isn't offered and a row says why.
+- **Typing when it comes:** an ask that arrives while you type in the
+  input box waits until you pause for a second. Your keys keep going to
+  the box, and Enter sends your message, which queues as usual. Its
+  options then take keys, after the 300 ms guard. An ask that arrives
+  when you last typed more than a second before takes keys after the
+  300 ms guard alone, and keys pressed within the guard are dropped:
+  they answer nothing and don't reach the input box either. An ask
+  shown under a menu or beside the focused diff viewer is never held:
+  the keys go to what is in front.
+- **What was asked stays:** the request's text wraps whole, a long command
+  scrolls with the transcript (scrolled up, a row over the options reads
+  `↓ the ask's command is below`, with the key that goes back down), and
+  edits show their diff. An option's label takes at most two rows: a
+  longer one keeps its start and end and loses its middle to "…". No and
+  at least one row of the request always stay in view. Answering leaves one line in
+  the transcript: `✓ Allowed once · $ cargo test -p parser`,
+  `✓ Allowed, and saved shell: cargo test * for this project`,
+  `✗ Declined · $ rm -rf target · "use cargo clean"`, or, answered
+  elsewhere, `📱 Answered on phone: allowed once · …`.
+- **The mouse:** clicking an option answers with it; the transcript,
+  the request's text included, can be selected and copied as usual.
+
+See [answering a request](permissions.md#answering-a-request).
+
+The agent's questions open as dialogs:
+
 - **Question:** the `question` tool's questions (and an MCP server's
   requests for input) open as a form: a tab for each
   question and a **Submit** tab with a summary of the answers. **←**/**→**

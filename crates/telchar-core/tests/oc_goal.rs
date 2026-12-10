@@ -164,7 +164,7 @@ impl G {
             &self.loaded(),
             self.dir.path().to_path_buf(),
             o,
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
             Some(store),
         )
         .unwrap()

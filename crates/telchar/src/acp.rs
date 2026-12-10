@@ -1203,8 +1203,8 @@ impl AcpAsker {
                 v["outcome"]["outcome"].as_str(),
                 v["outcome"]["optionId"].as_str(),
             ) {
-                (Some("selected"), Some("once")) => Reply::Once,
-                (Some("selected"), Some("always")) => Reply::Always,
+                (Some("selected"), Some("once")) => Reply::Once(None),
+                (Some("selected"), Some("always")) => Reply::Always(None),
                 (Some("selected"), _) => Reply::Reject(None),
                 // Cancelled with no turn to cancel: the editor couldn't
                 // take it (D109).
@@ -4388,7 +4388,7 @@ mod tests {
         hub.answer(
             &sid,
             perm["id"].as_str().unwrap(),
-            Answer::Permission(Reply::Once),
+            Answer::Permission(Reply::Once(None)),
             &phone,
         )
         .unwrap();

@@ -276,7 +276,7 @@ async fn a_model_signs_only_the_plan_the_person_approved() {
     // 2. Ways around the prompt: the command runs without an approval and
     //    refuses, changing nothing.
     let yes = Arc::new(Person {
-        reply: Reply::Once,
+        reply: Reply::Once(None),
         asked: Mutex::default(),
     });
     let gate: &'static Gate = Box::leak(Box::new(Gate::new(rules.clone(), yes.clone())));

@@ -1115,7 +1115,7 @@ fn project() -> PathBuf {
 fn the_store_ask_comes_before_any_read() {
     let h = Home::new();
     h.write("-work-app", "s1", &typical());
-    let asker = Recorder::new(|| Reply::Once);
+    let asker = Recorder::new(|| Reply::Once(None));
     let g = gate(asker.clone(), vec![]);
     probe::take();
     let roots = grant(&ClaudeCode, &h.env(), &project(), &g).unwrap();
@@ -1155,7 +1155,7 @@ fn a_refused_ask_reads_nothing() {
         assert_eq!(asker.asked.lock().unwrap().len(), 1);
     }
     // A configured deny refuses without asking.
-    let asker = Recorder::new(|| Reply::Once);
+    let asker = Recorder::new(|| Reply::Once(None));
     let deny = Rule::new(
         "external_directory",
         &format!("{}/*", h.root.display()),
@@ -1170,7 +1170,7 @@ fn a_refused_ask_reads_nothing() {
 #[test]
 fn no_store_found_asks_nothing() {
     let tmp = tempfile::tempdir().unwrap();
-    let asker = Recorder::new(|| Reply::Once);
+    let asker = Recorder::new(|| Reply::Once(None));
     let g = gate(asker.clone(), vec![]);
     let env = Env::new(tmp.path(), Os::current());
     assert!(grant(&ClaudeCode, &env, &project(), &g).unwrap().is_empty());
@@ -1197,7 +1197,7 @@ fn a_read_deny_on_one_file_skips_it_unopened() {
     let convo = [user(1, None, "hi"), assistant(2, Some(1), text("yo"))];
     let denied = h.write("-p", "denied", &convo);
     h.write("-p", "allowed", &convo);
-    let asker = Recorder::new(|| Reply::Once);
+    let asker = Recorder::new(|| Reply::Once(None));
     let g = gate(
         asker,
         vec![Rule::new(
@@ -1229,7 +1229,7 @@ fn a_read_ask_on_one_file_lists_it_unopened_and_unasked() {
     ];
     let asked_file = h.write("-p", "guarded", &convo);
     h.write("-p", "plain", &convo);
-    let asker = Recorder::new(|| Reply::Once);
+    let asker = Recorder::new(|| Reply::Once(None));
     let g = gate(
         asker.clone(),
         vec![Rule::new(
@@ -1635,7 +1635,7 @@ fn a_session_under_a_read_ask_is_listed_unopened_and_reading_it_asks() {
     let older = write_at(&h, "-work-app", "older", CWD, 10);
     let newest = write_at(&h, "-work-app", "newest", CWD, 20);
     let other = write_at(&h, "-elsewhere", "other", "/elsewhere", 30);
-    let asker = Recorder::new(|| Reply::Once);
+    let asker = Recorder::new(|| Reply::Once(None));
     let ask = |p: &Path| Rule::new("read", &p.display().to_string(), Effect::Ask);
     let g = gate(asker.clone(), vec![ask(&newest), ask(&other)]);
     let roots = grant(&ClaudeCode, &h.env(), &project(), &g).unwrap();
@@ -1721,7 +1721,7 @@ fn a_denied_session_is_neither_listed_nor_named() {
     let h = Home::new();
     let denied = write_at(&h, "-work-app", "denied", CWD, 1);
     write_at(&h, "-work-app", "asked", CWD, 2);
-    let asker = Recorder::new(|| Reply::Once);
+    let asker = Recorder::new(|| Reply::Once(None));
     let g = gate(
         asker.clone(),
         vec![
@@ -1796,7 +1796,7 @@ fn property_listing_follows_the_read_rules() {
             }
             want.push((id, effect, here, secs));
         }
-        let asker = Recorder::new(|| Reply::Once);
+        let asker = Recorder::new(|| Reply::Once(None));
         let g = gate(asker.clone(), rules);
         probe::take();
         let listed = list_granted(
@@ -1847,7 +1847,7 @@ fn listed_titles_redact_configured_secrets() {
             json!({"type": "custom-title", "customTitle": format!("{token} newest")}),
         ],
     );
-    let asker = Recorder::new(|| Reply::Once);
+    let asker = Recorder::new(|| Reply::Once(None));
     let g = gate(asker, vec![]);
     let secrets = vec![token.to_string()];
     let listed = list_granted(

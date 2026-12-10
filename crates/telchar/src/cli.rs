@@ -977,8 +977,8 @@ pub(crate) const NO_TERMINAL_REFUSAL: &str = "No one can approve this request he
 /// An empty answer rejects: allowing always takes a deliberate `y` or `a`.
 fn permission_answer(line: &str) -> Option<Reply> {
     Some(match line.trim() {
-        "y" | "Y" | "yes" => Reply::Once,
-        "a" | "A" | "always" => Reply::Always,
+        "y" | "Y" | "yes" => Reply::Once(None),
+        "a" | "A" | "always" => Reply::Always(None),
         "" | "n" | "N" | "no" => Reply::Reject(None),
         "v" | "V" | "view" => return None,
         feedback => Reply::Reject(Some(feedback.to_string())),
@@ -1318,7 +1318,7 @@ mod revoked_tests {
     fn an_answer_taken_back_is_followed_by_the_withdrawn_notice() {
         let out = Arc::new(Mutex::new(Vec::new()));
         let race: Race<Reply> = Race::new(false);
-        assert!(race.settle(Reply::Once, Answerer::terminal()));
+        assert!(race.settle(Reply::Once(None), Answerer::terminal()));
         let o = out.clone();
         tell_if_revoked_on(&race, move || Some(Shared(o)));
         assert!(out.lock().unwrap().is_empty());
@@ -5664,8 +5664,8 @@ mod tests {
         assert_eq!(permission_answer(""), Some(Reply::Reject(None)));
         assert_eq!(permission_answer("  \r"), Some(Reply::Reject(None)));
         assert_eq!(permission_answer("n"), Some(Reply::Reject(None)));
-        assert_eq!(permission_answer("y"), Some(Reply::Once));
-        assert_eq!(permission_answer("a"), Some(Reply::Always));
+        assert_eq!(permission_answer("y"), Some(Reply::Once(None)));
+        assert_eq!(permission_answer("a"), Some(Reply::Always(None)));
         assert_eq!(permission_answer("v"), None);
         assert_eq!(
             permission_answer("use cargo"),

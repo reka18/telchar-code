@@ -801,17 +801,25 @@ pub const DEFINITIONS: &[Def] = &[
         "escape",
         "Leave the tool groups for the input",
     ),
+    // No default keys since asks went inline (D112), as Claude Code
+    // dropped `y` and `n`: Enter, the numbers and Esc answer. Bound again
+    // in `tui.keybinds`, a letter answers as before.
     d(
         "permission.allow.once",
-        "y",
+        "none",
         "Allow a permission request once",
     ),
     d(
         "permission.allow.always",
-        "a",
-        "Always allow a permission request",
+        "none",
+        "Always allow a permission request (\"don't ask again\")",
     ),
-    d("permission.reject", "n", "Reject a permission request"),
+    d("permission.reject", "none", "Reject a permission request"),
+    d(
+        "permission.amend",
+        "tab",
+        "Add a comment to a permission answer (on Yes or No)",
+    ),
     // No default key: Ctrl+X m stays the model picker.
     d("tui.mouse.toggle", "none", "Turn mouse reporting off or on"),
 ];
@@ -1777,6 +1785,7 @@ pub mod scope {
         "permission.allow.once",
         "permission.allow.always",
         "permission.reject",
+        "permission.amend",
     ];
     /// The subagent and shell panel.
     pub const PANEL: &[&str] = &[

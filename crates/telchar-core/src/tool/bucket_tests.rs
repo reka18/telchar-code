@@ -45,7 +45,7 @@ fn permissive(w: &World, own: &str) -> Env {
     let mut env = Env::recording(rules).0;
     env.gate = crate::permission::Gate::new(
         env.gate.configured().to_vec(),
-        Arc::new(Fixed(Reply::Always)),
+        Arc::new(Fixed(Reply::Always(None))),
     );
     as_session(&mut env.gate, w, own);
     env
@@ -279,7 +279,7 @@ fn the_gate_judges_each_name_a_request_gives() {
     // A gate of no session reads no session's bucket.
     let mut none = crate::permission::Gate::new(
         vec![Rule::new("*", "*", Effect::Allow)],
-        Arc::new(Fixed(Reply::Always)),
+        Arc::new(Fixed(Reply::Always(None))),
     );
     none.set_private(&crate::session_bucket::private_entries(&w.root, None));
     assert!(none

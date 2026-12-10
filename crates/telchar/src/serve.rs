@@ -2072,8 +2072,8 @@ async fn answer_permission(
     Json(b): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let reply = match b["reply"].as_str() {
-        Some("once") => Reply::Once,
-        Some("always") => Reply::Always,
+        Some("once") => Reply::Once(None),
+        Some("always") => Reply::Always(None),
         Some("reject") => Reply::Reject(b["message"].as_str().map(str::to_string)),
         _ => {
             return Err(ApiError(
@@ -2380,7 +2380,7 @@ mod tests {
         let race: Race<Reply> = Race::new(false);
         assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
         let (answer, answered) = oneshot::channel();
-        answer.send(Reply::Once).unwrap();
+        answer.send(Reply::Once(None)).unwrap();
         let (unused, _) = oneshot::channel();
         let shown = p.open(
             "perm_1".into(),
@@ -2399,7 +2399,7 @@ mod tests {
 
         let race: Race<Reply> = Race::new(false);
         let (answer, answered) = oneshot::channel();
-        answer.send(Reply::Session).unwrap();
+        answer.send(Reply::Session(None)).unwrap();
         let (unused, _) = oneshot::channel();
         let shown = p.open(
             "perm_2".into(),
@@ -2408,8 +2408,11 @@ mod tests {
             answered,
             Some(&race),
         );
-        assert!(matches!(shown, Shown::Answered(Reply::Session)));
-        assert_eq!(race.won(), Some((Reply::Session, Answerer::terminal())));
+        assert!(matches!(shown, Shown::Answered(Reply::Session(None))));
+        assert_eq!(
+            race.won(),
+            Some((Reply::Session(None), Answerer::terminal()))
+        );
         assert_eq!(rx.try_recv().unwrap()["type"], "permission");
         assert!(rx.try_recv().is_err(), "answered: nothing more yet");
         assert!(race.revoke(Answerer::withdrawn("Claude Code")));

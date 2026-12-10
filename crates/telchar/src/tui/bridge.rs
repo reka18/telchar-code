@@ -112,6 +112,9 @@ pub enum Ev {
     Compacted(u64, u64),
     StepEnd(Usage),
     Permission(Request, oneshot::Sender<Reply>),
+    /// A permission prompt whose answer carries no text (a tailbus ask):
+    /// no comment is offered (D112).
+    Uncommented(Request, oneshot::Sender<Reply>),
     /// A permission prompt that says who is asking: another session that
     /// started the turn, or a headless agent serving this session's
     /// request (D101).
@@ -182,9 +185,11 @@ pub enum Ev {
     /// access).
     Remote(Box<super::remote_host::Request>),
     /// The open prompt was answered elsewhere first (`by`: the device's
-    /// name; empty when nobody answered in time).
+    /// name; empty when nobody answered in time), and for a permission
+    /// ask how (`allowed once`), for its record (D112).
     PromptClosed {
         by: String,
+        answer: Option<&'static str>,
     },
     /// The asker of prompt `id` (its [`Ev::Tagged`] id), open or held
     /// here, withdrew it (`by`: who, Claude Code cancelling its request,
@@ -430,8 +435,8 @@ impl ChanPrompter {
 
     /// The prompt was answered elsewhere: its receiver is gone (dropped
     /// by now), so the UI closes it.
-    fn closed(&self, by: String) {
-        let _ = self.tx.send(Ev::PromptClosed { by });
+    fn closed(&self, by: String, answer: Option<&'static str>) {
+        let _ = self.tx.send(Ev::PromptClosed { by, answer });
     }
 
     /// Settle `race` with this UI's answer `value`. One that whoever
@@ -551,7 +556,8 @@ impl Asker for ChanPrompter {
             Waited::Answer(r) => self.claim(race, r),
             Waited::Stopped => Some(Reply::Reject(None)),
             Waited::Elsewhere(by) => {
-                self.closed(by);
+                let how = race.won().map(|(r, _)| super::ask::answered(&r));
+                self.closed(by, how);
                 None
             }
             Waited::Withdrawn(by) => {
@@ -586,7 +592,7 @@ impl Questioner for ChanPrompter {
             Waited::Answer(a) => self.claim(race, a),
             Waited::Stopped => Some(None),
             Waited::Elsewhere(by) => {
-                self.closed(by);
+                self.closed(by, None);
                 None
             }
             Waited::Withdrawn(by) => {
@@ -662,8 +668,8 @@ mod tests {
         let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
             panic!("no permission prompt");
         };
-        reply.send(Reply::Once).unwrap();
-        assert!(matches!(asking.join().unwrap(), Reply::Once));
+        reply.send(Reply::Once(None)).unwrap();
+        assert!(matches!(asking.join().unwrap(), Reply::Once(None)));
     }
 
     // Who is asking travels with the prompt (D101): another session that
@@ -681,8 +687,8 @@ mod tests {
             panic!("no prompt saying who asks");
         };
         assert_eq!(by, "api (headless agent)");
-        reply.send(Reply::Session).unwrap();
-        assert!(matches!(asking.join().unwrap(), Reply::Session));
+        reply.send(Reply::Session(None)).unwrap();
+        assert!(matches!(asking.join().unwrap(), Reply::Session(None)));
         let race: Race<Reply> = Race::new(false);
         let asking = {
             let (p, race) = (p.clone(), race.clone());
@@ -692,8 +698,8 @@ mod tests {
             panic!("no prompt saying who asks");
         };
         assert_eq!(by, "worker");
-        reply.send(Reply::Once).unwrap();
-        assert_eq!(asking.join().unwrap(), Some(Reply::Once));
+        reply.send(Reply::Once(None)).unwrap();
+        assert_eq!(asking.join().unwrap(), Some(Reply::Once(None)));
         let asking = {
             let p = p.clone();
             std::thread::spawn(move || Asker::ask(&*p, &req()))
@@ -701,7 +707,7 @@ mod tests {
         let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
             panic!("a prompt of its own names nobody");
         };
-        reply.send(Reply::Once).unwrap();
+        reply.send(Reply::Once(None)).unwrap();
         asking.join().unwrap();
     }
 
@@ -720,9 +726,9 @@ mod tests {
         let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
             panic!("no permission prompt");
         };
-        assert!(race.settle(Reply::Session, Answerer::device("Phone")));
+        assert!(race.settle(Reply::Session(None), Answerer::device("Phone")));
         assert_eq!(asking.join().unwrap(), None);
-        let Some(Ev::PromptClosed { by }) = recv(&mut rx) else {
+        let Some(Ev::PromptClosed { by, .. }) = recv(&mut rx) else {
             panic!("not closed");
         };
         assert_eq!(by, "Phone");
@@ -736,8 +742,8 @@ mod tests {
         let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
             panic!("no permission prompt");
         };
-        reply.send(Reply::Once).unwrap();
-        assert_eq!(asking.join().unwrap(), Some(Reply::Once));
+        reply.send(Reply::Once(None)).unwrap();
+        assert_eq!(asking.join().unwrap(), Some(Reply::Once(None)));
     }
 
     // #203: a prompt Claude Code withdrew stops asking, and the UI is told
@@ -763,7 +769,7 @@ mod tests {
         assert_eq!(by, "Claude Code");
         assert!(reply.is_closed());
         // A late answer goes nowhere.
-        assert!(reply.send(Reply::Once).is_err());
+        assert!(reply.send(Reply::Once(None)).is_err());
 
         let race: Race<Answers> = Race::new(false);
         let asking = {
@@ -789,7 +795,7 @@ mod tests {
         let p = ChanPrompter::new(tx);
         let race: Race<Reply> = Race::new(false);
         assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
-        assert_eq!(p.claim(&race, Reply::Once), None);
+        assert_eq!(p.claim(&race, Reply::Once(None)), None);
         let Ok(Ev::AnswerWithdrawn { by }) = rx.try_recv() else {
             panic!("not told");
         };
@@ -804,8 +810,14 @@ mod tests {
         assert_eq!(by, "Phone");
 
         let race: Race<Reply> = Race::new(false);
-        assert_eq!(p.claim(&race, Reply::Session), Some(Reply::Session));
-        assert_eq!(race.won(), Some((Reply::Session, Answerer::terminal())));
+        assert_eq!(
+            p.claim(&race, Reply::Session(None)),
+            Some(Reply::Session(None))
+        );
+        assert_eq!(
+            race.won(),
+            Some((Reply::Session(None), Answerer::terminal()))
+        );
         assert!(rx.try_recv().is_err());
     }
 
@@ -826,8 +838,8 @@ mod tests {
         let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
             panic!("no permission prompt");
         };
-        reply.send(Reply::Once).unwrap();
-        assert_eq!(asking.join().unwrap(), Some(Reply::Once));
+        reply.send(Reply::Once(None)).unwrap();
+        assert_eq!(asking.join().unwrap(), Some(Reply::Once(None)));
         assert!(rx.try_recv().is_err(), "answered, nothing to say yet");
         assert!(race.revoke(Answerer::withdrawn("Claude Code")));
         let Ok(Ev::AnswerWithdrawn { by }) = rx.try_recv() else {
@@ -893,7 +905,7 @@ mod tests {
 
         // Won on a phone, then the prompt closed: the phone's answer.
         let race: Race<Reply> = Race::new(true);
-        assert!(race.settle(Reply::Once, Answerer::device("Phone")));
+        assert!(race.settle(Reply::Once(None), Answerer::device("Phone")));
         let (reply, waiting) = oneshot::channel::<Reply>();
         drop(reply);
         assert!(matches!(

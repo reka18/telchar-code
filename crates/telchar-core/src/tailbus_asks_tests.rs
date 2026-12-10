@@ -61,22 +61,25 @@ fn answers_stay_within_what_the_ask_offers() {
     let all: Vec<String> = ["once", "session", "reject"].map(String::from).to_vec();
     let no_session: Vec<String> = ["once", "reject"].map(String::from).to_vec();
     let only_reject: Vec<String> = vec!["reject".into()];
-    assert_eq!(permission_answer("a", &Reply::Once, &all)["reply"], "once");
     assert_eq!(
-        permission_answer("a", &Reply::Session, &all)["reply"],
+        permission_answer("a", &Reply::Once(None), &all)["reply"],
+        "once"
+    );
+    assert_eq!(
+        permission_answer("a", &Reply::Session(None), &all)["reply"],
         "session"
     );
     assert_eq!(
-        permission_answer("a", &Reply::Always, &all)["reply"],
+        permission_answer("a", &Reply::Always(None), &all)["reply"],
         "session",
         "always is for the session"
     );
     assert_eq!(
-        permission_answer("a", &Reply::Always, &no_session)["reply"],
+        permission_answer("a", &Reply::Always(None), &no_session)["reply"],
         "once"
     );
     assert_eq!(
-        permission_answer("a", &Reply::Once, &only_reject)["reply"],
+        permission_answer("a", &Reply::Once(None), &only_reject)["reply"],
         "reject"
     );
     assert_eq!(

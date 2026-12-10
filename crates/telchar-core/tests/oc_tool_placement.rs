@@ -200,7 +200,14 @@ async fn session(model_id: &str, extra: Value) -> Run {
         questioner: None,
         mcp: None,
     };
-    let s = Session::new(&loaded, root, opts, Arc::new(Fixed(Reply::Once)), None).unwrap();
+    let s = Session::new(
+        &loaded,
+        root,
+        opts,
+        Arc::new(Fixed(Reply::Once(None))),
+        None,
+    )
+    .unwrap();
     Run { s, log, _dir: dir }
 }
 

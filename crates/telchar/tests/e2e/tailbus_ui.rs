@@ -56,9 +56,9 @@ async fn an_ask_from_an_agent_serving_our_request_is_a_permission_prompt() {
     )
     .unwrap();
     let Some(mut ui) = start(&e, &b) else { return };
-    ui.wait_for("Permission required").await;
+    ui.wait_for("Do you want to proceed?").await;
     ui.wait_for("make deploy").await;
-    ui.send(b"y").await;
+    ui.send(b"\r").await;
     let answered = until(&b, "ask_answer").await;
     assert_eq!(answered[0], json!({"reply_to": "01ASK", "reply": "once"}));
     ui.quit().await;
@@ -122,7 +122,7 @@ async fn a_request_cancelled_by_its_sender_stops_its_turn_unanswered() {
     .unwrap();
     let Some(mut ui) = start(&e, &b) else { return };
     // The request's turn waits on the permission prompt when the cancel comes.
-    ui.wait_for("Permission required").await;
+    ui.wait_for("Do you want to proceed?").await;
     // Only now is the cancel there to hand out: the fake hands it out on the
     // first wait two seconds after the request, and on a loaded machine the
     // turn could take longer than that to ask (#200). Written whole, then

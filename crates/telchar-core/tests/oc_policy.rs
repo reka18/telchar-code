@@ -13,7 +13,7 @@ struct Counting(Arc<AtomicUsize>);
 impl Asker for Counting {
     fn ask(&self, _: &Request) -> Reply {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Reply::Once
+        Reply::Once(None)
     }
 }
 
@@ -163,7 +163,7 @@ fn oc_policy_denies_every_permission_with_a_bare_wildcard() {
 fn a_saved_approval_never_lifts_a_policy_deny() {
     let mut rules = vec![Rule::new("*", "*", Effect::Ask)];
     rules.extend(tool("deny", "shell:rm *").rule());
-    let g = Gate::new(rules, Arc::new(Fixed(Reply::Always)));
+    let g = Gate::new(rules, Arc::new(Fixed(Reply::Always(None))));
     let req = |cmd: &str| Request {
         action: "shell".into(),
         resources: vec![cmd.into()],
@@ -196,7 +196,7 @@ fn config_policies_reach_every_agent_and_the_earlier_file_has_the_final_say() {
     assert_eq!(c.policies[0].effect, PolicyEffect::Allow);
     for id in ["build", "plan", "explore"] {
         let a = telchar_core::agent::resolve(&c, id).unwrap();
-        let g = Gate::new(a.permissions, Arc::new(Fixed(Reply::Once)));
+        let g = Gate::new(a.permissions, Arc::new(Fixed(Reply::Once(None))));
         let e = g
             .assert(&Request {
                 action: "shell".into(),

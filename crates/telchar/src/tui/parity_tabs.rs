@@ -826,7 +826,7 @@ fn oc_distinguishes_family_questions_and_permissions_without_clearing_them_on_se
     a.on_event(ev);
     assert_eq!(attention(&a), Some(Attention::Permission));
     a.on_key(ratatui::crossterm::event::KeyEvent::from(
-        ratatui::crossterm::event::KeyCode::Char('y'),
+        ratatui::crossterm::event::KeyCode::Enter,
     ));
     assert!(reply.try_recv().is_ok());
     assert_eq!(attention(&a), None);

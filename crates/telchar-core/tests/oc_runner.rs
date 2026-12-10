@@ -248,7 +248,7 @@ impl Default for Setup {
             extra: json!({}),
             protocol: "openai-chat",
             models: json!({}),
-            reply: Reply::Once,
+            reply: Reply::Once(None),
             store: false,
             agent: None,
             questioner: None,
@@ -610,6 +610,13 @@ async fn oc_session_fails_before_the_model_request_when_the_agent_is_unavailable
         questioner: None,
         mcp: None,
     };
-    assert!(Session::new(&loaded, root, opts, Arc::new(Fixed(Reply::Once)), None).is_err());
+    assert!(Session::new(
+        &loaded,
+        root,
+        opts,
+        Arc::new(Fixed(Reply::Once(None))),
+        None
+    )
+    .is_err());
     assert!(script.lock().unwrap().log.is_empty());
 }

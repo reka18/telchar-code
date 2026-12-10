@@ -327,7 +327,7 @@ impl T {
             &loaded,
             root,
             opts,
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
             Some(self.store()),
         )
         .unwrap();
@@ -370,7 +370,7 @@ impl Default for Setup {
             extra: json!({}),
             protocol: "openai-chat",
             models: json!({}),
-            reply: Reply::Once,
+            reply: Reply::Once(None),
             store: false,
             agent: None,
             questioner: None,

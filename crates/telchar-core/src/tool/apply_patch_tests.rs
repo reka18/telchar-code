@@ -753,7 +753,7 @@ impl Asker for EditAsked {
                 hook(n);
             }
         }
-        Reply::Once
+        Reply::Once(None)
     }
 }
 

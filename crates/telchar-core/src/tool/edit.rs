@@ -1081,7 +1081,9 @@ mod tests {
                     Rule::new("*", "*", Effect::Allow),
                     Rule::new("read", "*", Effect::Ask),
                 ],
-                std::sync::Arc::new(crate::permission::Fixed(crate::permission::Reply::Once)),
+                std::sync::Arc::new(crate::permission::Fixed(crate::permission::Reply::Once(
+                    None,
+                ))),
             ),
         };
         env.write("miss.ts", src);

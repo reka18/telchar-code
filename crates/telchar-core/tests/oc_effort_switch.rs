@@ -126,7 +126,7 @@ impl T {
                 questioner: None,
                 mcp: None,
             },
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
             Some(Store::open(&self.dir.path().join("s.db")).unwrap()),
         )
         .unwrap()

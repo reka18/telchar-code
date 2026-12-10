@@ -469,12 +469,12 @@ rules, policies, sandbox and secret-file asks don't apply to Claude
 Code's own tools (they still apply to Telchar's tools offered beside
 them, such as its MCP servers).
 
-- **Where Claude Code would ask you,** Telchar asks: the usual dialog
-  in the terminal, or on a phone with control of the session; a headless
+- **Where Claude Code would ask you,** Telchar asks: the usual
+  [ask](interactive-ui.md#asks) in the terminal, or on a phone with control of the session; a headless
   agent has nobody to ask and refuses it. *Once* allows the
-  call; *for this session* adds the rule below for the rest of Claude
-  Code's session; *always* has Claude Code save it; *no* refuses it, and
-  stops the turn unless you say why (a background agent's prompt, below,
+  call; *for this session* adds Claude Code's suggested rules for the
+  rest of its session; *don't ask again* has Claude Code save them;
+  *no* refuses it, and stops the turn unless you say why (a background agent's prompt, below,
   is never stopped). A phone with control of the session
   may answer *always* too, saving the same rule (for Telchar's own
   prompts a phone still can't). A turn another session started, such as a
@@ -532,40 +532,33 @@ them, such as its MCP servers).
   sent (see [Answering a request](#answering-a-request)), so it
   can't answer the next prompt or reach your shell
   ([#223](https://github.com/reka18/telchar-code/issues/223)).
-- **What *always* saves** ([D108](decisions/d108.md)) is shown in the
-  prompt, every rule with where it applies, first: `in every folder: allow
-  mcp__github__get_issue`. A long rule keeps its start and end and loses
-  its middle to "…"; if the rules can't all fit in the window, *always*
-  isn't offered for that prompt. When Claude Code suggests a rule, it's Claude Code's
-  suggestion, saved where it suggested (usually this project's
-  `.claude/settings.local.json`). Only what the prompt shows is sent:
+- **What *don't ask again* saves** ([D108](decisions/d108.md), as
+  amended by [D112](decisions/d112.md)) is shown under option 2, every
+  rule with where it applies: `in this project: allow Bash(npm test:*)`.
+  It's Claude Code's own suggestion, saved where it suggested (usually
+  this project's `.claude/settings.local.json`). A long rule keeps its
+  start and end and loses its middle to "…"; if the rules can't all fit
+  in the window, less four rows of the transcript, option 2 isn't offered
+  for that prompt and a row says why. Only what the prompt shows is sent:
   allow rules, and folders Claude Code may work in (`add folder /x`,
   shown as the real folder with any symlink resolved, and never `/`, your
-  home folder or above it, whatever link leads there). Anything else Claude Code suggests,
-  such as switching its permission mode or removing or replacing rules,
-  is neither shown nor applied. When it suggests none, as for most MCP
-  tools, it's the narrowest rule for the call, saved in your user settings
-  (`~/.claude/settings.json`), so it applies in every folder:
-
-  | The call | The rule |
-  |---|---|
-  | An MCP tool | its name: `mcp__plugin_tailbus_tailbus__msg_send` |
-  | WebSearch, TodoWrite, TodoRead, Agent, Task | its name |
-  | Bash, PowerShell | the exact command: `Bash(cargo test -p app)` |
-  | Edit, Write, MultiEdit, NotebookEdit | the file: `Edit(//Users/me/app/notes.md)` |
-  | Read | the file: `Read(//etc/hosts)` |
-  | Grep, Glob, LS | everything in the folder: `Read(//opt/lib/**)` (never `/`, your home folder or above it) |
-  | WebFetch | the domain: `WebFetch(domain:docs.rs)` |
+  home folder or above it, whatever link leads there). Anything else
+  Claude Code suggests, such as switching its permission mode or removing
+  or replacing rules, is neither shown nor applied. **When it suggests
+  nothing,** as for most MCP tools, only *Yes* and *No* are offered:
+  Telchar makes up no rule of its own. To stop being asked, add the rule
+  in Claude Code (`/permissions`) or your Claude settings.
 
   Claude Code writes the rule (Telchar never edits Claude's settings
   files), and you can remove it with Claude Code's `/permissions`. Where
-  no rule would match only this call (a command with a `*`, which Claude
-  Code reads as a wildcard; a folder, a relative path or one with `..`, an
-  empty step or a wildcard; a URL whose host isn't certain; any other
-  built-in tool), only *once* and *no* are offered. Where you can only
-  answer *for this session*, the prompt shows each rule as `for this
-  session: allow …`. A rule saved this way never gets past the guard
-  below or `--read-only` (which denies every MCP tool, below).
+  you can only answer *for this session*, the prompt shows each rule as
+  `for this session: allow …`. A rule saved this way never gets past the
+  guard below or `--read-only` (which denies every MCP tool, below).
+- **A comment on *Yes*** reaches Claude Code as a message right after
+  the approval ("The user approved the Bash call and said: …"), so the
+  model reads it with the call's result; a comment on *No* is the
+  reason, as before. A background agent's prompt between turns takes no
+  comment on *Yes*.
 - **The host's files stay protected:** Telchar's own hook, which Claude
   Code runs before any rule and in every mode, denies a call that would
   change [the host's files](#the-hosts-files): file tools by their path,
@@ -638,26 +631,43 @@ it, and `review` denies it). To allow a folder permanently:
 
 ## Answering a request
 
-In the [interactive UI](interactive-ui.md#permission-and-question-dialogs), a
-permission request opens a dialog. Edits and writes preview their diff.
+In the [interactive UI](interactive-ui.md#asks), a permission request is
+drawn in the transcript with its options pinned above the input box
+([D112](decisions/d112.md)). Edits and writes show their diff.
 
 | Key | Answer |
 |---|---|
-| **y** | Allow once. |
-| **a** | Always allow: allow, and save a rule for the project ([saved approvals](#saved-approvals)). |
-| **n**, **Esc** or **Enter** | Reject. |
-| type text, then **Enter** | Reject and send what you typed to the model as feedback. |
+| **Enter** | The highlighted option; it starts on **1. Yes** (allow once). |
+| **↑** / **↓** | Move between the options (they stop at the ends). |
+| **1**…**9** | Answer with that option. A number past the last moves the highlight to No. |
+| **Esc** | No: reject. |
+| **Tab** | On Yes or No, open a comment: type, and **Enter** sends the answer with it. **Tab** again closes it. |
+
+Option 2, where there is one, says what it remembers: `Yes, and don't
+ask again for: shell: cargo test * (this project)` saves a rule for the
+project ([saved approvals](#saved-approvals)). A request with nothing to
+remember offers only Yes and No. Letters answer nothing; you can bind
+`permission.allow.once`, `permission.allow.always` and
+`permission.reject` in `tui.keybinds` to answer with one key.
 
 In a turn that another session's request started over the
-[local bus](bus.md#permissions), the dialog says who asked, and **a** is
-replaced by **s**: allow for this session, until it closes, saving nothing.
-Another session can never be the reason a rule is saved.
+[local bus](bus.md#permissions), the ask says who asked, and option 2 is
+`Yes, for this session: …`: allow until the session closes, saving
+nothing. Another session can never be the reason a rule is saved.
 
-Enter rejects, so a stray keypress never approves anything. Allowing always
-takes a deliberate key. The request is shown with control characters escaped
-(`\x1b`, `\u{202e}`) and long runs of spaces or blank lines counted (`␣×700`),
-so hidden text can't disguise what you approve. A request too long to fit
-says how much is hidden and scrolls with **↑/↓** and **PgUp/PgDn**.
+A comment on No goes to the model as the reason; a comment on Yes goes
+to it beside the tool's result ("The user approved this and said: …").
+A comment holds at most 4 KiB. When another session's user answers your
+session's ask over the [local bus](bus.md#permissions), their comment
+reaches your model as theirs ("worker's user approved this and said:
+…"), cut to 4 KiB as their reason is.
+
+An ask that comes while you are typing in the input box waits until you
+pause for a second, and then for the 300 ms key guard, so a key meant
+for your message never answers it. The request is shown with control
+characters escaped (`\x1b`, `\u{202e}`) and long runs of spaces or blank
+lines counted (`␣×700`), so hidden text can't disguise what you approve.
+A long request wraps whole and scrolls with the transcript.
 
 `telchar run` asks on the terminal with `[y/a/v/N]`. A bare Enter rejects,
 and `v` prints a request in full if it was shortened (requests over 2,000
@@ -678,8 +688,8 @@ worked: "…"`. Run in the background (`&`), `telchar run` leaves the
 terminal's input alone
 ([#223](https://github.com/reka18/telchar-code/issues/223)).
 
-"Always" saves rules for the project, so later sessions of it are not
-asked again either (see [saved approvals](#saved-approvals)):
+"Don't ask again" ("always") saves rules for the project, so later
+sessions of it are not asked again either (see [saved approvals](#saved-approvals)):
 
 - For a shell command, it saves the command's leading words plus `*`:
   `git status *`, `npm run build *`, `cargo test *`. Telchar knows how many

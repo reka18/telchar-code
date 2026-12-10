@@ -265,7 +265,7 @@ struct Recorder {
 impl Asker for Recorder {
     fn ask(&self, req: &Request) -> Reply {
         self.asked.lock().unwrap().push(req.clone());
-        Reply::Once
+        Reply::Once(None)
     }
 }
 

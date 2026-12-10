@@ -109,7 +109,7 @@ async fn an_agents_permission_asks_are_answered_by_the_sender() {
         panic!("{body:?}")
     };
     assert!(resources.iter().any(|r| r.contains("outside")), "{body:?}");
-    reply(&ui, &ask, &AnswerBody::of_reply(&Answer::Once)).await;
+    reply(&ui, &ask, &AnswerBody::of_reply(&Answer::Once(None))).await;
     assert_eq!(response(&ui, &id).await, "Done.");
     assert!(
         results(&m, "once").contains("alpha-secret"),
@@ -121,7 +121,7 @@ async fn an_agents_permission_asks_are_answered_by_the_sender() {
     // two reads.
     let id = send(&ui, "api", "Read alpha twice").await;
     let ask = next(&mut rx, Kind::Ask).await;
-    reply(&ui, &ask, &AnswerBody::of_reply(&Answer::Always)).await;
+    reply(&ui, &ask, &AnswerBody::of_reply(&Answer::Always(None))).await;
     assert_eq!(response(&ui, &id).await, "Done.");
     assert!(results(&m, "session").contains("alpha-secret"));
     assert!(
@@ -274,7 +274,7 @@ async fn an_ask_with_nobody_to_answer_is_refused() {
         .send(
             "",
             Kind::Answer,
-            &serde_json::to_string(&AnswerBody::of_reply(&Answer::Once)).unwrap(),
+            &serde_json::to_string(&AnswerBody::of_reply(&Answer::Once(None))).unwrap(),
             Some(&ask.id),
             0,
         )
@@ -346,7 +346,7 @@ async fn two_senders_each_get_their_own_asks() {
         let ask = next(&mut rx, Kind::Ask).await;
         assert_eq!(ask.reply_to.as_deref(), Some(id.as_str()));
         assert!(ask.body.contains(&want), "{}", ask.body);
-        reply(&b, &ask, &AnswerBody::of_reply(&Answer::Once)).await;
+        reply(&b, &ask, &AnswerBody::of_reply(&Answer::Once(None))).await;
         let r = response(&b, &id).await;
         (r, rx)
     };
@@ -404,9 +404,12 @@ async fn the_ui_shows_an_agents_ask_as_its_permission_prompt() {
     ui.wait_for("/help for commands").await;
     ui.send(b"ask-api\r").await;
     ui.wait_for("requested by api (headless agent)").await;
-    ui.wait_for("asked by api, working on your request").await;
-    // Allow once.
-    ui.send(b"y").await;
+    // The ask wraps wherever the temp path ends, even inside a word, so
+    // only its short start is waited for.
+    ui.wait_for("(asked by api").await;
+    // Allow once: Enter starts on Yes (D112).
+    ui.wait_for("Do you want to proceed?").await;
+    ui.send(b"\r").await;
     ui.wait_for("The agent answered.").await;
     assert!(
         results(&m, "agent").contains("alpha-secret"),
@@ -455,7 +458,7 @@ async fn a_session_grant_covers_only_its_sender() {
     let (mut r1, mut r2) = (one.incoming().unwrap(), two.incoming().unwrap());
     let id = send(&one, "api", "Read it").await;
     let ask = next(&mut r1, Kind::Ask).await;
-    reply(&one, &ask, &AnswerBody::of_reply(&Answer::Session)).await;
+    reply(&one, &ask, &AnswerBody::of_reply(&Answer::Session(None))).await;
     assert_eq!(response(&one, &id).await, "Done.");
     // The same sender again: not asked.
     let id = send(&one, "api", "Read it").await;

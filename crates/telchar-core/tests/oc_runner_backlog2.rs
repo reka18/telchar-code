@@ -415,7 +415,7 @@ async fn oc_session_updates_the_skill_list_after_an_agent_switch() {
             root,
             opts,
             Arc::new(telchar_core::permission::Fixed(
-                telchar_core::permission::Reply::Once,
+                telchar_core::permission::Reply::Once(None),
             )),
             Some(t.store()),
         )

@@ -1362,7 +1362,7 @@ impl H {
                 questioner: None,
                 mcp: None,
             },
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
             Some(Store::open(&db).unwrap()),
         )
         .unwrap();
@@ -1408,7 +1408,7 @@ impl H {
                 questioner: None,
                 mcp: None,
             },
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
             Some(self.store()),
         )
         .unwrap();
@@ -1977,7 +1977,7 @@ async fn oc_session_narrates_only_the_code_mode_tools_that_change() {
             &h.loaded,
             h.loaded.root.clone(),
             opts(resume),
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
             Some(h.store()),
         )
         .unwrap()

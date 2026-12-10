@@ -84,7 +84,7 @@ impl Asker for ByAction {
         match req.action.as_str() {
             "corrected" => Reply::Reject(Some("Use staging".into())),
             "declined" => Reply::Reject(None),
-            _ => Reply::Once,
+            _ => Reply::Once(None),
         }
     }
 }

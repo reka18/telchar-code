@@ -684,7 +684,20 @@ impl ChatHandler {
             return None;
         }
         Some(match shown {
-            Ok(Some(answer)) => relay::reply_to(&ask, request, &answer),
+            Ok(Some(answer)) => {
+                let mut r = relay::reply_to(&ask, request, &answer);
+                // A comment given with the approval (D112) reaches Claude
+                // as a user message after the call: its allow answer has no
+                // room for text. Only the turn on screen's: a message sent
+                // to a background agent's process would start a turn.
+                if let Some(said) = answer.comment().filter(|_| by.ours()) {
+                    if r["behavior"] == "allow" {
+                        let text = relay::approved_message(tool, said);
+                        r[super::process::FOLLOW_UP] = json!([Session::follow_up(&text)]);
+                    }
+                }
+                r
+            }
             Ok(None) => relay::reply_to(&ask, request, &relay::Answer::Nobody),
             Err(_) => relay::refusal(request, relay::UNSHOWN, false),
         })

@@ -596,7 +596,7 @@ mod url_tests {
                 Rule::new("webfetch", "*", Effect::Allow),
                 Rule::new("webfetch", &format!("{denied}/*"), Effect::Deny),
             ],
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
         );
         let err = read_image(&env.ctx(), &format!("{base}/a.png"))
             .await
@@ -616,7 +616,7 @@ mod url_tests {
                 Rule::new("webfetch", "*", Effect::Allow),
                 Rule::new("webfetch", &format!("{base}/secret*"), Effect::Deny),
             ],
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
         );
         for url in [
             base.replace("http://", "HTTP://") + "/secret.png",
@@ -631,7 +631,7 @@ mod url_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn always_saves_only_the_input_urls_origin() {
         let (base, seen) = serve(|_| (200, String::new(), png())).await;
-        let env = Env::with_reply(Reply::Always);
+        let env = Env::with_reply(Reply::Always(None));
         let m = read_image(&env.ctx(), &format!("{base}/a.png#frag"))
             .await
             .unwrap();

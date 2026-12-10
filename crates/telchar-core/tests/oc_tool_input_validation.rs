@@ -205,7 +205,7 @@ async fn oc_tool_runtime_rejects_invalid_plugin_tool_input() {
         dir.path().to_path_buf(),
         plugin_support::options(),
         Arc::new(telchar_core::permission::Fixed(
-            telchar_core::permission::Reply::Once,
+            telchar_core::permission::Reply::Once(None),
         )),
         None,
     )

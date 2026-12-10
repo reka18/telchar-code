@@ -45,7 +45,7 @@ fn permissive(w: &World) -> Env {
     let mut env = Env::recording(rules).0;
     env.gate = crate::permission::Gate::new(
         env.gate.configured().to_vec(),
-        Arc::new(Fixed(Reply::Always)),
+        Arc::new(Fixed(Reply::Always(None))),
     );
     env.gate
         .set_protected(&[s(&w.settings), s(&w.host), format!("{}/*", s(&w.host))]);
@@ -164,7 +164,7 @@ async fn the_real_hosting_settings_are_refused_under_permissive_rules() {
     let env = Env {
         gate: crate::permission::Gate::new(
             env.gate.configured().to_vec(),
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
         ),
         ..env
     };

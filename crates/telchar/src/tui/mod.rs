@@ -15,6 +15,8 @@ mod agents_host;
 mod app;
 mod artifacts;
 mod artifacts_host;
+mod ask;
+mod ask_view;
 pub(crate) mod attach;
 mod attention;
 #[cfg(test)]
@@ -3710,6 +3712,9 @@ async fn run_in(
             } else {
                 r.app.busy_since = None;
             }
+            // A held ask whose pause passed takes keys from this frame on
+            // (D112), and asks for no more ticks.
+            r.app.settle_hold();
             terminal.draw(|f| view::draw(f, &r.app))?;
             // A selection just ended: copy what the draw found (D95).
             let copied = r.app.select_text.borrow_mut().take();
@@ -3729,10 +3734,19 @@ async fn run_in(
             let agents = (r.agents_running() > 0).then_some(agents_host::AGENT_POLL);
             // The quit message goes when its second runs out (D109).
             let quit = r.app.quit_hint_left();
-            let tick = [following.then_some(SHELL_POLL), toast, anim, agents, quit]
-                .into_iter()
-                .flatten()
-                .min();
+            // An ask held while you type takes keys at the pause (D112).
+            let hold = r.app.hold_left();
+            let tick = [
+                following.then_some(SHELL_POLL),
+                toast,
+                anim,
+                agents,
+                quit,
+                hold,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let ev = match tick {
                 // The spinner moves while nothing else comes in.
                 Some(d) => match tokio::time::timeout(d, rx.recv()).await {

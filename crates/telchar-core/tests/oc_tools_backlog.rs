@@ -95,7 +95,7 @@ impl telchar_core::session::Sink for Rows {
 async fn oc_execute_reports_its_final_nested_calls_before_it_ends() {
     let mut t = start(Setup {
         extra: json!({"full_codemode": true, "model": "fake/gpt-5"}),
-        reply: telchar_core::permission::Reply::Always,
+        reply: telchar_core::permission::Reply::Always(None),
         ..Default::default()
     })
     .await;
@@ -128,7 +128,7 @@ async fn oc_execute_reports_its_final_nested_calls_before_it_ends() {
 async fn oc_shell_returns_both_parallel_code_mode_shell_results() {
     let mut t = start(Setup {
         extra: json!({"full_codemode": true, "model": "fake/gpt-5"}),
-        reply: telchar_core::permission::Reply::Always,
+        reply: telchar_core::permission::Reply::Always(None),
         ..Default::default()
     })
     .await;

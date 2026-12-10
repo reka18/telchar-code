@@ -887,8 +887,8 @@ impl telchar_core::permission::Asker for Asking {
 async fn oc_mcp_asks_before_calling_and_calls_nothing_when_refused() {
     use telchar_core::permission::Reply;
     for (reply, rule, called) in [
-        (Reply::Once, "ask", true),
-        (Reply::Once, "deny", false),
+        (Reply::Once(None), "ask", true),
+        (Reply::Once(None), "deny", false),
         (
             Reply::Reject(Some("use the cache instead".into())),
             "ask",

@@ -1208,7 +1208,7 @@ async fn the_automation_command_cannot_exceed_the_automation_tools_permissions()
     assert!(history.contains("declined"), "{history}");
 
     // Asked, and approved: created, as through the tool itself.
-    let asker = recording(Reply::Once);
+    let asker = recording(Reply::Once(None));
     let mut s = session_with(&h, asker.clone(), None);
     run_automation_command(&h, &mut s, line).await;
     assert_eq!(asker.asked.lock().unwrap().len(), 1);
@@ -1222,7 +1222,7 @@ async fn the_automation_command_cannot_exceed_the_automation_tools_permissions()
         Some(creates_on_request()),
     )
     .await;
-    let asker = recording(Reply::Always);
+    let asker = recording(Reply::Always(None));
     let mut s = session_with(&h, asker.clone(), None);
     run_automation_command(&h, &mut s, line).await;
     assert!(asker.asked.lock().unwrap().is_empty());
@@ -1239,7 +1239,7 @@ async fn the_automation_command_cannot_exceed_the_automation_tools_permissions()
         Some(creates_on_request()),
     )
     .await;
-    let asker = recording(Reply::Always);
+    let asker = recording(Reply::Always(None));
     let mut s = session_with(&h, asker.clone(), Some("build"));
     run_automation_command(&h, &mut s, line).await;
     let first = &h.requests()[0];

@@ -53,7 +53,7 @@ fn another(t: &T, cwd: std::path::PathBuf, parent: Option<String>) -> Session {
         &loaded,
         cwd,
         opts,
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(t.store()),
     )
     .unwrap()
@@ -329,7 +329,14 @@ async fn oc_session_reports_a_refused_connection_in_its_own_words() {
         questioner: None,
         mcp: None,
     };
-    let mut s = Session::new(&loaded, root, opts, Arc::new(Fixed(Reply::Once)), None).unwrap();
+    let mut s = Session::new(
+        &loaded,
+        root,
+        opts,
+        Arc::new(Fixed(Reply::Once(None))),
+        None,
+    )
+    .unwrap();
     s.set_retry_scale(0.0);
     let err = s
         .prompt("Hello", &mut Rec(Default::default()))

@@ -23,6 +23,12 @@ pub const MAX_PROCESSES: usize = 32;
 /// The longest output line read (a tool result with images can be large).
 const LINE_LIMIT: usize = 64 * 1024 * 1024;
 
+/// A key a handler's answer may carry: messages written to `claude` right
+/// after the answer, never as part of it (a comment given with an
+/// approval, sent as a user message after the call, D112). Only Telchar's
+/// handlers set it; it is taken off before the answer is written.
+pub(crate) const FOLLOW_UP: &str = "telchar_follow_up";
+
 /// How much of the error output is kept for messages.
 const STDERR_TAIL: usize = 4096;
 
@@ -263,8 +269,14 @@ impl Process {
                                 let Some(result) = result else {
                                     return;
                                 };
+                                let mut after = Vec::new();
                                 let response = match result {
-                                    Ok(r) => {
+                                    Ok(mut r) => {
+                                        if let Some(Value::Array(m)) =
+                                            r.as_object_mut().and_then(|o| o.remove(FOLLOW_UP))
+                                        {
+                                            after = m;
+                                        }
                                         json!({"subtype": "success", "request_id": id, "response": r})
                                     }
                                     Err(e) => {
@@ -276,6 +288,9 @@ impl Process {
                                     &json!({"type": "control_response", "response": response}),
                                 )
                                 .await;
+                                for m in after {
+                                    let _ = write_line(&stdin, &m).await;
+                                }
                             });
                         }
                         // `claude` withdrew a request it sent (a prompt

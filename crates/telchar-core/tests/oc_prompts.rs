@@ -211,7 +211,14 @@ fn session(config: serde_json::Value, agent: Option<&str>) -> Session {
         questioner: None,
         mcp: None,
     };
-    Session::new(&loaded, root, opts, Arc::new(Fixed(Reply::Once)), None).unwrap()
+    Session::new(
+        &loaded,
+        root,
+        opts,
+        Arc::new(Fixed(Reply::Once(None))),
+        None,
+    )
+    .unwrap()
 }
 
 /// "preserves tools and an explicit agent system prompt by default": an

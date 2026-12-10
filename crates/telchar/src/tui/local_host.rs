@@ -360,9 +360,9 @@ mod tests {
         }
     }
 
-    fn feedback(app: &App) -> String {
+    fn comment(app: &App) -> String {
         match app.modal() {
-            Some(Modal::Permission { feedback, .. }) => feedback.clone(),
+            Some(Modal::Permission { comment, .. }) => comment.clone().unwrap_or_default(),
             _ => String::new(),
         }
     }
@@ -417,8 +417,9 @@ mod tests {
             "oMLX isn't answering on port 8000.",
         );
         assert!(matches!(app.modal(), Some(Modal::Permission { .. })));
-        app.on_key(KeyEvent::from(KeyCode::Char('y')));
-        assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+        // Enter starts on Yes (D112).
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
         assert!(matches!(app.modal(), Some(Modal::Port(v)) if v.provider == "omlx"));
         // Without a prompt it opens at once.
         let mut app = App::new();
@@ -431,7 +432,7 @@ mod tests {
     /// into the masked key field, and Enter answers the prompt instead of
     /// submitting it as a key. The key entry shows once the prompt is
     /// answered, with the key pasted meanwhile in it, not in the prompt's
-    /// feedback.
+    /// comment.
     #[test]
     fn the_key_entry_waits_behind_an_open_prompt_and_gets_the_paste() {
         let (choices, help, pid) = key_choices();
@@ -440,11 +441,17 @@ mod tests {
         show_key_entry(&mut app, choices, help, &pid, "it wants a key");
         hand_over_pastes(&mut app, vec!["sk-pasted-key".into()]);
         assert!(matches!(app.modal(), Some(Modal::Permission { .. })));
-        assert_eq!(feedback(&app), "", "the paste isn't the prompt's feedback");
-        // What is typed goes to the prompt's feedback, and Enter sends it.
+        assert_eq!(comment(&app), "", "the paste isn't the prompt's comment");
+        // A letter typed at the ask does nothing (D112); on No, Tab opens
+        // the comment, what is typed goes there, and Enter sends it.
         type_keys(&mut app, "zz");
         assert!(rx.try_recv().is_err());
-        assert_eq!(feedback(&app), "zz");
+        assert_eq!(comment(&app), "");
+        app.on_key(KeyEvent::from(KeyCode::Down));
+        app.on_key(KeyEvent::from(KeyCode::Tab));
+        type_keys(&mut app, "zz");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(comment(&app), "zz");
         app.on_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(rx.try_recv().unwrap(), Reply::Reject(Some("zz".into())));
         assert_eq!(key_typed(&app).as_deref(), Some("sk-pasted-key"));
@@ -462,13 +469,13 @@ mod tests {
     }
 
     /// Edge: a paste held while a check ran that opened nothing, with a
-    /// prompt open, goes to the composer, not the prompt's feedback.
+    /// prompt open, goes to the composer, not the prompt's comment.
     #[test]
     fn a_held_paste_with_nothing_opened_goes_to_the_composer() {
         let mut app = App::new();
         let _rx = ask(&mut app);
         hand_over_pastes(&mut app, vec!["hello".into()]);
-        assert_eq!(feedback(&app), "");
+        assert_eq!(comment(&app), "");
         assert!(app.input.text().contains("hello"));
     }
 }

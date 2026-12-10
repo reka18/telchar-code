@@ -144,7 +144,7 @@ async fn first_request(permissions: Value, replies: Vec<String>) -> (T, Session,
             mcp: None,
         },
         Arc::new(telchar_core::permission::Fixed(
-            telchar_core::permission::Reply::Once,
+            telchar_core::permission::Reply::Once(None),
         )),
         None,
     )

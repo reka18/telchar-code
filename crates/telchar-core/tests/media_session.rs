@@ -109,7 +109,7 @@ fn session(dir: &std::path::Path, base: &str, model: Value, resume: Option<Strin
             questioner: None,
             mcp: None,
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(Store::open(&dir.join("s.db")).unwrap()),
     )
     .unwrap()
@@ -249,7 +249,7 @@ async fn mcp_tool_images_reach_the_model() {
             questioner: None,
             mcp: Some(mcp),
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(Store::open(&dir.path().join("s.db")).unwrap()),
     )
     .unwrap();
@@ -355,7 +355,7 @@ async fn generated_images_are_kept_and_sent_back() {
                 questioner: None,
                 mcp: None,
             },
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
             Some(Store::open(&dir.path().join("s.db")).unwrap()),
         )
         .unwrap()

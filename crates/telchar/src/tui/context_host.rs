@@ -994,7 +994,7 @@ mod tests {
             gate: Gate::new(
                 vec![],
                 std::sync::Arc::new(telchar_core::permission::Fixed(
-                    telchar_core::permission::Reply::Once,
+                    telchar_core::permission::Reply::Once(None),
                 )),
             ),
             budget: p.budget,
@@ -1209,8 +1209,10 @@ mod tests {
         );
         assert!(rx.try_recv().is_err(), "not refused");
         assert!(matches!(app.modal(), Some(Modal::Permission { .. })));
-        app.on_key(enter('y'));
-        assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+        app.on_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Enter,
+        ));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
         assert_eq!(modal_title(&app).as_deref(), Some("Claude Code sessions"));
 
         // The session read, the same: the mode picker waits its turn.
@@ -1222,8 +1224,10 @@ mod tests {
             None
         );
         assert!(rx.try_recv().is_err(), "not refused");
-        app.on_key(enter('y'));
-        assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+        app.on_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Enter,
+        ));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
         assert!(modal_title(&app).unwrap().starts_with("Import"));
     }
 
@@ -1325,8 +1329,10 @@ mod tests {
             take_loaded(&mut f, &mut app, "ses", home, &[], l);
             assert!(rx.try_recv().is_err(), "not refused");
             assert!(matches!(app.modal(), Some(Modal::Permission { .. })));
-            app.on_key(enter('y'));
-            assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+            app.on_key(ratatui::crossterm::event::KeyEvent::from(
+                ratatui::crossterm::event::KeyCode::Enter,
+            ));
+            assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
             assert!(app.modal().is_none(), "nothing left open");
         }
     }

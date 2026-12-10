@@ -2698,10 +2698,10 @@ fn oc_enter_in_the_diff_panel_cannot_approve_a_pending_permission_in_either_pres
     assert_eq!(t.geom().w, split);
     focus(&mut t, true);
     assert!(!t.app.diff_focused());
-    t.press('y');
+    t.code(KeyCode::Enter);
     assert_eq!(
         rx.try_recv().unwrap(),
-        telchar_core::permission::Reply::Once
+        telchar_core::permission::Reply::Once(None)
     );
 }
 
