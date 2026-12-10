@@ -1036,17 +1036,17 @@ impl Form {
                 return "continue";
             }
             return if self.ready.contains(&key) {
-                "I finished"
+                "confirm it's done"
             } else {
                 "open link"
             };
         }
         if self.multi() {
             if self.other() && self.editing {
-                return "done";
+                return "finish";
             }
             if self.other() && self.input().is_empty() {
-                return "edit";
+                return "type";
             }
             return "toggle";
         }
@@ -1073,9 +1073,9 @@ impl Form {
         let confirm = self.confirm();
         let tabbed = active
             .iter()
-            .map(|f| truncate(&label(f), 24).chars().count() + 3)
+            .map(|f| truncate(&label(f), 24).chars().count() + 4)
             .sum::<usize>()
-            + "Submit".len()
+            + "✔ Submit".chars().count()
             + 3
             <= (term.0 as usize).saturating_sub(8);
         if !single && !tabbed {
@@ -1096,17 +1096,22 @@ impl Form {
             out.push(Line::default());
         } else if !single {
             let mut spans = Vec::new();
+            // Each question ticked once answered (D112).
             for (i, f) in active.iter().enumerate() {
                 let style = if i == self.tab {
                     fg(p.dialog_text).add_modifier(Modifier::BOLD)
                 } else {
                     fg(p.dialog_muted)
                 };
-                spans.push(Span::styled(safe(&truncate(&label(f), 24)), style));
+                let mark = if self.completed(f) { "✔ " } else { "☐ " };
+                spans.push(Span::styled(
+                    format!("{mark}{}", safe(&truncate(&label(f), 24))),
+                    style,
+                ));
                 spans.push(Span::raw("  "));
             }
             spans.push(Span::styled(
-                "Submit",
+                "✔ Submit",
                 if confirm {
                     fg(p.dialog_text).add_modifier(Modifier::BOLD)
                 } else {
@@ -1277,7 +1282,10 @@ impl Form {
             } else {
                 fg(p.dialog_text)
             };
-            let mut spans = vec![Span::styled(format!("{}. ", i + 1), num)];
+            let mut spans = vec![
+                Span::styled(if active { "❯ " } else { "  " }, num),
+                Span::styled(format!("{}. ", i + 1), num),
+            ];
             if multi {
                 spans.push(Span::styled(
                     format!("[{}] ", if picked { "✓" } else { " " }),
@@ -1296,7 +1304,7 @@ impl Form {
             }
             out.push(Line::from(spans));
             if let Some(d) = &r.description {
-                let pad = if multi { 7 } else { 3 };
+                let pad = if multi { 9 } else { 5 };
                 out.push(Line::from(Span::styled(
                     format!("{}{}", " ".repeat(pad), safe(d)),
                     fg(p.dialog_muted),
@@ -1311,14 +1319,15 @@ impl Form {
             } else {
                 fg(p.dialog_text)
             };
-            let mut spans = vec![Span::styled(
-                format!("{}. ", rows.len() + 1),
-                if other {
-                    fg(p.accent)
-                } else {
-                    fg(p.dialog_muted)
-                },
-            )];
+            let num = if other {
+                fg(p.accent)
+            } else {
+                fg(p.dialog_muted)
+            };
+            let mut spans = vec![
+                Span::styled(if other { "❯ " } else { "  " }, num),
+                Span::styled(format!("{}. ", rows.len() + 1), num),
+            ];
             if multi {
                 spans.push(Span::styled(
                     format!("[{}] ", if checked { "✓" } else { " " }),
@@ -1332,11 +1341,11 @@ impl Form {
                 ));
             }
             if self.editing {
-                spans.extend(self.editor_spans("Type your own answer", style));
+                spans.extend(self.editor_spans(TYPE_SOMETHING, style));
             } else {
                 let input = self.input();
                 let shown = if input.is_empty() {
-                    "Type your own answer".to_string()
+                    TYPE_SOMETHING.to_string()
                 } else {
                     safe(&input)
                 };
@@ -1350,35 +1359,41 @@ impl Form {
     }
 
     fn footer(&self, mut out: Vec<Line<'static>>, scroll: bool, km: &Keymap) -> Vec<Line<'static>> {
+        // As Claude Code words its own (D112): "Enter to select · ↑/↓ to
+        // navigate · ←/→ questions · Esc to cancel".
         let p = theme::current();
-        let key = |k: &str| Span::styled(k.to_string(), Style::default().fg(p.dialog_text));
-        let what = |w: &str| Span::styled(format!(" {w}   "), Style::default().fg(p.dialog_muted));
-        let mut spans = Vec::new();
-        if !self.single() {
-            spans.extend([key("⇆"), what("tab")]);
-        }
-        if !self.confirm() && !self.textual() && self.external().is_none() && !self.editing {
-            spans.extend([key("↑↓"), what("select")]);
-        }
-        if scroll {
-            spans.extend([key("↑↓"), what("scroll")]);
-        }
+        let mut parts: Vec<String> = Vec::new();
         let enter = match km.hint("dialog.prompt.submit") {
             h if h.is_empty() => "enter".to_string(),
             h => h,
         };
-        spans.extend([key(&enter), what(self.action_label())]);
-        if self.external().is_some() {
-            spans.extend([key("c"), what("copy")]);
+        let action = match self.action_label() {
+            "submit" | "confirm" if !self.confirm() && !self.textual() => "select",
+            a => a,
+        };
+        parts.push(format!("{} to {action}", capital(&enter)));
+        if !self.confirm() && !self.textual() && self.external().is_none() && !self.editing {
+            parts.push("↑/↓ to navigate".into());
         }
-        spans.extend([
-            key("esc"),
-            what(if self.editing && !self.textual() {
-                "close"
-            } else {
-                "dismiss"
-            }),
-        ]);
+        if scroll {
+            parts.push("↑/↓ to scroll".into());
+        }
+        // Typing, ←/→ move the cursor in the text.
+        if !self.single() && !self.editing && !self.textual() {
+            parts.push("←/→ questions".into());
+        }
+        if self.external().is_some() {
+            parts.push("c to copy".into());
+        }
+        parts.push(if self.editing && !self.textual() {
+            "Esc to close".into()
+        } else {
+            "Esc to cancel".into()
+        });
+        let spans = vec![Span::styled(
+            parts.join(" · "),
+            Style::default().fg(p.dialog_muted),
+        )];
         out.push(Line::from(spans));
         if !self.error.is_empty() {
             out.push(Line::from(Span::styled(
@@ -1387,6 +1402,18 @@ impl Form {
             )));
         }
         explode(out)
+    }
+}
+
+/// The choice that takes your own text (D112, as Claude Code words it).
+pub const TYPE_SOMETHING: &str = "Type something";
+
+/// `s` with its first letter a capital: `Enter`, `Esc`.
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
     }
 }
 

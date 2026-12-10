@@ -470,6 +470,14 @@ async fn bad_bodies_are_refused() {
             "/v1/sessions/ses_a/permissions/p",
             json!({"reply": "reject", "message": "x".repeat(4097)}),
         ),
+        (
+            "/v1/sessions/ses_a/permissions/p",
+            json!({"reply": "once", "comment": "x".repeat(4097)}),
+        ),
+        (
+            "/v1/sessions/ses_a/permissions/p",
+            json!({"reply": "once", "comment": 3}),
+        ),
         ("/v1/sessions/ses_a/questions/q", json!({"answers": "a"})),
         ("/v1/sessions/ses_a/questions/q", json!({"answers": [[1]]})),
         ("/v1/sessions/ses_a/questions/q", json!({})),
@@ -683,6 +691,143 @@ async fn a_phone_answers_always_only_to_claude_codes_own_prompts() {
     )
     .await;
     assert_eq!(code(&r), (404, Some("not_found")));
+    w.stop().await;
+}
+
+/// D112 (`ask_comment`): a permission event lists its options as the
+/// terminal words them, and a phone's answer may carry a comment. An
+/// approval's reaches the model as the device's user's words, as another
+/// session's does on the bus; a refusal's is its reason. "always" with a
+/// comment is still only taken where the event offered it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_answers_with_a_comment() {
+    let w = W::start(instant()).await;
+    w.stored("ses_a");
+    let tap = w.tap("ses_a").await;
+    let (_p, c) = w.phone(&["ses_a"]).await;
+    let mut e = subscribe(&c, "ses_a").await;
+    let (a, mut terminal) = asker(&tap);
+    tap.turn_start(&Origin::terminal(), Some("x"));
+    let rule = "in every folder: allow mcp__a__b";
+    let claude = |tool: &str| Request {
+        action: tool.into(),
+        resources: vec![format!("{tool}: {{}}")],
+        save: vec![rule.into()],
+        title: if tool == "ExitPlanMode" {
+            crate::permission::plan_title(crate::permission::CLAUDE_CODE_ASKS, None, "# Plan")
+        } else {
+            format!("{}{tool}: {{}}", crate::permission::CLAUDE_CODE_ASKS)
+        },
+        access: None,
+    };
+    // (request, relayed, body, what the asker gets)
+    fn peer(r: &Reply) -> bool {
+        match r {
+            Reply::Once(Some(c)) | Reply::Always(Some(c)) | Reply::Session(Some(c)) => {
+                c.starts_with(telchar_ai::claude_agent::relay::SAID_BY_PEER)
+                    && c.contains("'s user approved this and said: run the tests")
+            }
+            _ => false,
+        }
+    }
+    type Check = Box<dyn Fn(&Reply) -> bool>;
+    let cases: Vec<(Request, bool, Value, Value, Check)> = vec![
+        (
+            claude("mcp__a__b"),
+            true,
+            json!({"reply": "always", "comment": "run the tests"}),
+            json!([{"label": "Yes", "reply": "once"},
+                   {"label": "Yes, and don't ask again for:", "reply": "always"},
+                   {"label": "No", "reply": "reject"}]),
+            Box::new(|r| matches!(r, Reply::Always(_)) && peer(r)),
+        ),
+        (
+            edit("a.rs"),
+            false,
+            json!({"reply": "once", "comment": "run the tests"}),
+            json!([{"label": "Yes", "reply": "once"}, {"label": "No", "reply": "reject"}]),
+            Box::new(|r| matches!(r, Reply::Once(_)) && peer(r)),
+        ),
+        (
+            edit("a.rs"),
+            false,
+            json!({"reply": "reject", "comment": "use b.rs"}),
+            json!([{"label": "Yes", "reply": "once"}, {"label": "No", "reply": "reject"}]),
+            Box::new(|r| *r == Reply::Reject(Some("use b.rs".into()))),
+        ),
+        (
+            edit("a.rs"),
+            false,
+            json!({"reply": "once", "comment": "  "}),
+            json!([{"label": "Yes", "reply": "once"}, {"label": "No", "reply": "reject"}]),
+            Box::new(|r| *r == Reply::Once(None)),
+        ),
+        (
+            claude("ExitPlanMode"),
+            true,
+            json!({"reply": "reject", "comment": "test first"}),
+            json!([{"label": crate::permission::PLAN_YES, "reply": "once"},
+                   {"label": crate::permission::PLAN_NO, "reply": "reject"}]),
+            Box::new(|r| *r == Reply::Reject(Some("test first".into()))),
+        ),
+    ];
+    for (req, relayed, body, options, check) in cases {
+        let a = a.clone();
+        let asking = std::thread::spawn(move || {
+            let _r = relayed.then(crate::permission::relaying);
+            a.ask(&req)
+        });
+        let _shown = terminal.recv().await.unwrap();
+        let p = until(&mut e, "permission").await;
+        assert_eq!(p["options"], options, "{p}");
+        let id = p["id"].as_str().unwrap().to_string();
+        let path = format!("/v1/sessions/ses_a/permissions/{id}");
+        let r = post(&c, &path, body.clone()).await;
+        assert_eq!(
+            (r.status, r.body.clone()),
+            (200, json!({"ok": true})),
+            "{body}"
+        );
+        let got = asking.join().unwrap();
+        assert!(check(&got), "{body}: {got:?}");
+        until(&mut e, "prompt_resolved").await;
+    }
+    // "always" with a comment, where it isn't offered: refused, still open.
+    let a2 = a.clone();
+    let asking = std::thread::spawn(move || a2.ask(&edit("a.rs")));
+    let shown = terminal.recv().await.unwrap();
+    let p = until(&mut e, "permission").await;
+    let path = format!(
+        "/v1/sessions/ses_a/permissions/{}",
+        p["id"].as_str().unwrap()
+    );
+    let r = post(&c, &path, json!({"reply": "always", "comment": "x"})).await;
+    assert_eq!(code(&r), (400, Some("bad_request")));
+    shown.send(Reply::Once(None)).unwrap();
+    assert_eq!(asking.join().unwrap(), Reply::Once(None));
+    until(&mut e, "prompt_resolved").await;
+    // A plan Claude Code suggested rules for (its addRules): no always,
+    // no save, and always or session is refused, the plan still open.
+    let a3 = a.clone();
+    let plan = claude("ExitPlanMode");
+    let asking = std::thread::spawn(move || {
+        let _r = crate::permission::relaying();
+        a3.ask(&plan)
+    });
+    let shown = terminal.recv().await.unwrap();
+    let p = until(&mut e, "permission").await;
+    assert!(p.get("always").is_none(), "{p}");
+    assert_eq!(p["save"], json!([]), "{p}");
+    let path = format!(
+        "/v1/sessions/ses_a/permissions/{}",
+        p["id"].as_str().unwrap()
+    );
+    for reply in ["always", "session"] {
+        let r = post(&c, &path, json!({"reply": reply})).await;
+        assert_eq!(code(&r), (400, Some("bad_request")), "{reply}");
+    }
+    shown.send(Reply::Reject(None)).unwrap();
+    assert_eq!(asking.join().unwrap(), Reply::Reject(None));
     w.stop().await;
 }
 

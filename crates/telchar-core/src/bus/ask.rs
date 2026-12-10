@@ -66,17 +66,37 @@ pub enum AskBody {
 }
 
 impl AskBody {
+    /// The ask for `req`, within the bus's limit: a title too long for it
+    /// (a plan to approve, D112) is cut to fit, and says so.
     pub fn permission(req: &Request) -> AskBody {
-        AskBody::Permission {
+        let mut body = AskBody::Permission {
             action: req.action.clone(),
             resources: req.resources.clone(),
             title: req.title.clone(),
             access: req.access.map(|a| a.as_str().to_string()),
             save: crate::permission::always_saves(req),
             claude: crate::permission::relayed(),
+        };
+        let size = |b: &AskBody| serde_json::to_string(b).map_or(0, |t| t.len());
+        // Room for the request around it.
+        let max = crate::bus::protocol::MAX_BODY - 1024;
+        for _ in 0..8 {
+            let over = size(&body).saturating_sub(max);
+            if over == 0 {
+                break;
+            }
+            if let AskBody::Permission { title, .. } = &mut body {
+                let keep = title.len().saturating_sub(over + TITLE_CUT.len() + 64);
+                let kept = crate::permission::capped(title, keep).to_string();
+                *title = format!("{kept}{TITLE_CUT}");
+            }
         }
+        body
     }
 }
+
+/// What ends a title cut to fit the bus.
+const TITLE_CUT: &str = "\n\n[cut to fit the bus: the rest is in the asking session]";
 
 /// The most `save` lines a shown ask keeps, and the longest line.
 const SHOWN_SAVES: usize = 16;

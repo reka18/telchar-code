@@ -394,6 +394,8 @@ enum Open {
         /// Whether a device may answer "always": only a prompt Claude Code
         /// asks in the session's own turn (D108).
         always: bool,
+        /// A plan to approve (D112): only once or reject.
+        plan: bool,
     },
     Question {
         session: String,
@@ -837,6 +839,7 @@ impl HubInner {
                     session: s,
                     race,
                     always,
+                    plan,
                 }),
                 Answer::Permission(r),
             ) if s == session => {
@@ -845,6 +848,28 @@ impl HubInner {
                         "\"always\" is only given at the terminal, but for a prompt Claude Code asks (its event says \"always\": true)",
                     ));
                 }
+                // A plan is approved once or not (D112): nothing about it
+                // is remembered.
+                if *plan && matches!(r, Reply::Always(_) | Reply::Session(_)) {
+                    return Err(Refusal::bad(
+                        "a plan is answered once or reject, as its options say",
+                    ));
+                }
+                // An approval's comment (D112, `ask_comment`) is said as the
+                // device's user's, as another session's is on the bus.
+                // A device with no name is still not "the user".
+                let name = if by.name.trim().is_empty() {
+                    "a paired device"
+                } else {
+                    by.name.as_str()
+                };
+                let said = |c: Option<String>| c.map(|c| crate::permission::peer_comment(name, &c));
+                let r = match r {
+                    Reply::Once(c) => Reply::Once(said(c)),
+                    Reply::Session(c) => Reply::Session(said(c)),
+                    Reply::Always(c) => Reply::Always(said(c)),
+                    Reply::Reject(m) => Reply::Reject(m),
+                };
                 race.settle(r, Answerer::device(&by.name))
             }
             (
@@ -966,7 +991,13 @@ impl Answer {
                     Reply::Reject(m) => m.clone(),
                     _ => None,
                 };
-                json!({"kind": "permission", "reply": reply_name(r), "message": message})
+                let mut v =
+                    json!({"kind": "permission", "reply": reply_name(r), "message": message});
+                // An approval's comment (D112, `ask_comment`).
+                if let Some(c) = r.comment().filter(|_| r.allows()) {
+                    v["comment"] = json!(c);
+                }
+                v
             }
             Answer::Question(a) => json!({"kind": "question", "answers": a}),
         }
@@ -974,12 +1005,17 @@ impl Answer {
 
     pub fn from_json(v: &Value) -> Option<Answer> {
         match v["kind"].as_str()? {
-            "permission" => Some(Answer::Permission(match v["reply"].as_str()? {
-                "once" => Reply::Once(None),
-                "session" => Reply::Session(None),
-                "always" => Reply::Always(None),
-                "reject" => Reply::Reject(v["message"].as_str().map(str::to_string)),
-                _ => return None,
+            "permission" => Some(Answer::Permission({
+                let comment = v["comment"].as_str().map(|c| {
+                    crate::permission::capped(c, crate::permission::MAX_COMMENT).to_string()
+                });
+                match v["reply"].as_str()? {
+                    "once" => Reply::Once(comment),
+                    "session" => Reply::Session(comment),
+                    "always" => Reply::Always(comment),
+                    "reject" => Reply::Reject(v["message"].as_str().map(str::to_string)),
+                    _ => return None,
+                }
             })),
             "question" => Some(Answer::Question(
                 serde_json::from_value(v["answers"].clone()).ok()?,
@@ -1782,10 +1818,14 @@ impl SlotAsker {
         // this session's own turn, with a rule to save (D108); never to
         // Telchar's own prompts, nor in a turn another session started.
         let relayed = crate::permission::relayed();
-        let always = relayed && by.is_none() && !req.save.is_empty();
+        // A plan to approve offers nothing to remember (D112).
+        let plan = crate::permission::plan_of(req, relayed).is_some();
+        let always = relayed && by.is_none() && !req.save.is_empty() && !plan;
         // When the phone can only answer "for this session", a Claude Code
         // prompt's lines say each rule is for this session.
-        let save = if relayed && by.is_some() {
+        let save = if plan {
+            Vec::new()
+        } else if relayed && by.is_some() {
             telchar_ai::claude_agent::relay::for_session(&req.save)
         } else {
             req.save.clone()
@@ -1796,6 +1836,7 @@ impl SlotAsker {
                 session: tap.session().to_string(),
                 race: race.clone(),
                 always,
+                plan,
             },
         );
         let mut ev = json!({"type": "permission", "id": id, "action": req.action,
@@ -1803,6 +1844,14 @@ impl SlotAsker {
         if always {
             ev["always"] = json!(true);
         }
+        // The options a phone may answer, as the terminal words them, each
+        // with its reply (D112): the app never has to guess.
+        let options: Vec<Value> =
+            crate::permission::phone_options(req, relayed, by.is_some(), always)
+                .into_iter()
+                .map(|(label, reply)| json!({"label": label, "reply": reply}))
+                .collect();
+        ev["options"] = json!(options);
         if let Some((d, cut)) = tap.diff_for(req) {
             ev["diff"] = json!(d);
             if cut {

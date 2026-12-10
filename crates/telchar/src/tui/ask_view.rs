@@ -9,10 +9,11 @@ use super::view::{cut, diff_lines, display_safe, fitted_rule, hard_wrap, wrap};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// The open dialog, when it is a permission ask drawn inline.
+/// The open dialog, when it is an ask drawn inline: a permission ask, a
+/// plan approval, or the model's questions (D112).
 pub fn open(app: &App) -> Option<&Modal> {
     app.modal()
-        .filter(|m| matches!(m, Modal::Permission { .. }))
+        .filter(|m| matches!(m, Modal::Permission { .. } | Modal::Question { .. }))
 }
 
 /// Most rows of an edit's diff the body shows; the rest is counted.
@@ -24,6 +25,18 @@ const DIFF_ROWS: usize = 400;
 /// nothing hides in it), and an edit's diff. It follows the transcript's
 /// last entry and scrolls with it.
 pub fn body(m: &Modal, width: usize) -> Vec<Line<'static>> {
+    if let Modal::Question { form, .. } = m {
+        // The questions' title; the questions themselves are the choice.
+        let p = theme::current();
+        let mut out = vec![Line::default()];
+        for row in hard_wrap(&display_safe(&form.title), width.max(8)) {
+            out.push(Line::from(Span::styled(
+                row,
+                Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+            )));
+        }
+        return out;
+    }
     let Modal::Permission {
         req,
         diff,
@@ -48,6 +61,30 @@ pub fn body(m: &Modal, width: usize) -> Vec<Line<'static>> {
             out.push(Line::from(Span::styled(row, Style::default().fg(p.accent))));
         }
     }
+    // A plan approval: the plan as markdown, as Claude wrote it (D112).
+    if let Some(plan) = shape.plan() {
+        // Who asks, when it isn't the turn on screen.
+        if let Some(h) = plan.heading {
+            for row in hard_wrap(&display_safe(h.trim_end()), w) {
+                out.push(Line::from(Span::styled(row, Style::default().fg(p.accent))));
+            }
+        }
+        out.push(Line::from(Span::styled(
+            cut("Ready to code? Here is Claude's plan:", w),
+            Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+        )));
+        out.extend(plan_lines(plan.text, w));
+        // Claude Code's reason, on a line of its own, never in the plan.
+        if let Some(r) = plan.reason {
+            for row in hard_wrap(&display_safe(r), w.saturating_sub(2)) {
+                out.push(Line::from(Span::styled(
+                    format!("  {row}"),
+                    Style::default().fg(p.muted),
+                )));
+            }
+        }
+        return out;
+    }
     out.push(Line::from(Span::styled(
         cut(&display_safe(&shape.kind()), w),
         Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
@@ -65,11 +102,38 @@ pub fn body(m: &Modal, width: usize) -> Vec<Line<'static>> {
     out
 }
 
+/// A plan's markdown rendered at `width`, then each span made safe to
+/// show: the markdown's character references (`&#x202E;`) are decoded by
+/// then, so bidi controls and invisible characters come out escaped
+/// wherever they came from (D112).
+pub fn plan_lines(plan: &str, width: usize) -> Vec<Line<'static>> {
+    super::markdown::render(plan, width)
+        .into_iter()
+        .map(|mut l| {
+            l.spans = std::mem::take(&mut l.spans)
+                .into_iter()
+                .map(|s| Span::styled(display_safe(&s.content), s.style))
+                .collect();
+            l
+        })
+        .collect()
+}
+
 /// The choice as drawn: its rows, and which option each row belongs to.
 pub struct Choice {
     pub lines: Vec<Line<'static>>,
     /// For each row, the option it shows (a click there answers it).
     pub rows: Vec<Option<Pick>>,
+    /// Its lines wrap when drawn (a question form's): `rows` is then
+    /// empty and the height is [`Choice::height`].
+    pub wrap: Option<usize>,
+}
+
+impl Choice {
+    /// The rows it takes.
+    pub fn height(&self) -> usize {
+        self.wrap.unwrap_or(self.lines.len())
+    }
 }
 
 /// How a row of the choice may be left out when the window is short:
@@ -103,6 +167,19 @@ const COMMENT_ROWS: usize = 3;
 /// transcript (`avail` is the transcript's rows without the ask), option 2
 /// isn't offered and a row says why (`fits`, which the keys read).
 pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) -> Choice {
+    if let Modal::Question { form, .. } = m {
+        // The form as it is drawn in a dialog, its rows wrapping, in at
+        // most `avail - 1` rows (at least one of the body stays in view).
+        let w = width.max(10);
+        let room = avail.saturating_sub(1).max(1);
+        let lines = form.lines(w, (width as u16, (room + 14) as u16), &app.keymap);
+        let rows = super::form::wrapped(&lines, w).min(room);
+        return Choice {
+            lines,
+            rows: Vec::new(),
+            wrap: Some(rows),
+        };
+    }
     let Modal::Permission {
         req,
         cursor,
@@ -117,6 +194,7 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
         return Choice {
             lines: Vec::new(),
             rows: Vec::new(),
+            wrap: None,
         };
     };
     let shape = Shape {
@@ -135,6 +213,7 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
     let amend = comments.on(*cursor) && !held;
     let show = |opts: &[Opt], reason: bool, scrolled: bool, tip: bool| {
         let flags = Flags {
+            plan: shape.plan().is_some(),
             held,
             amend,
             reason,
@@ -176,6 +255,7 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
     Choice {
         rows: rows.iter().map(|(_, _, o)| *o).collect(),
         lines: rows.into_iter().map(|(l, _, _)| l).collect(),
+        wrap: None,
     }
 }
 
@@ -198,6 +278,8 @@ fn squeezed(text: &str, w: usize, rows: usize) -> Vec<String> {
 /// What the choice's rows show besides the options.
 #[derive(Clone, Copy)]
 struct Flags {
+    /// A plan approval: "Would you like to proceed?".
+    plan: bool,
     /// Held back while you type.
     held: bool,
     /// Tab opens a comment on the highlighted option.
@@ -220,6 +302,7 @@ fn rows_for(
     f: Flags,
 ) -> Vec<(Line<'static>, Keep, Option<Pick>)> {
     let Flags {
+        plan,
         held,
         amend,
         reason,
@@ -251,7 +334,11 @@ fn rows_for(
             ))
         } else {
             Line::from(Span::styled(
-                "Do you want to proceed?",
+                if plan {
+                    "Would you like to proceed?"
+                } else {
+                    "Do you want to proceed?"
+                },
                 Style::default().add_modifier(Modifier::BOLD),
             ))
         },
@@ -378,25 +465,89 @@ pub fn draw_over(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &App,
     let body_rows = body
         .len()
         .min((area.height as usize / 3).max(2))
-        .min(room.saturating_sub(c.lines.len()));
-    let h = (c.lines.len() + body_rows + 1).min(area.height as usize) as u16;
+        .min(room.saturating_sub(c.height()));
+    let h = (c.height() + body_rows + 1).min(area.height as usize) as u16;
     let r = ratatui::layout::Rect {
         y: area.bottom().saturating_sub(h),
         height: h,
         ..area
     };
-    let mut lines: Vec<Line<'static>> = body[body.len() - body_rows..].to_vec();
-    lines.extend(c.lines);
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(p.warning));
+    let inner = block.inner(r);
     f.render_widget(Clear, r);
+    f.render_widget(block.style(Style::default().fg(p.text).bg(p.bg)), r);
+    let head: Vec<Line<'static>> = body[body.len() - body_rows..].to_vec();
+    let rows = (body_rows as u16).min(inner.height);
     f.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().fg(p.text).bg(p.bg))
-            .block(
-                Block::default()
-                    .borders(Borders::TOP)
-                    .border_style(Style::default().fg(p.warning)),
-            ),
-        r,
+        Paragraph::new(head),
+        ratatui::layout::Rect {
+            height: rows,
+            ..inner
+        },
     );
+    let rest = ratatui::layout::Rect {
+        y: inner.y + rows,
+        height: inner.height - rows,
+        ..inner
+    };
+    if c.wrap.is_some() {
+        // A question form: its keys and highlighted choice kept in view.
+        draw_form(f, rest, c.lines);
+    } else {
+        f.render_widget(Paragraph::new(c.lines), rest);
+    }
     app.ask_hits.borrow_mut().clear();
+}
+
+/// Draw a question form's `lines` in `r`, its rows wrapping. Too tall,
+/// its keys stay at the bottom and the rest scrolls to keep the
+/// highlighted choice (`❯`) in view.
+pub fn draw_form(f: &mut ratatui::Frame, r: ratatui::layout::Rect, lines: Vec<Line<'static>>) {
+    use ratatui::widgets::{Paragraph, Wrap};
+    let w = r.width as usize;
+    let all = super::form::wrapped(&lines, w);
+    if all <= r.height as usize {
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), r);
+        return;
+    }
+    // The keys: what follows the last blank row.
+    let split = lines
+        .iter()
+        .rposition(|l| l.spans.iter().all(|s| s.content.is_empty()))
+        .map(|i| i + 1)
+        .unwrap_or(lines.len());
+    let (head, foot) = lines.split_at(split);
+    let foot_rows = super::form::wrapped(foot, w).min(r.height as usize / 2);
+    let room = r.height as usize - foot_rows;
+    let at = head
+        .iter()
+        .position(|l| l.spans.first().is_some_and(|s| s.content == "❯ "))
+        .unwrap_or(0);
+    let before = super::form::wrapped(&head[..at], w);
+    let total = super::form::wrapped(head, w);
+    // The highlighted choice a third of the way down.
+    let skip = before
+        .saturating_sub(room / 3)
+        .min(total.saturating_sub(room));
+    let top = ratatui::layout::Rect {
+        height: room as u16,
+        ..r
+    };
+    let bottom = ratatui::layout::Rect {
+        y: r.y + room as u16,
+        height: foot_rows as u16,
+        ..r
+    };
+    f.render_widget(
+        Paragraph::new(head.to_vec())
+            .wrap(Wrap { trim: false })
+            .scroll((skip as u16, 0)),
+        top,
+    );
+    f.render_widget(
+        Paragraph::new(foot.to_vec()).wrap(Wrap { trim: false }),
+        bottom,
+    );
 }

@@ -108,33 +108,40 @@ impl Shape<'_> {
     /// Claude Code prompt it suggests nothing for, D112): then only Yes
     /// and No are offered.
     pub fn remember(&self) -> Option<(String, Vec<String>)> {
-        let req = self.req;
-        let saves = always_saves(req);
-        if req.save.is_empty() || saves.is_empty() {
-            return None;
-        }
-        if self.relayed {
-            let rows = if self.peer {
-                telchar_ai::claude_agent::relay::for_session(&saves)
-            } else {
-                saves
-            };
-            return (!rows.is_empty()).then(|| ("Yes, and don't ask again for:".to_string(), rows));
-        }
-        let rule = format!("{}: {}", req.action, saves.join(", "));
-        Some(if self.peer {
-            (format!("Yes, for this session: {rule}"), Vec::new())
-        } else {
-            (
-                format!("Yes, and don't ask again for: {rule} (this project)"),
-                Vec::new(),
-            )
-        })
+        telchar_core::permission::remember_option(self.req, self.relayed, self.peer)
+    }
+
+    /// The plan, when it is Claude Code's plan approval (D112).
+    pub fn plan(&self) -> Option<telchar_core::permission::Plan<'_>> {
+        telchar_core::permission::plan_of(self.req, self.relayed)
+    }
+
+    /// A plan approval this session's own turn asks: not a headless
+    /// agent's or another session's (`peer`), nor a Claude Code
+    /// background agent's. Only approving one switches to Build (D112).
+    pub fn own_plan(&self) -> bool {
+        !self.peer && self.plan().is_some_and(|p| p.heading.is_none())
     }
 
     /// The options, in order: Yes, "don't ask again" when there is
     /// anything to remember and `remember` (it fits, D108), and No.
     pub fn options(&self, remember: bool) -> Vec<Opt> {
+        // A plan approval: Claude Code's plan options (D112), but for auto
+        // mode and accepting edits, which come with D113.
+        if self.plan().is_some() {
+            return vec![
+                Opt {
+                    label: telchar_core::permission::PLAN_YES.into(),
+                    rows: Vec::new(),
+                    pick: Pick::Once,
+                },
+                Opt {
+                    label: telchar_core::permission::PLAN_NO.into(),
+                    rows: Vec::new(),
+                    pick: Pick::No,
+                },
+            ];
+        }
         let mut out = vec![Opt {
             label: "Yes".into(),
             rows: Vec::new(),
@@ -226,6 +233,14 @@ pub fn record(reply: &Reply, shape: &Shape<'_>, what: &str) -> String {
             .map(|c| format!(" · \"{}\"", one_line(c, 80)))
             .unwrap_or_default()
     };
+    if shape.plan().is_some() {
+        return match reply {
+            Reply::Reject(c) => format!("✗ Kept planning{}", said(c)),
+            Reply::Once(c) | Reply::Session(c) | Reply::Always(c) => {
+                format!("✓ Plan approved: edits are approved one by one{}", said(c))
+            }
+        };
+    }
     match reply {
         Reply::Once(c) => format!("✓ Allowed once · {what}{}", said(c)),
         Reply::Session(c) => format!("✓ Allowed for this session · {what}{}", said(c)),

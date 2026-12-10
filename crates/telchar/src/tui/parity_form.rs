@@ -458,7 +458,7 @@ fn oc_shows_a_compact_confirmation_summary() {
     let mut t = mount(staging("multiselect", json!({ "default": ["staging"] })));
     t.press(KeyCode::Right);
     let f = t.frame();
-    assert!(f.contains("enter submit"), "{f}");
+    assert!(f.contains("Enter to submit"), "{f}");
     assert!(!f.contains("Review") && !f.contains("Submit answers"));
     t.press(KeyCode::Enter);
     assert_eq!(t.replied(), Some(json!({ "targets": ["staging"] })));
@@ -479,21 +479,21 @@ fn oc_confirmation_fits_wrapped_answers_before_offering_scroll() {
         48,
         40,
     );
-    assert!(t.frame().contains("Include  Priority  Submit"));
+    assert!(t.frame().contains("✔ Include  ✔ Priority  ✔ Submit"));
     t.press(KeyCode::Right);
     t.press(KeyCode::Right);
     let f = t.frame();
     assert!(
-        f.contains("Priority: Now") && f.contains("enter submit"),
+        f.contains("Priority: Now") && f.contains("Enter to submit"),
         "{f}"
     );
-    assert!(!f.contains("↑↓ scroll"));
+    assert!(!f.contains("↑/↓ to scroll"));
     // (adapted) the dialog is centred: the review and its keys fit in it
     // without scrolling, right below the answers.
     let lines: Vec<&str> = f.lines().collect();
     let at = lines
         .iter()
-        .position(|l| l.contains("enter submit"))
+        .position(|l| l.contains("Enter to submit"))
         .unwrap();
     let first = lines.iter().position(|l| l.contains("Include: ")).unwrap();
     assert!(at - first <= 5, "{f}");
@@ -511,7 +511,7 @@ fn oc_pasting_on_a_custom_choice_opens_its_editor_without_submitting() {
     assert!(t.editing());
     assert_eq!(t.editor(), "production\nwest");
     let f = t.frame();
-    assert!(f.contains("production") && !f.contains("Type your own answer"));
+    assert!(f.contains("production") && !f.contains("Type something"));
     assert_eq!(t.reply(), None);
 }
 
@@ -543,7 +543,7 @@ fn oc_clipboard_shortcut_opens_a_custom_choice_editor_without_submitting() {
     assert!(!t.editing());
     t.app.on_paste("production\nwest");
     assert_eq!(t.editor(), "production\nwest");
-    assert!(!t.frame().contains("Type your own answer"));
+    assert!(!t.frame().contains("Type something"));
     assert_eq!(t.reply(), None);
 }
 
@@ -597,26 +597,26 @@ fn oc_typing_on_the_highlighted_custom_option_opens_it_without_losing_burst_inpu
 fn oc_enter_on_an_empty_custom_multiselect_option_clearly_enters_editing() {
     let mut t = custom_multi(json!({ "minItems": 1 }));
     t.press(KeyCode::Down);
-    assert!(t.frame().contains("enter edit"));
+    assert!(t.frame().contains("Enter to type"));
     t.press(KeyCode::Enter);
     assert!(t.editing());
     let f = t.frame();
     assert!(
-        f.contains("[✓] Type your own answer") && f.contains("enter done"),
+        f.contains("[✓] Type something") && f.contains("Enter to finish"),
         "{f}"
     );
-    assert!(f.contains("esc close") && !f.contains("↑↓ select"));
+    assert!(f.contains("Esc to close") && !f.contains("↑/↓ to navigate"));
 
     t.press(KeyCode::Esc);
     assert!(!t.editing());
-    assert!(t.frame().contains("[ ] Type your own answer"));
+    assert!(t.frame().contains("[ ] Type something"));
 
     t.press(KeyCode::Enter);
     assert!(t.editing());
     t.press(KeyCode::Enter);
     assert!(!t.editing());
     let f = t.frame();
-    assert!(f.contains("[ ] Type your own answer") && !f.contains("Select at least"));
+    assert!(f.contains("[ ] Type something") && !f.contains("Select at least"));
     assert_eq!(t.reply(), None);
 }
 
@@ -679,7 +679,7 @@ fn oc_committing_a_custom_multiselect_answer_keeps_one_editable_custom_row() {
     t.press(KeyCode::Enter);
     let f = t.frame();
     assert!(f.contains("2. [✓] production"), "{f}");
-    assert!(!f.contains("Type your own answer") && !f.contains("3."));
+    assert!(!f.contains("Type something") && !f.contains("3."));
     assert_eq!(t.reply(), None);
 }
 
@@ -752,7 +752,7 @@ fn oc_space_activates_the_custom_multiselect_option() {
     t.press(KeyCode::Down);
     t.press(KeyCode::Char(' '));
     assert!(t.editing());
-    assert!(t.frame().contains("[✓] Type your own answer"));
+    assert!(t.frame().contains("[✓] Type something"));
     assert_eq!(t.reply(), None);
 }
 

@@ -1268,7 +1268,7 @@ pub fn question_schema(questions: &[Question]) -> Value {
             let hint = if q.multiple {
                 "Add your own answer"
             } else {
-                "Type your own answer"
+                "Type something"
             };
             properties.insert(
                 format!("q{i}_custom"),

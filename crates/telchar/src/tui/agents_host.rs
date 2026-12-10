@@ -261,6 +261,30 @@ impl Runner {
         }
     }
 
+    /// A plan Claude Code asked was approved and its turn is over (D112):
+    /// go on in agent `to` (Build), but only from Plan, so an agent you
+    /// chose meanwhile stays. With background agents running, the change
+    /// waits for them silently, as a phone's agent change does (D109): no
+    /// dialog at the end of the turn.
+    pub(super) fn plan_approved(&mut self, to: &str) {
+        let before = self.current_agent();
+        if before != "plan" || telchar_core::agent::resolve(&self.loaded.config, to).is_none() {
+            return;
+        }
+        if let Err(e) = self.apply_agent(to) {
+            self.app.error(format!("{e:#}"));
+            return;
+        }
+        if !self.app.agents.is_empty()
+            && !self
+                .held_agent
+                .as_ref()
+                .is_some_and(|(s, _)| *s == self.session_id)
+        {
+            self.held_agent = Some((self.session_id.clone(), before));
+        }
+    }
+
     /// A first press of a quit key (D109): say a second one quits, and
     /// what quitting stops in every tab.
     pub(super) fn quit_armed(&mut self) {

@@ -351,7 +351,8 @@ a grant on the session may use all of them: every grant is control.
 {"id": "<node id>", "name": "my-mac", "version": "0.8.0", "protocol": 1,
  "features": ["watch", "control", "session_reply", "attachments", "undo", "diff", "jobs", "read_state",
               "media_meta", "detail_low", "tool_output", "snapshot_limit", "compression",
-              "session_files", "share_upload", "artifacts", "claude_always", "agents"],
+              "session_files", "share_upload", "artifacts", "claude_always", "agents",
+              "ask_comment"],
  "relay": "https://relay.example.com/",
  "addrs": ["192.168.1.20:61823", "100.64.0.7:61823"]}
 ```
@@ -394,6 +395,7 @@ listed:
 | `share_upload` | Sharing a document or image from the phone into the session, in resumable pieces, and `shared` on a message ([Sharing a file](#sharing-a-file)). |
 | `artifacts` | The session's bucket: its artifacts, the renderable files it wrote and the files shared into it, the `artifact` event, the snapshot's `artifacts`, the session list's `bucket`, and saving an item into the session's folder ([A session's artifacts](#a-sessions-artifacts)). |
 | `claude_always` | Answering `always` to a prompt Claude Code asks, one whose `permission` event has `"always": true` ([Answering prompts](#answering-prompts), [D108](decisions/d108.md)). |
+| `ask_comment` | A `permission` event's `options`, and a `comment` with any answer to it ([Answering prompts](#answering-prompts), [D112](decisions/d112.md)). |
 | `agents` | Claude Code's background agents ([D109](decisions/d109.md)): `agents` on each session, the [agents routes](#background-agents), the `agent_started`, `agent_progress` and `agent_ended` events, and `report` on a recorded report's `notice`. |
 | `sessions_host` | Starting, reopening and stopping background sessions ([Background sessions](#background-sessions)). Listed only while the host can start them. |
 
@@ -1240,6 +1242,45 @@ agents, which can ask between turns, [D109](decisions/d109.md)), `session`
 adds the `save` lines' rules for the rest of Claude Code's session only. 200 `{"ok": true}` when this answer won. Requests
 the secret-file guards always ask about (reading a `.env`, say) are
 answered the same way.
+
+**A comment with the answer** (on a machine with `ask_comment` in
+`features`, [D112](decisions/d112.md)): any reply may carry `comment`, at
+most 4096 bytes of UTF-8 (longer is 400 `bad_request`; blank is none),
+as the terminal lets its user add one. With `once`, `session` or
+`always` it reaches the model as the device's user's words, `<device>'s
+user approved this and said: …` (`a paired device` when the device has
+no name), as another session's comment does over the bus; with `reject`
+it is the reason, as `message` is (`message` wins when both are given).
+`always` with a comment is still only taken where the event says
+`"always": true`.
+
+```
+POST /v1/sessions/{id}/permissions/{pid}
+{"reply": "reject", "comment": "Write the test first"}
+```
+
+**The options a device may answer.** With `ask_comment`, the
+`permission` event's `options` lists them as the terminal words them,
+first first, each with the reply that answers it, so the app never
+guesses:
+
+```json
+"options": [{"label": "Yes", "reply": "once"},
+            {"label": "Yes, and don't ask again for:", "reply": "always"},
+            {"label": "No", "reply": "reject"}]
+```
+
+An option the hub would refuse isn't listed: Telchar's own prompt's
+"don't ask again" saves a rule, which only the terminal does
+([D42](../DECISIONLOG.md#d42)), and `always` is listed only when the
+event says `"always": true`. In a turn another session started, the
+middle option is `session`. Claude Code's plan approval (`action`
+`ExitPlanMode`; its `title` has the plan as markdown after its first
+line) lists `Yes, and manually approve edits` (`once`: once the turn
+ends, a session in Telchar's Plan agent goes on in Build) and `No, keep
+planning` (`reject`, with a comment saying what to change). It has no
+`save` and no `always`, and `always` or `session` for it is 400
+`bad_request`.
 
 ```
 POST /v1/sessions/{id}/questions/{qid}

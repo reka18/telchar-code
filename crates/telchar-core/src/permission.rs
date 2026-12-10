@@ -1263,6 +1263,129 @@ pub fn asked_between_turns() -> bool {
     BETWEEN.with(|r| r.get())
 }
 
+/// A plan Claude Code asks to start on (`ExitPlanMode`, D112), as its
+/// prompt's title holds it ([`plan_title`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan<'a> {
+    /// Who asks, when it isn't the turn on screen: a background agent's
+    /// heading, or a turn Claude Code started by itself.
+    pub heading: Option<&'a str>,
+    /// Claude Code's reason for asking, on one line, if it gave one.
+    pub reason: Option<&'a str>,
+    /// The plan, markdown as Claude wrote it.
+    pub text: &'a str,
+}
+
+/// The title of a plan approval asked under `heading` (D112): the plan on
+/// the lines after the first, so its markdown never mixes with the
+/// reason, which stays on the first line.
+pub fn plan_title(heading: &str, reason: Option<&str>, plan: &str) -> String {
+    let reason = reason
+        .map(|r| format!(" ({})", r.replace(['\n', '\r'], " ")))
+        .unwrap_or_default();
+    format!("{heading}ExitPlanMode{reason}:\n{plan}")
+}
+
+/// The plan of a prompt Claude Code asks to leave its plan mode with
+/// (`ExitPlanMode`, D112), from its [`plan_title`]: shown as markdown and
+/// answered with the plan options. `None` for any other prompt; only a
+/// relayed one is a plan.
+pub fn plan_of(req: &Request, relayed: bool) -> Option<Plan<'_>> {
+    if !relayed || req.action != "ExitPlanMode" {
+        return None;
+    }
+    let t = req.title.as_str();
+    let own = telchar_ai::claude_agent::relay::OWN_TURN_HEADING;
+    let (heading, rest) = if let Some(r) = t.strip_prefix(CLAUDE_CODE_ASKS) {
+        (None, r)
+    } else if let Some(r) = t.strip_prefix(own) {
+        (Some(own), r)
+    } else {
+        // A background agent's: its description has no `"` in it (they
+        // are made `'`).
+        let d = t.strip_prefix("Background agent \"")?;
+        let end = t.len() - d.len() + d.find("\" asks: ")? + "\" asks: ".len();
+        (Some(&t[..end]), &t[end..])
+    };
+    let rest = rest.strip_prefix("ExitPlanMode")?;
+    let (first, text) = rest.split_once('\n')?;
+    let reason = match first.strip_suffix(':')? {
+        "" => None,
+        r => Some(r.strip_prefix(" (")?.strip_suffix(')')?),
+    };
+    Some(Plan {
+        heading,
+        reason,
+        text,
+    })
+}
+
+/// A plan approval's options (D112): Claude Code's, but for auto mode and
+/// accepting edits, which arrive with D113.
+pub const PLAN_YES: &str = "Yes, and manually approve edits";
+/// A plan approval's No: Claude keeps planning, told what to change by a
+/// comment.
+pub const PLAN_NO: &str = "No, keep planning";
+
+/// Option 2 of a permission ask (D112), "don't ask again", when anything
+/// would be remembered: its label and the rows under it (what a Claude
+/// Code prompt saves, each where it applies, D108). `None` when nothing
+/// would be (no rule matches only this call, the signing plan, a Claude
+/// Code prompt it suggests nothing for, or a plan approval): then only
+/// Yes and No are offered. `peer`: a turn another session started, or a
+/// headless agent's ask, where it is "for this session", never saved
+/// (D24).
+pub fn remember_option(req: &Request, relayed: bool, peer: bool) -> Option<(String, Vec<String>)> {
+    let saves = always_saves(req);
+    if req.save.is_empty() || saves.is_empty() || plan_of(req, relayed).is_some() {
+        return None;
+    }
+    if relayed {
+        let rows = if peer {
+            telchar_ai::claude_agent::relay::for_session(&saves)
+        } else {
+            saves
+        };
+        return (!rows.is_empty()).then(|| ("Yes, and don't ask again for:".to_string(), rows));
+    }
+    let rule = format!("{}: {}", req.action, saves.join(", "));
+    Some(if peer {
+        (format!("Yes, for this session: {rule}"), Vec::new())
+    } else {
+        (
+            format!("Yes, and don't ask again for: {rule} (this project)"),
+            Vec::new(),
+        )
+    })
+}
+
+/// The options of a permission ask a phone may answer (D112,
+/// `ask_comment`), as the terminal words them, first first, each with the
+/// reply that answers it. Telchar's own prompt's "don't ask again" saves
+/// a rule, which only the terminal gives (D42), so it isn't listed; nor
+/// is "always" where the hub would refuse it (`always`: the event offers
+/// it). A plan approval has only its Yes and No.
+pub fn phone_options(
+    req: &Request,
+    relayed: bool,
+    peer: bool,
+    always: bool,
+) -> Vec<(String, &'static str)> {
+    if plan_of(req, relayed).is_some() {
+        return vec![(PLAN_YES.into(), "once"), (PLAN_NO.into(), "reject")];
+    }
+    let mut out = vec![("Yes".to_string(), "once")];
+    if let Some((label, _)) = remember_option(req, relayed, peer) {
+        if peer {
+            out.push((label, "session"));
+        } else if relayed && always {
+            out.push((label, "always"));
+        }
+    }
+    out.push(("No".into(), "reject"));
+    out
+}
+
 /// How the title of a prompt Claude Code asks (D96) starts. Only for
 /// people to read: what Telchar does with a prompt goes by [`relayed`],
 /// never by its title.
@@ -1839,6 +1962,103 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// D112: only Claude Code's own `ExitPlanMode`, relayed, is a plan,
+    /// whoever's heading it has; the reason stays out of the plan; its
+    /// options are the plan options, with nothing to remember.
+    #[test]
+    fn plans_and_phone_options() {
+        use telchar_ai::claude_agent::relay::{background_heading, OWN_TURN_HEADING};
+        let r = |action: &str, save: &[&str], title: &str| Request {
+            action: action.into(),
+            resources: vec![action.into()],
+            save: save.iter().map(|s| s.to_string()).collect(),
+            title: title.into(),
+            access: None,
+        };
+        let rule = ["in this project: allow ExitPlanMode"];
+        let text = "# Do it\n\n- one (two): three\n";
+        let plan = r(
+            "ExitPlanMode",
+            &rule,
+            &plan_title(CLAUDE_CODE_ASKS, None, text),
+        );
+        let p = plan_of(&plan, true).unwrap();
+        assert_eq!((p.heading, p.reason, p.text), (None, None, text));
+        assert_eq!(plan_of(&plan, false), None, "only when relayed");
+        assert_eq!(remember_option(&plan, true, false), None);
+        let labels = |o: Vec<(String, &'static str)>| o;
+        assert_eq!(
+            labels(phone_options(&plan, true, false, true)),
+            [
+                (PLAN_YES.to_string(), "once"),
+                (PLAN_NO.to_string(), "reject")
+            ]
+        );
+        // The reason on the first line, even one with newlines or `):`.
+        let why = r(
+            "ExitPlanMode",
+            &[],
+            &plan_title(CLAUDE_CODE_ASKS, Some("asked (twice):\nnow"), text),
+        );
+        let p = plan_of(&why, true).unwrap();
+        assert_eq!(p.reason, Some("asked (twice): now"));
+        assert_eq!(p.text, text);
+        // A background agent's, and a turn Claude Code started itself.
+        let bg = background_heading("lint \"all\" files");
+        for h in [bg.as_str(), OWN_TURN_HEADING] {
+            let q = r("ExitPlanMode", &[], &plan_title(h, None, text));
+            let p = plan_of(&q, true).unwrap();
+            assert_eq!((p.heading, p.text), (Some(h), text), "{h}");
+        }
+        // Not plans: no plan text, another tool, an unknown heading, a
+        // title that isn't a plan title.
+        for (action, title) in [
+            ("ExitPlanMode", "Claude Code asks: ExitPlanMode"),
+            ("ExitPlanMode", "Claude Code asks: ExitPlanMode: {}"),
+            ("Bash", "Claude Code asks: ExitPlanMode:\nx"),
+            ("ExitPlanMode", "Someone asks: ExitPlanMode:\nx"),
+            ("ExitPlanMode", "Claude Code asks: ExitPlanMode (x:\ny"),
+            (
+                "ExitPlanMode",
+                "Background agent \"x asks: ExitPlanMode:\ny",
+            ),
+        ] {
+            assert_eq!(plan_of(&r(action, &[], title), true), None, "{title}");
+        }
+        // A phone's options: Telchar's own "don't ask again" isn't one
+        // (D42); Claude Code's is "always" only where offered; a peer's
+        // is "session".
+        let own = r("shell", &["rm *"], "$ rm x");
+        assert_eq!(
+            phone_options(&own, false, false, false),
+            [("Yes".to_string(), "once"), ("No".to_string(), "reject")]
+        );
+        let peer = phone_options(&own, false, true, false);
+        assert_eq!(
+            peer.iter().map(|o| o.1).collect::<Vec<_>>(),
+            ["once", "session", "reject"]
+        );
+        let mcp = r(
+            "mcp__a__b",
+            &["in every folder: allow mcp__a__b"],
+            "Claude Code asks: mcp__a__b",
+        );
+        let replies =
+            |o: Vec<(String, &'static str)>| o.into_iter().map(|o| o.1).collect::<Vec<_>>();
+        assert_eq!(
+            replies(phone_options(&mcp, true, false, true)),
+            ["once", "always", "reject"]
+        );
+        assert_eq!(
+            replies(phone_options(&mcp, true, false, false)),
+            ["once", "reject"]
+        );
+        assert_eq!(
+            replies(phone_options(&mcp, true, true, false)),
+            ["once", "session", "reject"]
+        );
+    }
 
     /// The judgment `Gate::allows` made before saved approvals could be
     /// read once per search: every layer concatenated, read afresh.
