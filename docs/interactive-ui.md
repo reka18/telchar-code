@@ -140,13 +140,23 @@ transcript behind it. The tab strip, the header, the status line and the
 completion list ignore it.
 
 **Selecting text** ([D95](../DECISIONLOG.md#d95)). With the mouse on,
-Telchar selects transcript text itself:
+Telchar selects the text on its screen itself: the transcript (your
+prompts, replies, notices such as the welcome line or "Telchar is
+installed twice", errors), the tab strip, the header and the status line:
 
 - **drag** over it, and letting go copies it (`Copied 42 characters`);
 - **double-click** copies a word (a path such as `src/main.rs:42` counts
   as one), **triple-click** a line;
 - **dragging past the top or bottom** scrolls the transcript, and the
   selection grows with it;
+- a selection in the tab strip, the header or the status line stays
+  within it (the vertical tab strip's rows, or the header's or status
+  line's one row), and a resize drops it;
+- a line that wrapped onto several rows copies as the one line it is
+  (prompts, notices and errors), without the wrap's line breaks or the
+  indent of its later rows;
+- the drag still selects when the terminal keeps the click that brought
+  its window to the front (it then starts where the pointer first moved);
 - the selection stays highlighted until **Esc**, a click, or a key.
 
 It copies through the terminal (OSC 52), and on a Mac also with

@@ -2754,7 +2754,7 @@ impl Runner {
                     self.set_theme(&id, false);
                 }
             }
-            Ev::Resize => {}
+            Ev::Resize => self.app.resized(),
             Ev::Focus(f) => {
                 self.outside.focus = if f {
                     attention::Focus::Focused
