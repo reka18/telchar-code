@@ -197,11 +197,22 @@ async fn twice(e: &Env) -> Option<(Ui, String)> {
     let me = std::path::Path::new(crate::harness::BIN)
         .canonicalize()
         .unwrap();
+    // The other copy is in a folder no installer owns, so the notice says
+    // how to upgrade or remove it by hand (#261), quoting it as a shell
+    // word when it needs quoting.
+    let other = fake.canonicalize().unwrap().display().to_string();
+    let word = if other
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+~:@,".contains(c))
+    {
+        other.clone()
+    } else {
+        format!("'{}'", other.replace('\'', "'\\''"))
+    };
     let notice = format!(
-        "Telchar is installed twice: this is {} ({}), and PATH also has {} (0.0.1). `telchar` runs this one; remove the one you don't use.",
+        "Telchar is installed twice: this is {} ({}), and PATH also has {other} (0.0.1; install.sh or by hand: `{word} upgrade`, or `rm {word}`). `telchar` runs this one; remove the one you don't use.",
         me.display(),
         version(),
-        fake.canonicalize().unwrap().display()
     );
     Some((ui, notice))
 }
