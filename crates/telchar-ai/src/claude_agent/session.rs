@@ -12,7 +12,7 @@
 //! begins waits for it to end, and its messages never reach Telchar's
 //! reader.
 
-use super::probe::{version_error, Probe};
+use super::probe::{version_error_at, Probe};
 use super::process::{Guard, Handler, Process, Spawn};
 use super::query::Launch;
 use super::relay::By;
@@ -759,13 +759,14 @@ impl Session {
             let process = process.clone();
             let state = state.clone();
             let init = launch.initialize();
+            let executable = launch.executable.clone();
             tokio::spawn(async move {
                 let r = process.request(init).await.and_then(|init| {
                     if init["hooks_applied"] == true {
                         state.lock().unwrap().hooks_applied = true;
                     }
                     let probe = Probe::from_init(&init);
-                    if let Some(e) = version_error(probe.version.as_deref()) {
+                    if let Some(e) = version_error_at(probe.version.as_deref(), &executable) {
                         return Err(e);
                     }
                     Ok(probe)

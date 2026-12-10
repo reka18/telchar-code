@@ -46,18 +46,17 @@ pub const API: (&str, &str) = ("Use the API", "An Anthropic API key, billed per 
 
 /// What is said when a run without a terminal can't ask (`--headless`,
 /// `telchar run`, `telchar auth login` piped).
-pub const NO_TERMINAL: &str = "Claude Code isn't installed. At a terminal, run `telchar auth login claude-agent` to install it and sign in, or use `anthropic/…` with an API key.";
+pub const NO_TERMINAL: &str = telchar_ai::claude_agent::MISSING_UNATTENDED;
 
 /// A turn's error where nobody can be asked (`telchar run`,
 /// `--headless`): the missing-Claude-Code one becomes [`NO_TERMINAL`],
-/// which says where the install can happen. The interactive UI keeps the
-/// turn's own text and adds its `/login` notice; the phone's message is
-/// stage 2's.
+/// which says where the install can happen. The interactive UI (and a
+/// phone) keep the turn's own text, which says what to do at the
+/// computer; the UI adds its `/login` notice.
 pub fn without_terminal(e: anyhow::Error) -> anyhow::Error {
-    if format!("{e:#}").contains(telchar_ai::claude_agent::MISSING) {
-        anyhow!("{NO_TERMINAL}")
-    } else {
-        e
+    match telchar_ai::claude_agent::unattended(&format!("{e:#}")) {
+        Some(t) => anyhow!("{t}"),
+        None => e,
     }
 }
 
@@ -227,6 +226,13 @@ fn choose_on(term: &mut dyn Term, sign_out: bool) -> Option<Choice> {
             _ => Choice::SignOut,
         },
     )
+}
+
+/// The `telchar headless` wizard's pick: a [`Picked`] only while its
+/// step 4 asks "How do you want to use Claude?" with the subscription
+/// selected.
+pub fn picked_in_wizard(w: &crate::headless_wizard::wizard::Wizard) -> Option<Picked> {
+    w.subscription_picked().then_some(Picked(()))
 }
 
 /// `/login`'s pick: a [`Picked`] only when the dialog shows "Use your
@@ -406,7 +412,18 @@ pub struct Setup {
     /// The environment `claude` is looked for with (`PATH`, `HOME`,
     /// `$TELCHAR_CLAUDE_PATH`).
     pub env: std::collections::BTreeMap<String, String>,
+    /// Homebrew's `brew`, on macOS when it's on `PATH`: the second way to
+    /// install (D114, Q3).
+    pub brew: Option<PathBuf>,
     hooks: Hooks,
+}
+
+/// An executable `name` in the directories of `env`'s `PATH`.
+fn on_path(env: &std::collections::BTreeMap<String, String>, name: &str) -> Option<PathBuf> {
+    let path = env.get("PATH")?;
+    std::env::split_paths(path)
+        .map(|d| d.join(name))
+        .find(|p| telchar_core::format::is_executable(p))
 }
 
 impl Setup {
@@ -428,8 +445,18 @@ impl Setup {
             root: h.root || unsafe { libc::geteuid() } == 0,
             read_only: telchar_core::permission::read_only(),
             env: telchar_ai::claude_agent::process_env(),
+            brew: None,
             hooks: h,
         }
+        .with_brew()
+    }
+
+    /// `brew` looked for on this setup's `PATH`, on macOS only.
+    fn with_brew(mut self) -> Setup {
+        self.brew = (self.system.os == "macos")
+            .then(|| on_path(&self.env, "brew"))
+            .flatten();
+        self
     }
 
     /// The `claude` this setup finds.
@@ -452,6 +479,20 @@ pub async fn subscription(term: &mut dyn Term, setup: &Setup, picked: Picked) ->
     login(term, &found)
 }
 
+/// For a headless agent (the wizard): Claude Code installed when it's
+/// missing (the same confirmation, and the Homebrew row), without its
+/// login: the agent signs in with a token the wizard creates next.
+pub async fn install_for_agent(
+    term: &mut dyn Term,
+    setup: &Setup,
+    picked: Picked,
+) -> Option<Result<Found, Outcome>> {
+    match setup.find() {
+        Some(f) => Some(Ok(f)),
+        None => install_with_retry(term, setup, &picked).await,
+    }
+}
+
 /// Install, offering after a failure to try again, the API, or the manual
 /// steps.
 async fn install_with_retry(
@@ -464,7 +505,11 @@ async fn install_with_retry(
         return None;
     }
     loop {
-        match install(term, setup, picked).await {
+        let r = match how_to_install(term, setup)? {
+            How::Native => install(term, setup, picked).await,
+            How::Homebrew => brew_install(term, setup, picked).await,
+        };
+        match r {
             Ok(f) => return Some(Ok(f)),
             Err(Failure::Declined) => {
                 term.say("Nothing was installed.");
@@ -486,13 +531,120 @@ async fn install_with_retry(
                     0 => continue,
                     1 => return Some(Err(Outcome::UseApi)),
                     _ => {
-                        term.say(&manual_steps_here());
+                        term.say(&manual_steps(setup.brew.is_some()));
                         return None;
                     }
                 }
             }
         }
     }
+}
+
+/// The ways to install.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum How {
+    Native,
+    Homebrew,
+}
+
+/// The "How to install" rows, on macOS with `brew`: the native installer
+/// first, as Anthropic's docs recommend it.
+pub const HOW_ROWS: [(&str, &str); 2] = [
+    (
+        "Claude Code's installer",
+        "recommended by Anthropic; updates itself",
+    ),
+    (
+        "Homebrew",
+        "brew install --cask claude-code; doesn't update itself",
+    ),
+];
+
+/// Which way to install: asked only on macOS with `brew` (none else);
+/// `None` to stop.
+fn how_to_install(term: &mut dyn Term, setup: &Setup) -> Option<How> {
+    if setup.brew.is_none() || setup.read_only {
+        return Some(How::Native);
+    }
+    term.say("\nInstall Claude Code\n");
+    Some(
+        match pick(term, &HOW_ROWS, "Which (number, Enter for 1): ", Some(0))? {
+            0 => How::Native,
+            _ => How::Homebrew,
+        },
+    )
+}
+
+/// What the Homebrew row runs.
+pub const BREW_ARGS: [&str; 3] = ["install", "--cask", "claude-code"];
+
+/// The Homebrew row's confirmation.
+pub fn brew_confirmation() -> String {
+    "\
+Install Claude Code with Homebrew
+
+Telchar will run, as you:
+  brew install --cask claude-code
+
+Homebrew checks the download. Homebrew's copy doesn't update itself:
+update it with `brew upgrade claude-code`. Its cask follows Claude
+Code's stable channel, about a week behind the latest release.
+"
+    .to_string()
+}
+
+/// The Homebrew row: the refusals [`install`] has, the confirmation
+/// (default no), then `brew install --cask claude-code` as you.
+pub async fn brew_install(
+    term: &mut dyn Term,
+    setup: &Setup,
+    _picked: &Picked,
+) -> Result<Found, Failure> {
+    refusals(setup)?;
+    let Some(brew) = setup.brew.clone() else {
+        return Err(Failure::Refused("Homebrew isn't installed here.".into()));
+    };
+    let _lock = lock(&setup.lock, term).await?;
+    if let Some(f) = setup.find() {
+        return Ok(f);
+    }
+    term.say("");
+    term.say(&brew_confirmation());
+    match term.ask("Install it? [y/N] ") {
+        Some(a) if is_yes(&a) => {}
+        _ => return Err(Failure::Declined),
+    }
+    term.say("Running `brew install --cask claude-code`…\n");
+    let mut cmd = std::process::Command::new(&brew);
+    cmd.args(BREW_ARGS);
+    let status = crate::claude_token::run_interruptible(&mut cmd)
+        .map_err(|e| Failure::Failed(format!("running brew: {e}")))?;
+    if !status.success() {
+        return Err(Failure::Failed(format!(
+            "brew install --cask claude-code exited with {status}; its output is above"
+        )));
+    }
+    let Some(found) = setup.find() else {
+        return Err(Failure::Failed(
+            "brew install finished, but Telchar can't find claude on your PATH".into(),
+        ));
+    };
+    term.say(&format!("\nClaude Code at {}", found.path.display()));
+    Ok(found)
+}
+
+/// What stops an install before anything is fetched or run.
+fn refusals(setup: &Setup) -> Result<(), Failure> {
+    if setup.read_only {
+        return Err(Failure::Refused(read_only_steps()));
+    }
+    if setup.root {
+        return Err(Failure::Refused(ROOT.into()));
+    }
+    if !setup.home.is_absolute() {
+        return Err(Failure::Refused(NO_HOME.into()));
+    }
+    Ok(())
 }
 
 /// Why an install didn't happen.
@@ -667,15 +819,7 @@ pub async fn install(
     setup: &Setup,
     _picked: &Picked,
 ) -> Result<Found, Failure> {
-    if setup.read_only {
-        return Err(Failure::Refused(read_only_steps()));
-    }
-    if setup.root {
-        return Err(Failure::Refused(ROOT.into()));
-    }
-    if !setup.home.is_absolute() {
-        return Err(Failure::Refused(NO_HOME.into()));
-    }
+    refusals(setup)?;
     let platform = release::platform(setup.system).map_err(Failure::Refused)?;
     if platform.ends_with("-musl") && !has_shell() {
         return Err(Failure::Refused(
@@ -888,7 +1032,9 @@ pub const LOGIN_ROWS: [(&str, &str); 2] = [
 /// Sign in a working `claude`: its version checked first.
 pub fn login(term: &mut dyn Term, found: &Found) -> Outcome {
     let version = reported_version(&found.path).ok();
-    if let Some(why) = telchar_ai::claude_agent::probe::version_error(version.as_deref()) {
+    if let Some(why) =
+        telchar_ai::claude_agent::probe::version_error_at(version.as_deref(), &found.path)
+    {
         term.say(&why);
         return Outcome::Stopped;
     }

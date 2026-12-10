@@ -62,6 +62,34 @@ fn at_least(version: &str, minimum: &str) -> bool {
 
 /// Why this Claude Code cannot run a chat, if it cannot.
 pub fn version_error(version: Option<&str>) -> Option<String> {
+    version_error_with(version, "claude update")
+}
+
+/// [`version_error`] for the copy at `claude`: a Homebrew cask's says
+/// `brew upgrade claude-code`, since that copy doesn't update itself
+/// (D114).
+pub fn version_error_at(version: Option<&str>, claude: &std::path::Path) -> Option<String> {
+    version_error_with(version, update_command(claude))
+}
+
+/// How the copy at `claude` is updated.
+pub fn update_command(claude: &std::path::Path) -> &'static str {
+    if homebrew_copy(claude) {
+        "brew upgrade claude-code"
+    } else {
+        "claude update"
+    }
+}
+
+/// Whether `claude` is Homebrew's cask (it resolves into a `Caskroom`).
+pub fn homebrew_copy(claude: &std::path::Path) -> bool {
+    std::fs::canonicalize(claude)
+        .unwrap_or_else(|_| claude.to_path_buf())
+        .components()
+        .any(|c| c.as_os_str() == "Caskroom")
+}
+
+fn version_error_with(version: Option<&str>, update: &str) -> Option<String> {
     if version.is_some_and(|v| at_least(v, MINIMUM_VERSION)) {
         return None;
     }
@@ -70,7 +98,7 @@ pub fn version_error(version: Option<&str>) -> Option<String> {
         None => "Claude Code did not report its version, so compatibility could not be checked."
             .to_string(),
     };
-    Some(format!("{what} Run `claude update`."))
+    Some(format!("{what} Run `{update}`."))
 }
 
 /// Only a missing credential counts as logged out.

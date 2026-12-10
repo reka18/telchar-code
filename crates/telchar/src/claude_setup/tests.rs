@@ -101,6 +101,7 @@ impl World {
             root: false,
             read_only: false,
             env,
+            brew: None,
             hooks: Hooks {
                 base: Some(server.url.clone()),
                 key: Some(key_file),
@@ -763,9 +764,10 @@ fn with_no_hooks_set_the_real_server_and_key_are_used() {
 
 /// [`install`] needs a [`Picked`], and only the pick makes one: in this
 /// module, only `choose_on` (behind [`choose`], which needs the real
-/// terminal) and [`picked_in_dialog`] construct it; outside it, only
-/// `telchar auth login`'s code (cli.rs) calls `choose`, and only the TUI's
-/// host calls `picked_in_dialog`.
+/// terminal), [`picked_in_wizard`] and [`picked_in_dialog`] construct it;
+/// outside it, only `telchar auth login`'s code (cli.rs) calls `choose`,
+/// only the headless wizard's terminal loop calls `picked_in_wizard`, and
+/// only the TUI's host calls `picked_in_dialog`.
 #[test]
 fn only_the_sign_in_picks_make_the_install_token() {
     let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -784,7 +786,10 @@ fn only_the_sign_in_picks_make_the_install_token() {
             makers.push(current.clone());
         }
     }
-    assert_eq!(makers, ["choose_on", "picked_in_dialog"]);
+    assert_eq!(
+        makers,
+        ["choose_on", "picked_in_wizard", "picked_in_dialog"]
+    );
     assert!(
         module.contains("pub struct Picked(());"),
         "its field is private"
@@ -805,11 +810,17 @@ fn only_the_sign_in_picks_make_the_install_token() {
     let mut callers = Vec::new();
     for f in &files {
         let rel = f.strip_prefix(&here).unwrap().display().to_string();
-        if rel.starts_with("claude_setup/") {
+        // This module, and tests (which only check what the functions
+        // return).
+        if rel.starts_with("claude_setup/") || rel.ends_with("_tests.rs") {
             continue;
         }
         let text = std::fs::read_to_string(f).unwrap();
-        for call in ["claude_setup::choose(", "claude_setup::picked_in_dialog("] {
+        for call in [
+            "claude_setup::choose(",
+            "claude_setup::picked_in_dialog(",
+            "claude_setup::picked_in_wizard(",
+        ] {
             if text.contains(call) {
                 callers.push(format!("{rel}: {call}"));
             }
@@ -824,6 +835,7 @@ fn only_the_sign_in_picks_make_the_install_token() {
         callers,
         [
             "cli.rs: claude_setup::choose(",
+            "headless_wizard/mod.rs: claude_setup::picked_in_wizard(",
             "tui/mod.rs: claude_setup::picked_in_dialog(",
         ]
     );
@@ -933,4 +945,165 @@ fn a_refused_exec_is_explained() {
     assert!(m.contains("mounted noexec"), "{m}");
     let e = anyhow!("something else");
     assert!(!format!("{:#}", noexec(e, Path::new("/x"))).contains("noexec"));
+}
+
+impl World {
+    /// A fake `brew` (D114 Q3) that installs a cask reporting `version`
+    /// into this world's PATH folder; the setup is a Mac with it.
+    fn with_brew(&mut self, version: &str) -> (PathBuf, PathBuf) {
+        let root = self.home.parent().unwrap().to_path_buf();
+        let bin = PathBuf::from(self.setup.env["PATH"].clone());
+        let log = root.join("brew.log");
+        let brew_dir = root.join("homebrew/bin");
+        std::fs::create_dir_all(&brew_dir).unwrap();
+        let brew = fake::fake_brew(&brew_dir, version, &log, &root.join("homebrew"), &bin);
+        self.setup.system.os = "macos";
+        self.setup.brew = Some(brew.clone());
+        (brew, log)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_homebrew_row_runs_exactly_brew_install_cask_after_yes() {
+    let mut w = World::new();
+    let (_, log) = w.with_brew(VERSION);
+    let mut t = FakeTerm::new(&[Some("2"), Some("y")]);
+    let found = match install_with_retry(&mut t, &w.setup, &Picked(())).await {
+        Some(Ok(f)) => f,
+        other => panic!("{other:?}: {}", t.said),
+    };
+    // Exactly one run, with exactly these arguments.
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "install --cask claude-code\n"
+    );
+    assert!(telchar_ai::claude_agent::probe::homebrew_copy(&found.path));
+    // The native installer is first, and Homebrew's copy doesn't update
+    // itself.
+    for want in [
+        "1. Claude Code's installer",
+        "recommended by Anthropic; updates itself",
+        "2. Homebrew",
+        "Install Claude Code with Homebrew",
+        "Telchar will run, as you:\n  brew install --cask claude-code",
+        "Homebrew's copy doesn't update itself",
+        "brew upgrade claude-code",
+    ] {
+        assert!(t.said.contains(want), "{want:?} not in:\n{}", t.said);
+    }
+    assert_eq!(t.asked[1], "Install it? [y/N] ");
+    // Nothing came from downloads.claude.ai.
+    assert!(w.server.hits().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_homebrew_row_defaults_to_no_and_is_refused_as_root() {
+    for answer in [Some(""), Some("n"), None] {
+        let mut w = World::new();
+        let (_, log) = w.with_brew(VERSION);
+        let mut t = FakeTerm::new(&[Some("2"), answer]);
+        assert_eq!(
+            install_with_retry(&mut t, &w.setup, &Picked(())).await,
+            None
+        );
+        assert!(!log.exists(), "{answer:?}: brew ran");
+        assert!(t.said.contains("Nothing was installed."), "{}", t.said);
+    }
+    let mut w = World::new();
+    let (_, log) = w.with_brew(VERSION);
+    w.setup.root = true;
+    let r = brew_install(&mut FakeTerm::new(&[Some("y")]), &w.setup, &Picked(())).await;
+    assert_eq!(r, Err(Failure::Refused(ROOT.into())));
+    assert!(!log.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_brew_offers_retry_the_api_and_the_manual_steps() {
+    let mut w = World::new();
+    let (_, log) = w.with_brew(VERSION);
+    std::fs::write(&log, "fail\n").unwrap();
+    let mut t = FakeTerm::new(&[Some("2"), Some("y"), Some("3")]);
+    assert_eq!(
+        install_with_retry(&mut t, &w.setup, &Picked(())).await,
+        None
+    );
+    assert!(
+        t.said.contains("brew install --cask claude-code exited"),
+        "{}",
+        t.said
+    );
+    // The manual steps name Homebrew's line, since brew is here.
+    assert!(
+        t.said.contains("brew install --cask claude-code\n"),
+        "{}",
+        t.said
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_native_row_is_still_the_default_with_brew() {
+    let mut w = World::new();
+    let (_, log) = w.with_brew(VERSION);
+    // Back on Linux's platform for the fake release, keeping brew set.
+    w.setup.system.os = "linux";
+    let mut t = FakeTerm::new(&[Some(""), Some("y")]);
+    assert!(matches!(
+        install_with_retry(&mut t, &w.setup, &Picked(())).await,
+        Some(Ok(_))
+    ));
+    assert!(!log.exists(), "brew ran");
+    assert!(w.server.binary_fetched());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_brew_there_is_no_homebrew_row() {
+    let w = World::new();
+    let mut t = FakeTerm::new(&[Some("y")]);
+    assert!(matches!(
+        install_with_retry(&mut t, &w.setup, &Picked(())).await,
+        Some(Ok(_))
+    ));
+    assert!(!t.said.contains("Homebrew"), "{}", t.said);
+    assert_eq!(t.asked, ["Install it? [y/N] "]);
+}
+
+#[test]
+fn brew_is_looked_for_only_on_a_mac() {
+    let w = World::new();
+    let root = w.home.parent().unwrap().to_path_buf();
+    let bin = PathBuf::from(w.setup.env["PATH"].clone());
+    telchar_test_support::write_executable(bin.join("brew"), "#!/bin/sh\nexit 0\n");
+    let mut mac = w.setup.clone();
+    mac.system.os = "macos";
+    assert_eq!(mac.with_brew().brew, Some(bin.join("brew")));
+    let mut linux = w.setup.clone();
+    linux.system.os = "linux";
+    assert_eq!(linux.with_brew().brew, None);
+    // Not on PATH: none.
+    let mut elsewhere = w.setup.clone();
+    elsewhere.system.os = "macos";
+    elsewhere
+        .env
+        .insert("PATH".into(), root.join("nothing").display().to_string());
+    assert_eq!(elsewhere.with_brew().brew, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cask_below_the_minimum_is_told_to_brew_upgrade() {
+    let mut w = World::new();
+    w.with_brew("2.0.1");
+    let mut t = FakeTerm::new(&[Some("2"), Some("y")]);
+    let found = match install_with_retry(&mut t, &w.setup, &Picked(())).await {
+        Some(Ok(f)) => f,
+        other => panic!("{other:?}"),
+    };
+    let mut t = FakeTerm::new(&[]);
+    assert_eq!(login(&mut t, &found), Outcome::Stopped);
+    assert!(t.said.contains("2.0.1 is too old"), "{}", t.said);
+    assert!(
+        t.said.contains("Run `brew upgrade claude-code`."),
+        "{}",
+        t.said
+    );
+    assert!(!t.said.contains("claude update"), "{}", t.said);
 }

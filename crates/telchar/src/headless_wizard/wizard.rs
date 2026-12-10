@@ -117,6 +117,8 @@ pub trait Backend {
     fn secrets_ok(&self, server: &str) -> Result<(), String>;
     /// Agent `agent`'s worktrees of repository `repo`.
     fn worktrees(&self, agent: &str, repo: &Path) -> Vec<WorktreeRow>;
+    /// The `claude` Telchar would run, if Claude Code is installed (D114).
+    fn claude(&self) -> Option<telchar_ai::claude_agent::Found>;
     /// The user's per-repo config files that match repository `repo`, by
     /// file name.
     fn repo_config(&self, repo: &Path) -> Result<Vec<String>, String>;
@@ -148,6 +150,8 @@ pub enum Screen {
     Folder,
     Repository,
     Provider,
+    /// Claude with no Claude Code here: the API or a subscription (D114).
+    ClaudeChoice,
     BaseUrl,
     Method,
     Credential,
@@ -168,6 +172,7 @@ impl Screen {
             Screen::Folder => 2,
             Screen::Repository => 3,
             Screen::Provider
+            | Screen::ClaudeChoice
             | Screen::BaseUrl
             | Screen::Method
             | Screen::Credential
@@ -186,6 +191,7 @@ impl Screen {
             Screen::Folder => "Its folder",
             Screen::Repository => "Where it works",
             Screen::Provider => "Provider",
+            Screen::ClaudeChoice => "Provider: how you use Claude",
             Screen::BaseUrl => "Provider: the gateway's URL",
             Screen::Method => "Provider: how it signs in",
             Screen::Credential => "Provider: its sign-in",
@@ -209,6 +215,10 @@ pub enum Action {
     /// Run `claude setup-token` on the terminal, then
     /// [`Wizard::token_made`].
     SetupToken,
+    /// Install Claude Code on the terminal (the user picked their
+    /// subscription with no Claude Code here), then create a token: see
+    /// [`Wizard::claude_installed`].
+    InstallClaude,
     /// Save this, then [`Wizard::finished`].
     Save(Box<Plan>),
     /// Leave the done screen.
@@ -292,6 +302,10 @@ pub struct RowView {
     /// Said beside it, dimmed.
     pub hint: String,
 }
+
+/// "How do you want to use Claude?" in step 4 (D114).
+pub const CLAUDE_ROWS: [(&str, &str); 2] =
+    [crate::claude_setup::SUBSCRIPTION, crate::claude_setup::API];
 
 /// The deny rules offered to every agent.
 pub const OFFERED_DENY: &[(&str, &str)] = &[
@@ -378,6 +392,9 @@ pub struct Wizard {
     /// The review's per-repo config files: repository, file name, and
     /// whether it's copied.
     pub repo_files: Vec<(String, String, bool)>,
+    /// The folder added to the agent's saved `PATH` so its service finds
+    /// Claude Code (D114), said on the review.
+    pub path_added: Option<PathBuf>,
 }
 
 fn key_is(k: &KeyEvent, code: KeyCode) -> bool {
@@ -528,6 +545,7 @@ impl Wizard {
             to_review: false,
             prune: Vec::new(),
             repo_files: Vec::new(),
+            path_added: None,
             a,
         };
         if w.a.path.is_none() {
@@ -756,9 +774,11 @@ impl Wizard {
                 }
                 Action::None
             }
-            Screen::Provider | Screen::Method | Screen::Model | Screen::Effort => {
-                self.pick_key(k, b)
-            }
+            Screen::Provider
+            | Screen::ClaudeChoice
+            | Screen::Method
+            | Screen::Model
+            | Screen::Effort => self.pick_key(k, b),
             Screen::Credential | Screen::Mode | Screen::Permissions | Screen::Identity => {
                 self.form_key(k, b)
             }
@@ -1090,6 +1110,7 @@ impl Wizard {
     fn pick_len(&self) -> usize {
         match self.screen {
             Screen::Provider => self.shown_providers().len(),
+            Screen::ClaudeChoice => CLAUDE_ROWS.len(),
             Screen::Method => self.provider().map_or(0, |p| p.methods.len()),
             Screen::Model => self.shown_models().len(),
             Screen::Effort => self.efforts.len() + 1,
@@ -1104,7 +1125,7 @@ impl Wizard {
             KeyCode::Down => self.cursor = (self.cursor + 1).min(n.saturating_sub(1)),
             KeyCode::PageUp => self.cursor = self.cursor.saturating_sub(10),
             KeyCode::PageDown => self.cursor = (self.cursor + 10).min(n.saturating_sub(1)),
-            KeyCode::Enter => self.choose(b),
+            KeyCode::Enter => return self.choose(b),
             _ => {
                 let filters = matches!(self.screen, Screen::Provider | Screen::Model);
                 if filters && edit_text(&mut self.filter, &k) {
@@ -1115,7 +1136,7 @@ impl Wizard {
         Action::None
     }
 
-    fn choose(&mut self, b: &dyn Backend) {
+    fn choose(&mut self, b: &dyn Backend) -> Action {
         match self.screen {
             Screen::Provider => {
                 let Some(p) = self
@@ -1124,7 +1145,7 @@ impl Wizard {
                     .map(|p| (*p).clone())
                 else {
                     self.note = "no provider matches".into();
-                    return;
+                    return Action::None;
                 };
                 if self.a.provider.as_deref() != Some(&p.id) {
                     // Another provider: its model, effort, URL and sign-in
@@ -1139,7 +1160,23 @@ impl Wizard {
                         self.a.claude_tools = None;
                     }
                 }
-                self.after_provider(b);
+                let claude =
+                    p.id == "anthropic" || p.id == telchar_core::providers::claude_agent::ID;
+                match b.claude() {
+                    // Claude with no Claude Code here: ask first (D114).
+                    None if claude => self.go(b, Screen::ClaudeChoice),
+                    Some(found) if p.id == telchar_core::providers::claude_agent::ID => {
+                        self.claude_on_path(&found);
+                        self.after_provider(b);
+                    }
+                    _ => self.after_provider(b),
+                }
+            }
+            Screen::ClaudeChoice => {
+                if self.cursor == 0 {
+                    return Action::InstallClaude;
+                }
+                self.use_api(b);
             }
             Screen::Method => {
                 self.method = self.cursor;
@@ -1157,14 +1194,14 @@ impl Wizard {
                             typed.to_string()
                         } else {
                             self.note = "no model matches".into();
-                            return;
+                            return Action::None;
                         }
                     }
                 };
                 if chosen.is_empty() || chosen.chars().any(|c| c.is_whitespace() || c.is_control())
                 {
                     self.note = "a model's id has no blanks".into();
-                    return;
+                    return Action::None;
                 }
                 if self.a.model.as_deref() != Some(&chosen) {
                     self.a.effort = None;
@@ -1181,6 +1218,7 @@ impl Wizard {
             }
             _ => {}
         }
+        Action::None
     }
 
     /// The rows of the form on this screen.
@@ -1819,6 +1857,89 @@ impl Wizard {
         }
     }
 
+    /// Whether step 4 asks "How do you want to use Claude?" with the
+    /// subscription selected: what [`crate::claude_setup::picked_in_wizard`]
+    /// requires before an install.
+    pub fn subscription_picked(&self) -> bool {
+        self.screen == Screen::ClaudeChoice && self.cursor == 0
+    }
+
+    /// The API instead of a subscription: Anthropic's key entry.
+    pub fn use_api(&mut self, b: &dyn Backend) {
+        let Some(p) = self.providers.iter().find(|p| p.id == "anthropic").cloned() else {
+            self.note = "Anthropic isn't offered here".into();
+            return;
+        };
+        if self.a.provider.as_deref() != Some("anthropic") {
+            self.a.provider = Some(p.id.clone());
+            self.a.model = None;
+            self.a.effort = None;
+            self.a.claude_tools = None;
+            self.cred = Cred::None;
+        }
+        self.method = p
+            .methods
+            .iter()
+            .position(|m| m.kind == Kind::Key)
+            .unwrap_or(0);
+        self.go(b, Screen::Credential);
+    }
+
+    /// Make sure the agent's saved `PATH` has the folder `claude` is in,
+    /// so its service finds it; the review says so when it's added.
+    fn claude_on_path(&mut self, found: &telchar_ai::claude_agent::Found) {
+        let Some(dir) = found.path.parent() else {
+            return;
+        };
+        let path = self.a.path.clone().unwrap_or_default();
+        if std::env::split_paths(&path).any(|d| d == dir) {
+            return;
+        }
+        self.a.path = Some(if path.is_empty() {
+            dir.display().to_string()
+        } else {
+            format!("{path}:{}", dir.display())
+        });
+        self.path_added = Some(dir.to_path_buf());
+    }
+
+    /// Claude Code was installed for the subscription: the agent uses
+    /// `claude-agent` with a Claude Code token (the default for headless
+    /// agents, D114 Q4), from `token` (`claude setup-token` run after the
+    /// install), and its `PATH` finds the copy.
+    pub fn claude_installed(
+        &mut self,
+        b: &dyn Backend,
+        found: &telchar_ai::claude_agent::Found,
+        token: Result<Option<String>, String>,
+    ) {
+        let id = telchar_core::providers::claude_agent::ID;
+        let Some(p) = self.providers.iter().find(|p| p.id == id).cloned() else {
+            self.note = "Claude Code is installed, but its provider isn't offered here".into();
+            return;
+        };
+        if self.a.provider.as_deref() != Some(id) {
+            self.a.provider = Some(id.to_string());
+            self.a.model = None;
+            self.a.effort = None;
+            self.a.base_url = None;
+        }
+        self.cred = Cred::None;
+        self.method = p
+            .methods
+            .iter()
+            .position(|m| m.kind == Kind::ClaudeToken { create: true })
+            .or_else(|| {
+                p.methods
+                    .iter()
+                    .position(|m| matches!(m.kind, Kind::ClaudeToken { .. }))
+            })
+            .unwrap_or(0);
+        self.claude_on_path(found);
+        self.go(b, Screen::Credential);
+        self.token_made(b, token);
+    }
+
     /// The plan the review screen saves, checked.
     pub fn plan(&self, b: &dyn Backend) -> Result<Plan, String> {
         let mut a = self.a.clone();
@@ -1914,6 +2035,12 @@ impl Wizard {
             out.push(format!("Gateway       {u}"));
         }
         out.push(format!("Sign-in       {}", self.cred.describe()));
+        if let Some(d) = &self.path_added {
+            out.push(format!(
+                "PATH          adds {}, where Claude Code is, to its saved PATH",
+                shown(d, &home)
+            ));
+        }
         out.push(format!(
             "Agent         {}{}",
             a.agent.clone().unwrap_or_else(|| "build".into()),
@@ -2222,6 +2349,24 @@ impl Wizard {
                     });
                 }
             }
+            Screen::ClaudeChoice => {
+                out.push(Line::styled(
+                    crate::claude_setup::CHOICE_TITLE.to_string(),
+                    bold,
+                ));
+                out.push(Line::from(
+                    "Claude Code isn't installed here. A subscription needs it; the agent then signs in with a Claude Code token.",
+                ));
+                out.push(Line::from(""));
+                for (i, (label, detail)) in CLAUDE_ROWS.iter().enumerate() {
+                    let s = format!("  {label:<30}{detail}");
+                    out.push(if i == self.cursor {
+                        Line::styled(s, rev)
+                    } else {
+                        Line::from(s)
+                    });
+                }
+            }
             Screen::Method => {
                 out.push(Line::styled("How should it sign in?".to_string(), bold));
                 if let Some(p) = self.provider() {
@@ -2371,7 +2516,9 @@ impl Wizard {
             },
             Screen::Folder => "Enter next  Esc back",
             Screen::Provider | Screen::Model => "type to filter  ↑↓ move  Enter choose  Esc back",
-            Screen::Method | Screen::Effort => "↑↓ move  Enter choose  Esc back",
+            Screen::Method | Screen::Effort | Screen::ClaudeChoice => {
+                "↑↓ move  Enter choose  Esc back"
+            }
             Screen::Credential | Screen::Mode | Screen::Permissions | Screen::Identity => {
                 "↑↓ move  Space or ← → change  type to edit  Enter next  Esc back"
             }

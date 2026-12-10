@@ -324,6 +324,14 @@ does what `https://claude.ai/install.sh` does, doing the checks itself:
    `claude install <version>` for the version it showed, as you;
 4. it removes the download folder, whatever happened.
 
+On macOS with `brew` on `PATH`, Telchar first asks which way to install:
+*Claude Code's installer* (recommended by Anthropic; it updates itself),
+or *Homebrew*, which shows `brew install --cask claude-code`, says that
+Homebrew's copy doesn't update itself (`brew upgrade claude-code`) and
+follows Claude Code's stable channel, and asks, default no; on yes it
+runs that command as you. A Homebrew copy below Telchar's minimum version
+is told to run `brew upgrade claude-code` rather than `claude update`.
+
 Nothing is piped into a shell. Ctrl-C stops the install, not Telchar.
 Then comes the login: Claude Code's own (`claude auth login`, the
 default) or a Claude Code token, and the models. A failure says which
@@ -332,8 +340,15 @@ step failed and offers to try again, the API, or the manual steps.
 It never installs as root or with `sudo`, from piped input, in a
 `--read-only` process (which shows the manual steps instead), in a
 headless run (`telchar run`, `--headless`), or because a model, a tool,
-the bus or a phone asked: a turn on `claude-agent` without `claude` fails,
-and the UI's notice points to `/login`. A `claude` that isn't on `PATH`
+the bus or a phone asked. A turn on `claude-agent` without `claude` fails
+with "Claude Code isn't installed on this computer. At its terminal, type
+/login and choose Claude to install it or use an API key.", which a phone
+shows too, and the UI's notice points to `/login`. Where nobody can be
+asked (`telchar run`, `--headless`, a headless agent's answer to a
+request) it says to run `telchar auth login claude-agent` at a terminal,
+or to use `anthropic/…` with an API key. The [`telchar headless`
+wizard](headless-agents.md) asks the same question, installs the same way,
+then creates a Claude Code token for the agent. A `claude` that isn't on `PATH`
 is still found at `~/.local/bin/claude`, and `/login` and `telchar auth
 list` say which copy is used.
 
