@@ -160,7 +160,7 @@ fn ctx<'a>(root: &Path, gate: &'a Gate) -> Ctx<'a> {
 }
 
 fn gate(rules: Vec<Rule>) -> Gate {
-    Gate::new(rules, Arc::new(Fixed(Reply::Once)))
+    Gate::new(rules, Arc::new(Fixed(Reply::Once(None))))
 }
 
 fn run_tool(rt: &tokio::runtime::Runtime, c: &Ctx, name: &str, input: serde_json::Value) -> String {

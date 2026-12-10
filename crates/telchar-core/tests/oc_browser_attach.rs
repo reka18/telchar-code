@@ -234,7 +234,7 @@ async fn oc_browser_idle_eviction_ends_the_browser_attachment_and_permits_a_fres
 fn a_browser_grant_never_lifts_a_configured_deny() {
     let f = fixture(None);
     let rules = vec![Rule::new("browser", "https://blocked.test/*", Effect::Deny)];
-    let (g, asked) = gate(&f.browsers, "ses_deny", rules, Reply::Once);
+    let (g, asked) = gate(&f.browsers, "ses_deny", rules, Reply::Once(None));
     let _a = f.browsers.attach("ses_deny", "conn").unwrap();
     assert!(matches!(
         f.browsers
@@ -256,7 +256,7 @@ fn a_browser_grant_never_lifts_a_built_in_or_policy_deny() {
         .unwrap()];
     for (i, rules) in [builtin, policy].into_iter().enumerate() {
         let id = format!("ses_floor_{i}");
-        let (g, asked) = gate(&f.browsers, &id, rules, Reply::Once);
+        let (g, asked) = gate(&f.browsers, &id, rules, Reply::Once(None));
         let _a = f.browsers.attach(&id, "conn").unwrap();
         assert!(matches!(
             f.browsers.open(&g, &id, no_files(), URL),
@@ -493,7 +493,7 @@ fn disposing_twice_is_safe_and_ends_every_session() {
     assert_eq!(b.ended_now(), Some(Ended::Disposed));
     assert_eq!(a.touch(), Err(BrowserError::Unavailable));
     assert!(f.browsers.granted("ses_a").is_empty());
-    let (g, _) = gate(&f.browsers, "ses_a", vec![], Reply::Once);
+    let (g, _) = gate(&f.browsers, "ses_a", vec![], Reply::Once(None));
     assert_eq!(
         f.browsers.open(&g, "ses_a", no_files(), URL),
         Err(BrowserError::Unavailable)
@@ -505,7 +505,7 @@ fn disposing_twice_is_safe_and_ends_every_session() {
 #[test]
 fn only_http_and_file_urls_open() {
     let f = fixture(None);
-    let (g, _) = gate(&f.browsers, "ses_u", vec![], Reply::Once);
+    let (g, _) = gate(&f.browsers, "ses_u", vec![], Reply::Once(None));
     let _a = f.browsers.attach("ses_u", "conn").unwrap();
     for bad in [
         "javascript:alert(1)",

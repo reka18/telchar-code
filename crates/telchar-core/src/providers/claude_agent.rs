@@ -426,9 +426,9 @@ impl SessionRelay {
             return None;
         }
         Some(match reply {
-            Reply::Once => Answer::Once,
-            Reply::Session => Answer::Session,
-            Reply::Always => Answer::Always,
+            Reply::Once(c) => Answer::Once(c),
+            Reply::Session(c) => Answer::Session(c),
+            Reply::Always(c) => Answer::Always(c),
             // Shown to nobody, or nobody answered in time: not a person's
             // refusal, so the background agent goes on.
             Reply::Reject(Some(r))

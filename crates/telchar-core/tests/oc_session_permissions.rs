@@ -28,7 +28,7 @@ fn child(h: &H, parent: &str) -> Session {
             questioner: None,
             mcp: None,
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(h.store()),
     )
     .unwrap()

@@ -134,7 +134,7 @@ async fn a_denied_write_never_opens_its_target() {
     let base = model(fifo.display().to_string()).await;
     let asked = Arc::new(Mutex::new(Vec::new()));
     let deny = json!([{"action": "edit", "resource": "*", "effect": "deny"}]);
-    let mut s = session(&root, &base, deny, Answer(Reply::Once, asked.clone()));
+    let mut s = session(&root, &base, deny, Answer(Reply::Once(None), asked.clone()));
     let r = tokio::time::timeout(Duration::from_secs(20), s.prompt("go", &mut Quiet)).await;
     assert!(r.is_ok(), "the turn hung on the FIFO");
     std::thread::sleep(Duration::from_millis(200));
@@ -150,7 +150,12 @@ async fn an_allowed_write_records_the_text_before() {
     std::fs::write(&file, "before").unwrap();
     let base = model(file.display().to_string()).await;
     let asked = Arc::new(Mutex::new(Vec::new()));
-    let mut s = session(&root, &base, json!([]), Answer(Reply::Once, asked.clone()));
+    let mut s = session(
+        &root,
+        &base,
+        json!([]),
+        Answer(Reply::Once(None), asked.clone()),
+    );
     s.prompt("go", &mut Quiet).await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
     let store = Store::open(&root.join("s.db")).unwrap();

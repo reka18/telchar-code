@@ -79,11 +79,11 @@ fn a_second_permission_waits_behind_the_first() {
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://a");
     assert_eq!(a.held().len(), 1);
     assert!(a.asking());
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(rx1.try_recv().unwrap(), Reply::Once);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(rx1.try_recv().unwrap(), Reply::Once(None));
     assert!(rx2.try_recv().is_err(), "one key answers one prompt");
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://b");
-    a.on_key(key(KeyCode::Char('n')));
+    a.on_key(key(KeyCode::Esc));
     assert_eq!(rx2.try_recv().unwrap(), Reply::Reject(None));
     assert!(a.modal().is_none() && a.held().is_empty());
 }
@@ -107,8 +107,8 @@ fn a_question_waits_behind_a_permission_and_the_other_way_round() {
     a.on_event(Ev::Question(question("Dates?"), qtx));
     assert!(prx.try_recv().is_err());
     assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(prx.try_recv().unwrap(), Reply::Once);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(prx.try_recv().unwrap(), Reply::Once(None));
     assert!(matches!(a.modal(), Some(Modal::Question { .. })));
     a.on_key(key(KeyCode::Char('1')));
     assert_eq!(qrx.try_recv().unwrap(), Some(vec![vec!["Yes".to_string()]]));
@@ -123,8 +123,8 @@ fn a_question_waits_behind_a_permission_and_the_other_way_round() {
     a.on_key(key(KeyCode::Char('2')));
     assert_eq!(qrx.try_recv().unwrap(), Some(vec![vec!["No".to_string()]]));
     assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(prx.try_recv().unwrap(), Reply::Once);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(prx.try_recv().unwrap(), Reply::Once(None));
 }
 
 // The next prompt starts the guard (S10) as it shows, so a key meant for
@@ -139,9 +139,9 @@ fn the_next_prompt_shown_starts_the_guard() {
     // The first showed with no guard (tests run without one); the second
     // shows with one.
     a.prompt_guard = std::time::Duration::from_secs(30);
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(rx1.try_recv().unwrap(), Reply::Once);
-    assert!(a.on_key(key(KeyCode::Char('y'))).is_none());
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(rx1.try_recv().unwrap(), Reply::Once(None));
+    assert!(a.on_key(key(KeyCode::Enter)).is_none());
     assert!(
         rx2.try_recv().is_err(),
         "a key as it appears answers nothing"
@@ -161,18 +161,18 @@ fn a_held_prompt_nobody_waits_for_is_skipped() {
     a.on_event(Ev::Permission(fetch("https://b"), tx2));
     a.on_event(Ev::Permission(fetch("https://c"), tx3));
     drop(rx2);
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(rx1.try_recv().unwrap(), Reply::Once);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(rx1.try_recv().unwrap(), Reply::Once(None));
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://c");
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(rx3.try_recv().unwrap(), Reply::Once);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(rx3.try_recv().unwrap(), Reply::Once(None));
     // Answered elsewhere while held: it goes, the open one stays.
     let (tx4, _rx4) = oneshot::channel();
     let (tx5, rx5) = oneshot::channel();
     a.on_event(Ev::Permission(fetch("https://d"), tx4));
     a.on_event(Ev::Permission(fetch("https://e"), tx5));
     drop(rx5);
-    a.prompt_closed("Phone");
+    a.prompt_closed("Phone", None);
     assert!(a.held().is_empty());
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://d");
 }
@@ -214,15 +214,15 @@ fn a_withdrawn_prompt_goes_shown_or_held() {
         .entries
         .iter()
         .any(|e| matches!(e, Entry::Notice(n) if n.contains("Claude Code withdrew the prompt"))));
-    assert!(a.on_key(key(KeyCode::Char('y'))).is_none());
+    assert!(a.on_key(key(KeyCode::Enter)).is_none());
     assert!(rx3.try_recv().is_err(), "the next prompt wasn't answered");
     // An id not here (or withdrawn already): nothing changes.
     a.on_event(withdrawn(9));
     a.on_event(withdrawn(1));
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://c");
     a.guard_until = None;
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(rx3.try_recv().unwrap(), Reply::Once);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(rx3.try_recv().unwrap(), Reply::Once(None));
     assert!(a.modal().is_none());
 }
 
@@ -271,7 +271,10 @@ fn a_withdrawal_and_a_phone_answer_at_once_keep_their_notices() {
     });
     assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://a");
     assert!(a.held().is_empty());
-    a.on_event(Ev::PromptClosed { by: "Phone".into() });
+    a.on_event(Ev::PromptClosed {
+        by: "Phone".into(),
+        answer: Some("allowed once"),
+    });
     assert!(a.modal().is_none());
     let notices: Vec<&String> = a
         .entries
@@ -350,8 +353,8 @@ fn a_dialog_over_a_prompt_keeps_it() {
     assert!(a.permission_held());
     a.on_key(key(KeyCode::Esc));
     assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
 }
 
 /// Runs `a`'s side of a `ChanPrompter` until `n` prompts were shown and
@@ -413,11 +416,11 @@ fn concurrent_asks_through_the_bridge_each_get_the_persons_answer() {
     assert_eq!(a.held().len(), 2);
     person(&mut a, &mut rx, 3, |a| match a.modal() {
         Some(Modal::Question { .. }) => KeyCode::Char('1'),
-        _ => KeyCode::Char('y'),
+        _ => KeyCode::Enter,
     });
-    assert_eq!(first.join().unwrap(), Reply::Once);
+    assert_eq!(first.join().unwrap(), Reply::Once(None));
     assert_eq!(second.join().unwrap(), Some(vec![vec!["Yes".to_string()]]));
-    assert_eq!(third.join().unwrap(), Reply::Once);
+    assert_eq!(third.join().unwrap(), Reply::Once(None));
 }
 
 // Bounded stress: many asks at once from many threads, permissions and
@@ -449,7 +452,7 @@ fn many_concurrent_asks_are_each_answered_by_the_person() {
         Some(Modal::Question { .. }) => KeyCode::Char('2'),
         Some(Modal::Permission { req, .. }) => {
             let n: usize = req.title.rsplit('/').next().unwrap().parse().unwrap();
-            KeyCode::Char(if n % 2 == 1 { 'y' } else { 'a' })
+            KeyCode::Char(if n % 2 == 1 { '1' } else { '2' })
         }
         _ => KeyCode::Null,
     });
@@ -458,9 +461,9 @@ fn many_concurrent_asks_are_each_answered_by_the_person() {
         let want = if i % 3 == 0 {
             format!("{:?}", Some(vec![vec!["No".to_string()]]))
         } else if i % 2 == 1 {
-            format!("{:?}", Reply::Once)
+            format!("{:?}", Reply::Once(None))
         } else {
-            format!("{:?}", Reply::Always)
+            format!("{:?}", Reply::Always(None))
         };
         assert_eq!(got, want, "ask {i}");
     }
@@ -488,8 +491,8 @@ fn held_prompts_show_at_once_when_nothing_is_open() {
     assert!(a.permission_held());
     a.on_key(key(KeyCode::Char('1')));
     assert_eq!(qrx.try_recv().unwrap(), Some(vec![vec!["Yes".to_string()]]));
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(prx.try_recv().unwrap(), Reply::Once);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(prx.try_recv().unwrap(), Reply::Once(None));
 }
 
 // The diff viewer's source chooser opens over a waiting prompt without
@@ -510,8 +513,8 @@ fn the_diff_source_chooser_keeps_a_waiting_prompt() {
     assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
     // A focused viewer keeps its keys beside a prompt: close it to answer.
     a.diff = None;
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
 }
 
 fn tx_closed_held(a: &App) -> bool {

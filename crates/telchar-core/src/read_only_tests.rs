@@ -20,7 +20,7 @@ fn req(action: &str, resource: &str) -> Request {
 fn wide_open() -> Gate {
     let mut rules = base_rules();
     rules.push(Rule::new("*", "*", Effect::Allow));
-    let mut g = Gate::new(rules, Arc::new(Fixed(Reply::Always)));
+    let mut g = Gate::new(rules, Arc::new(Fixed(Reply::Always(None))));
     g.set_read_only(true);
     g
 }
@@ -130,7 +130,7 @@ fn new_rules_on_a_read_only_gate_dont_loosen_it() {
 fn normal_rules_still_apply_inside_what_read_only_allows() {
     let mut rules = base_rules();
     rules.push(Rule::new("read", "private/*", Effect::Deny));
-    let mut g = Gate::new(rules, Arc::new(Fixed(Reply::Once)));
+    let mut g = Gate::new(rules, Arc::new(Fixed(Reply::Once(None))));
     g.set_read_only(true);
     assert!(g.assert(&req("read", "private/a")).is_err());
     assert!(g.assert(&req("read", "public/a")).is_ok());

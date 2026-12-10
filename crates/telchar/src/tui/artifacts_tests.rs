@@ -425,10 +425,10 @@ fn the_artifacts_picker_keeps_an_open_prompt() {
     assert!(rx.try_recv().is_err(), "not refused");
     a.on_key(key(KeyCode::Esc));
     assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
-    a.on_key(key(KeyCode::Char('y')));
+    a.on_key(key(KeyCode::Enter));
     assert_eq!(
         rx.try_recv().unwrap(),
-        telchar_core::permission::Reply::Once
+        telchar_core::permission::Reply::Once(None)
     );
     // An empty list says so, and leaves the prompt as it is.
     let (tx, mut rx) = tokio::sync::oneshot::channel();

@@ -203,23 +203,22 @@ A turn another session started runs under **this** session's rules, exactly
 like a turn you started. Nothing about the sender comes with the message:
 not its rules, its approvals, its agent or its project.
 
-When a rule asks, the dialog is headed **Permission required · requested
-by `name`** and offers:
+When a rule asks, the [ask](interactive-ui.md#asks) says who asked,
+**requested by `name`**, followed by the subagent when one asks
+(`requested by worker · asked by the explore
+subagent · …`), and offers:
 
 | Key | Answer |
 |---|---|
-| **y** | Allow once. |
-| **s** | Allow for this session: until the session closes, never saved. |
-| **n**, **Esc** or **Enter** | Reject. |
+| **Enter** on **1. Yes** | Allow once. |
+| **2** `Yes, for this session: …` | Allow until the session closes, never saved. |
+| **Esc**, or **No** | Reject. |
 
-"Always allow" isn't offered, so another session can never be the reason a
-rule is saved to your project. The dialog says what "for this session"
-allows instead (`action: shell · for this session saves shell: make
-test`), and nothing of what "always" would save. (Pressing the "always"
-key answers "for this session".) The dialog's title and first line say
-who asked, **requested by `name`**, the first line followed by the
-subagent when one asks (`requested by worker · asked by the explore
-subagent · …`). A deny is a deny, and secret-file guards ask every time.
+"Don't ask again" isn't offered, so another session can never be the
+reason a rule is saved to your project. Option 2 says what "for this
+session" allows instead (`Yes, for this session: shell: make test`).
+(A key bound to `permission.allow.always` answers "for this session".)
+A deny is a deny, and secret-file guards ask every time.
 
 An automation run refuses anything that would ask, and `telchar run`
 without a terminal does too. `telchar serve --auto` approves what no rule

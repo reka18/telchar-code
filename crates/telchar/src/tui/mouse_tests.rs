@@ -129,38 +129,40 @@ fn permission(
         req: telchar_core::permission::Request {
             action: "shell".into(),
             resources: vec!["x".into()],
-            save: vec![],
+            save: vec!["x *".into()],
             title: title.into(),
             access: None,
         },
         reply: Some(tx),
-        feedback: String::new(),
+        cursor: 0,
+        comment: None,
         diff: None,
         from: None,
         by: None,
         relayed: false,
         fits: std::cell::Cell::new(true),
-        scroll: Default::default(),
         tag: None,
     };
     (m, rx)
 }
 
+fn unanswered(rx: &mut tokio::sync::oneshot::Receiver<telchar_core::permission::Reply>) -> bool {
+    matches!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    )
+}
+
+/// D112: an ask is inline, so the wheel anywhere scrolls what is under
+/// it (the transcript, the ask's body with it) and never answers.
 #[test]
-fn the_wheel_never_answers_a_permission_prompt() {
+fn the_wheel_never_answers_a_permission_ask() {
     let mut a = long(200);
     let long_title: String = (0..80).map(|i| format!("$ step {i}\n")).collect();
     let (m, mut rx) = permission(&long_title);
     a.set_modal(Some(m));
     draw(&a);
-    let d = a.areas.get().dialog.expect("the dialog was drawn");
-    let (c, r) = (d.x + 3, d.y + 2);
-    notch(&mut a, c, r, false);
-    let Some(Modal::Permission { scroll, .. }) = a.modal() else {
-        panic!("the dialog closed")
-    };
-    assert_eq!(scroll.get(), 3, "the request's text scrolls");
-    // Every notch, in and around the dialog, up and down.
+    assert_eq!(a.areas.get().dialog, None, "no box over the transcript");
     for i in 0..200u16 {
         let (c, r) = (i % W, (i * 7) % H);
         assert_eq!(notch(&mut a, c, r, i % 3 == 0), None);
@@ -169,28 +171,59 @@ fn the_wheel_never_answers_a_permission_prompt() {
         matches!(a.modal(), Some(Modal::Permission { .. })),
         "still asking"
     );
-    assert!(
-        matches!(
-            rx.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ),
-        "nothing was answered"
-    );
+    assert!(unanswered(&mut rx), "nothing was answered");
 }
 
 #[test]
-fn the_wheel_outside_a_permission_prompt_scrolls_the_transcript_behind() {
+fn the_wheel_scrolls_the_transcript_while_an_ask_waits() {
     let mut a = long(200);
     let (m, _rx) = permission("$ ls");
     a.set_modal(Some(m));
     draw(&a);
-    let d = a.areas.get().dialog.unwrap();
     let t = a.areas.get().transcript.unwrap();
-    // Above the dialog, still in the transcript.
-    assert!(d.y > t.y + 1, "{d:?} {t:?}");
     notch(&mut a, 5, t.y, true);
     assert_eq!(a.scroll, 3);
     assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
+}
+
+/// The row of the drawn screen that holds `text`.
+fn row_of(a: &App, text: &str) -> Option<u16> {
+    let mut t = Terminal::new(TestBackend::new(W, H)).unwrap();
+    t.draw(|f| view::draw(f, a)).unwrap();
+    let buf = t.backend().buffer().clone();
+    (0..H).find(|&y| {
+        let row: String = (0..W).map(|x| buf[(x, y)].symbol().to_string()).collect();
+        row.contains(text)
+    })
+}
+
+/// D112, D22: a click on an option answers with it; a click elsewhere,
+/// or on an option while the ask is held back as you type, answers
+/// nothing.
+#[test]
+fn a_click_on_an_option_answers_with_it() {
+    use super::select::Press;
+    let now = std::time::Instant::now();
+    for (label, want) in [
+        ("1. Yes", telchar_core::permission::Reply::Once(None)),
+        (
+            "2. Yes, and don't ask again",
+            telchar_core::permission::Reply::Always(None),
+        ),
+        ("3. No", telchar_core::permission::Reply::Reject(None)),
+    ] {
+        let mut a = long(20);
+        let (m, mut rx) = permission("$ make");
+        a.set_modal(Some(m));
+        let y = row_of(&a, label).expect(label);
+        // Outside the options: a transcript row, the prompt.
+        a.select_event(Press::Down, 5, 3, now);
+        a.select_event(Press::Up, 5, 3, now);
+        assert!(unanswered(&mut rx), "{label}");
+        a.select_event(Press::Down, 10, y, now);
+        assert_eq!(rx.try_recv().unwrap(), want, "{label}");
+        assert!(a.modal().is_none());
+    }
 }
 
 #[test]

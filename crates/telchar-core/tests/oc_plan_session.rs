@@ -78,7 +78,7 @@ async fn oc_plan_session_saves_the_enter_reminder_before_the_prompt() {
     let _g = serial();
     let dir = setup();
     let m = serve(|_| text("ok")).await;
-    let mut s = session(dir.path(), &m.base, "plan", None, Reply::Once);
+    let mut s = session(dir.path(), &m.base, "plan", None, Reply::Once(None));
     let mut out = Collect::default();
     s.prompt("what agent are you?", &mut out).await.unwrap();
     s.prompt("and now?", &mut out).await.unwrap();
@@ -101,12 +101,12 @@ async fn oc_plan_session_leaves_plan_mode_when_the_agent_changes() {
     let _g = serial();
     let dir = setup();
     let m = serve(|_| text("ok")).await;
-    let mut s = session(dir.path(), &m.base, "plan", None, Reply::Once);
+    let mut s = session(dir.path(), &m.base, "plan", None, Reply::Once(None));
     let mut out = Collect::default();
     s.prompt("plan it", &mut out).await.unwrap();
     let id = s.id.clone();
     drop(s);
-    let mut s = session(dir.path(), &m.base, "build", Some(id), Reply::Once);
+    let mut s = session(dir.path(), &m.base, "build", Some(id), Reply::Once(None));
     s.prompt("ok implement it", &mut out).await.unwrap();
     s.prompt("more", &mut out).await.unwrap();
     let reqs = m.requests();
@@ -124,7 +124,7 @@ async fn oc_plan_session_adds_nothing_without_plan_history() {
     let _g = serial();
     let dir = setup();
     let m = serve(|_| text("ok")).await;
-    let mut s = session(dir.path(), &m.base, "build", None, Reply::Once);
+    let mut s = session(dir.path(), &m.base, "build", None, Reply::Once(None));
     s.prompt("hello", &mut Collect::default()).await.unwrap();
     assert_eq!(count(&m.requests()[0], "Plan mode"), 0);
 }
@@ -245,7 +245,7 @@ async fn plan_session_adds_no_reminders_with_the_plugin_off() {
         &l,
         dir.path().to_path_buf(),
         o,
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap();

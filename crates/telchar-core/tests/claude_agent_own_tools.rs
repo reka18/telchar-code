@@ -234,7 +234,7 @@ async fn claude_code_is_started_with_its_own_tools_by_default() {
         &l,
         e.dir.path().to_path_buf(),
         options(),
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap();
@@ -321,7 +321,7 @@ async fn relay_with(reply: Reply) -> (Value, Vec<Request>, Session) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_permission_request_is_shown_as_the_sessions_prompt_and_answered_once() {
     let _serial = serial();
-    let (answer, asked, _) = relay_with(Reply::Once).await;
+    let (answer, asked, _) = relay_with(Reply::Once(None)).await;
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].action, "Bash");
     assert!(asked[0].title.contains("npm test"), "{}", asked[0].title);
@@ -337,7 +337,7 @@ async fn a_permission_request_is_shown_as_the_sessions_prompt_and_answered_once(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn for_this_session_adds_claude_codes_suggestion_as_a_session_rule() {
     let _serial = serial();
-    let (answer, _, _) = relay_with(Reply::Session).await;
+    let (answer, _, _) = relay_with(Reply::Session(None)).await;
     assert_eq!(answer["behavior"], "allow");
     assert_eq!(answer["updatedPermissions"][0]["destination"], "session");
     assert_eq!(
@@ -349,7 +349,7 @@ async fn for_this_session_adds_claude_codes_suggestion_as_a_session_rule() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn always_saves_claude_codes_suggestion_where_it_suggested() {
     let _serial = serial();
-    let (answer, _, _) = relay_with(Reply::Always).await;
+    let (answer, _, _) = relay_with(Reply::Always(None)).await;
     assert_eq!(answer["behavior"], "allow");
     assert_eq!(
         answer["updatedPermissions"][0]["destination"],
@@ -395,11 +395,11 @@ fn unsuggested_script(tool: &str, input: Value) -> Vec<Step> {
     ]
 }
 
-/// D108: Claude Code suggests no rule for an MCP tool (the tailbus reply
-/// that asked every time): the prompt offers "always" with the tool's
-/// rule, and "always" has Claude Code save it in the user's settings.
+/// D112 amends D108: Claude Code suggests no rule for an MCP tool (the
+/// tailbus reply): the prompt has nothing to save, so only once or no is
+/// offered, and even an "always" answer has Claude Code save nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn always_without_a_suggestion_saves_the_tools_rule_in_user_settings() {
+async fn without_a_suggestion_nothing_is_saved() {
     let _serial = serial();
     let e = start(unsuggested_script(
         TAILBUS,
@@ -407,7 +407,7 @@ async fn always_without_a_suggestion_saves_the_tools_rule_in_user_settings() {
     ));
     let l = loaded(e.dir.path());
     let asker = Arc::new(Recording {
-        reply: Reply::Always,
+        reply: Reply::Always(None),
         asked: Mutex::default(),
     });
     let mut s = Session::new(
@@ -424,24 +424,9 @@ async fn always_without_a_suggestion_saves_the_tools_rule_in_user_settings() {
     check(&e.fake);
     let asked = asker.asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 1);
-    assert_eq!(
-        asked[0].save,
-        vec![format!("in every folder: allow {TAILBUS}")]
-    );
-    assert_eq!(
-        telchar_core::permission::summary(&asked[0], true, false),
-        format!("always, in every folder: allow {TAILBUS}")
-    );
-    assert_eq!(
-        telchar_core::permission::summary(&asked[0], true, true),
-        format!("for this session: allow {TAILBUS}")
-    );
+    assert!(asked[0].save.is_empty(), "{:?}", asked[0].save);
     assert_eq!(answer["behavior"], "allow");
-    assert_eq!(
-        answer["updatedPermissions"],
-        json!([{"type": "addRules", "rules": [{"toolName": TAILBUS}],
-            "behavior": "allow", "destination": "userSettings"}])
-    );
+    assert!(answer.get("updatedPermissions").is_none(), "{answer}");
     // Telchar wrote no Claude settings of its own: Claude Code saves it.
     let claude = e.dir.path().join("claude");
     assert!(!claude.join("settings.json").exists());
@@ -474,7 +459,7 @@ async fn always_never_gets_past_the_guard() {
     let e = start(script);
     let l = loaded(e.dir.path());
     let asker = Arc::new(Recording {
-        reply: Reply::Always,
+        reply: Reply::Always(None),
         asked: Mutex::default(),
     });
     let mut s = Session::new(
@@ -508,7 +493,7 @@ async fn always_from_another_sessions_turn_is_only_for_this_session() {
         &l,
         e.dir.path().to_path_buf(),
         options(),
-        Arc::new(Fixed(Reply::Always)),
+        Arc::new(Fixed(Reply::Always(None))),
         None,
     )
     .unwrap();
@@ -565,7 +550,7 @@ async fn ask_user_question_is_shown_with_telchars_questions_and_answered() {
     let mut o = options();
     o.questioner = Some(q.clone());
     let asker = Arc::new(Recording {
-        reply: Reply::Once,
+        reply: Reply::Once(None),
         asked: Mutex::default(),
     });
     let mut s = Session::new(&l, e.dir.path().to_path_buf(), o, asker.clone(), None).unwrap();
@@ -667,7 +652,7 @@ async fn the_guard_denies_writes_to_the_hosting_files_by_every_route() {
     let e = start(script);
     let l = loaded(e.dir.path());
     let asker = Arc::new(Recording {
-        reply: Reply::Always,
+        reply: Reply::Always(None),
         asked: Mutex::default(),
     });
     let mut s = Session::new(
@@ -714,7 +699,7 @@ async fn without_the_guard_the_session_falls_back_to_telchars_tools() {
         &l,
         e.dir.path().to_path_buf(),
         options(),
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap();
@@ -771,7 +756,7 @@ async fn after_the_fallback_telchar_gives_claude_the_claude_md_files() {
         &l,
         e.dir.path().to_path_buf(),
         options(),
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap();
@@ -812,7 +797,7 @@ async fn claude_code_reads_its_own_claude_md_and_telchar_doesnt_add_it() {
         &l,
         e.dir.path().to_path_buf(),
         options(),
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap();
@@ -846,7 +831,7 @@ async fn claude_codes_tool_calls_are_kept_as_hosted_parts_and_the_session_contin
         &l,
         e.dir.path().to_path_buf(),
         options(),
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap();
@@ -944,7 +929,7 @@ async fn many_permission_requests_in_one_turn_are_each_answered() {
     let e = start(script);
     let l = loaded(e.dir.path());
     let asker = Arc::new(Recording {
-        reply: Reply::Once,
+        reply: Reply::Once(None),
         asked: Mutex::default(),
     });
     let mut s = Session::new(
@@ -1022,7 +1007,7 @@ impl Person {
 impl Asker for Person {
     fn ask(&self, req: &Request) -> Reply {
         self.turn(&req.title);
-        Reply::Once
+        Reply::Once(None)
     }
 }
 
@@ -1125,7 +1110,7 @@ async fn a_question_nobody_can_answer_is_refused_without_an_interrupt() {
         &l,
         e.dir.path().to_path_buf(),
         options(),
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap();
@@ -1221,7 +1206,7 @@ fn mixed_updates(destination: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn always_sends_only_the_suggestions_the_prompt_shows() {
     let _serial = serial();
-    let (answer, asked) = mixed_with(Reply::Always, None).await;
+    let (answer, asked) = mixed_with(Reply::Always(None), None).await;
     assert_eq!(asked.save, MIXED_LINES);
     assert_eq!(
         telchar_core::permission::summary(&asked, true, false),
@@ -1244,7 +1229,7 @@ async fn always_sends_only_the_suggestions_the_prompt_shows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn for_this_session_sends_only_the_suggestions_the_prompt_shows() {
     let _serial = serial();
-    let (answer, asked) = mixed_with(Reply::Session, None).await;
+    let (answer, asked) = mixed_with(Reply::Session(None), None).await;
     assert_eq!(asked.save, MIXED_LINES);
     assert_eq!(answer["updatedPermissions"], mixed_updates("session"));
     let sent = answer["updatedPermissions"].as_array().unwrap();
@@ -1260,7 +1245,7 @@ async fn for_this_session_sends_only_the_suggestions_the_prompt_shows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bus_answer_sends_only_the_suggestions_its_sender_sees() {
     let _serial = serial();
-    let (answer, asked) = mixed_with(Reply::Always, Some("other-session")).await;
+    let (answer, asked) = mixed_with(Reply::Always(None), Some("other-session")).await;
     let telchar_core::bus::ask::AskBody::Permission { save, .. } =
         telchar_core::bus::ask::AskBody::permission(&asked)
     else {
@@ -1283,11 +1268,10 @@ async fn a_bus_answer_sends_only_the_suggestions_its_sender_sees() {
     assert_eq!(telchar_ai::claude_agent::relay::saves(sent), seen);
 }
 
-/// #208: suggestions of only kinds the prompt doesn't show save none of
-/// them: "always" saves Telchar's own rule for the call instead (D108),
-/// and says so.
+/// #208, D112: suggestions of only kinds the prompt doesn't show save
+/// none of them, and nothing else is saved in their place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unshown_suggestions_alone_fall_back_to_the_calls_rule() {
+async fn unshown_suggestions_alone_save_nothing() {
     let _serial = serial();
     let mut script = permission_script();
     let mut ask = can_use_bash();
@@ -1307,7 +1291,7 @@ async fn unshown_suggestions_alone_fall_back_to_the_calls_rule() {
     let e = start(script);
     let l = loaded(e.dir.path());
     let asker = Arc::new(Recording {
-        reply: Reply::Always,
+        reply: Reply::Always(None),
         asked: Mutex::default(),
     });
     let mut s = Session::new(
@@ -1323,10 +1307,7 @@ async fn unshown_suggestions_alone_fall_back_to_the_calls_rule() {
     close().await;
     check(&e.fake);
     let asked = asker.asked.lock().unwrap().clone();
-    assert_eq!(asked[0].save, ["in every folder: allow Bash(npm test)"]);
-    assert_eq!(
-        answer["updatedPermissions"],
-        json!([{"type": "addRules", "behavior": "allow", "destination": "userSettings",
-            "rules": [{"toolName": "Bash", "ruleContent": "npm test"}]}])
-    );
+    assert!(asked[0].save.is_empty(), "{:?}", asked[0].save);
+    assert_eq!(answer["behavior"], "allow");
+    assert!(answer.get("updatedPermissions").is_none(), "{answer}");
 }

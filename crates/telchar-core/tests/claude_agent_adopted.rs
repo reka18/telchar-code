@@ -909,7 +909,7 @@ async fn the_session_shows_claudes_own_turn_as_a_resumed_turn() {
         turn_part(REC, "next"),
         expect_interrupt(),
     ]);
-    let mut s = session(&e, Asked::new(Reply::Once));
+    let mut s = session(&e, Asked::new(Reply::Once(None)));
     s.answer_claude_between_turns();
     let run = launch_in(&mut s, &e.fake).await;
     assert_eq!(s.idle_wake(&mut None), IdleWake::Finish(0), "it waits");
@@ -978,7 +978,7 @@ async fn a_prompt_shows_a_waiting_turn_first() {
         turn_part(REC, "next"),
         expect_interrupt(),
     ]);
-    let mut s = session(&e, Asked::new(Reply::Once));
+    let mut s = session(&e, Asked::new(Reply::Once(None)));
     let run = launch_in(&mut s, &e.fake).await;
     agent_ends_and_claude_answers(&run).await;
     until("the turn waits", || s.claude_turn_waiting()).await;
@@ -1025,7 +1025,7 @@ async fn a_running_turn_is_shown_live_and_wakes_the_front_ends_wait() {
         turn_part(REC, "launch"),
         expect_interrupt(),
     ]);
-    let mut s = session(&e, Asked::new(Reply::Once));
+    let mut s = session(&e, Asked::new(Reply::Once(None)));
     let run = launch_in(&mut s, &e.fake).await;
     let reaper = s.reaper();
     let waiting = tokio::spawn(async move { reaper.wait_more(0).await });
@@ -1145,7 +1145,7 @@ async fn settling_waits_for_the_agents_with_the_request_open() {
         turn_part(REC, "launch"),
         expect_interrupt(),
     ]);
-    let asker = Asked::new(Reply::Once);
+    let asker = Asked::new(Reply::Once(None));
     let mut s = session(&e, asker.clone());
     let run = launch_in(&mut s, &e.fake).await;
     let counts = Arc::new(Mutex::new(Vec::new()));
@@ -1205,7 +1205,7 @@ async fn settling_waits_for_the_turn_after_the_last_agent_then_returns_at_once()
         turn_part(REC, "launch"),
         expect_interrupt(),
     ]);
-    let mut s = session(&e, Asked::new(Reply::Once));
+    let mut s = session(&e, Asked::new(Reply::Once(None)));
     let run = launch_in(&mut s, &e.fake).await;
     run.push_all(&part_replies(REC, "end")).await;
     let id = s.id.clone();
@@ -1310,7 +1310,7 @@ async fn a_failed_shown_turn_records_its_report_once() {
         turn_part(REC, "next"),
         expect_interrupt(),
     ]);
-    let mut s = session(&e, Asked::new(Reply::Once));
+    let mut s = session(&e, Asked::new(Reply::Once(None)));
     let run = launch_in(&mut s, &e.fake).await;
     run.push_all(&part_replies(REC, "end")).await;
     run.note(&transcript_report());
@@ -1376,7 +1376,7 @@ async fn settling_never_waits_for_a_background_shell() {
         turn_part(REC, "launch"),
         expect_interrupt(),
     ]);
-    let mut s = session(&e, Asked::new(Reply::Once));
+    let mut s = session(&e, Asked::new(Reply::Once(None)));
     let run = launch_in(&mut s, &e.fake).await;
     // The agent ends and its turn is shown; a dev server keeps running.
     let mut shell = second_agent("dev1");
@@ -1496,7 +1496,7 @@ async fn a_history_change_waits_for_the_agents_elsewhere() {
         turn_part(REC, "next"),
         expect_interrupt(),
     ]);
-    let mut s = session(&e, Asked::new(Reply::Once));
+    let mut s = session(&e, Asked::new(Reply::Once(None)));
     let run = launch_in(&mut s, &e.fake).await;
     let id = s.id.clone();
     compacted(&mut s);
@@ -1547,7 +1547,7 @@ async fn stopping_the_turn_calls_the_wait_off() {
         turn_part(REC, "launch"),
         expect_interrupt(),
     ]);
-    let mut s = session(&e, Asked::new(Reply::Once));
+    let mut s = session(&e, Asked::new(Reply::Once(None)));
     let run = launch_in(&mut s, &e.fake).await;
     let id = s.id.clone();
     let jobs = s.jobs();
@@ -1633,7 +1633,7 @@ async fn an_automatic_compaction_stops_the_agents_with_the_reason() {
         turn_part(REC, "next"),
         expect_interrupt(),
     ]);
-    let mut s = session(&e, Asked::new(Reply::Once));
+    let mut s = session(&e, Asked::new(Reply::Once(None)));
     let run = launch_in(&mut s, &e.fake).await;
     let id = s.id.clone();
     let mut shown = Shown::default();
@@ -1733,7 +1733,7 @@ fn tight_session(e: &Env) -> Session {
         &loaded,
         e.dir.path().to_path_buf(),
         options(),
-        Asked::new(Reply::Once),
+        Asked::new(Reply::Once(None)),
         None,
     )
     .unwrap();
@@ -1804,7 +1804,7 @@ async fn a_wait_for_a_report_that_never_comes_ends_after_its_grace() {
         turn_part(REC, "next"),
         expect_interrupt(),
     ]);
-    let mut s = session(&e, Asked::new(Reply::Once));
+    let mut s = session(&e, Asked::new(Reply::Once(None)));
     let run = launch_in(&mut s, &e.fake).await;
     let id = s.id.clone();
     run.push_all(&part_replies(REC, "end")).await;

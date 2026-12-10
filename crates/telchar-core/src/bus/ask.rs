@@ -88,7 +88,8 @@ pub struct AnswerBody {
     /// A permission's: `once`, `session` or `reject`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
-    /// What the user said with a `reject`, for the model.
+    /// What the user said with a `reject`, for the model, or with a
+    /// `once` or `session` (a comment on the approval, D112).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     /// A question's: one list of answers per prompt.
@@ -106,14 +107,18 @@ pub struct AnswerBody {
 impl AnswerBody {
     /// The answer for a permission prompt's `reply`. "Always" is for the
     /// session: an answer from another session is never saved as a rule.
+    /// A comment given with an approval (D112) goes as its `message`.
     pub fn of_reply(reply: &Reply) -> AnswerBody {
+        let said = reply.comment().map(str::to_string);
         match reply {
-            Reply::Once => AnswerBody {
+            Reply::Once(_) => AnswerBody {
                 reply: Some("once".into()),
+                message: said,
                 ..Default::default()
             },
-            Reply::Always | Reply::Session => AnswerBody {
+            Reply::Always(_) | Reply::Session(_) => AnswerBody {
                 reply: Some("session".into()),
+                message: said,
                 ..Default::default()
             },
             Reply::Reject(m) => AnswerBody {
@@ -122,6 +127,16 @@ impl AnswerBody {
                 ..Default::default()
             },
         }
+    }
+
+    /// What the person said with an approval (D112): the `message` of a
+    /// once or session answer, when it says anything.
+    fn comment(&self) -> Option<String> {
+        self.message
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
     }
 
     pub fn cancelled(why: &str) -> AnswerBody {
@@ -139,8 +154,8 @@ impl AnswerBody {
             )));
         }
         match self.reply.as_deref() {
-            Some("once") => Reply::Once,
-            Some("session") | Some("always") => Reply::Session,
+            Some("once") => Reply::Once(self.comment()),
+            Some("session") | Some("always") => Reply::Session(self.comment()),
             Some("reject") => Reply::Reject(Some(match &self.message {
                 Some(m) => format!("{name}'s user declined this: {m}"),
                 None => format!("{name}'s user declined this. {CARRY_ON}"),
@@ -555,17 +570,17 @@ impl Asks {
         // This sender allowed it for the session before: no need to ask.
         if let Some(s) = &sender {
             if self.granted(s, req) {
-                return Some(Reply::Once);
+                return Some(Reply::Once(None));
             }
         }
         Some(match self.exchange(AskBody::permission(req), gone) {
             // Kept here, for this sender, not in the agent's session.
             Ok(Some((a, name))) => match a.to_reply(&name) {
-                Reply::Session | Reply::Always => {
+                Reply::Session(c) | Reply::Always(c) => {
                     if let Some(s) = &sender {
                         self.grant(s, req);
                     }
-                    Reply::Once
+                    Reply::Once(c)
                 }
                 r => r,
             },

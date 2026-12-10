@@ -52,7 +52,7 @@ async fn diagnostics_follow_writes_and_edits() {
     let mut lsp = Lsp::new(Some(&setting), root.clone()).unwrap();
     lsp.timeouts.startup_wait = Duration::from_millis(500);
     let lsp = Arc::new(lsp);
-    let gate = Gate::new(base_rules(), Arc::new(Fixed(Reply::Once)));
+    let gate = Gate::new(base_rules(), Arc::new(Fixed(Reply::Once(None))));
     let ctx = ctx(&root, &gate, lsp.clone());
     let file = root.join("a.fake");
     // Let the fake server finish starting first: on a cold CI machine Python
@@ -182,7 +182,7 @@ async fn rust_analyzer_reports_a_type_error() {
     lsp.timeouts.startup_wait = Duration::from_secs(30);
     lsp.timeouts.diagnostics = Duration::from_secs(30);
     let lsp = Arc::new(lsp);
-    let gate = Gate::new(base_rules(), Arc::new(Fixed(Reply::Once)));
+    let gate = Gate::new(base_rules(), Arc::new(Fixed(Reply::Once(None))));
     let ctx = ctx(&root, &gate, lsp.clone());
     let (out, _) = tool::execute(
         &ctx,
@@ -211,7 +211,7 @@ async fn clangd_reports_a_syntax_error() {
     lsp.timeouts.startup_wait = Duration::from_secs(30);
     lsp.timeouts.diagnostics = Duration::from_secs(30);
     let lsp = Arc::new(lsp);
-    let gate = Gate::new(base_rules(), Arc::new(Fixed(Reply::Once)));
+    let gate = Gate::new(base_rules(), Arc::new(Fixed(Reply::Once(None))));
     let ctx = ctx(&root, &gate, lsp.clone());
     let (out, _) = tool::execute(
         &ctx,

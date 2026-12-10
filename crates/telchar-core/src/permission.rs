@@ -335,17 +335,42 @@ fn evaluate_all_layers(action: &str, resources: &[String], layers: &[&[Rule]]) -
 /// What the user answered when asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
-    /// Allow this one request.
-    Once,
+    /// Allow this one request. The comment, when the person added one
+    /// (D112), reaches the model after the call's result.
+    Once(Option<String>),
     /// Allow it and every later request matching the same rule: saved
     /// for the project when there is a database, else for the session.
-    Always,
+    Always(Option<String>),
     /// Allow it and every later request matching the same rule for this
     /// session only, never saved. The most a turn another session started
     /// (see [`Gate::set_origin`]) can be answered with.
-    Session,
+    Session(Option<String>),
     /// Refuse; the optional feedback goes back to the model.
     Reject(Option<String>),
+}
+
+impl Reply {
+    /// Whether it allows the request (once, for the session or always).
+    pub fn allows(&self) -> bool {
+        !matches!(self, Reply::Reject(_))
+    }
+
+    /// What the person said with an approval (D112), when they said
+    /// anything: a refusal's feedback is [`Reply::Reject`]'s own.
+    pub fn comment(&self) -> Option<&str> {
+        match self {
+            Reply::Once(c) | Reply::Session(c) | Reply::Always(c) => {
+                c.as_deref().map(str::trim).filter(|c| !c.is_empty())
+            }
+            Reply::Reject(_) => None,
+        }
+    }
+}
+
+/// How a comment given with an approval (D112) reaches the model: a line
+/// after the call's result.
+pub fn approved_note(comment: &str) -> String {
+    format!("The user approved this and said: {comment}")
 }
 
 /// A request shown to the user.
@@ -452,7 +477,7 @@ impl Auto {
 impl Asker for Auto {
     fn ask(&self, req: &Request) -> Reply {
         if !person_only(&req.action, &req.resources) {
-            return Reply::Once;
+            return Reply::Once(None);
         }
         match &self.person {
             Some(p) => p.ask(req),
@@ -462,7 +487,7 @@ impl Asker for Auto {
 
     fn ask_for(&self, req: &Request, by: &str) -> Reply {
         if !person_only(&req.action, &req.resources) {
-            return Reply::Once;
+            return Reply::Once(None);
         }
         match &self.person {
             Some(p) => p.ask_for(req, by),
@@ -477,7 +502,7 @@ impl Asker for Auto {
         race: &crate::race::Race<Reply>,
     ) -> Option<Reply> {
         if !person_only(&req.action, &req.resources) {
-            return Some(Reply::Once);
+            return Some(Reply::Once(None));
         }
         match &self.person {
             Some(p) => p.ask_racing(req, by, race),
@@ -1049,7 +1074,7 @@ impl Gate {
         // Only a person may approve it: no rule, approval or grant does.
         if person_only(&req.action, &req.resources) {
             return match self.ask(req) {
-                Reply::Once | Reply::Session | Reply::Always => Ok(()),
+                Reply::Once(_) | Reply::Session(_) | Reply::Always(_) => Ok(()),
                 Reply::Reject(feedback) => Err(Denied::Declined { feedback }),
             };
         }
@@ -1072,8 +1097,8 @@ impl Gate {
                 resource: req.resources.join(", "),
             }),
             Effect::Ask => match self.ask(req) {
-                Reply::Once => Ok(()),
-                Reply::Session => {
+                Reply::Once(_) => Ok(()),
+                Reply::Session(_) => {
                     if !self.guarded(&req.action, &req.resources) {
                         let mut saved = self.saved.lock().unwrap();
                         for s in safe_saves(req) {
@@ -1082,7 +1107,7 @@ impl Gate {
                     }
                     Ok(())
                 }
-                Reply::Always => {
+                Reply::Always(_) => {
                     // No saved approval lifts a secret guard: save nothing.
                     let saves = if self.guarded(&req.action, &req.resources) {
                         Vec::new()
@@ -1132,7 +1157,7 @@ impl Gate {
             None => self.asker.ask_racing(req, by.as_deref(), race)?,
         };
         Some(match (reply, by.is_some()) {
-            (Reply::Always, true) => Reply::Session,
+            (Reply::Always(c), true) => Reply::Session(c),
             (r, _) => r,
         })
     }
@@ -1154,7 +1179,7 @@ impl Gate {
             None => self.asker.ask(req),
         });
         match (reply, by.is_some()) {
-            (Reply::Always, true) => Reply::Session,
+            (Reply::Always(c), true) => Reply::Session(c),
             (r, _) => r,
         }
     }
@@ -1821,7 +1846,7 @@ mod tests {
     #[test]
     fn a_peer_turn_asks_saying_who_and_never_saves_for_the_project() {
         let (_d, b) = book();
-        let asker = Arc::new(Recording(Mutex::new(vec![]), Reply::Always));
+        let asker = Arc::new(Recording(Mutex::new(vec![]), Reply::Always(None)));
         let mut g = Gate::new(vec![Rule::new("shell", "*", Effect::Ask)], asker.clone());
         g.set_durable(b.clone(), "proj".into());
         g.set_origin(Some("reviewer".into()));
@@ -1842,7 +1867,7 @@ mod tests {
     #[test]
     fn allow_for_this_session_lasts_for_the_session_only() {
         let (_d, b) = book();
-        let asker = Arc::new(Recording(Mutex::new(vec![]), Reply::Session));
+        let asker = Arc::new(Recording(Mutex::new(vec![]), Reply::Session(None)));
         let mut g = Gate::new(vec![Rule::new("shell", "*", Effect::Ask)], asker.clone());
         g.set_durable(b.clone(), "proj".into());
         assert!(g.assert(&shell("ls")).is_ok());
@@ -1858,7 +1883,7 @@ mod tests {
 
     #[test]
     fn a_peer_turn_cant_lift_a_deny_or_a_secret_guard() {
-        let asker = Arc::new(Recording(Mutex::new(vec![]), Reply::Session));
+        let asker = Arc::new(Recording(Mutex::new(vec![]), Reply::Session(None)));
         let mut rules = base_rules();
         rules.push(Rule::new("shell", "rm *", Effect::Deny));
         let g = Gate::new(rules, asker.clone());
@@ -1885,7 +1910,7 @@ mod tests {
 
     #[test]
     fn a_gate_with_its_own_origin_leaves_the_others_alone() {
-        let g = Gate::new(vec![], Arc::new(Fixed(Reply::Once)));
+        let g = Gate::new(vec![], Arc::new(Fixed(Reply::Once(None))));
         let screen = g.with_own_origin();
         g.set_origin(Some("turn".into()));
         screen.set_origin(Some("sender".into()));
@@ -1905,7 +1930,7 @@ mod tests {
 
     #[test]
     fn the_origin_is_shared_with_clones() {
-        let g = Gate::new(vec![], Arc::new(Fixed(Reply::Once)));
+        let g = Gate::new(vec![], Arc::new(Fixed(Reply::Once(None))));
         let child = g.clone();
         g.set_origin(Some("a".into()));
         assert_eq!(child.origin().as_deref(), Some("a"));
@@ -1979,7 +2004,7 @@ mod tests {
                     .collect();
                 book.add(&project, actions[rnd(3)], &saves).unwrap();
             }
-            let mut g = Gate::new(rules, Arc::new(Fixed(Reply::Once)));
+            let mut g = Gate::new(rules, Arc::new(Fixed(Reply::Once(None))));
             g.set_durable(book.clone(), project);
             let now = g.durable_now();
             for _ in 0..10 {
@@ -2005,7 +2030,7 @@ mod tests {
         let (_d, book) = book();
         let mut g = Gate::new(
             vec![Rule::new("read", "*", Effect::Ask)],
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
         );
         g.set_durable(book.clone(), "p".into());
         let res = vec!["src/a.rs".to_string()];
@@ -2165,7 +2190,7 @@ mod tests {
     fn always_never_saves_home_or_root_for_external_access() {
         let home = dirs::home_dir().unwrap().display().to_string();
         let saved = |resources: &[String], save: &[String]| {
-            let g = Gate::new(vec![], Arc::new(Fixed(Reply::Always)));
+            let g = Gate::new(vec![], Arc::new(Fixed(Reply::Always(None))));
             g.assert(&Request {
                 action: "external_directory".into(),
                 resources: resources.to_vec(),
@@ -2265,7 +2290,7 @@ mod tests {
     #[test]
     fn always_saves_an_approval() {
         let n = Arc::new(AtomicUsize::new(0));
-        let g = Gate::new(vec![], Arc::new(Counting(n.clone(), Reply::Always)));
+        let g = Gate::new(vec![], Arc::new(Counting(n.clone(), Reply::Always(None))));
         assert!(g.assert(&req("edit", &["a.rs"])).is_ok());
         assert!(g.assert(&req("edit", &["b.rs"])).is_ok());
         assert_eq!(
@@ -2280,7 +2305,7 @@ mod tests {
     #[test]
     fn once_does_not_save() {
         let n = Arc::new(AtomicUsize::new(0));
-        let g = Gate::new(vec![], Arc::new(Counting(n.clone(), Reply::Once)));
+        let g = Gate::new(vec![], Arc::new(Counting(n.clone(), Reply::Once(None))));
         g.assert(&req("edit", &["a.rs"])).unwrap();
         g.assert(&req("edit", &["a.rs"])).unwrap();
         assert_eq!(n.load(Ordering::SeqCst), 2);
@@ -2310,7 +2335,7 @@ mod tests {
             Rule::new("*", "*", Effect::Ask),
             Rule::new("shell", "rm *", Effect::Deny),
         ];
-        let g = Gate::new(rules, Arc::new(Fixed(Reply::Always)));
+        let g = Gate::new(rules, Arc::new(Fixed(Reply::Always(None))));
         g.assert(&req("shell", &["ls"])).unwrap();
         assert!(matches!(
             g.assert(&req("shell", &["rm -rf /"])),
@@ -2322,12 +2347,12 @@ mod tests {
     fn shared_approvals_outlive_the_gate_that_saved_them() {
         let n = Arc::new(AtomicUsize::new(0));
         let rules = vec![Rule::new("*", "*", Effect::Ask)];
-        let first = Gate::new(rules.clone(), Arc::new(Fixed(Reply::Always)));
+        let first = Gate::new(rules.clone(), Arc::new(Fixed(Reply::Always(None))));
         first.assert(&req("shell", &["ls"])).unwrap();
         let kept = first.approvals();
         drop(first);
         // A rebuilt gate with a fresh approval of its own, then the kept ones.
-        let mut second = Gate::new(rules.clone(), Arc::new(Fixed(Reply::Always)));
+        let mut second = Gate::new(rules.clone(), Arc::new(Fixed(Reply::Always(None))));
         second.assert(&req("edit", &["a.rs"])).unwrap();
         second.share_approvals(kept.clone());
         second.set_asker(Arc::new(Counting(n.clone(), Reply::Reject(None))));
@@ -2338,7 +2363,7 @@ mod tests {
         second.share_approvals(kept.clone());
         assert_eq!(kept.lock().unwrap().len(), 2);
         // A new answer joins the shared list.
-        let mut third = Gate::new(rules, Arc::new(Fixed(Reply::Always)));
+        let mut third = Gate::new(rules, Arc::new(Fixed(Reply::Always(None))));
         third.share_approvals(kept.clone());
         third.assert(&req("websearch", &["x"])).unwrap();
         assert_eq!(kept.lock().unwrap().len(), 3);
@@ -2348,7 +2373,7 @@ mod tests {
     fn deny_never_asks() {
         let n = Arc::new(AtomicUsize::new(0));
         let rules = vec![Rule::new("edit", "*", Effect::Deny)];
-        let g = Gate::new(rules, Arc::new(Counting(n.clone(), Reply::Once)));
+        let g = Gate::new(rules, Arc::new(Counting(n.clone(), Reply::Once(None))));
         assert!(g.assert(&req("edit", &["a"])).is_err());
         assert_eq!(n.load(Ordering::SeqCst), 0);
     }
@@ -2413,11 +2438,14 @@ mod tests {
     #[test]
     fn oc_permission_returns_the_evaluated_effect_and_only_asks_when_needed() {
         let req = assertion("read", &["src/index.ts"], &[]);
-        let (g, n) = counting(allow_all("read"), Reply::Once);
+        let (g, n) = counting(allow_all("read"), Reply::Once(None));
         assert_eq!(outcome(&g, &n, &req), Effect::Allow);
-        let (g, n) = counting(vec![Rule::new("read", "*", Effect::Deny)], Reply::Once);
+        let (g, n) = counting(
+            vec![Rule::new("read", "*", Effect::Deny)],
+            Reply::Once(None),
+        );
         assert_eq!(outcome(&g, &n, &req), Effect::Deny);
-        let (g, n) = counting(vec![], Reply::Once);
+        let (g, n) = counting(vec![], Reply::Once(None));
         assert_eq!(outcome(&g, &n, &req), Effect::Ask);
     }
 
@@ -2455,7 +2483,10 @@ mod tests {
         let req = assertion("read", &["src/index.ts"], &[]);
         let (g, n) = counting(allow_all("read"), Reply::Reject(None));
         assert!(g.assert(&req).is_ok());
-        let (g, _) = counting(vec![Rule::new("read", "*", Effect::Deny)], Reply::Once);
+        let (g, _) = counting(
+            vec![Rule::new("read", "*", Effect::Deny)],
+            Reply::Once(None),
+        );
         assert!(matches!(g.assert(&req), Err(Denied::Blocked { .. })));
         assert_eq!(n.load(Ordering::SeqCst), 0);
     }
@@ -2466,7 +2497,10 @@ mod tests {
         let (g, n) = counting(vec![], Reply::Reject(None));
         assert!(g.assert_not_denied("read", &res).is_ok());
         assert_eq!(n.load(Ordering::SeqCst), 0);
-        let (g, _) = counting(vec![Rule::new("read", "*", Effect::Deny)], Reply::Once);
+        let (g, _) = counting(
+            vec![Rule::new("read", "*", Effect::Deny)],
+            Reply::Once(None),
+        );
         assert!(matches!(
             g.assert_not_denied("read", &res),
             Err(Denied::Blocked { .. })
@@ -2476,17 +2510,18 @@ mod tests {
     #[test]
     fn oc_permission_reports_whether_a_request_is_already_allowed() {
         let res = vec!["src/index.ts".to_string()];
-        let (g, n) = counting(vec![], Reply::Once);
+        let (g, n) = counting(vec![], Reply::Once(None));
         assert!(!g.allows("read", &res));
         assert_eq!(n.load(Ordering::SeqCst), 0);
-        assert!(counting(allow_all("read"), Reply::Once)
+        assert!(counting(allow_all("read"), Reply::Once(None))
             .0
             .allows("read", &res));
-        assert!(
-            !counting(vec![Rule::new("read", "*", Effect::Deny)], Reply::Once)
-                .0
-                .allows("read", &res)
-        );
+        assert!(!counting(
+            vec![Rule::new("read", "*", Effect::Deny)],
+            Reply::Once(None)
+        )
+        .0
+        .allows("read", &res));
     }
 
     #[test]
@@ -2555,9 +2590,9 @@ mod tests {
     #[test]
     fn oc_permission_evaluates_shell_with_normal_rule_semantics() {
         let req = assertion("shell", &["pwd"], &[]);
-        let (g, n) = counting(allow_all("*"), Reply::Once);
+        let (g, n) = counting(allow_all("*"), Reply::Once(None));
         assert_eq!(outcome(&g, &n, &req), Effect::Allow);
-        let (g, n) = counting(vec![], Reply::Once);
+        let (g, n) = counting(vec![], Reply::Once(None));
         assert_eq!(outcome(&g, &n, &req), Effect::Ask);
     }
 
@@ -2572,13 +2607,19 @@ mod tests {
         );
 
         let pwd = assertion("shell", &["pwd"], &["pwd"]);
-        let (g, _) = counting(vec![Rule::new("shell", "*", Effect::Deny)], Reply::Once);
+        let (g, _) = counting(
+            vec![Rule::new("shell", "*", Effect::Deny)],
+            Reply::Once(None),
+        );
         g.saved
             .lock()
             .unwrap()
             .push(Rule::new("shell", "pwd", Effect::Allow));
         assert!(matches!(g.assert(&pwd), Err(Denied::Blocked { .. })));
-        let (g, n) = counting(vec![Rule::new("shell", "*", Effect::Ask)], Reply::Once);
+        let (g, n) = counting(
+            vec![Rule::new("shell", "*", Effect::Ask)],
+            Reply::Once(None),
+        );
         g.saved
             .lock()
             .unwrap()
@@ -2589,10 +2630,13 @@ mod tests {
     #[test]
     fn oc_permission_saved_approvals_keep_configured_deny_precedence() {
         let pwd = assertion("shell", &["pwd"], &["pwd"]);
-        let (g, n) = counting(vec![], Reply::Always);
+        let (g, n) = counting(vec![], Reply::Always(None));
         assert_eq!(outcome(&g, &n, &pwd), Effect::Ask);
         assert_eq!(outcome(&g, &n, &pwd), Effect::Allow);
-        let (g, _) = counting(vec![Rule::new("shell", "*", Effect::Deny)], Reply::Always);
+        let (g, _) = counting(
+            vec![Rule::new("shell", "*", Effect::Deny)],
+            Reply::Always(None),
+        );
         g.saved
             .lock()
             .unwrap()
@@ -2602,7 +2646,7 @@ mod tests {
 
     #[test]
     fn oc_permission_resolves_an_asked_permission_once() {
-        let (g, n) = counting(vec![], Reply::Once);
+        let (g, n) = counting(vec![], Reply::Once(None));
         g.assert(&assertion("read", &["src/index.ts"], &[]))
             .unwrap();
         assert_eq!(n.load(Ordering::SeqCst), 1);
@@ -2619,7 +2663,7 @@ mod tests {
 
     #[test]
     fn oc_permission_always_saves_the_requested_patterns() {
-        let (g, n) = counting(vec![], Reply::Always);
+        let (g, n) = counting(vec![], Reply::Always(None));
         g.assert(&assertion("read", &["src/index.ts"], &["src/*"]))
             .unwrap();
         assert_eq!(
@@ -2644,7 +2688,7 @@ mod tests {
         assert!(!parsed.commands.is_empty(), "{command}");
         assert!(parsed.directories.is_empty(), "{command}");
         let (resources, save): (Vec<String>, Vec<String>) = parsed.commands.into_iter().unzip();
-        let (g, n) = counting(rules, Reply::Once);
+        let (g, n) = counting(rules, Reply::Once(None));
         for s in saved {
             g.saved
                 .lock()
@@ -2878,7 +2922,7 @@ mod tests {
         };
         for (command, grants, next, next_effect) in fixtures {
             let n = Arc::new(AtomicUsize::new(0));
-            let g = Gate::new(vec![], Arc::new(Counting(n.clone(), Reply::Always)));
+            let g = Gate::new(vec![], Arc::new(Counting(n.clone(), Reply::Always(None))));
             assert_eq!(outcome(&g, &n, &request(command)), Ask);
             let mut saved: Vec<String> = g
                 .saved
@@ -2942,7 +2986,7 @@ mod scoping {
                 Rule::new("*", "*", Effect::Allow),
                 Rule::new("edit", "secret/*", Effect::Deny),
             ],
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
         );
         g.approvals()
             .lock()
@@ -3065,7 +3109,7 @@ mod person_only_tests {
     #[test]
     fn no_rule_approval_or_always_answer_lifts_it() {
         let person = Arc::new(Person::default());
-        *person.reply.lock().unwrap() = Some(Reply::Always);
+        *person.reply.lock().unwrap() = Some(Reply::Always(None));
         let g = Gate::new(allow_everything(), Arc::new(Auto::asking(person.clone())));
         // A saved approval for it changes nothing.
         g.approvals().lock().unwrap().push(Rule::new(

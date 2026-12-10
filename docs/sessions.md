@@ -306,8 +306,8 @@ newest Claude Code session).
 - **Reading them asks first.** Claude Code's folder is outside the
   project, so reading it is an `external_directory` read, asked before
   anything in it is opened: "Read Claude Code's saved sessions in
-  ~/.claude/projects". In the UI that's the usual permission dialog, and
-  **always** saves it for this project. On the command line it asks on the
+  ~/.claude/projects". In the UI that's the usual permission ask, and
+  **don't ask again** (option 2) saves it for this project. On the command line it asks on the
   terminal. With no terminal (a script), it's allowed by an approval saved
   with **always** for this project, or by a rule in the `permissions`
   array of your config; otherwise it's refused, naming the rule to add:

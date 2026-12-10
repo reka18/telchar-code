@@ -783,7 +783,7 @@ async fn a_repository_commands_shell_asks_permission_and_runs_nothing_when_decli
     assert!(asked[0].title.contains("touch"), "{}", asked[0].title);
 
     // Allowed once, it runs.
-    let s = session(&w, &l, Arc::new(Fixed(Reply::Once)));
+    let s = session(&w, &l, Arc::new(Fixed(Reply::Once(None))));
     s.expand_command(&c, "").await.unwrap();
     assert!(marker.exists());
 
@@ -796,7 +796,7 @@ async fn a_repository_commands_shell_asks_permission_and_runs_nothing_when_decli
             .to_string(),
     );
     let l = config::load_from(&w.repo, &s2).unwrap();
-    let asker = Arc::new(Recording(Mutex::default(), Reply::Once));
+    let asker = Arc::new(Recording(Mutex::default(), Reply::Once(None)));
     let s = session(&w, &l, asker.clone());
     assert!(s.expand_command(&c, "").await.is_err());
     assert!(!marker.exists());

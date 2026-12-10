@@ -50,7 +50,7 @@ async fn bodies(provider: &str) -> Vec<Value> {
             mcp: None,
             id: None,
         },
-        Arc::new(Fixed(Reply::Always)),
+        Arc::new(Fixed(Reply::Always(None))),
         Some(telchar_core::store::Store::open(&db).unwrap()),
     )
     .unwrap();

@@ -27,7 +27,7 @@ impl Asker for Recorder {
         if self.deny.contains(&req.action.as_str()) {
             Reply::Reject(None)
         } else {
-            Reply::Once
+            Reply::Once(None)
         }
     }
 }

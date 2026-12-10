@@ -204,8 +204,8 @@ fn every_dialog_opened_over_a_permission_keeps_it() {
             matches!(a.modal(), Some(Modal::Permission { .. })),
             "{name}: the request shows again"
         );
-        a.on_key(key(KeyCode::Char('y')));
-        assert_eq!(rx.try_recv().unwrap(), Reply::Once, "{name}");
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once(None), "{name}");
         assert!(a.modal().is_none() && a.held().is_empty(), "{name}");
     }
 }
@@ -246,10 +246,10 @@ fn a_dialog_over_several_prompts_keeps_them_in_order() {
         "the second dialog replaces the first only"
     );
     a.on_key(key(KeyCode::Esc));
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(rx1.try_recv().unwrap(), Reply::Once);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(rx1.try_recv().unwrap(), Reply::Once(None));
     assert!(rx2.try_recv().is_err());
-    a.on_key(key(KeyCode::Char('n')));
+    a.on_key(key(KeyCode::Esc));
     assert_eq!(rx2.try_recv().unwrap(), Reply::Reject(None));
 }
 
@@ -264,8 +264,8 @@ fn a_loaded_dialog_waits_behind_an_open_prompt() {
     a.open_after_prompts(picker(Pick::ContextSession, "sessions"));
     assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
     assert!(a.asking());
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
     assert!(
         matches!(a.modal(), Some(Modal::Picker(p)) if p.kind == Pick::ContextSession),
         "the picker shows once the prompt is answered"
@@ -283,8 +283,8 @@ fn prompts_go_before_a_queued_dialog() {
     a.on_event(Ev::Permission(fetch("https://a"), tx1));
     a.open_after_prompts(picker(Pick::ContextMode, "Import"));
     a.on_event(Ev::Question(question("Q?"), qtx));
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(rx1.try_recv().unwrap(), Reply::Once);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(rx1.try_recv().unwrap(), Reply::Once(None));
     assert!(matches!(a.modal(), Some(Modal::Question { .. })));
     a.on_key(key(KeyCode::Char('1')));
     assert_eq!(qrx.try_recv().unwrap(), yes());
@@ -367,8 +367,8 @@ fn close_dialog_never_drops_a_prompt() {
     )));
     a.close_dialog();
     assert!(matches!(a.modal(), Some(Modal::Permission { .. })));
-    a.on_key(key(KeyCode::Char('y')));
-    assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
 }
 
 // A turn's stop refuses the prompts, not a dialog queued behind them:
@@ -531,7 +531,7 @@ fn random_dialogs_and_prompts_never_drop_a_prompt() {
                     // Answered elsewhere: its asker no longer waits.
                     let id = r.below(n as u64) as usize;
                     asked[id] = Fate::Done;
-                    a.prompt_closed("phone");
+                    a.prompt_closed("phone", None);
                 }
                 _ => {}
             }
@@ -555,7 +555,7 @@ fn random_dialogs_and_prompts_never_drop_a_prompt() {
                 None if a.held().is_empty() => break,
                 None => a.unhold(),
                 Some(Modal::Permission { .. }) => {
-                    a.on_key(key(KeyCode::Char('y')));
+                    a.on_key(key(KeyCode::Enter));
                 }
                 Some(Modal::Question { .. }) => {
                     a.on_key(key(KeyCode::Char('1')));
@@ -569,7 +569,11 @@ fn random_dialogs_and_prompts_never_drop_a_prompt() {
         for (i, f) in asked.into_iter().enumerate() {
             match f {
                 Fate::Waiting(Asked::Perm(mut rx)) => {
-                    assert_eq!(rx.try_recv().ok(), Some(Reply::Once), "seed {seed}: {i}")
+                    assert_eq!(
+                        rx.try_recv().ok(),
+                        Some(Reply::Once(None)),
+                        "seed {seed}: {i}"
+                    )
                 }
                 Fate::Waiting(Asked::Question(mut rx)) => {
                     assert_eq!(rx.try_recv().ok(), Some(yes()), "seed {seed}: {i}")

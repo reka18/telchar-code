@@ -122,8 +122,8 @@ pub fn received(m: &crate::tailbus_peer::Incoming) -> Option<Received> {
 pub fn permission_answer(id: &str, reply: &Reply, offer: &[String]) -> Value {
     let has = |r: &str| offer.iter().any(|o| o == r);
     let r = match reply {
-        Reply::Always | Reply::Session if has("session") => "session",
-        Reply::Once | Reply::Always | Reply::Session if has("once") => "once",
+        Reply::Always(_) | Reply::Session(_) if has("session") => "session",
+        Reply::Once(_) | Reply::Always(_) | Reply::Session(_) if has("once") => "once",
         _ => "reject",
     };
     json!({"reply_to": id, "reply": r})

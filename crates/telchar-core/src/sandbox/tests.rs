@@ -1534,7 +1534,7 @@ async fn a_rule_refusing_the_folder_isnt_suggested_for_sandbox_write() {
                     Effect::Deny,
                 ),
             ],
-            Arc::new(crate::permission::Fixed(Reply::Once)),
+            Arc::new(crate::permission::Fixed(Reply::Once(None))),
         ),
     };
     let ctx = env.ctx();
@@ -1812,7 +1812,7 @@ async fn always_saves_the_folder_so_the_next_command_needs_no_rerun() {
         dir: tempfile::tempdir().unwrap(),
         gate: crate::permission::Gate::new(
             vec![Rule::new("*", "*", Effect::Allow)],
-            Arc::new(crate::permission::Fixed(Reply::Always)),
+            Arc::new(crate::permission::Fixed(Reply::Always(None))),
         ),
     };
     let ctx = env.ctx();

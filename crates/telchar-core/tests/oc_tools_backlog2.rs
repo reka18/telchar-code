@@ -150,7 +150,7 @@ async fn oc_websearch_asks_permission_before_searching() {
         )
     );
     let (url, seen) = searxng(200, results).await;
-    let env = searching(Reply::Once, url);
+    let env = searching(Reply::Once(None), url);
     let (out, err) = env
         .call("websearch", json!({"query": "effect typescript"}))
         .await;
@@ -173,7 +173,7 @@ async fn oc_websearch_returns_flat_results() {
         json!({"results": [{"url": "https://effect.website", "title": "Effect", "content": "parallel results", "publishedDate": "2026-07-25T00:00:00.000Z"}]}),
     )
     .await;
-    let env = searching(Reply::Once, url);
+    let env = searching(Reply::Once(None), url);
     let (out, err) = env
         .call("websearch", json!({"query": "effect layers"}))
         .await;
@@ -188,7 +188,7 @@ async fn oc_websearch_returns_flat_results() {
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_websearch_uses_the_concise_no_results_fallback() {
     let (url, _) = searxng(200, json!({"results": []})).await;
-    let env = searching(Reply::Once, url);
+    let env = searching(Reply::Once(None), url);
     let (out, err) = env.call("websearch", json!({"query": "nothing"})).await;
     assert!(!err);
     assert_eq!(out, tool::websearch::NO_RESULTS);
@@ -199,7 +199,7 @@ async fn oc_websearch_uses_the_concise_no_results_fallback() {
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_websearch_reports_safe_http_failures() {
     let (url, _) = searxng(500, json!({"secret": "internal detail"})).await;
-    let env = searching(Reply::Once, url);
+    let env = searching(Reply::Once(None), url);
     let (out, err) = env.call("websearch", json!({"query": "effect"})).await;
     assert!(err);
     assert!(out.contains("HTTP 500"), "{out}");
@@ -213,7 +213,7 @@ async fn oc_websearch_reports_safe_http_failures() {
 /// `oc_write_preserves_exactly_one_bom`).
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_write_normalizes_the_bom_of_created_text() {
-    let env = Env::new(Reply::Once);
+    let env = Env::new(Reply::Once(None));
     let (out, err) = env
         .call(
             "write",
@@ -240,7 +240,7 @@ fn append(text: &str) -> Value {
 /// "formats the committed file"
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_write_formats_the_committed_file() {
-    let mut env = Env::new(Reply::Once);
+    let mut env = Env::new(Reply::Once(None));
     let setting: Setting = serde_json::from_value(json!({"upper": {
         "command": ["/bin/sh", "-c", "tr a-z A-Z < \"$0\" > \"$0.tmp\" && mv \"$0.tmp\" \"$0\"", "$FILE"],
         "extensions": [".txt"],
@@ -384,7 +384,7 @@ async fn oc_formatter_layers_merge_as_configured() {
 /// tool, in a Git repository.
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_glob_honors_wildcard_directory_rules_from_gitignore() {
-    let env = Env::new(Reply::Once);
+    let env = Env::new(Reply::Once(None));
     let root = env.root();
     std::fs::create_dir_all(root.join("rust/target/debug/deps")).unwrap();
     std::fs::write(root.join(".gitignore"), "**/target/\n").unwrap();

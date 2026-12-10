@@ -287,7 +287,7 @@ async fn a_subagents_session_keeps_its_artifacts_in_its_roots_bucket() {
             questioner: None,
             mcp: None,
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(t.store()),
     )
     .unwrap();

@@ -193,7 +193,7 @@ impl H {
                 questioner: None,
                 mcp: mcp.clone(),
             },
-            Arc::new(Fixed(Reply::Always)),
+            Arc::new(Fixed(Reply::Always(None))),
             Some(Store::open(&db).unwrap()),
         )
         .unwrap();
@@ -223,7 +223,7 @@ impl H {
                 questioner: None,
                 mcp: self.mcp.clone(),
             },
-            Arc::new(Fixed(Reply::Always)),
+            Arc::new(Fixed(Reply::Always(None))),
             Some(self.store()),
         )
         .unwrap();
@@ -256,7 +256,7 @@ impl H {
                 questioner: None,
                 mcp: self.mcp.clone(),
             },
-            Arc::new(Fixed(Reply::Always)),
+            Arc::new(Fixed(Reply::Always(None))),
             Some(self.store()),
         )
         .unwrap()

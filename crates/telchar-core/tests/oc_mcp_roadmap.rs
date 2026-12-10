@@ -1036,7 +1036,7 @@ async fn oc_tool_mcp_events_lists_one_servers_push_events_after_asking_permissio
     let (mut h, rec) = asking_session(
         &server.url,
         json!([{"action": "list_mcp_events", "resource": "*", "effect": "ask"}]),
-        Reply::Once,
+        Reply::Once(None),
     )
     .await;
     let out = list_events(&mut h, "srv").await;
@@ -1096,12 +1096,12 @@ async fn mcp_events_tool_goes_through_the_permission_gate() {
         ),
         (
             json!([{"action": "list_mcp_events", "resource": "srv", "effect": "deny"}]),
-            Reply::Once,
+            Reply::Once(None),
             false,
         ),
         (
             json!([{"action": "watch_mcp_event", "resource": "srv", "effect": "deny"}]),
-            Reply::Once,
+            Reply::Once(None),
             false,
         ),
     ] {

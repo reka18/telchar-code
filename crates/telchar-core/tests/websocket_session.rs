@@ -87,7 +87,7 @@ fn session(config: Config, root: &std::path::Path) -> Session {
         &loaded,
         root.to_path_buf(),
         opts,
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap()

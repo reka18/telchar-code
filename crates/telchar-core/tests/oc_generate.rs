@@ -346,7 +346,7 @@ async fn harness(cut: usize, context: &str) -> H {
             questioner: None,
             mcp: None,
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(Store::open(&db).unwrap()),
     )
     .unwrap();

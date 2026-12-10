@@ -113,7 +113,7 @@ async fn oc_passes_the_agents_role_and_instructions_but_not_the_date_or_environm
         &l,
         e.dir.path().to_path_buf(),
         o,
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap();
@@ -174,7 +174,7 @@ async fn oc_tags_requests_by_kind_and_marks_a_forks_primary_requests_with_its_so
         &l,
         e.dir.path().to_path_buf(),
         options(),
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(Store::open(&db).unwrap()),
     )
     .unwrap();
@@ -195,7 +195,7 @@ async fn oc_tags_requests_by_kind_and_marks_a_forks_primary_requests_with_its_so
         &l,
         e.dir.path().to_path_buf(),
         o,
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(Store::open(&db).unwrap()),
     )
     .unwrap();
@@ -322,7 +322,7 @@ async fn claude_tool_calls_run_in_telchar_when_its_permissions_allow_them() {
         &l,
         e.dir.path().to_path_buf(),
         options(),
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap();
@@ -403,7 +403,7 @@ async fn claude_prewarm_starts_the_sessions_process_as_its_turn_begins_and_that_
         &l,
         e.dir.path().to_path_buf(),
         options(),
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap();

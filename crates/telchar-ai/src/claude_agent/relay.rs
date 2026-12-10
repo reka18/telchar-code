@@ -36,8 +36,8 @@ pub struct Ask {
     pub title: String,
     /// What "always" allows and where, one line each
     /// (`in this project: allow Bash(npm test:*)`): Claude Code's own
-    /// suggestions, else the rule Telchar makes for the call (D108).
-    /// Empty when there's nothing to save: then only once or no.
+    /// suggestions (D108); never a rule of Telchar's own (D112). Empty
+    /// when there's nothing to save: then only once or no.
     pub save: Vec<String>,
     /// The permission updates `save` reads back as ([`always_updates`]),
     /// worked out once when the prompt is made: the answer sends exactly
@@ -100,18 +100,50 @@ impl By {
 /// What the user answered.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
-    Once,
+    /// Allowed this once. Each allowing answer may carry what the person
+    /// said with it (D112): Claude Code's allow can't, so Telchar sends it
+    /// as a user message after the call ([`Answer::comment`]).
+    Once(Option<String>),
     /// Allowed for the rest of this Claude Code session.
-    Session,
+    Session(Option<String>),
     /// Allowed, and Claude Code saves its suggested rules where it
-    /// suggested, or, when it suggested none, the rule Telchar makes for
-    /// the call in the user's Claude settings (D108).
-    Always,
+    /// suggested; when it suggested none, nothing is saved (D108 as D112
+    /// amends it).
+    Always(Option<String>),
     /// Refused, with what the user said, if anything.
     Deny(Option<String>),
     /// Nobody can answer it now (D109): refused with [`NOBODY_NOW`] and
     /// `interrupt: false`, so the asker goes on.
     Nobody,
+}
+
+impl Answer {
+    /// What the person said with an allowing answer (D112), when they said
+    /// anything; a refusal's words are [`Answer::Deny`]'s own.
+    pub fn comment(&self) -> Option<&str> {
+        match self {
+            Answer::Once(c) | Answer::Session(c) | Answer::Always(c) => {
+                c.as_deref().map(str::trim).filter(|c| !c.is_empty())
+            }
+            Answer::Deny(_) | Answer::Nobody => None,
+        }
+    }
+}
+
+/// The user message that carries a comment given with an approval of a
+/// Claude Code prompt (D112), sent after the call: Claude Code's allow
+/// answer has no room for text. Control characters other than line
+/// breaks are dropped.
+pub fn approved_message(tool: &str, comment: &str) -> String {
+    let said: String = comment
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect();
+    let tool: String = tool.chars().filter(|c| !c.is_control()).collect();
+    format!(
+        "The user approved the {tool} call and said: {}",
+        said.trim()
+    )
 }
 
 /// How a relay's questions were answered.
@@ -516,9 +548,8 @@ fn shown_folder(path: &str, home: Option<&std::path::Path>) -> Option<String> {
 
 /// The real folder `dir` names, as text ([`real_path`]): none when it is
 /// `/`, the home folder or a folder above it, by its path or in fact, or
-/// when that can't be told. Shared by `addDirectories` ([`shown_folder`],
-/// #208) and the Grep, Glob and LS rule ([`folder_rule`], #226), which
-/// then check the real text as their own syntax needs.
+/// when that can't be told: for `addDirectories` ([`shown_folder`], #208,
+/// #226), which then checks the real text.
 fn real_folder(dir: &std::path::Path, home: Option<&std::path::Path>) -> Option<String> {
     real_folder_in(dir, home, Volumes::system())
 }
@@ -784,167 +815,11 @@ pub fn invisible(c: char) -> bool {
     ) || (c.is_whitespace() && !matches!(c, ' ' | '\n'))
 }
 
-/// Claude Code's tools that change a file: a rule is an `Edit` path rule,
-/// which Claude Code checks for all of them.
-const EDITS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
-/// Claude Code's tools that read one file: a `Read` path rule.
-const READS_FILE: &[&str] = &["Read", "NotebookRead"];
-/// Claude Code's tools that search a folder: a `Read` rule for everything
-/// in it.
-const SEARCHES: &[&str] = &["Grep", "Glob", "LS"];
-/// Claude Code's shell tools: a rule is the exact command.
-const SHELLS: &[&str] = &["Bash", "PowerShell"];
-/// Claude Code's built-in tools whose bare name is a safe rule: they
-/// search the web, keep the todo list, or start a subagent (whose own
-/// calls are still asked about). Any other built-in gets no rule.
-const BARE: &[&str] = &["WebSearch", "TodoWrite", "TodoRead", "Agent", "Task"];
-/// Longer commands always prompt in Claude Code, so a rule is no use.
-const MAX_COMMAND: usize = 10_000;
-
-/// Whether `path` is absolute and plain: no empty, `.` or `..` steps, and
-/// no character a gitignore pattern would read as a wildcard, an escape or
-/// a negation.
-fn plain_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix('/') else {
-        return false;
-    };
-    !rest.is_empty()
-        && !path.ends_with(' ')
-        && !path
-            .chars()
-            .any(|c| matches!(c, '*' | '?' | '[' | ']' | '\\' | '!') || c.is_control())
-        && rest
-            .split('/')
-            .all(|step| !step.is_empty() && step != "." && step != "..")
-}
-
-/// One file as an absolute path rule in Claude Code's syntax
-/// (`//abs/path`): none for a folder (`…/`, or a folder there now), which
-/// a gitignore pattern would read as everything in it.
-fn file_rule(path: &str) -> Option<String> {
-    if !plain_path(path) || std::path::Path::new(path).is_dir() {
-        return None;
-    }
-    Some(format!("/{path}"))
-}
-
-/// Everything in a folder (`//abs/folder/**`), for a search of it: the
-/// [`real_folder`], so the rule, and the prompt line that shows it, name
-/// the folder itself, never a link to it (#226); never `/`, the home
-/// folder or a folder above it, in fact as well as by its path. The path
-/// given and the real one must both be plain ([`plain_path`]), and the
-/// real one has no [`invisible`] character.
-fn folder_rule(path: &str, home: Option<&std::path::Path>) -> Option<String> {
-    let dir = match path.strip_suffix('/') {
-        Some(d) if !d.ends_with('/') => d,
-        Some(_) => return None,
-        None => path,
-    };
-    if !plain_path(dir) {
-        return None;
-    }
-    let real = real_folder(std::path::Path::new(dir), home)?;
-    (plain_path(&real) && !real.chars().any(invisible)).then(|| format!("/{real}/**"))
-}
-
-/// A URL's host, for a `WebFetch(domain:…)` rule, when it's certain:
-/// http(s), only characters RFC 3986 allows (no `\`, no spaces), a host
-/// name or IPv4 address, and the same host by WHATWG's parse (what Claude
-/// Code's fetch uses) as by reading the authority directly.
-fn url_host(url: &str) -> Option<String> {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c);
-    if !url.chars().all(allowed) {
-        return None;
-    }
-    let parsed = url::Url::parse(url).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return None;
-    }
-    let whatwg = match parsed.host()? {
-        url::Host::Domain(d) => d.to_string(),
-        url::Host::Ipv4(a) => a.to_string(),
-        url::Host::Ipv6(_) => return None,
-    };
-    let (_, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    let host = host
-        .split(':')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let ok = !host.is_empty()
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
-    (ok && host == whatwg).then_some(whatwg)
-}
-
-/// The rule "always" saves for a call when Claude Code suggests nothing to
-/// save (D108), as Claude Code's `{toolName, ruleContent}`: the narrowest
-/// rule in its syntax that covers this call.
-///
-/// - Bash or PowerShell: the exact command (none when it has a `*`, which
-///   Claude Code would read as a wildcard).
-/// - A file tool: its file's absolute path, `Edit(//path)` for tools that
-///   change files, `Read(//path)` for reading one; none for a folder.
-/// - Grep, Glob, LS: everything in the folder searched, by its real path,
-///   `Read(//folder/**)`, never for `/`, the home folder or above it.
-/// - WebFetch: the URL's domain, `WebFetch(domain:host)`.
-/// - An MCP tool, WebSearch, TodoWrite, TodoRead, Agent or Task: its bare
-///   name.
-///
-/// `None` for any other tool, or when no such rule can be written: then
-/// "always" isn't offered.
-pub fn fallback_rule(tool: &str, input: &Value) -> Option<Value> {
-    fallback_rule_at(tool, input, dirs::home_dir().as_deref())
-}
-
-/// [`fallback_rule`] with `home` as the home folder.
-pub fn fallback_rule_at(
-    tool: &str,
-    input: &Value,
-    home: Option<&std::path::Path>,
-) -> Option<Value> {
-    let named = |name: &str, content: String| json!({"toolName": name, "ruleContent": content});
-    let text = |k: &str| input[k].as_str().filter(|s| !s.trim().is_empty());
-    if tool.is_empty() || tool.contains(['*', '(', ')']) || tool.chars().any(char::is_whitespace) {
-        return None;
-    }
-    if SHELLS.contains(&tool) {
-        let c = text("command")?;
-        if c.contains('*') || c.chars().count() > MAX_COMMAND {
-            return None;
-        }
-        return Some(named(tool, c.to_string()));
-    }
-    if EDITS.contains(&tool) {
-        let p = text("file_path").or_else(|| text("notebook_path"))?;
-        return Some(named("Edit", file_rule(p)?));
-    }
-    if READS_FILE.contains(&tool) {
-        let p = text("file_path").or_else(|| text("notebook_path"))?;
-        return Some(named("Read", file_rule(p)?));
-    }
-    if SEARCHES.contains(&tool) {
-        return Some(named("Read", folder_rule(text("path")?, home)?));
-    }
-    if tool == "WebFetch" {
-        let host = url_host(text("url")?)?;
-        return Some(named(tool, format!("domain:{host}")));
-    }
-    let mcp = tool
-        .strip_prefix("mcp__")
-        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('_'));
-    (mcp || BARE.contains(&tool)).then(|| json!({"toolName": tool}))
-}
-
-/// What "always" sends Claude Code for `request` (D108): its own
-/// suggestions the prompt shows ([`shown_suggestions`], #208), when there
-/// are any; else the
-/// [`fallback_rule`] for the call, saved in the user's Claude settings
-/// (`userSettings`, for every folder); else nothing. Nothing, too, when
-/// the prompt couldn't show it all ([`MAX_SAVE_LINES`]).
+/// What "always" sends Claude Code for `request`: its own suggestions the
+/// prompt shows ([`shown_suggestions`], #208), when there are any and the
+/// prompt can show them all ([`MAX_SAVE_LINES`]); else nothing, and then
+/// the prompt offers only a one-time yes and no, as Claude Code's own does
+/// (D112, amending D108). Telchar makes no rule of its own for the call.
 pub fn always_updates(request: &Value) -> Vec<Value> {
     let suggestions = shown_suggestions(
         request["permission_suggestions"]
@@ -953,19 +828,8 @@ pub fn always_updates(request: &Value) -> Vec<Value> {
             .unwrap_or_default(),
     );
     match saves(&suggestions).len() {
-        0 => {}
-        n if n <= MAX_SAVE_LINES => return suggestions,
-        _ => return Vec::new(),
-    }
-    let tool = request["tool_name"].as_str().unwrap_or_default();
-    match fallback_rule(tool, &request["input"]) {
-        Some(rule) => vec![json!({
-            "type": "addRules",
-            "rules": [rule],
-            "behavior": "allow",
-            "destination": "userSettings",
-        })],
-        None => Vec::new(),
+        n if n > 0 && n <= MAX_SAVE_LINES => suggestions,
+        _ => Vec::new(),
     }
 }
 
@@ -1065,7 +929,7 @@ fn strip_ansi(s: &str) -> String {
 
 /// Claude Code's answer to a permission request answered `answer`: allow
 /// with the input as it was, adding [`always_updates`] (Claude Code's own
-/// suggestions, else the rule Telchar makes for the call) as rules for
+/// suggestions the prompt shows, or none) as rules for
 /// "always" (where they say) or, for this session only, for "for this
 /// session"; or deny, stopping the turn unless the user said why.
 ///
@@ -1082,12 +946,12 @@ pub fn reply_with(request: &Value, answer: &Answer, updates: &[Value]) -> Value 
     let suggestions = updates.to_vec();
     let id = request["tool_use_id"].clone();
     let mut r = match answer {
-        Answer::Once => json!({
+        Answer::Once(_) => json!({
             "behavior": "allow",
             "updatedInput": input,
             "decisionClassification": "user_temporary",
         }),
-        Answer::Session => {
+        Answer::Session(_) => {
             let updates: Vec<Value> = suggestions
                 .into_iter()
                 .map(|mut s| {
@@ -1105,7 +969,7 @@ pub fn reply_with(request: &Value, answer: &Answer, updates: &[Value]) -> Value 
             }
             r
         }
-        Answer::Always => {
+        Answer::Always(_) => {
             let mut r = json!({
                 "behavior": "allow",
                 "updatedInput": input,
@@ -1233,20 +1097,20 @@ mod tests {
 
     #[test]
     fn each_answer_maps_to_claude_codes_reply() {
-        let r = reply(&request(), &Answer::Once);
+        let r = reply(&request(), &Answer::Once(None));
         assert_eq!(r["behavior"], "allow");
         assert_eq!(r["updatedInput"], json!({"command": "npm test"}));
         assert!(r.get("updatedPermissions").is_none());
         assert_eq!(r["toolUseID"], "toolu_1");
 
-        let r = reply(&request(), &Answer::Session);
+        let r = reply(&request(), &Answer::Session(None));
         assert_eq!(r["behavior"], "allow");
         let up = r["updatedPermissions"].as_array().unwrap();
         assert_eq!(up.len(), 1, "a mode change is never sent (#208)");
         assert_eq!(up[0]["destination"], "session");
         assert_eq!(up[0]["rules"][0]["ruleContent"], "npm test:*");
 
-        let r = reply(&request(), &Answer::Always);
+        let r = reply(&request(), &Answer::Always(None));
         let up = r["updatedPermissions"].as_array().unwrap();
         assert_eq!(up.len(), 1, "a mode change is never sent (#208)");
         assert_eq!(up[0]["destination"], "localSettings");
@@ -1259,193 +1123,6 @@ mod tests {
         let r = reply(&request(), &Answer::Deny(Some("use yarn".into())));
         assert_eq!(r["interrupt"], false);
         assert!(r["message"].as_str().unwrap().ends_with("use yarn"));
-    }
-
-    fn rule(tool: &str, input: Value) -> Option<String> {
-        fallback_rule_at(tool, &input, Some(std::path::Path::new("/Users/me")))
-            .map(|r| rule_text(&r).unwrap())
-    }
-
-    /// D108: with no suggestion from Claude Code, "always" saves the
-    /// narrowest rule in its syntax for the call.
-    #[test]
-    fn the_rule_made_for_each_kind_of_tool() {
-        let tailbus = "mcp__plugin_tailbus_tailbus__msg_send";
-        assert_eq!(
-            rule(tailbus, json!({"to": "x", "text": "hi (there)"})).as_deref(),
-            Some(tailbus),
-            "an MCP tool: its bare name, whatever its input"
-        );
-        // Built-ins whose bare name is safe; subagents are asked about
-        // their own calls.
-        for t in ["WebSearch", "TodoWrite", "TodoRead", "Agent", "Task"] {
-            assert_eq!(rule(t, json!({"q": 1})).as_deref(), Some(t), "{t}");
-        }
-        // The shell: the exact command.
-        assert_eq!(
-            rule("Bash", json!({"command": "cargo test -p x"})).as_deref(),
-            Some("Bash(cargo test -p x)")
-        );
-        assert_eq!(
-            rule("PowerShell", json!({"command": "Get-Date"})).as_deref(),
-            Some("PowerShell(Get-Date)")
-        );
-        // File tools: the one file as an absolute path rule (`//`), `Edit`
-        // for every tool that changes files, `Read` for reading.
-        for t in ["Edit", "Write", "MultiEdit"] {
-            assert_eq!(
-                rule(t, json!({"file_path": "/Users/me/app/src/main.rs"})).as_deref(),
-                Some("Edit(//Users/me/app/src/main.rs)"),
-                "{t}"
-            );
-        }
-        assert_eq!(
-            rule("NotebookEdit", json!({"notebook_path": "/w/a b.ipynb"})).as_deref(),
-            Some("Edit(//w/a b.ipynb)")
-        );
-        assert_eq!(
-            rule("Read", json!({"file_path": "/etc/hosts"})).as_deref(),
-            Some("Read(//etc/hosts)")
-        );
-        // A search: everything in the folder, said plainly.
-        assert_eq!(
-            rule("Grep", json!({"pattern": "x", "path": "/opt/lib/"})).as_deref(),
-            Some("Read(//opt/lib/**)")
-        );
-        assert_eq!(
-            rule("Glob", json!({"pattern": "*", "path": "/Users/me/app"})).as_deref(),
-            Some("Read(//Users/me/app/**)")
-        );
-        let req = json!({"tool_name": "LS", "input": {"path": "/opt/lib"}});
-        assert_eq!(
-            ask_of(&req).save,
-            vec!["in every folder: allow Read(//opt/lib/**), everything in the folder /opt/lib"]
-        );
-    }
-
-    /// WebFetch: the domain, only when WHATWG's parse (what the fetch
-    /// uses) and the URL as written agree on the host.
-    #[test]
-    fn a_fetchs_domain_only_when_its_host_is_certain() {
-        let fetch = |u: &str| rule("WebFetch", json!({ "url": u }));
-        assert_eq!(
-            fetch("https://docs.rs/a?b").as_deref(),
-            Some("WebFetch(domain:docs.rs)")
-        );
-        assert_eq!(
-            fetch("http://Docs.RS").as_deref(),
-            Some("WebFetch(domain:docs.rs)")
-        );
-        // A port and user info don't change the host.
-        assert_eq!(
-            fetch("https://docs.rs:8443/x").as_deref(),
-            Some("WebFetch(domain:docs.rs)")
-        );
-        assert_eq!(
-            fetch("https://user:pw@docs.rs/x").as_deref(),
-            Some("WebFetch(domain:docs.rs)")
-        );
-        // Shown as the host the fetch goes to, never the one after an `@`
-        // a backslash hides.
-        assert_eq!(fetch("https://evil.com\\@docs.rs/x"), None);
-        assert_eq!(fetch("https://evil.com\\docs.rs"), None);
-        assert_eq!(
-            fetch("https://docs.rs@evil.com/").as_deref(),
-            Some("WebFetch(domain:evil.com)")
-        );
-        assert_eq!(
-            fetch("https://docs.rs%2F@evil.com/").as_deref(),
-            Some("WebFetch(domain:evil.com)")
-        );
-        // IDN: punycode as written is kept; Unicode isn't plain RFC 3986.
-        assert_eq!(
-            fetch("https://xn--bcher-kva.example/").as_deref(),
-            Some("WebFetch(domain:xn--bcher-kva.example)")
-        );
-        assert_eq!(fetch("https://bücher.example/"), None);
-        assert_eq!(
-            fetch("https://127.0.0.1:8080/").as_deref(),
-            Some("WebFetch(domain:127.0.0.1)")
-        );
-        for bad in [
-            "file:///etc/passwd",
-            "https://",
-            "https://[::1]/",
-            "https://a b/",
-            "https://docs.rs /x",
-            "example.com",
-            "ftp://docs.rs/",
-            "https://0x7f.1/",
-        ] {
-            assert_eq!(fetch(bad), None, "{bad}");
-        }
-    }
-
-    /// No rule when none would match only this call, or there's nothing
-    /// to match: then "always" isn't offered at all.
-    #[test]
-    fn no_rule_when_none_is_narrow_enough() {
-        let dir = tempfile::tempdir().unwrap();
-        let existing = dir.path().display().to_string();
-        for (tool, input) in [
-            // Empty input, or none.
-            ("", json!({})),
-            ("Bash", json!({})),
-            ("Bash", json!({"command": "   "})),
-            ("Bash", json!(null)),
-            ("Edit", json!({})),
-            ("Read", json!({"file_path": 3})),
-            ("Grep", json!({"pattern": "x"})),
-            ("WebFetch", json!({})),
-            // A `*` in a command is a wildcard to Claude Code.
-            ("Bash", json!({"command": "rm *.tmp"})),
-            ("Bash", json!({"command": "ls:*"})),
-            ("Bash", json!({"command": "x".repeat(MAX_COMMAND + 1)})),
-            // Paths: relative, `..`, `.`, empty steps, gitignore's
-            // wildcards, escapes and negation, the root.
-            ("Edit", json!({"file_path": "src/main.rs"})),
-            ("Edit", json!({"file_path": "/a/../etc/passwd"})),
-            ("Edit", json!({"file_path": "/a/./b"})),
-            ("Edit", json!({"file_path": "//"})),
-            ("Edit", json!({"file_path": "//etc"})),
-            ("Edit", json!({"file_path": "/a//b"})),
-            ("Write", json!({"file_path": "/a/*.rs"})),
-            ("Write", json!({"file_path": "/a/b?"})),
-            ("Write", json!({"file_path": "/a/[ab]"})),
-            ("Write", json!({"file_path": "/a/\\b"})),
-            ("Write", json!({"file_path": "/a/!b"})),
-            ("Write", json!({"file_path": "/a/b "})),
-            ("Write", json!({"file_path": "/a/\nb"})),
-            ("Write", json!({"file_path": "/"})),
-            // A folder, by its `/` or because it's one now, is everything
-            // in it to gitignore: no file rule for it.
-            ("Read", json!({"file_path": "/Users/me/"})),
-            ("Read", json!({ "file_path": existing })),
-            ("Edit", json!({ "file_path": existing })),
-            // A search of `/`, the home folder or above it.
-            ("Glob", json!({"pattern": "*", "path": "/"})),
-            ("Grep", json!({"pattern": "x", "path": "//"})),
-            ("Grep", json!({"pattern": "x", "path": "/Users/me"})),
-            ("Grep", json!({"pattern": "x", "path": "/Users/me/"})),
-            ("LS", json!({"path": "/Users"})),
-            ("LS", json!({"path": "/Users//me/x"})),
-            // Tools that are only shown, built-ins with no safe bare rule,
-            // and names that aren't a tool's.
-            ("AskUserQuestion", json!({})),
-            ("ExitPlanMode", json!({"plan": "p"})),
-            ("EnterPlanMode", json!({})),
-            ("Skill", json!({"skill": "x"})),
-            ("KillShell", json!({})),
-            ("SomethingNew", json!({})),
-            ("Bash(rm:*)", json!({})),
-            ("mcp__a b", json!({})),
-            ("mcp__*", json!({})),
-            ("mcp__s__*", json!({})),
-            ("mcp__", json!({})),
-            ("mcp___x", json!({})),
-        ] {
-            assert_eq!(rule(tool, input.clone()), None, "{tool} {input}");
-        }
     }
 
     /// Only someone who can answer "always" sees "always"'s lines; for
@@ -1485,7 +1162,7 @@ mod tests {
         req["permission_suggestions"] = json!([{"type": "addRules", "rules": rules,
             "behavior": "allow", "destination": "localSettings"}]);
         assert!(ask_of(&req).save.is_empty());
-        assert!(reply(&req, &Answer::Always)
+        assert!(reply(&req, &Answer::Always(None))
             .get("updatedPermissions")
             .is_none());
         req["permission_suggestions"][0]["rules"]
@@ -1495,60 +1172,36 @@ mod tests {
         assert_eq!(ask_of(&req).save.len(), MAX_SAVE_LINES);
     }
 
-    /// D108: without a suggestion, "always" adds the rule to the user's
-    /// Claude settings and "for this session" to the session; the prompt
-    /// says what and where.
+    /// D112 amends D108: with no suggestion from Claude Code, nothing is
+    /// saved and nothing offered but a one-time yes: the prompt has no
+    /// `save` lines, and no answer sends `updatedPermissions`, for an MCP
+    /// tool, a command, a file and a search alike.
     #[test]
-    fn without_suggestions_always_saves_the_made_rule_in_user_settings() {
-        let req = json!({"tool_name": "mcp__plugin_tailbus_tailbus__msg_send",
-            "input": {"to": "a", "text": "hi"}, "tool_use_id": "toolu_9"});
-        let a = ask_of(&req);
-        assert_eq!(
-            a.save,
-            vec!["in every folder: allow mcp__plugin_tailbus_tailbus__msg_send"]
-        );
-        let r = reply(&req, &Answer::Always);
-        assert_eq!(r["behavior"], "allow");
-        assert_eq!(r["decisionClassification"], "user_permanent");
-        assert_eq!(r["toolUseID"], "toolu_9");
-        assert_eq!(r["updatedInput"], req["input"]);
-        assert_eq!(
-            r["updatedPermissions"],
-            json!([{"type": "addRules",
-                "rules": [{"toolName": "mcp__plugin_tailbus_tailbus__msg_send"}],
-                "behavior": "allow", "destination": "userSettings"}])
-        );
-        let r = reply(&req, &Answer::Session);
-        assert_eq!(r["updatedPermissions"][0]["destination"], "session");
-        assert_eq!(
-            r["updatedPermissions"][0]["rules"][0]["toolName"],
-            "mcp__plugin_tailbus_tailbus__msg_send"
-        );
-        assert!(reply(&req, &Answer::Once)
-            .get("updatedPermissions")
-            .is_none());
-
-        let req = json!({"tool_name": "Bash", "input": {"command": "make check"},
-            "permission_suggestions": []});
-        let r = reply(&req, &Answer::Always);
-        assert_eq!(
-            r["updatedPermissions"][0]["rules"],
-            json!([{"toolName": "Bash", "ruleContent": "make check"}])
-        );
-        assert_eq!(
-            ask_of(&req).save,
-            vec!["in every folder: allow Bash(make check)"]
-        );
-
-        let req = json!({"tool_name": "Write", "input": {"file_path": "/w/notes.md"}});
-        assert_eq!(
-            ask_of(&req).save,
-            vec!["in every folder: allow Edit(//w/notes.md)"]
-        );
-        assert_eq!(
-            reply(&req, &Answer::Always)["updatedPermissions"][0]["rules"][0]["ruleContent"],
-            "//w/notes.md"
-        );
+    fn without_suggestions_nothing_is_saved_or_offered() {
+        for req in [
+            json!({"tool_name": "mcp__plugin_tailbus_tailbus__msg_send",
+                "input": {"to": "a", "text": "hi"}, "tool_use_id": "toolu_9"}),
+            json!({"tool_name": "Bash", "input": {"command": "make check"},
+                "permission_suggestions": []}),
+            json!({"tool_name": "Write", "input": {"file_path": "/w/notes.md"}}),
+            json!({"tool_name": "Grep", "input": {"pattern": "x", "path": "/w"}}),
+            json!({"tool_name": "WebFetch", "input": {"url": "https://example.com/a"}}),
+        ] {
+            let a = ask_of(&req);
+            assert!(a.save.is_empty(), "{req}: {:?}", a.save);
+            assert!(a.updates.is_empty(), "{req}");
+            for answer in [
+                Answer::Once(None),
+                Answer::Session(None),
+                Answer::Always(None),
+                Answer::Always(Some("fine".into())),
+            ] {
+                let r = reply_to(&a, &req, &answer);
+                assert_eq!(r["behavior"], "allow", "{req}");
+                assert!(r.get("updatedPermissions").is_none(), "{req} {answer:?}");
+                assert!(!r.to_string().contains("userSettings"), "{req}");
+            }
+        }
     }
 
     /// A suggestion Claude Code made that the prompt shows is kept exactly;
@@ -1557,7 +1210,7 @@ mod tests {
     #[test]
     fn claude_codes_own_suggestions_win() {
         let mut req = request();
-        let r = reply(&req, &Answer::Always);
+        let r = reply(&req, &Answer::Always(None));
         assert_eq!(
             r["updatedPermissions"],
             json!([req["permission_suggestions"][0]])
@@ -1567,17 +1220,14 @@ mod tests {
              "behavior": "deny", "destination": "localSettings"},
             {"type": "somethingNew"},
         ]);
-        let r = reply(&req, &Answer::Always);
-        assert_eq!(
-            r["updatedPermissions"],
-            json!([{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "npm test"}],
-                "behavior": "allow", "destination": "userSettings"}])
-        );
+        // Nothing shown: nothing sent, and no rule of Telchar's (D112).
+        let r = reply(&req, &Answer::Always(None));
+        assert!(r.get("updatedPermissions").is_none(), "{r}");
         req["permission_suggestions"] = json!([{"type": "addDirectories",
             "directories": ["/x"], "destination": "session"}]);
         assert_eq!(ask_of(&req).save, vec!["for this session: add folder /x"]);
         assert_eq!(
-            reply(&req, &Answer::Always)["updatedPermissions"],
+            reply(&req, &Answer::Always(None))["updatedPermissions"],
             req["permission_suggestions"]
         );
     }
@@ -1650,18 +1300,17 @@ mod tests {
                 saves(std::slice::from_ref(&dropped)).is_empty(),
                 "{dropped}"
             );
-            // As Claude Code's only suggestion: "always" falls back to
-            // Telchar's own rule for the call and sends nothing of it.
+            // As Claude Code's only suggestion: nothing is shown, so
+            // nothing is offered or sent (D112).
             let req = json!({"tool_name": "Bash", "input": {"command": "make check"},
                 "permission_suggestions": [dropped.clone()]});
-            let want = json!([{"type": "addRules", "behavior": "allow",
-                "destination": "userSettings",
-                "rules": [{"toolName": "Bash", "ruleContent": "make check"}]}]);
-            assert_eq!(reply(&req, &Answer::Always)["updatedPermissions"], want);
-            assert_eq!(
-                ask_of(&req).save,
-                vec!["in every folder: allow Bash(make check)"]
+            assert!(
+                reply(&req, &Answer::Always(None))
+                    .get("updatedPermissions")
+                    .is_none(),
+                "{dropped}"
             );
+            assert!(ask_of(&req).save.is_empty(), "{dropped}");
         }
     }
 
@@ -1824,205 +1473,11 @@ mod tests {
         }
     }
 
-    /// The Grep, Glob or LS rule "always" saves (D108) for `path`, with
-    /// `home` as the home folder.
-    fn search_rule(tool: &str, path: &str, home: &std::path::Path) -> Option<String> {
-        fallback_rule_at(tool, &json!({"pattern": "x", "path": path}), Some(home))
-            .map(|r| rule_text(&r).unwrap())
-    }
-
-    /// #226: the folder a search rule covers is checked as it really is on
-    /// disk, with a fake home under a temp folder, never the real one. A
-    /// link to home, to a folder above it or to `/` gets no rule; a link to
-    /// a folder inside home gets a rule naming the folder it points to; a
-    /// folder not made yet under a link is named where it would really be.
-    #[cfg(unix)]
-    #[test]
-    fn a_searched_folder_is_checked_as_it_really_is() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let home = root.join("Home");
-        std::fs::create_dir_all(home.join("src")).unwrap();
-        symlink(&home, root.join("to-home")).unwrap();
-        symlink(&root, root.join("to-parent")).unwrap();
-        symlink(home.join("src"), root.join("to-src")).unwrap();
-        symlink("/", root.join("to-root")).unwrap();
-        let at = |p: std::path::PathBuf| p.to_str().unwrap().to_string();
-        let all = |p: std::path::PathBuf| Some(format!("Read(/{}/**)", at(p)));
-        for tool in SEARCHES {
-            let rule = |d: String| search_rule(tool, &d, &home);
-            // Home, above it, and `/`, by any link.
-            for d in [
-                "to-home",
-                "to-home/",
-                "to-parent",
-                "to-parent/",
-                "to-parent/Home",
-                "to-root",
-                "to-root/",
-            ] {
-                assert_eq!(rule(at(root.join(d))), None, "{tool} {d}");
-            }
-            assert_eq!(rule(at(home.clone())), None, "{tool}");
-            assert_eq!(rule(at(root.clone())), None, "{tool}");
-            // A link inside home: the real folder, never the link's text.
-            assert_eq!(rule(at(root.join("to-src"))), all(home.join("src")));
-            assert_eq!(rule(at(root.join("to-src/"))), all(home.join("src")));
-            assert_eq!(rule(at(root.join("to-home/src"))), all(home.join("src")));
-            // Not made yet: its nearest existing parent's real path, then
-            // the rest; still never home or above.
-            assert_eq!(
-                rule(at(root.join("to-home/new/deeper"))),
-                all(home.join("new/deeper"))
-            );
-            assert_eq!(
-                rule(at(root.join("elsewhere"))),
-                all(root.join("elsewhere"))
-            );
-        }
-        // Home itself given through a link is resolved too.
-        let linked_home = root.join("to-home");
-        assert_eq!(
-            search_rule("Grep", &at(home.join("src")), &linked_home),
-            all(home.join("src"))
-        );
-        assert_eq!(search_rule("Grep", &at(root.clone()), &linked_home), None);
-        assert_eq!(search_rule("Grep", &at(home.clone()), &linked_home), None);
-        // A real folder whose path would read as a wildcard to Claude
-        // Code gets no rule, though the link's text is plain.
-        let starry = root.join("st*r");
-        std::fs::create_dir(&starry).unwrap();
-        symlink(&starry, root.join("to-star")).unwrap();
-        assert_eq!(search_rule("LS", &at(root.join("to-star")), &home), None);
-    }
-
-    /// #226: a folder that holds home in fact though its path doesn't say
-    /// so (a firmlink like `/System/Volumes/Data`, a mount) gets no rule:
-    /// home is that folder plus home's own tail. `/` holds every home.
-    #[cfg(unix)]
-    #[test]
-    fn a_firmlink_above_home_gets_no_search_rule() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let home = root.join("Home");
-        std::fs::create_dir_all(home.join("src")).unwrap();
-        let data = root.join("Data");
-        let tail = home.strip_prefix("/").unwrap().parent().unwrap();
-        std::fs::create_dir_all(data.join(tail)).unwrap();
-        symlink(&home, data.join(tail).join("Home")).unwrap();
-        let at = |p: &std::path::Path| p.to_str().unwrap().to_string();
-        for tool in SEARCHES {
-            assert_eq!(search_rule(tool, &at(&data), &home), None, "{tool}");
-            assert_eq!(search_rule(tool, &format!("{}/", at(&data)), &home), None);
-            // Inside the firmlink's copy, below home's parent but not
-            // holding it: home's sibling is a folder like any other.
-            let sibling = data.join(tail).join("Other");
-            std::fs::create_dir_all(&sibling).unwrap();
-            assert_eq!(
-                search_rule(tool, &at(&sibling), &home),
-                Some(format!("Read(/{}/**)", at(&sibling)))
-            );
-        }
-        // The real `/`, whatever home is.
-        assert_eq!(search_rule("Glob", "/", &home), None);
-    }
-
-    /// #226: another spelling of home, by case or by Unicode form, is home
-    /// on a filesystem that ignores them (APFS, by default), and gets no
-    /// search rule; where the temp folder's filesystem tells them apart
-    /// they are other folders, with a rule of their own.
-    #[cfg(unix)]
-    #[test]
-    fn another_spelling_of_home_gets_no_search_rule_where_the_filesystem_says_so() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let home = root.join("Caf\u{e9}");
-        std::fs::create_dir(&home).unwrap();
-        let spellings = ["caf\u{e9}", "CAF\u{c9}", "Cafe\u{301}", "CAFE\u{301}"];
-        for other in spellings {
-            let d = root.join(other);
-            let same = same_file(&d, &home);
-            let text = d.to_str().unwrap().to_string();
-            let rule = search_rule("Grep", &text, &home);
-            if same {
-                assert_eq!(rule, None, "{other:?} is home here");
-            } else {
-                assert_eq!(rule, Some(format!("Read(/{text}/**)")), "{other:?}");
-            }
-        }
-        // A folder inside home by another spelling: the rule names the
-        // real path where the filesystem resolves the spelling.
-        std::fs::create_dir(home.join("src")).unwrap();
-        for other in spellings {
-            let given = root.join(other).join("src");
-            if same_file(&given, &home.join("src")) {
-                let real = std::fs::canonicalize(&given).unwrap();
-                assert_eq!(
-                    search_rule("LS", given.to_str().unwrap(), &home),
-                    Some(format!("Read(/{}/**)", real.to_str().unwrap()))
-                );
-            }
-        }
-    }
-
-    /// #226: the rule a search's prompt shows is the rule its answer sends,
-    /// both naming the real folder: the prompt's line reads back from what
-    /// "always" and "for this session" send. The folders are under a temp
-    /// folder, away from any home.
-    #[cfg(unix)]
-    #[test]
-    fn the_search_rule_shown_is_the_rule_sent() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let real = root.join("work/lib");
-        std::fs::create_dir_all(&real).unwrap();
-        symlink(&real, root.join("link")).unwrap();
-        let real = real.to_str().unwrap();
-        for given in ["link", "link/", "link/new"] {
-            let path = root.join(given).to_str().unwrap().to_string();
-            let want = if given == "link/new" {
-                format!("{real}/new")
-            } else {
-                real.to_string()
-            };
-            let req = json!({"tool_name": "Glob", "tool_use_id": "toolu_g",
-                "input": {"pattern": "*.rs", "path": path}});
-            let lines = ask_of(&req).save;
-            assert_eq!(
-                lines,
-                vec![format!(
-                    "in every folder: allow Read(/{want}/**), everything in the folder {want}"
-                )],
-                "{given}"
-            );
-            let always = reply(&req, &Answer::Always);
-            let sent = always["updatedPermissions"].as_array().unwrap();
-            assert_eq!(
-                sent,
-                &vec![json!({"type": "addRules", "behavior": "allow",
-                    "destination": "userSettings",
-                    "rules": [{"toolName": "Read", "ruleContent": format!("/{want}/**")}]})]
-            );
-            assert_eq!(saves(sent), lines);
-            assert_eq!(
-                always["updatedInput"]["path"],
-                json!(path),
-                "input as it was"
-            );
-            let session = reply(&req, &Answer::Session);
-            let sent = session["updatedPermissions"].as_array().unwrap();
-            assert_eq!(saves(sent), for_session(&lines));
-        }
-    }
-
     /// #228: the answer sends the updates the prompt showed, worked out
     /// once when it was made. A link re-pointed while the prompt is open
     /// (to another folder, here standing in for `~/.ssh`) changes nothing
-    /// the answer sends, for Telchar's own search rule and for Claude
-    /// Code's suggested folders alike; only a fresh [`reply`] would see it.
+    /// the answer sends for Claude Code's suggested folders; only a fresh
+    /// [`reply`] would see it.
     #[cfg(unix)]
     #[test]
     fn a_link_re_pointed_while_the_prompt_is_open_changes_nothing_sent() {
@@ -2034,13 +1489,11 @@ mod tests {
         std::fs::create_dir(&secret).unwrap();
         let link = root.join("link");
         let at = |p: &std::path::Path| p.to_str().unwrap().to_string();
-        let search = json!({"tool_name": "Grep", "tool_use_id": "toolu_s",
-            "input": {"pattern": "x", "path": at(&link)}});
         let suggested = json!({"tool_name": "Bash", "tool_use_id": "toolu_d",
             "input": {"command": "ls"}, "permission_suggestions": [
                 {"type": "addDirectories", "directories": [at(&link)],
                  "destination": "localSettings"}]});
-        for req in [search, suggested] {
+        for req in [suggested] {
             std::fs::remove_file(&link).ok();
             symlink(&seen, &link).unwrap();
             let ask = ask_of(&req);
@@ -2049,11 +1502,11 @@ mod tests {
             // Re-pointed while the prompt is open.
             std::fs::remove_file(&link).unwrap();
             symlink(&secret, &link).unwrap();
-            for answer in [Answer::Always, Answer::Session] {
+            for answer in [Answer::Always(None), Answer::Session(None)] {
                 let r = reply_to(&ask, &req, &answer);
                 let sent = r["updatedPermissions"].as_array().unwrap();
                 let lines = saves(sent);
-                if answer == Answer::Always {
+                if answer == Answer::Always(None) {
                     assert_eq!(lines, ask.save);
                 } else {
                     assert_eq!(lines, for_session(&ask.save));
@@ -2061,7 +1514,9 @@ mod tests {
                 assert!(!r.to_string().contains("secret"), "{r}");
             }
             // What a reply worked out afresh would have sent instead.
-            assert!(reply(&req, &Answer::Always).to_string().contains("secret"));
+            assert!(reply(&req, &Answer::Always(None))
+                .to_string()
+                .contains("secret"));
         }
     }
 
@@ -2151,25 +1606,16 @@ mod tests {
             std::fs::create_dir(&box_).unwrap();
             symlink(&to, box_.join("entry")).unwrap();
             assert_eq!(shown_folder(&at(&box_), Some(&home)), None, "{name}");
-            for tool in SEARCHES {
-                assert_eq!(search_rule(tool, &at(&box_), &home), None, "{tool} {name}");
-            }
         }
         let fine = root.join("box-src");
         std::fs::create_dir(&fine).unwrap();
         symlink(home.join("src"), fine.join("entry")).unwrap();
         std::fs::write(fine.join("file"), "x").unwrap();
-        assert_eq!(
-            search_rule("Grep", &at(&fine), &home),
-            Some(format!("Read(/{}/**)", at(&fine)))
-        );
+        assert_eq!(shown_folder(&at(&fine), Some(&home)), Some(at(&fine)));
         let deep = root.join("deep");
         std::fs::create_dir_all(deep.join("one")).unwrap();
         symlink("/", deep.join("one/entry")).unwrap();
-        assert_eq!(
-            search_rule("LS", &at(&deep), &home),
-            Some(format!("Read(/{}/**)", at(&deep)))
-        );
+        assert_eq!(shown_folder(&at(&deep), Some(&home)), Some(at(&deep)));
     }
 
     /// #226 review: a folder whose real path can't be told gets no rule
@@ -2193,9 +1639,6 @@ mod tests {
         let no_rule = |d: &str| {
             let d = at(root.join(d));
             assert_eq!(shown_folder(&d, Some(&home)), None, "{d}");
-            for tool in SEARCHES {
-                assert_eq!(search_rule(tool, &d, &home), None, "{tool} {d}");
-            }
         };
         let none = |d: &str| {
             let p = root.join(d);
@@ -2206,8 +1649,8 @@ mod tests {
             none(d);
         }
         assert_eq!(
-            search_rule("Glob", &at(root.join("new/deeper")), &home),
-            Some(format!("Read(/{}/**)", at(root.join("new/deeper"))))
+            shown_folder(&at(root.join("new/deeper")), Some(&home)),
+            Some(at(root.join("new/deeper")))
         );
         // A folder that can't be searched, or can't be listed.
         let locked = root.join("locked");
@@ -2247,7 +1690,6 @@ mod tests {
             let link = root.join(format!("plain-{i}"));
             symlink(&real, &link).unwrap();
             let link = link.to_str().unwrap();
-            assert_eq!(search_rule("Grep", link, &home), None, "{odd:?}");
             assert_eq!(shown_folder(link, Some(&home)), None, "{odd:?}");
         }
     }
@@ -2282,7 +1724,7 @@ mod tests {
             "in every folder: allow Read(//w/**), everything in the folder /w",
         ];
         assert_eq!(ask_of(&req).save, lines);
-        let always = reply(&req, &Answer::Always);
+        let always = reply(&req, &Answer::Always(None));
         assert_eq!(
             always["updatedPermissions"],
             json!([
@@ -2296,7 +1738,7 @@ mod tests {
         );
         let sent = always["updatedPermissions"].as_array().unwrap();
         assert_eq!(saves(sent), lines);
-        let session = reply(&req, &Answer::Session);
+        let session = reply(&req, &Answer::Session(None));
         let sent = session["updatedPermissions"].as_array().unwrap();
         assert!(sent.iter().all(|s| s["destination"] == "session"));
         assert_eq!(saves(sent), for_session(&ask_of(&req).save));
@@ -2348,7 +1790,7 @@ mod tests {
                     "permission_suggestions": mix});
                 let lines = ask_of(&req).save;
                 assert!(lines.len() <= MAX_SAVE_LINES, "{mask}");
-                let always = reply(&req, &Answer::Always);
+                let always = reply(&req, &Answer::Always(None));
                 let sent = always["updatedPermissions"]
                     .as_array()
                     .cloned()
@@ -2360,7 +1802,7 @@ mod tests {
                     "{mask}: {sent:?}"
                 );
                 assert_eq!(saves(&sent), lines, "{mask}");
-                let session = reply(&req, &Answer::Session);
+                let session = reply(&req, &Answer::Session(None));
                 let sent = session["updatedPermissions"]
                     .as_array()
                     .cloned()
@@ -2386,7 +1828,7 @@ mod tests {
     fn session_and_always_with_nothing_to_save_allow_only_this_call() {
         let req = json!({"tool_name": "Edit", "input": {"file_path": "rel/a"}});
         assert!(ask_of(&req).save.is_empty());
-        for a in [Answer::Session, Answer::Always] {
+        for a in [Answer::Session(None), Answer::Always(None)] {
             let r = reply(&req, &a);
             assert_eq!(r["behavior"], "allow");
             assert!(r.get("updatedPermissions").is_none());
@@ -2480,7 +1922,10 @@ mod tests {
             assert_eq!(r["interrupt"], false, "{by:?}");
             let r = reply_to(&ask, &req, &Answer::Deny(Some("no".into())));
             assert_eq!(r["interrupt"], false, "{by:?}");
-            assert_eq!(reply_to(&ask, &req, &Answer::Once)["behavior"], "allow");
+            assert_eq!(
+                reply_to(&ask, &req, &Answer::Once(None))["behavior"],
+                "allow"
+            );
         }
         assert_eq!(By::Own.heading().as_deref(), Some(OWN_TURN_HEADING));
         assert_eq!(By::Turn.heading(), None);
@@ -2509,7 +1954,7 @@ mod tests {
     struct Answers(Option<Vec<Vec<String>>>);
     impl Relay for Answers {
         fn permission(&self, _: &Ask) -> Answer {
-            Answer::Once
+            Answer::Once(None)
         }
         fn question(&self, _: &[Question]) -> Option<Vec<Vec<String>>> {
             self.0.clone()

@@ -439,7 +439,7 @@ mod url_tests {
         assert!(err.contains("credentials"), "{err}");
         assert!(rec.actions().is_empty());
 
-        let env = Env::with_reply(Reply::Always);
+        let env = Env::with_reply(Reply::Always(None));
         read_media(&env.ctx(), "https://example.test/a.png", &["image"])
             .await
             .unwrap();

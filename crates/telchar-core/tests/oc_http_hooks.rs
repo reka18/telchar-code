@@ -113,7 +113,14 @@ fn session(l: &telchar_core::config::Loaded, dir: &std::path::Path, title: bool)
     if !title {
         o.title = None;
     }
-    Session::new(l, dir.to_path_buf(), o, Arc::new(Fixed(Reply::Once)), None).unwrap()
+    Session::new(
+        l,
+        dir.to_path_buf(),
+        o,
+        Arc::new(Fixed(Reply::Once(None))),
+        None,
+    )
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]

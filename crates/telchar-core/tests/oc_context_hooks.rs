@@ -117,7 +117,7 @@ fn session(
         l,
         dir.to_path_buf(),
         options(),
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         store,
     )
     .unwrap()
@@ -224,7 +224,7 @@ async fn oc_passes_stored_message_metadata_to_the_context_hook_but_not_to_the_mo
         &l,
         dir.path().to_path_buf(),
         o,
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(store),
     )
     .unwrap();
@@ -460,7 +460,7 @@ async fn prompt_metadata_survives_skill_mentions_user_shell_commands_and_forks()
         &l,
         dir.path().to_path_buf(),
         o,
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(st),
     )
     .unwrap();

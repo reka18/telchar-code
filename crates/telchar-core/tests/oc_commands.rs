@@ -174,7 +174,7 @@ impl Project {
             &self.loaded,
             root,
             opts,
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
             Some(self.store()),
         )
         .unwrap()

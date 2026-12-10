@@ -480,12 +480,12 @@ fn control_request(method: &str, rest: &[&str], body: &[u8]) -> Result<Option<Dr
                 _ => return Err(bad("message is a string of at most 4 KiB")),
             };
             let reply = match o.get("reply").and_then(Value::as_str) {
-                Some("once") => PermissionReply::Once,
-                Some("session") => PermissionReply::Session,
+                Some("once") => PermissionReply::Once(None),
+                Some("session") => PermissionReply::Session(None),
                 Some("reject") => PermissionReply::Reject(message),
                 // Only for a prompt Claude Code asks (D108): the session
                 // that holds the prompt refuses it for any other.
-                Some("always") => PermissionReply::Always,
+                Some("always") => PermissionReply::Always(None),
                 _ => return Err(bad("reply must be once, session, always or reject")),
             };
             Drive::Answer(pid.to_string(), Answer::Permission(reply))
@@ -659,9 +659,9 @@ async fn drive(ctx: Arc<Ctx>, id: &str, d: Drive) -> Reply {
         Drive::Answer(pid, a) => {
             let detail = match &a {
                 Answer::Permission(r) => match r {
-                    PermissionReply::Once => "once",
-                    PermissionReply::Session => "session",
-                    PermissionReply::Always => "always",
+                    PermissionReply::Once(_) => "once",
+                    PermissionReply::Session(_) => "session",
+                    PermissionReply::Always(_) => "always",
                     PermissionReply::Reject(_) => "reject",
                 },
                 Answer::Question(None) => "dismiss",

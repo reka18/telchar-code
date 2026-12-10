@@ -30,7 +30,7 @@ impl Asker for Recorder {
         if self.deny.lock().unwrap().as_deref() == Some(req.action.as_str()) {
             Reply::Reject(None)
         } else {
-            Reply::Once
+            Reply::Once(None)
         }
     }
 }
@@ -1063,7 +1063,7 @@ async fn oc_image_tool_runs_in_a_session_and_reports_its_notice_to_the_model() {
             questioner: None,
             mcp: None,
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(telchar_core::store::Store::open(&root.join("s.db")).unwrap()),
     )
     .unwrap();

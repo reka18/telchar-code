@@ -190,22 +190,51 @@ fn an_ask_that_cant_be_read_isnt_shown() {
     }
 }
 
+/// D112: a comment on an approval goes across with it and comes back on
+/// the same answer; a blank one is none; "always" stays "session".
+#[test]
+fn an_approvals_comment_goes_across() {
+    for (r, want) in [
+        (
+            Reply::Once(Some("use -v".into())),
+            Reply::Once(Some("use -v".into())),
+        ),
+        (
+            Reply::Session(Some("ok".into())),
+            Reply::Session(Some("ok".into())),
+        ),
+        (
+            Reply::Always(Some(" ok ".into())),
+            Reply::Session(Some("ok".into())),
+        ),
+        (Reply::Once(Some("  ".into())), Reply::Once(None)),
+    ] {
+        let a = AnswerBody::of_reply(&r);
+        let wire = serde_json::to_string(&a).unwrap();
+        let back: AnswerBody = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back.to_reply("ui"), want, "{wire}");
+    }
+    // An old peer's answer, with no message, reads as before.
+    let old: AnswerBody = serde_json::from_str(r#"{"reply": "once"}"#).unwrap();
+    assert_eq!(old.to_reply("ui"), Reply::Once(None));
+}
+
 #[test]
 fn answers_read_as_the_gate_needs() {
     // "Always" from another session is for the session.
     for (r, want) in [
-        (Reply::Once, "once"),
-        (Reply::Session, "session"),
-        (Reply::Always, "session"),
+        (Reply::Once(None), "once"),
+        (Reply::Session(None), "session"),
+        (Reply::Always(None), "session"),
     ] {
         let a = AnswerBody::of_reply(&r);
         assert_eq!(a.reply.as_deref(), Some(want));
         assert_eq!(
             a.to_reply("ui"),
             if want == "once" {
-                Reply::Once
+                Reply::Once(None)
             } else {
-                Reply::Session
+                Reply::Session(None)
             }
         );
     }
@@ -317,7 +346,7 @@ fn a_withdrawn_asks_prompt_says_why_it_closed() {
         .lock()
         .unwrap()
         .insert("01REQ".into(), Open::Question(race.clone()));
-    let body = serde_json::to_string(&AnswerBody::of_reply(&Reply::Once)).unwrap();
+    let body = serde_json::to_string(&AnswerBody::of_reply(&Reply::Once(None))).unwrap();
     assert_eq!(asked.withdraw(&msg(Kind::Answer, &body, None)), None);
     assert!(!race.is_won());
 }

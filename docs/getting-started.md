@@ -309,8 +309,10 @@ first. To be asked before shell commands too, add a rule (see
 { "permissions": [{ "action": "shell", "resource": "*", "effect": "ask" }] }
 ```
 
-When a request opens a dialog: **y** allows once, **a** always allows (saved
-for the project), and **n**, **Esc** or **Enter** reject.
+When a request asks, it shows in the transcript with numbered options:
+**Enter** answers **1. Yes** (allow once), **2** remembers it for the
+project where that's offered, and **Esc** rejects. **Tab** adds a comment
+for the model. See [asks](interactive-ui.md#asks).
 
 A few things to try:
 

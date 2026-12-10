@@ -60,7 +60,7 @@ fn permissive(w: &World) -> Env {
     let mut env = Env::recording(rules).0;
     env.gate = crate::permission::Gate::new(
         env.gate.configured().to_vec(),
-        Arc::new(Fixed(Reply::Always)),
+        Arc::new(Fixed(Reply::Always(None))),
     );
     env.gate.set_protected(&crate::agents::protected_in(
         std::slice::from_ref(&w.agents),
@@ -223,7 +223,7 @@ async fn the_hosting_settings_are_refused_even_with_an_allow_rule_and_auto() {
     let env = Env {
         gate: crate::permission::Gate::new(
             env.gate.configured().to_vec(),
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
         ),
         ..env
     };

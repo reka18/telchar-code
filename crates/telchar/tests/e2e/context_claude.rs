@@ -328,9 +328,10 @@ async fn context_import_in_the_ui_asks_previews_and_imports() {
     ui.send(b"claude").await;
     ui.wait_for("> claude").await;
     ui.send(b"\r").await;
-    ui.wait_for("Permission required").await;
+    ui.wait_for("Do you want to proceed?").await;
     ui.wait_for("Read Claude Code's saved sessions").await;
-    ui.send(b"y").await;
+    // Enter answers Yes (D112).
+    ui.send(b"\r").await;
     ui.wait_for("Login fix").await;
     ui.wait_for("here").await;
     ui.send(b"\r").await;
@@ -370,8 +371,9 @@ async fn a_refused_ask_in_the_ui_imports_nothing() {
     // Named on the command line: no pickers, the same ask.
     ui.send(b"/context-import claude-code:latest --turns 1\r")
         .await;
-    ui.wait_for("Permission required").await;
-    ui.send(b"n").await;
+    ui.wait_for("Do you want to proceed?").await;
+    // Esc answers No (D112).
+    ui.send(b"\x1b").await;
     ui.wait_for("Couldn't import").await;
     ui.send(b"next step\r").await;
     ui.wait_for("Carrying on.").await;
@@ -484,10 +486,10 @@ async fn nothing_in_the_store_is_opened_before_the_ask_in_the_ui() {
     ui.send(b"claude").await;
     ui.wait_for("> claude").await;
     ui.send(b"\r").await;
-    ui.wait_for("Permission required").await;
+    ui.wait_for("Do you want to proceed?").await;
     assert!(!ui.screen.contains("Couldn't"), "read before the ask");
     unlock(&root);
-    ui.send(b"y").await;
+    ui.send(b"\r").await;
     ui.wait_for("Login fix").await;
     // Esc closes the picker: the command is typed once it has (sent
     // together, the terminal would read Esc as alt with the next key).
@@ -497,10 +499,10 @@ async fn nothing_in_the_store_is_opened_before_the_ask_in_the_ui() {
     assert!(lock(&root));
     ui.send(b"/context-import claude-code:latest --turns 1\r")
         .await;
-    ui.wait_for("Permission required").await;
+    ui.wait_for("Do you want to proceed?").await;
     assert!(!ui.screen.contains("Couldn't"), "read before the ask");
     unlock(&root);
-    ui.send(b"y").await;
+    ui.send(b"\r").await;
     ui.wait_for("Imported the last 1 of 2 turns").await;
     ui.quit_reading().await;
 }
@@ -594,8 +596,9 @@ async fn always_carries_to_headless_runs_and_a_broken_config_refuses() {
     ui.wait_for("fake/m").await;
     ui.send(b"/context-import claude-code:latest --turns 1\r")
         .await;
-    ui.wait_for("Permission required").await;
-    ui.send(b"a").await;
+    ui.wait_for("Do you want to proceed?").await;
+    // 2: Yes, and don't ask again (D112).
+    ui.send(b"2").await;
     ui.wait_for("Imported the last 1 of 2 turns").await;
     ui.quit_reading().await;
 

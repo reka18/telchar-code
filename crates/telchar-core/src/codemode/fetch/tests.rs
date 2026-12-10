@@ -44,7 +44,7 @@ fn allow_all() -> Vec<Rule> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_execute_rejects_filesystem_fetches() {
-    let (g, asked) = gate(allow_all(), Reply::Once);
+    let (g, asked) = gate(allow_all(), Reply::Once(None));
     let out = program(&g, r#"return await fetch("file:///blocked.txt")"#).await;
     assert!(out
         .result
@@ -56,7 +56,7 @@ async fn oc_execute_rejects_filesystem_fetches() {
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_fetch_asks_the_webfetch_permission_for_its_url_as_the_execute_call() {
     let (base, hits) = serve(|_| Answer::new(200, "text/plain", "ok")).await;
-    let (g, asked) = gate(vec![], Reply::Once);
+    let (g, asked) = gate(vec![], Reply::Once(None));
     let url = format!("{base}/allowed");
     let out = program(
         &g,
@@ -95,7 +95,7 @@ async fn oc_a_redirect_to_a_url_denied_for_webfetch_is_never_requested() {
         &format!("{base}/blocked"),
         Effect::Deny,
     ));
-    let (g, _) = gate(rules, Reply::Once);
+    let (g, _) = gate(rules, Reply::Once(None));
     let out = program(
         &g,
         &format!(r#"try {{ await fetch("{base}/redirect") }} catch (e) {{ return e.message }}"#),
@@ -119,7 +119,7 @@ async fn oc_a_redirect_to_a_url_denied_for_webfetch_is_never_requested() {
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_fetch_matches_rules_without_the_fragment_and_rejects_credentials_in_the_url() {
     let (base, hits) = serve(|_| Answer::new(200, "text/plain", "ok")).await;
-    let (g, asked) = gate(vec![], Reply::Once);
+    let (g, asked) = gate(vec![], Reply::Once(None));
     let host = base.trim_start_matches("http://");
     let out = program(
         &g,
@@ -175,7 +175,10 @@ async fn oc_a_rejection_with_feedback_reaches_the_program_as_the_error_message()
 async fn oc_a_url_denied_for_webfetch_is_never_requested_and_rejects_like_a_failed_fetch() {
     let (base, hits) = serve(|_| Answer::new(200, "text/plain", "ok")).await;
     let url = format!("{base}/denied");
-    let (g, _) = gate(vec![Rule::new("webfetch", &url, Effect::Deny)], Reply::Once);
+    let (g, _) = gate(
+        vec![Rule::new("webfetch", &url, Effect::Deny)],
+        Reply::Once(None),
+    );
     let out = program(
         &g,
         &format!(
@@ -197,7 +200,7 @@ async fn oc_whole_body_methods_share_consumption_and_expose_an_empty_body() {
         }
     })
     .await;
-    let (g, _) = gate(allow_all(), Reply::Once);
+    let (g, _) = gate(allow_all(), Reply::Once(None));
     let out = program(
         &g,
         &format!(
@@ -239,7 +242,7 @@ async fn oc_discards_a_redirect_body_before_reading_the_destination() {
         }
     })
     .await;
-    let (g, _) = gate(allow_all(), Reply::Once);
+    let (g, _) = gate(allow_all(), Reply::Once(None));
     let out = program(
         &g,
         &format!(
@@ -265,7 +268,7 @@ async fn oc_discards_a_redirect_body_before_reading_the_destination() {
 async fn always_saves_only_the_origin() {
     let (base, hits) = serve(|_| Answer::new(200, "text/plain", "ok")).await;
     let other = base.replace("127.0.0.1", "localhost");
-    let (g, asked) = gate(vec![], Reply::Always);
+    let (g, asked) = gate(vec![], Reply::Always(None));
     let out = program(
         &g,
         &format!(
@@ -296,7 +299,7 @@ async fn a_cross_origin_redirect_drops_credentials() {
     })
     .await;
     let other = base.replace("127.0.0.1", "localhost");
-    let (g, _) = gate(allow_all(), Reply::Once);
+    let (g, _) = gate(allow_all(), Reply::Once(None));
     let out = program(
         &g,
         &format!(
@@ -336,7 +339,7 @@ async fn redirects_change_the_method_as_a_browser_does() {
         _ => Answer::new(200, "text/plain", "ok"),
     })
     .await;
-    let (g, _) = gate(allow_all(), Reply::Once);
+    let (g, _) = gate(allow_all(), Reply::Once(None));
     let out = program(
         &g,
         &format!(
@@ -380,7 +383,7 @@ async fn redirect_targets_are_checked_like_the_first_url() {
         _ => Answer::redirect(302, "/loop"),
     })
     .await;
-    let (g, _) = gate(allow_all(), Reply::Once);
+    let (g, _) = gate(allow_all(), Reply::Once(None));
     let out = program(
         &g,
         &format!(
@@ -421,7 +424,7 @@ async fn responses_are_capped() {
         }
     })
     .await;
-    let (g, _) = gate(allow_all(), Reply::Once);
+    let (g, _) = gate(allow_all(), Reply::Once(None));
     for path in ["declared", "streamed"] {
         let out = program(&g, &format!(r#"await fetch("{base}/{path}")"#)).await;
         assert!(
@@ -440,7 +443,7 @@ async fn responses_are_capped() {
 async fn bodies_round_trip_as_bytes() {
     let (base, hits) =
         serve(|s| Answer::new(200, "application/octet-stream", s.body.clone())).await;
-    let (g, _) = gate(allow_all(), Reply::Once);
+    let (g, _) = gate(allow_all(), Reply::Once(None));
     let out = program(
         &g,
         &format!(
@@ -531,7 +534,7 @@ async fn deny_rules_match_the_url_as_requested() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_url_is_asked_as_requested() {
     let (base, _) = serve(|_| Answer::new(200, "text/plain", "ok")).await;
-    let (g, asked) = gate(vec![], Reply::Once);
+    let (g, asked) = gate(vec![], Reply::Once(None));
     let written = base.replace("http://127.0.0.1", "HTTP://LOCALHOST");
     let out = program(
         &g,
@@ -563,7 +566,7 @@ async fn a_wildcard_host_is_refused_and_never_saved() {
         ),
         ("https://*/x", "https://anything.example/whatever"),
     ] {
-        let (g, asked) = gate(vec![], Reply::Always);
+        let (g, asked) = gate(vec![], Reply::Always(None));
         let out = program(
             &g,
             &format!(r#"try {{ await fetch("{raw}") }} catch (e) {{ return e.message }}"#),
@@ -615,7 +618,7 @@ async fn a_cross_origin_redirect_asks_for_its_target() {
     assert!(asked_for[0].1.contains("POST"), "{}", asked_for[0].1);
 
     // Approved, the redirect is followed with the method and body.
-    let (g, asked) = gate(rules, Reply::Once);
+    let (g, asked) = gate(rules, Reply::Once(None));
     let out = program(&g, &code).await;
     assert_eq!(out.result, Ok(json!("internal ok")));
     assert_eq!(asked.asked.lock().unwrap().len(), 1);

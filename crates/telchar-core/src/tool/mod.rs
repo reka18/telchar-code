@@ -1186,7 +1186,7 @@ pub(crate) mod testing {
             {
                 Reply::Reject(None)
             } else {
-                Reply::Once
+                Reply::Once(None)
             }
         }
     }
@@ -1229,7 +1229,7 @@ pub(crate) mod testing {
         pub fn new() -> Self {
             Env {
                 dir: tempfile::tempdir().unwrap(),
-                gate: Gate::new(base_rules(), Arc::new(Fixed(Reply::Once))),
+                gate: Gate::new(base_rules(), Arc::new(Fixed(Reply::Once(None)))),
             }
         }
         pub fn with_reply(reply: Reply) -> Self {

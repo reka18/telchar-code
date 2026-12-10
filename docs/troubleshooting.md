@@ -81,7 +81,7 @@ some command. Rewrite the command so each part is visible, or run it
 yourself.
 
 **Access outside the project keeps asking.** `external_directory` asks by
-default. Answer **a** to allow that folder (or its repository) for the
+default. Answer **2** (`Yes, and don't ask again`) to allow that folder (or its repository) for the
 project from then on, or add an `allow` rule for it. See [paths outside the project](permissions.md#paths-outside-the-project).
 
 **Compaction never happens.** It needs the model's `limit.context`. See

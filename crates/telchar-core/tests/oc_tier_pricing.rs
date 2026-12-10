@@ -125,7 +125,7 @@ async fn oc_session_prices_each_step_at_its_context_tier() {
                 questioner: None,
                 mcp: None,
             },
-            Arc::new(Fixed(Reply::Once)),
+            Arc::new(Fixed(Reply::Once(None))),
             Some(t.store()),
         )
         .unwrap();

@@ -686,7 +686,7 @@ async fn with_nobody_to_answer_a_background_prompt_is_refused_and_the_agent_goes
         Timing::default(),
     );
     let run = t.launch("bg-nobody").await;
-    let other = Recorder::new(relay::Answer::Once);
+    let other = Recorder::new(relay::Answer::Once(None));
     let _other = relay::register("bg-nobody-other", other.clone());
     for (name, id) in [("ask", "n-1"), ("forged", "n-2"), ("question", "n-3")] {
         let a = ask(&run, &request_in(name, id)).await;
@@ -722,7 +722,7 @@ async fn a_background_prompt_between_turns_is_relayed_naming_its_agent() {
         Timing::default(),
     );
     let run = t.launch("bg-relay").await;
-    let r = Recorder::new(relay::Answer::Once);
+    let r = Recorder::new(relay::Answer::Once(None));
     let reg = relay::register("bg-relay", r.clone());
     let a = ask(&run, &request_in("ask", "r-1")).await;
     assert_eq!(a["response"]["behavior"], "allow", "{a}");
@@ -1098,7 +1098,7 @@ async fn let_go(s: Session, run: &Run) {
 async fn a_session_that_answers_nobody_between_turns_refuses() {
     let _serial = serial();
     let e = start(session_script());
-    let asker = Asked::new(Reply::Once);
+    let asker = Asked::new(Reply::Once(None));
     let mut s = session(&e, asker.clone());
     let run = launch_in(&mut s, &e.fake).await;
     let a = ask(&run, &request_in("ask", "q2-1")).await;
@@ -1122,7 +1122,7 @@ async fn a_session_that_answers_nobody_between_turns_refuses() {
 async fn a_session_that_answers_between_turns_asks_naming_the_agent() {
     let _serial = serial();
     for (reply, behavior, interrupt, message) in [
-        (Reply::Once, "allow", None, None),
+        (Reply::Once(None), "allow", None, None),
         // Esc, an editor's cancel, or a "no" without a reason: the agent is
         // told no and goes on, never interrupted (item 5).
         (Reply::Reject(None), "deny", Some(false), None),
@@ -1183,7 +1183,7 @@ async fn a_session_that_answers_between_turns_asks_naming_the_agent() {
 async fn the_relay_survives_a_rebuild_and_goes_with_the_session() {
     let _serial = serial();
     let e = start(session_script());
-    let first = Asked::new(Reply::Once);
+    let first = Asked::new(Reply::Once(None));
     let mut s = session(&e, first.clone());
     s.answer_claude_between_turns();
     let run = launch_in(&mut s, &e.fake).await;
@@ -1194,7 +1194,7 @@ async fn the_relay_survives_a_rebuild_and_goes_with_the_session() {
     ask(&run, &request_in("ask", "rb-1")).await;
     assert_eq!(first.titles().len(), 1);
 
-    let second = Asked::new(Reply::Once);
+    let second = Asked::new(Reply::Once(None));
     let mut rebuilt = session(&e, second.clone());
     rebuilt.set_id(&id);
     rebuilt.adopt_jobs(jobs.clone());
@@ -1554,7 +1554,7 @@ async fn a_stopped_process_lists_no_tasks() {
 async fn closing_the_session_stops_its_agents() {
     let _serial = serial();
     let e = start(session_script());
-    let asker = Asked::new(Reply::Once);
+    let asker = Asked::new(Reply::Once(None));
     let mut s = session(&e, asker.clone());
     s.answer_claude_between_turns();
     let run = launch_in(&mut s, &e.fake).await;
@@ -2459,7 +2459,7 @@ impl Holding {
 
 impl relay::Relay for Holding {
     fn permission(&self, _: &relay::Ask) -> relay::Answer {
-        relay::Answer::Once
+        relay::Answer::Once(None)
     }
     fn question(&self, qs: &[relay::Question]) -> Option<Vec<Vec<String>>> {
         Some(vec![vec![qs[0].options[0].0.clone()]])
@@ -2468,7 +2468,7 @@ impl relay::Relay for Holding {
         if !self.hold(cancel) {
             return Some(relay::Answer::Deny(None));
         }
-        self.late.then_some(relay::Answer::Once)
+        self.late.then_some(relay::Answer::Once(None))
     }
     fn questions_until(
         &self,
@@ -2524,7 +2524,7 @@ async fn a_prompt_claude_code_withdraws_is_closed_and_never_answered() {
         drop(reg);
     }
     // Still answering: a prompt nobody withdraws gets its answer.
-    let r = Recorder::new(relay::Answer::Once);
+    let r = Recorder::new(relay::Answer::Once(None));
     let _reg = relay::register("bg-withdraw", r.clone());
     let a = ask(&run, &request_in("ask", "w-after")).await;
     assert_eq!(a["response"]["behavior"], "allow", "{a}");
@@ -2559,7 +2559,7 @@ impl Noting {
 
 impl relay::Relay for Noting {
     fn permission(&self, _: &relay::Ask) -> relay::Answer {
-        relay::Answer::Once
+        relay::Answer::Once(None)
     }
     fn question(&self, _: &[relay::Question]) -> Option<Vec<Vec<String>>> {
         None
@@ -2571,7 +2571,7 @@ impl relay::Relay for Noting {
             .unwrap_or_default()
             .to_string();
         self.seen.lock().unwrap().push((id, cancel.is_cancelled()));
-        Some(relay::Answer::Once)
+        Some(relay::Answer::Once(None))
     }
 }
 
@@ -2703,7 +2703,7 @@ impl Asker for Racing {
                 return None;
             }
             if self.release.load(std::sync::atomic::Ordering::SeqCst) {
-                return Some(Reply::Once);
+                return Some(Reply::Once(None));
             }
         }
         Some(Reply::Reject(None))
@@ -2805,7 +2805,8 @@ impl Asker for Claiming {
         while let Ok(step) = rx.recv_timeout(DEADLINE) {
             match step {
                 Move::Claim => {
-                    let won = race.settle(Reply::Once, telchar_core::race::Answerer::terminal());
+                    let won =
+                        race.settle(Reply::Once(None), telchar_core::race::Answerer::terminal());
                     let _ = told_tx.send(won);
                     let told = told_tx.clone();
                     race.on_revoked(move |_| {
@@ -2813,7 +2814,7 @@ impl Asker for Claiming {
                     });
                     claimed = Some(won);
                 }
-                Move::Return => return claimed.unwrap_or(false).then_some(Reply::Once),
+                Move::Return => return claimed.unwrap_or(false).then_some(Reply::Once(None)),
             }
         }
         None

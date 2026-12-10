@@ -296,7 +296,7 @@ fn open_child(v: Value, model: Option<&str>, parent: Option<&str>) -> anyhow::Re
             parent: parent.map(str::to_string),
             ..options(model)
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
 }

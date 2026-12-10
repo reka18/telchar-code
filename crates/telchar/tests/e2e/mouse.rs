@@ -435,20 +435,92 @@ async fn the_wheel_never_answers_a_permission_prompt() {
     let Some(mut ui) = Ui::start(&e, "--prompt 'delete the victim'") else {
         return;
     };
-    ui.wait_for("Permission required").await;
+    ui.wait_for("Do you want to proceed?").await;
     for i in 0..60u16 {
         ui.send(&wheel(i % 2 == 0, 1 + (i * 7) % 100, 1 + (i * 3) % 30))
             .await;
     }
-    // Typed after the notches, so handled after them: it lands in the
-    // dialog's feedback only if the dialog is still asking.
-    ui.send(b"wheelcheck").await;
-    ui.wait_for("wheelcheck").await;
+    // Sent after the notches, so handled after them: Tab opens the ask's
+    // comment, and what is typed lands there, only if it is still asking.
+    // On No (↓ ↓), so Enter then refuses with the comment as the reason.
+    ui.send(b"\x1b[B\x1b[B\twheelcheck").await;
+    ui.wait_for("> wheelcheck").await;
     let shown = ui.term.screen().contents();
-    assert!(shown.contains("Permission required"), "{shown}");
+    assert!(shown.contains("Enter to send"), "{shown}");
     assert_eq!(e.read("victim.txt"), "keep me\n");
     ui.send(b"\r").await;
     ui.wait_for("Left it alone.").await;
     assert_eq!(e.read("victim.txt"), "keep me\n");
     ui.quit_reading().await;
+}
+
+// D112: the ask is drawn inline, under the transcript; a comment on Yes
+// reaches the model beside the call's result; the record stays in the
+// transcript; and a click on an option answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inline_ask_takes_a_comment_and_a_click() {
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("T")
+            .then(
+                "first",
+                M::tools().and(M::prompt("count the files")).and(M::step(0)),
+                Reply::call("shell", json!({"command": "ls", "description": "List"})),
+            )
+            .then(
+                "second",
+                M::tools().and(M::step(1)),
+                Reply::call("shell", json!({"command": "pwd", "description": "Where"})),
+            )
+            .always("after", M::tools(), Reply::text("Counted them.")),
+    )
+    .await;
+    e.config(
+        &m.url,
+        json!({
+            "permissions": [{"action": "shell", "resource": "*", "effect": "ask"}],
+            "tui": {"tabs": {"mode": "off"}}
+        }),
+    );
+    let Some(mut ui) = Ui::start(&e, "--prompt 'count the files'") else {
+        return;
+    };
+    ui.wait_for("Do you want to proceed?").await;
+    let shown = crate::tui::plain(&ui.screen);
+    assert!(shown.contains("Shell command"), "{shown}");
+    assert!(
+        shown.contains("count the files"),
+        "the prompt stays above: {shown}"
+    );
+    assert!(!shown.contains("Permission required"), "no box: {shown}");
+    ui.send(b"\tlist hidden ones too").await;
+    ui.wait_for("> list hidden ones too").await;
+    ui.send(b"\r").await;
+    ui.wait_for("Allowed once").await;
+    // The second ask: a click on "No" (row found on the drawn screen).
+    ui.wait_for("$ pwd").await;
+    ui.wait_for("Do you want to proceed?").await;
+    let row = ui
+        .term
+        .screen()
+        .contents()
+        .lines()
+        .position(|l| l.trim_end().ends_with(". No"))
+        .expect("the No row") as u16;
+    ui.send(format!("\x1b[<0;6;{}M\x1b[<0;6;{}m", row + 1, row + 1).as_bytes())
+        .await;
+    ui.wait_for("Declined").await;
+    // A plain No stops the turn; the second call's request carries the
+    // first call's result with the comment.
+    ui.wait_for("you declined a tool call").await;
+    let after = m.by("second");
+    let results = crate::model::results(&after[0]);
+    assert!(
+        results
+            .iter()
+            .any(|r| r.contains("The user approved this and said: list hidden ones too")),
+        "{results:?}"
+    );
+    ui.quit().await;
 }

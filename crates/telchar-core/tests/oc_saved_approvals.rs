@@ -43,7 +43,7 @@ fn book(d: &tempfile::TempDir) -> Arc<Book> {
 fn oc_permission_stores_and_removes_saved_resources_for_a_project() {
     let d = tempfile::tempdir().unwrap();
     let b = book(&d);
-    let (g, asked) = gate(&b, vec![], Reply::Always);
+    let (g, asked) = gate(&b, vec![], Reply::Always(None));
     g.assert(&read(&["src/a.ts"], &["src/*"])).unwrap();
     let saved = b.list(None).unwrap();
     assert_eq!(saved.len(), 1);
@@ -57,7 +57,7 @@ fn oc_permission_stores_and_removes_saved_resources_for_a_project() {
     );
     assert!(saved[0].id.starts_with("psv_"));
     // A later session of the project is not asked again.
-    let (later, later_asked) = gate(&b, vec![], Reply::Once);
+    let (later, later_asked) = gate(&b, vec![], Reply::Once(None));
     later.assert(&read(&["src/next.ts"], &[])).unwrap();
     assert_eq!(later_asked.load(Ordering::SeqCst), 0);
     assert!(b.remove(&saved[0].id).unwrap());
@@ -96,7 +96,7 @@ fn oc_permission_edits_saved_approvals_and_enforces_the_edited_rule() {
         ),
         (src.id.as_str(), "p", "read", "src/allowed.ts")
     );
-    let (g, asked) = gate(&b, vec![], Reply::Once);
+    let (g, asked) = gate(&b, vec![], Reply::Once(None));
     g.assert(&read(&["src/allowed.ts"], &[])).unwrap();
     assert_eq!(asked.load(Ordering::SeqCst), 0, "the edited rule allows");
     g.assert(&read(&["src/other.ts"], &[])).unwrap();
@@ -128,7 +128,7 @@ fn saved_approvals_never_override_configured_or_built_in_denies() {
     let (g, _) = gate(
         &b,
         vec![Rule::new("read", "secret/*", Effect::Deny)],
-        Reply::Once,
+        Reply::Once(None),
     );
     assert!(matches!(
         g.assert(&read(&["secret/key"], &[])),
@@ -141,7 +141,7 @@ fn saved_approvals_never_override_configured_or_built_in_denies() {
     let (g, _) = gate(
         &b,
         vec![Rule::new("edit", "*", Effect::Deny).into_builtin()],
-        Reply::Once,
+        Reply::Once(None),
     );
     let edit = Request {
         action: "edit".into(),
@@ -221,7 +221,7 @@ fn gate_at(book: &Arc<Book>, root: &std::path::Path, reply: Reply) -> (Gate, Arc
 
 /// Save "always" for `src/*` in `root`.
 fn approve(b: &Arc<Book>, root: &std::path::Path) {
-    let (g, _) = gate_at(b, root, Reply::Always);
+    let (g, _) = gate_at(b, root, Reply::Always(None));
     g.assert(&read(&["src/a.ts"], &["src/*"])).unwrap();
 }
 

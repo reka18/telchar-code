@@ -966,6 +966,17 @@ impl Session {
             .unwrap_or_else(|| "Claude Code session has stopped".into())
     }
 
+    /// A user message of plain `text`, folded into the running turn ahead
+    /// of anything queued: what a comment given with an approval becomes
+    /// on Claude Code's route (D112).
+    pub(crate) fn follow_up(text: &str) -> Value {
+        Self::user(
+            vec![json!({"type": "text", "text": text})],
+            &super::uuid(),
+            true,
+        )
+    }
+
     fn user(content: Vec<Value>, uuid: &str, next: bool) -> Value {
         let mut m = json!({
             "type": "user",

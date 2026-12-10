@@ -466,7 +466,7 @@ async fn interrupting_a_permission_prompt_answers_the_call_once() {
         let Some(mut ui) = Ui::start(&e, "--prompt 'delete the victim'") else {
             return;
         };
-        ui.wait_for("Permission required").await;
+        ui.wait_for("Do you want to proceed?").await;
         // Keys are handled in order, so the prompt is sent once the
         // interrupt is through.
         ui.send(b"\x03carry on\r").await;
@@ -1304,9 +1304,10 @@ async fn a_subagents_activity_is_drawn_in_its_row() {
     };
     ui.wait_for("asked by the general subagent · Run the check")
         .await;
-    // The row sits under the permission dialog on a short screen: look
-    // for it once the dialog is answered.
-    ui.send(b"y").await;
+    // The row can sit above the ask's rows on a short screen: look for
+    // it once the ask is answered.
+    ui.wait_for("Do you want to proceed?").await;
+    ui.send(b"\r").await;
     ui.wait_for("General Subagent — Run the check").await;
     ui.wait_for("Delegated fine.").await;
     // The row's ending is usually drawn before the answer, but under load
@@ -1461,8 +1462,8 @@ async fn a_background_tabs_permission_request_is_surfaced() {
     ui.wait_for("! New session + New session").await;
     assert!(!e.project.join("done").exists());
     ui.send(NEXT_UNREAD_TAB).await;
-    ui.wait_for("Permission required").await;
-    ui.send(b"y").await;
+    ui.wait_for("Do you want to proceed?").await;
+    ui.send(b"\r").await;
     ui.wait_for("Touched it.").await;
     ui.quit().await;
     assert!(e.project.join("done").exists());
@@ -2141,8 +2142,8 @@ async fn a_peers_permission_prompt_says_who_and_allows_for_the_session_only() {
         tokio::spawn(crate::harness::finish(child))
     };
     ui.wait_for("requested by").await;
-    ui.wait_for("allow for this session").await;
-    ui.send(b"s").await;
+    ui.wait_for("Yes, for this session").await;
+    ui.send(b"2").await;
     let o = run.await.unwrap();
     o.ok();
     assert_eq!(o.text(), "The worker answered.");

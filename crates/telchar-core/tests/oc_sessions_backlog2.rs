@@ -278,7 +278,7 @@ async fn oc_session_fails_for_an_unknown_session() {
         root,
         opts,
         Arc::new(telchar_core::permission::Fixed(
-            telchar_core::permission::Reply::Once,
+            telchar_core::permission::Reply::Once(None),
         )),
         Some(t.store()),
     );

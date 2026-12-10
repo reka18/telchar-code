@@ -491,3 +491,91 @@ async fn with_no_terminal_a_request_is_refused_at_once() {
     assert_eq!(behavior(&t1[0]), "deny", "{}", t1[0]);
     assert!(t1[0].to_string().contains("no terminal"), "{}", t1[0]);
 }
+
+/// The interactive UI with the fake, its first prompt given. No title
+/// request: the fake plays its plan in the first turn it's sent.
+fn start_ui(e: &Env, fake: &Fake) -> Option<Ui> {
+    std::fs::write(
+        e.config_dir.join("telchar.json"),
+        json!({"model": "claude-agent/haiku", "permissions": [], "title": false}).to_string(),
+    )
+    .unwrap();
+    Ui::start_with(e, "--prompt 'Remember the marker.'", &fake.vars())
+}
+
+/// The user messages Telchar sent the fake.
+fn user_messages(fake: &Fake) -> Vec<Value> {
+    std::fs::read_to_string(fake.dir.join("received.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|m| m["type"] == "user")
+        .collect()
+}
+
+// D112: in the interactive UI, Claude Code's prompt is asked inline; a
+// comment on Yes is sent after the approval as a user message Claude reads
+// beside the call, and the answer leaves its record in the transcript.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comment_on_yes_reaches_claude_code_after_the_approval() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(&e, json!([{"ask": "c1"}, {"answered": "c1"}])) else {
+        return;
+    };
+    let Some(mut ui) = start_ui(&e, &fake) else {
+        return;
+    };
+    ui.wait_for("Do you want to proceed?").await;
+    ui.wait_for("touch c1").await;
+    // Claude Code suggested nothing: Yes and No only.
+    assert!(
+        !crate::tui::plain(&ui.screen).contains("don't ask again"),
+        "{}",
+        crate::tui::plain(&ui.screen)
+    );
+    ui.send(b"\t").await;
+    ui.wait_for("Enter to send").await;
+    ui.send(b"use -v").await;
+    ui.wait_for("> use -v").await;
+    ui.send(b"\r").await;
+    let c1 = fake.answered("c1").await;
+    assert_eq!(c1.len(), 1, "{c1:?}");
+    assert_eq!(behavior(&c1[0]), "allow", "{}", c1[0]);
+    ui.wait_for("Allowed once").await;
+    ui.wait_for(REPLY).await;
+    // Sent after the answer: the prompt's own turn, then the comment.
+    let mut said = Vec::new();
+    for _ in 0..200 {
+        said = user_messages(&fake);
+        if said.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let text = said.last().map(|m| m.to_string()).unwrap_or_default();
+    assert!(
+        text.contains("The user approved the Bash call and said: use -v"),
+        "{said:?}"
+    );
+    ui.quit().await;
+}
+
+// #238 in the interactive UI: a prompt Claude Code withdraws closes with
+// the notice and is never answered; Enter afterwards answers nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawn_inline_ask_closes_unanswered() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(&e, json!([{"ask": "w1"}, {"wait": "go"}, {"cancel": "w1"}])) else {
+        return;
+    };
+    let Some(mut ui) = start_ui(&e, &fake) else {
+        return;
+    };
+    ui.wait_for("Do you want to proceed?").await;
+    fake.go("go");
+    ui.wait_for("withdrew the prompt").await;
+    ui.wait_gone("Do you want to proceed?").await;
+    ui.wait_for(REPLY).await;
+    assert!(fake.answers_to("w1").is_empty());
+    ui.quit().await;
+}

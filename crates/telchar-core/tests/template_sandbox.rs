@@ -105,7 +105,7 @@ fn session(w: &World, l: &Loaded) -> Session {
             questioner: None,
             id: None,
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap()

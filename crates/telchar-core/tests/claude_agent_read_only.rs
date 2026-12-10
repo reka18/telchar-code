@@ -84,7 +84,7 @@ async fn a_read_only_run_denies_every_mcp_tool_whatever_the_user_allows() {
         &l,
         dir.path().to_path_buf(),
         options(),
-        Arc::new(Fixed(Reply::Always)),
+        Arc::new(Fixed(Reply::Always(None))),
         None,
     )
     .unwrap();

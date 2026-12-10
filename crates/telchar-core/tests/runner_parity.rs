@@ -257,7 +257,7 @@ impl Default for Setup {
             extra: json!({}),
             protocol: "openai-chat",
             models: json!({}),
-            reply: Reply::Once,
+            reply: Reply::Once(None),
             store: false,
             agent: None,
             questioner: None,
@@ -1491,7 +1491,7 @@ async fn oc_session_durably_fails_local_tools_left_running_by_a_prior_process_be
         &loaded,
         root,
         opts,
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(Store::open(&db).unwrap()),
     )
     .unwrap();
@@ -1913,7 +1913,7 @@ async fn spending_of_mixed_billed_and_unbilled_steps_survives_a_reload() {
         &loaded,
         root,
         opts,
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(t.store()),
     )
     .unwrap();

@@ -293,7 +293,7 @@ mod tests {
         );
         let mut rules = base_rules();
         rules.push(Rule::new("read", "*.txt", Effect::Ask));
-        env.gate = Gate::new(rules, std::sync::Arc::new(Fixed(Reply::Once)));
+        env.gate = Gate::new(rules, std::sync::Arc::new(Fixed(Reply::Once(None))));
         env.gate.set_durable(book.clone(), "p".into());
         let search = |env: &Env| run(&env.ctx(), &json!({"pattern": "foo"})).unwrap().content;
         let first = search(&env);

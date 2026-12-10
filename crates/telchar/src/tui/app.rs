@@ -325,12 +325,23 @@ impl Picker {
 pub const PROMPT_GUARD: std::time::Duration = std::time::Duration::from_millis(300);
 /// Overrides [`PROMPT_GUARD`], in milliseconds (end-to-end tests).
 pub const PROMPT_GUARD_VAR: &str = "TELCHAR_PROMPT_GUARD_MS";
+/// Overrides the typing hold (D112), in milliseconds (end-to-end tests).
+pub const ASK_HOLD_VAR: &str = "TELCHAR_ASK_HOLD_MS";
+/// The file in the data folder that says the one-time tip about the
+/// letters (D112) was shown.
+pub const TIP_FILE: &str = "tip-inline-asks";
 
 pub enum Modal {
+    /// A permission ask, drawn inline (D112): its body at the bottom of
+    /// the transcript, its choice above the input box.
     Permission {
         req: Request,
         reply: Option<oneshot::Sender<Reply>>,
-        feedback: String,
+        /// The highlighted option: Yes at first, as in Claude Code.
+        cursor: usize,
+        /// The comment field under the highlighted option, while open
+        /// (Tab), and what's typed in it.
+        comment: Option<String>,
         /// The edit being asked about, when known.
         diff: Option<Diff>,
         /// Who asks, as the dialog words it, when it names anyone: the
@@ -345,12 +356,10 @@ pub enum Modal {
         /// Claude Code asks it, relayed by Telchar (D96): the dialog says
         /// what its answer saves and where (D108).
         relayed: bool,
-        /// Whether the dialog, as last drawn, showed every rule "always"
-        /// would save: when it couldn't, "always" isn't offered (D108).
+        /// Whether the choice, as last drawn, showed every rule "don't
+        /// ask again" would save: when it couldn't, that option isn't
+        /// offered (D108).
         fits: std::cell::Cell<bool>,
-        /// First row of the request text shown when it is too long to fit
-        /// (the view clamps it).
-        scroll: std::cell::Cell<usize>,
         /// The asker's id for it, when it may withdraw it (#203).
         tag: Option<u64>,
     },
@@ -681,6 +690,22 @@ pub struct App {
     pub browser: Option<Box<super::browser::Browser>>,
     /// The sessions the open menu last listed, shown at once next time.
     pub browser_known: Vec<super::browser::SessionRow>,
+    /// When a key last went to the input box, by [`App::clock`] (ms): an
+    /// ask that comes within [`App::ask_hold`] of it is held back (D112).
+    typed_at: Option<u64>,
+    /// How long an ask is held back after a key went to the input box
+    /// (D112): a second, none in unit tests (the hold has its own).
+    pub ask_hold: std::time::Duration,
+    /// The open ask is held back: drawn, but keys go to the input box
+    /// until a pause in typing.
+    held: bool,
+    /// Where it's noted that the one-time tip about the letters was shown
+    /// (D112); `None`: no tip (unit tests, unless they set it).
+    pub ask_tip: Option<std::path::PathBuf>,
+    /// The tip shows under the open ask.
+    pub tip_showing: bool,
+    /// Where each option of the open ask was drawn, for a click (D22).
+    pub ask_hits: std::cell::RefCell<Vec<(ratatui::layout::Rect, usize)>>,
 }
 
 /// How a turn ended.
@@ -1083,15 +1108,27 @@ impl App {
     pub fn new() -> Self {
         let mut a = App::default();
         a.set_commands(&[]);
-        // Tests send keys at once; the guard has its own test.
-        a.prompt_guard = if cfg!(test) {
-            std::time::Duration::ZERO
-        } else {
-            std::env::var(PROMPT_GUARD_VAR)
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map_or(PROMPT_GUARD, std::time::Duration::from_millis)
+        // Tests send keys at once; the guard and the hold have their own.
+        let ms = |var: &str, default: std::time::Duration| {
+            if cfg!(test) {
+                std::time::Duration::ZERO
+            } else {
+                std::env::var(var)
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map_or(default, std::time::Duration::from_millis)
+            }
         };
+        a.prompt_guard = ms(PROMPT_GUARD_VAR, PROMPT_GUARD);
+        a.ask_hold = ms(
+            ASK_HOLD_VAR,
+            std::time::Duration::from_millis(super::ask::HOLD_MS),
+        );
+        // The letters' one-time tip (D112), noted beside the prompt
+        // history; never in unit tests, which set it themselves.
+        if !cfg!(test) {
+            a.ask_tip = Some(telchar_core::paths::data_dir().join(TIP_FILE));
+        }
         a
     }
 
@@ -1143,13 +1180,15 @@ impl App {
         self.prompt(Modal::Permission {
             req,
             reply: Some(reply),
-            feedback: String::new(),
+            cursor: 0,
+            comment: None,
             diff,
             from,
             by,
             relayed,
+            // Until drawn, a Claude Code prompt offers nothing its choice
+            // hasn't shown (D108).
             fits: std::cell::Cell::new(!relayed),
-            scroll: Default::default(),
             tag: self.tag,
         });
     }
@@ -1227,21 +1266,123 @@ impl App {
         self.slot.set(m);
     }
 
+    /// A prompt appeared or was replaced: keys wait out the guard (S10),
+    /// or, for an ask that comes while you type, the hold first (D112):
+    /// it takes keys only after a pause, and the guard starts then.
     fn guard(&mut self) {
+        let ask = matches!(self.slot.get(), Some(Modal::Permission { .. }));
+        if ask && self.typing() {
+            self.held = true;
+            self.guard_until = None;
+            return;
+        }
+        self.held = false;
+        if ask {
+            self.show_tip();
+        }
         self.guard_until = Some(std::time::Instant::now() + self.prompt_guard);
+    }
+
+    /// Whether a key went to the input box within the hold (D112).
+    fn typing(&self) -> bool {
+        let hold = self.ask_hold.as_millis() as u64;
+        hold > 0
+            && self
+                .typed_at
+                .is_some_and(|t| self.clock.now() < t.saturating_add(hold))
+    }
+
+    /// Whether the open ask is held back while you type (D112): drawn,
+    /// but keys go to the input box.
+    pub fn ask_held(&self) -> bool {
+        self.held && self.typing()
+    }
+
+    /// How long until the held ask takes keys, for the event loop to
+    /// redraw it then.
+    pub fn hold_left(&self) -> Option<std::time::Duration> {
+        if !self.held {
+            return None;
+        }
+        let end = self
+            .typed_at?
+            .saturating_add(self.ask_hold.as_millis() as u64);
+        Some(std::time::Duration::from_millis(
+            end.saturating_sub(self.clock.now()).max(1),
+        ))
+    }
+
+    /// The held ask takes keys now that typing paused: the guard runs
+    /// from the moment the pause began, so a key long after it counts.
+    fn release_hold(&mut self) {
+        self.held = false;
+        let end = self
+            .typed_at
+            .unwrap_or_default()
+            .saturating_add(self.ask_hold.as_millis() as u64);
+        let since = std::time::Duration::from_millis(self.clock.now().saturating_sub(end));
+        self.guard_until = self
+            .prompt_guard
+            .checked_sub(since)
+            .map(|left| std::time::Instant::now() + left);
+        self.show_tip();
+    }
+
+    /// The first time an ask takes keys after the letters stopped
+    /// answering (D112), the tip shows under it, once ever: noted in
+    /// [`App::ask_tip`]'s file.
+    fn show_tip(&mut self) {
+        let Some(file) = &self.ask_tip else { return };
+        if file.exists() {
+            return;
+        }
+        if let Some(d) = file.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(file, "shown\n");
+        self.tip_showing = true;
+    }
+
+    /// A key went to the input box (D112: an ask arriving within the hold
+    /// is held back).
+    fn typed(&mut self) {
+        self.typed_at = Some(self.clock.now());
     }
 
     /// A prompt open here was answered elsewhere first (a phone, or
     /// nobody in time): it goes, and so do held ones nobody waits for.
-    pub fn prompt_closed(&mut self, by: &str) {
+    /// A permission ask's record says how it was answered there and what
+    /// it was (D112): `📱 Answered on Phone: allowed once · $ make`.
+    pub fn prompt_closed(&mut self, by: &str, answer: Option<&str>) {
         self.slot.retain_held(|m| !abandoned(m));
+        let what = match self.slot.get() {
+            Some(Modal::Permission {
+                req,
+                relayed,
+                by: b,
+                ..
+            }) => Some(super::view::display_safe(
+                super::ask::Shape {
+                    req,
+                    relayed: *relayed,
+                    peer: b.is_some(),
+                }
+                .what(),
+            )),
+            _ => None,
+        };
         if self.slot.drop_open_if(abandoned) {
+            self.tip_showing = false;
             self.unhold();
             self.guard();
-            self.notice(if by.is_empty() {
-                "Nobody answered in time: refused.".to_string()
-            } else {
-                format!("📱 Answered on {by}")
+            self.notice(match (by.is_empty(), answer, what) {
+                (true, _, _) => "Nobody answered in time: refused.".to_string(),
+                (false, Some(how), Some(what)) => format!(
+                    "📱 Answered on {}: {how} · {}",
+                    super::view::display_safe(by),
+                    super::ask::one_line(&what, 80)
+                ),
+                (false, _, _) => format!("📱 Answered on {by}"),
             });
         }
     }
@@ -1831,7 +1972,7 @@ impl App {
                 let by = by.or_else(|| self.bus_origin.clone());
                 self.permission(req, reply, by, true);
             }
-            Ev::PromptClosed { by } => self.prompt_closed(&by),
+            Ev::PromptClosed { by, answer } => self.prompt_closed(&by, answer),
             Ev::PromptWithdrawn { id, by } => self.prompt_withdrawn(id, &by),
             Ev::AnswerWithdrawn { by } => self.answer_withdrawn(&by),
             Ev::AnswerBeaten { by } => self.notice(if by.is_empty() {
@@ -2003,8 +2144,21 @@ impl App {
             return;
         }
         match self.slot.get_mut() {
-            Some(Modal::Permission { feedback, .. }) => {
-                feedback.push_str(s.lines().next().unwrap_or(""))
+            // Into the ask's comment while it's open (its first line, as
+            // the feedback took it); else the input box keeps it, so
+            // nothing pasted is lost or answers anything (D112).
+            Some(Modal::Permission {
+                comment: Some(c), ..
+            }) => c.extend(
+                s.lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| !c.is_control()),
+            ),
+            Some(Modal::Permission { .. }) => {
+                self.typed();
+                self.paste_composer(s)
             }
             Some(Modal::Question { form, reply, .. }) => {
                 if let super::form::Outcome::Reply(a) = form.paste(s) {
@@ -2279,8 +2433,34 @@ impl App {
         // Where a selection starting here would be: the transcript, or a
         // band of rows outside it.
         let band = (!in_transcript).then(|| areas.band(col, row)).flatten();
-        // Dialogs, menus and the diff viewer keep their own clicks.
-        let free = self.slot.get().is_none() && self.diff.is_none();
+        // Dialogs, menus and the diff viewer keep their own clicks; an ask
+        // drawn inline (D112) leaves the transcript free to select.
+        let inline = matches!(self.slot.get(), Some(Modal::Permission { .. }));
+        let free = (self.slot.get().is_none() || inline) && self.diff.is_none();
+        // A click on one of the ask's options answers with it (D22), once
+        // it takes keys: not while held back or within the guard.
+        if kind == Press::Down && inline {
+            let hit = self
+                .ask_hits
+                .borrow()
+                .iter()
+                .find(|(r, _)| r.contains(ratatui::layout::Position::new(col, row)))
+                .map(|(_, i)| *i);
+            if let Some(i) = hit {
+                if self.held && !self.typing() {
+                    self.release_hold();
+                }
+                let guarded = self.guard_until.is_some_and(|t| now < t);
+                if !self.ask_held() && !guarded {
+                    self.answer_ask(Some(i));
+                }
+                self.select = None;
+                self.select_band = None;
+                self.clicks = None;
+                self.press_elsewhere = true;
+                return;
+            }
+        }
         let transcript = self.select_geom.get();
         let geom = |band: Option<ratatui::layout::Rect>| match band {
             Some(b) => band_geom(b),
@@ -2428,11 +2608,6 @@ impl App {
     /// The wheel over the open dialog.
     fn wheel_dialog(&mut self, up: bool, max: Option<usize>) -> Option<Action> {
         match self.slot.get_mut()? {
-            // Scrolls the request's text; never an answer.
-            Modal::Permission { scroll, .. } => {
-                scroll.set(super::mouse::step(scroll.get(), up, usize::MAX));
-                None
-            }
             Modal::Help(scroll) | Modal::DiffHelp(scroll) => {
                 let max = max.unwrap_or(usize::MAX);
                 *scroll = super::mouse::step((*scroll).min(max), up, max);
@@ -2762,11 +2937,19 @@ impl App {
         if self.select.take().is_some() && k.code == KeyCode::Esc {
             return None;
         }
+        // An ask that came while you typed is held back (D112): keys go
+        // on to the input box until a pause, Enter included, which sends
+        // what's typed rather than answering it.
+        let held = self.held && self.typing();
+        if self.held && !held {
+            self.release_hold();
+        }
         // Pressed as a prompt appeared or was replaced: meant for what
         // was there before, so it answers nothing (S10).
-        if self
-            .guard_until
-            .is_some_and(|t| std::time::Instant::now() < t)
+        if !held
+            && self
+                .guard_until
+                .is_some_and(|t| std::time::Instant::now() < t)
         {
             return None;
         }
@@ -2778,7 +2961,7 @@ impl App {
             self.slot.get(),
             Some(Modal::Permission { .. } | Modal::Question { .. })
         );
-        if self.slot.get().is_some() && !(diff && asking) {
+        if self.slot.get().is_some() && !(diff && asking) && !held {
             return self.modal_key(k, ctrl);
         }
         if let Some(b) = self.browser.as_mut() {
@@ -2793,6 +2976,8 @@ impl App {
         if diff {
             return self.diff_key(k);
         }
+        // From here the key is the input box's.
+        self.typed();
         if self.tool_cursor.is_some() && self.pending.is_empty() {
             if let Some(out) = self.cursor_key(&k) {
                 return out;
@@ -3400,6 +3585,46 @@ impl App {
         self.pasted.push((label, content.to_string()));
     }
 
+    /// Answer the open ask with option `index` (the highlighted one when
+    /// `None`), with the comment typed for it: the reply goes to whoever
+    /// asked, the ask closes, and a one-line record stays in the
+    /// transcript (D112).
+    fn answer_ask(&mut self, index: Option<usize>) -> Option<Action> {
+        let Some(Modal::Permission {
+            req,
+            reply,
+            cursor,
+            comment,
+            by,
+            relayed,
+            fits,
+            ..
+        }) = self.slot.get_mut()
+        else {
+            return None;
+        };
+        let shape = super::ask::Shape {
+            req,
+            relayed: *relayed,
+            peer: by.is_some(),
+        };
+        let opts = shape.options(fits.get());
+        let at = index.unwrap_or(*cursor).min(opts.len() - 1);
+        let pick = opts[at].pick;
+        // A comment belongs to the option it was typed under.
+        let said = comment.take().filter(|_| at == *cursor);
+        let answer = super::ask::reply(pick, shape.peer, said.as_deref());
+        let what = super::view::display_safe(shape.what());
+        let record = super::ask::record(&answer, &shape, &what);
+        if let Some(r) = reply.take() {
+            let _ = r.send(answer);
+        }
+        self.slot.close();
+        self.tip_showing = false;
+        self.notice(record);
+        None
+    }
+
     fn modal_key(&mut self, k: KeyEvent, ctrl: bool) -> Option<Action> {
         if ctrl && k.code == KeyCode::Char('c') {
             // Ctrl+C clears a picker's filter before it closes the picker.
@@ -3444,73 +3669,96 @@ impl App {
         match self.slot.get_mut().unwrap() {
             Modal::Permission {
                 req,
-                feedback,
-                reply,
-                scroll,
+                cursor,
+                comment,
                 by,
+                relayed,
                 fits,
                 ..
             } => {
-                let bound = if feedback.is_empty() {
-                    hits(scope::PERMISSION).first().copied()
-                } else {
-                    None
+                use super::ask::Pick;
+                let shape = super::ask::Shape {
+                    req,
+                    relayed: *relayed,
+                    peer: by.is_some(),
                 };
-                let peer = by.is_some();
-                // Nothing to remember (no rule can be written for the
-                // call), or a Claude Code prompt whose rules the dialog
-                // couldn't show: only once or no are offered (D96, D108).
-                let once_only = req.save.is_empty() || !fits.get();
-                let answer = match (bound, k.code) {
-                    (Some("permission.allow.once"), _) => Some(Reply::Once),
-                    (Some("permission.allow.always"), _) if once_only => None,
-                    // Another session's request: never saved for the project.
-                    (Some("permission.allow.always"), _) if peer => Some(Reply::Session),
-                    (Some("permission.allow.always"), _) => Some(Reply::Always),
-                    (None, KeyCode::Char('s')) if peer && !once_only && feedback.is_empty() => {
-                        Some(Reply::Session)
-                    }
-                    (Some(_), _) => Some(Reply::Reject(None)),
-                    (None, KeyCode::Esc) => Some(Reply::Reject(None)),
-                    // Allowing takes a deliberate y or a: a stray Enter rejects.
-                    (None, KeyCode::Enter) if feedback.trim().is_empty() => {
-                        Some(Reply::Reject(None))
-                    }
-                    (None, KeyCode::Enter) => {
-                        Some(Reply::Reject(Some(feedback.trim().to_string())))
-                    }
-                    (None, KeyCode::Up) => {
-                        scroll.set(scroll.get().saturating_sub(1));
-                        None
-                    }
-                    (None, KeyCode::Down) => {
-                        scroll.set(scroll.get() + 1);
-                        None
-                    }
-                    (None, KeyCode::PageUp) => {
-                        scroll.set(scroll.get().saturating_sub(10));
-                        None
-                    }
-                    (None, KeyCode::PageDown) => {
-                        scroll.set(scroll.get() + 10);
-                        None
-                    }
-                    (None, KeyCode::Backspace) => {
-                        feedback.pop();
-                        None
-                    }
-                    (None, _) => {
-                        if let Some(c) = typed {
-                            feedback.push(c);
+                let opts = shape.options(fits.get());
+                let last = opts.len() - 1;
+                *cursor = (*cursor).min(last);
+                // Typing a comment (Tab): keys type, Enter sends the
+                // highlighted answer with it, Tab or Esc closes it.
+                if let Some(text) = comment {
+                    let amend = hits(scope::PERMISSION).contains(&"permission.amend");
+                    match k.code {
+                        KeyCode::Enter => return self.answer_ask(None),
+                        KeyCode::Esc => *comment = None,
+                        _ if amend => *comment = None,
+                        KeyCode::Backspace => {
+                            text.pop();
                         }
-                        None
+                        _ => {
+                            if let Some(c) = typed.filter(|c| !c.is_control()) {
+                                text.push(c);
+                            }
+                        }
                     }
-                };
-                if let Some(a) = answer {
-                    if let Some(r) = reply.take() {
-                        let _ = r.send(a);
+                    return None;
+                }
+                let index = |pick: Pick| opts.iter().position(|o| o.pick == pick);
+                match hits(scope::PERMISSION).first().copied() {
+                    // The letters answer only where someone bound them
+                    // again (D112).
+                    Some("permission.allow.once") => return self.answer_ask(index(Pick::Once)),
+                    Some("permission.allow.always") => {
+                        return match index(Pick::Remember) {
+                            Some(i) => self.answer_ask(Some(i)),
+                            None => None,
+                        };
                     }
-                    self.slot.close();
+                    Some("permission.reject") => return self.answer_ask(index(Pick::No)),
+                    // A comment, on Yes or No only.
+                    Some("permission.amend") => {
+                        if matches!(opts[*cursor].pick, Pick::Once | Pick::No) {
+                            *comment = Some(String::new());
+                        }
+                        return None;
+                    }
+                    _ => {}
+                }
+                match k.code {
+                    KeyCode::Up => *cursor = cursor.saturating_sub(1),
+                    KeyCode::Down => *cursor = (*cursor + 1).min(last),
+                    KeyCode::Enter => return self.answer_ask(None),
+                    KeyCode::Esc => return self.answer_ask(index(Pick::No)),
+                    // A number picks; one past the last moves to No.
+                    KeyCode::Char(c @ '1'..='9') if !ctrl => {
+                        let n = c as usize - '1' as usize;
+                        if n <= last {
+                            return self.answer_ask(Some(n));
+                        }
+                        *cursor = last;
+                    }
+                    // The transcript, the ask's body with it, still scrolls.
+                    _ => {
+                        let scroll = hits(scope::TRANSCRIPT).into_iter().find(|id| {
+                            matches!(
+                                *id,
+                                "session.page.up"
+                                    | "session.page.down"
+                                    | "session.half.page.up"
+                                    | "session.half.page.down"
+                                    | "session.line.up"
+                                    | "session.line.down"
+                                    | "session.first"
+                                    | "session.last"
+                            )
+                        });
+                        if let Some(id) = scroll {
+                            return self.run(id, false).flatten();
+                        }
+                        // Anything else, a letter included, does nothing:
+                        // a word typed at the wrong moment answers nothing.
+                    }
                 }
             }
             Modal::Question { form, reply, .. } => {
@@ -4419,58 +4667,58 @@ mod tests {
         a.prompt_guard = std::time::Duration::from_secs(30);
         let (tx, mut rx) = oneshot::channel();
         a.on_event(Ev::Permission(req(), tx));
-        assert!(a.on_key(key(KeyCode::Char('y'))).is_none());
+        assert!(a.on_key(key(KeyCode::Enter)).is_none());
         assert!(
             matches!(a.modal(), Some(Modal::Permission { .. })),
             "still open"
         );
         assert!(rx.try_recv().is_err(), "not answered");
         a.guard_until = None;
-        a.on_key(key(KeyCode::Char('y')));
-        assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
     }
 
-    /// D108: a Claude Code prompt answers "always" only once its dialog
-    /// showed every rule; before that, or when they didn't fit, the key
-    /// does nothing.
+    /// D108: a Claude Code prompt answers option 2 only once its ask
+    /// showed every rule; before that, or when they didn't fit, `2` is No.
     #[test]
     fn always_on_a_claude_code_prompt_waits_for_its_rules_to_be_shown() {
         let request = || Request {
             action: "mcp__a__b".into(),
             resources: vec!["mcp__a__b".into()],
-            save: vec!["in every folder: allow mcp__a__b".into()],
+            save: vec!["in this project: allow mcp__a__b".into()],
             title: "Claude Code asks: mcp__a__b".into(),
             access: None,
         };
-        let fits = |a: &App| match a.modal() {
-            Some(Modal::Permission { fits, .. }) => fits.clone(),
-            _ => panic!(),
+        let set_fits = |a: &App, v: bool| {
+            if let Some(Modal::Permission { fits, .. }) = a.modal() {
+                fits.set(v);
+            }
         };
+        // Not drawn yet: nothing shown, so 2 is No.
         let mut a = App::new();
         let (tx, mut rx) = oneshot::channel();
         a.on_event(Ev::Relayed(request(), None, tx));
         a.guard_until = None;
-        // Not drawn yet: nothing shown, so no "always".
-        a.on_key(key(KeyCode::Char('a')));
-        assert!(a.modal().is_some() && rx.try_recv().is_err());
+        a.on_key(key(KeyCode::Char('2')));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Reject(None));
         // Drawn whole.
-        if let Some(Modal::Permission { fits, .. }) = a.modal() {
-            fits.set(true);
-        }
-        assert!(fits(&a).get());
-        a.on_key(key(KeyCode::Char('a')));
-        assert_eq!(rx.try_recv().unwrap(), Reply::Always);
-        // Drawn without room for them: no "always" again.
         let (tx, mut rx) = oneshot::channel();
         a.on_event(Ev::Relayed(request(), None, tx));
         a.guard_until = None;
-        if let Some(Modal::Permission { fits, .. }) = a.modal() {
-            fits.set(false);
-        }
+        set_fits(&a, true);
+        a.on_key(key(KeyCode::Char('2')));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Always(None));
+        // A bound "always" key does nothing when it isn't offered.
+        let mut a = with_keybinds(&[("permission.allow.always", "a")]);
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Relayed(request(), None, tx));
+        a.guard_until = None;
+        set_fits(&a, false);
         a.on_key(key(KeyCode::Char('a')));
         assert!(a.modal().is_some() && rx.try_recv().is_err());
-        a.on_key(key(KeyCode::Char('y')));
-        assert_eq!(rx.try_recv().unwrap(), Reply::Once);
+        set_fits(&a, true);
+        a.on_key(key(KeyCode::Char('a')));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Always(None));
     }
 
     // A prompt a phone answered first closes, says so, and starts the
@@ -4481,11 +4729,14 @@ mod tests {
         let mut a = App::new();
         let (tx, rx) = oneshot::channel();
         a.on_event(Ev::Permission(req(), tx));
-        a.prompt_closed("Phone");
+        a.prompt_closed("Phone", None);
         assert!(a.modal().is_some(), "its asker still waits: it stays");
         drop(rx);
         a.prompt_guard = std::time::Duration::from_secs(30);
-        a.on_event(Ev::PromptClosed { by: "Phone".into() });
+        a.on_event(Ev::PromptClosed {
+            by: "Phone".into(),
+            answer: Some("allowed once"),
+        });
         assert!(a.modal().is_none());
         assert!(a
             .entries
@@ -4493,53 +4744,366 @@ mod tests {
             .any(|e| matches!(e, Entry::Notice(n) if n.contains("📱 Answered on Phone"))));
         let (tx2, mut rx2) = oneshot::channel();
         a.on_event(Ev::Permission(req(), tx2));
-        assert!(a.on_key(key(KeyCode::Char('y'))).is_none());
+        assert!(a.on_key(key(KeyCode::Enter)).is_none());
         assert!(rx2.try_recv().is_err(), "the next prompt wasn't answered");
         // A question nobody answered in time goes the same way.
         let mut b = App::new();
         let (qtx, qrx) = oneshot::channel();
         b.on_event(Ev::Question(vec![], qtx));
         drop(qrx);
-        b.prompt_closed("");
+        b.prompt_closed("", None);
         assert!(b.modal().is_none());
     }
 
+    /// D112: the ask's keys. Enter answers the highlighted option and
+    /// starts on Yes; ↑/↓ stop at the ends; a number answers its option;
+    /// one past the last moves to No without answering; Esc is No; a
+    /// stray letter does nothing.
     #[test]
     fn permission_answers() {
+        let k = |c: char| key(KeyCode::Char(c));
         for (keys, want) in [
-            (vec![key(KeyCode::Char('y'))], Reply::Once),
-            (vec![key(KeyCode::Char('a'))], Reply::Always),
-            (vec![key(KeyCode::Char('n'))], Reply::Reject(None)),
-            // An empty Enter rejects (it used to allow once).
-            (vec![key(KeyCode::Enter)], Reply::Reject(None)),
-            (vec![key(KeyCode::Esc)], Reply::Reject(None)),
+            (vec![key(KeyCode::Enter)], Some(Reply::Once(None))),
+            (vec![k('1')], Some(Reply::Once(None))),
+            (vec![k('2')], Some(Reply::Always(None))),
+            (vec![k('3')], Some(Reply::Reject(None))),
+            (vec![key(KeyCode::Esc)], Some(Reply::Reject(None))),
+            (
+                vec![key(KeyCode::Down), key(KeyCode::Enter)],
+                Some(Reply::Always(None)),
+            ),
+            // ↓ stops at No; ↑ stops at Yes.
             (
                 vec![
                     key(KeyCode::Down),
-                    key(KeyCode::Up),
-                    key(KeyCode::Char('y')),
-                ],
-                Reply::Once,
-            ),
-            (
-                vec![
-                    key(KeyCode::Char('u')),
-                    key(KeyCode::Char('s')),
-                    key(KeyCode::Char('e')),
+                    key(KeyCode::Down),
+                    key(KeyCode::Down),
                     key(KeyCode::Enter),
                 ],
-                Reply::Reject(Some("use".into())),
+                Some(Reply::Reject(None)),
+            ),
+            (
+                vec![key(KeyCode::Up), key(KeyCode::Up), key(KeyCode::Enter)],
+                Some(Reply::Once(None)),
+            ),
+            // Past the last moves to No, and Enter then answers it.
+            (vec![k('9')], None),
+            (vec![k('9'), key(KeyCode::Enter)], Some(Reply::Reject(None))),
+            // Letters, y/a/n included, answer nothing.
+            (vec![k('y'), k('a'), k('n'), k('q'), k(' ')], None),
+            (
+                vec![k('y'), k('u'), key(KeyCode::Enter)],
+                Some(Reply::Once(None)),
             ),
         ] {
             let mut a = App::new();
             let (tx, mut rx) = oneshot::channel();
             a.on_event(Ev::Permission(req(), tx));
+            for k in keys.clone() {
+                a.on_key(k);
+            }
+            match want {
+                Some(w) => {
+                    assert!(a.modal().is_none(), "{keys:?}");
+                    assert_eq!(rx.try_recv().unwrap(), w, "{keys:?}");
+                }
+                None => {
+                    assert!(a.modal().is_some(), "{keys:?}");
+                    assert!(rx.try_recv().is_err(), "{keys:?}");
+                    assert!(a.input.is_empty(), "nothing typed: {keys:?}");
+                }
+            }
+        }
+    }
+
+    /// D112: Tab on Yes or No opens a comment; what is typed goes there
+    /// and Enter sends it with that answer; Tab again closes it and keeps
+    /// the answer unsent; option 2 takes none; a blank comment is none.
+    #[test]
+    fn comments_ride_on_yes_and_no() {
+        let k = |c: char| key(KeyCode::Char(c));
+        let tab = || key(KeyCode::Tab);
+        let enter = || key(KeyCode::Enter);
+        let mut cases = vec![
+            (
+                vec![tab(), k('o'), k('k'), enter()],
+                Some(Reply::Once(Some("ok".into()))),
+            ),
+            (
+                vec![
+                    key(KeyCode::Down),
+                    key(KeyCode::Down),
+                    tab(),
+                    k('n'),
+                    k('o'),
+                    enter(),
+                ],
+                Some(Reply::Reject(Some("no".into()))),
+            ),
+            (
+                vec![tab(), k('a'), k('b'), key(KeyCode::Backspace), enter()],
+                Some(Reply::Once(Some("a".into()))),
+            ),
+            // Closed with Tab: nothing sent, and the comment's gone.
+            (vec![tab(), k('x'), tab()], None),
+            (vec![tab(), k('x'), tab(), enter()], Some(Reply::Once(None))),
+            // Esc closes the comment, then answers No.
+            (vec![tab(), k('x'), key(KeyCode::Esc)], None),
+            (
+                vec![tab(), k('x'), key(KeyCode::Esc), key(KeyCode::Esc)],
+                Some(Reply::Reject(None)),
+            ),
+            // Option 2 takes no comment.
+            (
+                vec![key(KeyCode::Down), tab(), k('x'), enter()],
+                Some(Reply::Always(None)),
+            ),
+            // A blank comment is none.
+            (vec![tab(), k(' '), enter()], Some(Reply::Once(None))),
+        ];
+        // Digits and y/n are text in a comment.
+        cases.push((
+            vec![tab(), k('2'), k('y'), k('n'), enter()],
+            Some(Reply::Once(Some("2yn".into()))),
+        ));
+        for (keys, want) in cases {
+            let mut a = App::new();
+            let (tx, mut rx) = oneshot::channel();
+            a.on_event(Ev::Permission(req(), tx));
+            for k in keys.clone() {
+                a.on_key(k);
+            }
+            match want {
+                Some(w) => assert_eq!(rx.try_recv().unwrap(), w, "{keys:?}"),
+                None => {
+                    assert!(rx.try_recv().is_err(), "{keys:?}");
+                    assert!(a.modal().is_some(), "{keys:?}");
+                }
+            }
+            assert!(a.input.is_empty(), "the input box got nothing: {keys:?}");
+        }
+    }
+
+    /// D112: bound letters answer as before, once a person binds them.
+    #[test]
+    fn bound_letters_answer() {
+        let binds = [
+            ("permission.allow.once", "y"),
+            ("permission.allow.always", "a"),
+            ("permission.reject", "n"),
+        ];
+        for (c, want) in [
+            ('y', Reply::Once(None)),
+            ('a', Reply::Always(None)),
+            ('n', Reply::Reject(None)),
+        ] {
+            let mut a = with_keybinds(&binds);
+            let (tx, mut rx) = oneshot::channel();
+            a.on_event(Ev::Permission(req(), tx));
+            a.on_key(key(KeyCode::Char(c)));
+            assert_eq!(rx.try_recv().unwrap(), want, "{c}");
+        }
+    }
+
+    /// D112: answering leaves one line in the transcript saying what was
+    /// answered.
+    #[test]
+    fn an_answer_leaves_its_record() {
+        for (keys, want) in [
+            (vec![key(KeyCode::Enter)], "✓ Allowed once · $ rm x"),
+            (
+                vec![key(KeyCode::Char('2'))],
+                "✓ Allowed, and saved shell: rm * for this project",
+            ),
+            (vec![key(KeyCode::Esc)], "✗ Declined · $ rm x"),
+            (vec![key(KeyCode::Char('3'))], "✗ Declined · $ rm x"),
+        ] {
+            let mut a = App::new();
+            let (tx, _rx) = oneshot::channel();
+            a.on_event(Ev::Permission(req(), tx));
             for k in keys {
                 a.on_key(k);
             }
-            assert!(a.modal().is_none());
-            assert_eq!(rx.try_recv().unwrap(), want);
+            assert!(
+                matches!(a.entries.last(), Some(Entry::Notice(n)) if n == want),
+                "{want}: {:?}",
+                a.entries.last()
+            );
         }
+        // A comment is quoted.
+        let mut a = App::new();
+        let (tx, _rx) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx));
+        a.on_key(key(KeyCode::Esc));
+        let _ = a;
+        let mut a = App::new();
+        let (tx, _rx) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx));
+        a.on_key(key(KeyCode::Char('3')));
+        assert!(matches!(a.entries.last(), Some(Entry::Notice(n)) if !n.contains('"')));
+        let mut a = App::new();
+        let (tx, _rx) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx));
+        a.on_key(key(KeyCode::Down));
+        a.on_key(key(KeyCode::Down));
+        a.on_key(key(KeyCode::Tab));
+        typ(&mut a, "use trash");
+        a.on_key(key(KeyCode::Enter));
+        assert!(
+            matches!(a.entries.last(), Some(Entry::Notice(n)) if n == "✗ Declined · $ rm x · \"use trash\""),
+            "{:?}",
+            a.entries.last()
+        );
+    }
+
+    /// An app with these keys bound (`tui.keybinds`).
+    fn with_keybinds(binds: &[(&str, &str)]) -> App {
+        let mut m = serde_json::Map::new();
+        for (id, k) in binds {
+            m.insert(id.to_string(), serde_json::Value::String(k.to_string()));
+        }
+        let mut a = App::new();
+        a.keymap = std::sync::Arc::new(super::super::keymap::Keymap::new(
+            &m,
+            super::super::keymap::LEADER_TIMEOUT_MS,
+            false,
+        ));
+        a
+    }
+
+    /// An app whose clock is a counter the test moves.
+    fn timed(hold_ms: u64) -> (App, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let now = std::sync::Arc::new(AtomicU64::new(10_000));
+        let mut a = App::new();
+        let n = now.clone();
+        a.clock = super::super::quit::Clock(std::sync::Arc::new(move || n.load(Ordering::SeqCst)));
+        a.ask_hold = std::time::Duration::from_millis(hold_ms);
+        a.prompt_guard = std::time::Duration::ZERO;
+        (a, now)
+    }
+
+    /// D112: an ask that arrives while you type is held back: your keys,
+    /// Enter included, go to the input box and send your message; once
+    /// you pause for the hold, the ask takes keys.
+    #[test]
+    fn an_ask_arriving_while_you_type_waits_for_a_pause() {
+        use std::sync::atomic::Ordering;
+        let (mut a, now) = timed(1000);
+        typ(&mut a, "fix the te");
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx));
+        assert!(a.ask_held(), "held while typing");
+        assert!(a.hold_left().is_some());
+        // Typing on, within the hold: the keys reach the box.
+        now.fetch_add(500, Ordering::SeqCst);
+        typ(&mut a, "st");
+        now.fetch_add(900, Ordering::SeqCst);
+        assert!(a.ask_held(), "each key restarts the hold");
+        // Enter sends the draft, not an answer.
+        let sent = a.on_key(key(KeyCode::Enter));
+        assert_eq!(sent, Some(Action::Submit("fix the test".into())));
+        assert!(rx.try_recv().is_err());
+        assert!(a.modal().is_some());
+        // A pause: the ask takes keys.
+        now.fetch_add(1001, Ordering::SeqCst);
+        assert!(!a.ask_held());
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
+        assert!(a.input.is_empty());
+    }
+
+    /// D112: an ask arriving after a pause takes keys at once (after the
+    /// guard); the guard after a hold runs from when the pause began, so a
+    /// key long after it counts and one right at the end doesn't.
+    #[test]
+    fn the_guard_after_a_hold_runs_from_the_pause() {
+        use std::sync::atomic::Ordering;
+        let (mut a, now) = timed(1000);
+        typ(&mut a, "x");
+        now.fetch_add(1500, Ordering::SeqCst);
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx));
+        assert!(!a.ask_held(), "not typing: not held");
+        a.on_key(key(KeyCode::Esc));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Reject(None));
+        // Held, then a long guard: a key right after the pause is guarded.
+        let (mut a, now) = timed(1000);
+        a.prompt_guard = std::time::Duration::from_secs(30);
+        typ(&mut a, "x");
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx));
+        now.fetch_add(1001, Ordering::SeqCst);
+        a.on_key(key(KeyCode::Enter));
+        assert!(rx.try_recv().is_err(), "within the guard");
+        assert!(a.modal().is_some());
+        // The guard elapsed (its time is the real clock's): it answers.
+        a.guard_until = None;
+        a.on_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
+    }
+
+    /// D112, D22: a click on an option of a held ask answers nothing.
+    #[test]
+    fn a_held_ask_ignores_clicks_and_numbers() {
+        let (mut a, _now) = timed(1000);
+        typ(&mut a, "a");
+        let (tx, mut rx) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx));
+        a.ask_hits
+            .borrow_mut()
+            .push((ratatui::layout::Rect::new(0, 5, 40, 1), 0));
+        a.select_event(
+            super::super::select::Press::Down,
+            3,
+            5,
+            std::time::Instant::now(),
+        );
+        assert!(rx.try_recv().is_err());
+        typ(&mut a, "1");
+        assert!(rx.try_recv().is_err());
+        assert!(a.input.text().ends_with("a1"), "{}", a.input.text());
+    }
+
+    /// D112: a draft typed before an ask survives it, whatever is
+    /// answered, and the ask never takes its text.
+    #[test]
+    fn the_draft_survives_every_ask() {
+        use std::sync::atomic::Ordering;
+        for answer in [
+            key(KeyCode::Enter),
+            key(KeyCode::Esc),
+            key(KeyCode::Char('2')),
+        ] {
+            let (mut a, now) = timed(1000);
+            typ(&mut a, "half a thought");
+            now.fetch_add(5000, Ordering::SeqCst);
+            let (tx, _rx) = oneshot::channel();
+            a.on_event(Ev::Permission(req(), tx));
+            a.on_key(answer);
+            assert!(a.modal().is_none());
+            assert_eq!(a.input.text(), "half a thought");
+        }
+    }
+
+    /// D112: the tip shows under the first ask that takes keys, once ever.
+    #[test]
+    fn the_tip_shows_once() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("data").join(TIP_FILE);
+        let mut a = App::new();
+        a.ask_tip = Some(file.clone());
+        let (tx, _rx) = oneshot::channel();
+        a.on_event(Ev::Permission(req(), tx));
+        assert!(a.tip_showing);
+        assert!(file.exists());
+        a.on_key(key(KeyCode::Enter));
+        assert!(!a.tip_showing);
+        let mut b = App::new();
+        b.ask_tip = Some(file);
+        let (tx, _rx) = oneshot::channel();
+        b.on_event(Ev::Permission(req(), tx));
+        assert!(!b.tip_showing, "once ever");
     }
 
     #[test]

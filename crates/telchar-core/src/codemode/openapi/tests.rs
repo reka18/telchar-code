@@ -122,7 +122,11 @@ fn directional_spec(openapi: &str) -> Value {
 
 /// Every request is allowed.
 fn open_gate() -> crate::permission::Gate {
-    gate(vec![Rule::new(ACTION, "*", Effect::Allow)], Reply::Once).0
+    gate(
+        vec![Rule::new(ACTION, "*", Effect::Allow)],
+        Reply::Once(None),
+    )
+    .0
 }
 
 fn api_at(doc: &Value, base: &str, resolver: Option<Arc<Resolver>>) -> Api {
@@ -1338,7 +1342,7 @@ async fn calls_ask_the_openapi_permission_and_always_covers_the_origin() {
     );
     let api = api_at(&doc, &base, None);
     let t = tool(&api.generated, "test");
-    let (g, asked) = gate(vec![], Reply::Always);
+    let (g, asked) = gate(vec![], Reply::Always(None));
     call(&api, t, &json!({"q": "a"}), &g).await.unwrap();
     call(&api, t, &json!({"q": "b"}), &g).await.unwrap();
     let asked = asked.asked.lock().unwrap().clone();
@@ -1381,7 +1385,10 @@ async fn a_denied_call_sends_nothing() {
             Some(Credential::Bearer("tok".into()))
         }),
     );
-    let (g, _) = gate(vec![Rule::new(ACTION, "POST *", Effect::Deny)], Reply::Once);
+    let (g, _) = gate(
+        vec![Rule::new(ACTION, "POST *", Effect::Deny)],
+        Reply::Once(None),
+    );
     let e = call(&api, tool(&api.generated, "make"), &json!({}), &g)
         .await
         .unwrap_err();
@@ -1483,7 +1490,7 @@ async fn redirect_targets_are_checked() {
         Rule::new(ACTION, "*", Effect::Allow),
         Rule::new(ACTION, &format!("GET {base}/blocked?x=1"), Effect::Deny),
     ];
-    let (g, _) = gate(rules, Reply::Once);
+    let (g, _) = gate(rules, Reply::Once(None));
     let e = call(&api, tool(&api.generated, "test"), &json!({}), &g)
         .await
         .unwrap_err();
@@ -1526,7 +1533,7 @@ async fn a_cross_origin_redirect_asks_for_its_target() {
         .collect();
     assert_eq!(resources, [vec![format!("POST {other}/elsewhere")]]);
 
-    let (g, asked) = gate(rules, Reply::Once);
+    let (g, asked) = gate(rules, Reply::Once(None));
     call(&api, tool(&api.generated, "make"), &json!({}), &g)
         .await
         .unwrap();
@@ -1547,7 +1554,7 @@ async fn deny_rules_match_percent_decoded_urls() {
         Rule::new(ACTION, "*", Effect::Allow),
         Rule::new(ACTION, &format!("GET {base}/blocked*"), Effect::Deny),
     ];
-    let (g, _) = gate(rules, Reply::Once);
+    let (g, _) = gate(rules, Reply::Once(None));
     let e = call(&api, tool(&api.generated, "test"), &json!({}), &g)
         .await
         .unwrap_err();

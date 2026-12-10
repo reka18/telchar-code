@@ -535,6 +535,9 @@ struct Turn {
     asker: Arc<dyn Asker>,
     /// Set when the user declines a permission request without feedback.
     declined: Arc<AtomicBool>,
+    /// What the user said with approvals given during the running call
+    /// (D112): added to its result, after what the tool returned.
+    approved: Approved,
     /// Why the current turn stopped early, if it did.
     stopped: Option<&'static str>,
     /// How often each tool call (name and input) was refused permission
@@ -686,19 +689,35 @@ fn apply_agent_request(model: &mut ModelRef, agent: &Agent) {
     }
 }
 
+/// The comments given with approvals during a call (D112), in order.
+type Approved = Arc<std::sync::Mutex<Vec<String>>>;
+
 /// Passes permission questions through and notes a plain decline, which ends
-/// the turn (OpenCode interrupts the run on one).
+/// the turn (OpenCode interrupts the run on one), and what the user said
+/// with an approval, which the call's result carries (D112).
 struct DeclineWatch {
     inner: Arc<dyn Asker>,
     declined: Arc<AtomicBool>,
+    approved: Approved,
+}
+
+impl DeclineWatch {
+    fn note(&self, reply: &crate::permission::Reply) {
+        if matches!(reply, crate::permission::Reply::Reject(None)) {
+            self.declined.store(true, Ordering::SeqCst);
+        }
+        // A Claude Code prompt's comment goes to Claude Code as a message
+        // of its own (D112): no call of this session's carries it.
+        if let Some(c) = reply.comment().filter(|_| !crate::permission::relayed()) {
+            self.approved.lock().unwrap().push(c.to_string());
+        }
+    }
 }
 
 impl Asker for DeclineWatch {
     fn ask(&self, req: &crate::permission::Request) -> crate::permission::Reply {
         let reply = self.inner.ask(req);
-        if matches!(reply, crate::permission::Reply::Reject(None)) {
-            self.declined.store(true, Ordering::SeqCst);
-        }
+        self.note(&reply);
         reply
     }
 
@@ -706,9 +725,7 @@ impl Asker for DeclineWatch {
     /// asked (#222).
     fn ask_for(&self, req: &crate::permission::Request, by: &str) -> crate::permission::Reply {
         let reply = self.inner.ask_for(req, by);
-        if matches!(reply, crate::permission::Reply::Reject(None)) {
-            self.declined.store(true, Ordering::SeqCst);
-        }
+        self.note(&reply);
         reply
     }
 
@@ -721,17 +738,20 @@ impl Asker for DeclineWatch {
         race: &crate::race::Race<crate::permission::Reply>,
     ) -> Option<crate::permission::Reply> {
         let reply = self.inner.ask_racing(req, by, race)?;
-        if matches!(reply, crate::permission::Reply::Reject(None)) {
-            self.declined.store(true, Ordering::SeqCst);
-        }
+        self.note(&reply);
         Some(reply)
     }
 }
 
-pub(crate) fn watch(asker: Arc<dyn Asker>, declined: &Arc<AtomicBool>) -> Arc<dyn Asker> {
+pub(crate) fn watch(
+    asker: Arc<dyn Asker>,
+    declined: &Arc<AtomicBool>,
+    approved: &Approved,
+) -> Arc<dyn Asker> {
     Arc::new(DeclineWatch {
         inner: asker,
         declined: declined.clone(),
+        approved: approved.clone(),
     })
 }
 
@@ -885,6 +905,7 @@ impl Session {
             config.shell.as_deref(),
         );
         let declined = Arc::new(AtomicBool::new(false));
+        let approved = Approved::default();
         let (id, messages, seqs, usage, title, stored) = match resumed {
             Some((info, hist)) => {
                 let (seqs, messages): (Vec<_>, Vec<_>) = hist.into_iter().unzip();
@@ -943,7 +964,7 @@ impl Session {
             &loaded.root,
             &crate::plugin::plan::directory(),
         );
-        let mut gate = Gate::new(rules, watch(asker.clone(), &declined));
+        let mut gate = Gate::new(rules, watch(asker.clone(), &declined, &approved));
         // Its own shared folder (D105), its root session's for a subagent.
         let from = match (stored, opts.parent.as_deref()) {
             (false, Some(parent)) => parent,
@@ -1040,6 +1061,7 @@ impl Session {
             turn: Turn {
                 asker,
                 declined,
+                approved,
                 stopped: None,
                 refusals: Default::default(),
                 offered: Vec::new(),
@@ -1962,8 +1984,11 @@ impl Session {
 
     /// Replace who answers this session's permission requests.
     pub fn set_asker(&mut self, asker: Arc<dyn crate::permission::Asker>) {
-        self.gate
-            .set_asker(watch(asker.clone(), &self.turn.declined));
+        self.gate.set_asker(watch(
+            asker.clone(),
+            &self.turn.declined,
+            &self.turn.approved,
+        ));
         self.turn.asker = asker;
     }
 
@@ -3480,6 +3505,7 @@ impl Session {
                     break;
                 }
                 self.turn.declined.store(false, Ordering::SeqCst);
+                self.turn.approved.lock().unwrap().clear();
                 // What the call reports it is about to change, once allowed.
                 let mut before: Vec<tool::Before> = Vec::new();
                 // What it did to the session's bucket (D106), sent after
@@ -3611,6 +3637,11 @@ impl Session {
                     content = runner::DECLINED.into();
                     is_error = true;
                     self.turn.stopped = Some("you declined a tool call");
+                }
+                // What the user said approving it (D112), after its result.
+                for said in std::mem::take(&mut *self.turn.approved.lock().unwrap()) {
+                    content.push_str("\n\n");
+                    content.push_str(&crate::permission::approved_note(&said));
                 }
                 plugins.tool_after(&self.loaded.config, &call, &mut content, &mut is_error);
                 // The same refused call, again and again (D100): told to
@@ -7092,6 +7123,49 @@ mod tests {
         fn ask_for(&self, _: &crate::permission::Request, by: &str) -> crate::permission::Reply {
             self.0.lock().unwrap().push(Some(by.to_string()));
             self.1.clone()
+        }
+    }
+
+    /// D112: the decline watch keeps what the person said with an
+    /// approval, for the call's result; never a refusal's reason, a blank
+    /// comment, or a Claude Code prompt's (that goes to Claude Code).
+    #[test]
+    fn the_decline_watch_keeps_an_approvals_comment() {
+        use crate::permission::{Reply, Request};
+        let req = Request {
+            action: "shell".into(),
+            resources: vec!["x".into()],
+            save: vec![],
+            title: "x".into(),
+            access: None,
+        };
+        for (reply, relayed, kept, declined) in [
+            (
+                Reply::Once(Some("use -v".into())),
+                false,
+                Some("use -v"),
+                false,
+            ),
+            (Reply::Session(Some(" a ".into())), false, Some("a"), false),
+            (Reply::Always(Some("b".into())), false, Some("b"), false),
+            (Reply::Once(Some("  ".into())), false, None, false),
+            (Reply::Once(None), false, None, false),
+            (Reply::Reject(Some("why".into())), false, None, false),
+            (Reply::Reject(None), false, None, true),
+            (Reply::Once(Some("c".into())), true, None, false),
+        ] {
+            let d = Arc::new(AtomicBool::new(false));
+            let approved = Approved::default();
+            let w = watch(
+                Arc::new(AskedFor(Default::default(), reply.clone())),
+                &d,
+                &approved,
+            );
+            let _r = relayed.then(crate::permission::relaying);
+            assert_eq!(w.ask(&req), reply);
+            let got = approved.lock().unwrap().clone();
+            assert_eq!(got.first().map(String::as_str), kept, "{reply:?}");
+            assert_eq!(d.load(Ordering::SeqCst), declined, "{reply:?}");
         }
     }
 

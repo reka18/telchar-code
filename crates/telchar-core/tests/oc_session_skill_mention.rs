@@ -218,7 +218,7 @@ async fn a_mention_of_a_skill_left_to_ask_asks() {
     assert!(h.requests().is_empty());
 
     let mut h = with_skills(ask).await;
-    h.s.set_asker(std::sync::Arc::new(Fixed(Reply::Once)));
+    h.s.set_asker(std::sync::Arc::new(Fixed(Reply::Once(None))));
     h.prompt("@effect").await;
     assert_eq!(prompt_parts(&h).len(), 2);
 }

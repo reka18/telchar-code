@@ -32,7 +32,7 @@ async fn run(gate: &Gate, dir: &Path, cmd: &str) -> (String, bool) {
 fn gate(extra: Vec<Rule>) -> Gate {
     let mut rules = base_rules();
     rules.extend(extra);
-    Gate::new(rules, Arc::new(Fixed(Reply::Once)))
+    Gate::new(rules, Arc::new(Fixed(Reply::Once(None))))
 }
 
 fn policy(effect: PolicyEffect, resource: &str) -> Rule {
@@ -84,7 +84,7 @@ async fn policy_deny_on_edit_refuses_an_unknown_write_target() {
             Rule::new("*", "*", Effect::Allow),
             policy(PolicyEffect::Deny, "edit:*secret*"),
         ],
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
     );
     let (out, err) = run(&gate, &dir, "echo hi > \"$(printf secret.txt)\"").await;
     assert!(err, "{out}");

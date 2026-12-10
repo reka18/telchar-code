@@ -119,7 +119,7 @@ async fn mcp_in_a_session() {
             questioner: None,
             mcp: Some(mcp.clone()),
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         Some(Store::open(&db).unwrap()),
     )
     .unwrap();
@@ -242,7 +242,7 @@ async fn a_deny_on_a_shared_name_still_denies_the_renamed_tools() {
             questioner: None,
             mcp: Some(mcp.clone()),
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap();
@@ -346,7 +346,7 @@ async fn a_deny_on_a_long_name_still_denies_the_cut_tool() {
             questioner: None,
             mcp: Some(mcp.clone()),
         },
-        Arc::new(Fixed(Reply::Once)),
+        Arc::new(Fixed(Reply::Once(None))),
         None,
     )
     .unwrap();
