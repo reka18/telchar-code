@@ -203,14 +203,68 @@ async fn a_headless_session_passes_its_limit_and_a_stop_there_is_no_failure() {
     check(&e.fake);
 }
 
-/// Regression: an interactive (attended) session on Claude Code's own
-/// tools gets no `--max-turns`, as in Claude Code's own terminal, even
-/// with a step limit set; a finished turn isn't a stop.
+/// D120: an interactive (attended) session with no step limit set gets no
+/// `--max-turns`, as in Claude Code's own terminal; `--max-steps 0` lifts
+/// the agent's; a finished turn isn't a stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_attended_session_gets_no_turn_limit() {
+async fn an_attended_session_without_a_limit_gets_no_turn_limit() {
+    let _serial = serial();
+    for (steps, max) in [(None, None), (Some(3), Some(0)), (Some(0), None)] {
+        let e = start(vec![
+            guarded_startup(),
+            turn_with(vec![init(), text("Done."), success("Done.")]),
+            expect_interrupt(),
+        ]);
+        let mut s = session(&e, steps, false);
+        s.set_max_steps(max);
+        let mut seen = Seen::default();
+        tokio::time::timeout(T, s.prompt("Dig in.", &mut seen))
+            .await
+            .expect("the turn finished")
+            .unwrap();
+        assert_eq!(seen.text, "Done.");
+        assert_eq!(max_turns_arg(&e), None, "{steps:?} {max:?}");
+        assert_eq!(s.stopped_at_step_limit(), None);
+        close().await;
+        check(&e.fake);
+    }
+}
+
+/// D120: `telchar run --max-steps 4` on Claude Code's own tools is passed
+/// as `--max-turns=4`, over the agent's `steps`; Claude Code stopping
+/// there is the run's stop at the limit (exit code 3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_steps_is_passed_as_max_turns() {
     let _serial = serial();
     let e = start(vec![
         guarded_startup(),
+        turn_with(vec![init(), text("Partway."), max_turns(4)]),
+        expect_interrupt(),
+    ]);
+    let mut s = session(&e, Some(9), false);
+    s.set_max_steps(Some(4));
+    let mut seen = Seen::default();
+    tokio::time::timeout(T, s.prompt("Dig in.", &mut seen))
+        .await
+        .expect("the turn finished")
+        .expect("a stop at the limit is no failure");
+    assert_eq!(seen.text, "Partway.");
+    assert_eq!(max_turns_arg(&e).as_deref(), Some("--max-turns=4"));
+    assert_eq!(s.stopped_at_step_limit(), Some(4));
+    close().await;
+    check(&e.fake);
+}
+
+/// D120: an attended session with the agent's `steps` passes it as
+/// `--max-turns`, and keeps one Claude Code process across its turns: the
+/// limit is the same for every turn, so it never restarts it (#257). A
+/// stop in one turn is that turn's alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attended_limit_keeps_one_process() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_with(vec![init(), text("Partway."), max_turns(3)]),
         turn_with(vec![init(), text("Done."), success("Done.")]),
         expect_interrupt(),
     ]);
@@ -219,10 +273,19 @@ async fn an_attended_session_gets_no_turn_limit() {
     tokio::time::timeout(T, s.prompt("Dig in.", &mut seen))
         .await
         .expect("the turn finished")
+        .expect("a stop at the limit is no failure");
+    assert_eq!(s.stopped_at_step_limit(), Some(3));
+    tokio::time::timeout(T, s.prompt("continue", &mut seen))
+        .await
+        .expect("the turn finished")
         .unwrap();
-    assert_eq!(seen.text, "Done.");
-    assert_eq!(max_turns_arg(&e), None);
     assert_eq!(s.stopped_at_step_limit(), None);
+    assert_eq!(
+        e.fake.runs().into_iter().filter(|r| !r.is_probe()).count(),
+        1,
+        "one process"
+    );
+    assert_eq!(max_turns_arg(&e).as_deref(), Some("--max-turns=3"));
     close().await;
     check(&e.fake);
 }
@@ -399,9 +462,10 @@ async fn the_sender_sees_the_stop_line_then_what_streamed() {
 }
 
 /// Regression: a session someone attends (the UI serving a bus request)
-/// never asked for a turn limit, so an `error_max_turns` from Claude Code
-/// fails the request as any error does, with no stop line (D117 is for
-/// headless agents, and only a limit Telchar set is a stop).
+/// with no step limit set (none by default, D120) never asked for a turn
+/// limit, so an `error_max_turns` from Claude Code fails the request as
+/// any error does, with no stop line (D117's line is for headless agents,
+/// and only a limit Telchar set is a stop).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attended_session_answers_without_the_stop_line() {
     let _serial = serial();
@@ -414,7 +478,7 @@ async fn an_attended_session_answers_without_the_stop_line() {
     let sender = w.member("ses_sender", "Sender").await;
     let agent = w.member("ses_agent", "Worker").await;
     let mut incoming = agent.incoming().unwrap();
-    let mut s = session(&e, Some(5), false);
+    let mut s = session(&e, None, false);
     s.set_bus(Some(agent.clone()));
     let id = ask(&sender, "Read everything").await;
     let err = serve_turn(&mut s, &mut incoming)

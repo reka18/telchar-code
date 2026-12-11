@@ -2808,8 +2808,8 @@ impl Runner {
         match r {
             // Stopped at a step limit someone set (D120): never asked to go
             // on, the summary step ran, and the log says so.
-            Ok(()) if s.limit_stopped().is_some() => {
-                let n = s.limit_stopped().unwrap_or_default();
+            Ok(()) if s.stopped_at_step_limit().is_some() => {
+                let n = s.stopped_at_step_limit().unwrap_or_default();
                 let reply = format!("{}\n\n{}", step_limit_line(n), out.0);
                 let detail = self.detail(p, to, &sid, &reply);
                 settle(db, &a.id, p.run, STEP_LIMIT_OUTCOME, &sid, &detail)

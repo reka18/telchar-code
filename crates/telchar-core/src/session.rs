@@ -628,9 +628,6 @@ pub struct Session {
     /// The step limit `telchar run --max-steps` set (D120), over the
     /// agent's `steps`; `Some(0)`: none.
     max_steps: Option<u32>,
-    /// The step limit the latest turn stopped at, if it did (D120): its
-    /// summary step ran.
-    limit_stop: Option<u32>,
     /// The permission mode the front end chose (D113), when it chose one:
     /// on Claude Code's own tools it is passed to Claude Code, and accept
     /// edits is a check in the gate. `None`: Claude Code starts in the mode
@@ -807,8 +804,10 @@ struct Turn {
     /// parent's, so a fan-out can't search past the budget; a user's next
     /// message starts a fresh one.
     searches: Arc<AtomicU32>,
-    /// The step limit the latest turn stopped at, if it did (D117): its
-    /// forced last step, or Claude Code's `--max-turns`.
+    /// The step limit the latest turn stopped at, if it did (D117, D120):
+    /// its forced last step, or Claude Code's `--max-turns`. Cleared only
+    /// where a new turn starts, never between a turn and its background
+    /// commands' continuations.
     step_limit: Option<u32>,
 }
 
@@ -1352,7 +1351,6 @@ impl Session {
             claude_history_urgent: false,
             step_limit_asks: false,
             max_steps: None,
-            limit_stop: None,
             permission_mode: None,
             auto_cell: Arc::default(),
             auto_ctx: Arc::new(Mutex::new(crate::auto_mode::Context {
@@ -1422,7 +1420,12 @@ impl Session {
         self.agent.steps.unwrap_or(DEFAULT_MAX_STEPS).max(1)
     }
 
-    /// The step limit the latest turn stopped at, if it did (D117).
+    /// The step limit the latest turn stopped at, if it did (D117, D120):
+    /// its summary step ran, or Claude Code stopped at its `--max-turns`.
+    /// The front end says so: a headless agent's answer, `telchar run`'s
+    /// exit code 3, ACP's `max_turn_requests`, a subagent's
+    /// `state="step_limit"`. A turn's background commands' continuations
+    /// keep it; only a new turn clears it.
     pub fn stopped_at_step_limit(&self) -> Option<u32> {
         self.turn.step_limit
     }
@@ -2594,10 +2597,13 @@ impl Session {
                 o.set(ca::PERMISSION_MODE_OPTION, m.claude().into());
             }
             // Claude Code runs its own loop, which Telchar's steps don't
-            // count: a headless agent's step limit is its `--max-turns`
-            // (D117). Elsewhere it has none, as in its own terminal.
-            if self.unattended {
-                o.set(ca::MAX_TURNS_OPTION, self.step_limit().into());
+            // count: a step limit is its `--max-turns`, a headless agent's
+            // (D117) or one that was set, `telchar run --max-steps` or the
+            // agent's `steps` (D120). Without one there is none, as in its
+            // own terminal. Constant for the session, so it never restarts
+            // Claude Code (#257).
+            if let Some(n) = self.opted_step_limit() {
+                o.set(ca::MAX_TURNS_OPTION, n.into());
             }
         }
     }
@@ -3716,7 +3722,7 @@ impl Session {
         }
         self.note_effort_switch()?;
         self.turn.stopped = None;
-        self.limit_stop = None;
+        self.turn.step_limit = None;
         self.turn.refusals.clear();
         // A new turn searches afresh (D89); a subagent's turn is its
         // parent's.
@@ -3833,8 +3839,6 @@ impl Session {
         // alike, and between turns for its background agents (D109).
         self.hold_claude_relay();
         let _turn = TurnFlag::on(&self.claude_turn);
-        let max_steps = self.step_limit();
-        self.turn.step_limit = None;
         let mut overflow_compacted = false;
         let mut steps = 0;
         // A step limit is opt-in, as in Claude Code (D120): without one the
@@ -3913,11 +3917,6 @@ impl Session {
                     // step, whenever the abort lands.
                     GoOn::Stop => return Ok(()),
                 }
-            }
-            // On Claude Code's own tools a step is a whole Claude Code run,
-            // whose own limit isn't Telchar's.
-            if final_step && !self.claude_adopt && !self.claude_own_tools() {
-                self.limit_stop = Some(max_steps);
             }
             let before = self.messages.len();
             // A background summary never runs beside a local server's step.
@@ -4551,17 +4550,9 @@ impl Session {
     /// [`DEFAULT_MAX_STEPS`] (D117).
     pub fn opted_step_limit(&self) -> Option<u32> {
         if self.unattended {
-            return Some(self.agent.steps.unwrap_or(DEFAULT_MAX_STEPS).max(1));
+            return Some(self.step_limit());
         }
         self.max_steps.or(self.agent.steps).filter(|n| *n > 0)
-    }
-
-    /// The step limit the latest turn stopped at, if it did (D120): it
-    /// ran its summary step, and the front end says so (`telchar run`'s
-    /// exit code 3, ACP's `max_turn_requests`, a subagent's
-    /// `state="step_limit"`).
-    pub fn limit_stopped(&self) -> Option<u32> {
-        self.limit_stop
     }
 
     /// Ask the person watching whether to go on at step limit `n` (D120),
@@ -4675,7 +4666,7 @@ impl Session {
         // A turn of its own for the front end (D120): a stop at the limit
         // before it was the earlier turn's. `settle_background`, which a
         // one-shot caller's turn goes on with, keeps it.
-        self.limit_stop = None;
+        self.turn.step_limit = None;
         Box::pin(self.resume_inner(sink))
     }
 
@@ -4917,7 +4908,7 @@ impl Session {
             }
             self.note_effort_switch()?;
             self.turn.stopped = None;
-            self.limit_stop = None;
+            self.turn.step_limit = None;
             self.turn.refusals.clear();
             let result = self.run_steps(sink).await;
             if let (Some(st), true) = (&self.store, self.stored) {
@@ -6513,7 +6504,7 @@ impl Session {
                 }),
             )),
             // Stopped at its step limit (D120): partial, and resumable.
-            Ok(()) if child.limit_stopped().is_some() => Ok(report(
+            Ok(()) if child.stopped_at_step_limit().is_some() => Ok(report(
                 &child.id,
                 State::StepLimit,
                 &label,

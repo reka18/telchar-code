@@ -5629,7 +5629,10 @@ async fn run_one(cwd: PathBuf, args: RunArgs) -> Result<()> {
     // it up (D114).
     let result = result.map_err(crate::claude_setup::without_terminal);
     // Stopped at a step limit someone set (D120), after its summary.
-    let stopped = result.as_ref().ok().and_then(|_| session.limit_stopped());
+    let stopped = result
+        .as_ref()
+        .ok()
+        .and_then(|_| session.stopped_at_step_limit());
     sink.done(
         &session.usage,
         result.as_ref().err().map(|e| e.to_string()),

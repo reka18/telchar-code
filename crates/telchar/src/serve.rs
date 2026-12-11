@@ -1603,7 +1603,7 @@ fn start_turn(
         // Stopped at a step limit someone set (D120): a client is never
         // asked to go on, since one that always says yes would make the
         // limit none.
-        if error.is_none() && s.limit_stopped().is_some() {
+        if error.is_none() && s.stopped_at_step_limit().is_some() {
             done["stopped"] = json!(crate::cli::STEP_LIMIT_STOP);
         }
         let mut g = live2.lock().await;
@@ -1833,7 +1833,7 @@ fn resume(live: &Arc<tokio::sync::Mutex<Live>>, g: &mut Live) {
         let r = s.resume_background(&mut sink).await;
         let error = r.err().map(|e| format!("{e:#}"));
         let mut done = json!({"type": "done", "resumed": true, "error": error, "usage": s.usage, "title": s.title});
-        if error.is_none() && s.limit_stopped().is_some() {
+        if error.is_none() && s.stopped_at_step_limit().is_some() {
             done["stopped"] = json!(crate::cli::STEP_LIMIT_STOP);
         }
         let mut g = live2.lock().await;

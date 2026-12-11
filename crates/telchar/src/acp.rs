@@ -2978,7 +2978,7 @@ impl Agent {
                 )
                 .await;
             // Stopped at a step limit someone set (D120).
-            let at_limit = s.limit_stopped().is_some();
+            let at_limit = s.stopped_at_step_limit().is_some();
             sink.settle();
             #[cfg(test)]
             tests::settle_pause(&sid).await;

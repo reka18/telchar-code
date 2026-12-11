@@ -620,7 +620,7 @@ async fn no_step_limit_unless_one_is_set() {
             reqs.iter().all(|r| r.get("tool_choice").is_none()),
             "{extra}"
         );
-        assert_eq!(t.s.limit_stopped(), None);
+        assert_eq!(t.s.stopped_at_step_limit(), None);
     }
 }
 
@@ -650,11 +650,11 @@ async fn a_limit_is_opt_in() {
     let reqs = t.requests();
     assert_eq!(reqs.len(), 3);
     assert_eq!(reqs[2]["tool_choice"], "none");
-    assert_eq!(t.s.limit_stopped(), Some(3));
+    assert_eq!(t.s.stopped_at_step_limit(), Some(3));
     // The next turn starts afresh.
     t.push([text("Hi")]);
     t.prompt("Again").await.unwrap();
-    assert_eq!(t.s.limit_stopped(), None);
+    assert_eq!(t.s.stopped_at_step_limit(), None);
 }
 
 /// D117 regression under D120: a headless agent keeps its limit, `steps`
@@ -679,7 +679,7 @@ async fn a_headless_agent_keeps_its_limit() {
     ]);
     t.prompt("Go").await.unwrap();
     assert_eq!(t.requests()[1]["tool_choice"], "none");
-    assert_eq!(t.s.limit_stopped(), Some(2));
+    assert_eq!(t.s.stopped_at_step_limit(), Some(2));
 }
 
 /// D120: where a person watches, the limit asks "Keep going?" once the
@@ -709,7 +709,7 @@ async fn at_the_limit_yes_keeps_going() {
     assert!(!reqs.iter().any(|r| r.to_string().contains("MAXIMUM STEPS")));
     assert!(!reqs.iter().any(|r| r.to_string().contains("step limit")));
     assert_eq!(texts(&t.s), ["All done"]);
-    assert_eq!(t.s.limit_stopped(), None);
+    assert_eq!(t.s.stopped_at_step_limit(), None);
     assert_eq!(
         roles(&reqs[3]),
         [
@@ -743,7 +743,7 @@ async fn at_the_limit_no_summarizes() {
         .to_string()
         .contains("MAXIMUM STEPS REACHED"));
     assert_eq!(texts(&t.s), ["Summary"]);
-    assert_eq!(t.s.limit_stopped(), Some(2));
+    assert_eq!(t.s.stopped_at_step_limit(), Some(2));
 }
 
 /// D120: the first step of a turn never asks (the model hasn't asked for
@@ -806,7 +806,7 @@ async fn a_stop_at_the_limit_ask_sends_no_summary_step() {
     assert_eq!(*asks.0.lock().unwrap(), 1);
     assert_eq!(t.requests().len(), 1, "no summary step was sent");
     assert!(texts(&t.s).is_empty());
-    assert_eq!(t.s.limit_stopped(), None);
+    assert_eq!(t.s.stopped_at_step_limit(), None);
 }
 
 /// D120 (fixed): the ask comes only when the model asked for another tool
@@ -821,7 +821,7 @@ async fn the_limit_asks_only_after_a_tool_round() {
     let reqs = t.requests();
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[1]["tool_choice"], "none");
-    assert_eq!(t.s.limit_stopped(), Some(2));
+    assert_eq!(t.s.stopped_at_step_limit(), Some(2));
 }
 
 /// D120 (fixed): after a No, the turn never asks again, even when its
@@ -844,7 +844,7 @@ async fn after_no_the_limit_never_asks_again_in_the_turn() {
     assert_eq!(reqs.len(), 4);
     assert_eq!(reqs[3]["tool_choice"], "none");
     assert_eq!(texts(&t.s).last().unwrap(), "Summary");
-    assert_eq!(t.s.limit_stopped(), Some(2));
+    assert_eq!(t.s.stopped_at_step_limit(), Some(2));
 }
 
 /// D120 (fixed): a stop at the limit stays the turn's while a one-shot
@@ -868,14 +868,14 @@ async fn a_stop_at_the_limit_outlasts_its_background_commands() {
         text("Done: one."),
     ]);
     t.prompt("start it").await.unwrap();
-    assert_eq!(t.s.limit_stopped(), Some(2));
+    assert_eq!(t.s.stopped_at_step_limit(), Some(2));
     let mut sink = Rec(t.seen.clone());
     t.s.settle_background(&mut sink).await.unwrap();
     assert_eq!(texts(&t.s), ["Summary.", "Done: one."]);
-    assert_eq!(t.s.limit_stopped(), Some(2));
+    assert_eq!(t.s.stopped_at_step_limit(), Some(2));
     // A front end's own resume is a turn of its own.
     t.s.resume_background(&mut sink).await.unwrap();
-    assert_eq!(t.s.limit_stopped(), None);
+    assert_eq!(t.s.stopped_at_step_limit(), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
