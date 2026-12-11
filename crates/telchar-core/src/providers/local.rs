@@ -39,6 +39,8 @@ pub const BUILTIN: &[(&str, Kind, &str)] = &[
     ("vllm", Kind::Vllm, "vLLM"),
     ("llamacpp", Kind::OpenAi, "llama.cpp"),
     ("omlx", Kind::Omlx, "oMLX"),
+    // Listed only on a cluster's worker (see [`providers`]).
+    (super::omlx_cluster::ID, Kind::Omlx, "oMLX cluster"),
 ];
 
 /// How a provider's models are discovered: a built-in local provider's own
@@ -235,7 +237,16 @@ pub fn refusal(
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .is_some_and(|h| crate::config::is_loopback_url(&format!("http://{h}/")));
+    let head = (pid == super::omlx_cluster::ID)
+        .then(|| {
+            super::omlx_cluster::detect(config)
+                .head()
+                .map(|p| p.name.clone())
+        })
+        .flatten()
+        .unwrap_or_else(|| "the head".into());
     let hint = match (pid, here) {
+        (super::omlx_cluster::ID, _) => format!("Use the API key from the oMLX settings on the cluster's head, {head} (oMLX app → Settings, or ~/.omlx/settings.json auth.api_key, on the head); a worker's key won't work."),
         ("omlx", true) => "Use the API key from this machine's oMLX settings (oMLX app → Settings, or ~/.omlx/settings.json auth.api_key); a key from another machine's oMLX won't work here.".to_string(),
         ("omlx", false) => format!("Use the API key from the oMLX settings on {at}'s machine (oMLX app → Settings, or ~/.omlx/settings.json auth.api_key, on the machine running it)."),
         _ => "Use the API key that server was started with.".to_string(),
@@ -754,7 +765,12 @@ pub async fn refresh(
 /// The local providers: the built-in ones and those configured with
 /// `settings.discovery`.
 pub fn providers(config: &crate::config::Config) -> Vec<String> {
-    let mut ids: Vec<String> = BUILTIN.iter().map(|b| b.0.to_string()).collect();
+    let cluster = super::omlx_cluster::listed(config, &super::omlx_cluster::detect(config));
+    let mut ids: Vec<String> = BUILTIN
+        .iter()
+        .map(|b| b.0.to_string())
+        .filter(|id| cluster || id != super::omlx_cluster::ID)
+        .collect();
     for (id, p) in &config.providers {
         if p.settings.discovery.is_some() && !ids.contains(id) {
             ids.push(id.clone());
@@ -766,7 +782,20 @@ pub fn providers(config: &crate::config::Config) -> Vec<String> {
 /// Discover the models of every local provider that may be asked without
 /// being asked (see [`discover_providers`]).
 pub async fn discover_local(config: &crate::config::Config, path: &Path) -> Vec<String> {
-    discover_providers(config, path, &providers(config)).await
+    let ids = providers(config);
+    // An oMLX cluster's head is looked for first, and used when the key may
+    // go there without asking (D122); else its row says why.
+    if ids.iter().any(|i| i == super::omlx_cluster::ID)
+        && super::omlx_cluster::current_base().is_none()
+    {
+        let places = super::omlx_cluster::Places::real();
+        if let Err(n) = super::omlx_cluster::prepare(config, &places).await {
+            if !matches!(n, super::omlx_cluster::Needs::NoCluster(_)) {
+                set_probe(super::omlx_cluster::ID, Probe::Failed(n.message()));
+            }
+        }
+    }
+    discover_providers(config, path, &ids).await
 }
 
 /// The key an unprompted discovery of provider `id` sends: its key only
@@ -781,7 +810,13 @@ pub fn unprompted_key(
         .providers
         .get(id)
         .is_some_and(|c| c.settings.base_url.is_some());
-    config.provider_key(id, p).filter(|_| configured)
+    // An oMLX cluster's route in use is one the user vouched for (D122).
+    let cluster_route = id == super::omlx_cluster::ID
+        && super::omlx_cluster::current_base().is_some()
+        && p.settings.base_url == super::omlx_cluster::current_base();
+    config
+        .provider_key(id, p)
+        .filter(|_| configured || cluster_route)
 }
 
 /// Ask local provider `id`'s server at `base_url` for its models because
@@ -945,6 +980,22 @@ pub async fn discover_providers(
 /// URL saved this way vouches for the address: the provider's key is then
 /// sent there when its models are listed unprompted. The file written.
 pub fn save_base_url(dir: &Path, id: &str, url: &str) -> Result<std::path::PathBuf> {
+    save_setting(dir, id, BASE_URL_KEYS, json!(url))
+}
+
+/// The spellings of `settings.baseURL`, the one written first.
+const BASE_URL_KEYS: &[&str] = &["baseURL", "baseUrl", "base_url"];
+
+/// Save `value` as provider `id`'s `settings.<keys[0]>` (or the spelling
+/// of `keys` already there) in the global config file in `dir`, keeping
+/// everything else, comments included; never a project's config. The file
+/// written.
+pub fn save_setting(
+    dir: &Path,
+    id: &str,
+    keys: &[&str],
+    value: Value,
+) -> Result<std::path::PathBuf> {
     if crate::config::global_disabled() {
         anyhow::bail!("the global config is turned off (TELCHAR_DISABLE_GLOBAL_CONFIG)");
     }
@@ -957,7 +1008,8 @@ pub fn save_base_url(dir: &Path, id: &str, url: &str) -> Result<std::path::PathB
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(anyhow!("reading {}: {e}", path.display())),
     };
-    let next = set_base_url_text(&text, id, url).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    let next = set_setting_text(&text, id, keys, &value)
+        .map_err(|e| anyhow!("{}: {e}", path.display()))?;
     if next == text {
         return Ok(path);
     }
@@ -989,11 +1041,21 @@ pub fn save_base_url(dir: &Path, id: &str, url: &str) -> Result<std::path::PathB
 /// else, comments included. A `baseUrl` or `base_url` spelling already
 /// there is the one changed.
 pub fn set_base_url_text(text: &str, id: &str, url: &str) -> Result<String> {
-    let value = serde_json::to_string(url)?;
+    set_setting_text(text, id, BASE_URL_KEYS, &json!(url))
+}
+
+/// `text` (a JSON or JSONC config, possibly empty) with
+/// `providers.<id>.settings.<key>` set to `value`, where the key is the
+/// spelling of `keys` already there, else the first; everything else kept,
+/// comments included.
+pub fn set_setting_text(text: &str, id: &str, keys: &[&str], value: &Value) -> Result<String> {
+    let first = *keys.first().ok_or_else(|| anyhow!("no setting named"))?;
+    let value_text = serde_json::to_string(value)?;
+    let first_json = serde_json::to_string(first)?;
     if text.trim().is_empty() {
         let id_json = serde_json::to_string(id)?;
         return Ok(format!(
-            "{{\n  \"providers\": {{{id_json}: {{\"settings\": {{\"baseURL\": {value}}}}}}}\n}}\n"
+            "{{\n  \"providers\": {{{id_json}: {{\"settings\": {{{first_json}: {value_text}}}}}}}\n}}\n"
         ));
     }
     use crate::remote::settings::jsonc;
@@ -1002,7 +1064,6 @@ pub fn set_base_url_text(text: &str, id: &str, url: &str) -> Result<String> {
     if b.get(top) != Some(&b'{') {
         anyhow::bail!("the config is not a JSON object");
     }
-    let settings = ["baseURL", "baseUrl", "base_url"];
     let mut open = top;
     let path = ["providers", id, "settings"];
     let mut out = None;
@@ -1012,7 +1073,7 @@ pub fn set_base_url_text(text: &str, id: &str, url: &str) -> Result<String> {
             Some(_) => anyhow::bail!("{:?} is not an object", path[..=depth].join(".")),
             None => {
                 // The rest of the path, as one new member.
-                let mut inner = format!("{{\"baseURL\": {value}}}");
+                let mut inner = format!("{{{first_json}: {value_text}}}");
                 for k in path[depth + 1..].iter().rev() {
                     inner = format!("{{{}: {inner}}}", serde_json::to_string(k)?);
                 }
@@ -1025,7 +1086,7 @@ pub fn set_base_url_text(text: &str, id: &str, url: &str) -> Result<String> {
     let out = match out {
         Some(o) => o,
         None => {
-            let found = settings
+            let found = keys
                 .iter()
                 .map(|k| jsonc::member(text, open, k))
                 .collect::<Result<Vec<_>>>()?
@@ -1033,8 +1094,8 @@ pub fn set_base_url_text(text: &str, id: &str, url: &str) -> Result<String> {
                 .flatten()
                 .next();
             match found {
-                Some((vs, ve)) => format!("{}{value}{}", &text[..vs], &text[ve..]),
-                None => insert_member(text, open, &format!("\"baseURL\": {value}")),
+                Some((vs, ve)) => format!("{}{value_text}{}", &text[..vs], &text[ve..]),
+                None => insert_member(text, open, &format!("{first_json}: {value_text}")),
             }
         }
     };
@@ -1042,8 +1103,8 @@ pub fn set_base_url_text(text: &str, id: &str, url: &str) -> Result<String> {
     let back: Value = serde_json::from_str(&crate::config::strip_jsonc(&out))
         .map_err(|e| anyhow!("the edit would not parse: {e}"))?;
     let s = &back["providers"][id]["settings"];
-    let got = settings.iter().find_map(|k| s[*k].as_str());
-    if got != Some(url) {
+    let got = keys.iter().find_map(|k| s.get(*k));
+    if got != Some(value) {
         anyhow::bail!("the edit did not take");
     }
     Ok(out)

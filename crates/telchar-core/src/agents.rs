@@ -1639,6 +1639,11 @@ pub const SETTINGS_DROPPED: &[&str] = &[
     "quota",
     "cache",
     "plugin",
+    // An oMLX cluster's head, confirmed addresses and tunnel yes (D122):
+    // only the user's own runs find and use the head.
+    "head",
+    "vouched",
+    "tunnel",
 ];
 
 /// Settings that hold a URL.
@@ -1785,6 +1790,12 @@ pub const OWN_SETTINGS_KEPT: &[(&str, &[&str])] = &[
     ("register", &["register"]),
     ("quota", &["quota"]),
     ("cache", &["cache"]),
+    // An oMLX cluster's head, the addresses the user confirmed for its key
+    // and the yes to the ssh tunnel (D122): no credential, and the agent
+    // reaches the cluster as the user set it up.
+    ("head", &["head"]),
+    ("vouched", &["vouched"]),
+    ("tunnel", &["tunnel"]),
 ];
 
 /// The settings the agent's own provider entry drops, as the

@@ -1350,6 +1350,28 @@ pub fn strip_tools(v: &mut Value, source: &str, warnings: &mut Vec<String>) {
     }
 }
 
+/// Remove `providers.omlx-cluster.settings.{head,vouched,tunnel}` from a
+/// config document that is not the global config file, with a warning: they
+/// say where the cluster's key may go and whether Telchar starts ssh (D122).
+pub fn strip_cluster(v: &mut Value, source: &str, warnings: &mut Vec<String>) {
+    let id = crate::providers::omlx_cluster::ID;
+    let Some(s) = v
+        .get_mut("providers")
+        .and_then(|p| p.get_mut(id))
+        .and_then(|p| p.get_mut("settings"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for k in ["head", "vouched", "tunnel"] {
+        if s.remove(k).is_some() {
+            warnings.push(format!(
+                "{source}: providers.{id}.settings.{k} is read only from the global telchar.json, so it is ignored here"
+            ));
+        }
+    }
+}
+
 /// Remove `remote` from a config document that is not the global config
 /// file, with a warning: remote access is set only in your own global
 /// config (see [`crate::remote::settings`]), so a project can't turn it
@@ -1503,6 +1525,7 @@ pub fn load_from(cwd: &Path, sources: &Sources) -> Result<Loaded> {
             strip_auto_mode(&mut v, &path.display().to_string(), &mut warnings);
             strip_swap(&mut v, &path.display().to_string(), &mut swap_ignored);
             strip_tools(&mut v, &path.display().to_string(), &mut warnings);
+            strip_cluster(&mut v, &path.display().to_string(), &mut warnings);
             strip_claude_agent(
                 &mut v,
                 &path.display().to_string(),
@@ -1532,6 +1555,7 @@ pub fn load_from(cwd: &Path, sources: &Sources) -> Result<Loaded> {
         strip_auto_mode(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut warnings);
         strip_swap(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut swap_ignored);
         strip_tools(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut warnings);
+        strip_cluster(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut warnings);
         strip_claude_agent(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut claude_agent_ignored);
         take_shell_env(&mut v, "$TELCHAR_CONFIG_CONTENT", false, &mut shell_env);
         shell_env
@@ -1978,16 +2002,33 @@ pub const BUILTIN: &[(&str, &str, Protocol, &str, &[&str])] = &[
         // No variable: its key is entered in Telchar and saved.
         &[],
     ),
+    // An oMLX cluster's head (D122): its address is found from this Mac's
+    // cluster files, so it has none here.
+    (
+        crate::providers::omlx_cluster::ID,
+        crate::providers::omlx_cluster::NAME,
+        Protocol::OpenaiChat,
+        "",
+        &[],
+    ),
 ];
 
 pub(crate) fn builtin(id: &str) -> Option<ProviderConfig> {
     let (_, name, protocol, url, env) = BUILTIN.iter().find(|b| b.0 == id)?;
+    // An oMLX cluster is at the route found this run, always one the user
+    // vouched for (D122), and a local server for Telchar's purposes.
+    let cluster = id == crate::providers::omlx_cluster::ID;
+    let url = match cluster {
+        true => crate::providers::omlx_cluster::current_base(),
+        false => Some(url.to_string()),
+    };
     Some(ProviderConfig {
         name: Some(name.to_string()),
         protocol: Some(*protocol),
+        local: cluster.then_some(true),
         env: env.iter().map(|s| s.to_string()).collect(),
         settings: ProviderSettings {
-            base_url: Some(url.to_string()).filter(|u| !u.is_empty()),
+            base_url: url.filter(|u| !u.is_empty()),
             ..Default::default()
         },
         ..Default::default()
@@ -2223,6 +2264,9 @@ impl Config {
             .filter(|u| !u.is_empty())
             // Claude Agent runs through Claude Code, which has its own.
             .or_else(|| (protocol == Protocol::ClaudeAgent).then(String::new))
+            // An oMLX cluster's head is looked for when a turn starts (D122);
+            // until then nothing can be sent.
+            .or_else(|| (pid == crate::providers::omlx_cluster::ID).then(String::new))
             .or_else(|| {
                 azure_resource
                     .as_deref()

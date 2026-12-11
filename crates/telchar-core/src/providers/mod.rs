@@ -23,6 +23,8 @@ pub mod live;
 pub mod local;
 pub mod modal;
 pub mod oauth;
+pub mod omlx_cluster;
+pub mod omlx_tunnel;
 pub mod poe;
 pub mod sap;
 pub mod signin;
@@ -129,6 +131,15 @@ pub struct Settings {
     /// `<baseURL>/api/governance/virtual-keys/quota`).
     #[serde(alias = "quotaURL", alias = "quotaUrl")]
     pub quota_url: Option<String>,
+    /// oMLX cluster (D122): the head's node id, saved when the user picks
+    /// or confirms it. Read only from the global config file.
+    pub head: Option<String>,
+    /// oMLX cluster (D122): the head's addresses (`ip:port`) the user
+    /// confirmed its key may go to. Read only from the global config file.
+    pub vouched: Vec<String>,
+    /// oMLX cluster (D122): the user said yes to the ssh tunnel Telchar
+    /// starts to the head. Read only from the global config file.
+    pub tunnel: Option<bool>,
 }
 
 /// What a provider plugin is given.

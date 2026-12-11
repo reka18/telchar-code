@@ -4523,6 +4523,13 @@ async fn auth_cmd(cwd: &std::path::Path, what: AuthCmd) -> Result<()> {
                     .collect::<Vec<_>>(),
             );
             ids.dedup();
+            // An oMLX cluster's key, where there's a cluster or one is saved.
+            {
+                use telchar_core::providers::omlx_cluster as cluster;
+                let listed = cluster::listed(c, &cluster::detect(c))
+                    || saved.iter().any(|s| s == cluster::ID);
+                ids.retain(|i| listed || i != cluster::ID);
+            }
             for id in ids {
                 let p = c.provider(&id).unwrap_or_default();
                 let source = if p.settings.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
@@ -4576,7 +4583,14 @@ async fn auth_cmd(cwd: &std::path::Path, what: AuthCmd) -> Result<()> {
 /// The providers `telchar models` lists: the built-in ones, the configured
 /// ones, and the others once they're usable.
 pub(crate) fn provider_ids(c: &telchar_core::config::Config) -> Vec<String> {
-    let mut ids: Vec<String> = config::BUILTIN.iter().map(|b| b.0.to_string()).collect();
+    use telchar_core::providers::omlx_cluster as cluster;
+    // An oMLX cluster only on its worker (D122).
+    let cluster_listed = cluster::listed(c, &cluster::detect(c));
+    let mut ids: Vec<String> = config::BUILTIN
+        .iter()
+        .map(|b| b.0.to_string())
+        .filter(|id| cluster_listed || id != cluster::ID)
+        .collect();
     ids.extend(
         c.providers
             .keys()
@@ -5817,6 +5831,20 @@ fn variant_lines(m: &config::ModelRef) -> Result<Vec<String>> {
 /// `telchar models PROVIDER`: the models the provider's API reports.
 async fn list_provider_models(loaded: &config::Loaded, pid: &str) -> Result<()> {
     let pid = pid.to_string();
+    // An oMLX cluster (D122): what this Mac's files say, on stderr, and the
+    // head found first; the key goes only to an address already confirmed.
+    if pid == telchar_core::providers::omlx_cluster::ID {
+        use telchar_core::providers::omlx_cluster as cluster;
+        let places = cluster::Places::real();
+        for line in cluster::describe(&loaded.config, &places.cluster) {
+            eprintln!("{}: {line}", cluster::NAME);
+        }
+        match cluster::prepare(&loaded.config, &places).await {
+            Ok(Some(r)) => eprintln!("{}: the head answers at {}", cluster::NAME, r.at),
+            Ok(None) => {}
+            Err(n) => return Err(anyhow!(n.message())),
+        }
+    }
     let m = loaded.config.resolve_model(&format!("{pid}/_"))?;
     let client = reqwest::Client::new();
     // Claude Code reports its own models (no prompt is sent).

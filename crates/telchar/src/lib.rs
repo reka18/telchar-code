@@ -88,6 +88,8 @@ pub fn main(plugins: Vec<Arc<dyn plugin::Plugin>>) -> ! {
     let mut all = plugin::builtin();
     all.extend(plugins);
     plugin::install(all);
+    // An oMLX cluster tunnel whose Telchar crashed is stopped (D122).
+    telchar_core::providers::omlx_tunnel::clean_orphans(&telchar_core::paths::state_dir());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -98,6 +100,8 @@ pub fn main(plugins: Vec<Arc<dyn plugin::Plugin>>) -> ! {
     };
     // Claude Code's processes stop here, each logged with why (#257).
     runtime.block_on(telchar_ai::claude_agent::close_on_quit());
+    // So do the oMLX cluster tunnels this Telchar started (D122).
+    telchar_core::providers::omlx_tunnel::stop_owned();
     drop(runtime);
     std::process::exit(code)
 }

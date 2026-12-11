@@ -6775,6 +6775,12 @@ impl Session {
         // Pick up tool and prompt lists a server announced as changed.
         self.mcp.refresh().await;
         self.auto_route = self.route_auto().await;
+        // An oMLX cluster's head is reached at the route found this run,
+        // looked for now when there is none yet (D122).
+        self.cluster_route().await?;
+        // At most once per step: the route to an oMLX cluster's head found
+        // again after a request couldn't reach it.
+        let mut rerouted = false;
         // At most once per step: the request without the refused search.
         let mut search_retried = false;
         'build: loop {
@@ -6845,6 +6851,23 @@ impl Session {
                     {
                         self.hold_for_claude_agents(sink).await;
                     }
+                    // A request that couldn't reach an oMLX cluster's head:
+                    // the route is found again, once, and the request sent
+                    // there; never to this Mac's own server (D122).
+                    Err(telchar_ai::Failure {
+                        error: telchar_ai::Error::Transport(_),
+                        ..
+                    }) if self.model.provider_id == crate::providers::omlx_cluster::ID
+                        && !rerouted
+                        && crate::providers::omlx_cluster::configured_base(&self.loaded.config)
+                            .is_none() =>
+                    {
+                        rerouted = true;
+                        let base = crate::providers::omlx_cluster::reroute(&self.loaded.config)
+                            .await
+                            .map_err(|e| anyhow!(e))?;
+                        self.model.provider.base_url = base;
+                    }
                     Err(telchar_ai::Failure { error: e, partial }) => {
                         // A ChatGPT sign-in's failures that retrying cannot fix.
                         let chatgpt = self.model.provider_id == crate::providers::chatgpt::ID
@@ -6860,6 +6883,30 @@ impl Session {
                         let guidance = chatgpt
                             .then(|| crate::providers::chatgpt::guidance(&text))
                             .flatten();
+                        // A 507 from a head the deployment file didn't name:
+                        // it may not be the head (D122).
+                        let guidance = match &e {
+                            telchar_ai::Error::Status { status: 507, .. }
+                                if self.model.provider_id == crate::providers::omlx_cluster::ID =>
+                            {
+                                crate::providers::omlx_cluster::on_insufficient_storage(
+                                    &mut self.loaded.config,
+                                )
+                                .map(|g| {
+                                    format!(
+                                        "{g}\n{}",
+                                        retry::explain(
+                                            &e,
+                                            &retry::Target::of(
+                                                &self.model,
+                                                Some(&self.loaded.config)
+                                            )
+                                        )
+                                    )
+                                })
+                            }
+                            _ => guidance.map(|g| g.to_string()),
+                        };
                         let e = match guidance {
                             Some(g) => anyhow!("{g}\n{text}"),
                             None => anyhow!(
@@ -6888,6 +6935,30 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// On an oMLX cluster (D122): the route to its head this run found, or
+    /// one found now without asking (a confirmed address, or Telchar's own
+    /// tunnel after an earlier yes); else why there is none. A `baseURL`
+    /// set by hand is used as it is.
+    async fn cluster_route(&mut self) -> Result<()> {
+        use crate::providers::omlx_cluster as cluster;
+        if self.model.provider_id != cluster::ID
+            || cluster::configured_base(&self.loaded.config).is_some()
+        {
+            return Ok(());
+        }
+        let base = match cluster::current_base() {
+            Some(b) => b,
+            None => cluster::prepare(&self.loaded.config, &cluster::Places::real())
+                .await
+                .map_err(|n| anyhow!(n.message()))?
+                .map(|r| r.base())
+                .or_else(cluster::current_base)
+                .ok_or_else(|| anyhow!("{} has no address", cluster::NAME))?,
+        };
+        self.model.provider.base_url = base;
+        Ok(())
     }
 
     async fn attempt(
