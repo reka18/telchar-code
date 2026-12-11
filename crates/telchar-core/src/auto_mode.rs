@@ -1278,6 +1278,23 @@ impl Classify for ModelClassifier {
     }
 }
 
+/// The classifier of a judge that has none ([`Judge::asking`]): never
+/// asked, as such a judge asks a person.
+struct NoClassifier;
+
+impl Classify for NoClassifier {
+    fn classify(&self, _: &Prompt) -> Result<(String, telchar_ai::Usage), String> {
+        Err("no classifier model".into())
+    }
+}
+
+/// Said once when auto mode is entered on Claude Code's own tools (D96)
+/// with no classifier model for Telchar's own tools beside them (`why`):
+/// those ask a person.
+pub fn asking_notice(why: &str) -> String {
+    format!("In auto mode, Telchar's own tools (MCP servers, the bus) ask you: {why}. Claude Code's own auto mode still decides on its tools.")
+}
+
 // --- The fallback ---
 
 /// Blocks in a row that pause auto mode.
@@ -1524,6 +1541,9 @@ struct Shared {
     /// How long a paused ask counts down, in milliseconds ([`COUNTDOWN`];
     /// shorter in tests).
     countdown_ms: AtomicU64,
+    /// No classifier model, and why ([`Judge::asking`]): what would go to
+    /// the classifier asks a person instead.
+    asking: Option<String>,
 }
 
 /// Auto mode for one session's gate: decides the calls the rules leave
@@ -1574,11 +1594,44 @@ impl Judge {
                 warned: Default::default(),
                 state,
                 countdown_ms: AtomicU64::new(COUNTDOWN.as_millis() as u64),
+                asking: None,
             }),
             at,
             call: Mutex::default(),
             subagent: None,
         }
+    }
+
+    /// A judge with no classifier model (`why`), for Claude Code's own
+    /// tools in Claude Code's auto mode (D113): Telchar's own tools beside
+    /// them keep the order (the refusals, the dropped broad allows, the
+    /// fast path), and what would go to the classifier asks a person, so
+    /// none runs on the built-in `* *` allow.
+    pub fn asking(
+        why: String,
+        lists: Lists,
+        state: Arc<State>,
+        at: Option<AcceptEdits>,
+        context: Arc<Mutex<Context>>,
+    ) -> Judge {
+        let mut j = Judge::sharing(
+            Arc::new(NoClassifier),
+            String::new(),
+            lists,
+            state,
+            at,
+            context,
+            false,
+        );
+        Arc::get_mut(&mut j.shared)
+            .expect("a new judge's own")
+            .asking = Some(why);
+        j
+    }
+
+    /// Why this judge has no classifier and asks instead, if it has none.
+    pub fn asks_instead(&self) -> Option<&str> {
+        self.shared.asking.as_deref()
     }
 
     /// The judge for a subagent (`agent`) working at `at`: the same
@@ -1614,6 +1667,11 @@ impl Judge {
     pub fn entering(&self) {
         if self.shared.local && !self.shared.warned.swap(true, Ordering::SeqCst) {
             self.shared.state.push_notice(LOCAL_WARNING.into());
+        }
+        if let Some(why) = &self.shared.asking {
+            if !self.shared.warned.swap(true, Ordering::SeqCst) {
+                self.shared.state.push_notice(asking_notice(why));
+            }
         }
     }
 
@@ -1735,6 +1793,9 @@ impl Judge {
     /// delivered with a warning ([`Reviewed::deliver`]), never dropped.
     /// A review isn't a block: it doesn't count toward the fallback.
     pub fn review(&self, r: Review<'_>) -> Reviewed {
+        if self.shared.asking.is_some() {
+            return self.unreviewed(r.agent, Unseen::NoAnswer);
+        }
         if r.report.trim().len() > REPORT_MAX {
             return self.unreviewed(r.agent, Unseen::TooLong);
         }
@@ -1811,6 +1872,10 @@ impl Judge {
             return Decision::Ask {
                 countdown: state.counts_down(),
             };
+        }
+        // No classifier model (Claude Code's route, D113): a person decides.
+        if self.shared.asking.is_some() {
+            return Decision::Ask { countdown: false };
         }
         let call = self.call.lock().unwrap().clone();
         let pending = Pending {

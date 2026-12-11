@@ -7,9 +7,11 @@
 //!   your own primary agents).
 //! - **Plan** is the `plan` agent.
 //! - **Auto** has a model judge what the rules would ask about. On Claude
-//!   Code's own tools (D96) it is Claude Code's own auto mode; on Telchar's
-//!   tools it is Telchar's own classifier ([`crate::auto_mode`]), available
-//!   where a classifier model resolves ([`auto_unavailable`]).
+//!   Code's own tools (D96) it is Claude Code's own auto mode, and
+//!   Telchar's own tools beside them (MCP, the bus) are judged by
+//!   Telchar's (#270); on Telchar's tools it is Telchar's own classifier
+//!   ([`crate::auto_mode`]), available where a classifier model resolves
+//!   ([`auto_unavailable`]).
 //! - **Accept edits** runs edits inside the project that would ask
 //!   without asking; reached by `--permission-mode acceptEdits`, the
 //!   `permissionMode` config and D112's two answers that ask for it.
