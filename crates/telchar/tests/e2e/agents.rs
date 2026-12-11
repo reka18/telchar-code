@@ -903,6 +903,20 @@ async fn an_auto_mode_agent_gets_the_users_classifier_and_it_blocks() {
     // The classifier read the user's own rule.
     let asked = m.by("classifier")[0].to_string();
     assert!(asked.contains("Mine: no touching"), "{asked}");
+    // ...and went out with no key: the agent has no sign-in for judge,
+    // and the user's key wasn't copied.
+    for (k, v) in &m.headers_by("classifier")[0] {
+        assert!(
+            !matches!(k.as_str(), "authorization" | "x-api-key" | "api-key"),
+            "{k}: {v}"
+        );
+        assert!(!v.contains("judge-secret-key"), "{k}: {v}");
+    }
+    // The agent's own requests carry its own key, so the check above
+    // would see one.
+    assert!(m.headers_by("touch")[0]
+        .iter()
+        .any(|(k, v)| k == "authorization" && v.contains("test-key")));
     assert!(
         out.stderr
             .contains("shell blocked by auto mode · Mine: no touching"),

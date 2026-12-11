@@ -125,9 +125,9 @@ pub trait Backend {
     /// The user's per-repo config files that match repository `repo`, by
     /// file name.
     fn repo_config(&self, repo: &Path) -> Result<Vec<String>, String>;
-    /// The user's own `autoMode` block (D113), as written in their global
-    /// `telchar.json`: an agent whose asks are `auto-mode` gets a copy.
-    fn auto_mode(&self) -> Option<serde_json::Value>;
+    /// What would classify for the agent with answers `a` in auto mode
+    /// (D113), from the copy of the user's `autoMode` its config gets.
+    fn classifier(&self, a: &Answers) -> ClassifierView;
 }
 
 /// What the keys on the repositories screen go to.
@@ -365,6 +365,20 @@ pub const AUTO_MODE_NO_CLASSIFIER: &str = "This agent has no classifier model: s
 /// set: the copy turns it off for the agent too.
 pub const AUTO_MODE_OFF: &str = "Your global autoMode.disable is set, and it's copied: auto mode isn't available and what would ask goes to the sender.";
 
+/// Said beside auto mode's choice on Claude Code's own tools.
+pub const AUTO_MODE_CLAUDE: &str = "On Claude Code's own tools, Claude Code's own auto mode decides, with your Claude settings: your autoMode.model and rules aren't used there.";
+
+/// What would classify for an agent in auto mode, as the review says it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassifierView {
+    pub classifier: agents::Classifier,
+    /// The `{file:…}` in the user's `autoMode` rules that couldn't be
+    /// read (copied empty).
+    pub missing: Vec<String>,
+    /// Whether the user has an `autoMode` block to copy.
+    pub copied: bool,
+}
+
 /// What saving and the test request came to, for the last screen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
@@ -423,8 +437,9 @@ pub struct Wizard {
     /// The review's per-repo config files: repository, file name, and
     /// whether it's copied.
     pub repo_files: Vec<(String, String, bool)>,
-    /// The user's own `autoMode` block, copied for auto mode (D113).
-    pub user_auto_mode: Option<serde_json::Value>,
+    /// What would classify in auto mode (D113), worked out on entering
+    /// the permissions and review screens.
+    pub classifier: Option<ClassifierView>,
 }
 
 /// What the agent's saved `PATH` needs for its service to find Claude
@@ -481,70 +496,99 @@ fn opt(s: &str) -> Option<String> {
 }
 
 impl Wizard {
-    /// Whether auto mode can have a classifier (D113): the user's
-    /// `autoMode.model`, copied into the agent's config, or else the
-    /// agent's own model, which needs a tested hosted provider; and the
-    /// user's `autoMode.disable` isn't set. An agent with no provider
-    /// chosen yet isn't warned about.
+    /// Whether auto mode is available for these answers (D113), as the
+    /// agent's Telchar will decide it from its copy of the user's
+    /// `autoMode`: [`Wizard::refresh_classifier`] works it out. Not known
+    /// yet counts as available.
+    #[cfg(test)]
     pub fn auto_mode_possible(&self) -> bool {
-        !self.auto_mode_off()
-            && (self.copied_classifier().is_some()
-                || self
-                    .a
-                    .provider
-                    .as_deref()
-                    .is_none_or(|p| telchar_core::auto_mode::TESTED_PROVIDERS.contains(&p)))
+        !matches!(
+            self.classifier.as_ref().map(|v| &v.classifier),
+            Some(agents::Classifier::Unavailable(_) | agents::Classifier::Refused(_))
+        )
     }
 
-    /// Whether the user's `autoMode.disable`, copied, turns auto mode off.
-    fn auto_mode_off(&self) -> bool {
-        agents::auto_mode_off(self.user_auto_mode.as_ref())
-    }
-
-    /// The user's `autoMode.model`, which the agent's config gets.
-    pub fn copied_classifier(&self) -> Option<String> {
-        agents::auto_mode_model(self.user_auto_mode.as_ref())
+    /// Work out [`Wizard::classifier`] again for the current answers.
+    pub fn refresh_classifier(&mut self, b: &dyn Backend) {
+        self.classifier = Some(b.classifier(&self.a));
     }
 
     /// The hint beside auto mode's choice.
-    fn auto_mode_hint(&self) -> &'static str {
-        if self.auto_mode_off() {
-            AUTO_MODE_OFF
-        } else if !self.auto_mode_possible() {
-            AUTO_MODE_NO_CLASSIFIER
-        } else {
-            AUTO_MODE_HINT
+    fn auto_mode_hint(&self) -> String {
+        match self.classifier.as_ref().map(|v| &v.classifier) {
+            Some(agents::Classifier::ClaudeCode) => AUTO_MODE_CLAUDE.into(),
+            Some(agents::Classifier::Refused(why)) => format!("{why}."),
+            Some(agents::Classifier::Unavailable(why))
+                if why == telchar_core::auto_mode::DISABLED =>
+            {
+                AUTO_MODE_OFF.into()
+            }
+            Some(agents::Classifier::Unavailable(why))
+                if why == telchar_core::auto_mode::NO_CLASSIFIER =>
+            {
+                AUTO_MODE_NO_CLASSIFIER.into()
+            }
+            Some(agents::Classifier::Unavailable(why)) => {
+                format!("Auto mode isn't available: {why}. What would ask goes to the sender.")
+            }
+            _ => AUTO_MODE_HINT.into(),
         }
     }
 
-    /// The review's line on auto mode's classifier, when it has one.
-    fn classifier_line(&self, b: &dyn Backend) -> Option<String> {
-        if self.a.asks != Asks::AutoMode || !self.auto_mode_possible() {
-            return None;
-        }
-        let rules = if self.user_auto_mode.is_some() {
+    /// The review's lines on auto mode's classifier.
+    fn classifier_lines(&self, b: &dyn Backend) -> Vec<String> {
+        let Some(view) = self
+            .classifier
+            .as_ref()
+            .filter(|_| self.a.asks == Asks::AutoMode)
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let rules = if view.copied {
             "; your autoMode settings are copied into its config"
         } else {
             ""
         };
-        if let Some(m) = self.copied_classifier() {
-            let p = m.split_once('/').map(|(p, _)| p).unwrap_or(&m);
-            let own = self.a.provider.as_deref() == Some(p);
-            let key = if own || b.has_login(&self.a.name, p) {
-                String::new()
-            } else {
-                format!(". Its provider {p} is copied without its key and the agent has no sign-in for it: unless {p} needs no key, each check fails and the action is blocked")
-            };
-            return Some(format!(
-                "Classifier    {m}, your autoMode.model{rules}{key}"
+        match &view.classifier {
+            agents::Classifier::ClaudeCode => {
+                out.push(format!("Classifier    {AUTO_MODE_CLAUDE}"));
+            }
+            agents::Classifier::Copied {
+                spec,
+                provider,
+                own_provider,
+                entry_copied,
+                local,
+            } => {
+                let entry = if *entry_copied {
+                    format!("; its provider {provider}'s entry is copied without its key")
+                } else {
+                    String::new()
+                };
+                let key = if *own_provider || *local || b.has_login(&self.a.name, provider) {
+                    String::new()
+                } else {
+                    format!(". The agent has no sign-in for {provider}: unless {provider} needs no key, each check fails and the action is blocked")
+                };
+                out.push(format!(
+                    "Classifier    {spec}, your autoMode.model{rules}{entry}{key}"
+                ));
+            }
+            agents::Classifier::Own(spec) => {
+                out.push(format!("Classifier    its own model, {spec}{rules}"));
+            }
+            agents::Classifier::Unavailable(_)
+            | agents::Classifier::Refused(_)
+            | agents::Classifier::Unknown => {}
+        }
+        if !view.missing.is_empty() && view.classifier != agents::Classifier::ClaudeCode {
+            out.push(format!(
+                "Rules files   not found, copied empty: {}",
+                view.missing.join(", ")
             ));
         }
-        Some(format!(
-            "Classifier    its own model, {}{rules}",
-            self.a
-                .model_spec()
-                .unwrap_or_else(|| "Telchar's default".into())
-        ))
+        out
     }
 
     /// A wizard for a new agent (`name` pre-filled when given), or for
@@ -653,7 +697,7 @@ impl Wizard {
             to_review: false,
             prune: Vec::new(),
             repo_files: Vec::new(),
-            user_auto_mode: b.auto_mode(),
+            classifier: None,
             a,
         };
         if w.a.path.is_none() {
@@ -726,7 +770,11 @@ impl Wizard {
                 self.repo_mode = RepoMode::List;
                 self.input.clear();
             }
-            Screen::Review => self.repo_files = self.find_repo_files(b),
+            Screen::Review => {
+                self.repo_files = self.find_repo_files(b);
+                self.refresh_classifier(b);
+            }
+            Screen::Permissions => self.refresh_classifier(b),
             Screen::BaseUrl => {
                 self.input = self.a.base_url.clone().unwrap_or_else(|| b.bifrost_url())
             }
@@ -1415,13 +1463,14 @@ impl Wizard {
                 }
             }
             Screen::Permissions => {
+                let auto_mode = self.auto_mode_hint();
                 push(
                     RowId::Asks,
                     "Asks",
                     RowKind::Cycle(asks_label(self.a.asks).into()),
                     match self.a.asks {
                         Asks::Auto => AUTO_WARNING,
-                        Asks::AutoMode => self.auto_mode_hint(),
+                        Asks::AutoMode => &auto_mode,
                         Asks::Sender => "← → change",
                     },
                 );
@@ -2064,6 +2113,11 @@ impl Wizard {
     /// The plan the review screen saves, checked.
     pub fn plan(&self, b: &dyn Backend) -> Result<Plan, String> {
         let mut a = self.a.clone();
+        if a.asks == Asks::AutoMode {
+            if let agents::Classifier::Refused(why) = b.classifier(&a).classifier {
+                return Err(why);
+            }
+        }
         if a.provider.as_deref() == Some(telchar_core::providers::claude_agent::ID) {
             if let Some(why) = b.claude().and_then(|f| b.claude_problem(&f)) {
                 return Err(why);
@@ -2200,7 +2254,7 @@ impl Wizard {
                 Asks::AutoMode => format!("auto mode. {}", self.auto_mode_hint()),
             }
         ));
-        out.extend(self.classifier_line(b));
+        out.extend(self.classifier_lines(b));
         let deny: Vec<String> = self
             .deny
             .iter()

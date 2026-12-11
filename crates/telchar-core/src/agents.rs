@@ -994,9 +994,13 @@ pub struct UserSetup {
     /// ([`read_per_repo`]).
     pub per_repo: Vec<RepoConfig>,
     /// The user's own `autoMode` block (D113), as written (`"$defaults"`
-    /// kept, `{env:…}` and `{file:…}` left as they are): copied into an
+    /// kept, `{env:…}` left as it is), each `{file:…}` in its rules lists
+    /// read from the user's side ([`read_rule_files`]): copied into an
     /// agent whose asks are `auto-mode` ([`auto_mode_copy`]).
     pub auto_mode: Option<Value>,
+    /// The `{file:…}` in those lists that couldn't be read (filled in
+    /// empty, as Telchar does), to say so in the review.
+    pub auto_mode_missing: Vec<String>,
 }
 
 /// One of the user's per-repo config files (`projects/*.json[c]`, see
@@ -1268,10 +1272,29 @@ impl UserSetup {
                         .collect()
                 })
                 .unwrap_or_default(),
-            homes,
             per_repo: Vec::new(),
-            auto_mode: v.get("autoMode").filter(|a| a.is_object()).cloned(),
+            auto_mode: None,
+            auto_mode_missing: Vec::new(),
+            homes,
         }
+        .with_auto_mode(v.get("autoMode").filter(|a| a.is_object()).cloned(), base)
+    }
+
+    /// With `block` as the user's `autoMode`, its rules lists' `{file:…}`
+    /// read from the user's side: `~/` is the user's home, any other path
+    /// is relative to their config folder `base`.
+    pub fn with_auto_mode(mut self, block: Option<Value>, base: &Path) -> UserSetup {
+        let home = self
+            .homes
+            .first()
+            .cloned()
+            .or_else(dirs::home_dir)
+            .unwrap_or_default();
+        self.auto_mode = block.map(|mut b| {
+            self.auto_mode_missing = read_rule_files(&mut b, base, &home);
+            b
+        });
+        self
     }
 
     /// The classifier model the user's `autoMode` names
@@ -1292,12 +1315,69 @@ pub fn auto_mode_model(block: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Whether an `autoMode` block turns auto mode off (`disable: true`).
-pub fn auto_mode_off(block: Option<&Value>) -> bool {
-    block
-        .and_then(|a| a.get("disable"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+/// The `autoMode` lists of prose rules.
+pub const AUTO_MODE_LISTS: &[&str] = &["environment", "allow", "soft_deny", "hard_deny"];
+
+/// Fill in each `{file:PATH}` in `block`'s rules lists with the file's
+/// contents, trimmed, as Telchar's config loading would for the user
+/// (`~/` is `home`, other paths are relative to `base`); these are rules,
+/// not secrets, and the agent's `HOME` has no such files. A file that
+/// can't be read is filled in empty and returned, as written.
+pub fn read_rule_files(block: &mut Value, base: &Path, home: &Path) -> Vec<String> {
+    let re = regex::Regex::new(r"\{file:([^}]+)\}").unwrap();
+    let mut missing = Vec::new();
+    for list in AUTO_MODE_LISTS {
+        let Some(entries) = block.get_mut(*list).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for e in entries.iter_mut() {
+            let Some(text) = e.as_str() else { continue };
+            if !text.contains("{file:") {
+                continue;
+            }
+            let filled = re.replace_all(text, |c: &regex::Captures| {
+                let raw = &c[1];
+                let p = match raw.strip_prefix("~/") {
+                    Some(rest) => home.join(rest),
+                    None => base.join(raw),
+                };
+                match std::fs::read_to_string(&p) {
+                    Ok(t) => t.trim().to_string(),
+                    Err(_) => {
+                        missing.push(raw.to_string());
+                        String::new()
+                    }
+                }
+            });
+            *e = Value::String(filled.into_owned());
+        }
+    }
+    missing
+}
+
+/// Whether the agent with answers `a` runs on Claude Code's own tools
+/// (D96), where Claude Code's own auto mode decides and Telchar runs no
+/// classifier: its provider is Claude Code's, and its tools aren't set to
+/// Telchar's (here, or in the provider entry copied from the user).
+pub fn claude_code_decides(a: &Answers, user: &UserSetup) -> bool {
+    let Some(p) = a.provider.as_deref() else {
+        return false;
+    };
+    let def = user.providers.get(p);
+    let claude = p == telchar_ai::claude_agent::ID
+        || def.and_then(|d| d["protocol"].as_str()) == Some(telchar_ai::claude_agent::ID);
+    if !claude {
+        return false;
+    }
+    match a.claude_tools {
+        Some(ClaudeTools::Telchar) => false,
+        Some(ClaudeTools::Claude) => true,
+        None => {
+            def.and_then(|d| d["settings"]["tools"].as_str())
+                .map(str::trim)
+                != Some(telchar_ai::claude_agent::TELCHAR_TOOLS)
+        }
+    }
 }
 
 /// The `autoMode` settings copied into an agent's config (D113): the
@@ -1332,44 +1412,330 @@ pub fn auto_mode_copy(a: &Answers, user: &UserSetup) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-/// Whether a header or query parameter named `name` may carry a
-/// credential.
-fn secret_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    ["auth", "key", "token", "secret", "password", "cookie"]
-        .iter()
-        .any(|w| n.contains(w))
+/// The classifier's provider whose entry the agent's config gets (D113):
+/// the one the user's `autoMode.model` names, when it isn't the agent's
+/// own provider and the user has an entry for it, and the agent runs on
+/// Telchar's tools.
+pub fn classifier_provider(a: &Answers, user: &UserSetup) -> Option<String> {
+    if a.asks != Asks::AutoMode || claude_code_decides(a, user) {
+        return None;
+    }
+    let m = user.auto_mode_model()?;
+    let (p, _) = m.split_once('/')?;
+    (a.provider.as_deref() != Some(p) && user.providers.contains_key(p)).then(|| p.to_string())
 }
 
-/// The user's provider entry `def` without what may hold a key: its
-/// `settings.apiKey`, and headers and query parameters that may carry
-/// one (the one `settings.apiKeyHeader` names among them). For the
-/// classifier's provider (D113), whose key stays where it is: the agent
-/// gets one only from its own sign-in or its environment.
-pub fn without_secrets(def: &Value) -> Value {
-    let mut d = def.clone();
-    let Some(o) = d.as_object_mut() else {
-        return json!({});
+/// What classifies for an auto mode agent (D113), as its Telchar will
+/// work it out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Classifier {
+    /// Claude Code's own auto mode, on its own tools: `autoMode.model`
+    /// and the rules aren't used.
+    ClaudeCode,
+    /// The user's `autoMode.model`, copied.
+    Copied {
+        spec: String,
+        provider: String,
+        /// The provider is the agent's own (its sign-in serves).
+        own_provider: bool,
+        /// The provider's entry was copied (without its key).
+        entry_copied: bool,
+        /// A local model: no key needed.
+        local: bool,
+    },
+    /// The agent's own model.
+    Own(String),
+    /// Auto mode isn't available, and why (its Telchar's words).
+    Unavailable(String),
+    /// The user's `autoMode.model` can't be copied as written, and why:
+    /// saving is refused.
+    Refused(String),
+    /// Not known yet (no model chosen).
+    Unknown,
+}
+
+/// What classifies for the agent `a` would be in auto mode, given `cfg`,
+/// its config as [`config_json`] writes it (for `a` in auto mode), parsed
+/// without substitution: the same checks its Telchar makes
+/// ([`crate::permission_mode::auto_unavailable`],
+/// [`crate::auto_mode::classifier_spec`]). An `autoMode.model` that reads
+/// the environment or a file is refused: the agent's own won't fill it.
+pub fn classifier(a: &Answers, user: &UserSetup, cfg: &crate::config::Config) -> Classifier {
+    use crate::permission_mode::{auto_unavailable, Route};
+    let mut a = a.clone();
+    a.asks = Asks::AutoMode;
+    let copied = user.auto_mode_model();
+    if let Some(m) = copied.as_deref().filter(|m| substituted(m)) {
+        return Classifier::Refused(format!(
+            "autoMode.model is {m}, which the agent's environment won't fill in: write the provider/model itself in your global telchar.json"
+        ));
+    }
+    let claude = claude_code_decides(&a, user);
+    let spec: Result<(String, bool), String> = if claude {
+        Ok((String::new(), false))
+    } else if let Some(c) = &copied {
+        cfg.resolve_model(c)
+            .map(|m| (c.clone(), m.local))
+            .map_err(|e| format!("autoMode.model {c:?} doesn't resolve: {e:#}"))
+    } else if let Some(own) = a.model_spec() {
+        cfg.resolve_model(&own)
+            .map_err(|e| format!("{e:#}"))
+            .and_then(|m| crate::auto_mode::classifier_spec(cfg, &own, &m).map(|s| (s, m.local)))
+    } else {
+        return Classifier::Unknown;
     };
-    let mut key_header: Option<String> = None;
-    if let Some(s) = o.get_mut("settings").and_then(Value::as_object_mut) {
-        s.remove("apiKey");
-        s.remove("api_key");
-        key_header = s
-            .get("apiKeyHeader")
-            .or_else(|| s.get("api_key_header"))
-            .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase);
-        for q in ["queryParams", "query_params"] {
-            if let Some(p) = s.get_mut(q).and_then(Value::as_object_mut) {
-                p.retain(|k, _| !secret_name(k));
+    let route = if claude {
+        Route::ClaudeCode
+    } else {
+        Route::Telchar
+    };
+    if let Some(why) = auto_unavailable(
+        route,
+        a.read_only,
+        crate::auto_mode::disabled(cfg),
+        spec.as_ref().err().map(String::as_str),
+    ) {
+        return Classifier::Unavailable(why);
+    }
+    let Ok((spec, local)) = spec else {
+        return Classifier::Unknown;
+    };
+    if claude {
+        return Classifier::ClaudeCode;
+    }
+    match copied {
+        Some(c) => {
+            let provider = c.split_once('/').map(|(p, _)| p).unwrap_or(&c).to_string();
+            Classifier::Copied {
+                own_provider: a.provider.as_deref() == Some(provider.as_str()),
+                entry_copied: classifier_provider(&a, user).is_some(),
+                provider,
+                spec,
+                local,
             }
         }
+        None => Classifier::Own(spec),
     }
-    if let Some(h) = o.get_mut("headers").and_then(Value::as_object_mut) {
-        h.retain(|k, _| !secret_name(k) && key_header.as_deref() != Some(&k.to_ascii_lowercase()));
+}
+
+/// [`classifier`] for answers `a`, reading the config [`config_json`]
+/// writes for them in auto mode.
+pub fn classifier_of(a: &Answers, layout: &Layout, user: &UserSetup) -> Classifier {
+    classifier_with(a, layout, user, |c| c)
+}
+
+/// [`classifier_of`], with `prepare` given the config first (the
+/// wizard adds the models.dev catalog).
+pub fn classifier_with(
+    a: &Answers,
+    layout: &Layout,
+    user: &UserSetup,
+    prepare: impl FnOnce(crate::config::Config) -> crate::config::Config,
+) -> Classifier {
+    let mut am = a.clone();
+    am.asks = Asks::AutoMode;
+    match serde_json::from_value::<crate::config::Config>(config_json(&am, layout, user)) {
+        Ok(cfg) => classifier(&am, user, &prepare(cfg)),
+        Err(e) => Classifier::Unavailable(format!("the agent's config wouldn't load: {e}")),
     }
-    d
+}
+
+/// The provider settings the classifier's provider entry keeps (D113),
+/// by field ([`crate::config::ProviderSettings`] and
+/// [`crate::providers::Settings`]) with every spelling it is read under:
+/// where to reach the provider and how, never a credential. The URL
+/// fields lose their userinfo, query and fragment.
+pub const SETTINGS_KEPT: &[(&str, &[&str])] = &[
+    ("base_url", &["base_url", "baseURL", "baseUrl"]),
+    ("encoding", &["encoding"]),
+    ("resource_name", &["resource_name", "resourceName"]),
+    ("api_version", &["api_version", "apiVersion"]),
+    (
+        "use_deployment_based_urls",
+        &["use_deployment_based_urls", "useDeploymentBasedUrls"],
+    ),
+    ("transport", &["transport"]),
+    ("discovery", &["discovery"]),
+    ("region", &["region"]),
+    ("profile", &["profile"]),
+    ("endpoint", &["endpoint"]),
+    ("auth_mode", &["auth"]),
+    ("project", &["project"]),
+    ("location", &["location"]),
+    ("account_id", &["account_id", "accountId"]),
+    ("gateway_id", &["gateway_id", "gatewayId"]),
+    ("account", &["account"]),
+    ("deployment_id", &["deployment_id", "deploymentId"]),
+    ("resource_group", &["resource_group", "resourceGroup"]),
+    ("header_timeout", &["header_timeout", "headerTimeout"]),
+    ("chunk_timeout", &["chunk_timeout", "chunkTimeout"]),
+    ("tools", &["tools"]),
+    ("api", &["api"]),
+    (
+        "openai_base_url",
+        &["openai_base_url", "openaiBaseURL", "openaiBaseUrl"],
+    ),
+    (
+        "anthropic_base_url",
+        &["anthropic_base_url", "anthropicBaseURL", "anthropicBaseUrl"],
+    ),
+    (
+        "gemini_base_url",
+        &["gemini_base_url", "geminiBaseURL", "geminiBaseUrl"],
+    ),
+    ("models_url", &["models_url", "modelsURL", "modelsUrl"]),
+    ("quota_url", &["quota_url", "quotaURL", "quotaUrl"]),
+];
+
+/// The provider settings fields the classifier's copy leaves out: the
+/// credentials (`api_key`, `access_token`, `token`, `service_key`), what
+/// may carry one (`query_params`, `api_key_header`), and what only
+/// signing in or the user's own runs use. A settings field on neither
+/// list fails a test, so a new one is classified before it's copied.
+pub const SETTINGS_DROPPED: &[&str] = &[
+    "api_key",
+    "access_token",
+    "token",
+    "service_key",
+    "query_params",
+    "api_key_header",
+    "client_id",
+    "oauth_scope",
+    "register",
+    "quota",
+    "cache",
+    "plugin",
+];
+
+/// Settings that hold a URL.
+const URL_SETTINGS: &[&str] = &[
+    "base_url",
+    "endpoint",
+    "openai_base_url",
+    "anthropic_base_url",
+    "gemini_base_url",
+    "models_url",
+    "quota_url",
+];
+
+/// The parts of a provider entry the classifier's copy keeps, besides
+/// `settings`: its name, whether it is local, its protocol, the names of
+/// the variables its key may be in, and its models.
+const ENTRY_KEPT: &[&str] = &["name", "local", "protocol", "env", "models"];
+
+/// What a model's entry loses in the copy: what may carry a key or a
+/// header (its request body, its options, its variants).
+const MODEL_DROPPED: &[&str] = &["body", "options", "settings", "variants"];
+
+/// `u` without userinfo, query or fragment, or `None` if it isn't a URL.
+fn bare_url(u: &str) -> Option<String> {
+    let mut url = url::Url::parse(u.trim()).ok()?;
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
+/// Whether `s` reads the environment or a file when loaded.
+fn substituted(s: &str) -> bool {
+    s.contains("{env:") || s.contains("{file:")
+}
+
+/// `v` without any string that reads the environment or a file (an
+/// entry whose value is one, or that holds one, goes).
+fn without_substitutions(v: &mut Value) -> bool {
+    match v {
+        Value::String(s) => !substituted(s),
+        Value::Array(a) => {
+            a.retain_mut(without_substitutions);
+            true
+        }
+        Value::Object(o) => {
+            o.retain(|k, v| !substituted(k) && without_substitutions(v));
+            true
+        }
+        _ => true,
+    }
+}
+
+/// The user's provider entry `def` as the classifier's provider gets it
+/// (D113): an allowlist. Kept: `name`, `local`, `protocol`, `env` (the
+/// variables' names), `models` without their `body`, `options` and
+/// `variants`, and the settings in [`SETTINGS_KEPT`], URLs without
+/// userinfo or query. Everything else goes (`headers`, `queryParams`,
+/// `body`, `options`, `swap`, any credential), and so does every string
+/// that reads the environment or a file. The key stays where it is: the
+/// agent gets one only from its own sign-in.
+pub fn without_secrets(def: &Value) -> Value {
+    let mut out = Map::new();
+    let Some(o) = def.as_object() else {
+        return json!({});
+    };
+    for k in ENTRY_KEPT {
+        let Some(v) = o.get(*k) else { continue };
+        let v = match *k {
+            "env" => Value::Array(
+                v.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| {
+                        e.as_str().is_some_and(|n| {
+                            !n.is_empty()
+                                && !n.starts_with(|c: char| c.is_ascii_digit())
+                                && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        })
+                    })
+                    .cloned()
+                    .collect(),
+            ),
+            "models" => {
+                let Some(models) = v.as_object() else {
+                    continue;
+                };
+                Value::Object(
+                    models
+                        .iter()
+                        .map(|(id, m)| {
+                            let mut m = m.clone();
+                            if let Some(m) = m.as_object_mut() {
+                                m.retain(|k, _| !MODEL_DROPPED.contains(&k.as_str()));
+                            }
+                            (id.clone(), m)
+                        })
+                        .collect(),
+                )
+            }
+            _ => v.clone(),
+        };
+        out.insert(k.to_string(), v);
+    }
+    if let Some(settings) = o.get("settings").and_then(Value::as_object) {
+        let mut kept = Map::new();
+        for (k, v) in settings {
+            let Some((field, _)) = SETTINGS_KEPT
+                .iter()
+                .find(|(_, names)| names.contains(&k.as_str()))
+            else {
+                continue;
+            };
+            let v = if URL_SETTINGS.contains(field) {
+                match v.as_str().filter(|s| !substituted(s)).and_then(bare_url) {
+                    Some(u) => Value::String(u),
+                    None => continue,
+                }
+            } else {
+                v.clone()
+            };
+            kept.insert(k.clone(), v);
+        }
+        if !kept.is_empty() {
+            out.insert("settings".into(), Value::Object(kept));
+        }
+    }
+    let mut out = Value::Object(out);
+    without_substitutions(&mut out);
+    out
 }
 
 /// Where an MCP server's secret comes from, as its definition writes it.
@@ -1481,15 +1847,17 @@ pub fn config_json(a: &Answers, layout: &Layout, user: &UserSetup) -> Value {
     let mut providers = Map::new();
     // Auto mode's settings, the user's own (D113), and the classifier's
     // provider when it isn't the agent's, without its key.
-    if let Some(copy) = auto_mode_copy(a, user) {
-        let classifier = auto_mode_model(Some(&copy))
-            .and_then(|m| m.split_once('/').map(|(p, _)| p.to_string()));
-        if let Some(p) = classifier.filter(|p| a.provider.as_deref() != Some(p.as_str())) {
-            if let Some(def) = user.providers.get(&p) {
-                providers.insert(p, without_secrets(def));
-            }
+    // On Claude Code's own tools, Claude Code's own auto mode decides:
+    // only `disable` applies, and no classifier's provider is copied.
+    if let Some(mut copy) = auto_mode_copy(a, user) {
+        if claude_code_decides(a, user) {
+            copy.as_object_mut().unwrap().retain(|k, _| k == "disable");
+        } else if let Some(p) = classifier_provider(a, user) {
+            providers.insert(p.clone(), without_secrets(&user.providers[&p]));
         }
-        c.insert("autoMode".into(), copy);
+        if copy.as_object().is_some_and(|o| !o.is_empty()) {
+            c.insert("autoMode".into(), copy);
+        }
     }
     if let Some(p) = &a.provider {
         if let Some(def) = user.providers.get(p) {

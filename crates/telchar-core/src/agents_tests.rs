@@ -2123,9 +2123,9 @@ fn auto_mode_agents_get_the_users_auto_mode_and_the_classifiers_provider_without
     let j = &c["providers"]["judge"];
     assert_eq!(j["settings"]["baseURL"], "http://127.0.0.1:2/v1");
     assert_eq!(j["models"]["small"]["limit"]["context"], 1000);
-    assert!(j["settings"].get("apiKey").is_none(), "{j}");
-    assert_eq!(j["settings"]["queryParams"], json!({"region": "eu"}));
-    assert_eq!(j["headers"], json!({"X-Trace": "on"}));
+    assert_eq!(j["protocol"], "openai-chat");
+    assert_eq!(j["settings"], json!({"baseURL": "http://127.0.0.1:2/v1"}));
+    assert!(j.get("headers").is_none(), "{j}");
     let text = serde_json::to_string(&c).unwrap();
     for key in ["judge-literal-key", "q-key", "h-key", "j-key"] {
         assert!(!text.contains(key), "{key} copied: {text}");
@@ -2260,4 +2260,255 @@ fn the_agents_auto_mode_comes_only_from_its_own_config() {
         crate::auto_mode::classifier_spec(&loaded.config, "gateway/vendor-model", &model),
         Ok("judge/small".to_string())
     );
+}
+
+/// A provider entry with a credential, or something that may carry one,
+/// in every place an entry can have it.
+fn leaky_entry() -> Value {
+    let url = |path: &str| {
+        format!("https://user:url-pass@gw.example.invalid{path}?key=url-q&sig=url-sig#frag")
+    };
+    json!({
+        "name": "Judge",
+        "local": false,
+        "protocol": "openai-chat",
+        "env": ["JUDGE_KEY", "not a name", "{env:X}", 7],
+        "settings": {
+            "baseURL": url("/v1"),
+            "endpoint": url("/vpc"),
+            "openaiBaseURL": url("/openai/v1"),
+            "anthropicBaseURL": url("/anthropic/v1"),
+            "geminiBaseURL": url("/genai/v1beta"),
+            "modelsURL": url("/v1/models"),
+            "quotaURL": url("/quota"),
+            "apiKey": "lit-api-key",
+            "token": "lit-snowflake-token",
+            "accessToken": "lit-vertex-token",
+            "access_token": "lit-vertex-token2",
+            "serviceKey": "lit-sap-key",
+            "service_key": "lit-sap-key2",
+            "clientId": "lit-client",
+            "apiKeyHeader": "X-Judge",
+            "queryParams": {"sig": "lit-sig", "code": "lit-code", "region": "eu"},
+            "region": "eu-west-1",
+            "project": "{env:SECRET_PROJECT}",
+            "location": "{file:~/where}",
+            "apiVersion": "v1",
+            "chunkTimeout": 1000,
+            "unknownSetting": "lit-unknown"
+        },
+        "headers": {"X-Custom": "Bearer lit-bearer", "X-Judge": "lit-judge-header"},
+        "body": {"api_key": "lit-body"},
+        "options": {"apiKey": "lit-options"},
+        "swap": {"use": ["lit-swap"]},
+        "models": {
+            "small": {
+                "limit": {"context": 1000},
+                "name": "{env:MODEL_NAME}",
+                "body": {"token": "lit-model-body"},
+                "options": {"key": "lit-model-options"},
+                "settings": {"key": "lit-model-settings"},
+                "variants": {"x": {"headers": {"Authorization": "Bearer lit-variant"}}}
+            }
+        }
+    })
+}
+
+/// D113: the classifier's provider entry is copied through an allowlist:
+/// its name, `local`, protocol, its key variables' names, its models
+/// without body, options or variants, and the settings that say where
+/// and how to reach it, URLs without userinfo, query or fragment. Every
+/// credential, header, query parameter, body, option, `swap`, unknown
+/// setting and string that reads the environment or a file goes.
+#[test]
+fn the_classifiers_provider_is_copied_through_an_allowlist() {
+    let out = without_secrets(&leaky_entry());
+    let text = out.to_string();
+    assert!(!text.contains("lit-"), "{text}");
+    assert!(!text.contains("url-"), "{text}");
+    assert!(
+        !text.contains("{env:") && !text.contains("{file:"),
+        "{text}"
+    );
+    assert_eq!(out["name"], "Judge");
+    assert_eq!(out["local"], false);
+    assert_eq!(out["protocol"], "openai-chat");
+    assert_eq!(out["env"], json!(["JUDGE_KEY"]));
+    let s = &out["settings"];
+    for (k, path) in [
+        ("baseURL", "/v1"),
+        ("endpoint", "/vpc"),
+        ("openaiBaseURL", "/openai/v1"),
+        ("anthropicBaseURL", "/anthropic/v1"),
+        ("geminiBaseURL", "/genai/v1beta"),
+        ("modelsURL", "/v1/models"),
+        ("quotaURL", "/quota"),
+    ] {
+        assert_eq!(s[k], format!("https://gw.example.invalid{path}"), "{k}");
+    }
+    assert_eq!(s["region"], "eu-west-1");
+    assert_eq!(s["apiVersion"], "v1");
+    assert_eq!(s["chunkTimeout"], 1000);
+    for gone in [
+        "apiKey",
+        "token",
+        "accessToken",
+        "access_token",
+        "serviceKey",
+        "service_key",
+        "clientId",
+        "apiKeyHeader",
+        "queryParams",
+        "project",
+        "location",
+        "unknownSetting",
+    ] {
+        assert!(s.get(gone).is_none(), "{gone}: {s}");
+    }
+    for gone in ["headers", "body", "options", "swap"] {
+        assert!(out.get(gone).is_none(), "{gone}: {out}");
+    }
+    let m = &out["models"]["small"];
+    assert_eq!(m, &json!({"limit": {"context": 1000}}));
+    // A URL that isn't one, or reads the environment, goes.
+    let out =
+        without_secrets(&json!({"settings": {"baseURL": "not a url", "endpoint": "{env:EP}"}}));
+    assert!(out.get("settings").is_none(), "{out}");
+    // Settings or an entry that isn't an object: nothing of them.
+    assert_eq!(
+        without_secrets(&json!({"protocol": "openai-chat", "settings": "lit-key"})),
+        json!({"protocol": "openai-chat"})
+    );
+    assert_eq!(without_secrets(&json!("lit-key")), json!({}));
+}
+
+/// The fields of the struct `name` in `src`, each with the names it is
+/// read under (the field's, its serde `rename` and `alias`es).
+fn struct_fields(src: &str, name: &str) -> Vec<(String, Vec<String>)> {
+    let start = src
+        .find(&format!("pub struct {name} {{"))
+        .unwrap_or_else(|| panic!("no struct {name}"));
+    let body = &src[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    let names = regex::Regex::new(r#"(?:alias|rename)\s*=\s*"([^"]+)""#).unwrap();
+    let field = regex::Regex::new(r"^\s*pub (\w+):").unwrap();
+    let mut out = Vec::new();
+    let mut pending: Vec<String> = Vec::new();
+    for line in body.lines().skip(1) {
+        if line.trim_start().starts_with("#[serde") {
+            pending.extend(names.captures_iter(line).map(|c| c[1].to_string()));
+        } else if let Some(c) = field.captures(line) {
+            let mut all = vec![c[1].to_string()];
+            all.append(&mut pending);
+            out.push((c[1].to_string(), all));
+        }
+    }
+    out
+}
+
+/// D113: every provider settings field is classified for the
+/// classifier's copy: kept (under every name it is read under) or
+/// dropped. A new field, a credential say, fails here until it is.
+#[test]
+fn every_provider_setting_is_classified_for_the_classifiers_copy() {
+    let mut fields = struct_fields(include_str!("config.rs"), "ProviderSettings");
+    fields.extend(struct_fields(include_str!("providers/mod.rs"), "Settings"));
+    assert!(fields.len() > 30, "{fields:?}");
+    for (field, names) in &fields {
+        let kept = SETTINGS_KEPT.iter().find(|(f, _)| f == field);
+        let dropped = SETTINGS_DROPPED.contains(&field.as_str());
+        match (kept, dropped) {
+            (Some((_, spelled)), false) => {
+                // `auth_mode` is read only as `auth`.
+                for n in names.iter().filter(|n| *n != "auth_mode") {
+                    assert!(spelled.contains(&n.as_str()), "{field}: {n} missing");
+                }
+            }
+            (None, true) => {}
+            _ => panic!("settings field {field} is neither kept nor dropped (or both)"),
+        }
+    }
+    for (f, _) in SETTINGS_KEPT {
+        assert!(fields.iter().any(|(x, _)| x == f), "{f} isn't a field");
+    }
+    for f in SETTINGS_DROPPED {
+        assert!(fields.iter().any(|(x, _)| x == f), "{f} isn't a field");
+    }
+}
+
+/// D113: on Claude Code's own tools Claude Code's own auto mode decides:
+/// the agent gets only the user's `disable`, and no classifier provider.
+/// On Telchar's tools it gets the whole copy.
+#[test]
+fn on_claude_codes_own_tools_only_disable_is_copied() {
+    let w = world();
+    let text = USER_AUTO_MODE.replace("\"disable\": false", "\"disable\": true");
+    let u = auto_user(&w, &text);
+    let mut a = Answers::new("cc");
+    a.provider = Some(telchar_ai::claude_agent::ID.into());
+    a.model = Some("some-model".into());
+    a.asks = Asks::AutoMode;
+    let l = Layout::new(&w.root, "cc").unwrap();
+    for tools in [None, Some(ClaudeTools::Claude)] {
+        a.claude_tools = tools;
+        assert!(claude_code_decides(&a, &u));
+        let c = config_json(&a, &l, &u);
+        assert_eq!(c["autoMode"], json!({"disable": true}), "{tools:?}");
+        assert!(c["providers"].get("judge").is_none(), "{tools:?}");
+        assert_eq!(
+            classifier_of(&a, &l, &u),
+            Classifier::Unavailable(crate::auto_mode::DISABLED.into())
+        );
+    }
+    let u2 = auto_user(&w, USER_AUTO_MODE);
+    a.claude_tools = None;
+    assert_eq!(classifier_of(&a, &l, &u2), Classifier::ClaudeCode);
+    assert_eq!(
+        config_json(&a, &l, &u2)["autoMode"],
+        json!({"disable": false})
+    );
+    a.claude_tools = Some(ClaudeTools::Telchar);
+    assert!(!claude_code_decides(&a, &u));
+    let c = config_json(&a, &l, &u);
+    assert_eq!(c["autoMode"]["model"], "judge/small");
+    assert!(c["providers"].get("judge").is_some());
+    // Claude Code's tools turned to Telchar's in the user's own entry.
+    a.claude_tools = None;
+    let mine = USER_AUTO_MODE.replace(
+        "\"providers\": {",
+        "\"providers\": {\"claude-agent\": {\"settings\": {\"tools\": \"telchar\"}},",
+    );
+    assert!(!claude_code_decides(&a, &auto_user(&w, &mine)));
+}
+
+/// D113: a `{file:…}` in the user's rules lists is read from their side
+/// when the copy is made (relative to their config folder, `~/` their
+/// home), not left for the agent's `HOME`; a missing one is copied empty
+/// and named.
+#[test]
+fn rules_files_are_read_from_the_users_side() {
+    let w = world();
+    let base = w.home.join(".config/telchar");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("deny.txt"), "Mine: from the config folder\n").unwrap();
+    std::fs::write(w.home.join("allow.txt"), "Mine: from home").unwrap();
+    let u = auto_user(
+        &w,
+        r#"{"autoMode": {"model": "judge/small",
+            "soft_deny": ["$defaults", "{file:./deny.txt}", "Plain"],
+            "allow": ["{file:~/allow.txt}", "Before {file:~/gone.txt} after"],
+            "environment": ["{env:LEFT}"]}}"#,
+    );
+    let m = u.auto_mode.as_ref().unwrap();
+    assert_eq!(
+        m["soft_deny"],
+        json!(["$defaults", "Mine: from the config folder", "Plain"])
+    );
+    assert_eq!(m["allow"], json!(["Mine: from home", "Before  after"]));
+    assert_eq!(m["environment"], json!(["{env:LEFT}"]));
+    assert_eq!(u.auto_mode_missing, vec!["~/gone.txt".to_string()]);
+    let mut a = full(&w);
+    a.asks = Asks::AutoMode;
+    let c = config_json(&a, &Layout::new(&w.root, &a.name).unwrap(), &u);
+    assert!(!c["autoMode"].to_string().contains("{file:"), "{c}");
 }
