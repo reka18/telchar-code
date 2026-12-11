@@ -166,9 +166,9 @@ paired, nothing starts it. When it isn't running though a phone is paired,
 |---|---|
 | `telchar remote start` | Starts the gateway (and turns `remote.enabled` on). |
 | `telchar remote stop` | Stops it. |
-| `telchar remote status [--json]` | Whether it's running, its relay, its direct addresses and connections, and how many devices are paired. |
+| `telchar remote status [--json]` | Whether it's running, its relay, its direct addresses and connections, how many devices are paired, and each one's last connection from the [connection log](#the-gateway) (`last: 14:02, relay, idle_timeout`). |
 | `telchar remote id` | This machine's node id (it makes the machine key the first time). |
-| `telchar remote log [-n N] [-f]` | The gateway's [connection log](#the-gateway): the latest lines, or follow it. |
+| `telchar remote log [-n N] [-f] [--device NAME\|ID] [--since DURATION]` | The gateway's [connection log](#the-gateway): the latest lines, or follow it; only one device's (by name or short id), or only since a while ago (`2h`, `3d`). |
 | `telchar remote new-port` | Move the gateway to a fresh random port (restarting it if it runs). `/mobile new-port` does the same. |
 
 `/mobile status`, `/mobile id` and `/mobile stop` do the same in a session.
@@ -203,20 +203,51 @@ changes:
   handshakes) is ignored, with nothing sent back, for a minute, then
   twice as long each time, up to an hour.
 
-**The connection log** ([D94](../DECISIONLOG.md#d94)), for when a phone
-can't connect: `telchar remote log` prints the latest lines (`-n 200` for
-more, `-f` to follow). Each connection gets a line when it arrives (when,
-the device's short id, the protocol, and its path: `direct:<address>` or
-`relay:<url>`), whether the device is paired, and how it ended (closed by
-the device or the gateway, with its code, an idle timeout, or an error)
-when it's a paired device or a pairing while a code is live; refusals
-(unpaired keys, pairings with no code, failed handshakes, attempts over a
-limit or while backed off) are summed up per address once a minute
-(`refusals from=192.0.2.7 refused=12 …`), so a flood writes a line a
-minute, not one per attempt. The gateway's start (the ports it bound),
-home relay and stop get a line each. Nothing a phone sends is logged. The file is `remote/gateway.log`
-in the state folder (`~/.local/state/telchar`), only readable by you,
-kept under 1 MiB (the older part moves to `gateway.log.1`).
+**The connection log** ([D94](../DECISIONLOG.md#d94),
+[D121](decisions/d121.md)), for when a phone can't connect: `telchar
+remote log` prints the latest lines (`-n 200` for more, `-f` to follow,
+`--device NAME|ID` for one device's, `--since 2h` for the last two hours).
+It prints a paired device's name after its short id (`id=1a2b3c4d5e
+(phone-a)`), read from your devices as it prints; the file itself keeps
+only short ids. `telchar remote status` (and `/mobile status`) shows each
+paired device's last connection from it: `last: 14:02, relay,
+idle_timeout`.
+
+Each line starts with its UTC time and what happened, then `key=value`
+fields (a value with spaces is quoted):
+
+| Line | Fields |
+|---|---|
+| `started` | `version`, `bound`: the addresses it bound. |
+| `port_changed` | `detail`: the old and new ports, and why. |
+| `relay` | `home`: its home relay, or `none`. |
+| `connect` | `id` (the device's short id), `alpn` (`remote` or `pair`), `path`: `direct:<address>` or `relay:<url>`. For paired devices, and pairings while a code is live. |
+| `path` | `id`, `from`, `to`: the path carrying the connection's data changed (from the relay to a direct address, say). `lagged=N` with `to` the path now, when changes were missed. At most 10 a minute per connection; past that, one `changes=N window=60s` line for the rest. |
+| `disconnect` | `id`, `alpn`, `end` (below), `code` (the device's close code, when it closed it), `after` (how long it lasted: `5m12s`), `path` (the one it ended on). |
+| `refused` | `id`, `why` (`revoked`, `too_many`, or `pairings_unreadable`), `path`: a device this machine knows was turned away. At most one a minute per device; the rest go in the summary. |
+| `refusals` | `from` (an address, or `relay:<url>` for ones through a relay), then counts: `unknown_key`, `revoked_key`, `no_code` (a pairing with no code live), `too_many` (too many connections open), `tls_failed`, `protocol_mismatch` (an app speaking a protocol this gateway doesn't serve), `handshake_timeout` (30 seconds), `limited` (over a limit), `ignored` (while backed off), and `window=60s`. Once a minute per address, so a flood writes a line a minute, not one per attempt. |
+| `refusals_more` | `addresses=N`: past 50 `refusals` lines in a minute, how many more addresses there were. |
+| `stopped` | `why`. |
+
+How a connection ended (`end=`): `closed_by_device` (with its `code`),
+`idle_timeout` (the phone went quiet, or the path died), `reset`, `error:
+<kind>`, or, when the gateway closed it, why: `stopping` (it's stopping,
+or a newer Telchar is taking over), `pairing_done`, `revoked` (revoked
+while connected), `no_code` (the pairing code went before the pairing
+began), `pairings_unreadable`, or `closed_by_gateway`.
+
+Refusals through a relay are only logged: they never count towards an
+address's limit or backoff, since every phone away from your network
+shares that relay.
+
+Never in the log: a whole node id (only its first 10 characters), a key,
+token, pairing code or cookie, anything a phone sent (not even the text
+of its close reason), a request's path or content, session ids, prompts or
+file names. The file is `remote/gateway.log` in the state folder
+(`~/.local/state/telchar`), only readable by you, kept under 1 MiB (the
+older part moves to `gateway.log.1`, so at most 2 MiB). Lines older than
+30 days are deleted from both parts on each rotation, when the gateway
+starts, and once a day while it runs.
 
 ## Settings
 

@@ -1669,7 +1669,7 @@ async fn refusals_are_summed_up_not_logged_one_by_one() {
     assert!(lines.iter().any(|l| l.contains(" relay home=")), "{log}");
     assert!(
         lines.iter().any(|l| l.contains(
-            " refusals from=127.0.0.1 refused=6 failed=0 limited=0 ignored=0 window=60s"
+            " refusals from=127.0.0.1 unknown_key=3 revoked_key=0 no_code=3 too_many=0 tls_failed=0 protocol_mismatch=0 handshake_timeout=0 limited=0 ignored=0 window=60s"
         )),
         "{log}"
     );
@@ -1712,8 +1712,20 @@ async fn a_paired_device_gets_its_own_lines_with_the_path_and_the_end() {
         assert!(std::time::Instant::now() < deadline, "{}", lines());
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // Why, after how long, on which path; the device's code, never its
+    // reason's text (D121).
     assert!(
-        lines().contains("end=\"closed by the device (code 7: bye)\""),
+        lines().contains(&format!(
+            " disconnect id={short} alpn=remote end=closed_by_device code=7 after="
+        )),
+        "{}",
+        lines()
+    );
+    assert!(lines().contains(" path=direct:127.0.0.1:"), "{}", lines());
+    assert!(!lines().contains("bye"), "{}", lines());
+    // The pairing connection ended when the pairing was done.
+    assert!(
+        lines().contains(&format!(" disconnect id={short} alpn=pair end=")),
         "{}",
         lines()
     );
@@ -1751,4 +1763,248 @@ async fn an_address_that_keeps_failing_is_ignored_for_a_while() {
     .await;
     assert!(!matches!(r, Ok(Ok(_))), "ignored, not answered");
     gw.stop().await;
+}
+
+// D121: why connections end, refusals by kind, and known devices' own
+// `refused` lines.
+
+/// The log's lines, read back.
+fn entries(path: &std::path::Path) -> Vec<super::gwlog::Entry> {
+    super::gwlog::read_all(path)
+        .iter()
+        .filter_map(|l| super::gwlog::parse(l))
+        .collect()
+}
+
+/// Wait for a line `f` matches.
+async fn line_where(
+    path: &std::path::Path,
+    f: impl Fn(&super::gwlog::Entry) -> bool,
+) -> super::gwlog::Entry {
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        if let Some(e) = entries(path).into_iter().find(|e| f(e)) {
+            return e;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:#?}",
+            super::gwlog::read_all(path)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn revoke(gw: &Gw, id: &str) {
+    match control::call(
+        &gw.dir,
+        Request::Revoke {
+            device: id[..10].to_string(),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Frame::Ok => {}
+        f => panic!("{f:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_device_gets_a_refused_line_once_a_minute_and_its_end_says_revoked() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let p2 = path.clone();
+    let gw = Gw::start(move |o| o.log = Some(p2)).await;
+    let phone = Phone::new().await.unwrap();
+    paired(&gw, &phone, "ses_1").await;
+    let short = super::gwlog::short(&phone.id());
+    let c = gw.dial(&phone, REMOTE_ALPN).await;
+    line_where(&path, |e| {
+        e.event == "connect" && e.get("alpn") == Some("remote")
+    })
+    .await;
+    revoke(&gw, &phone.id()).await;
+    assert_eq!(phone::close_code(&c).await, Some(close::UNPAIRED as u64));
+    let d = line_where(&path, |e| {
+        e.event == "disconnect" && e.get("alpn") == Some("remote")
+    })
+    .await;
+    assert_eq!(d.get("end"), Some("revoked"), "{d:?}");
+    assert_eq!(d.get("code"), None);
+    // It keeps trying: one line of its own, the rest summed.
+    for _ in 0..3 {
+        let c = gw.dial(&phone, REMOTE_ALPN).await;
+        assert_eq!(phone::close_code(&c).await, Some(close::UNPAIRED as u64));
+    }
+    // An unknown key gets no line of its own.
+    let stranger = Phone::new().await.unwrap();
+    let c = gw.dial(&stranger, REMOTE_ALPN).await;
+    assert_eq!(phone::close_code(&c).await, Some(close::UNPAIRED as u64));
+    gw.stop().await;
+    let all = entries(&path);
+    let refused: Vec<_> = all.iter().filter(|e| e.event == "refused").collect();
+    assert_eq!(refused.len(), 1, "{all:#?}");
+    assert_eq!(refused[0].get("id"), Some(short.as_str()));
+    assert_eq!(refused[0].get("why"), Some("revoked"));
+    assert!(refused[0]
+        .get("path")
+        .is_some_and(|p| p.starts_with("direct:127.0.0.1:")));
+    let sum = all.iter().find(|e| e.event == "refusals").unwrap();
+    assert_eq!(sum.get("revoked_key"), Some("2"), "{sum:?}");
+    assert_eq!(sum.get("unknown_key"), Some("1"), "{sum:?}");
+    let text = super::gwlog::read_all(&path).join("\n");
+    assert!(
+        !text.contains(&super::gwlog::short(&stranger.id())),
+        "{text}"
+    );
+    assert!(!text.contains(&phone.id()), "only short ids: {text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_that_stops_says_so_in_each_disconnect() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let p2 = path.clone();
+    let gw = Gw::start(move |o| o.log = Some(p2)).await;
+    let phone = Phone::new().await.unwrap();
+    paired(&gw, &phone, "ses_1").await;
+    let _c = gw.dial(&phone, REMOTE_ALPN).await;
+    line_where(&path, |e| {
+        e.event == "connect" && e.get("alpn") == Some("remote")
+    })
+    .await;
+    gw.stop().await;
+    let d = line_where(&path, |e| {
+        e.event == "disconnect" && e.get("alpn") == Some("remote")
+    })
+    .await;
+    assert_eq!(d.get("end"), Some("stopping"), "{d:?}");
+    assert!(d.get("after").is_some() && d.get("path").is_some(), "{d:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_device_over_the_connection_limit_gets_a_refused_line() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let p2 = path.clone();
+    let gw = Gw::start(move |o| {
+        o.log = Some(p2);
+        o.limits.connections = 1;
+    })
+    .await;
+    let phone = Phone::new().await.unwrap();
+    paired(&gw, &phone, "ses_1").await;
+    let _first = gw.dial(&phone, REMOTE_ALPN).await;
+    line_where(&path, |e| {
+        e.event == "connect" && e.get("alpn") == Some("remote")
+    })
+    .await;
+    let second = Phone::with_key(phone.endpoint.secret_key().clone())
+        .await
+        .unwrap();
+    let c = gw.dial(&second, REMOTE_ALPN).await;
+    assert_eq!(phone::close_code(&c).await, Some(close::STOPPING as u64));
+    let r = line_where(&path, |e| e.event == "refused").await;
+    assert_eq!(r.get("why"), Some("too_many"));
+    assert_eq!(r.get("id"), Some(super::gwlog::short(&phone.id()).as_str()));
+    // A stranger over the limit is only counted.
+    let stranger = Phone::new().await.unwrap();
+    let c = gw.dial(&stranger, REMOTE_ALPN).await;
+    assert_eq!(phone::close_code(&c).await, Some(close::STOPPING as u64));
+    gw.stop().await;
+    let all = entries(&path);
+    assert_eq!(all.iter().filter(|e| e.event == "refused").count(), 1);
+    let sum = all.iter().find(|e| e.event == "refusals").unwrap();
+    assert_eq!(sum.get("too_many"), Some("1"), "{sum:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_on_another_protocol_is_counted_as_a_protocol_mismatch() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let p2 = path.clone();
+    let gw = Gw::start(move |o| o.log = Some(p2)).await;
+    let p = Phone::new().await.unwrap();
+    let r = tokio::time::timeout(
+        WAIT,
+        p.connect(gw.id(), &gw.ready.addrs, b"telchar/remote/0"),
+    )
+    .await
+    .unwrap();
+    if let Ok(c) = r {
+        // Let in by TLS, then closed for its protocol.
+        let _ = phone::close_code(&c).await;
+    }
+    // A full connection after it: by its end, the gateway has long
+    // counted the failed one.
+    let q = Phone::new().await.unwrap();
+    let c = gw.dial(&q, PAIR_ALPN).await;
+    assert_eq!(phone::close_code(&c).await, Some(close::NO_CODE as u64));
+    gw.stop().await;
+    let sum = line_where(&path, |e| e.event == "refusals").await;
+    assert_eq!(sum.get("protocol_mismatch"), Some("1"), "{sum:?}");
+    assert_eq!(sum.get("tls_failed"), Some("0"), "{sum:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_pairings_log_each_key_without_crashing_or_leaking() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let p2 = path.clone();
+    let gw = Gw::start(move |o| o.log = Some(p2)).await;
+    let db = rusqlite::Connection::open(&gw.db).unwrap();
+    db.execute_batch("ALTER TABLE devices RENAME TO devices_gone")
+        .unwrap();
+    let a = Phone::new().await.unwrap();
+    let b = Phone::new().await.unwrap();
+    for p in [&a, &a, &b] {
+        let c = gw.dial(p, REMOTE_ALPN).await;
+        // "Try again", not "not paired": the app keeps the machine.
+        assert_eq!(phone::close_code(&c).await, Some(close::STOPPING as u64));
+    }
+    // Still serving.
+    let c = gw.dial(&a, PAIR_ALPN).await;
+    assert_eq!(phone::close_code(&c).await, Some(close::NO_CODE as u64));
+    gw.stop().await;
+    let all = entries(&path);
+    let refused: Vec<_> = all.iter().filter(|e| e.event == "refused").collect();
+    assert_eq!(refused.len(), 2, "one a minute per key: {all:#?}");
+    assert!(refused
+        .iter()
+        .all(|e| e.get("why") == Some("pairings_unreadable")));
+    let text = super::gwlog::read_all(&path).join("\n");
+    for p in [&a, &b] {
+        assert!(text.contains(&super::gwlog::short(&p.id())), "{text}");
+        assert!(!text.contains(&p.id()), "{text}");
+    }
+    assert!(
+        !text.contains("devices_gone") && !text.contains("no such table"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gateway_drops_lines_past_30_days_when_it_starts() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let old = super::gwlog::format(
+        chrono::Utc::now() - chrono::Duration::days(31),
+        "connect",
+        &[("id", "aaaaaaaaaa".into())],
+    );
+    let recent = super::gwlog::format(
+        chrono::Utc::now() - chrono::Duration::days(29),
+        "connect",
+        &[("id", "bbbbbbbbbb".into())],
+    );
+    std::fs::write(super::gwlog::older(&path), format!("{old}\n")).unwrap();
+    std::fs::write(&path, format!("{old}\n{recent}\n")).unwrap();
+    let p2 = path.clone();
+    let gw = Gw::start(move |o| o.log = Some(p2)).await;
+    gw.stop().await;
+    let text = super::gwlog::read_all(&path).join("\n");
+    assert!(!text.contains("aaaaaaaaaa"), "{text}");
+    assert!(text.contains("bbbbbbbbbb"), "{text}");
+    assert!(!super::gwlog::older(&path).exists());
 }

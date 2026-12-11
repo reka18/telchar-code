@@ -35,6 +35,8 @@
 use super::control::{
     self, Answer, Asking, Frame, Hello, PairRequest, Registration, Request, Status,
 };
+use super::guard::{Refusal, Source};
+use super::gwlog::PathTrack;
 use super::http::{self, Request as HttpRequest, Response};
 use super::link::{self, Link};
 use super::routes::Reply;
@@ -46,7 +48,7 @@ use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, RelayMap, RelayMode, SecretKey, Watcher};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -429,7 +431,23 @@ struct State {
     guard: super::guard::Guard,
     /// Why a stop request came, for the audit log's `gateway_stopped`.
     stop_reason: Option<String>,
+    /// The gateway is stopping: what it closes now ends `end=stopping`.
+    stopping: bool,
+    /// Why the gateway closed a connection, by its stable id, for its
+    /// `disconnect` line (D121).
+    closed_why: HashMap<usize, &'static str>,
+    /// The revoked devices' ids, so a refused key is told apart from an
+    /// unknown one without a database read (D121).
+    revoked: HashSet<String>,
+    /// When each short id last got a `refused` line (one a minute).
+    refused_at: HashMap<String, std::time::Instant>,
+    /// `refused` lines for keys the pairings couldn't be read for, this
+    /// minute: they share the summary's cap ([`SUMMARY_LINES`]).
+    minute_lines: usize,
 }
+
+/// The most `refusals` lines a minute (D121); past it, one `refusals_more`.
+const SUMMARY_LINES: usize = 50;
 
 type Shared = Arc<Mutex<State>>;
 
@@ -482,6 +500,15 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
     // The sessions' buckets expire on their own clock (D105, D106).
     crate::session_bucket::housekeeping(opts.buckets());
     let log = Arc::new(super::gwlog::Log::new(opts.log.clone()));
+    // Nothing older than the log keeps (D121).
+    log.prune();
+    let revoked: HashSet<String> = store
+        .devices(true)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.revoked.is_some())
+        .map(|d| d.id)
+        .collect();
     let (endpoint, fell_back) = bind(&opts, key).await?;
     let bound = endpoint.bound_sockets();
     let now = super::ports::Ports::of(&bound);
@@ -561,6 +588,11 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
         stop_reason: None,
         log: log.clone(),
         guard: super::guard::Guard::new(opts.guard.clone()),
+        stopping: false,
+        closed_why: HashMap::new(),
+        revoked,
+        refused_at: HashMap::new(),
+        minute_lines: 0,
     }));
     {
         // A session no process holds any more takes its photos with it.
@@ -598,6 +630,7 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
     let mut last_settings = Instant::now();
     let mut last_grants = Instant::now();
     let mut last_summary = Instant::now();
+    let mut last_prune = Instant::now();
     // Why it stopped, for the audit log (D85): a gateway that stops on its
     // own says why, so a phone that finds nothing can be explained.
     let why: String = loop {
@@ -628,6 +661,11 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                 if last_summary.elapsed() >= Duration::from_secs(60) {
                     last_summary = Instant::now();
                     summarise(&state);
+                }
+                if last_prune.elapsed() >= Duration::from_secs(24 * 60 * 60) {
+                    last_prune = Instant::now();
+                    let log = log.clone();
+                    tokio::task::spawn_blocking(move || log.prune());
                 }
                 if last_grants.elapsed() >= Duration::from_secs(1) {
                     last_grants = Instant::now();
@@ -682,6 +720,7 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                 reason: "the gateway stopped".into(),
             });
         }
+        st.stopping = true;
         for c in st.conns.values().flatten() {
             c.close(close::STOPPING.into(), b"the gateway is stopping");
         }
@@ -1054,7 +1093,9 @@ fn revoke(state: &Shared, query: &str) -> Result<(), String> {
     let _ = st.store.audit(Some(&d.id), "revoked", None, None);
     st.uploads.drop_device(&d.id);
     st.shares.drop_device(&d.id);
+    st.revoked.insert(d.id.clone());
     for c in st.conns.remove(&d.id).unwrap_or_default() {
+        st.closed_why.insert(c.stable_id(), "revoked");
         c.close(close::UNPAIRED.into(), b"revoked");
     }
     control_grants(&mut st);
@@ -1212,9 +1253,12 @@ async fn dialog(
 /// Accept one connection and serve it by its ALPN.
 async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Incoming) {
     let remote = incoming.remote_addr();
-    let ip = match &remote {
-        iroh::endpoint::IncomingAddr::Ip(a) => Some(a.ip()),
-        _ => None,
+    let path = path_of(&remote);
+    let from = match &remote {
+        iroh::endpoint::IncomingAddr::Ip(a) => Source::Ip(a.ip()),
+        // Through a relay: summed under it for the log, never rate limited
+        // or backed off (D121).
+        _ => Source::Relay(path.clone()),
     };
     // Decided before any handshake work (D94).
     let verdict = {
@@ -1223,7 +1267,7 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
             .lock()
             .unwrap()
             .guard
-            .check(ip, validated, std::time::Instant::now())
+            .check(&from, validated, std::time::Instant::now())
     };
     match verdict {
         super::guard::Verdict::Accept => {}
@@ -1239,59 +1283,79 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
             return;
         }
     }
-    let path = path_of(&remote);
     let accepted = match incoming.accept() {
-        Ok(accepting) => tokio::time::timeout(Duration::from_secs(30), accepting)
-            .await
-            .ok()
-            .and_then(Result::ok),
-        Err(_) => None,
+        Ok(accepting) => match tokio::time::timeout(Duration::from_secs(30), accepting).await {
+            Err(_) => Err(Refusal::HandshakeTimeout),
+            Ok(Err(e)) => Err(handshake_refusal(&e)),
+            Ok(Ok(c)) => Ok(c),
+        },
+        Err(e) => Err(connection_refusal(&e)),
     };
     let conn = {
         let mut st = state.lock().unwrap();
         st.guard.done();
         match accepted {
-            Some(c) => c,
-            None => {
-                st.guard.failed(ip, false, std::time::Instant::now());
+            Ok(c) => c,
+            Err(why) => {
+                st.guard.failed(&from, why, true, std::time::Instant::now());
                 return;
             }
         }
     };
     let alpn = conn.alpn().to_vec();
     let id = conn.remote_id().to_string();
-    // Lines for paired devices and live pairings; refusals go into the
-    // minute's summary (D94).
+    let short = super::gwlog::short(&id);
+    // Lines for paired devices and live pairings, and a `refused` line for
+    // a device the machine knows; other refusals go into the minute's
+    // summary (D94, D121).
     let logged = {
         let mut st = state.lock().unwrap();
+        let now = std::time::Instant::now();
         if st.open >= st.opts.limits.connections {
+            let paired = alpn == REMOTE_ALPN && st.store.is_paired(&id).unwrap_or(false);
+            let lined = paired && refused_line(&mut st, &short, "too_many", &path, false);
+            st.guard.failed(&from, Refusal::TooMany, !lined, now);
             conn.close(close::STOPPING.into(), b"too many connections");
             return;
         }
         st.open += 1;
         let logged = if alpn == REMOTE_ALPN {
-            let paired = st.store.is_paired(&id).unwrap_or(false);
-            if paired {
-                st.guard.paired(ip, std::time::Instant::now());
-            } else {
-                st.guard.failed(ip, true, std::time::Instant::now());
+            match st.store.is_paired(&id) {
+                Ok(true) => {
+                    st.guard.paired(&from, now);
+                    true
+                }
+                Ok(false) if st.revoked.contains(&id) => {
+                    let lined = refused_line(&mut st, &short, "revoked", &path, false);
+                    st.guard.failed(&from, Refusal::RevokedKey, !lined, now);
+                    false
+                }
+                Ok(false) => {
+                    st.guard.failed(&from, Refusal::UnknownKey, true, now);
+                    false
+                }
+                // Paired or not can't be told: every key gets a line,
+                // within the cap; none is held against its address.
+                Err(_) => {
+                    refused_line(&mut st, &short, "pairings_unreadable", &path, true);
+                    false
+                }
             }
-            paired
         } else if alpn == PAIR_ALPN {
             let live = st.pairing.as_ref().is_some_and(|p| p.code.is_some());
             if !live {
-                st.guard.failed(ip, true, std::time::Instant::now());
+                st.guard.failed(&from, Refusal::NoCode, true, now);
             }
             live
         } else {
-            st.guard.failed(ip, true, std::time::Instant::now());
+            st.guard.failed(&from, Refusal::ProtocolMismatch, true, now);
             false
         };
         if logged {
             st.log.line(
                 "connect",
                 &[
-                    ("id", super::gwlog::short(&id)),
+                    ("id", short.clone()),
                     ("alpn", alpn_name(&alpn)),
                     ("path", path.clone()),
                 ],
@@ -1299,48 +1363,198 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
         }
         logged
     };
-    if alpn == PAIR_ALPN {
-        pair_conn(&state, &endpoint, conn.clone()).await;
+    let started = std::time::Instant::now();
+    // The path it moves to, for the log (D121).
+    let track = logged.then(|| {
+        Arc::new(Mutex::new(PathTrack::new(
+            short.clone(),
+            path.clone(),
+            started,
+        )))
+    });
+    let watcher = track.as_ref().map(|t| {
+        let log = state.lock().unwrap().log.clone();
+        tokio::spawn(watch_paths(
+            conn.path_events(),
+            conn.weak_handle(),
+            t.clone(),
+            log,
+        ))
+    });
+    let closing = if alpn == PAIR_ALPN {
+        pair_conn(&state, &endpoint, conn.clone()).await
     } else if alpn == REMOTE_ALPN {
-        remote_conn(&state, &endpoint, conn.clone()).await;
+        remote_conn(&state, &endpoint, conn.clone()).await
     } else {
         conn.close(close::ALPN.into(), b"unknown protocol");
+        None
+    };
+    if let Some(w) = watcher {
+        w.abort();
     }
     let mut st = state.lock().unwrap();
+    let why = st.closed_why.remove(&conn.stable_id());
     if logged {
-        let end = conn
-            .close_reason()
-            .map(|r| ended(&r))
-            .unwrap_or_else(|| "open".into());
-        st.log.line(
-            "disconnect",
-            &[
-                ("id", super::gwlog::short(&id)),
-                ("alpn", alpn_name(&alpn)),
-                ("end", end),
-            ],
-        );
+        let (end, code) = match conn.close_reason() {
+            Some(iroh::endpoint::ConnectionError::LocallyClosed) => (
+                why.or(st.stopping.then_some("stopping"))
+                    .or(closing)
+                    .unwrap_or("closed_by_gateway")
+                    .to_string(),
+                None,
+            ),
+            Some(e) => ended(&e),
+            None => ("open".into(), None),
+        };
+        let on = match &track {
+            Some(t) => {
+                let mut t = t.lock().unwrap();
+                t.flush(&st.log);
+                t.current().to_string()
+            }
+            None => path.clone(),
+        };
+        let mut fields = vec![
+            ("id", short.clone()),
+            ("alpn", alpn_name(&alpn)),
+            ("end", end),
+        ];
+        if let Some(c) = code {
+            fields.push(("code", c.to_string()));
+        }
+        fields.push(("after", super::gwlog::duration(started.elapsed())));
+        fields.push(("path", on));
+        st.log.line("disconnect", &fields);
     }
     st.open -= 1;
 }
 
-/// Log the minute's refusals, one line per address (D94).
+/// A `refused` line for the device `short` (D121), at most one a minute
+/// for each; `capped` ones (keys the pairings couldn't be read for) also
+/// share the minute's [`SUMMARY_LINES`]. Whether it was written.
+fn refused_line(st: &mut State, short: &str, why: &str, path: &str, capped: bool) -> bool {
+    let now = std::time::Instant::now();
+    if st
+        .refused_at
+        .get(short)
+        .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60))
+    {
+        return false;
+    }
+    if capped {
+        if st.minute_lines >= SUMMARY_LINES {
+            return false;
+        }
+        st.minute_lines += 1;
+    }
+    st.refused_at.insert(short.to_string(), now);
+    st.log.line(
+        "refused",
+        &[
+            ("id", short.to_string()),
+            ("why", why.to_string()),
+            ("path", path.to_string()),
+        ],
+    );
+    true
+}
+
+/// Follow a logged connection's path (D121): a `path` line when the path
+/// carrying data changes, within [`super::gwlog::PATH_LINES`] a minute.
+/// Paths opened and closed while holepunching aren't logged.
+async fn watch_paths(
+    mut events: iroh::endpoint::PathEventStream,
+    weak: iroh::endpoint::WeakConnectionHandle,
+    track: Arc<Mutex<PathTrack>>,
+    log: Arc<super::gwlog::Log>,
+) {
+    use futures_util::StreamExt;
+    use iroh::endpoint::PathEvent;
+    loop {
+        let due = track.lock().unwrap().due();
+        let event = match due {
+            Some(at) => tokio::select! {
+                e = events.next() => e,
+                _ = tokio::time::sleep_until(Instant::from_std(at)) => {
+                    track.lock().unwrap().roll(&log, std::time::Instant::now());
+                    continue;
+                }
+            },
+            None => events.next().await,
+        };
+        let Some(event) = event else { break };
+        let now = std::time::Instant::now();
+        match event {
+            PathEvent::Selected { remote_addr, .. } => {
+                track
+                    .lock()
+                    .unwrap()
+                    .selected(&log, addr_path(&remote_addr), now);
+            }
+            PathEvent::Lagged { missed, .. } => {
+                let selected = weak.upgrade().and_then(|c| {
+                    c.paths()
+                        .iter()
+                        .find(|p| p.is_selected())
+                        .map(|p| addr_path(p.remote_addr()))
+                });
+                track.lock().unwrap().lagged(&log, missed, selected, now);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A path's address as the log shows it, as [`path_of`] does.
+fn addr_path(a: &iroh::TransportAddr) -> String {
+    match a {
+        iroh::TransportAddr::Ip(ip) => format!("direct:{ip}"),
+        iroh::TransportAddr::Relay(url) => format!("relay:{url}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Log the minute's refusals, one line per address (D94) with each kind's
+/// count (D121), at most [`SUMMARY_LINES`] (less the `refused` lines that
+/// share them), then one `refusals_more` line for the rest.
 fn summarise(state: &Shared) {
     let mut st = state.lock().unwrap();
+    let budget = SUMMARY_LINES.saturating_sub(std::mem::take(&mut st.minute_lines));
+    let now = std::time::Instant::now();
+    st.refused_at
+        .retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
     let sums = st.guard.summaries();
-    for (ip, c) in sums {
-        st.log.line(
-            "refusals",
-            &[
-                ("from", ip.to_string()),
-                ("refused", c.refused.to_string()),
-                ("failed", c.failed.to_string()),
-                ("limited", c.limited.to_string()),
-                ("ignored", c.ignored.to_string()),
-                ("window", "60s".into()),
-            ],
-        );
+    for (event, fields) in summary_lines(sums, budget) {
+        st.log.line(event, &fields);
     }
+}
+
+type Fields = Vec<(&'static str, String)>;
+
+/// The minute's summary lines: one per address, `budget` at most, then one
+/// `refusals_more` for the addresses left over.
+fn summary_lines(
+    sums: Vec<(Source, super::guard::Counts)>,
+    budget: usize,
+) -> Vec<(&'static str, Fields)> {
+    let more = sums.len().saturating_sub(budget);
+    let mut out: Vec<(&'static str, Fields)> = sums
+        .into_iter()
+        .take(budget)
+        .map(|(from, c)| {
+            let mut fields = vec![("from", from.text())];
+            fields.extend(c.fields().iter().map(|(k, v)| (*k, v.to_string())));
+            fields.push(("window", "60s".into()));
+            ("refusals", fields)
+        })
+        .collect();
+    if more > 0 {
+        out.push((
+            "refusals_more",
+            vec![("addresses", more.to_string()), ("window", "60s".into())],
+        ));
+    }
+    out
 }
 
 /// A connection's path, as the log shows it: `direct:<address>` or
@@ -1364,32 +1578,62 @@ fn alpn_name(alpn: &[u8]) -> String {
     }
 }
 
-/// How a connection ended, as the log says it.
-fn ended(e: &iroh::endpoint::ConnectionError) -> String {
+/// The TLS alert `no_application_protocol` (120) as a QUIC error code.
+const NO_APPLICATION_PROTOCOL: u64 = 0x100 | 120;
+
+/// Why a handshake failed, as the minute's summary counts it (D121).
+fn handshake_refusal(e: &iroh::endpoint::ConnectingError) -> Refusal {
+    match e {
+        iroh::endpoint::ConnectingError::ConnectionError { source, .. } => {
+            connection_refusal(source)
+        }
+        _ => Refusal::TlsFailed,
+    }
+}
+
+fn connection_refusal(e: &iroh::endpoint::ConnectionError) -> Refusal {
     use iroh::endpoint::ConnectionError as C;
     match e {
-        C::ApplicationClosed(c) => format!(
-            "closed by the device (code {}: {})",
-            c.error_code,
-            String::from_utf8_lossy(&c.reason)
-        ),
-        C::LocallyClosed => "closed by the gateway".into(),
-        C::TimedOut => "idle timeout".into(),
-        C::Reset => "reset by the device".into(),
-        other => format!("error: {other}"),
+        C::TransportError(t) if u64::from(t.code) == NO_APPLICATION_PROTOCOL => {
+            Refusal::ProtocolMismatch
+        }
+        C::ConnectionClosed(c) if u64::from(c.error_code) == NO_APPLICATION_PROTOCOL => {
+            Refusal::ProtocolMismatch
+        }
+        C::TimedOut => Refusal::HandshakeTimeout,
+        _ => Refusal::TlsFailed,
     }
+}
+
+/// How a connection ended, as the log's `end=` says it, with the code when
+/// there is one: only the device's numeric code, never its reason's text
+/// (D94, D121).
+fn ended(e: &iroh::endpoint::ConnectionError) -> (String, Option<u64>) {
+    use iroh::endpoint::ConnectionError as C;
+    let (end, code) = match e {
+        C::ApplicationClosed(c) => ("closed_by_device", Some(c.error_code.into_inner())),
+        C::LocallyClosed => ("closed_by_gateway", None),
+        C::TimedOut => ("idle_timeout", None),
+        C::Reset => ("reset", None),
+        C::VersionMismatch => ("error: version_mismatch", None),
+        C::TransportError(t) => ("error: transport", Some(u64::from(t.code))),
+        C::ConnectionClosed(c) => ("error: transport_closed", Some(u64::from(c.error_code))),
+        C::CidsExhausted => ("error: cids_exhausted", None),
+    };
+    (end.to_string(), code)
 }
 
 /// A connection on `telchar/pair/1`: claims only, and only while a code
 /// is live.
-async fn pair_conn(state: &Shared, endpoint: &Endpoint, conn: Connection) {
+/// The gateway's reason when it closed the connection (D121).
+async fn pair_conn(state: &Shared, endpoint: &Endpoint, conn: Connection) -> Option<&'static str> {
     let live = {
         let st = state.lock().unwrap();
         st.pairing.as_ref().is_some_and(|p| p.code.is_some())
     };
     if !live {
         conn.close(close::NO_CODE.into(), b"no pairing code is live");
-        return;
+        return Some("no_code");
     }
     let device = conn.remote_id().to_string();
     // A pairing connection lasts long enough for a claim and its
@@ -1430,6 +1674,7 @@ async fn pair_conn(state: &Shared, endpoint: &Endpoint, conn: Connection) {
     };
     let _ = tokio::time::timeout(limit, serve).await;
     conn.close(close::STOPPING.into(), b"done");
+    Some("pairing_done")
 }
 
 async fn pair_route(
@@ -1732,6 +1977,8 @@ async fn claim(state: &Shared, endpoint: &Endpoint, device: &str, body: &[u8]) -
             &format!("couldn't save the pairing: {e:#}"),
         );
     }
+    // Paired again: no longer a revoked key (D121).
+    st.revoked.remove(device);
     let detail = a
         .grant
         .as_ref()
@@ -1775,8 +2022,13 @@ async fn claim(state: &Shared, endpoint: &Endpoint, device: &str, body: &[u8]) -
     }))
 }
 
-/// A connection on `telchar/remote/1`: paired, unrevoked devices only.
-async fn remote_conn(state: &Shared, endpoint: &Endpoint, conn: Connection) {
+/// A connection on `telchar/remote/1`: paired, unrevoked devices only. The
+/// gateway's reason when it closed the connection itself (D121).
+async fn remote_conn(
+    state: &Shared,
+    endpoint: &Endpoint,
+    conn: Connection,
+) -> Option<&'static str> {
     let device = conn.remote_id().to_string();
     {
         // Checked and registered under one lock, so a revoke can't fall
@@ -1787,7 +2039,7 @@ async fn remote_conn(state: &Shared, endpoint: &Endpoint, conn: Connection) {
             Ok(false) => {
                 drop(st);
                 conn.close(close::UNPAIRED.into(), b"this device isn't paired");
-                return;
+                return Some("revoked");
             }
             // Not knowing isn't "not paired": the apps forget a machine
             // that says that, so this one says to try again.
@@ -1795,7 +2047,7 @@ async fn remote_conn(state: &Shared, endpoint: &Endpoint, conn: Connection) {
                 drop(st);
                 eprintln!("telchar __remoted: couldn't read the pairings: {e:#}");
                 conn.close(close::STOPPING.into(), b"try again");
-                return;
+                return Some("pairings_unreadable");
             }
         }
         st.conns
@@ -1866,6 +2118,7 @@ async fn remote_conn(state: &Shared, endpoint: &Endpoint, conn: Connection) {
             st.conns.remove(&device);
         }
     }
+    None
 }
 
 /// The code a request stream is stopped with (QUIC `STOP_SENDING`) when
@@ -2163,6 +2416,52 @@ mod tests {
         assert_eq!(limits.bad_claims, 5);
         assert_eq!(limits.window, Duration::from_secs(60));
         assert_eq!(limits.lockout, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn the_summary_stops_at_its_cap_with_one_line_for_the_rest() {
+        use super::super::guard::Counts;
+        let sums: Vec<(Source, Counts)> = (0..120u32)
+            .map(|n| {
+                (
+                    Source::Ip(std::net::Ipv4Addr::from(0x0a00_0000 + n).into()),
+                    Counts {
+                        unknown_key: n + 1,
+                        ..Default::default()
+                    },
+                )
+            })
+            .chain([(
+                Source::Relay("relay:https://r.example/".into()),
+                Counts::default(),
+            )])
+            .collect();
+        let lines = summary_lines(sums.clone(), SUMMARY_LINES);
+        assert_eq!(lines.len(), SUMMARY_LINES + 1);
+        assert!(lines[..SUMMARY_LINES].iter().all(|l| l.0 == "refusals"));
+        assert_eq!(lines[0].1[0], ("from", "10.0.0.0".to_string()));
+        assert_eq!(lines[0].1[1], ("unknown_key", "1".to_string()));
+        assert_eq!(lines[0].1.last().unwrap().0, "window");
+        assert_eq!(
+            lines[SUMMARY_LINES],
+            (
+                "refusals_more",
+                vec![("addresses", "71".to_string()), ("window", "60s".into())]
+            )
+        );
+        // `refused` lines this minute leave less room.
+        let lines = summary_lines(sums.clone(), 10);
+        assert_eq!(lines.len(), 11);
+        assert_eq!(lines[10].1[0].1, "111");
+        assert_eq!(summary_lines(sums, 0).len(), 1);
+        // Few addresses: no `refusals_more`.
+        let few = vec![(
+            Source::Relay("relay:https://r.example/".into()),
+            Counts::default(),
+        )];
+        let lines = summary_lines(few, SUMMARY_LINES);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].1[0].1, "relay:https://r.example/");
     }
 
     #[test]

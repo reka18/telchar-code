@@ -64,8 +64,9 @@ pub enum RemoteCmd {
         json: bool,
     },
     /// The gateway's connection log: each phone's connections (when, the
-    /// path, paired or not, and how they ended), and its start, port,
-    /// relay and stop.
+    /// path and its changes, and how and why they ended), refusals, and
+    /// the gateway's start, port, relay and stop. Paired devices' names are
+    /// added as it prints.
     Log {
         /// How many of the latest lines.
         #[arg(short = 'n', long, default_value_t = 50)]
@@ -73,6 +74,12 @@ pub enum RemoteCmd {
         /// Keep printing new lines as they come (Ctrl-C stops).
         #[arg(short, long)]
         follow: bool,
+        /// Only this device's lines: its name or its short id.
+        #[arg(long, value_name = "NAME|ID")]
+        device: Option<String>,
+        /// Only lines from this long ago on, such as `2h` or `3d`.
+        #[arg(long, value_name = "DURATION")]
+        since: Option<String>,
     },
 }
 
@@ -94,17 +101,42 @@ pub async fn run(what: RemoteCmd) -> Result<()> {
             Ok(())
         }
         RemoteCmd::Status { json } => status(json).await,
-        RemoteCmd::Log { lines, follow } => log(lines, follow).await,
+        RemoteCmd::Log {
+            lines,
+            follow,
+            device,
+            since,
+        } => log(lines, follow, device, since).await,
     }
 }
 
-/// `telchar remote log`.
-async fn log(lines: usize, follow: bool) -> Result<()> {
+/// `telchar remote log`: the latest lines, filtered by device and time
+/// when asked, with the devices' names added from `remote.db` as they're
+/// printed (D121); the file itself keeps only short ids.
+async fn log(
+    lines: usize,
+    follow: bool,
+    device: Option<String>,
+    since: Option<String>,
+) -> Result<()> {
     use telchar_core::remote::gwlog;
+    let known = known_devices()?;
+    let names = names_of(&known);
+    let device = device.map(|d| device_prefix(&d, &known)).transpose()?;
+    let since = since
+        .map(|s| since_time(&s, chrono::Utc::now()))
+        .transpose()?;
     let path = gwlog::default_path();
-    let shown = gwlog::tail(&path, lines);
-    if shown.is_empty() && !follow {
+    let all = gwlog::read_all(&path);
+    let mut shown = gwlog::shown(&all, device.as_deref(), since, &names);
+    let skip = shown.len().saturating_sub(lines);
+    let shown = shown.split_off(skip);
+    if all.is_empty() && !follow {
         println!("No gateway log yet ({}).", path.display());
+        return Ok(());
+    }
+    if shown.is_empty() && !follow {
+        println!("No lines in the gateway log match.");
         return Ok(());
     }
     for l in &shown {
@@ -125,15 +157,92 @@ async fn log(lines: usize, follow: bool) -> Result<()> {
             use std::io::{Read, Seek};
             if let Ok(mut f) = std::fs::File::open(&path) {
                 let _ = f.seek(std::io::SeekFrom::Start(seen));
-                let mut new = String::new();
-                let _ = f.read_to_string(&mut new);
-                for l in new.lines() {
-                    println!("{}", crate::render::safe(l));
+                let mut new = Vec::new();
+                let _ = f.read_to_end(&mut new);
+                let new: Vec<String> = String::from_utf8_lossy(&new)
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+                for l in gwlog::shown(&new, device.as_deref(), since, &names) {
+                    println!("{}", crate::render::safe(&l));
                 }
             }
             seen = len;
         }
     }
+}
+
+/// Every device `remote.db` knows, revoked ones too, without creating it
+/// when there is none.
+fn known_devices() -> Result<Vec<store::Device>> {
+    let p = remote::db_path();
+    if !p.exists() {
+        return Ok(vec![]);
+    }
+    store::Store::open(&p)?.devices(true)
+}
+
+/// Each device's name by its short id, as the log shows it.
+fn names_of(devices: &[store::Device]) -> std::collections::HashMap<String, String> {
+    devices
+        .iter()
+        .map(|d| (telchar_core::remote::gwlog::short(&d.id), d.name.clone()))
+        .collect()
+}
+
+/// The short id (or its start) `--device` names: a known device's name,
+/// or a hex id of 4 characters or more.
+fn device_prefix(query: &str, devices: &[store::Device]) -> Result<String> {
+    let q = query.trim();
+    let by_name: Vec<&store::Device> = devices.iter().filter(|d| d.name == q).collect();
+    match by_name.as_slice() {
+        [d] => return Ok(telchar_core::remote::gwlog::short(&d.id)),
+        [] => {}
+        _ => anyhow::bail!("{q:?} names more than one device; give its short id"),
+    }
+    let lower = q.to_ascii_lowercase();
+    if lower.len() >= 4 && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(telchar_core::remote::gwlog::short(&lower));
+    }
+    anyhow::bail!("no device is {q:?}: give a device's name or its short id (`telchar remote devices --all` lists them)")
+}
+
+/// The time `--since` means at `now`: `2h` is two hours before it.
+fn since_time(
+    text: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<chrono::DateTime<chrono::Utc>> {
+    let d = telchar_core::warming::parse_duration(text)
+        .ok_or_else(|| anyhow!("--since {text:?}: give a duration such as 30m, 2h or 3d"))?;
+    let d = chrono::Duration::from_std(d).unwrap_or(chrono::Duration::MAX);
+    Ok(now
+        .checked_sub_signed(d)
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC))
+}
+
+/// Each paired device's line in `telchar remote status`: its short id,
+/// name and last connection from the log (D121).
+fn last_lines<Tz: chrono::TimeZone>(
+    devices: &[store::Device],
+    log: &[String],
+    now: &chrono::DateTime<Tz>,
+) -> Vec<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    use telchar_core::remote::gwlog;
+    let last = gwlog::last_seen(log);
+    devices
+        .iter()
+        .map(|d| {
+            let short = gwlog::short(&d.id);
+            let what = last
+                .get(&short)
+                .map(|l| gwlog::last_text(l, now))
+                .unwrap_or_else(|| "last: none in the log".into());
+            format!("  {short}  {}  {what}", d.name)
+        })
+        .collect()
 }
 
 fn launch() -> Result<control::Launch> {
@@ -257,15 +366,33 @@ async fn status(json: bool) -> Result<()> {
     let dir = remote::dir_path()?;
     let s = settings::load();
     let running = control::status(&dir).await;
-    let devices = paired_devices()?.len();
+    let paired = paired_devices()?;
+    let devices = paired.len();
     let running_is_none = running.is_none();
+    let log = telchar_core::remote::gwlog::read_all(&telchar_core::remote::gwlog::default_path());
     if json {
+        let last = telchar_core::remote::gwlog::last_seen(&log);
+        let last: Vec<serde_json::Value> = paired
+            .iter()
+            .map(|d| {
+                let short = telchar_core::remote::gwlog::short(&d.id);
+                let l = last.get(&short);
+                serde_json::json!({
+                    "id": short,
+                    "name": d.name,
+                    "time": l.map(|l| l.time.to_rfc3339()),
+                    "path": l.map(|l| l.path.clone()),
+                    "how": l.map(|l| l.how.clone()),
+                })
+            })
+            .collect();
         let v = serde_json::json!({
             "enabled": s.as_ref().map(|s| s.enabled).unwrap_or(false),
             "settings_error": s.as_ref().err(),
             "running": running.is_some(),
             "gateway": running,
             "devices": devices,
+            "last_connections": last,
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -296,6 +423,9 @@ async fn status(json: bool) -> Result<()> {
         None => println!("Gateway: not running"),
     }
     println!("Paired devices: {devices}");
+    for l in last_lines(&paired, &log, &chrono::Local::now()) {
+        println!("{}", crate::render::safe(&l));
+    }
     let enabled = s.as_ref().is_ok_and(|s| s.enabled);
     if let Some(n) = control::not_running_notice(enabled, running_is_none, devices) {
         println!("{n}");
@@ -511,7 +641,124 @@ async fn mobile(session: String, title: Option<String>, pair: bool) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{names, title_in};
+    use super::{device_prefix, last_lines, names, names_of, since_time, title_in};
+    use chrono::TimeZone;
+    use telchar_core::remote::{gwlog, store::Device};
+
+    fn device(id: &str, name: &str, revoked: bool) -> Device {
+        Device {
+            id: id.into(),
+            name: name.into(),
+            platform: "ios".into(),
+            paired: 1,
+            revoked: revoked.then_some(2),
+            unlock_key: None,
+            grants: vec![],
+        }
+    }
+
+    const PHONE: &str = "1a2b3c4d5e6f7a8b9c0d";
+    const PAD: &str = "9f8e7d6c5b4a39281706";
+
+    /// D121: `telchar remote status` gives each paired device its last
+    /// connection from the log: when, the path it ended on, how it ended.
+    #[test]
+    fn the_status_line_says_each_devices_last_connection() {
+        let utc = chrono::Utc;
+        let log = vec![
+            gwlog::format(
+                utc.with_ymd_and_hms(2026, 12, 11, 14, 0, 0).unwrap(),
+                "connect",
+                &[
+                    ("id", gwlog::short(PHONE)),
+                    ("alpn", "remote".into()),
+                    ("path", "direct:192.0.2.1:5".into()),
+                ],
+            ),
+            gwlog::format(
+                utc.with_ymd_and_hms(2026, 12, 11, 14, 2, 0).unwrap(),
+                "disconnect",
+                &[
+                    ("id", gwlog::short(PHONE)),
+                    ("alpn", "remote".into()),
+                    ("end", "idle_timeout".into()),
+                    ("after", "2m".into()),
+                    ("path", "relay:https://r.example/".into()),
+                ],
+            ),
+            gwlog::format(
+                utc.with_ymd_and_hms(2026, 12, 9, 8, 5, 0).unwrap(),
+                "refused",
+                &[
+                    ("id", gwlog::short(PAD)),
+                    ("why", "too_many".into()),
+                    ("path", "direct:192.0.2.9:7".into()),
+                ],
+            ),
+        ];
+        let devices = [
+            device(PHONE, "phone-a", false),
+            device(PAD, "pad", false),
+            device("0000111122223333", "new-one", false),
+        ];
+        let now = utc.with_ymd_and_hms(2026, 12, 11, 18, 0, 0).unwrap();
+        let lines = last_lines(&devices, &log, &now);
+        assert_eq!(
+            lines,
+            [
+                "  1a2b3c4d5e  phone-a  last: 14:02, relay, idle_timeout",
+                "  9f8e7d6c5b  pad  last: 2026-12-09 08:05, direct, refused (too_many)",
+                "  0000111122  new-one  last: none in the log",
+            ]
+        );
+        // An open connection, in another zone: its own clock.
+        let open = vec![log[0].clone()];
+        let east = chrono::FixedOffset::east_opt(3600).unwrap();
+        let lines = last_lines(&devices[..1], &open, &now.with_timezone(&east));
+        assert_eq!(lines, ["  1a2b3c4d5e  phone-a  last: 15:00, direct, open"]);
+    }
+
+    /// D121: names come from `remote.db` when printing, revoked devices'
+    /// too; `--device` takes a name or a short id.
+    #[test]
+    fn devices_are_named_and_found_by_name_or_id() {
+        let devices = [
+            device(PHONE, "phone-a", false),
+            device(PAD, "old pad", true),
+        ];
+        let n = names_of(&devices);
+        assert_eq!(n.get("1a2b3c4d5e").map(String::as_str), Some("phone-a"));
+        assert_eq!(n.get("9f8e7d6c5b").map(String::as_str), Some("old pad"));
+        assert_eq!(device_prefix("phone-a", &devices).unwrap(), "1a2b3c4d5e");
+        assert_eq!(device_prefix("old pad", &devices).unwrap(), "9f8e7d6c5b");
+        assert_eq!(device_prefix("1A2B", &devices).unwrap(), "1a2b");
+        assert_eq!(device_prefix(PHONE, &devices).unwrap(), "1a2b3c4d5e");
+        assert!(device_prefix("nobody", &devices).is_err());
+        assert!(device_prefix("abc", &devices).is_err(), "too short");
+        let twins = [device(PHONE, "same", false), device(PAD, "same", false)];
+        assert!(device_prefix("same", &twins).is_err());
+    }
+
+    #[test]
+    fn since_is_a_duration_back_from_now() {
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 11, 12, 0, 0)
+            .unwrap();
+        assert_eq!(
+            since_time("2h", now).unwrap(),
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, 11, 10, 0, 0)
+                .unwrap()
+        );
+        assert_eq!(
+            since_time("3d", now).unwrap(),
+            chrono::Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap()
+        );
+        assert!(since_time("yesterday", now).is_err());
+        assert!(since_time("-2h", now).is_err());
+        // Far too far back: the start of time, not a panic.
+        assert!(since_time("99999999999999d", now).is_ok());
+    }
 
     #[test]
     fn device_names_read_as_a_sentence() {
