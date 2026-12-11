@@ -359,6 +359,9 @@ struct Inner {
     /// Per session: why Claude Code refused the session's permission mode
     /// at the last turn's start (D113), once.
     mode_notices: Mutex<HashMap<String, String>>,
+    /// Per session: why a private folder was denied whole in Claude
+    /// Code's settings as its process started (#258), once.
+    settings_notices: Mutex<HashMap<String, String>>,
     /// Notices that a change waits for background agents to end (D109,
     /// Q6), taken by Telchar's session.
     deferred: Mutex<HashMap<String, String>>,
@@ -876,6 +879,7 @@ impl Registry {
             queued: watch::channel(0).0,
             notices: Mutex::default(),
             mode_notices: Mutex::default(),
+            settings_notices: Mutex::default(),
             deferred: Mutex::default(),
         }))
     }
@@ -1193,10 +1197,31 @@ impl Registry {
             session: Mutex::new(request.session_id.clone()),
             board: board.clone(),
         });
+        // Its settings go in a file: they grow with the sessions' buckets
+        // past what one argument may hold. The file is removed once the
+        // process is reaped; its name isn't part of the launch key.
+        let settings = match &launch.own {
+            Some(o) => {
+                let (value, problems) = o.rules();
+                let file =
+                    super::query::write_settings(&self.0.io.storage.join("settings"), &value)
+                        .map_err(|e| format!("could not write Claude Code's settings: {e}"))?;
+                launch.settings_path = Some(file.path().to_path_buf());
+                if let (false, Some(id)) = (problems.is_empty(), &request.session_id) {
+                    self.0
+                        .settings_notices
+                        .lock()
+                        .unwrap()
+                        .insert(id.clone(), problems.join(" "));
+                }
+                Some(file)
+            }
+            None => None,
+        };
         let session = Session::start(
             &launch,
             Arc::new(handler.clone()),
-            Some(Box::new(slot)),
+            Some(Box::new((slot, settings))),
             board,
         )?;
         self.0.started.fetch_add(1, Ordering::SeqCst);
@@ -1588,6 +1613,12 @@ impl Registry {
     /// session's permission mode as its last turn started (D113).
     pub fn take_mode_notice(&self, session_id: &str) -> Option<String> {
         self.0.mode_notices.lock().unwrap().remove(session_id)
+    }
+
+    /// A notice for `session_id`'s user, once: a private folder Claude
+    /// Code's settings deny whole, since Telchar couldn't list it (#258).
+    pub fn take_settings_notice(&self, session_id: &str) -> Option<String> {
+        self.0.settings_notices.lock().unwrap().remove(session_id)
     }
 
     /// Claude Code's permission mode in `session_id`'s process, as Claude
