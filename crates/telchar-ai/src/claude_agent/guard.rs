@@ -33,6 +33,10 @@
 //!   protected folder around it (a headless agent's `workspace` and
 //!   `worktrees`, where it works). `path` itself stays protected, and a
 //!   path inside it that resolves to a protected one is still caught.
+//! - `!<dir>/*/<path>/*`: a carve-out in every folder of `dir`: what is
+//!   inside `<dir>/<any name>/<path>` (every headless agent's `workspace`
+//!   and `worktrees`, whatever agents there are, #282). Only one `*`, a
+//!   whole part of the path, and only for carve-outs.
 //!
 //! And two forms for folders no tool may read either (D105: the sessions'
 //! shared folders, which only the session they belong to may read):
@@ -85,6 +89,10 @@ pub struct Guard {
     /// Carve-outs (`!<path>/*`): folders whose contents a protected
     /// folder around them doesn't cover; each as written and as resolved.
     open: Vec<(PathBuf, PathBuf)>,
+    /// Carve-outs in every folder of a folder (`!<dir>/*/<path>/*`): the
+    /// folder as written and as resolved, and the path in each of its
+    /// folders.
+    open_any: Vec<(PathBuf, PathBuf, PathBuf)>,
     /// Private folders (`?<path>/*`): not even read; each as written and
     /// as resolved.
     private: Vec<(PathBuf, PathBuf)>,
@@ -172,6 +180,7 @@ impl Guard {
     pub fn new(entries: &[String], home: Option<PathBuf>) -> Guard {
         let mut protected: Vec<Protected> = Vec::new();
         let mut open: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut open_any: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
         let mut private: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut readable: Vec<(PathBuf, PathBuf)> = Vec::new();
         for e in entries {
@@ -193,6 +202,29 @@ impl Guard {
             }
             if let Some(rest) = e.strip_prefix('!') {
                 let p = rest.strip_suffix("/*").unwrap_or(rest);
+                if let Some((dir, path)) = p.split_once("/*/") {
+                    if dir.contains('*')
+                        || path.contains('*')
+                        || path.is_empty()
+                        || !Path::new(dir).is_absolute()
+                        || Path::new(path).is_absolute()
+                    {
+                        continue;
+                    }
+                    let written = normalize(Path::new(dir));
+                    let real = real(&written);
+                    let path = PathBuf::from(path);
+                    if path
+                        .components()
+                        .any(|c| !matches!(c, Component::Normal(_)))
+                    {
+                        continue;
+                    }
+                    if !open_any.iter().any(|(w, _, p)| *w == written && *p == path) {
+                        open_any.push((written, real, path));
+                    }
+                    continue;
+                }
                 if p.is_empty() || p.contains('*') {
                     continue;
                 }
@@ -242,6 +274,7 @@ impl Guard {
         Guard {
             protected,
             open,
+            open_any,
             private,
             readable,
             home,
@@ -405,6 +438,17 @@ impl Guard {
         self.open
             .iter()
             .any(|(w, r)| [w, r].iter().any(|b| c.starts_with(b) && c != b.as_path()))
+            || self.open_any.iter().any(|(w, r, path)| {
+                [w, r].iter().any(|b| {
+                    let Ok(rest) = c.strip_prefix(b) else {
+                        return false;
+                    };
+                    let mut parts = rest.components();
+                    matches!(parts.next(), Some(Component::Normal(_)))
+                        && parts.as_path().starts_with(path)
+                        && parts.as_path() != path.as_path()
+                })
+            })
     }
 
     /// The protected entry `c` itself is or lies in, judged by this one
@@ -1348,6 +1392,65 @@ mod tests {
             "mkdir ~/.local/share/telchar/agents/evil".to_string(),
         ] {
             assert!(f.guard.check_command(&denied, &wt).is_some(), "{denied}");
+        }
+    }
+
+    /// `!<dir>/*/<path>/*` carves `<path>` out of every folder in `dir`
+    /// (#282: every agent's `workspace` and `worktrees`, one made later
+    /// included), and nothing else: not the folders themselves, not their
+    /// other files, and no other wildcard form.
+    #[test]
+    fn a_wildcard_carve_out_opens_every_agents_work() {
+        let f = agents_fixture();
+        let a = f.agents.display().to_string();
+        let entries = vec![
+            a.clone(),
+            format!("{a}/*"),
+            format!("!{a}/*/workspace/*"),
+            format!("!{a}/*/worktrees/*"),
+        ];
+        let g = Guard::new(&entries, None);
+        for agent in ["a", "made-later"] {
+            let wt = f.agents.join(agent).join("worktrees/t1");
+            std::fs::create_dir_all(&wt).unwrap();
+            for ok in ["ls", "git status", "cargo test", "echo x > src/lib.rs"] {
+                assert!(g.check_command(ok, &wt).is_none(), "{agent}: {ok}");
+            }
+            for open in ["workspace/x", "workspace/home/x", "worktrees/t1/x"] {
+                let p = f.agents.join(agent).join(open);
+                assert!(g.protects(&p).is_none(), "{}", p.display());
+            }
+            for shut in [
+                "agent.json",
+                "home/.gitconfig",
+                "workspace",
+                "worktrees",
+                "secrets/workspace/x",
+                "home/workspace/x",
+            ] {
+                let p = f.agents.join(agent).join(shut);
+                assert!(g.protects(&p).is_some(), "{}", p.display());
+            }
+            assert!(g.check_command("rm -rf ../../worktrees", &wt).is_some());
+            assert!(g.check_command("echo x > ../../agent.json", &wt).is_some());
+        }
+        // Deeper or shallower than one folder of `dir` isn't opened.
+        for shut in ["workspace/x", "x/y/workspace/z"] {
+            let p = f.agents.join(shut);
+            assert!(g.protects(&p).is_some(), "{}", p.display());
+        }
+        // Other wildcard forms open nothing.
+        for odd in [
+            format!("!{a}/*/*/workspace/*"),
+            format!("!{a}/a*/workspace/*"),
+            format!("!{a}/*/work*/*"),
+            format!("!{a}/*/../a/workspace/*"),
+            format!("!{a}/*//*"),
+            "!relative/*/workspace/*".to_string(),
+        ] {
+            let g = Guard::new(&[a.clone(), format!("{a}/*"), odd.clone()], None);
+            let p = f.agents.join("a/workspace/x");
+            assert!(g.protects(&p).is_some(), "{odd}");
         }
     }
 

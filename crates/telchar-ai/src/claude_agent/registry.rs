@@ -520,8 +520,9 @@ struct Inner {
     /// Per session: why Claude Code refused the session's permission mode
     /// at the last turn's start (D113), once.
     mode_notices: Mutex<HashMap<String, String>>,
-    /// Per session: why a private folder was denied whole in Claude
-    /// Code's settings as its process started (#258), once.
+    /// Per session: why a folder with a carve-out in it (a private one,
+    /// #258, or the agents', #282) was denied whole in Claude Code's
+    /// settings as its process started, once.
     settings_notices: Mutex<HashMap<String, String>>,
     /// Notices that a change waits for background agents to end (D109,
     /// Q6), taken by Telchar's session.
@@ -1908,8 +1909,9 @@ impl Registry {
         self.0.mode_notices.lock().unwrap().remove(session_id)
     }
 
-    /// A notice for `session_id`'s user, once: a private folder Claude
-    /// Code's settings deny whole, since Telchar couldn't list it (#258).
+    /// A notice for `session_id`'s user, once: a folder with a carve-out
+    /// in it that Claude Code's settings deny whole, since Telchar couldn't
+    /// list it (#258, #282).
     pub fn take_settings_notice(&self, session_id: &str) -> Option<String> {
         self.0.settings_notices.lock().unwrap().remove(session_id)
     }
