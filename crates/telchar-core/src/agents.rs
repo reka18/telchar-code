@@ -3206,20 +3206,24 @@ pub fn running() -> Option<Layout> {
 }
 
 /// Protected entries ([`protected_in`]'s, among others) as Claude Code's
-/// own tools take them (D96, #282): every carve-out in an agents' folder
-/// in `roots` left out but those of agent `me`, the one running, if any.
+/// own tools take them (D96, #282), the same whatever agents there are,
+/// so an agent made or removed between two turns doesn't start a new
+/// Claude Code process (#257). In each agents' folder in `roots`:
 ///
-/// Claude Code has no exception to a deny rule, so its settings name the
-/// paths around a carve-out one by one
-/// (`telchar_ai::claude_agent::query::Own::rules`); only the running
-/// agent's own `workspace` and `worktrees` need to stay open there.
-/// Another agent's folder is denied whole, and so is the whole folder in
-/// a session that isn't an agent's. It keeps the entries the same
-/// whatever agents there are, so an agent made or removed between two
-/// turns doesn't start a new Claude Code process (#257). Telchar's hook,
-/// which takes the same entries, then protects every other agent's
-/// folder whole too, one made later included; Telchar's own tools keep
-/// every agent's carve-outs.
+/// - every agent's carve-outs as one wildcard entry each,
+///   `!<root>/*/workspace/*` and `!<root>/*/worktrees/*`, in place of
+///   one per agent: Telchar's hook keeps D101's carve-outs for every
+///   agent, one made later included, as Telchar's own tools do;
+/// - for agent `me`, the one running, if any: its own carve-outs by name,
+///   and its own `agent.json`, `agent.log`, `home` and `secrets` whether
+///   they're there yet or not.
+///
+/// Claude Code's rules (`telchar_ai::claude_agent::query::Own::rules`)
+/// read only the carve-outs by name, since Claude Code has no exception
+/// to a deny rule: the paths around `me`'s are named one by one, every
+/// other agent's folder is denied whole, and so is the whole agents'
+/// folder in a session that isn't an agent's. The wildcard entries are
+/// the hook's alone.
 pub fn for_claude(entries: Vec<String>, roots: &[PathBuf], me: Option<&Layout>) -> Vec<String> {
     let in_root = |e: &str| {
         roots
@@ -3230,12 +3234,26 @@ pub fn for_claude(entries: Vec<String>, roots: &[PathBuf], me: Option<&Layout>) 
         .into_iter()
         .filter(|e| !e.strip_prefix('!').is_some_and(in_root))
         .collect();
+    let mut push = |e: String| {
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    };
+    for r in roots {
+        for work in ["workspace", "worktrees"] {
+            push(format!("!{}/*/{work}/*", r.display()));
+        }
+    }
     if let Some(me) = me {
         for open in [me.workspace(), me.worktrees()] {
-            let e = format!("!{}/*", open.display());
-            if !out.contains(&e) {
-                out.push(e);
-            }
+            push(format!("!{}/*", open.display()));
+        }
+        for file in [me.answers(), me.log()] {
+            push(file.display().to_string());
+        }
+        for dir in [me.home(), me.secrets()] {
+            push(dir.display().to_string());
+            push(format!("{}/*", dir.display()));
         }
     }
     out

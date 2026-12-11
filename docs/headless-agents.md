@@ -678,10 +678,13 @@ folder holding them, and the hook Claude Code runs when it uses its own
 tools ([D96](../DECISIONLOG.md#d96)). Otherwise an agent could loosen its
 own permissions or give itself a key.
 
-An agent on Claude Code's own tools gets Claude Code's deny rules for
-them as well, and there only its own `workspace` and `worktrees` stay
-open: every other agent's folder is denied whole, its own `workspace`
-included. See [Claude Code's own
+The hook Claude Code runs keeps these carve-outs on every route, for
+every agent, one made later included. An agent on Claude Code's own
+tools also gets Claude Code's deny rules for them, which are narrower:
+there only its own `workspace` and `worktrees` stay open, and every
+other agent's folder is denied whole, that agent's `workspace`
+included. Another agent made later, or a new file in the agent's own
+folder, is covered by the hook alone. See [Claude Code's own
 tools](permissions.md#claude-codes-own-tools) for how.
 
 ## Whom it answers

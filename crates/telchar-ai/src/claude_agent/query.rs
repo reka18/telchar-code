@@ -208,6 +208,21 @@ enum Deny {
     Changes,
 }
 
+/// How many bytes of settings `path`'s rules come to ([`listed`]): for
+/// each tool, `Tool(//<path>)` and `Tool(//<path>/**)` with the path
+/// escaped ([`escape`]) and then as JSON (quotes, a `\` doubled again),
+/// and the commas between them.
+fn rule_bytes(path: &str, deny: Deny) -> usize {
+    let tools: &[&str] = match deny {
+        Deny::Reads => &["Read"],
+        Deny::Changes => &CHANGES,
+    };
+    // `"Tool(/` + the escaped path as JSON (its quotes counted there) +
+    // `)"` and a comma; again with `/**`.
+    let json = serde_json::to_string(&escape(path)).map_or(0, |j| j.len());
+    tools.iter().map(|t| 2 * (t.len() + json + 4) + 3).sum()
+}
+
 /// What the session is told when protected folder `dir`, with a carve-out
 /// in it, was denied whole.
 fn changes_problem(dir: &std::path::Path, why: &str) -> String {
@@ -289,10 +304,7 @@ fn listed(
     }
     let whole = |out: &mut Vec<PathBuf>, size: &mut usize| {
         let p = dir.to_str().ok_or("a name that isn't UTF-8")?;
-        *size += match deny {
-            Deny::Reads => 2 * p.len() + 20,
-            Deny::Changes => 6 * p.len() + 80,
-        };
+        *size += rule_bytes(p, deny);
         if *size > MAX_LISTED {
             return Err(format!("more than {MAX_LISTED} bytes of rules"));
         }
@@ -1166,12 +1178,15 @@ mod tests {
         assert!(deny.iter().all(|d| !d.starts_with("Read(")), "{deny:?}");
     }
 
-    /// A session that isn't a headless agent's has no carve-out in the
-    /// agents' folder: it's denied whole, as before (#282).
+    /// A session that isn't a headless agent's has no carve-out by name
+    /// in the agents' folder, only the hook's wildcard ones, which no rule
+    /// reads: it's denied whole, as before (#282).
     #[test]
     fn without_a_carve_out_the_agents_folder_is_denied_whole() {
         let (_t, r, entries) = agents();
-        let (deny, problems) = rules_of(entries[..2].to_vec());
+        let mut entries = entries[..2].to_vec();
+        entries.extend([format!("!{r}/*/workspace/*"), format!("!{r}/*/worktrees/*")]);
+        let (deny, problems) = rules_of(entries);
         assert!(problems.is_empty(), "{problems:?}");
         let mut want = Vec::new();
         for rule in [format!("/{r}"), format!("/{r}/**")] {
@@ -1257,6 +1272,61 @@ mod tests {
                     '*' | '?' | '[' | ']' => panic!("{d}"),
                     _ => {}
                 }
+            }
+        }
+    }
+
+    /// Past [`MAX_LISTED`] of rules, the agents' folder is denied whole,
+    /// its running agent's workspace too, and the session is told.
+    #[test]
+    fn too_many_agents_deny_the_folder_whole() {
+        let (_t, r, entries) = agents();
+        // Each folder's six rules come to more than 1500 bytes.
+        let long = "x".repeat(200);
+        for i in 0..(MAX_LISTED / 1500 + 1) {
+            std::fs::create_dir(Path::new(&r).join(format!("{long}{i:06}"))).unwrap();
+        }
+        let (deny, problems) = rules_of(entries);
+        assert!(deny.contains(&format!("Edit(/{r})")), "{deny:?}");
+        assert!(deny.contains(&format!("Edit(/{r}/**)")), "{deny:?}");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("workspace"), "{problems:?}");
+    }
+
+    /// The listings share one [`MAX_LISTED`]: when the agents' folder,
+    /// listed first, comes to it, it's denied whole and the sessions'
+    /// buckets after it fail closed too, each with its own notice.
+    #[test]
+    fn the_listings_share_one_cap() {
+        let (_a, r, mut entries) = agents();
+        let long = "x".repeat(200);
+        for i in 0..(MAX_LISTED / 1500 + 1) {
+            std::fs::create_dir(Path::new(&r).join(format!("{long}{i:06}"))).unwrap();
+        }
+        let (_b, sessions, buckets) = buckets();
+        entries.extend(buckets);
+        let (deny, problems) = rules_of(entries);
+        assert!(deny.contains(&format!("Edit(/{r})")), "{deny:?}");
+        assert!(deny.contains(&format!("Read(/{sessions})")), "{deny:?}");
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains(&r), "{problems:?}");
+        assert!(problems[1].contains(&sessions), "{problems:?}");
+    }
+
+    /// The size counted for a path is what its rules come to in the
+    /// settings file, escaping and JSON included, never less.
+    #[test]
+    fn the_size_counted_is_the_settings_size() {
+        for p in ["/data/agents/a", "/d/a\\b \"q\"/*[x]?/trail "] {
+            for (deny, tools) in [(Deny::Reads, &["Read"][..]), (Deny::Changes, &CHANGES[..])] {
+                let rule = rule_path(&escape(p));
+                let rules: Vec<String> = tools
+                    .iter()
+                    .flat_map(|t| [format!("{t}({rule})"), format!("{t}({rule}/**)")])
+                    .collect();
+                // In a list, each with its comma.
+                let text = serde_json::to_string(&rules).unwrap();
+                assert_eq!(rule_bytes(p, deny), text.len() - 2 + 1, "{p}");
             }
         }
     }

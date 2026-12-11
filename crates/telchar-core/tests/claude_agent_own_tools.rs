@@ -494,7 +494,8 @@ fn unchangeable(deny: &[String], path: &std::path::Path) -> bool {
 
 /// #282: a headless agent on Claude Code's own tools may change its own
 /// `workspace` and `worktrees` as far as Claude Code's rules go; its
-/// config, its saved logins and the other agents' folders it may not. An
+/// config, its saved logins, its log and keys (there yet or not) and the
+/// other agents' folders it may not. An
 /// agent made between turns starts no new process (#257), and Telchar's
 /// hook, not a rule, covers it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -515,6 +516,9 @@ async fn a_headless_agents_own_work_is_open_in_claude_codes_rules() {
         "me/agent.json",
         "me/home/.local/share/telchar/auth.json",
         "other/workspace/notes.md",
+        // Its own files that aren't there yet are named all the same.
+        "me/agent.log",
+        "me/secrets/key",
     ] {
         assert!(unchangeable(&deny, &root.join(shut)), "{shut}: {deny:?}");
     }

@@ -705,14 +705,12 @@ fn the_protected_entries_cover_the_folder_and_carve_out_each_agents_work() {
     assert!(g.protects(&svc).is_some());
 }
 
-/// #282: on Claude Code's own tools only the running agent's own
-/// `workspace` and `worktrees` stay carved out, the same entries whatever
-/// agents there are (an agent made between turns restarts nothing, #257);
-/// a session that isn't an agent's has none. Telchar's hook, which takes
-/// them, then keeps every other agent's folder whole, one made later
-/// included.
+/// #282: on Claude Code's own tools the entries are the same whatever
+/// agents there are (an agent made between turns restarts nothing,
+/// #257): every agent's carve-outs as one wildcard each, and the running
+/// agent's own by name, with its own files, there yet or not.
 #[test]
-fn claude_codes_entries_carve_out_only_the_running_agents_work() {
+fn claude_codes_entries_are_the_same_whatever_agents_there_are() {
     let w = world();
     let u = user(&w);
     for n in ["a", "me"] {
@@ -727,11 +725,24 @@ fn claude_codes_entries_carve_out_only_the_running_agents_work() {
     assert_eq!(
         carved,
         [
+            &format!("!{r}/*/workspace/*"),
+            &format!("!{r}/*/worktrees/*"),
             &format!("!{r}/me/workspace/*"),
-            &format!("!{r}/me/worktrees/*")
+            &format!("!{r}/me/worktrees/*"),
         ]
     );
-    assert!(p.contains(&r) && p.contains(&format!("{r}/*")), "{p:?}");
+    for e in [
+        r.clone(),
+        format!("{r}/*"),
+        format!("{r}/me/agent.json"),
+        format!("{r}/me/agent.log"),
+        format!("{r}/me/home"),
+        format!("{r}/me/home/*"),
+        format!("{r}/me/secrets"),
+        format!("{r}/me/secrets/*"),
+    ] {
+        assert!(p.contains(&e), "{e} not in {p:?}");
+    }
     // Another agent made later: the same entries.
     save(&w.root, &Answers::new("c"), Mode::New, &u).unwrap();
     assert_ne!(
@@ -740,20 +751,74 @@ fn claude_codes_entries_carve_out_only_the_running_agents_work() {
         "Telchar's own gate lists it"
     );
     assert_eq!(for_claude(protected_in(roots, &[]), roots, Some(&me)), p);
-    let g = telchar_ai::claude_agent::guard::Guard::new(&p, Some(w.home.clone()));
-    assert!(g.protects(&w.root.join("me/workspace/x.rs")).is_none());
-    assert!(g.protects(&w.root.join("me/worktrees/r/t/x.rs")).is_none());
-    assert!(g.protects(&w.root.join("me/agent.json")).is_some());
-    assert!(g.protects(&w.root.join("a/workspace/x.rs")).is_some());
-    assert!(g.protects(&w.root.join("c/workspace/x.rs")).is_some());
-    // Not an agent's session: no carve-out, before or after.
-    let fg = for_claude(protected_in(roots, &[]), roots, None);
-    assert!(!fg.iter().any(|e| e.starts_with('!')), "{fg:?}");
+    // Not an agent's session: only the wildcards, before or after.
+    let fg = for_claude(before, roots, None);
+    assert_eq!(fg, for_claude(protected_in(roots, &[]), roots, None));
+    let carved: Vec<&String> = fg.iter().filter(|e| e.starts_with('!')).collect();
+    assert_eq!(
+        carved,
+        [
+            &format!("!{r}/*/workspace/*"),
+            &format!("!{r}/*/worktrees/*")
+        ]
+    );
     assert!(fg.contains(&r) && fg.contains(&format!("{r}/*")), "{fg:?}");
+    assert!(!fg.iter().any(|e| e.contains("/me/")), "{fg:?}");
     // Other entries are kept as they are, a `!` outside the agents'
     // folders included.
     let other = vec!["/x/hosting.json".to_string(), "!/x/open/*".into()];
-    assert_eq!(for_claude(other.clone(), roots, None), other);
+    assert!(for_claude(other.clone(), roots, None).starts_with(&other));
+}
+
+/// #282: Telchar's hook on Claude Code's route, which takes those
+/// entries, keeps D101's carve-outs for every agent, one made later
+/// included: a shell command in any agent's worktree runs, in a
+/// foreground session and in a headless agent's alike, and no agent's
+/// config may be changed.
+#[test]
+fn claude_codes_hook_keeps_every_agents_carve_outs() {
+    use telchar_ai::claude_agent::guard::Guard;
+    let w = world();
+    let u = user(&w);
+    for n in ["a", "me"] {
+        save(&w.root, &Answers::new(n), Mode::New, &u).unwrap();
+    }
+    let roots = std::slice::from_ref(&w.root);
+    let me = Layout::new(&w.root, "me").unwrap();
+    let headless = Guard::new(
+        &for_claude(protected_in(roots, &[]), roots, Some(&me)),
+        Some(w.home.clone()),
+    );
+    let foreground = Guard::new(
+        &for_claude(protected_in(roots, &[]), roots, None),
+        Some(w.home.clone()),
+    );
+    // An agent made after the entries were.
+    save(&w.root, &Answers::new("later"), Mode::New, &u).unwrap();
+    for g in [&headless, &foreground] {
+        for agent in ["a", "me", "later"] {
+            let wt = w.root.join(agent).join("worktrees/t1");
+            std::fs::create_dir_all(&wt).unwrap();
+            for ok in ["ls", "git status", "cargo test", "echo x > notes.md"] {
+                assert!(g.check_command(ok, &wt).is_none(), "{agent}: {ok}");
+            }
+            for open in ["workspace/x.rs", "worktrees/t1/src/x.rs"] {
+                let p = w.root.join(agent).join(open);
+                assert!(g.protects(&p).is_none(), "{}", p.display());
+            }
+            for shut in ["agent.json", "home/.gitconfig", "secrets/key"] {
+                let p = w.root.join(agent).join(shut);
+                assert!(g.protects(&p).is_some(), "{}", p.display());
+                let input = serde_json::json!({"file_path": p.display().to_string()});
+                assert!(g.check("Edit", &input, &wt).is_some(), "{}", p.display());
+                assert!(
+                    g.check_command("echo x > ../../agent.json", &wt).is_some(),
+                    "{agent}"
+                );
+            }
+            assert!(g.check_command("rm -rf ../../worktrees", &wt).is_some());
+        }
+    }
 }
 
 #[test]
