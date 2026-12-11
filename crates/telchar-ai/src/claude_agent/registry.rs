@@ -2,11 +2,29 @@
 //! Telchar session, kept between requests, and a throwaway one for each
 //! side call (a title, a summary, a compaction).
 //!
-//! A process stops after [`Timing::idle`] without requests, except while
-//! a turn waits for tool results: subagents, permission prompts and
-//! questions can take longer than that, and stopping then would record the
-//! calls as refused. Once Telchar stops running the session
-//! ([`Registry::idle`]) the timer starts.
+//! A session's process lives as long as the session, as Claude Code's own
+//! does (#257): its MCP servers stay connected, and what Claude Code holds
+//! for the session (folders and rules added "for this session") lasts
+//! between turns. It is stopped ("retired") only when
+//!
+//! - a request needs a different launch ([`LaunchKey`]: the system prompt,
+//!   Telchar's tools, the folder, the connection, the output limit, the
+//!   protected paths), or a history Claude Code's process can't switch to
+//!   (an undo, a branch, a compaction);
+//! - it exited by itself;
+//! - another process needs its slot ([`Pool::max_processes`]);
+//! - its session closed ([`Registry::session_closed`]: the last front end
+//!   holding it let it go; a request running then ends first) or moved to
+//!   another provider ([`Registry::session_left`]), or Telchar closed the
+//!   registry (it quits: [`super::close_on_quit`]);
+//! - its parked turn (below) didn't take the interrupt.
+//!
+//! Each start and stop is written, with the reason, to
+//! [`PROCESS_LOG`] in the registry's storage folder.
+//!
+//! A turn left waiting for tool results once Telchar stopped running the
+//! session ([`Registry::idle`]) is interrupted after [`Timing::parked`],
+//! so it holds its slot no longer; the process goes on if it takes it.
 //!
 //! The pool ([`Pool`]) bounds and warms these processes:
 //!
@@ -25,16 +43,16 @@
 //! - **The cap.** Every process holds a slot until its child is reaped,
 //!   and at most [`Pool::max_processes`] slots are taken. To make room a
 //!   spare is stopped first, then the least recently used idle session's
-//!   process (as its idle timer would stop it: it resumes next time). A
-//!   running or parked turn is never stopped for room: the request waits
-//!   for one to finish, failing after [`Timing::queue`].
+//!   process (it resumes its Claude session next time). A running or
+//!   parked turn is never stopped for room: the request waits for one to
+//!   finish, failing after [`Timing::queue`]. An unclaimed spare stops
+//!   after [`Timing::spare`].
 //! - **Background agents** (D109). Claude Code's background agents and
 //!   workflows run on in its process after their turn. A process running
-//!   one isn't idle: its idle timer waits for them (5 minutes after the
-//!   last one ends, with no turn, it stops as before) and it is never
-//!   stopped for room, so it holds its slot like a running turn; a request
-//!   that finds every slot held fails after [`Timing::queue`], naming the
-//!   sessions whose agents hold them. No other cap applies.
+//!   one isn't idle: it is never stopped for room, so it holds its slot
+//!   like a running turn; a request that finds every slot held fails after
+//!   [`Timing::queue`], naming the sessions whose agents hold them. No
+//!   other cap applies.
 //! - **Prewarm** starts a session's process as its turn begins, exactly as
 //!   the turn would (resuming its Claude session or starting a new one);
 //!   the turn still decides everything about the history, and stops a
@@ -63,6 +81,89 @@ use tokio::sync::watch;
 
 /// The error of a request that was cancelled.
 pub const CANCELLED: &str = "cancelled";
+
+/// The file in the registry's storage folder each process start and stop
+/// is written to, with the reason (#257).
+pub const PROCESS_LOG: &str = "processes.log";
+
+/// How big [`PROCESS_LOG`] grows before it is moved to `processes.log.1`
+/// (replacing the one before) and started again.
+pub const PROCESS_LOG_MAX: u64 = 1 << 20;
+
+/// Why a `claude` process was stopped ("retired"), as the log says it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Why {
+    /// A request needs a different launch: the parts that changed.
+    Launch(Vec<&'static str>),
+    /// The history changed in a way the process can't follow: an undo, a
+    /// branch or a compaction (a new Claude session, or a branch of it).
+    History,
+    /// A parked turn's tool results weren't in the next request.
+    Results,
+    /// It exited by itself: its exit code, `None` for a signal.
+    Exited(Option<i32>),
+    /// Its slot was needed for another process.
+    Evicted,
+    /// Its session closed: the last front end holding it let it go.
+    SessionClosed,
+    /// Its session moved to another provider.
+    ProviderChanged,
+    /// Telchar closed the registry (quitting, or a new login).
+    Closing,
+    /// It did not start, or started without Telchar's guard (D96).
+    Failed(&'static str),
+    /// A side call's throwaway process, done.
+    SideCall,
+    /// An unclaimed spare's time ran out, or the pool keeps fewer now.
+    Spare,
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Why::Launch(parts) => write!(f, "launch changed ({})", parts.join(", ")),
+            Why::History => f.write_str("history changed (an undo, a branch or a compaction)"),
+            Why::Results => f.write_str("the tool results its turn waited for weren't sent"),
+            Why::Exited(Some(c)) => write!(f, "exited with code {c}"),
+            Why::Exited(None) => f.write_str("ended by a signal"),
+            Why::Evicted => f.write_str("evicted to make room (claude_agent.max_processes)"),
+            Why::SessionClosed => f.write_str("session closed"),
+            Why::ProviderChanged => f.write_str("the session moved to another provider"),
+            Why::Closing => f.write_str("Telchar closed its Claude Code processes"),
+            Why::Failed(what) => write!(f, "failed: {what}"),
+            Why::SideCall => f.write_str("side call done"),
+            Why::Spare => f.write_str("spare not needed"),
+        }
+    }
+}
+
+/// Write one line to the registry's [`PROCESS_LOG`]: when, which session
+/// and process, and `what` happened. Best effort: a log that can't be
+/// written never fails a request.
+fn log_line(storage: &std::path::Path, session: Option<&str>, pid: Option<u32>, what: &str) {
+    use std::io::Write;
+    let path = storage.join(PROCESS_LOG);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > PROCESS_LOG_MAX) {
+        let _ = std::fs::rename(&path, storage.join(format!("{PROCESS_LOG}.1")));
+    }
+    if std::fs::create_dir_all(storage).is_err() {
+        return;
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let Ok(mut file) = o.open(&path) else {
+        return;
+    };
+    let when = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let session = session.unwrap_or("-");
+    let pid = pid.map_or_else(|| "-".to_string(), |p| p.to_string());
+    let _ = writeln!(file, "{when} session={session} pid={pid} {what}");
+}
 
 /// What the user is told when Claude Code refused permission mode `mode`
 /// (D113): its own reason, and that the mode stays as it was.
@@ -121,25 +222,24 @@ pub struct Request {
 }
 
 impl Request {
-    /// What needs a new process to change. Model and effort change on the
-    /// running one.
-    fn launch(&self) -> String {
-        let system = match &self.system {
-            System::Preset(s) => json!(["preset", s]),
-            System::Custom(s) => json!(["custom", s]),
-        };
-        json!([
-            self.max_output,
-            self.connection,
-            system,
-            self.tools
+    /// What needs a new process to change. Model, effort and permission
+    /// mode change on the running one.
+    pub fn launch(&self) -> LaunchKey {
+        LaunchKey {
+            max_output: self.max_output,
+            connection: self.connection.clone(),
+            system: self.system.clone(),
+            tools: self
+                .tools
                 .iter()
-                .map(|t| json!([t.name, t.description, t.parameters]))
-                .collect::<Vec<_>>(),
-            self.directory,
-            self.own.as_ref().map(|o| json!([o.read_only, o.protected])),
-        ])
-        .to_string()
+                .map(|t| (t.name.clone(), t.description.clone(), t.parameters.clone()))
+                .collect(),
+            directory: self.directory.clone(),
+            own: self
+                .own
+                .as_ref()
+                .map(|o| (o.read_only, o.protected.clone())),
+        }
     }
 
     /// The same request on Telchar's tools.
@@ -166,6 +266,58 @@ impl Request {
     }
 }
 
+/// What a `claude` was launched with that it can't change while it runs
+/// (see [`Request::launch`]): a request that differs in any of it needs a
+/// new process. Compared by value: JSON (a tool's parameters) is equal
+/// whatever order its keys were built in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchKey {
+    max_output: Option<u32>,
+    connection: BTreeMap<String, String>,
+    system: System,
+    /// Each of Telchar's tools offered: name, description, parameters.
+    tools: Vec<(String, String, Value)>,
+    directory: Option<PathBuf>,
+    /// Claude Code's own tools: read-only, and the protected paths.
+    own: Option<(bool, Vec<String>)>,
+}
+
+impl LaunchKey {
+    /// The names of the parts that differ from `other`, for the log: never
+    /// their values (the connection may carry a header's secret).
+    pub fn changed(&self, other: &LaunchKey) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.max_output != other.max_output {
+            out.push("output limit");
+        }
+        if self.connection != other.connection {
+            out.push("connection");
+        }
+        if self.system != other.system {
+            out.push("system prompt");
+        }
+        if self.tools != other.tools {
+            out.push("Telchar's tools");
+        }
+        if self.directory != other.directory {
+            out.push("folder");
+        }
+        match (&self.own, &other.own) {
+            (Some(a), Some(b)) => {
+                if a.0 != b.0 {
+                    out.push("read-only");
+                }
+                if a.1 != b.1 {
+                    out.push("protected paths");
+                }
+            }
+            (None, None) => {}
+            _ => out.push("whose tools"),
+        }
+        out
+    }
+}
+
 struct Live {
     session: Arc<Session>,
     pending: Arc<Pending>,
@@ -174,7 +326,7 @@ struct Live {
     own: bool,
     model: String,
     effort: Option<String>,
-    launch: String,
+    launch: LaunchKey,
     /// The calls a parked turn waits on.
     waiting: Option<Vec<String>>,
     /// Started for a new Claude session rather than resuming one.
@@ -251,10 +403,14 @@ fn keep(leftover: &Leftovers, turns: Vec<OwnTurn>) {
 
 struct Entry {
     state: tokio::sync::Mutex<EntryState>,
-    /// Bumped to disarm the idle timer.
-    idle: AtomicU64,
+    /// Bumped to disarm the timer of a parked turn Telchar left.
+    parked: AtomicU64,
     /// Cancels the running request.
     active: Mutex<Option<watch::Sender<bool>>>,
+    /// The session was let go while a request ran or held the state: why,
+    /// for whoever holds it next to retire the process (#257). A new
+    /// request clears it.
+    closed: Mutex<Option<Why>>,
     /// When it was last used (the registry's clock), for eviction.
     used: AtomicU64,
     /// The process bound now, to read what it runs without waiting for a
@@ -302,8 +458,9 @@ impl Default for Entry {
                 leftover: leftover.clone(),
                 ..EntryState::default()
             }),
-            idle: AtomicU64::new(0),
+            parked: AtomicU64::new(0),
             active: Mutex::default(),
+            closed: Mutex::default(),
             used: AtomicU64::new(0),
             current: Mutex::default(),
             leftover,
@@ -359,6 +516,9 @@ struct Inner {
     /// Per session: why Claude Code refused the session's permission mode
     /// at the last turn's start (D113), once.
     mode_notices: Mutex<HashMap<String, String>>,
+    /// Per session: why a private folder was denied whole in Claude
+    /// Code's settings as its process started (#258), once.
+    settings_notices: Mutex<HashMap<String, String>>,
     /// Notices that a change waits for background agents to end (D109,
     /// Q6), taken by Telchar's session.
     deferred: Mutex<HashMap<String, String>>,
@@ -434,6 +594,11 @@ fn note_restart(st: &EntryState) {
             live.session.board().set_why(&t.id, STOPPED_RESTART);
         }
     }
+}
+
+/// The launch of the entry's process, if it has one.
+fn live_key(st: &EntryState) -> Option<LaunchKey> {
+    st.process.as_ref().map(|l| l.launch.clone())
 }
 
 async fn stop(st: &mut EntryState) {
@@ -876,6 +1041,7 @@ impl Registry {
             queued: watch::channel(0).0,
             notices: Mutex::default(),
             mode_notices: Mutex::default(),
+            settings_notices: Mutex::default(),
             deferred: Mutex::default(),
         }))
     }
@@ -908,9 +1074,10 @@ impl Registry {
             spares.drain(..n).collect()
         };
         if !surplus.is_empty() {
+            let me = self.clone();
             self.background(async move {
                 for s in surplus {
-                    s.live.session.stop().await;
+                    me.retire_live(s.live, None, Why::Spare).await;
                 }
             });
         }
@@ -1017,6 +1184,59 @@ impl Registry {
         self.0.clock.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    /// Write `what` happened to `session`'s process `pid` to the log.
+    fn log(&self, session: Option<&str>, pid: Option<u32>, what: &str) {
+        log_line(&self.0.io.storage, session, pid, what);
+    }
+
+    /// Stop `session`'s process (if it has one) for `why`, saying so in
+    /// the log.
+    async fn retire(&self, st: &mut EntryState, session: Option<&str>, why: Why) {
+        // One that exited by itself was logged as it did.
+        if let Some(live) = st
+            .process
+            .as_ref()
+            .filter(|l| l.session.exit_code().is_none())
+        {
+            self.log(session, live.session.pid(), &format!("stopped: {why}"));
+        }
+        stop(st).await;
+    }
+
+    /// Log `session`'s exit if it ends by itself, not stopped by Telchar
+    /// (whose stops are logged with their reason, [`Registry::retire`]).
+    fn log_exit(&self, session: &Arc<Session>, id: Option<String>) {
+        let weak = Arc::downgrade(session);
+        let mut changed = session.board().watch();
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                changed.mark_unchanged();
+                let Some(s) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(code) = s.exit_code() {
+                    if !s.stopping() {
+                        let why = Why::Exited(code);
+                        me.log(id.as_deref(), s.pid(), &format!("stopped: {why}"));
+                    }
+                    return;
+                }
+                drop(s);
+                if changed.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Stop a process that isn't bound to a session's entry (a spare, or
+    /// one a request could not use) for `why`, saying so in the log.
+    async fn retire_live(&self, live: Live, session: Option<&str>, why: Why) {
+        self.log(session, live.session.pid(), &format!("stopped: {why}"));
+        live.session.stop().await;
+    }
+
     /// A slot, if one is free now.
     fn try_slot(&self) -> Option<Slot> {
         let max = self.pool().max_processes;
@@ -1104,27 +1324,28 @@ impl Registry {
     }
 
     /// Stop one process to make room: a spare first (it never carried a
-    /// conversation), else the least recently used idle session's, as its
-    /// idle timer would. False when every process is busy.
+    /// conversation), else the least recently used idle session's (it
+    /// resumes its Claude session next time). False when every process is
+    /// busy.
     async fn make_room(&self) -> bool {
         let spare = {
             let mut spares = self.0.spares.lock().unwrap();
             (!spares.is_empty()).then(|| spares.remove(0))
         };
         if let Some(s) = spare {
-            s.live.session.stop().await;
+            self.retire_live(s.live, None, Why::Evicted).await;
             return true;
         }
-        let mut all: Vec<(u64, Arc<Entry>)> = self
+        let mut all: Vec<(u64, String, Arc<Entry>)> = self
             .0
             .entries
             .lock()
             .unwrap()
-            .values()
-            .map(|e| (e.used.load(Ordering::SeqCst), e.clone()))
+            .iter()
+            .map(|(id, e)| (e.used.load(Ordering::SeqCst), id.clone(), e.clone()))
             .collect();
-        all.sort_by_key(|(used, _)| *used);
-        for (_, e) in all {
+        all.sort_by_key(|(used, _, _)| *used);
+        for (_, id, e) in all {
             if e.active.lock().unwrap().is_some() {
                 continue;
             }
@@ -1140,8 +1361,8 @@ impl Registry {
             if !idle {
                 continue;
             }
-            e.idle.fetch_add(1, Ordering::SeqCst);
-            stop(&mut st).await;
+            e.parked.fetch_add(1, Ordering::SeqCst);
+            self.retire(&mut st, Some(&id), Why::Evicted).await;
             return true;
         }
         false
@@ -1193,15 +1414,47 @@ impl Registry {
             session: Mutex::new(request.session_id.clone()),
             board: board.clone(),
         });
+        // Its settings go in a file: they grow with the sessions' buckets
+        // past what one argument may hold. The file is removed once the
+        // process is reaped; its name isn't part of the launch key.
+        let settings = match &launch.own {
+            Some(o) => {
+                let (value, problems) = o.rules();
+                let file =
+                    super::query::write_settings(&self.0.io.storage.join("settings"), &value)
+                        .map_err(|e| format!("could not write Claude Code's settings: {e}"))?;
+                launch.settings_path = Some(file.path().to_path_buf());
+                if let (false, Some(id)) = (problems.is_empty(), &request.session_id) {
+                    self.0
+                        .settings_notices
+                        .lock()
+                        .unwrap()
+                        .insert(id.clone(), problems.join(" "));
+                }
+                Some(file)
+            }
+            None => None,
+        };
         let session = Session::start(
             &launch,
             Arc::new(handler.clone()),
-            Some(Box::new(slot)),
+            Some(Box::new((slot, settings))),
             board,
         )?;
         self.0.started.fetch_add(1, Ordering::SeqCst);
+        self.log(
+            request.session_id.as_deref(),
+            session.pid(),
+            if fresh {
+                "started: a new Claude session"
+            } else {
+                "started: resuming its Claude session"
+            },
+        );
+        let session = Arc::new(session);
+        self.log_exit(&session, request.session_id.clone());
         Ok(Live {
-            session: Arc::new(session),
+            session,
             pending,
             handler,
             own: request.own.is_some(),
@@ -1267,11 +1520,12 @@ impl Registry {
         live.refill = false;
         let id = self.tick();
         self.0.spares.lock().unwrap().push(Spare { id, live });
-        // An unclaimed spare stops after the idle time, as a session's does.
+        // An unclaimed spare stops after a while: it never carried a
+        // conversation, so nothing is lost.
         let me = self.clone();
-        let idle = self.0.timing.idle;
+        let after = self.0.timing.spare;
         tokio::spawn(async move {
-            tokio::time::sleep(idle).await;
+            tokio::time::sleep(after).await;
             let spare = {
                 let mut spares = me.0.spares.lock().unwrap();
                 spares
@@ -1280,7 +1534,7 @@ impl Registry {
                     .map(|i| spares.remove(i))
             };
             if let Some(s) = spare {
-                s.live.session.stop().await;
+                me.retire_live(s.live, None, Why::Spare).await;
             }
         });
     }
@@ -1370,7 +1624,6 @@ impl Registry {
         entry.used.store(self.tick(), Ordering::SeqCst);
         drop(st);
         self.0.prewarmed.fetch_add(1, Ordering::SeqCst);
-        self.arm_idle(&entry);
         self.0.slots.bump();
         Warm::Bound
     }
@@ -1514,8 +1767,12 @@ impl Registry {
                 return Err(CANCELLED.into());
             }
         };
-        entry.idle.fetch_add(1, Ordering::SeqCst);
+        entry.parked.fetch_add(1, Ordering::SeqCst);
         entry.used.store(self.tick(), Ordering::SeqCst);
+        // The session is in use again: a close before this request
+        // started is over (#257). Before `active`, so a close that sees no
+        // request running waits for the state and finds its mark.
+        entry.closed.lock().unwrap().take();
         *entry.active.lock().unwrap() = Some(close_tx);
         // Reports a turn took that Telchar's session never collected (its
         // step failed after them) are stale now.
@@ -1590,6 +1847,12 @@ impl Registry {
         self.0.mode_notices.lock().unwrap().remove(session_id)
     }
 
+    /// A notice for `session_id`'s user, once: a private folder Claude
+    /// Code's settings deny whole, since Telchar couldn't list it (#258).
+    pub fn take_settings_notice(&self, session_id: &str) -> Option<String> {
+        self.0.settings_notices.lock().unwrap().remove(session_id)
+    }
+
     /// Claude Code's permission mode in `session_id`'s process, as Claude
     /// Code last said (D113): `None` with no process, or before it said.
     pub fn permission_mode(&self, session_id: &str) -> Option<String> {
@@ -1658,75 +1921,85 @@ impl Registry {
         entry.active.lock().unwrap().take();
         entry.used.store(self.tick(), Ordering::SeqCst);
         if request.session_id.is_none() {
-            stop(st).await;
+            self.retire(st, None, Why::SideCall).await;
             if let Some(r) = st.record.take() {
                 let _ = self.0.io.transcripts().remove(&r.claude_session_id);
             }
             self.forget(entry, request);
             return;
         }
+        // The session was let go while this request ran (#257).
+        let closed = entry.closed.lock().unwrap().take();
+        if let Some(why) = closed {
+            entry.parked.fetch_add(1, Ordering::SeqCst);
+            self.retire(st, request.session_id.as_deref(), why).await;
+            return;
+        }
         if let Some(live) = st.process.as_mut().filter(|l| l.refill) {
             live.refill = false;
             self.fill_later(request);
         }
-        // A turn waiting for tool results is still busy (see `idle`).
-        if st.process.as_ref().is_some_and(|p| p.waiting.is_some()) {
-            return;
-        }
-        self.arm_idle(entry);
+        // The process stays for the session's next turn (#257): there is
+        // no idle limit. A parked turn waits for Telchar's tools (see
+        // `idle`).
     }
 
-    /// Stop the entry's process after the idle time, unless a request
-    /// comes first. While its background agents run (or a turn Claude Code
-    /// started by itself), it waits for them, then for the idle time again
-    /// (D109).
-    fn arm_idle(&self, entry: &Arc<Entry>) {
-        let generation = entry.idle.fetch_add(1, Ordering::SeqCst) + 1;
+    /// Interrupt the entry's parked turn after [`Timing::parked`], unless
+    /// a request comes first: Telchar stopped running the session, so its
+    /// tool results won't come. The process stays; the interrupted turn no
+    /// longer holds its slot.
+    fn arm_parked(&self, entry: &Arc<Entry>, session_id: &str) {
+        let generation = entry.parked.fetch_add(1, Ordering::SeqCst) + 1;
         let entry = entry.clone();
-        let idle = self.0.timing.idle;
-        let slots = self.0.slots.clone();
+        let me = self.clone();
+        let session_id = session_id.to_string();
         tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(idle).await;
-                if entry.idle.load(Ordering::SeqCst) != generation {
-                    return;
-                }
-                let mut st = entry.state.lock().await;
-                if entry.idle.load(Ordering::SeqCst) != generation {
-                    return;
-                }
-                let busy = st
-                    .process
-                    .as_ref()
-                    .filter(|p| p.session.busy())
-                    .map(|p| p.session.clone());
-                let Some(session) = busy else {
-                    stop(&mut st).await;
-                    return;
-                };
-                drop(st);
-                let mut changed = session.board().watch();
-                loop {
-                    changed.mark_unchanged();
-                    if entry.idle.load(Ordering::SeqCst) != generation {
-                        return;
-                    }
-                    if !session.busy() {
-                        break;
-                    }
-                    if changed.changed().await.is_err() {
-                        break;
-                    }
-                }
-                // Idle again: a request waiting for a slot may now stop it
-                // for room; else the timer runs again.
-                slots.bump();
+            tokio::time::sleep(me.0.timing.parked).await;
+            if entry.parked.load(Ordering::SeqCst) != generation {
+                return;
             }
+            let mut st = entry.state.lock().await;
+            if entry.parked.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let Some(live) = st.process.as_ref() else {
+                return;
+            };
+            if live.waiting.is_none() || !live.session.running() || live.session.ended() {
+                return;
+            }
+            let pid = live.session.pid();
+            me.log(
+                Some(&session_id),
+                pid,
+                "interrupted a turn left waiting for tool results (the process stays)",
+            );
+            // One that won't take the interrupt would hold its slot for
+            // good: it stops instead.
+            let r = tokio::time::timeout(me.0.timing.parked, interrupt(&mut st)).await;
+            if !matches!(r, Ok(Ok(()))) {
+                let why =
+                    Why::Failed("its turn left waiting for tool results didn't take the interrupt");
+                if let Some(live) = st.process.as_ref() {
+                    me.log(
+                        Some(&session_id),
+                        live.session.pid(),
+                        &format!("stopped: {why}"),
+                    );
+                    // It doesn't answer: no interrupt on the way out.
+                    live.session.kill();
+                }
+                stop(&mut st).await;
+            }
+            drop(st);
+            // A request waiting for a slot may now stop it for room.
+            me.0.slots.bump();
         });
     }
 
     /// Telchar stopped running the session, so a turn still waiting for
-    /// tool results will not get them: its idle timer starts now.
+    /// tool results will not get them: it is interrupted after
+    /// [`Timing::parked`] unless a request comes first.
     pub async fn idle(&self, session_id: &str) {
         let Some(entry) = self.0.entries.lock().unwrap().get(session_id).cloned() else {
             return;
@@ -1739,7 +2012,7 @@ impl Registry {
         };
         if st.process.as_ref().is_some_and(|p| p.waiting.is_some()) {
             drop(st);
-            self.arm_idle(&entry);
+            self.arm_parked(&entry, session_id);
         }
     }
 
@@ -1750,29 +2023,33 @@ impl Registry {
         let _ = warming.wait_for(|n| *n == 0).await;
         let spares: Vec<Spare> = self.0.spares.lock().unwrap().drain(..).collect();
         for s in spares {
-            s.live.session.stop().await;
+            self.retire_live(s.live, None, Why::Closing).await;
         }
-        let all: Vec<Arc<Entry>> = {
+        let all: Vec<(Option<String>, Arc<Entry>)> = {
             let entries = self.0.entries.lock().unwrap();
             let temporary = self.0.temporary.lock().unwrap();
-            entries.values().chain(temporary.iter()).cloned().collect()
+            entries
+                .iter()
+                .map(|(id, e)| (Some(id.clone()), e.clone()))
+                .chain(temporary.iter().map(|e| (None, e.clone())))
+                .collect()
         };
-        for e in &all {
+        for (_, e) in &all {
             if let Some(c) = e.active.lock().unwrap().as_ref() {
                 let _ = c.send(true);
             }
         }
-        for e in &all {
+        for (id, e) in &all {
             let mut st = e.state.lock().await;
-            e.idle.fetch_add(1, Ordering::SeqCst);
-            stop(&mut st).await;
+            e.parked.fetch_add(1, Ordering::SeqCst);
+            self.retire(&mut st, id.as_deref(), Why::Closing).await;
         }
         self.0.entries.lock().unwrap().clear();
         // A spare a cancelled request asked for meanwhile.
         let _ = warming.wait_for(|n| *n == 0).await;
         let spares: Vec<Spare> = self.0.spares.lock().unwrap().drain(..).collect();
         for s in spares {
-            s.live.session.stop().await;
+            self.retire_live(s.live, None, Why::Closing).await;
         }
     }
 
@@ -1816,10 +2093,39 @@ impl Registry {
 
     /// The last front end holding `session_id` let it go (D109): stop its
     /// background agents and workflows with `stop_task`, each noted as
-    /// [`CLOSED_SESSION`]. The process then idles out as usual. (The
-    /// terminal UI asks first, Q3.)
+    /// [`CLOSED_SESSION`] (the terminal UI asks first, Q3), then its
+    /// process (#257), which resumes its Claude session if the session is
+    /// opened again. A request running by then (the session was opened
+    /// again meanwhile) keeps it.
     pub async fn session_closed(&self, session_id: &str) {
+        self.session_left(session_id, Why::SessionClosed).await;
+    }
+
+    /// [`Registry::session_closed`], for `why`: the session closed, or
+    /// moved to another provider. A request running then retires the
+    /// process as it ends; one that holds the state briefly, once it lets
+    /// go. A request that starts meanwhile (the session was opened again)
+    /// keeps it.
+    pub async fn session_left(&self, session_id: &str, why: Why) {
         self.stop_agents(session_id, CLOSED_SESSION).await;
+        let Some(entry) = self.0.entries.lock().unwrap().get(session_id).cloned() else {
+            return;
+        };
+        *entry.closed.lock().unwrap() = Some(why);
+        if entry.active.lock().unwrap().is_some() {
+            // The request retires it as it ends (`release`).
+            return;
+        }
+        let mut st = entry.state.lock().await;
+        // A request took the state first and saw the close, or a new one
+        // took it back.
+        let Some(why) = entry.closed.lock().unwrap().take() else {
+            return;
+        };
+        entry.parked.fetch_add(1, Ordering::SeqCst);
+        self.retire(&mut st, Some(session_id), why).await;
+        drop(st);
+        self.0.slots.bump();
     }
 
     /// Stop every running background agent and workflow of `session_id`'s
@@ -2079,9 +2385,12 @@ impl Registry {
         // running background agents too (D109, Q6), unless the terminal's
         // user agreed to stop them.
         let mut held = false;
+        let key = request.launch();
+        let sid = request.session_id.as_deref();
         if let Some(p) = &st.process {
             let parked = p.waiting.is_some() && p.session.running() && !request.tools.is_empty();
-            let changed = p.launch != request.launch();
+            let differs = p.launch.changed(&key);
+            let changed = !differs.is_empty();
             let agents = p.session.board().agents().len();
             held = changed && !p.session.ended() && agents > 0 && !restart;
             if held {
@@ -2108,7 +2417,7 @@ impl Registry {
                 if restart {
                     note_restart(st);
                 }
-                stop(st).await;
+                self.retire(st, sid, Why::Launch(differs)).await;
             }
         }
         let Some(session_id) = &request.session_id else {
@@ -2130,7 +2439,7 @@ impl Registry {
                 if restart {
                     note_restart(st);
                 }
-                stop(st).await;
+                self.retire(st, sid, Why::History).await;
                 let previous = st.record.take();
                 let start = if decision == Decision::Changed {
                     self.branch(st, request, previous.as_ref())
@@ -2143,7 +2452,7 @@ impl Registry {
                     if st.record.is_none() {
                         st.process = Some(live);
                     } else {
-                        live.session.stop().await;
+                        self.retire_live(live, sid, Why::History).await;
                     }
                 }
                 start?
@@ -2162,7 +2471,7 @@ impl Registry {
         let Some(live) = st.process.as_ref() else {
             return Ok((start, None));
         };
-        let same_launch = held || live.launch == request.launch();
+        let same_launch = held || live.launch == key;
         let Some(waiting) = live.waiting.clone().filter(|_| live.session.running()) else {
             return Ok((start, None));
         };
@@ -2175,7 +2484,7 @@ impl Registry {
             match collected.results.get(&id) {
                 Some(r) => continuation.results.push((id, r.clone())),
                 None => {
-                    stop(st).await;
+                    self.retire(st, sid, Why::Results).await;
                     st.record = None;
                     return Ok((0, None));
                 }
@@ -2188,7 +2497,8 @@ impl Registry {
             if same_launch {
                 interrupt(st).await?;
             } else {
-                stop(st).await;
+                let differs = live_key(st).map(|k| k.changed(&key)).unwrap_or_default();
+                self.retire(st, sid, Why::Launch(differs)).await;
             }
             return Ok((start, None));
         }
@@ -2314,7 +2624,13 @@ impl Registry {
         let probe: Probe = match ready {
             Ok(p) => p,
             Err(e) => {
-                stop(st).await;
+                let why = if e == CANCELLED {
+                    "cancelled while it started"
+                } else {
+                    "it didn't start"
+                };
+                self.retire(st, request.session_id.as_deref(), Why::Failed(why))
+                    .await;
                 return Err(e);
             }
         };
@@ -2324,7 +2640,12 @@ impl Registry {
             .as_ref()
             .is_some_and(|l| l.own && !l.session.hooks_applied())
         {
-            stop(st).await;
+            self.retire(
+                st,
+                request.session_id.as_deref(),
+                Why::Failed("it didn't register Telchar's guard"),
+            )
+            .await;
             return Err(GUARD_REFUSED.into());
         }
         // A new process reports its version, login and models, which keeps
@@ -2405,7 +2726,7 @@ impl Registry {
             return Err(NOTHING_TO_SHOW.into());
         };
         if st.process.as_ref().is_some_and(|p| p.session.ended()) {
-            stop(st).await;
+            self.retire(st, Some(session_id), Why::Exited(None)).await;
         }
         if st.record.is_none() {
             st.record = self.0.records.get(session_id);
@@ -2737,3 +3058,7 @@ fn observe(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "registry_tests.rs"]
+mod tests;

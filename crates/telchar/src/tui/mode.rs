@@ -180,6 +180,17 @@ impl Modes {
         self.awaiting = Some((mode, self.turns));
     }
 
+    /// Follow whether Telchar's own auto mode is paused (`state_paused`,
+    /// D113), on either route: on Claude Code's, Telchar's judge pauses on
+    /// Telchar's own tools beside Claude Code's (#270). `true` when the
+    /// label and the phones need telling.
+    pub fn follow_pause(&mut self, state_paused: bool) -> bool {
+        let paused = self.mode == Mode::Auto && state_paused;
+        let changed = paused != self.paused;
+        self.paused = paused;
+        changed
+    }
+
     /// What Claude Code says now (`said`): the mode to adopt, if the label
     /// should change. A change Claude Code made is adopted; while a mode
     /// set here is on its way, only once Claude Code says it (or a turn
@@ -646,5 +657,26 @@ mod tests {
         m.set(Mode::Build);
         assert_eq!(m.wire(), Mode::Build.wire());
         assert!(!m.label().contains("paused"));
+    }
+
+    /// #270: on Claude Code's route too, Telchar's judge pausing (on
+    /// Telchar's own tools) shows as paused, and resuming clears it.
+    #[test]
+    fn a_pause_is_followed_on_claude_codes_route_too() {
+        for claude in [false, true] {
+            let mut m = installed_in("build", Mode::Auto);
+            m.auto_ok = true;
+            m.claude_route = claude;
+            assert!(m.follow_pause(true), "{claude}");
+            assert_eq!(m.wire(), "auto_paused");
+            assert!(m.label().starts_with("⏸ auto mode paused · asking"));
+            assert!(!m.follow_pause(true), "no change, nothing to tell");
+            assert!(m.follow_pause(false));
+            assert_eq!(m.wire(), "auto");
+            // Outside auto mode a paused state shows nothing.
+            m.set(Mode::Build);
+            m.follow_pause(true);
+            assert!(!m.label().contains("paused"));
+        }
     }
 }

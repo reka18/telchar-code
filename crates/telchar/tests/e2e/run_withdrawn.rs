@@ -94,6 +94,8 @@ def play(plan):
                 "tool_use_id": "toolu_" + i}})
         elif "wait" in step:
             until(lambda: os.path.exists(os.path.join(D, step["wait"])), 30)
+        elif "sleep" in step:
+            time.sleep(step["sleep"])
         elif "cancel" in step:
             send({"type": "control_cancel_request", "request_id": step["cancel"]})
         elif "answered" in step:
@@ -138,9 +140,9 @@ for raw in sys.stdin:
 "#;
 
 /// What the fake says, as the `text` recording has it.
-const REPLY: &str = "COPPER-OTTER";
+pub(crate) const REPLY: &str = "COPPER-OTTER";
 
-struct Fake {
+pub(crate) struct Fake {
     dir: PathBuf,
     vars: Vec<(String, String)>,
 }
@@ -148,7 +150,7 @@ struct Fake {
 impl Fake {
     /// The fake `claude` in `e`, playing `plan` in its first turn; `None`
     /// without `python3`.
-    fn new(e: &Env, plan: Value) -> Option<Fake> {
+    pub(crate) fn new(e: &Env, plan: Value) -> Option<Fake> {
         let Some(py) = harness::python() else {
             eprintln!("skipped: python3 is not installed");
             return None;
@@ -181,7 +183,7 @@ impl Fake {
         Some(Fake { dir, vars })
     }
 
-    fn vars(&self) -> Vec<(&str, &str)> {
+    pub(crate) fn vars(&self) -> Vec<(&str, &str)> {
         self.vars
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -189,7 +191,7 @@ impl Fake {
     }
 
     /// Let the plan's `wait` for `name` go on.
-    fn go(&self, name: &str) {
+    pub(crate) fn go(&self, name: &str) {
         std::fs::write(self.dir.join(name), "").unwrap();
     }
 
@@ -302,6 +304,54 @@ async fn a_prompt_claude_code_withdraws_closes_on_the_terminal() {
         "{}",
         crate::tui::plain(&ui.screen)
     );
+    assert_eq!(not_sent(&ui).as_deref(), Some("\"zq\""), "{}", ui.screen);
+}
+
+// A prompt asked while another still shows waits for it (#289): drawn
+// only once the one before closed, never under it. Here Claude Code asks
+// w2 while w1 shows, then withdraws w1 a second later: w1 closes with its
+// notice, holding what was typed for it, and only then w2 shows and takes
+// its own answer. (Before the fix, w2 was drawn under w1 at once, took
+// w1's keys, and w1 could be left reading the terminal, its notice
+// never shown.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_asked_while_another_shows_waits_for_it() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(
+        &e,
+        json!([
+            {"ask": "w1"}, {"wait": "go"}, {"ask": "w2"}, {"sleep": 1},
+            {"cancel": "w1"}, {"answered": "w2"}
+        ]),
+    ) else {
+        return;
+    };
+    let Some(mut ui) = start(&e, &fake) else {
+        return;
+    };
+    ui.wait_for("touch w1").await;
+    ui.wait_for("[y/a/v/N] >").await;
+    ui.send(b"zq").await;
+    ui.wait_for("> zq").await;
+    fake.go("go");
+    ui.wait_for(WITHDREW).await;
+    ui.wait_for("touch w2").await;
+    ui.wait_for("[y/a/v/N] >").await;
+    ui.send(b"y\n").await;
+    let w2 = fake.answered("w2").await;
+    finishes(&mut ui).await;
+    let shown = crate::tui::plain(&ui.screen);
+    // The notice came first, and w2 was drawn once, after it.
+    let notice = shown.find(WITHDREW).expect("the notice");
+    assert_eq!(shown.matches("touch w2").count(), 1, "{shown}");
+    assert!(shown.find("touch w2").unwrap() > notice, "{shown}");
+    assert!(
+        fake.answers_to("w1").is_empty(),
+        "{:?}",
+        fake.answers_to("w1")
+    );
+    assert_eq!(w2.len(), 1, "{w2:?}");
+    assert_eq!(behavior(&w2[0]), "allow", "{}", w2[0]);
     assert_eq!(not_sent(&ui).as_deref(), Some("\"zq\""), "{}", ui.screen);
 }
 
@@ -528,7 +578,7 @@ fn start_ui_with(e: &Env, fake: &Fake, args: &str) -> Option<Ui> {
 }
 
 /// The user messages Telchar sent the fake.
-fn user_messages(fake: &Fake) -> Vec<Value> {
+pub(crate) fn user_messages(fake: &Fake) -> Vec<Value> {
     std::fs::read_to_string(fake.dir.join("received.jsonl"))
         .unwrap_or_default()
         .lines()
@@ -733,4 +783,56 @@ async fn claude_codes_question_is_asked_inline() {
     );
     ui.wait_for(REPLY).await;
     ui.quit().await;
+}
+
+// #257: every Claude Code process Telchar started has its stop in
+// `processes.log` once Telchar quits, with why: none is left to die
+// unlogged with the program, not even a spare kept ready.
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_logs_every_claude_code_process_stopped() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(&e, json!([])) else {
+        return;
+    };
+    std::fs::write(
+        e.config_dir.join("telchar.json"),
+        json!({"model": "claude-agent/haiku", "permissions": [],
+            "claude_agent": {"prewarm": true, "spare": 1}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut c = e.command(&["run", "--format", "json", "Remember the marker."]);
+    c.envs(fake.vars());
+    let out = harness::finish(c.spawn().unwrap()).await;
+    out.ok();
+    assert_eq!(out.text(), REPLY, "{}", out.both());
+    let log = std::fs::read_to_string(
+        e.data
+            .join("telchar")
+            .join("claude-agent")
+            .join("processes.log"),
+    )
+    .unwrap_or_default();
+    let pid = |l: &str| {
+        l.split_whitespace()
+            .find_map(|w| w.strip_prefix("pid="))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let started: Vec<String> = log
+        .lines()
+        .filter(|l| l.contains(" started: "))
+        .map(pid)
+        .collect();
+    assert!(started.len() >= 2, "the session's and a spare: {log}");
+    assert!(
+        log.contains("stopped: Telchar closed its Claude Code processes"),
+        "{log}"
+    );
+    for p in started {
+        assert!(
+            log.lines().any(|l| pid(l) == p && l.contains(" stopped: ")),
+            "pid {p} has no stop: {log}"
+        );
+    }
 }

@@ -159,12 +159,16 @@ impl Runner {
                 }
             }
             Kind::Answer => {
-                // Only an agent's withdrawal of an ask comes here.
+                // Only an agent's withdrawal of an ask comes here, or its
+                // taking back the answer given to one (#245), which the
+                // prompt's asker says as for any answer taken back.
                 if let Some(why) = self.bus_asked.withdraw(&m) {
                     self.app.notice(format!(
                         "⇄ {} stopped waiting for your answer: {why}",
                         m.from_name
                     ));
+                } else {
+                    self.bus_asked.revoke(&m);
                 }
                 if let Some(b) = self.bus.clone() {
                     let id = m.id.clone();

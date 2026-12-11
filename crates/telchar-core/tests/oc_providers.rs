@@ -1619,6 +1619,40 @@ fn oc_sap_omits_deployment_and_resource_group_sdk_options_when_no_service_key_is
     assert!(err.contains("AICORE_SERVICE_KEY"), "{err}");
 }
 
+/// #274: a service key saved as the provider's key (a headless agent's
+/// own store, which its config's copy of `serviceKey` gives way to) is
+/// used when neither the variable nor the setting is there; a plain key
+/// stays a gateway's.
+#[test]
+fn sap_uses_a_service_key_saved_as_its_key() {
+    let e = [
+        ("AICORE_DEPLOYMENT_ID", "deployment"),
+        ("AICORE_RESOURCE_GROUP", "resource-group"),
+    ];
+    let key = service_key("https://stored.example", "https://auth.example");
+    let mut c = sap_case(json!({}), &e);
+    c.key = Some(Box::leak(key.into_boxed_str()));
+    let r = c.ok();
+    assert_eq!(
+        r.base_url,
+        "https://stored.example/v2/inference/deployments/deployment"
+    );
+    assert_eq!(sigv4(&r), "SAP AI Core service key sb-client");
+    assert_eq!(r.api_key, None);
+    // The setting still wins over it.
+    let mut c = sap_case(
+        json!({"serviceKey": service_key("https://setting.example", "https://auth.example")}),
+        &e,
+    );
+    c.key = Some(Box::leak(
+        service_key("https://stored.example", "https://auth.example").into_boxed_str(),
+    ));
+    assert_eq!(
+        c.ok().base_url,
+        "https://setting.example/v2/inference/deployments/deployment"
+    );
+}
+
 #[test]
 fn oc_sap_ignores_non_sap_ai_core_providers() {
     let mut c = Case::new(

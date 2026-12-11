@@ -329,6 +329,8 @@ pub struct Run {
     /// The fake `claude`'s own process id.
     pub pid: u32,
     pub args: Vec<String>,
+    /// The `--settings` file's text and mode, when it named a file.
+    pub settings_file: Option<(String, u32)>,
     pub env: HashMap<String, String>,
     pub cwd: String,
     pub received: Mutex<Vec<Value>>,
@@ -471,6 +473,19 @@ impl Run {
         self.args
             .iter()
             .find_map(|a| a.strip_prefix(prefix).map(str::to_string))
+    }
+
+    /// The `--settings` it was started with: the file's, or the JSON
+    /// argument's.
+    pub fn settings(&self) -> Value {
+        let text = match &self.settings_file {
+            Some((t, _)) => t.clone(),
+            None => {
+                let at = self.args.iter().position(|a| a == "--settings").unwrap();
+                self.args[at + 1].clone()
+            }
+        };
+        serde_json::from_str(&text).unwrap()
     }
 
     pub fn session(&self) -> Option<String> {
@@ -661,6 +676,12 @@ impl Fake {
         let run = Arc::new(Run {
             pid: hello["pid"].as_u64().unwrap_or_default() as u32,
             args: serde_json::from_value(hello["args"].clone()).unwrap(),
+            settings_file: hello["settings_file"]["text"].as_str().map(|t| {
+                (
+                    t.to_string(),
+                    hello["settings_file"]["mode"].as_u64().unwrap_or_default() as u32,
+                )
+            }),
             env: serde_json::from_value(hello["env"].clone()).unwrap(),
             cwd: hello["cwd"].as_str().unwrap_or_default().to_string(),
             received: Mutex::default(),
@@ -761,7 +782,9 @@ impl Fake {
             }
             None => false,
         };
-        if !matches && run.is_probe() {
+        // With `probes`, a login check is answered outside the script
+        // whatever it sends: its `set_model` never takes a chat's step.
+        if (!matches || self.0.probes) && run.is_probe() {
             let model = run
                 .received()
                 .iter()
@@ -850,6 +873,14 @@ impl Fake {
                     if run.exited.load(Ordering::SeqCst) {
                         return;
                     }
+                    // An attachment is kept in the transcript only, never
+                    // written on stdout, as Claude Code keeps them. It
+                    // keeps its recorded uuid, so a step replayed again
+                    // adds nothing: `remember` skips a uuid it has.
+                    if reply["type"] == "attachment" {
+                        me.remember(&run, &reply);
+                        continue;
+                    }
                     if reply["type"] == "control_response" {
                         if step.kind == Kind::Exchange {
                             let recorded = reply["response"]["request_id"]
@@ -878,11 +909,18 @@ impl Fake {
     }
 
     /// Keep a user or assistant message in the run's transcript, as
-    /// Claude Code does.
+    /// Claude Code does, and the entries it keeps on the same chain: an
+    /// attachment, and a compaction's boundary, which starts the chain
+    /// again (its parent is null) and names the messages the compaction
+    /// kept (#177).
     fn remember(&self, run: &Run, message: &Value) {
+        let boundary = message["type"] == "system" && message["subtype"] == "compact_boundary";
         if run.args.iter().any(|a| a == "--no-session-persistence")
             || !message["uuid"].is_string()
-            || !(message["type"] == "user" || message["type"] == "assistant")
+            || !(message["type"] == "user"
+                || message["type"] == "assistant"
+                || message["type"] == "attachment"
+                || boundary)
         {
             return;
         }
@@ -920,6 +958,27 @@ impl Fake {
             if let Some(v) = message.get(k) {
                 entry[k] = v.clone();
             }
+        }
+        if message["type"] == "attachment" {
+            entry["attachment"] = message["attachment"].clone();
+            entry.as_object_mut().unwrap().remove("message");
+        }
+        if boundary {
+            let uuids = run.uuids.lock().unwrap();
+            let id = |k: &str| {
+                let v = &message["compact_metadata"]["preserved_segment"][k];
+                v.as_str()
+                    .and_then(|s| uuids.get(s))
+                    .map_or(v.clone(), |a| json!(a))
+            };
+            entry["subtype"] = json!("compact_boundary");
+            entry["logicalParentUuid"] = entry["parentUuid"].take();
+            entry["compactMetadata"] = json!({"preservedSegment": {
+                "headUuid": id("head_uuid"),
+                "anchorUuid": id("anchor_uuid"),
+                "tailUuid": id("tail_uuid"),
+            }});
+            entry.as_object_mut().unwrap().remove("message");
         }
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut text = text;

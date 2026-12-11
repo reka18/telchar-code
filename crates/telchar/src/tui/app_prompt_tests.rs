@@ -244,6 +244,13 @@ fn an_answer_withdrawn_before_it_went_says_so() {
     assert!(rx1.try_recv().is_err(), "the shown prompt wasn't answered");
     assert!(a.entries.iter().any(|e| matches!(e,
         Entry::Notice(n) if n == "Claude Code withdrew the prompt: nothing was answered.")));
+    // #245: one that couldn't be written to Claude Code says it was lost.
+    a.on_event(Ev::AnswerLost {
+        by: "Claude Code".into(),
+    });
+    assert!(a.entries.iter().any(|e| matches!(e,
+        Entry::Notice(n) if n == "Claude Code stopped before the answer reached it: nothing was answered.")));
+    assert_eq!(title(&a).unwrap(), "Claude Code asks: WebFetch: https://a");
 }
 
 // A phone answering one prompt while Claude Code withdraws another, both

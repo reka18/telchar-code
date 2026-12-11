@@ -1086,6 +1086,7 @@ fn send(
         Kind::Answer => {
             // To an ask: from the session asked, its answer, to the asker;
             // from the asker, its withdrawal, to the session asked. Once.
+            // After the answer, the asker may take it back, once.
             let Some(aid) = reply_to else {
                 return Err("an answer needs reply_to: the ask it answers".into());
             };
@@ -1102,7 +1103,20 @@ fn send(
             } else {
                 return Err(format!("ask {aid} isn't this session's"));
             };
-            if !st
+            // The asker taking back the answer it was given (it wasn't
+            // used, #245): once, after the session asked answered.
+            let revokes = ask.from == member.session
+                && serde_json::from_str::<Value>(&body)
+                    .is_ok_and(|b| b.get("revoked").is_some_and(Value::is_string));
+            if revokes {
+                if !st
+                    .mailbox
+                    .mark_revoked(&aid, &ask.to)
+                    .map_err(|e| format!("{e:#}"))?
+                {
+                    return Err(format!("ask {aid} has no answer to take back"));
+                }
+            } else if !st
                 .mailbox
                 .mark_answered(&aid)
                 .map_err(|e| format!("{e:#}"))?

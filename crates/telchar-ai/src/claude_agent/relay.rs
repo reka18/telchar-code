@@ -189,6 +189,9 @@ pub struct Cancel(Arc<Mutex<CancelState>>);
 struct CancelState {
     cancelled: bool,
     hooks: Vec<Box<dyn FnOnce() + Send>>,
+    /// The answer was taken to be sent, and writing it failed.
+    lost: bool,
+    lost_hooks: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 impl std::fmt::Debug for Cancel {
@@ -225,6 +228,35 @@ impl Cancel {
             f();
         } else {
             s.hooks.push(Box::new(f));
+        }
+    }
+
+    /// The answer was taken to be sent, but writing it to Claude Code
+    /// failed (its input closed as it exited, #245): nothing was
+    /// answered. Runs what [`Cancel::on_lost`] registered, once.
+    pub fn lose(&self) {
+        let hooks = {
+            let mut s = self.0.lock().unwrap();
+            if s.lost {
+                return;
+            }
+            s.lost = true;
+            std::mem::take(&mut s.lost_hooks)
+        };
+        for h in hooks {
+            h();
+        }
+    }
+
+    /// Run `f` if the answer is lost on its way ([`Cancel::lose`]): at
+    /// once if it already was.
+    pub fn on_lost(&self, f: impl FnOnce() + Send + 'static) {
+        let mut s = self.0.lock().unwrap();
+        if s.lost {
+            drop(s);
+            f();
+        } else {
+            s.lost_hooks.push(Box::new(f));
         }
     }
 

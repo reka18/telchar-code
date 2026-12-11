@@ -1517,9 +1517,10 @@ against Anthropic's signed release manifest, or the API
 ([Claude without Claude Code](getting-started.md#claude-without-claude-code),
 [D114](decisions/d114.md)). Telchar speaks to
 it the stream-json protocol
-the Claude Agent SDK uses: one long-running process per session, which
-stops after five minutes idle and resumes its Claude session next time (at
-most four processes at once by default; see
+the Claude Agent SDK uses: one long-running process per session, kept as
+long as the session is open, as Claude Code keeps its own, so its MCP
+servers stay connected and what you allowed "for this session" lasts
+between turns (at most four processes at once by default; see
 [Claude Code processes](#claude-code-processes-claude_agent)).
 Claude Code signs in one of two ways.
 
@@ -1647,8 +1648,7 @@ With Claude Code's own tools (`"tools": "claude"`, the default):
   going ahead (or closing the
   session elsewhere: `telchar run` ending, an editor or `serve` letting
   it go) stops its agents with Claude Code's own stop, each noted
-  "Stopped: Telchar closed the session"; the process then stops after the
-  usual five idle minutes.
+  "Stopped: Telchar closed the session"; then the process stops.
 - **A change that needs a new Claude Code process** while background
   agents run ([D109](decisions/d109.md), Q6): switching to an agent with
   another prompt, or opening the session in another folder, restarts
@@ -1731,8 +1731,14 @@ A provider's config reaches Claude Code as its environment:
 
 `settings.apiKey` and `settings.authToken` are not passed:
 put a key where Claude Code reads it. Changing any of these, the system
-prompt or the tools starts a new process; the model and effort change on
-the running one. Temperature and other sampling options do not apply, and
+prompt or the tools starts a new process; the model, effort and
+permission mode change on the running one. Claude Code picks its own
+output limit unless you set the model's `limit.output`; then it gets
+that, capped once at the room compaction leaves in the context window
+(`compaction.buffer`, 15% by default), so the prompt and the reply
+always fit. Unlike other providers' requests, it isn't lowered each turn
+to the room left, which would need a new process every turn of a long
+conversation. Temperature and other sampling options do not apply, and
 the HTTP hooks of plugins never run, since Claude Code makes the API calls.
 `claude` must run on the same machine.
 
@@ -1754,20 +1760,40 @@ change) the cap.
 }
 ```
 
+A session's process has no idle limit: it stays as long as the session
+is open, however long it sits between turns. It stops only when
+
+- a turn needs a new process: another system prompt (an agent with
+  another prompt), other Telchar tools, another folder or connection
+  settings, another output limit, or other protected paths; or an undo,
+  a branch or a compaction, which Claude Code's process can't follow;
+- it exits by itself;
+- another process needs its slot (below);
+- its session closes: the tab is closed, `telchar run` ends, an editor or
+  `serve` lets the session go, or Telchar quits (a session closed while
+  its turn runs keeps the process until the turn ends);
+- the session moves to another provider.
+
+Each start and stop is written to `claude-agent/processes.log` in the data
+folder, with the reason: which part of the launch changed (never its
+value), the exit code, `evicted to make room`, `session closed`, `the
+session moved to another provider`, or `Telchar closed its Claude Code
+processes` for each one still running when Telchar quits. A session that
+resumes after a stop resumes its Claude session.
+
 - **`max_processes`** (default 4) counts every `claude` Telchar runs:
   sessions' (subagents' included), spares, titles, summaries, compactions
   and login checks. A process counts until it has exited. When a new one
   is needed at the cap, a spare is stopped first, then the least recently
-  used idle session's process, as its five-minute idle stop would (it
-  resumes its Claude session next time). A process running a turn, or
+  used idle session's process (it resumes its Claude session next time).
+  Raise it if you keep more Claude Code sessions open than that and don't
+  want them to restart. A process running a turn, or
   waiting for tool results (a subagent, a permission prompt, a question),
   is never stopped for room: the request waits for one to finish, and
   fails after two minutes with a message naming this setting.
 - **Background agents** ([D109](decisions/d109.md)): a process with a
-  Claude Code background agent or workflow running isn't idle. Its
-  five-minute idle stop waits until the last one ends (and the turn
-  Claude Code starts with its report), and it is never stopped for room,
-  so it holds its slot like a running turn. A request that finds every
+  Claude Code background agent or workflow running isn't idle: it is
+  never stopped for room, so it holds its slot like a running turn. A request that finds every
   slot held fails after the same two minutes, naming the sessions whose
   agents hold them. There is no other limit on background agents.
 - **`prewarm`** (default off) starts a session's process as its turn
@@ -1788,6 +1814,11 @@ change) the cap.
   as on any running process. A spare is started only into a free slot,
   goes to one session on first use and never returns, and stops after
   five minutes unclaimed.
+
+A turn left waiting for tool results after Telchar stopped running the
+session (it was cancelled while a tool ran, say) is interrupted after five
+minutes, so it no longer holds its slot; the process stays. One that
+doesn't take the interrupt within another five minutes is stopped.
 
 What does not change: a process belongs to one session (a subagent's
 child session has its own) and is never handed to another once it carried

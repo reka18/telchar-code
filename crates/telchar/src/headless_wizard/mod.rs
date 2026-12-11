@@ -724,6 +724,20 @@ impl Backend for Real {
         }
     }
 
+    fn config_key(&self, provider: &str) -> Option<agents::ConfigKey> {
+        let def = self.user.providers.get(provider)?;
+        agents::config_key(provider, def, &self.config_dir, &self.home, &|v| {
+            std::env::var(v).ok()
+        })
+    }
+
+    fn own_copy(&self, provider: &str) -> Option<agents::OwnCopy> {
+        self.user
+            .providers
+            .get(provider)
+            .map(|def| agents::own_copy(provider, def))
+    }
+
     fn secrets_ok(&self, server: &str) -> Result<(), String> {
         secrets_ok(
             &self.user,

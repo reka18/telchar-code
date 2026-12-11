@@ -498,16 +498,13 @@ async fn an_inline_ask_takes_a_comment_and_a_click() {
     ui.wait_for("> list hidden ones too").await;
     ui.send(b"\r").await;
     ui.wait_for("Allowed once").await;
-    // The second ask: a click on "No" (row found on the drawn screen).
+    // The second ask: a click on "No" (row found on the drawn screen, once
+    // it settled, so the click lands on it).
     ui.wait_for("$ pwd").await;
     ui.wait_for("Do you want to proceed?").await;
     let row = ui
-        .term
-        .screen()
-        .contents()
-        .lines()
-        .position(|l| l.trim_end().ends_with(". No"))
-        .expect("the No row") as u16;
+        .locate_row("the No row", |l| l.trim_end().ends_with(". No"))
+        .await;
     ui.send(format!("\x1b[<0;6;{}M\x1b[<0;6;{}m", row + 1, row + 1).as_bytes())
         .await;
     ui.wait_for("Declined").await;

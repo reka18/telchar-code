@@ -873,6 +873,10 @@ async fn an_auto_mode_agent_gets_the_users_classifier_and_it_blocks() {
     let written = std::fs::read_to_string(&config).unwrap();
     assert!(written.contains("Mine: no touching"), "{written}");
     assert!(!written.contains("judge-secret-key"), "{written}");
+    // Its own key, where the wizard saves it (#274: never in its config).
+    assert!(!written.contains("test-key"), "{written}");
+    let auth = telchar::core::home::auth_file(&layout.home());
+    telchar::core::auth::set_in(&auth, "fake", "test-key").unwrap();
 
     let child = e.command(&["__agent", "worker"]).spawn().unwrap();
     let pid = child.id().unwrap() as i32;
@@ -998,12 +1002,14 @@ async fn an_auto_mode_agent_signs_its_classifier_in_with_its_own_signin() {
     a.asks = agents::Asks::AutoMode;
     a.classifier_login = Some("judge".into());
     let layout = agents::save(&root, &a, Mode::New, &user).unwrap();
-    // The classifier's sign-in, where the wizard saves it.
+    // The classifier's sign-in and its own, where the wizard saves them.
     let auth = telchar::core::home::auth_file(&layout.home());
     telchar::core::auth::set_in(&auth, "judge", "judge-AGENT-key").unwrap();
+    telchar::core::auth::set_in(&auth, "fake", "test-key").unwrap();
     let config = std::fs::read_to_string(layout.config_dir().join("telchar.json")).unwrap();
     assert!(!config.contains("judge-AGENT-key"), "{config}");
     assert!(!config.contains("judge-USER-key"), "{config}");
+    assert!(!config.contains("test-key"), "{config}");
 
     let child = e.command(&["__agent", "worker"]).spawn().unwrap();
     let pid = child.id().unwrap() as i32;
@@ -1054,4 +1060,124 @@ async fn an_auto_mode_agent_signs_its_classifier_in_with_its_own_signin() {
     // Its config still holds no key.
     let after = std::fs::read_to_string(layout.config_dir().join("telchar.json")).unwrap();
     assert!(!after.contains("judge-AGENT-key"), "{after}");
+}
+
+/// Run agent `worker`, saved as the wizard saves it from the user's
+/// config `provider` entry for `fake` (on `m`), with `store` its key in
+/// its own auth store and `env` set in its service's environment; ask it
+/// once, and return its config and the headers of the request its model
+/// got.
+async fn own_key_run(
+    provider: serde_json::Value,
+    store: Option<&str>,
+    env: &[(&str, &str)],
+) -> (String, Vec<(String, String)>) {
+    let e = Env::new();
+    let root = e.data.join("telchar/agents");
+    let m = Model::start(Script::new().titled("Worker").always(
+        "status",
+        M::prompt("What's the status?"),
+        Reply::text("All green."),
+    ))
+    .await;
+    let mut provider = provider;
+    provider["protocol"] = json!("openai-chat");
+    provider["settings"]["baseURL"] = json!(m.url);
+    provider["models"] = json!({"m": {"limit": {"context": 100000}}});
+    e.config(&m.url, json!({"providers": {"fake": provider}}));
+    let text = std::fs::read_to_string(e.config_dir.join("telchar.json")).unwrap();
+    let user = UserSetup::from_config_text(&text, &e.config_dir, vec![e.home.clone()]);
+    let mut a = Answers::new("worker");
+    a.provider = Some("fake".into());
+    a.model = Some("m".into());
+    a.path = Some(std::env::var("PATH").unwrap_or_default());
+    let layout = agents::save(&root, &a, Mode::New, &user).unwrap();
+    if let Some(k) = store {
+        let auth = telchar::core::home::auth_file(&layout.home());
+        telchar::core::auth::set_in(&auth, "fake", k).unwrap();
+    }
+    let config = std::fs::read_to_string(layout.config_dir().join("telchar.json")).unwrap();
+
+    let mut c = e.command(&["__agent", "worker"]);
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let child = c.spawn().unwrap();
+    let pid = child.id().unwrap() as i32;
+    let fg = member(&e, "ses_fg", Some(SessionKind::Interactive)).await;
+    let start = Instant::now();
+    while !fg
+        .peers()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p.name == "worker")
+    {
+        assert!(start.elapsed() < T, "the agent never joined the bus");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let r = ask(&fg, "What's the status?").await;
+    unsafe { kill(pid, 15) };
+    let out = crate::harness::finish(child).await;
+    assert_eq!(r, "All green.", "{}", out.both());
+    let headers = m.headers_by("status").pop().expect("no request");
+    (config, headers)
+}
+
+/// #274: the user's config has the agent's provider's key written in, and
+/// the wizard saved it in the agent's own auth store (its default for a
+/// key the agent's config no longer gets): run as its service runs it,
+/// its config holds no key, and its own requests carry the key from its
+/// store.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_own_requests_carry_the_key_from_its_store() {
+    let (config, headers) = own_key_run(
+        json!({"settings": {"apiKey": "lit-USER-key"},
+               "headers": {"X-Session-Token": "lit-HEADER", "X-Title": "plain-title"}}),
+        Some("lit-USER-key"),
+        &[],
+    )
+    .await;
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer lit-USER-key"),
+        "{headers:?}"
+    );
+    assert!(!config.contains("lit-USER-key"), "{config}");
+    assert!(!config.contains("lit-HEADER"), "{config}");
+    assert!(
+        headers.iter().all(|(_, v)| !v.contains("lit-HEADER")),
+        "{headers:?}"
+    );
+    // A header whose name doesn't look secret is copied, and sent.
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k == "x-title" && v == "plain-title"),
+        "{headers:?}"
+    );
+}
+
+/// #274: the user's config reads the agent's provider's key from a
+/// variable (`{env:VAR}`), and the agent's service environment sets it:
+/// its config names the variable, not a reference or a key, and its own
+/// requests carry the variable's key, with nothing in its store.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_whose_service_sets_its_key_variable_still_has_its_key() {
+    let (config, headers) = own_key_run(
+        json!({"settings": {"apiKey": "{env:WORKER_SERVICE_KEY}"}}),
+        None,
+        &[("WORKER_SERVICE_KEY", "svc-ENV-key")],
+    )
+    .await;
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer svc-ENV-key"),
+        "{headers:?}"
+    );
+    assert!(!config.contains("{env:"), "{config}");
+    assert!(!config.contains("svc-ENV-key"), "{config}");
+    assert!(config.contains("\"WORKER_SERVICE_KEY\""), "{config}");
 }

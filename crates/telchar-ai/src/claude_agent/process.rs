@@ -283,11 +283,19 @@ impl Process {
                                         json!({"subtype": "error", "request_id": id, "error": e})
                                     }
                                 };
-                                let _ = write_line(
+                                // Taken, but `claude` can't read it any more
+                                // (its input closed as it exited): whoever
+                                // answered is told nothing was (#245). The
+                                // list's lock isn't held while writing.
+                                let wrote = write_line(
                                     &stdin,
                                     &json!({"type": "control_response", "response": response}),
                                 )
                                 .await;
+                                if wrote.is_err() {
+                                    cancel.lose();
+                                    return;
+                                }
                                 for m in after {
                                     let _ = write_line(&stdin, &m).await;
                                 }
@@ -442,5 +450,83 @@ impl Owned {
 impl Drop for Owned {
     fn drop(&mut self) {
         self.kill_group();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    const DEADLINE: Duration = Duration::from_secs(30);
+
+    /// Answers every control request "allow", and says on `lost` when an
+    /// answer is lost on its way.
+    struct Allow(mpsc::UnboundedSender<()>);
+
+    impl Handler for Allow {
+        fn handle(
+            &self,
+            _request: Value,
+            cancel: Cancel,
+        ) -> futures_util::future::BoxFuture<'static, Option<Result<Value, String>>> {
+            let lost = self.0.clone();
+            cancel.on_lost(move || {
+                let _ = lost.send(());
+            });
+            Box::pin(async { Some(Ok(json!({"behavior": "allow"}))) })
+        }
+    }
+
+    /// A fake `claude`: `/bin/sh` running `script`, nothing else.
+    fn fake(script: &str) -> Spawn {
+        Spawn {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: BTreeMap::new(),
+            cwd: None,
+        }
+    }
+
+    const ASK: &str =
+        r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool"}}"#;
+
+    // #245: a prompt's answer taken to be sent, but `claude`'s input has
+    // closed (it is exiting) so writing it fails: whoever answered is
+    // told it was lost. One written fine is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_that_cant_be_written_is_lost() {
+        // Its input closed before it asks; its output stays open.
+        let (tx, mut lost) = mpsc::unbounded_channel();
+        let p = Process::start(
+            fake(&format!(
+                "exec 0<&-; printf '%s\\n' '{ASK}'; exec /bin/sleep 30"
+            )),
+            Arc::new(Allow(tx)),
+            None,
+        )
+        .unwrap();
+        tokio::time::timeout(DEADLINE, lost.recv())
+            .await
+            .expect("told it was lost")
+            .unwrap();
+        p.kill();
+        p.exited().await;
+
+        // Its input open: the answer is read back, and nothing is lost.
+        let (tx, mut lost) = mpsc::unbounded_channel();
+        let p = Process::start(
+            fake(&format!(
+                "printf '%s\\n' '{ASK}'; read -r line; printf '%s\\n' '{{\"type\":\"echo\"}}'; exec /bin/sleep 30"
+            )),
+            Arc::new(Allow(tx)),
+            None,
+        )
+        .unwrap();
+        let echo = tokio::time::timeout(DEADLINE, p.recv()).await.unwrap();
+        assert_eq!(echo.unwrap()["type"], "echo");
+        assert!(lost.try_recv().is_err(), "written, not lost");
+        p.kill();
+        p.exited().await;
     }
 }

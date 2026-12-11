@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use telchar_core::config::{Config, Loaded};
 use telchar_core::permission::{Fixed, Reply};
+use telchar_core::permission_mode::Mode;
 use telchar_core::session::{Session, Sink};
 
 struct Quiet;
@@ -97,8 +98,7 @@ async fn a_read_only_run_denies_every_mcp_tool_whatever_the_user_allows() {
     .unwrap();
     let run = fake.run(0);
     assert!(run.args.iter().any(|a| a == "--permission-mode=plan"));
-    let at = run.args.iter().position(|a| a == "--settings").unwrap();
-    let settings: Value = serde_json::from_str(&run.args[at + 1]).unwrap();
+    let settings = run.settings();
     let deny = settings["permissions"]["deny"].as_array().unwrap();
     assert!(
         deny.iter()
@@ -110,6 +110,17 @@ async fn a_read_only_run_denies_every_mcp_tool_whatever_the_user_allows() {
     // above it, and a deny above any allow.
     assert!(settings["permissions"].get("allow").is_none(), "{settings}");
     assert_eq!(std::fs::read_to_string(&user).unwrap(), allowed);
+    // Auto mode (D113, #270) is unchanged here: not offered, and asked
+    // for anyway (Claude Code's own settings), Telchar's gate gets no
+    // judge of its own, at once or mid-turn.
+    assert_eq!(
+        s.auto_unavailable().as_deref(),
+        Some(telchar_core::permission_mode::READ_ONLY_NO_AUTO)
+    );
+    s.set_permission_mode(Some(Mode::Auto)).unwrap();
+    assert!(s.gate_for_bus().auto().is_none());
+    s.mode_switch().apply(Some(Mode::Auto)).unwrap();
+    assert!(s.gate_for_bus().auto().is_none());
     tokio::time::timeout(
         Duration::from_secs(30),
         telchar_ai::claude_agent::global().close(),

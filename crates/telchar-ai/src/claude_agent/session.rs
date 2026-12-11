@@ -514,6 +514,8 @@ struct State {
     /// folded into it), until the registry takes them.
     carried: Vec<Report>,
     ended: bool,
+    /// How it ended, once it did: its exit code, `None` for a signal.
+    exit: Option<Option<i32>>,
     failure: Option<String>,
     initialized: bool,
     persisted: bool,
@@ -842,6 +844,7 @@ impl Session {
                 let exit = process.exited().await;
                 let mut s = state.lock().unwrap();
                 s.ended = true;
+                s.exit = Some(exit.code);
                 s.failure = exit.error();
                 if let Some(t) = s.turn.as_mut() {
                     t.finished = true;
@@ -994,6 +997,17 @@ impl Session {
 
     pub fn ended(&self) -> bool {
         self.state.lock().unwrap().ended
+    }
+
+    /// How the process ended (once it did): its exit code, `None` when a
+    /// signal ended it.
+    pub fn exit_code(&self) -> Option<Option<i32>> {
+        self.state.lock().unwrap().exit
+    }
+
+    /// Telchar began stopping it ([`Session::stop`]).
+    pub fn stopping(&self) -> bool {
+        self.state.lock().unwrap().stopping
     }
 
     /// Claude saved something of this session.
@@ -1230,6 +1244,13 @@ impl Session {
                 }
             })
             .await;
+    }
+
+    /// Kill the process now, as Telchar's stop (not an exit of its own):
+    /// for one that no longer answers.
+    pub fn kill(&self) {
+        self.state.lock().unwrap().stopping = true;
+        self.process.kill();
     }
 
     pub async fn set_model(&self, model: &str) -> Result<(), String> {

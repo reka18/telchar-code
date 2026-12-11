@@ -446,6 +446,19 @@ session's.
   a shell command naming even the session's own shared folder is
   refused: its Read tool reads the files instead. Like the host's files,
   this is checked before any rule.
+- **Claude Code's own rules say so too,** under Telchar's hook: Telchar
+  passes `Read` deny rules for everything in the sessions folder but the
+  session's own `shared/` and `artifacts/`, and denies changes to the
+  whole sessions folder as for the host's files. Claude Code has no
+  exception to a deny rule, so the sessions folder can't be denied whole
+  without denying the session's own shared folder too: what's in it is
+  named one by one, as it is when Claude Code starts. A bucket made later
+  is kept out by Telchar's hook alone, and with no sessions folder yet
+  there's nothing to name. If Telchar can't list the folder, it tells
+  Claude Code to deny reading all of it, the session's own shared files
+  included, and says so in the session; Telchar's own read tool still
+  reads them. The rules go in a settings file, owner-only, removed when
+  Claude Code stops.
 - **What isn't caught** on Claude Code's own tools: a `Grep` or `Glob`
   from above the data folder (your home folder, say), which Telchar
   can't tell from any other search there.
@@ -526,12 +539,19 @@ them, such as its MCP servers).
   ([#238](https://github.com/reka18/telchar-code/issues/238)). Stopping
   the turn while the prompt shows, or the dialog closing without an
   answer, counts as the terminal's *no* in that race: a withdrawal just
-  before it wins, and one just after takes the *no* back and prints the
-  notice, so the turn never ends as declined by you for a prompt
-  Claude Code withdrew first
+  before it wins, and one just after keeps the *no* from reaching
+  Claude Code and prints the notice, so the turn never ends as declined
+  by you for a prompt Claude Code withdrew first
   ([#251](https://github.com/reka18/telchar-code/issues/251)). An
-  editor, and a headless agent's ask to its sender, aren't told yet when
-  that happens to an answer they gave. A prompt Claude Code asked closes
+  editor is told too: a `notice` if it supports them, else a message
+  ([Editors](editors-acp.md)); so is the session a headless agent's ask
+  went to, whose prompt says the agent withdrew it
+  ([#245](https://github.com/reka18/telchar-code/issues/245)). An answer
+  taken to be sent that can't be written to Claude Code, because it
+  exited meanwhile, is reported the same way, in its own words: `Claude
+  Code stopped before the answer reached it: nothing was answered.` (a
+  phone or `telchar serve` client gets `prompt_resolved` by `withdrawn`
+  for it too). A prompt Claude Code asked closes
   the same way when
   Claude Code exits while it waits. `telchar run`'s terminal prompt
   closes too, with the same notice; what you typed for it is held, not
@@ -645,12 +665,15 @@ edits is Claude Code's `acceptEdits`, with Claude Code's own rules.
 ## Auto mode
 
 In auto mode ([D113](decisions/d113.md)) a model, the classifier,
-decides what the rules leave open instead of asking you. On Claude
+decides what the rules leave open instead of asking you. On Telchar's
+own tools it is Telchar's classifier, as described here. On Claude
 Code's own tools it is Claude Code's own auto mode, with Claude Code's
-own rules ([below](#claude-codes-own-tools)); Telchar's own tools that
-run beside Claude Code's there (its MCP servers and bus tools) are
-judged by your rules as in Build, not by Telchar's classifier. On
-Telchar's own tools it is Telchar's classifier, as described here.
+own rules ([below](#claude-codes-own-tools)), and Telchar runs no
+classifier for those calls or for the prompts Claude Code relays.
+Telchar's own tools that run beside Claude Code's there (its MCP servers
+and bus tools) go through Telchar's auto mode as described here: the
+same order, broad allows dropped, the fast path, Telchar's classifier
+with your `autoMode` rules, its blocks, notices and fallback.
 
 **Which model classifies:** `autoMode.model` in your global
 `telchar.json` if set ([configuration](configuration.md#auto-mode));
@@ -660,6 +683,27 @@ available: **shift+tab** skips it and `--permission-mode auto` starts in
 Build, saying why. A local model as the classifier works, with a warning
 the first time: small models judge badly. `"autoMode": {"disable":
 true}` turns auto mode off.
+
+On Claude Code's own tools, Telchar's own tools beside them are
+classified by `autoMode.model` if set, otherwise by the session's own
+Claude Code model, each check in a Claude Code process of its own that
+keeps nothing, never the one running your session. When there's no
+classifier for them there (`autoMode.model` doesn't resolve, or
+`autoMode.disable` is set while Claude Code is in its own auto mode),
+Claude Code's auto mode still runs its tools, and each call of
+Telchar's own tools that would go to the classifier asks you instead
+(saying so once when auto mode starts). They never run on the built-in
+`* *` allow. The ask goes where any ask goes: a headless agent's to its
+sender, and where nobody can answer it is refused. All of this holds
+whenever Claude Code is in auto, also when your Claude settings start
+it there (`defaultMode: "auto"`) and you chose no mode in Telchar.
+
+Each check with the session's own Claude Code model takes one of the
+Claude Code processes Telchar runs at once (`claude_agent.max_processes`,
+default 4). When every one is busy with a running
+turn, the check waits, gets no answer within 30 seconds and blocks the
+call (`Not run · auto mode's check had no usable answer`), and the block
+counts toward pausing auto mode like any other.
 
 **The order of decisions** for each call:
 
@@ -885,7 +929,13 @@ and `v` prints a request in full if it was shortened (requests over 2,000
 characters are). `--auto` approves every request that no rule denies, and
 `serve --auto` does the same for the local server, except a model's
 `telchar headless sign`, which only a person approves (see
-[below](#telchar-headless-sign-always-asks)).
+[below](#telchar-headless-sign-always-asks)). It shows one prompt at a
+time, in the order they were asked: a prompt asked while another shows
+waits until that one closes, and one that is withdrawn or answered
+elsewhere while it waits never shows. One that times out while it waits
+never shows either; when its turn comes, a line says `Nobody answered in
+time: refused.` and what it was for
+([#289](https://github.com/reka18/telchar-code/issues/289)).
 
 **`telchar run` holds what you type ahead.** Like Claude Code's queued
 input, text you type while the model works never answers a prompt. When a

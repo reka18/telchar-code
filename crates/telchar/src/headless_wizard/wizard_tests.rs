@@ -282,6 +282,22 @@ impl Backend for Fake {
                 })
             })
     }
+    fn config_key(&self, provider: &str) -> Option<agents::ConfigKey> {
+        let def = self.setup.providers.get(provider)?;
+        agents::config_key(
+            provider,
+            def,
+            &self.home.join(".config/telchar"),
+            &self.home,
+            &|v| self.env.get(v).cloned(),
+        )
+    }
+    fn own_copy(&self, provider: &str) -> Option<agents::OwnCopy> {
+        self.setup
+            .providers
+            .get(provider)
+            .map(|def| agents::own_copy(provider, def))
+    }
     fn classifier(&self, a: &Answers) -> ClassifierView {
         let l = Layout::new(&self.root, "worker").unwrap();
         ClassifierView {
@@ -1127,9 +1143,10 @@ fn the_review_resolves_the_classifier_as_the_agent_will() {
 }
 
 /// D113: on Claude Code's own tools, Claude Code's own auto mode decides:
-/// the review says so and that the user's `autoMode.model` and rules
-/// aren't used, with no key warning; on Telchar's tools the copied
-/// classifier is named.
+/// the review says so, that the agent's Telchar tools are classified by
+/// its own model with Telchar's default rules (#270), and that the user's
+/// `autoMode.model` and rules aren't copied, with no key warning; on
+/// Telchar's tools the copied classifier is named.
 #[test]
 fn on_claude_codes_own_tools_the_review_says_claude_code_decides() {
     let mut b = fake();
@@ -1139,6 +1156,10 @@ fn on_claude_codes_own_tools_the_review_says_claude_code_decides() {
         w.a.claude_tools = tools;
         let line = classifier_line(&mut w, &b).unwrap();
         assert!(line.contains(AUTO_MODE_CLAUDE), "{tools:?}: {line}");
+        assert!(
+            line.contains("Telchar tools") && line.contains("Telchar's default rules"),
+            "{tools:?}: {line}"
+        );
         assert!(!line.contains("judge"), "{tools:?}: {line}");
         assert!(!line.contains("sign-in"), "{tools:?}: {line}");
         assert!(w.auto_mode_possible());
@@ -2665,4 +2686,365 @@ fn a_rerun_without_a_classifier_signin_starts_on_skip() {
     let mut w = at_permissions(&mut b, None);
     enter(&mut w, &b);
     assert_eq!(w.source, Source::Paste);
+}
+
+/// The user's setup with `settings` for the provider `gateway`, and a
+/// provider `plainkey` with no way in the wizard offers.
+fn keyed_setup(b: &Fake, settings: serde_json::Value) -> agents::UserSetup {
+    let mut s = settings;
+    s["baseURL"] = serde_json::json!("https://gw.example.invalid/v1");
+    let cfg = serde_json::json!({"providers": {
+        "gateway": {"protocol": "openai-chat", "settings": s.clone(), "models": {"m-new": {}}},
+        "plainkey": {"protocol": "openai-chat", "settings": s, "models": {"m-new": {}}}
+    }});
+    let base = b.home.join(".config/telchar");
+    agents::UserSetup::from_config_text(&cfg.to_string(), &base, vec![b.home.clone()])
+}
+
+/// From the model screen on, every default, to the review.
+fn model_to_review(w: &mut Wizard, b: &Fake) {
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+    enter(w, b);
+    if w.screen == Screen::Effort {
+        enter(w, b);
+    }
+    for s in [Screen::Mode, Screen::Permissions, Screen::Identity] {
+        assert_eq!(w.screen, s, "{}", w.note);
+        enter(w, b);
+    }
+    assert_eq!(w.screen, Screen::Review, "{}", w.note);
+}
+
+/// A new agent's wizard on the provider `provider`, at its sign-in.
+fn to_signin(w: &mut Wizard, b: &Fake, provider: &str) {
+    typed(w, b, "worker");
+    enter(w, b);
+    enter(w, b);
+    add_repo(w, b, "~/code/app", None);
+    enter(w, b);
+    assert_eq!(w.screen, Screen::Provider, "{}", w.note);
+    typed(w, b, provider);
+    enter(w, b);
+}
+
+/// #274: the agent's config no longer gets the key the user's config
+/// gives its provider. The sign-in step says so and offers that key for
+/// the agent's own store, first and so by default: Enter saves it, and
+/// the review says where it comes from and that its config holds none.
+/// Pasting one instead is still there.
+#[test]
+fn a_key_in_your_config_is_offered_for_the_agents_store_by_default() {
+    let mut b = fake();
+    b.setup = keyed_setup(&b, serde_json::json!({"apiKey": "lit-CONFIG-key"}));
+    let mut w = Wizard::new(&b, None, None);
+    to_signin(&mut w, &b, "gate");
+    assert_eq!(w.screen, Screen::Credential, "{}", w.note);
+    assert_eq!(w.source, Source::Config);
+    assert_eq!(
+        w.sources(&b),
+        [Source::Config, Source::Paste, Source::EnvVar]
+    );
+    let shown = text(&w, &b);
+    assert!(
+        shown.contains("Your telchar.json gives gateway a key, written in settings.apiKey")
+            && shown.contains("The agent's config doesn't copy keys"),
+        "{shown}"
+    );
+    assert!(!shown.contains("lit-CONFIG-key"), "{shown}");
+    enter(&mut w, &b);
+    assert_eq!(w.cred, Cred::Key(Secret("lit-CONFIG-key".into())));
+    assert!(w.cred_from_config);
+    model_to_review(&mut w, &b);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains("Sign-in       the key your telchar.json gives it (written in settings.apiKey, not shown), saved in its own auth store: its config holds no key"),
+        "{review}"
+    );
+    assert!(
+        review.contains("Not copied    from your entry for gateway: settings.apiKey"),
+        "{review}"
+    );
+    assert!(!review.contains("Its key"), "{review}");
+    assert!(!review.contains("lit-CONFIG-key"), "{review}");
+    let plan = w.plan(&b).unwrap();
+    assert_eq!(plan.cred, Cred::Key(Secret("lit-CONFIG-key".into())));
+
+    // Back at the sign-in: still that key; pasting one is a choice away,
+    // and it then isn't said to be the config's.
+    for _ in 0..8 {
+        if w.screen == Screen::Credential {
+            break;
+        }
+        press(&mut w, &b, KeyCode::Esc);
+    }
+    assert_eq!(w.screen, Screen::Credential);
+    assert_eq!(w.source, Source::Config);
+    to_row(&mut w, &b, RowId::CredSource);
+    press(&mut w, &b, KeyCode::Right);
+    assert_eq!(w.source, Source::Paste);
+    to_row(&mut w, &b, RowId::CredValue);
+    typed(&mut w, &b, "sk-pasted-SECRET");
+    enter(&mut w, &b);
+    assert!(!w.cred_from_config);
+    model_to_review(&mut w, &b);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains("Sign-in       an API key (not shown)"),
+        "{review}"
+    );
+    assert_eq!(
+        w.plan(&b).unwrap().cred,
+        Cred::Key(Secret("sk-pasted-SECRET".into()))
+    );
+    // Back again: on pasting, as chosen, not on the config's key.
+    for _ in 0..8 {
+        if w.screen == Screen::Credential {
+            break;
+        }
+        press(&mut w, &b, KeyCode::Esc);
+    }
+    assert_eq!(w.source, Source::Paste);
+}
+
+/// #274: a key read from a file is offered the same way, read here as
+/// the user's own Telchar reads it. One read from a variable stays in the
+/// agent's config as that variable, so saving the shell's current value
+/// is only a choice, after the others and worded as a copy of it; one
+/// that reads nothing here (a variable not set) isn't offered.
+#[test]
+fn a_key_your_config_reads_from_a_variable_or_a_file_is_offered_too() {
+    let mut b = fake();
+    b.setup = keyed_setup(&b, serde_json::json!({"apiKey": "{env:MY_KEY}"}));
+    let mut w = Wizard::new(&b, None, None);
+    to_signin(&mut w, &b, "gate");
+    assert_eq!(w.source, Source::Paste, "not the default");
+    assert_eq!(
+        w.sources(&b),
+        [Source::Paste, Source::EnvVar, Source::Config]
+    );
+    let shown = text(&w, &b);
+    assert!(
+        shown.contains("Your telchar.json reads gateway's key from $MY_KEY"),
+        "{shown}"
+    );
+    to_row(&mut w, &b, RowId::CredSource);
+    press(&mut w, &b, KeyCode::Left);
+    assert_eq!(w.source, Source::Config);
+    let shown = text(&w, &b);
+    assert!(
+        shown.contains("your shell's current $MY_KEY, saved in its own auth store"),
+        "{shown}"
+    );
+    enter(&mut w, &b);
+    assert_eq!(w.cred, Cred::Key(Secret("from-env-SECRET".into())));
+
+    std::fs::write(b.home.join("gw.key"), "from-file-SECRET\n").unwrap();
+    b.setup = keyed_setup(&b, serde_json::json!({"apiKey": "{file:~/gw.key}"}));
+    let mut w = Wizard::new(&b, None, None);
+    to_signin(&mut w, &b, "gate");
+    assert_eq!(w.source, Source::Config);
+    assert!(text(&w, &b).contains("in ~/gw.key (settings.apiKey reads it)"));
+    enter(&mut w, &b);
+    assert_eq!(w.cred, Cred::Key(Secret("from-file-SECRET".into())));
+
+    b.setup = keyed_setup(&b, serde_json::json!({"apiKey": "{env:UNSET_KEY}"}));
+    let mut w = Wizard::new(&b, None, None);
+    to_signin(&mut w, &b, "gate");
+    assert_eq!(w.source, Source::Paste);
+    assert!(!w.sources(&b).contains(&Source::Config));
+}
+
+/// #274: an agent saved when its key was copied into its config, with
+/// none in its store, opened straight to the review (the dashboard's
+/// `r`): saving takes the key the user's config gives as its sign-in,
+/// the default the sign-in step offers, and the review says so. With a
+/// sign-in in its store, that is kept. With a key the user's config
+/// reads from a variable not set here, the review says its config reads
+/// that variable from its service's environment instead.
+#[test]
+fn an_agent_saved_with_a_copied_key_gets_it_in_its_store_when_saved_again() {
+    let mut b = fake();
+    b.setup = keyed_setup(&b, serde_json::json!({"apiKey": "lit-CONFIG-key"}));
+    let mut a = Answers::new("worker");
+    a.add_repository(agents::Repository::named_from(b.repo.clone()));
+    a.provider = Some("gateway".into());
+    a.model = Some("m-new".into());
+    let reviewed = |b: &Fake| {
+        let mut w = Wizard::new(b, Some("worker"), Some(a.clone()));
+        w.open_repositories(b);
+        enter(&mut w, b);
+        assert_eq!(w.screen, Screen::Review, "{}", w.note);
+        let review = w.review(b).join("\n");
+        (w.plan(b).unwrap().cred, review)
+    };
+    let (cred, review) = reviewed(&b);
+    assert_eq!(cred, Cred::Key(Secret("lit-CONFIG-key".into())));
+    assert!(
+        review.contains("Sign-in       the key your telchar.json gives it (written in settings.apiKey, not shown), saved in its own auth store"),
+        "{review}"
+    );
+    assert!(!review.contains("lit-CONFIG-key"), "{review}");
+
+    b.logins.push(("worker".into(), "gateway".into()));
+    let (cred, review) = reviewed(&b);
+    assert_eq!(cred, Cred::Keep);
+    assert!(
+        review.contains("Sign-in       its saved sign-in, as it is"),
+        "{review}"
+    );
+    assert!(!review.contains("Its key"), "{review}");
+
+    b.logins.clear();
+    b.setup = keyed_setup(&b, serde_json::json!({"apiKey": "{env:UNSET_KEY}"}));
+    let (cred, review) = reviewed(&b);
+    assert_eq!(cred, Cred::Keep);
+    assert!(
+        review.contains("Its key       your telchar.json's settings.apiKey for gateway isn't copied into its config any more: its config reads $UNSET_KEY from its service's environment instead, and $UNSET_KEY isn't set here"),
+        "{review}"
+    );
+}
+
+/// #274: a provider with no way in the wizard offers, whose key is in the
+/// user's config: the sign-in step is asked for that key alone, yes by
+/// default; no leaves the agent without, and the review says so.
+#[test]
+fn a_provider_with_no_way_in_is_offered_its_config_key_or_none() {
+    let mut b = fake();
+    b.providers.push(ProviderRow {
+        id: "plainkey".into(),
+        name: "Plain Key".into(),
+        untested: true,
+        methods: Vec::new(),
+        key_page: None,
+        env_var: None,
+    });
+    b.setup = keyed_setup(&b, serde_json::json!({"apiKey": "lit-CONFIG-key"}));
+    let mut w = Wizard::new(&b, None, None);
+    to_signin(&mut w, &b, "plain");
+    assert_eq!(w.screen, Screen::Credential, "{}", w.note);
+    assert_eq!(w.sources(&b), [Source::Config, Source::NoKey]);
+    assert_eq!(w.source, Source::Config);
+    to_row(&mut w, &b, RowId::CredSource);
+    press(&mut w, &b, KeyCode::Right);
+    assert_eq!(w.source, Source::NoKey);
+    enter(&mut w, &b);
+    assert_eq!(w.cred, Cred::None);
+    model_to_review(&mut w, &b);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains("Its key       your telchar.json's settings.apiKey for plainkey isn't copied into its config any more: you chose not to save it in its store, so it has no key for it"),
+        "{review}"
+    );
+    assert_eq!(w.plan(&b).unwrap().cred, Cred::None);
+    // And with no key in the user's config, the step isn't asked.
+    b.setup = agents::UserSetup::default();
+    let mut w = Wizard::new(&b, None, None);
+    to_signin(&mut w, &b, "plain");
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+}
+
+/// #274: straight to the review, a key the user's config reads from a
+/// variable set in their shell is not saved in the agent's store: its
+/// config reads that variable from its service's environment, as the
+/// user's does, and the review says so.
+#[test]
+fn a_variable_key_is_never_saved_on_the_way_straight_to_the_review() {
+    let mut b = fake();
+    b.setup = keyed_setup(&b, serde_json::json!({"apiKey": "{env:MY_KEY}"}));
+    assert!(b.env.contains_key("MY_KEY"));
+    let mut a = Answers::new("worker");
+    a.add_repository(agents::Repository::named_from(b.repo.clone()));
+    a.provider = Some("gateway".into());
+    a.model = Some("m-new".into());
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    w.open_repositories(&b);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review, "{}", w.note);
+    assert_eq!(w.plan(&b).unwrap().cred, Cred::Keep);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains(
+            "its config reads $MY_KEY from its service's environment instead, as yours does"
+        ),
+        "{review}"
+    );
+    assert!(!review.contains("from-env-SECRET"), "{review}");
+}
+
+/// #274: SAP AI Core's service key, and Snowflake's token, are offered as
+/// `apiKey` is: SAP (no way in the wizard offers) straight to the review
+/// gets its `serviceKey` saved; Snowflake's sign-in step offers its
+/// `token`, which it reads before `apiKey`.
+#[test]
+fn saps_service_key_and_snowflakes_token_are_offered() {
+    let mut b = fake();
+    let cfg = serde_json::json!({"providers": {
+        "sap-ai-core": {"settings": {"serviceKey": "{\"clientid\": \"lit-SAP-key\"}"}},
+        "snowflake-cortex": {"settings": {"account": "acct", "apiKey": "lit-SF-api",
+                                          "token": "lit-SF-token"}}
+    }});
+    b.setup = agents::UserSetup::from_config_text(
+        &cfg.to_string(),
+        &b.home.join(".config/telchar"),
+        vec![b.home.clone()],
+    );
+    let mut a = Answers::new("worker");
+    a.add_repository(agents::Repository::named_from(b.repo.clone()));
+    a.provider = Some("sap-ai-core".into());
+    a.model = Some("m-new".into());
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    w.open_repositories(&b);
+    enter(&mut w, &b);
+    assert_eq!(
+        w.plan(&b).unwrap().cred,
+        Cred::Key(Secret("{\"clientid\": \"lit-SAP-key\"}".into()))
+    );
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains("written in settings.serviceKey"),
+        "{review}"
+    );
+
+    b.providers.push(ProviderRow {
+        id: "snowflake-cortex".into(),
+        name: "Snowflake Cortex".into(),
+        untested: true,
+        methods: vec![MethodRow {
+            label: "API key".into(),
+            kind: Kind::Key,
+        }],
+        key_page: None,
+        env_var: None,
+    });
+    let mut w = Wizard::new(&b, None, None);
+    to_signin(&mut w, &b, "snow");
+    assert_eq!(w.screen, Screen::Credential, "{}", w.note);
+    assert_eq!(w.source, Source::Config);
+    assert!(text(&w, &b).contains("written in settings.token"));
+    enter(&mut w, &b);
+    assert_eq!(w.cred, Cred::Key(Secret("lit-SF-token".into())));
+}
+
+/// #274: the review lists the headers copied (names that don't look
+/// secret) and, as credentials the provider may need, the ones left out.
+#[test]
+fn the_review_lists_headers_copied_and_left_out() {
+    let mut b = fake();
+    let mut setup = keyed_setup(&b, serde_json::json!({}));
+    setup.providers["gateway"]["headers"] =
+        serde_json::json!({"X-Title": "my agents", "X-Gateway-Key": "lit-H-key"});
+    b.setup = setup;
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_review_from(&mut w, &b);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains("Headers       copied from your entry for gateway (their names don't look secret): X-Title"),
+        "{review}"
+    );
+    assert!(
+        review.contains("Its key       not copied, as each may hold a key: header X-Gateway-Key"),
+        "{review}"
+    );
+    assert!(review.contains("headers.X-Gateway-Key"), "{review}");
+    assert!(!review.contains("lit-H-key"), "{review}");
 }

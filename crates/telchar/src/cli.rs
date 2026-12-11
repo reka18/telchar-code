@@ -996,6 +996,159 @@ enum Debug {
 /// Asks on the controlling terminal.
 pub(crate) struct Terminal;
 
+/// One prompt at a time on the terminal (#289), first come, first served.
+/// Claude Code's requests are answered side by side, so without it a prompt
+/// asked while another still showed (one withdrawn a moment before, its
+/// close not seen yet) was drawn under it, took the keys typed for it, and
+/// could leave it reading the terminal for good, its notice never shown.
+/// Each prompt takes a ticket; the terminal serves them in order, skipping
+/// those given up while they waited.
+struct PromptQueue {
+    /// The ticket the next prompt takes.
+    next: u64,
+    /// The ticket whose prompt has the terminal (or is next to).
+    serving: u64,
+    /// Tickets given up before their turn came.
+    gone: std::collections::BTreeSet<u64>,
+}
+
+impl PromptQueue {
+    /// The turn passes to the next ticket still waiting.
+    fn advance(&mut self) {
+        self.serving += 1;
+        while self.gone.remove(&self.serving) {
+            self.serving += 1;
+        }
+    }
+}
+
+static PROMPTS: std::sync::Mutex<PromptQueue> = std::sync::Mutex::new(PromptQueue {
+    next: 0,
+    serving: 0,
+    gone: std::collections::BTreeSet::new(),
+});
+
+/// Rung whenever the turn passes on.
+static PROMPT_TURNS: std::sync::Condvar = std::sync::Condvar::new();
+
+/// How long a prompt waiting for the terminal waits at a time before it
+/// checks again: for its turn while it waits on its race, or for its race
+/// while it waits for its turn.
+const PROMPT_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+fn prompts() -> std::sync::MutexGuard<'static, PromptQueue> {
+    PROMPTS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A prompt's turn on the terminal: the next one waiting gets it when this
+/// is dropped.
+struct PromptTurn(u64);
+
+impl Drop for PromptTurn {
+    fn drop(&mut self) {
+        let mut q = prompts();
+        if q.serving == self.0 {
+            q.advance();
+        }
+        PROMPT_TURNS.notify_all();
+    }
+}
+
+/// A ticket for the terminal, in line behind those taken before it.
+fn take_ticket() -> u64 {
+    let mut q = prompts();
+    q.next += 1;
+    q.next - 1
+}
+
+/// Give up `ticket` before its turn: the line moves past it.
+fn give_up(ticket: u64) {
+    let mut q = prompts();
+    if q.serving == ticket {
+        q.advance();
+    } else {
+        q.gone.insert(ticket);
+    }
+    PROMPT_TURNS.notify_all();
+}
+
+/// Whether `ticket`'s turn has come.
+fn is_turn(ticket: u64) -> bool {
+    prompts().serving == ticket
+}
+
+/// Wait, however long, for `ticket`'s turn.
+fn wait_turn(ticket: u64) -> PromptTurn {
+    let mut q = prompts();
+    while q.serving != ticket {
+        q = match PROMPT_TURNS.wait_timeout(q, PROMPT_WAIT_POLL) {
+            Ok((q, _)) => q,
+            Err(p) => p.into_inner().0,
+        };
+    }
+    PromptTurn(ticket)
+}
+
+/// What became of a prompt while it waited for the terminal.
+enum Queued {
+    /// Its turn came: show it.
+    Show(PromptTurn),
+    /// Withdrawn or answered elsewhere meanwhile: never drawn, and nothing
+    /// to say.
+    Gone,
+    /// Nobody answered in time while it waited, so it was refused: it has
+    /// the terminal now, to say so.
+    TimedOut(PromptTurn, telchar_core::race::Answerer),
+}
+
+/// The terminal's turn for a prompt, once those asked before it are done
+/// (#289). A prompt `race` settles elsewhere meanwhile is never drawn: one
+/// withdrawn or answered elsewhere is simply gone, one that ran out waits
+/// its turn to say it was refused. Waiting, it wakes as soon as its race
+/// is settled. A prompt without a race just waits for its turn.
+fn prompt_turn<T: Clone>(race: Option<&telchar_core::race::Race<T>>) -> Queued {
+    let ticket = take_ticket();
+    let Some(race) = race else {
+        return Queued::Show(wait_turn(ticket));
+    };
+    loop {
+        if let Some(by) = settled_by(race) {
+            if by.kind == telchar_core::race::Answerer::timeout().kind {
+                return Queued::TimedOut(wait_turn(ticket), by);
+            }
+            give_up(ticket);
+            return Queued::Gone;
+        }
+        // Settled at the moment its turn came: not drawn after all.
+        if is_turn(ticket) && settled_by(race).is_none() {
+            return Queued::Show(PromptTurn(ticket));
+        }
+        race.wait(PROMPT_WAIT_POLL);
+    }
+}
+
+/// The line a prompt that ran out while it waited prints once its turn
+/// comes: why it was refused, and what it was for, on one line.
+fn unanswered_line(by: &telchar_core::race::Answerer, what: &str) -> String {
+    const MAX: usize = 120;
+    let one_line = crate::tui::display_safe(what.trim()).replace('\n', " ");
+    let n = one_line.chars().count();
+    let what = if n > MAX {
+        format!("{}…", one_line.chars().take(MAX).collect::<String>())
+    } else {
+        one_line
+    };
+    format!("{} ({what})", settled_notice(by))
+}
+
+/// Say on the terminal that a prompt that never showed was refused.
+fn tell_unanswered(by: &telchar_core::race::Answerer, what: &str) {
+    if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        let _ = writeln!(tty, "\x1b[2m{}\x1b[0m", unanswered_line(by, what));
+        let _ = tty.flush();
+    }
+}
+
 /// Request text longer than this is shortened in the prompt; `v` shows it all.
 const PROMPT_CHARS: usize = 2000;
 
@@ -1277,11 +1430,13 @@ fn read_typed(tty: &mut std::fs::File, settled: Settled) -> Typed {
 /// as the TUI does: Claude Code withdrew it (#203), a phone answered it,
 /// or nobody did in time.
 fn settled_notice(by: &telchar_core::race::Answerer) -> String {
-    if by.is_withdrawn() {
-        format!(
-            "{} withdrew the prompt: nothing was answered.",
-            crate::tui::display_safe(&by.name)
-        )
+    if by.is_withdrawn() || by.is_lost() {
+        // Or the answer never reached it (#245).
+        telchar_core::race::Answerer {
+            kind: by.kind,
+            name: crate::tui::display_safe(&by.name),
+        }
+        .unsent_notice()
     } else if by.kind == "timeout" || by.name.is_empty() {
         "Nobody answered in time: refused.".to_string()
     } else {
@@ -1390,6 +1545,21 @@ mod revoked_tests {
         tell_if_revoked_on(&race, move || Some(Shared(o)));
         assert!(!race.revoke(Answerer::withdrawn("Claude Code")));
         assert!(out.lock().unwrap().is_empty());
+
+        // #245: one that never reached Claude Code says so in its words.
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let race: Race<Reply> = Race::new(false);
+        assert!(race.settle(Reply::Once(None), Answerer::terminal()));
+        let o = out.clone();
+        tell_if_revoked_on(&race, move || Some(Shared(o)));
+        assert!(race.revoke(Answerer::lost("Claude Code")));
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains(
+                "Claude Code stopped before the answer reached it: nothing was answered."
+            ),
+            "{text:?}"
+        );
     }
 }
 
@@ -1413,6 +1583,10 @@ impl Terminal {
         loop {
             let _ = write!(tty, "{}", permission_prompt(req, full));
             let _ = tty.flush();
+            // Where the read can't be interrupted (not unix, or the
+            // terminal can't be waited on), a prompt withdrawn meanwhile
+            // keeps the terminal's turn until Enter, and those queued
+            // behind it wait (#289).
             let line = match read_typed(&mut tty, settled) {
                 Typed::Line(l) => l,
                 Typed::Closed => return Some((Reply::Reject(None), Vec::new())),
@@ -1480,6 +1654,10 @@ impl Terminal {
                 }
             );
             let _ = tty.flush();
+            // Where the read can't be interrupted (not unix, or the
+            // terminal can't be waited on), questions withdrawn meanwhile
+            // keeps the terminal's turn until Enter, and those queued
+            // behind it wait (#289).
             let line: String = match read_typed(&mut tty, settled) {
                 // Byte by byte, as before.
                 Typed::Line(l) => {
@@ -1506,6 +1684,7 @@ impl Terminal {
 
 impl Asker for Terminal {
     fn ask(&self, req: &Request) -> Reply {
+        let _turn = prompt_turn::<Reply>(None);
         self.permission(req, None)
             .map_or(Reply::Reject(None), |(r, _)| r)
     }
@@ -1521,9 +1700,16 @@ impl Asker for Terminal {
         _by: Option<&str>,
         race: &telchar_core::race::Race<Reply>,
     ) -> Option<Reply> {
-        if race.is_won() {
-            return None;
-        }
+        // Its turn on the terminal held until the prompt is closed and
+        // its answer claimed, so the next one shows after it (#289).
+        let _turn = match prompt_turn(Some(race)) {
+            Queued::Show(turn) => turn,
+            Queued::Gone => return None,
+            Queued::TimedOut(_turn, by) => {
+                tell_unanswered(&by, &req.title);
+                return None;
+            }
+        };
         let asked = self.permission(req, Some(&|| settled_by(race)));
         let r = asked.and_then(|(r, typed)| claim(race, r, &typed));
         tell_if_revoked(race);
@@ -1533,6 +1719,7 @@ impl Asker for Terminal {
 
 impl telchar_core::question::Questioner for Terminal {
     fn ask(&self, prompts: &[telchar_core::question::Prompt]) -> Option<Vec<Vec<String>>> {
+        let _turn = prompt_turn::<telchar_core::question::Answers>(None);
         self.questions(prompts, None).and_then(|(a, _)| a)
     }
 
@@ -1542,13 +1729,133 @@ impl telchar_core::question::Questioner for Terminal {
         prompts: &[telchar_core::question::Prompt],
         race: &telchar_core::race::Race<telchar_core::question::Answers>,
     ) -> Option<telchar_core::question::Answers> {
-        if race.is_won() {
-            return None;
-        }
+        let _turn = match prompt_turn(Some(race)) {
+            Queued::Show(turn) => turn,
+            Queued::Gone => return None,
+            Queued::TimedOut(_turn, by) => {
+                let what = prompts.first().map_or("", |p| p.question.as_str());
+                tell_unanswered(&by, what);
+                return None;
+            }
+        };
         let asked = self.questions(prompts, Some(&|| settled_by(race)));
         let a = asked.and_then(|(a, typed)| claim(race, a, &typed));
         tell_if_revoked(race);
         a
+    }
+}
+
+#[cfg(test)]
+mod prompt_turn_tests {
+    use super::{prompt_turn, prompts, unanswered_line, Queued};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use telchar_core::permission::Reply;
+    use telchar_core::race::{Answerer, Race};
+
+    /// Wait until `n` more tickets than `from` were taken.
+    fn tickets_taken(from: u64, n: u64) {
+        for _ in 0..500 {
+            if prompts().next >= from + n {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the prompts never took their tickets");
+    }
+
+    fn shows(q: &Queued) -> bool {
+        matches!(q, Queued::Show(_))
+    }
+
+    // The terminal serves one prompt at a time, in the order they asked
+    // (#289). One withdrawn or answered elsewhere while it waits is gone at
+    // once, never drawn; one that ran out waits its turn to say so; one
+    // settled before it asked never waits. (One test: the line is the
+    // process's.)
+    #[test]
+    fn prompts_show_one_at_a_time_in_order_and_queued_ones_settle_as_they_should() {
+        // In order: three asked one after another behind one showing.
+        let first = prompt_turn::<Reply>(None);
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let mut waiting = Vec::new();
+        for i in 1..=3 {
+            let from = prompts().next;
+            let shown = shown.clone();
+            waiting.push(std::thread::spawn(move || {
+                let race: Race<Reply> = Race::new(false);
+                if let Queued::Show(_turn) = prompt_turn(Some(&race)) {
+                    shown.lock().unwrap().push(i);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }));
+            tickets_taken(from, 1);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(shown.lock().unwrap().is_empty(), "they wait for the first");
+        drop(first);
+        for w in waiting {
+            w.join().unwrap();
+        }
+        assert_eq!(*shown.lock().unwrap(), [1, 2, 3]);
+
+        // Withdrawn while it waits: gone at once, though the first still
+        // shows, and the line moves past it.
+        let first = prompt_turn::<Reply>(None);
+        let race: Race<Reply> = Race::new(false);
+        let r = race.clone();
+        let from = prompts().next;
+        let withdrawn = std::thread::spawn(move || matches!(prompt_turn(Some(&r)), Queued::Gone));
+        tickets_taken(from, 1);
+        assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+        assert!(withdrawn.join().unwrap(), "gone while the first shows");
+        // Answered elsewhere: gone the same way.
+        let race: Race<Reply> = Race::new(false);
+        let r = race.clone();
+        let from = prompts().next;
+        let phone = std::thread::spawn(move || matches!(prompt_turn(Some(&r)), Queued::Gone));
+        tickets_taken(from, 1);
+        assert!(race.settle(Reply::Reject(None), Answerer::device("Phone")));
+        assert!(phone.join().unwrap());
+
+        // Ran out while it waits: it waits for its turn to say so.
+        let race: Race<Reply> = Race::new(false);
+        let r = race.clone();
+        let from = prompts().next;
+        let ran_out = std::thread::spawn(move || match prompt_turn(Some(&r)) {
+            Queued::TimedOut(_turn, by) => Some(by),
+            _ => None,
+        });
+        tickets_taken(from, 1);
+        assert!(race.settle(Reply::Reject(None), Answerer::timeout()));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!ran_out.is_finished(), "it says so only in its turn");
+        drop(first);
+        let by = ran_out.join().unwrap().expect("refused in time");
+        assert_eq!(by, Answerer::timeout());
+
+        // The line moved on: the next one shows at once.
+        let race: Race<Reply> = Race::new(false);
+        assert!(shows(&prompt_turn(Some(&race))));
+        // Settled before it asked: never shown, though the terminal is free.
+        let race: Race<Reply> = Race::new(false);
+        race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code"));
+        assert!(matches!(prompt_turn(Some(&race)), Queued::Gone));
+    }
+
+    // The line a prompt that ran out prints: why, and what it was for, on
+    // one escaped line, cut at 120 characters.
+    #[test]
+    fn a_prompt_that_ran_out_while_queued_says_what_it_was_for() {
+        assert_eq!(
+            unanswered_line(&Answerer::timeout(), "Claude Code asks: Bash: touch w2"),
+            "Nobody answered in time: refused. (Claude Code asks: Bash: touch w2)"
+        );
+        let long = format!("rm -rf x\x1b[2J\n{}", "y".repeat(300));
+        let line = unanswered_line(&Answerer::timeout(), &long);
+        assert!(!line.contains('\x1b') && !line.contains('\n'), "{line:?}");
+        assert!(line.ends_with("…)"), "{line}");
+        assert!(line.chars().count() < 180, "{line}");
     }
 }
 

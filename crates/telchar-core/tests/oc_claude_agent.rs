@@ -500,6 +500,9 @@ async fn oc_chat_keeps_the_claude_code_preset_when_opencodes_built_in_prompt_cha
     check(&t.fake);
 }
 
+// OpenCode's idle shutdown is Telchar's session close (#257: no idle
+// limit): a turn that arrives while it stops the process waits for it,
+// then resumes the session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oc_a_turn_arriving_during_idle_shutdown_waits_for_the_old_process_then_resumes_its_session(
 ) {
@@ -515,15 +518,16 @@ async fn oc_a_turn_arriving_during_idle_shutdown_waits_for_the_old_process_then_
             expect_interrupt(),
         ],
         false,
-        Timing {
-            idle: Duration::from_millis(200),
-            ..Timing::default()
-        },
+        Timing::default(),
     )
     .await;
     t.reply(Ask::new(first())).await;
     let id = t.fake.run(0).arg("--session-id=").unwrap();
-    // The idle timer stops the process.
+    // The session closes, which stops the process.
+    let closing = tokio::spawn({
+        let r = t.registry.clone();
+        async move { r.session_closed("session-a").await }
+    });
     stop.started.wait().await;
     let ask = Ask::new(followup(FOLLOWUP));
     let next = tokio::spawn({
@@ -533,6 +537,7 @@ async fn oc_a_turn_arriving_during_idle_shutdown_waits_for_the_old_process_then_
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(t.fake.runs().len(), 1);
     release.open();
+    closing.await.unwrap();
     assert_eq!(text(&next.await.unwrap()), "COPPER-OTTER");
     t.fake.run(0).closed.wait().await;
     assert_eq!(t.fake.runs().len(), 2);
@@ -854,7 +859,8 @@ async fn oc_two_tool_steps_keep_one_turn_alive_past_the_idle_timeout_and_match_e
         replay("tools"),
         false,
         Timing {
-            idle,
+            spare: idle,
+            parked: idle,
             ..Timing::default()
         },
     )
@@ -967,26 +973,135 @@ async fn oc_closing_the_registry_waits_for_a_running_tool_call_to_drain_without_
     check(&t.fake);
 }
 
+// A turn left waiting for tool results once Telchar stopped running the
+// session is interrupted after `Timing::parked`, so it holds its slot no
+// longer; the process itself stays (#257: OpenCode stopped it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oc_a_turn_left_waiting_for_tool_results_stops_idle_ms_after_opencode_stops_running_the_session(
 ) {
+    let mut script = until_next_user(replay("tools-waiting-cancel"));
+    script.push(expect_interrupt()); // close
     let t = Test::with(
-        until_next_user(replay("tools-waiting-cancel")),
+        script,
         false,
         Timing {
-            idle: Duration::from_millis(150),
+            parked: Duration::from_millis(150),
             ..Timing::default()
         },
     )
     .await;
     t.step(Ask::new(tool_prompt()).tools(lookup_tools())).await;
+    let run = t.fake.run(0);
     // Parked: the timer does not run while Telchar runs the tools.
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(!t.fake.run(0).closed.is_open());
+    assert!(!run.closed.is_open());
+    assert!(run.requests("interrupt").is_empty());
     t.registry.idle("session-a").await;
-    tokio::time::timeout(Duration::from_secs(10), t.fake.run(0).closed.wait())
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while run.requests("interrupt").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the parked turn was interrupted");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!run.closed.is_open(), "the process stays");
+    let log = std::fs::read_to_string(
+        t.registry
+            .io()
+            .storage
+            .join(telchar_ai::claude_agent::registry::PROCESS_LOG),
+    )
+    .unwrap();
+    assert!(
+        log.contains("interrupted a turn left waiting for tool results"),
+        "{log}"
+    );
+    assert!(!log.contains(" stopped: "), "{log}");
+    t.close().await;
+    check(&t.fake);
+}
+
+/// A turn parked waiting for tool results whose interrupt, once
+/// `Timing::parked` ran out, Claude Code holds at `gate` (#257); the
+/// process's log.
+async fn parked_interrupt_held(gate: &Gate) -> (Test, Arc<claude_fake::Run>) {
+    let mut script = until_next_user(replay("tools-waiting-cancel"));
+    let at = script
+        .iter()
+        .position(|s| s.is_exchange_of("interrupt"))
+        .unwrap();
+    script[at] = script[at].clone().hold(gate);
+    script.push(expect_interrupt()); // stopped
+    let t = Test::with(
+        script,
+        false,
+        Timing {
+            parked: Duration::from_millis(150),
+            ..Timing::default()
+        },
+    )
+    .await;
+    t.step(Ask::new(tool_prompt()).tools(lookup_tools())).await;
+    let run = t.fake.run(0);
+    t.registry.idle("session-a").await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while run.requests("interrupt").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the parked turn was interrupted");
+    (t, run)
+}
+
+fn process_log(t: &Test) -> String {
+    std::fs::read_to_string(
+        t.registry
+            .io()
+            .storage
+            .join(telchar_ai::claude_agent::registry::PROCESS_LOG),
+    )
+    .unwrap_or_default()
+}
+
+// #257: a parked turn that won't take its interrupt would hold its slot
+// for good. Once the interrupt waited `Timing::parked` in vain, the
+// process stops, and the log says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parked_turn_that_wont_take_its_interrupt_stops_its_process() {
+    let (t, run) = parked_interrupt_held(&Gate::never()).await;
+    tokio::time::timeout(Duration::from_secs(10), run.closed.wait())
         .await
-        .expect("the parked process stopped");
+        .expect("the process stopped");
+    let log = process_log(&t);
+    assert!(
+        log.contains(
+            "stopped: failed: its turn left waiting for tool results didn't take the interrupt"
+        ),
+        "{log}"
+    );
+    t.close().await;
+}
+
+// #257: a session let go while something briefly holds its process (here
+// the parked turn's interrupt) still stops the process, once that is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_closed_while_its_process_is_busy_stops_it_once_free() {
+    let gate = Gate::default();
+    let (t, run) = parked_interrupt_held(&gate).await;
+    let registry = t.registry.clone();
+    let closing = tokio::spawn(async move { registry.session_closed("session-a").await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!run.closed.is_open(), "busy: not yet");
+    gate.open();
+    tokio::time::timeout(Duration::from_secs(10), run.closed.wait())
+        .await
+        .expect("the process stopped once free");
+    closing.await.unwrap();
+    let log = process_log(&t);
+    assert!(log.contains("stopped: session closed"), "{log}");
+    t.close().await;
     check(&t.fake);
 }
 

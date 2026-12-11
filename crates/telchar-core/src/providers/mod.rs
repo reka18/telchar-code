@@ -390,7 +390,11 @@ pub fn available(id: &str, settings: &Settings, env: &Env) -> bool {
         poe::ID | digitalocean::ID | xai::ID => {
             crate::auth::entry(id).is_some_and(|e| e["type"] == "oauth")
         }
-        sap::ID => env(sap::KEY_VAR).is_some() || set(&settings.service_key).is_some(),
+        sap::ID => {
+            env(sap::KEY_VAR).is_some()
+                || set(&settings.service_key).is_some()
+                || crate::auth::key(id).is_some_and(|k| sap::is_service_key(&k))
+        }
         claude_agent::ID => claude_agent::available(env),
         snowflake::ID => {
             snowflake::env_token(env).is_some()
