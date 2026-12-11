@@ -739,11 +739,15 @@ async fn slash_compact_while_claude_code_is_behind_uses_telchars_summary() {
     script.push(expect_interrupt());
     let e = start(script);
     let mut s = session(&e, false);
+    // The front end's jobs handle, which keeps the session's process
+    // across a rebuild (#257).
+    let jobs = s.jobs();
     prompt(&mut s, "First question.").await;
     let id = s.id.clone();
     drop(s);
     another_model(&e, &id, 1, 10);
     let mut s = reopen(&e, &id);
+    s.adopt_jobs(jobs.clone());
     assert_eq!(layout(&s).len(), 4);
     assert!(s.claude_compacts(), "a small catch-up: Claude Code's");
     let mut shown = Shown::default();
@@ -765,6 +769,8 @@ async fn slash_compact_while_claude_code_is_behind_uses_telchars_summary() {
         "{:?}",
         layout(&s)
     );
+    drop(s);
+    drop(jobs);
     close().await;
     check(&e.fake);
 }
@@ -797,18 +803,15 @@ async fn a_session_that_fell_back_compacts_as_telchars_route() {
 }
 
 // D119 review: `/compact` goes in the process the turns ran in, near a
-// full window too, where a turn's output limit is fitted to the room left:
-// it's sent with the same limit, so it never needs a new process.
+// full window too: Claude Code's output limit is the same for every turn
+// of the session (#257), so neither the turns nor `/compact` need a new
+// process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slash_compact_near_a_full_window_keeps_the_process() {
     let _serial = serial();
     let e = start(vec![
         guarded_startup(),
         answer_at("FIRST", 99_500),
-        // The next turn's output is fitted to the room left: a new
-        // process, as for any turn whose limit changed.
-        expect_interrupt(),
-        guarded_startup(),
         answer_at("SECOND", 99_500),
         compact_command(),
         expect_interrupt(),
@@ -903,6 +906,9 @@ async fn esc_during_slash_compact_interrupts_it_and_frees_the_session() {
         expect_interrupt(),
     ]);
     let mut s = session(&e, false);
+    // The front end's jobs handle, which keeps the session's process
+    // across the rebuild after Esc (#257).
+    let jobs = s.jobs();
     prompt(&mut s, "First question.").await;
     let id = s.id.clone();
     let shown = Shown::default();
@@ -923,11 +929,15 @@ async fn esc_during_slash_compact_interrupts_it_and_frees_the_session() {
     })
     .await;
     held.open();
-    // The front end reopens the session, as the terminal does after Esc.
+    // The front end reopens the session with its jobs handle, as the
+    // terminal does after Esc.
     let mut s = reopen(&e, &id);
+    s.adopt_jobs(jobs.clone());
     let shown = prompt(&mut s, "Second question.").await;
     assert_eq!(shown.text(), "SECOND");
     assert_eq!(chats(&e.fake).len(), 1, "the same process");
+    drop(s);
+    drop(jobs);
     close().await;
     check(&e.fake);
 }

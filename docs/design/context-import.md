@@ -648,8 +648,8 @@ telchar context export [SESSION] --to telchar|claude-code|codex|opencode|pi|mark
 - **`--yes`** skips the summary's cost confirmation (and only that); see
   [summary](#summary).
 - **Permission prompts** come through the terminal, or the ask channel
-  ([D17](../../DECISIONLOG.md#d17)) when `TELCHAR_ASK` is set. With
-  neither, a store read needs a configured allow rule and is otherwise
+  ([D17](../../DECISIONLOG.md#d17), proposed and not built) when
+  `TELCHAR_ASK` is set. With neither, a store read needs a configured allow rule and is otherwise
   refused, naming the rule to add.
 - **`telchar run`, `serve` and ACP** don't get import in this plan:
   `telchar context import --session` followed by `run --session` covers
