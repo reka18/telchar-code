@@ -6716,6 +6716,10 @@ impl Session {
             if let Some(n) = telchar_ai::claude_agent::global().take_deferred(&self.id) {
                 sink.notice(&n);
             }
+            // A private folder denied whole in Claude Code's settings.
+            if let Some(n) = telchar_ai::claude_agent::global().take_settings_notice(&self.id) {
+                sink.notice(&n);
+            }
             // Claude Code refused the session's permission mode (D113).
             if let Some(n) = telchar_ai::claude_agent::global().take_mode_notice(&self.id) {
                 sink.notice(&n);

@@ -329,6 +329,8 @@ pub struct Run {
     /// The fake `claude`'s own process id.
     pub pid: u32,
     pub args: Vec<String>,
+    /// The `--settings` file's text and mode, when it named a file.
+    pub settings_file: Option<(String, u32)>,
     pub env: HashMap<String, String>,
     pub cwd: String,
     pub received: Mutex<Vec<Value>>,
@@ -471,6 +473,19 @@ impl Run {
         self.args
             .iter()
             .find_map(|a| a.strip_prefix(prefix).map(str::to_string))
+    }
+
+    /// The `--settings` it was started with: the file's, or the JSON
+    /// argument's.
+    pub fn settings(&self) -> Value {
+        let text = match &self.settings_file {
+            Some((t, _)) => t.clone(),
+            None => {
+                let at = self.args.iter().position(|a| a == "--settings").unwrap();
+                self.args[at + 1].clone()
+            }
+        };
+        serde_json::from_str(&text).unwrap()
     }
 
     pub fn session(&self) -> Option<String> {
@@ -661,6 +676,12 @@ impl Fake {
         let run = Arc::new(Run {
             pid: hello["pid"].as_u64().unwrap_or_default() as u32,
             args: serde_json::from_value(hello["args"].clone()).unwrap(),
+            settings_file: hello["settings_file"]["text"].as_str().map(|t| {
+                (
+                    t.to_string(),
+                    hello["settings_file"]["mode"].as_u64().unwrap_or_default() as u32,
+                )
+            }),
             env: serde_json::from_value(hello["env"].clone()).unwrap(),
             cwd: hello["cwd"].as_str().unwrap_or_default().to_string(),
             received: Mutex::default(),

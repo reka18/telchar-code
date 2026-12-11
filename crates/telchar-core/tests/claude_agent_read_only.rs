@@ -97,8 +97,7 @@ async fn a_read_only_run_denies_every_mcp_tool_whatever_the_user_allows() {
     .unwrap();
     let run = fake.run(0);
     assert!(run.args.iter().any(|a| a == "--permission-mode=plan"));
-    let at = run.args.iter().position(|a| a == "--settings").unwrap();
-    let settings: Value = serde_json::from_str(&run.args[at + 1]).unwrap();
+    let settings = run.settings();
     let deny = settings["permissions"]["deny"].as_array().unwrap();
     assert!(
         deny.iter()
