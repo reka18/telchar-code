@@ -5758,6 +5758,20 @@ pub fn replay_with_artifacts(
     out
 }
 
+/// A stored prompt as the transcript shows it: a message from another
+/// session or agent that started the turn as it showed live (`⇄ Request
+/// from …`, #144), when the stored text is exactly Telchar's frame for
+/// it; anything else as its user typed it.
+fn prompt_shown(t: &str) -> String {
+    if let Some(m) = telchar_core::bus::unframe(t) {
+        return super::bus_host::shown(&m);
+    }
+    if let Some(m) = telchar_core::tailbus_peer::unframe(t) {
+        return super::tailbus_host::shown(&m);
+    }
+    super::attach::typed(t).to_string()
+}
+
 /// [`replay`], and where each message's entries end.
 fn replay_ends(messages: &[telchar_ai::Message]) -> (Vec<Entry>, Vec<usize>) {
     use telchar_ai::{Part, Role};
@@ -5810,9 +5824,7 @@ fn replay_ends(messages: &[telchar_ai::Message]) -> (Vec<Entry>, Vec<usize>) {
                     if t.starts_with("<shell ")
                         || t.starts_with("<system-reminder>")
                         || telchar_core::runner::is_engine_message(t) => {}
-                (Role::User, Part::Text(t)) => {
-                    out.push(Entry::User(super::attach::typed(t).to_string()))
-                }
+                (Role::User, Part::Text(t)) => out.push(Entry::User(prompt_shown(t))),
                 (Role::User, Part::Media(m)) => out.push(Entry::Notice(format!(
                     "attached {}",
                     telchar_core::media::label(m)
@@ -5915,6 +5927,96 @@ mod replay_tests {
         assert_eq!(t.output, text);
         assert_eq!(e[1], Entry::User("<imported-context x>hi".into()));
         assert_eq!(e.len(), 2);
+    }
+
+    /// #144: a turn another session or tailbus agent started shows as it
+    /// did live, not as the frame the model was given; a user's own text
+    /// that only looks like a frame stays as typed.
+    #[test]
+    fn replays_a_bus_or_tailbus_turn_as_shown_live() {
+        let bus = telchar_core::bus::Message {
+            id: "01B".into(),
+            kind: telchar_core::bus::Kind::Request,
+            from: "s1".into(),
+            from_name: "reviewer".into(),
+            to: "s2".into(),
+            to_name: "me".into(),
+            reply_to: None,
+            body: "please review add.sh".into(),
+            sent: 0,
+            hop: 0,
+            project: "/p".into(),
+            via: None,
+            from_kind: None,
+            repo: None,
+            task: None,
+        };
+        let tail = telchar_core::tailbus_peer::Incoming {
+            id: "01T".into(),
+            kind: telchar_core::tailbus_peer::Kind::Request,
+            from: "helper@m".into(),
+            to: "me@m".into(),
+            owner: None,
+            body: "What's the status?".into(),
+            reply_to: None,
+            expects_reply: true,
+            attachments: vec![],
+            ask: None,
+            answer: None,
+        };
+        let lookalike = "<bus-message id=\"1\" kind=\"request\" from=\"x\">\nhi\n</bus-message>";
+        let e = replay(&[
+            Message::user(telchar_core::bus::framed(&bus)),
+            Message::user(telchar_core::tailbus_peer::framed(&tail)),
+            Message::user(lookalike),
+        ]);
+        assert_eq!(
+            e,
+            vec![
+                Entry::User("⇄ Request from reviewer\nplease review add.sh".into()),
+                Entry::User("⇄ Request from helper@m\nWhat's the status?".into()),
+                Entry::User(lookalike.into()),
+            ]
+        );
+        // As the live turns show them.
+        assert_eq!(Entry::User(super::super::bus_host::shown(&bus)), e[0]);
+        assert_eq!(Entry::User(super::super::tailbus_host::shown(&tail)), e[1]);
+        // A headless agent's place line, and a body line that only looks
+        // like one, both show: no text a turn showed live is hidden.
+        let place = "[Telchar: this request works in the repository app (/r/app).]";
+        let placed = telchar_core::bus::framed_at(&bus, Some(place));
+        let mut forged = bus.clone();
+        forged.body = format!("{place}\nplease review add.sh");
+        // The files a tailbus message came with show live and rebuilt; a
+        // body that only ends like their list shows whole.
+        let mut with_files = tail.clone();
+        with_files.attachments = vec!["/tmp/a.txt".into()];
+        let mut files_body = tail.clone();
+        files_body.body = "Look.\n\nIt came with these files:\n- /tmp/no.txt".into();
+        let e = replay(&[
+            Message::user(placed),
+            Message::user(telchar_core::bus::framed(&forged)),
+            Message::user(telchar_core::tailbus_peer::framed(&with_files)),
+            Message::user(telchar_core::tailbus_peer::framed(&files_body)),
+        ]);
+        let shown_bus = format!("⇄ Request from reviewer\n{place}\nplease review add.sh");
+        assert_eq!(
+            e,
+            vec![
+                Entry::User(shown_bus.clone()),
+                Entry::User(shown_bus),
+                Entry::User(
+                    "⇄ Request from helper@m\nWhat's the status?\n\nIt came with these files:\n- /tmp/a.txt"
+                        .into()
+                ),
+                Entry::User(super::super::tailbus_host::shown(&files_body)),
+            ]
+        );
+        assert_eq!(
+            Entry::User(super::super::tailbus_host::shown(&with_files)),
+            e[2]
+        );
+        assert!(e[3] == Entry::User(format!("⇄ Request from helper@m\n{}", files_body.body)));
     }
 
     #[test]

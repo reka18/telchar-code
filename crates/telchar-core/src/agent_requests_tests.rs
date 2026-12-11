@@ -1001,6 +1001,30 @@ fn the_note_and_the_frame_say_where_the_request_runs() {
         "{place}"
     );
     assert!(place.contains(&wt.start.display().to_string()), "{place}");
+    // A transcript rebuilt from the stored frame shows the place line at
+    // the top of the body, never hidden (#144).
+    let msg = crate::bus::Message {
+        id: "01P".into(),
+        kind: crate::bus::Kind::Request,
+        from: "s1".into(),
+        from_name: "lead".into(),
+        to: "s2".into(),
+        to_name: "worker".into(),
+        reply_to: None,
+        body: "bump the version".into(),
+        sent: 0,
+        hop: 0,
+        project: String::new(),
+        via: None,
+        from_kind: None,
+        repo: Some("repo-b".into()),
+        task: Some("x".into()),
+    };
+    let stored = crate::bus::framed_at(&msg, Some(&place));
+    assert_eq!(
+        crate::bus::unframe(&stored).unwrap().body,
+        format!("{place}\nbump the version")
+    );
     let peers = peer_repos(&w.answers);
     assert_eq!(peers.len(), 2);
     assert!(peers[0].default && !peers[1].default);

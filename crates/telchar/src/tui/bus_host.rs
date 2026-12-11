@@ -16,6 +16,15 @@ pub const HELP: &str =
 /bus name NAME — what other sessions call this one
 /bus pause — take no new requests (they wait) · /bus resume";
 
+/// How the transcript shows a message that starts a turn: live, and when
+/// the session is opened again ([`bus::unframe`], #144).
+pub(super) fn shown(m: &Message) -> String {
+    match m.kind {
+        Kind::Request => format!("⇄ Request from {}\n{}", m.from_name, m.body),
+        _ => format!("⇄ Response from {}\n{}", m.from_name, m.body),
+    }
+}
+
 impl Runner {
     /// Join the bus as the session now shown, unless it's turned off.
     pub(super) fn join_bus(&mut self) {
@@ -266,11 +275,7 @@ impl Runner {
                 return;
             }
         }
-        let shown = match m.kind {
-            Kind::Request => format!("⇄ Request from {}\n{}", m.from_name, m.body),
-            _ => format!("⇄ Response from {}\n{}", m.from_name, m.body),
-        };
-        self.app.entries.push(Entry::User(shown));
+        self.app.entries.push(Entry::User(shown(&m)));
         self.app.start_turn();
         self.app.bus_origin = Some(m.from_name.clone());
         self.bus_running = Some(m.clone());
