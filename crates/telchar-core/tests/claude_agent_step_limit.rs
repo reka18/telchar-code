@@ -324,6 +324,16 @@ async fn ask(sender: &bus::Bus, body: &str) -> String {
 /// Serve the next request `incoming` brings in `s`, as a headless agent
 /// does.
 async fn serve(s: &mut Session, incoming: &mut tokio::sync::mpsc::UnboundedReceiver<bus::Message>) {
+    serve_turn(s, incoming)
+        .await
+        .expect("a stop at the limit is no failure");
+}
+
+/// [`serve`], with the turn's own result.
+async fn serve_turn(
+    s: &mut Session,
+    incoming: &mut tokio::sync::mpsc::UnboundedReceiver<bus::Message>,
+) -> anyhow::Result<()> {
     let m = tokio::time::timeout(T, incoming.recv())
         .await
         .expect("a request")
@@ -332,7 +342,6 @@ async fn serve(s: &mut Session, incoming: &mut tokio::sync::mpsc::UnboundedRecei
     tokio::time::timeout(T, s.prompt_from_bus(&m, &mut sink))
         .await
         .expect("the turn finished")
-        .expect("a stop at the limit is no failure");
 }
 
 /// The answer `sender` got to request `id`.
@@ -376,7 +385,7 @@ async fn the_sender_sees_the_stop_line_then_what_streamed() {
     );
 
     // In a worktree, with nothing said before the limit.
-    s.set_bus_task(Some("fix".into()));
+    s.set_bus_follow_up(Some("fix".into()), None);
     let id = ask(&sender, "Read the rest").await;
     serve(&mut s, &mut incoming).await;
     assert_eq!(
@@ -390,8 +399,9 @@ async fn the_sender_sees_the_stop_line_then_what_streamed() {
 }
 
 /// Regression: a session someone attends (the UI serving a bus request)
-/// answers as before, without the stop line, even when Claude Code stops
-/// at a turn limit of its own (D117 is for headless agents).
+/// never asked for a turn limit, so an `error_max_turns` from Claude Code
+/// fails the request as any error does, with no stop line (D117 is for
+/// headless agents, and only a limit Telchar set is a stop).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attended_session_answers_without_the_stop_line() {
     let _serial = serial();
@@ -407,9 +417,49 @@ async fn an_attended_session_answers_without_the_stop_line() {
     let mut s = session(&e, Some(5), false);
     s.set_bus(Some(agent.clone()));
     let id = ask(&sender, "Read everything").await;
-    serve(&mut s, &mut incoming).await;
-    assert_eq!(answer(&sender, &id).await, "Read half the files.");
+    let err = serve_turn(&mut s, &mut incoming)
+        .await
+        .expect_err("a limit nobody asked for is a failure");
+    assert!(
+        format!("{err:#}").contains("maximum number of turns"),
+        "{err:#}"
+    );
+    let a = answer(&sender, &id).await;
+    assert!(
+        a.starts_with("The session couldn't finish this request:")
+            && a.contains("maximum number of turns")
+            && !a.contains("Stopped at the step limit"),
+        "{a}"
+    );
+    assert_eq!(s.stopped_at_step_limit(), None);
     assert_eq!(max_turns_arg(&e), None);
+    drop(s);
+    close().await;
+    check(&e.fake);
+}
+
+/// On Claude Code's own tools a Telchar step is a whole Claude Code run,
+/// so Telchar's step count never makes a stop line: with `steps: 1` a
+/// complete answer is answered as it is. Only `error_max_turns` is a stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_run_with_a_limit_of_one_has_no_stop_line() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_with(vec![init(), text("All done."), success("All done.")]),
+        expect_interrupt(),
+    ]);
+    let w = World::new().await;
+    let sender = w.member("ses_sender", "Sender").await;
+    let agent = w.member("ses_agent", "Worker").await;
+    let mut incoming = agent.incoming().unwrap();
+    let mut s = session(&e, Some(1), true);
+    s.set_bus(Some(agent.clone()));
+    let id = ask(&sender, "Do it all").await;
+    serve(&mut s, &mut incoming).await;
+    assert_eq!(answer(&sender, &id).await, "All done.");
+    assert_eq!(s.stopped_at_step_limit(), None);
+    assert_eq!(max_turns_arg(&e).as_deref(), Some("--max-turns=1"));
     drop(s);
     close().await;
     check(&e.fake);

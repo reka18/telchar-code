@@ -670,8 +670,11 @@ pub fn stream_with(registry: &Registry, request: registry::Request) -> EventStre
     let registry = registry.clone();
     let tools = request.known_tools().to_vec();
     let own = request.own.is_some();
+    let max_turns = request.max_turns.is_some();
     tokio::spawn(async move {
-        let mut converter = convert::Converter::new(&tools).with_hosted(own);
+        let mut converter = convert::Converter::new(&tools)
+            .with_hosted(own)
+            .with_max_turns(max_turns);
         let events = tx.clone();
         let mut emit = move |m: &Value| {
             for e in converter.push(m) {

@@ -842,21 +842,32 @@ model, or you in a session you run) decides whether to spend more.
   model's, followed by the model's summary:
   - with repositories: `Stopped at the step limit (200 steps). Send a
     follow-up with task NAME to carry on.`, `NAME` being the request's
-    worktree (its `task`, or the one the agent made);
+    worktree (its `task`, or the one the agent made). When the request's
+    repository isn't the agent's default, the line names it too (`with
+    task NAME and repo REPO`), so the follow-up lands in the same
+    worktree;
   - with none: `Stopped at the step limit (200 steps). Send a follow-up
     to carry on.`
-- **To carry on,** send a follow-up request, with the same `task` where
-  there is one. It continues that worktree's session, with its history
+- **To carry on,** send a follow-up request, with the same `task` (and
+  `repo`) where there is one. It continues that worktree's session, with its history
   ([Its requests](#its-requests)), and the new turn gets a fresh budget.
 - **On Claude Code's own tools** (`"claude_tools": "claude"`), Claude
   Code runs its own loop, so the agent's limit is passed to it as
   `--max-turns`, for headless agents only: your own sessions on Claude
-  Code have no limit, as in its terminal. There's no summary step there:
-  the answer is the stop line, then whatever Claude Code said before it
-  stopped.
+  Code have no limit, as in its terminal. Only Claude Code stopping at
+  that limit is a stop there: Telchar counts a whole Claude Code run as
+  one step, so its own count never adds the line. There's no summary
+  step: the answer is the stop line, then whatever Claude Code said
+  before it stopped.
+- **When Claude Code's background agents run on** after the turn stopped,
+  the request stays open until they end, and the answer is what the turn
+  their reports start says ([D109](decisions/d109.md)). Claude Code
+  carried on there, so that answer has no stop line, even when the turn
+  before it stopped at the limit.
 
-A turn answered on its last step still counts as stopped there, since
-its tools were off. A limit of 1 stops every turn at its first step.
+On Telchar's own tools, a turn answered on its last step still counts as
+stopped there, since its tools were off, and a limit of 1 stops every
+turn at its first step.
 
 ## Calling a request off
 

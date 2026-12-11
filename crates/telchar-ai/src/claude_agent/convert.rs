@@ -85,6 +85,9 @@ impl Tally {
 pub struct Failures {
     code: Option<String>,
     rejected: Option<Value>,
+    /// Telchar asked for `--max-turns` (D117): Claude Code stopping there
+    /// is a stop, not a failure. Unasked, it fails as any error does.
+    max_turns: bool,
 }
 
 impl Failures {
@@ -101,9 +104,9 @@ impl Failures {
         if m["type"] != "result" {
             return None;
         }
-        // Stopped at `--max-turns` (D117): a stop at the limit, which the
-        // finish says, not a failure.
-        if m["subtype"] == super::MAX_TURNS {
+        // Stopped at the `--max-turns` Telchar asked for (D117): a stop at
+        // the limit, which the finish says, not a failure.
+        if self.max_turns && m["subtype"] == super::MAX_TURNS {
             return None;
         }
         let success = m["subtype"] == "success";
@@ -243,6 +246,14 @@ fn result_text(content: &Value) -> String {
 }
 
 impl Converter {
+    /// Telchar asked for `--max-turns` (D117): Claude Code's
+    /// `error_max_turns` finishes the step as a stop at the limit. Without
+    /// it, that result is a failure like any other error.
+    pub fn with_max_turns(mut self, on: bool) -> Converter {
+        self.failures.max_turns = on;
+        self
+    }
+
     /// Claude Code's own tool calls as hosted parts (D96).
     pub fn with_hosted(mut self, on: bool) -> Converter {
         self.hosted = on;
@@ -453,7 +464,8 @@ impl Converter {
                 }
                 let raw = m["stop_reason"].as_str();
                 let reason = match raw {
-                    // At `--max-turns`, whatever the last reply's reason.
+                    // At `--max-turns`, whatever the last reply's reason
+                    // (one Telchar didn't ask for failed above).
                     _ if m["subtype"] == super::MAX_TURNS => {
                         FinishReason::new(Reason::Stop, super::MAX_TURNS)
                     }
@@ -527,16 +539,22 @@ mod hosted_tests {
     }
 
     /// Claude Code's `error_max_turns` (D117) finishes the step as a stop
-    /// at the limit, its last reply's reason aside; any other error result
-    /// is still a failure.
+    /// at the limit, its last reply's reason aside, when Telchar asked for
+    /// the limit; unasked, or any other error result, is still a failure.
     #[test]
     fn a_stop_at_max_turns_finishes_and_other_errors_fail() {
-        let mut c = Converter::new(&[]).with_hosted(true);
-        let ev = c.push(
-            &json!({"type": "result", "subtype": crate::claude_agent::MAX_TURNS,
+        let at_limit = json!({"type": "result", "subtype": crate::claude_agent::MAX_TURNS,
             "is_error": true, "num_turns": 4, "stop_reason": "tool_use", "result": null,
-            "errors": ["Reached maximum number of turns (3)"], "usage": {}}),
+            "errors": ["Reached maximum number of turns (3)"], "usage": {}});
+        // Unasked (Telchar passed no `--max-turns`): a failure, as before.
+        let mut c = Converter::new(&[]).with_hosted(true);
+        let ev = c.push(&at_limit);
+        assert!(
+            matches!(&ev[..], [Err(Error::Provider { message, .. })] if message.contains("maximum number of turns")),
+            "{ev:?}"
         );
+        let mut c = Converter::new(&[]).with_hosted(true).with_max_turns(true);
+        let ev = c.push(&at_limit);
         assert_eq!(ev.len(), 1, "{ev:?}");
         let Ok(Event::Finish { reason, .. }) = &ev[0] else {
             panic!("{ev:?}")
@@ -544,7 +562,7 @@ mod hosted_tests {
         assert_eq!(reason.raw.as_deref(), Some(crate::claude_agent::MAX_TURNS));
         assert_eq!(reason.normalized, Reason::Stop);
         for subtype in ["error_during_execution", "error_max_budget_usd"] {
-            let mut c = Converter::new(&[]);
+            let mut c = Converter::new(&[]).with_max_turns(true);
             let ev = c.push(&json!({"type": "result", "subtype": subtype,
                 "is_error": true, "errors": ["it broke"], "usage": {}}));
             assert!(

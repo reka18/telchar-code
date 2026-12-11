@@ -1245,8 +1245,12 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
     s.set_bus(b.cloned());
     s.set_bus_place(Some(agent_requests::place_line(&t, &wt)));
     // A turn stopped at the step limit says to follow up in this
-    // worktree (D117).
-    s.set_bus_task(Some(wt.task.clone()));
+    // worktree, naming its repository unless it's the default (D117).
+    let not_default = r.answers.default_repository.as_deref() != Some(t.repo.name.as_str());
+    s.set_bus_follow_up(
+        Some(wt.task.clone()),
+        not_default.then(|| t.repo.name.clone()),
+    );
     let ended = run_turn(&mut s, &asks, b, &m, &mut stop).await;
     drop(s);
     drop(claim);

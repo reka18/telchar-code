@@ -492,10 +492,12 @@ pub struct Session {
     /// missing Claude Code says where to set it up, not "at its terminal"
     /// (D114).
     unattended: bool,
-    /// The worktree (`task`) a headless agent's request runs in (D110):
-    /// named in the answer of a turn stopped at the step limit, to carry
-    /// on with a follow-up there (D117).
+    /// The worktree (`task`) a headless agent's request runs in (D110),
+    /// and its repository when it isn't the agent's default: named in the
+    /// answer of a turn stopped at the step limit, to carry on with a
+    /// follow-up there (D117).
     bus_task: Option<String>,
+    bus_repo: Option<String>,
     /// Requests this session answered with `bus_send`.
     bus_answered: std::collections::HashSet<String>,
     /// The tailbus message the current turn answers, if one started it
@@ -1234,6 +1236,7 @@ impl Session {
             bus_place: None,
             unattended: false,
             bus_task: None,
+            bus_repo: None,
             bus_answered: Default::default(),
             tailbus_turn: None,
             tailbus_answered: Default::default(),
@@ -1302,10 +1305,12 @@ impl Session {
     }
 
     /// The worktree (`task`) the requests this session takes from the bus
-    /// run in (D110): a turn stopped at the step limit says to send a
-    /// follow-up with it (D117).
-    pub fn set_bus_task(&mut self, task: Option<String>) {
+    /// run in (D110), and its repository when it isn't the agent's
+    /// default: a turn stopped at the step limit says to send a follow-up
+    /// with them (D117).
+    pub fn set_bus_follow_up(&mut self, task: Option<String>, repo: Option<String>) {
         self.bus_task = task;
+        self.bus_repo = repo;
     }
 
     /// The most steps a turn takes: the agent's `steps`, or
@@ -1505,7 +1510,11 @@ impl Session {
                     // A headless agent's turn stopped at the step limit
                     // says so first, in Telchar's words (D117).
                     let stopped = self.turn.step_limit.filter(|_| self.unattended).map(|n| {
-                        crate::agent_requests::step_limit_line(n, self.bus_task.as_deref())
+                        crate::agent_requests::step_limit_line(
+                            n,
+                            self.bus_task.as_deref(),
+                            self.bus_repo.as_deref(),
+                        )
                     });
                     match stopped {
                         Some(line) if a.trim().is_empty() => line,
@@ -3915,7 +3924,10 @@ impl Session {
                     return Ok(());
                 }
                 if final_step {
-                    if !adopted {
+                    // On Claude Code's own tools a step is a whole Claude
+                    // Code run, so only its `--max-turns` is a stop at
+                    // the limit (above).
+                    if !adopted && !self.claude_own_tools() {
                         self.turn.step_limit = Some(max_steps);
                     }
                     return Ok(());
@@ -4316,7 +4328,7 @@ impl Session {
                 return Ok(());
             }
             if final_step {
-                if !adopted {
+                if !adopted && !self.claude_own_tools() {
                     self.turn.step_limit = Some(max_steps);
                 }
                 return Ok(());

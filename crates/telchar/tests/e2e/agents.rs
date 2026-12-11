@@ -1184,12 +1184,14 @@ async fn an_agent_whose_service_sets_its_key_variable_still_has_its_key() {
 
 /// D117, for an agent with repositories: a request whose turn stops at the
 /// step limit is answered with the stop line naming its worktree's task
-/// (the one it sent, or the one the agent made), and a follow-up with that
-/// task carries on in the same session and worktree, with a fresh budget.
+/// (the one it sent, or the one the agent made), and its repository when
+/// it isn't the default; a follow-up with that task carries on in the
+/// same session and worktree, with a fresh budget.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_stopped_at_the_step_limit_names_its_task_to_follow_up() {
     let e = Env::new();
     let alpha = repo_in(&e, "code/alpha");
+    let beta = repo_in(&e, "code/beta");
     let last = || M::last("MAXIMUM STEPS REACHED");
     let m = Model::start(
         Script::new()
@@ -1233,6 +1235,7 @@ async fn a_request_stopped_at_the_step_limit_names_its_task_to_follow_up() {
     a.asks = agents::Asks::Auto;
     a.steps = Some(3);
     a.add_repository(agents::Repository::named_from(alpha.clone()));
+    a.add_repository(agents::Repository::named_from(beta.clone()));
     let layout = agents::save(&root, &a, Mode::New, &user).unwrap();
     let mut child = e.command(&["__agent", "worker"]).spawn().unwrap();
     let pid = child.id().unwrap() as i32;
@@ -1288,6 +1291,16 @@ async fn a_request_stopped_at_the_step_limit_names_its_task_to_follow_up() {
         notes[0].contains(&format!("on worker/{made}")),
         "{made}: {notes:?}"
     );
+
+    // Not the default repository: the follow-up names it too, or it
+    // would land in the default.
+    let other = sent(&fg, "Make files", Some("beta"), Some("side")).await;
+    let (_, r) = notes_and_answer(&fg, &other).await;
+    assert_eq!(
+        r,
+        "Stopped at the step limit (3 steps). Send a follow-up with task side and repo beta to carry on.\n\nMade one file; one is left."
+    );
+    assert!(layout.worktrees().join("beta/side/one.txt").exists());
 
     unsafe { kill(pid, 15) };
     let out = crate::harness::finish(child).await;
