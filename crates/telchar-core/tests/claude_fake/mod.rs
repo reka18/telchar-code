@@ -851,7 +851,9 @@ impl Fake {
                         return;
                     }
                     // An attachment is kept in the transcript only, never
-                    // written on stdout, as Claude Code keeps them.
+                    // written on stdout, as Claude Code keeps them. It
+                    // keeps its recorded uuid, so a step replayed again
+                    // adds nothing: `remember` skips a uuid it has.
                     if reply["type"] == "attachment" {
                         me.remember(&run, &reply);
                         continue;

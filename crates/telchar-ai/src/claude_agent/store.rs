@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,15 +263,25 @@ impl Transcripts {
     /// Copy `session` through `message` into a new session (the SDK's
     /// `forkSession` with `upToMessageId`), with fresh message ids, and
     /// check that the copy holds the same conversation. `None` when the
-    /// session or the message is gone.
+    /// session or the message is gone, or its history can't be told
+    /// apart from what was written after it (the caller starts over).
     pub fn fork(&self, session: &str, message: &str) -> std::io::Result<Option<Fork>> {
         let Some(path) = self.find(session) else {
             return Ok(None);
         };
-        let source = chain(&Self::entries(&path)?);
-        let Some(end) = source.iter().position(|m| m["uuid"] == message) else {
+        // The history the message had when it was written, which after
+        // a compaction can differ from the latest chain's (#177).
+        let entries = Self::entries(&path)?;
+        let index = Index::new(&entries);
+        let source = index
+            .by_id
+            .get(message)
+            .filter(|i| conversational(&entries[**i]))
+            .and_then(|i| index.history(*i));
+        let Some(source) = source else {
             return Ok(None);
         };
+        let end = source.len() - 1;
         let id = super::uuid();
         let target = path.with_file_name(format!("{id}.jsonl"));
         let mut messages = HashMap::new();
@@ -323,82 +333,132 @@ fn conversational(e: &Value) -> bool {
     matches!(e["type"].as_str(), Some("user" | "assistant")) && e["uuid"].is_string()
 }
 
-/// The entries from `from` back along `parentUuid` while they're in
-/// `by_id`, newest first, stopping at `stop` (included) or a loop.
-fn walk<'a>(
-    by_id: &HashMap<&str, &'a Value>,
-    from: &'a Value,
-    stop: Option<&str>,
-) -> Vec<&'a Value> {
-    let mut out = vec![from];
-    let mut seen: std::collections::HashSet<&str> = from["uuid"].as_str().into_iter().collect();
-    let mut at = from;
-    while stop.is_none() || at["uuid"].as_str() != stop {
-        let Some(parent) = at["parentUuid"].as_str() else {
-            break;
-        };
-        if !seen.insert(parent) {
-            break;
-        }
-        match by_id.get(parent) {
-            Some(p) => {
-                out.push(*p);
-                at = p;
+/// A transcript's entries by uuid (the first copy of each), and where in
+/// the file each is.
+struct Index<'a> {
+    entries: &'a [Value],
+    by_id: HashMap<&'a str, usize>,
+}
+
+impl<'a> Index<'a> {
+    fn new(entries: &'a [Value]) -> Index<'a> {
+        let mut by_id = HashMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            if let Some(u) = e["uuid"].as_str() {
+                by_id.entry(u).or_insert(i);
             }
-            None => break,
         }
+        Index { entries, by_id }
     }
-    out
+
+    /// The entries from `from` back to the start of its conversation,
+    /// newest first: along `parentUuid`, or the parent `relinks` gives,
+    /// until a null or missing parent, or a loop.
+    fn walk(&self, relinks: &HashMap<&'a str, &'a str>, from: usize) -> Vec<usize> {
+        let mut out = vec![from];
+        let mut seen: HashSet<usize> = HashSet::from([from]);
+        let mut at = from;
+        loop {
+            let e = &self.entries[at];
+            let parent = e["uuid"]
+                .as_str()
+                .and_then(|u| relinks.get(u).copied())
+                .or_else(|| e["parentUuid"].as_str());
+            let Some(p) = parent.and_then(|p| self.by_id.get(p).copied()) else {
+                break;
+            };
+            if !seen.insert(p) {
+                break;
+            }
+            out.push(p);
+            at = p;
+        }
+        out
+    }
+
+    /// How Claude Code relinks the compactions written before position
+    /// `before`: a compaction's boundary starts the chain again (its
+    /// parent is null), the messages it kept verbatim (its preserved
+    /// segment) follow its summary (the anchor), and what followed the
+    /// summary follows the segment's tail. A later compaction's relinks
+    /// win. A segment that isn't whole (an entry missing, its head after
+    /// its tail or its tail after its boundary, a tail that doesn't lead
+    /// back to its head) is left out.
+    fn relinks(&self, before: usize) -> HashMap<&'a str, &'a str> {
+        let mut map = HashMap::new();
+        for (i, b) in self.entries[..before].iter().enumerate() {
+            if b["type"] != "system" || b["subtype"] != "compact_boundary" {
+                continue;
+            }
+            let seg = &b["compactMetadata"]["preservedSegment"];
+            let (Some(head), Some(anchor), Some(tail)) = (
+                seg["headUuid"].as_str(),
+                seg["anchorUuid"].as_str(),
+                seg["tailUuid"].as_str(),
+            ) else {
+                continue;
+            };
+            let (Some(&h), Some(&t)) = (self.by_id.get(head), self.by_id.get(tail)) else {
+                continue;
+            };
+            if !self.by_id.contains_key(anchor) || h > t || t > i {
+                continue;
+            }
+            if !self.walk(&map, t).contains(&h) {
+                continue;
+            }
+            map.insert(head, anchor);
+            for e in self.entries {
+                if e["parentUuid"].as_str() == Some(anchor) {
+                    if let Some(u) = e["uuid"].as_str().filter(|u| *u != head) {
+                        map.insert(u, tail);
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    /// The user and assistant entries of the conversation that ends at
+    /// entry `at`, oldest first, as Claude Code had it when `at` was
+    /// written: only the compactions written before it apply, so a
+    /// message a compaction kept gets the history it had, never a summary
+    /// written after it. `None` when the walk would take in anything
+    /// written after `at`.
+    fn history(&self, at: usize) -> Option<Vec<Value>> {
+        let path = self.walk(&self.relinks(at), at);
+        if path.iter().any(|&i| i > at) {
+            return None;
+        }
+        Some(self.messages(path))
+    }
+
+    fn messages(&self, path: Vec<usize>) -> Vec<Value> {
+        path.into_iter()
+            .rev()
+            .map(|i| &self.entries[i])
+            .filter(|e| conversational(e))
+            .cloned()
+            .collect()
+    }
 }
 
 /// The user and assistant entries of the conversation that ends at the
 /// latest one, oldest first, as Claude Code loads it: the chain passes
 /// through its other entries (attachments, hook and system notes), and
-/// after a compaction starts at the compact boundary (whose parent is
-/// null), with the messages the compaction kept verbatim (its preserved
-/// segment) right after its summary.
+/// after compactions it starts at the last one's summary, then the
+/// messages that compaction kept, then what came after ([`Index::relinks`]).
 fn chain(entries: &[Value]) -> Vec<Value> {
-    let by_id: HashMap<&str, &Value> = entries
+    let index = Index::new(entries);
+    let last = entries
         .iter()
-        .filter_map(|e| Some((e["uuid"].as_str()?, e)))
-        .collect();
-    let Some(last) = entries.iter().rev().find(|e| conversational(e)) else {
+        .rev()
+        .find(|e| conversational(e))
+        .and_then(|e| index.by_id.get(e["uuid"].as_str()?).copied());
+    let Some(last) = last else {
         return Vec::new();
     };
-    let mut path = walk(&by_id, last, None);
-    path.reverse();
-    let boundary = path
-        .first()
-        .filter(|e| e["type"] == "system" && e["subtype"] == "compact_boundary");
-    let kept = boundary.map(|b| &b["compactMetadata"]["preservedSegment"]);
-    if let Some(seg) = kept {
-        let (head, anchor, tail) = (
-            seg["headUuid"].as_str(),
-            seg["anchorUuid"].as_str(),
-            seg["tailUuid"].as_str(),
-        );
-        let at = anchor.and_then(|a| path.iter().position(|e| e["uuid"] == a));
-        let tail = tail.and_then(|t| by_id.get(t));
-        if let (Some(head), Some(at), Some(tail)) = (head, at, tail) {
-            let mut segment = walk(&by_id, tail, Some(head));
-            // Only a segment that reaches its head, and none of what
-            // follows the boundary: anything else is left out.
-            let on_path: std::collections::HashSet<&str> =
-                path.iter().filter_map(|e| e["uuid"].as_str()).collect();
-            if segment.last().is_some_and(|e| e["uuid"] == head)
-                && segment
-                    .iter()
-                    .all(|e| e["uuid"].as_str().is_none_or(|u| !on_path.contains(u)))
-            {
-                segment.reverse();
-                path.splice(at + 1..at + 1, segment);
-            }
-        }
-    }
-    path.into_iter()
-        .filter(|e| conversational(e))
-        .cloned()
-        .collect()
+    index.messages(index.walk(&index.relinks(entries.len()), last))
 }
 
 #[cfg(test)]
@@ -535,5 +595,137 @@ mod chain_tests {
         let gap = [e("user", "u1", None), e("assistant", "a1", Some("gone"))];
         assert_eq!(ids(&chain(&gap)), ["a1"]);
         assert!(chain(&[]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn e(kind: &str, uuid: &str, parent: Option<&str>) -> Value {
+        json!({"type": kind, "uuid": uuid, "parentUuid": parent,
+            "message": {"content": [{"type": "text", "text": uuid}]}})
+    }
+
+    fn boundary(uuid: &str, head: &str, anchor: &str, tail: &str) -> Value {
+        json!({"type": "system", "subtype": "compact_boundary", "uuid": uuid,
+            "parentUuid": null, "logicalParentUuid": tail,
+            "compactMetadata": {"preservedSegment":
+                {"headUuid": head, "anchorUuid": anchor, "tailUuid": tail}}})
+    }
+
+    fn ids(v: &[Value]) -> Vec<String> {
+        v.iter()
+            .map(|m| {
+                m["message"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// The first compaction of the reviewer's case: `u0 a0 u1 a1 u2`, then
+    /// a boundary keeping `a1 u2`, its summary `s1`, `a2`.
+    fn once() -> Vec<Value> {
+        vec![
+            e("user", "u0", None),
+            e("assistant", "a0", Some("u0")),
+            e("user", "u1", Some("a0")),
+            e("assistant", "a1", Some("u1")),
+            e("attachment", "x1", Some("a1")),
+            e("user", "u2", Some("x1")),
+            boundary("b1", "a1", "s1", "u2"),
+            e("attachment", "x2", Some("b1")),
+            e("user", "s1", Some("x2")),
+            e("attachment", "x3", Some("s1")),
+            e("assistant", "a2", Some("x3")),
+        ]
+    }
+
+    /// Then `u3`, a second boundary keeping `a1 u2 a2 u3`, its summary
+    /// `s2`, `a3`.
+    fn twice() -> Vec<Value> {
+        let mut v = once();
+        v.extend([
+            e("user", "u3", Some("a2")),
+            boundary("b2", "a1", "s2", "u3"),
+            e("user", "s2", Some("b2")),
+            e("assistant", "a3", Some("s2")),
+        ]);
+        v
+    }
+
+    fn transcripts(entries: &[Value]) -> (tempfile::TempDir, Transcripts) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("projects").join("-work");
+        std::fs::create_dir_all(&project).unwrap();
+        let text: String = entries.iter().map(|e| format!("{e}\n")).collect();
+        std::fs::write(project.join("s1.jsonl"), text).unwrap();
+        let t = Transcripts {
+            root: dir.path().to_path_buf(),
+            observe: None,
+        };
+        (dir, t)
+    }
+
+    fn forked(entries: &[Value], at: &str) -> Option<Vec<String>> {
+        let (_dir, t) = transcripts(entries);
+        let fork = t.fork("s1", at).unwrap()?;
+        Some(ids(&t.messages(&fork.session_id).unwrap()))
+    }
+
+    /// #286 review: after two compactions the chain is the last summary,
+    /// every message the last one kept (through the first compaction's
+    /// relinks), then what came after, as Claude Code loads it.
+    #[test]
+    fn a_second_compaction_keeps_its_kept_messages() {
+        assert_eq!(ids(&chain(&once())), ["s1", "a1", "u2", "a2"]);
+        assert_eq!(ids(&chain(&twice())), ["s2", "a1", "u2", "a2", "u3", "a3"]);
+    }
+
+    /// A branch at a message the compaction kept, before its tail, gets
+    /// the history that message had: no summary written after it.
+    #[test]
+    fn a_target_in_the_kept_segment_gets_its_own_history() {
+        assert_eq!(forked(&once(), "a1").unwrap(), ["u0", "a0", "u1", "a1"]);
+        assert_eq!(
+            forked(&twice(), "u2").unwrap(),
+            ["u0", "a0", "u1", "a1", "u2"]
+        );
+    }
+
+    /// A branch before the last compaction gets the history it had then:
+    /// the first compaction's summary and kept messages, not the second's.
+    #[test]
+    fn a_target_before_the_last_compaction_gets_the_earlier_summary() {
+        assert_eq!(forked(&twice(), "a2").unwrap(), ["s1", "a1", "u2", "a2"]);
+        assert_eq!(
+            forked(&twice(), "a3").unwrap(),
+            ["s2", "a1", "u2", "a2", "u3", "a3"]
+        );
+        assert_eq!(forked(&twice(), "gone"), None);
+    }
+
+    /// A kept segment whose head comes after its tail in the file is
+    /// malformed and left out; nothing loops.
+    #[test]
+    fn a_head_after_its_tail_is_left_out() {
+        let mut v = once();
+        v[6] = boundary("b1", "u2", "s1", "a1");
+        assert_eq!(ids(&chain(&v)), ["s1", "a2"]);
+    }
+
+    /// An entry written twice (the same uuid) is taken once.
+    #[test]
+    fn the_same_uuid_twice_is_taken_once() {
+        let mut v = once();
+        v.insert(4, v[3].clone());
+        let mut again = v.clone();
+        again.push(v[11].clone());
+        again.push(v[10].clone());
+        assert_eq!(ids(&chain(&v)), ["s1", "a1", "u2", "a2"]);
+        assert_eq!(ids(&chain(&again)), ["s1", "a1", "u2", "a2"]);
     }
 }
