@@ -335,8 +335,9 @@ fn rules_under_tmp_and_etc_are_dropped_on_macos() {
 
 /// A folder that holds home in fact, though its path doesn't say so (a
 /// firmlink, a mount: here a fake data volume whose copy of home's path
-/// leads to home), is dropped; so is another case spelling of home where
-/// the filesystem ignores case.
+/// leads to home), is dropped; so is another case spelling of home or a
+/// folder above it, whatever the filesystem says, since Claude Code
+/// matches path rules without case.
 #[cfg(unix)]
 #[test]
 fn firmlinks_and_case_spellings_of_home_are_dropped() {
@@ -351,34 +352,130 @@ fn firmlinks_and_case_spellings_of_home_are_dropped() {
     for content in [format!("/{d}/**"), format!("/{d}"), format!("/{d}/*")] {
         assert!(!kept(&l, "localSettings", w, "Read", &content), "{content}");
     }
-    // Another case spelling: home exactly when the filesystem says so.
+    // Another case spelling of home, or of the folder above it: dropped on
+    // any filesystem, case-sensitive or not.
     let root = at(&l.root);
-    for other in ["users/me", "USERS/ME", "Users/ME"] {
-        let p = l.root.join(other);
-        let same = same_file(&p, &l.home);
-        for content in [format!("/{root}/{other}/**"), format!("/{root}/{other}")] {
-            assert_eq!(
-                kept(&l, "localSettings", w, "Read", &content),
-                !same,
-                "{content}: the same folder as home: {same}"
-            );
+    for other in ["users/me", "USERS/ME", "Users/ME", "uSeRs/Me"] {
+        for content in [
+            format!("/{root}/{other}/**"),
+            format!("/{root}/{other}"),
+            format!("/{root}/{other}/"),
+            format!("/{root}/{other}/*.txt"),
+        ] {
+            assert!(!kept(&l, "localSettings", w, "Read", &content), "{content}");
         }
-        let up = l.root.join(other.split('/').next().unwrap());
-        if same_file(&up, l.home.parent().unwrap()) {
-            assert!(!kept(
-                &l,
-                "localSettings",
-                w,
-                "Read",
-                &format!("/{}/**", at(&up))
-            ));
+        let up = other.split('/').next().unwrap();
+        assert!(
+            !kept(&l, "localSettings", w, "Edit", &format!("/{root}/{up}/**")),
+            "{up}"
+        );
+    }
+    // Below home by another case spelling is still below home.
+    assert!(kept(
+        &l,
+        "localSettings",
+        w,
+        "Read",
+        &format!("/{root}/Users/me/proj/**")
+    ));
+}
+
+/// Case and Unicode form are ignored by the text alone: a home that isn't
+/// on disk (`/home/me`, as on Linux) is still home in any case, and a home
+/// with an accent is home in its other Unicode form (NFC or NFD).
+#[test]
+fn case_and_unicode_spellings_of_home_are_dropped_by_their_text() {
+    let l = layout();
+    let w = Some(l.work.as_path());
+    let only = |home: &Path, content: &str| {
+        let s = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+            "rules": [rule("Read", content)]}]);
+        !shown_suggestions_at(s.as_array().unwrap(), Some(home), w).is_empty()
+    };
+    // A home not on disk (as `/home/me` is on macOS, or any home on a
+    // case-sensitive filesystem the other spelling of which isn't there).
+    let root = at(&l.root);
+    let linux = l.root.join("home/me");
+    for other in ["HOME/me", "home/ME", "Home/Me", "HOME", "HOME/ME/"] {
+        for content in [format!("/{root}/{other}/**"), format!("/{root}/{other}")] {
+            assert!(!only(&linux, &content), "{content}");
         }
     }
+    assert!(only(&linux, &format!("/{root}/home/me/proj/**")));
+    assert!(only(&linux, &format!("/{root}/HOME/ME/proj/**")));
+    let mac = Path::new("/Users/me");
+    for content in ["//users/me/**", "//Users/ME/**", "//USERS/**", "//USERS"] {
+        assert!(!only(mac, content), "{content}");
+    }
+    // Unicode forms: a home named with é, composed or not, any case.
+    let nfc = l.root.join("Caf\u{e9}");
+    std::fs::create_dir(&nfc).unwrap();
+    for name in [
+        "Caf\u{e9}",
+        "Cafe\u{301}",
+        "CAF\u{c9}",
+        "CAFE\u{301}",
+        "caf\u{e9}",
+    ] {
+        let content = format!("/{root}/{name}/**");
+        assert!(!only(&nfc, &content), "{name:?}");
+    }
+    assert!(only(&nfc, &format!("/{root}/Caf\u{e9}/src/**")));
+    // The same with a home not on disk, so only the text can tell.
+    let away = l.root.join("away/Caf\u{e9}");
+    for name in ["Cafe\u{301}", "CAFE\u{301}", "cafe\u{301}", "CAF\u{c9}"] {
+        let content = format!("/{root}/away/{name}/**");
+        assert!(!only(&away, &content), "{name:?}");
+    }
+    let decomposed = l.root.join("away/Cafe\u{301}");
+    assert!(!only(&decomposed, &format!("/{root}/away/CAF\u{c9}")));
+}
+
+/// Spaces: gitignore drops a pattern's trailing spaces, so `~/ ` is home.
+/// A step that starts or ends with a space, or a rule ending in
+/// whitespace, is dropped.
+#[test]
+fn a_rule_with_spaces_at_a_steps_ends_is_dropped() {
+    let l = layout();
+    let w = Some(l.work.as_path());
+    let home = at(&l.home);
+    let above = at(l.home.parent().unwrap());
+    for content in [
+        format!("/{home} "),
+        format!("/{home}/ "),
+        format!("/{home}  "),
+        format!("/{above} "),
+        format!("/{above} /me"),
+        format!("/{home}/ proj/**"),
+        format!("/{home}/proj /**"),
+        "~/ ".to_string(),
+        "~/  ".to_string(),
+        "~/ /**".to_string(),
+        "// ".to_string(),
+        "/ ".to_string(),
+        " ".to_string(),
+        "src ".to_string(),
+        "src/** ".to_string(),
+        "src/**\t".to_string(),
+        "./ src/**".to_string(),
+    ] {
+        for tool in ["Read", "Edit"] {
+            assert!(
+                !kept(&l, "localSettings", w, tool, &content),
+                "{tool}({content:?})"
+            );
+        }
+    }
+    // A space inside a step is a name like any other.
+    std::fs::create_dir(l.work.join("my src")).unwrap();
+    assert!(kept(&l, "localSettings", w, "Read", "my src/**"));
+    assert!(kept(&l, "localSettings", w, "Read", "~/proj/a b/**"));
 }
 
 /// Only `Read` and `Edit` rules with a path are checked: other tools'
 /// rules (`Write`, `Glob`, `Grep` among them) and a `Read` or `Edit` rule
-/// with no path pass word for word, as before D116.
+/// with no path pass word for word, as before D116. Another spelling of
+/// `Read` or `Edit` (`read`, `Read `, `EDIT`) is dropped, path or not.
 #[test]
 fn other_rules_are_unchanged() {
     let l = layout();
@@ -389,12 +486,26 @@ fn other_rules_are_unchanged() {
         ("NotebookEdit", "~/**"),
         ("Bash", "cat ~/.ssh/id:*"),
         ("WebFetch", "domain:example.com"),
-        ("read", "//**"),
-        ("Read ", "//**"),
+        ("Reader", "//**"),
     ] {
         assert!(
             kept(&l, "userSettings", None, tool, content),
             "{tool}({content})"
+        );
+    }
+    for tool in [
+        "read", "Read ", " Read", "READ", "edit", "Edit\t", "EDIT", "eDit",
+    ] {
+        for content in ["//**", "~/proj/**", "src/**", ""] {
+            let r = json!({"toolName": tool, "ruleContent": content});
+            assert!(
+                shown(&l, "localSettings", Some(&l.work), vec![r]).is_empty(),
+                "{tool:?}"
+            );
+        }
+        assert!(
+            shown(&l, "localSettings", None, vec![json!({"toolName": tool})]).is_empty(),
+            "{tool:?}"
         );
     }
     let s = json!([{"type": "addRules", "behavior": "allow", "destination": "userSettings",
@@ -433,16 +544,16 @@ fn a_mix_keeps_only_the_checked_rules() {
     let req = json!({"tool_name": "Read", "input": {"file_path": "/x"},
         "permission_suggestions": [{"type": "addRules", "behavior": "allow",
             "destination": "localSettings", "rules": [rule("Read", "//**"), rule("Read", "~/**")]}]});
-    let ask = ask_in(&req, w);
+    let ask = ask_at(&req, Some(&l.home), w);
     assert!(ask.save.is_empty(), "{:?}", ask.save);
     assert!(ask.updates.is_empty());
     let r = reply_to(&ask, &req, &Answer::Always(None));
     assert!(r.get("updatedPermissions").is_none(), "{r}");
 }
 
-/// A cut rule's `ask_in` line and update match: the prompt shows exactly
-/// what is sent, and `ask_of` (no working directory) drops `/path` and
-/// relative rules.
+/// A cut rule's line and update match: the prompt shows exactly what is
+/// sent, and with no working directory `/path` and relative rules are
+/// dropped.
 #[test]
 fn the_prompt_shows_what_is_sent() {
     let l = layout();
@@ -450,19 +561,20 @@ fn the_prompt_shows_what_is_sent() {
         "permission_suggestions": [{"type": "addRules", "behavior": "allow",
             "destination": "localSettings",
             "rules": [rule("Edit", "/src/**"), rule("Read", "//**")]}]});
-    let ask = ask_in(&req, Some(&l.work));
+    let ask = ask_at(&req, Some(&l.home), Some(&l.work));
     assert_eq!(
         ask.save,
         vec!["in this project: allow Edit(/src/**), everything in the folder /src"]
     );
     let r = reply_to(&ask, &req, &Answer::Always(None));
     assert_eq!(saves(r["updatedPermissions"].as_array().unwrap()), ask.save);
-    assert!(ask_of(&req).save.is_empty());
+    assert!(ask_at(&req, Some(&l.home), None).save.is_empty());
 }
 
-/// #228, D116: a rule is checked once, when the prompt is made. Its
-/// folder replaced by a link to home while the prompt is open changes
-/// nothing the answer sends; a fresh check would drop it.
+/// #228, D116: a rule is checked once, when the prompt is made
+/// (`ask_in`, with the fake home). Its folder replaced by a link to home
+/// while the prompt is open changes nothing the answer sends; a fresh
+/// check would drop it.
 #[cfg(unix)]
 #[test]
 fn a_rule_is_checked_once_when_the_prompt_is_made() {
@@ -470,30 +582,80 @@ fn a_rule_is_checked_once_when_the_prompt_is_made() {
     let l = layout();
     let lib = l.work.join("lib");
     std::fs::create_dir(&lib).unwrap();
-    let content = format!("/{}/**", at(&lib));
     let req = json!({"tool_name": "Read", "input": {"file_path": "/x"},
         "permission_suggestions": [{"type": "addRules", "behavior": "allow",
-            "destination": "localSettings", "rules": [rule("Read", &content)]}]});
-    let s = req["permission_suggestions"].as_array().unwrap();
-    let ask = Ask {
-        save: saves(&shown_suggestions_at(s, Some(&l.home), None)),
-        updates: shown_suggestions_at(s, Some(&l.home), None),
-        ..ask_of(&json!({"tool_name": "Read"}))
-    };
-    assert_eq!(ask.updates.len(), 1);
+            "destination": "localSettings", "rules": [rule("Read", "lib/**")]}]});
+    let ask = ask_at(&req, Some(&l.home), Some(&l.work));
+    assert_eq!(ask.save.len(), 1, "{:?}", ask.save);
     std::fs::remove_dir(&lib).unwrap();
     symlink(&l.home, &lib).unwrap();
-    let r = reply_to(&ask, &req, &Answer::Always(None));
-    assert_eq!(r["updatedPermissions"], json!(ask.updates));
-    assert!(shown_suggestions_at(s, Some(&l.home), None).is_empty());
+    for answer in [Answer::Always(None), Answer::Session(None)] {
+        let r = reply_to(&ask, &req, &answer);
+        let sent = r["updatedPermissions"].as_array().unwrap();
+        assert_eq!(sent[0]["rules"], json!([rule("Read", "lib/**")]), "{r}");
+    }
+    assert!(ask_at(&req, Some(&l.home), Some(&l.work)).save.is_empty());
+    assert!(reply(&req, &Answer::Always(None))
+        .get("updatedPermissions")
+        .is_none());
+}
+
+/// The test's own reading of a rule's folder, apart from `rule_path`: the
+/// anchor from the first steps, then each step up to one holding a
+/// wildcard, with trailing spaces trimmed as gitignore trims them. None
+/// for an anchor this reading doesn't know.
+fn oracle_folder(content: &str, dest: &str, home: &Path, cwd: &Path) -> Option<PathBuf> {
+    let cwd = std::fs::canonicalize(cwd).ok()?;
+    if let Some(rest) = content.strip_prefix("//") {
+        let mut folder = PathBuf::from("/");
+        for part in rest.split('/') {
+            if part.contains(['*', '?', '[', '{', '\\', '!']) {
+                break;
+            }
+            let part = part.trim_end_matches(' ');
+            if !part.is_empty() {
+                folder.push(part);
+            }
+        }
+        return Some(folder);
+    }
+    let parts: Vec<&str> = content.split('/').collect();
+    let (mut folder, skip) = match parts.as_slice() {
+        ["~", ..] => (home.to_path_buf(), 1),
+        ["", ..] if dest == "userSettings" => (home.join(".claude"), 1),
+        ["", ..] => (cwd, 1),
+        [first, ..] if first.starts_with('~') || first.starts_with('!') => return None,
+        _ if dest == "userSettings" => return None,
+        _ => (cwd, 0),
+    };
+    for (i, part) in parts[skip..].iter().enumerate() {
+        if part.contains(['*', '?', '[', '{', '\\', '!']) {
+            break;
+        }
+        let part = part.trim_end_matches(' ');
+        if part.is_empty() || (i == 0 && skip == 0 && part == ".") {
+            continue;
+        }
+        folder.push(part);
+    }
+    Some(folder)
+}
+
+/// Its text, without case or Unicode form, for comparing.
+fn folded(p: &Path) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let nfc: String = p.to_str().unwrap().nfc().collect();
+    let low: String = nfc.to_lowercase().nfc().collect();
+    low.trim_end_matches('/').to_string()
 }
 
 /// Bounded property: over generated rules (an anchor, then up to four
-/// steps of literal names, wildcards, `.`, `..`, empty steps, links and
-/// odd characters), at every destination and from home or a work folder,
-/// a shown `Read` or `Edit` rule is sent word for word, has no `.` or `..`
-/// step, and its folder is absolute, real (no link), and never `/`, home
-/// or a folder above home.
+/// steps of literal names in any case, wildcards, `.`, `..`, empty steps,
+/// spaces, links and odd characters), at every destination and from home
+/// or a work folder, a shown `Read` or `Edit` rule is sent word for word,
+/// has no `.` or `..` step, and its folder, as the test reads it
+/// ([`oracle_folder`]), is never `/`, home or a folder above home: not by
+/// its text in any case or Unicode form, and not on disk.
 #[cfg(unix)]
 #[test]
 fn property_no_shown_path_rule_reaches_root_or_home() {
@@ -517,12 +679,17 @@ fn property_no_shown_path_rule_reaches_root_or_home() {
         "r",
         "Users",
         "me",
+        "USERS",
+        "ME",
+        "me ",
+        " ",
         "work",
         "a\u{202e}b",
         "x{y}",
         "\\*",
     ];
     let home_up: Vec<PathBuf> = l.home.ancestors().map(Path::to_path_buf).collect();
+    let home_folded: Vec<String> = home_up.iter().map(|p| folded(p)).collect();
     let root_prefix = at(&l.root);
     let mut seed: u64 = 0x5eed_d116;
     let mut next = |n: usize| {
@@ -532,10 +699,10 @@ fn property_no_shown_path_rule_reaches_root_or_home() {
         ((seed >> 33) as usize) % n
     };
     let mut shown_count = 0;
-    for _ in 0..3000 {
+    for _ in 0..4000 {
         let anchor = anchors[next(anchors.len())];
         let mut parts: Vec<&str> = Vec::new();
-        // Sometimes start at the temp root, so absolute rules reach it.
+        // Often start at the temp root, so absolute rules reach home.
         let lead = if anchor == "//" && next(2) == 0 {
             root_prefix.trim_start_matches('/').to_string()
         } else {
@@ -563,28 +730,34 @@ fn property_no_shown_path_rule_reaches_root_or_home() {
         let Some(r) = r.first() else { continue };
         shown_count += 1;
         assert_eq!(r, &rule(tool, &content));
-        assert!(!content.split('/').any(|s| s == ".."), "{content}");
-        let folder = rule_path(&content, dest, Some(&l.home), Some(cwd)).unwrap();
+        let steps = content.strip_prefix("./").unwrap_or(&content);
         assert!(
-            folder.starts_with('/') && folder != "/",
-            "{content}: {folder}"
+            !steps.split('/').any(|s| s == ".." || s == "."),
+            "{content}"
         );
-        let f = Path::new(&folder);
-        assert_eq!(real_path(f).as_deref(), Some(f), "{content}");
+        let folder = oracle_folder(&content, dest, &l.home, cwd)
+            .unwrap_or_else(|| panic!("shown with no folder: {content}"));
         // A rule naming a file: its folder is the one it is in.
-        let f = match std::fs::metadata(f) {
-            Ok(m) if !m.is_dir() => f.parent().unwrap(),
-            _ => f,
+        let f = match std::fs::symlink_metadata(&folder) {
+            Ok(m) if !m.is_dir() => folder.parent().unwrap().to_path_buf(),
+            _ => folder.clone(),
         };
-        let real = std::fs::canonicalize(f).ok();
-        for up in &home_up {
-            assert_ne!(f, up.as_path(), "{content}");
-            if let Some(real) = &real {
-                assert!(!same_file(real, up), "{content}: {folder}");
+        for g in [&folder, &f] {
+            let text = folded(g);
+            assert!(
+                !text.is_empty() && !home_folded.contains(&text),
+                "{content:?}: {}",
+                g.display()
+            );
+            if let Ok(real) = std::fs::canonicalize(g) {
+                assert_eq!(&real, g, "{content:?}: through a link");
+                for up in &home_up {
+                    assert!(!same_file(&real, up), "{content:?}: {}", g.display());
+                }
             }
         }
     }
     // The generator reaches both outcomes.
     assert!(shown_count > 50, "{shown_count}");
-    assert!(shown_count < 2500, "{shown_count}");
+    assert!(shown_count < 3000, "{shown_count}");
 }

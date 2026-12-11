@@ -610,6 +610,12 @@ fn shown_path_rule(
     cwd: Option<&std::path::Path>,
 ) -> bool {
     let tool = rule["toolName"].as_str().unwrap_or_default();
+    // Another spelling of `Read` or `Edit` (`read`, `Read `): it may be read
+    // as the tool, so it is dropped rather than passed unchecked.
+    let named = tool.trim().to_lowercase();
+    if PATH_TOOLS.iter().any(|t| t.to_lowercase() == named) && !PATH_TOOLS.contains(&tool) {
+        return false;
+    }
     let Some(content) = rule["ruleContent"].as_str() else {
         return true;
     };
@@ -623,6 +629,11 @@ fn shown_path_rule(
         return false;
     }
     let at = std::path::Path::new(&path);
+    // Claude Code matches path rules without case: `/`, home or above in
+    // any case or Unicode form is dropped, whatever the filesystem says.
+    if names_home_or_above(at, home) {
+        return false;
+    }
     // Through a link, or another spelling the disk resolves: dropped.
     match real_path(at) {
         Some(real) if real.to_str() == Some(path.as_str()) => {}
@@ -636,7 +647,38 @@ fn shown_path_rule(
         },
         _ => at,
     };
-    real_folder(folder, home).is_some()
+    !names_home_or_above(folder, home) && real_folder(folder, home).is_some()
+}
+
+/// Whether `path`'s text is `/`, home or a folder above home, by any
+/// spelling of home ([`Volumes::spellings`]), ignoring case and Unicode
+/// form (NFC), as Claude Code's path rules match without case (D116).
+/// True, too, when its text can't be read.
+fn names_home_or_above(path: &std::path::Path, home: Option<&std::path::Path>) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    fn fold(p: &std::path::Path) -> Option<String> {
+        let nfc: String = p.to_str()?.nfc().collect();
+        let low: String = nfc.to_lowercase().nfc().collect();
+        Some(low.trim_end_matches('/').to_string())
+    }
+    let Some(text) = fold(path) else {
+        return true;
+    };
+    if text.is_empty() {
+        return true;
+    }
+    let Some(home) = home else {
+        return false;
+    };
+    let mut homes = vec![home.to_path_buf()];
+    if let Ok(real) = std::fs::canonicalize(home) {
+        homes.extend(Volumes::system().spellings(&real));
+    }
+    homes.extend(Volumes::system().spellings(home));
+    homes
+        .iter()
+        .flat_map(|h| h.ancestors())
+        .any(|a| fold(a).as_deref() == Some(text.as_str()))
 }
 
 /// The folder a `Read` or `Edit` rule's path `content` names, by Claude
@@ -648,14 +690,17 @@ fn shown_path_rule(
 /// to `userSettings` (its folder is wherever a later session runs), `~`
 /// not followed by `/`, a leading `!`, no `home` or `cwd` to start from;
 /// or when the content isn't plain: a control or [`invisible`] character
-/// anywhere, an empty, `.` or `..` step.
+/// anywhere, trailing whitespace, an empty, `.` or `..` step, a step that
+/// starts or ends with a space.
 fn rule_path(
     content: &str,
     destination: &str,
     home: Option<&std::path::Path>,
     cwd: Option<&std::path::Path>,
 ) -> Option<String> {
-    if content.chars().any(|c| c.is_control() || invisible(c)) {
+    if content.chars().any(|c| c.is_control() || invisible(c))
+        || content.ends_with(char::is_whitespace)
+    {
         return None;
     }
     // Claude Code runs in the real folder (the kernel's working directory),
@@ -686,12 +731,14 @@ fn rule_path(
         };
         (cwd()?, r)
     };
-    // Plain: no empty step but a trailing `/`, no `.` or `..` step.
+    // Plain: no empty step but a trailing `/`, no `.` or `..` step, and no
+    // step that starts or ends with a space (gitignore drops trailing
+    // spaces, so `~/ ` would be home).
     let steps = rest.strip_suffix('/').unwrap_or(rest);
     if !steps.is_empty()
-        && steps
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == "..")
+        && steps.split('/').any(|s| {
+            s.is_empty() || s == "." || s == ".." || s.starts_with(' ') || s.ends_with(' ')
+        })
     {
         return None;
     }
@@ -1010,11 +1057,21 @@ pub fn always_updates(request: &Value) -> Vec<Value> {
 /// [`always_updates`] for Claude Code running in `cwd`, which its `/path`
 /// and relative path rules start from (D116).
 pub fn always_updates_in(request: &Value, cwd: Option<&std::path::Path>) -> Vec<Value> {
-    let suggestions = shown_suggestions(
+    always_updates_at(request, dirs::home_dir().as_deref(), cwd)
+}
+
+/// [`always_updates_in`] with `home` as the home folder.
+fn always_updates_at(
+    request: &Value,
+    home: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+) -> Vec<Value> {
+    let suggestions = shown_suggestions_at(
         request["permission_suggestions"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default(),
+        home,
         cwd,
     );
     match saves(&suggestions).len() {
@@ -1075,6 +1132,11 @@ pub fn ask_of(request: &Value) -> Ask {
 /// The request Claude Code's `can_use_tool` makes, for Claude Code running
 /// in `cwd`: its updates are worked out once, here ([`always_updates_in`]).
 pub fn ask_in(request: &Value, cwd: Option<&std::path::Path>) -> Ask {
+    ask_at(request, dirs::home_dir().as_deref(), cwd)
+}
+
+/// [`ask_in`] with `home` as the home folder.
+fn ask_at(request: &Value, home: Option<&std::path::Path>, cwd: Option<&std::path::Path>) -> Ask {
     let tool = request["tool_name"]
         .as_str()
         .unwrap_or_default()
@@ -1085,7 +1147,7 @@ pub fn ask_in(request: &Value, cwd: Option<&std::path::Path>) -> Ask {
         .or(request["description"].as_str())
         .map(strip_ansi)
         .filter(|r| !r.is_empty());
-    let updates = always_updates_in(request, cwd);
+    let updates = always_updates_at(request, home, cwd);
     Ask {
         title: title(&tool, &input),
         save: saves(&updates),
