@@ -1142,31 +1142,158 @@ fn the_review_resolves_the_classifier_as_the_agent_will() {
     assert!(w.plan(&b).is_ok());
 }
 
-/// D113: on Claude Code's own tools, Claude Code's own auto mode decides:
-/// the review says so, that the agent's Telchar tools are classified by
-/// its own model with Telchar's default rules (#270), and that the user's
-/// `autoMode.model` and rules aren't copied, with no key warning; on
-/// Telchar's tools the copied classifier is named.
+/// D113, #285: on Claude Code's own tools, Claude Code's own auto mode
+/// decides on Claude Code's tools, and the copy of the user's `autoMode`
+/// judges the agent's Telchar tools: the review says both, and names the
+/// copied classifier, its provider's entry and its sign-in as on
+/// Telchar's tools. Without a global `autoMode`, its own model judges
+/// them; with `disable` only, auto mode is off.
 #[test]
-fn on_claude_codes_own_tools_the_review_says_claude_code_decides() {
+fn on_claude_codes_own_tools_the_review_says_what_judges_which_tools() {
+    assert!(AUTO_MODE_CLAUDE.contains("Claude Code's own auto mode decides"));
+    assert!(AUTO_MODE_CLAUDE.contains(
+        "Telchar tools beside them (the bus, MCP servers) are judged by Telchar's auto mode."
+    ));
+    assert!(!AUTO_MODE_CLAUDE.contains("aren't copied"));
     let mut b = fake();
     b.setup = setup(&b, Some(serde_json::json!({"model": "judge/small"})));
     let mut w = auto_mode_wizard(&b, "claude-agent", "some-model");
     for tools in [None, Some(ClaudeTools::Claude)] {
         w.a.claude_tools = tools;
+        let review = reviewed(&mut w, &b);
         let line = classifier_line(&mut w, &b).unwrap();
         assert!(line.contains(AUTO_MODE_CLAUDE), "{tools:?}: {line}");
-        assert!(
-            line.contains("Telchar tools") && line.contains("Telchar's default rules"),
-            "{tools:?}: {line}"
+        let at = review.iter().position(|l| *l == line).unwrap();
+        assert_eq!(
+            review[at + 1],
+            "  Telchar tools: judge/small, your autoMode.model; your autoMode settings are copied into its config; its provider judge's entry is copied without its key. The agent has no sign-in for judge: unless judge needs no key, each check fails and the action is blocked",
+            "{tools:?}: {review:?}"
         );
-        assert!(!line.contains("judge"), "{tools:?}: {line}");
-        assert!(!line.contains("sign-in"), "{tools:?}: {line}");
+        assert!(
+            review[at + 2].starts_with("  its sign-in for judge: none"),
+            "{tools:?}: {review:?}"
+        );
         assert!(w.auto_mode_possible());
     }
     w.a.claude_tools = Some(ClaudeTools::Telchar);
     let line = classifier_line(&mut w, &b).unwrap();
-    assert!(line.contains("judge/small, your autoMode.model"), "{line}");
+    assert!(
+        line.starts_with("Classifier    judge/small, your autoMode.model"),
+        "{line}"
+    );
+    assert!(!line.contains(AUTO_MODE_CLAUDE), "{line}");
+
+    // No global autoMode: nothing copied, its own model judges.
+    b.setup = setup(&b, None);
+    w.a.claude_tools = None;
+    let review = reviewed(&mut w, &b);
+    let at = review
+        .iter()
+        .position(|l| l.starts_with("Classifier"))
+        .unwrap();
+    assert!(review[at].contains(AUTO_MODE_CLAUDE), "{review:?}");
+    assert!(
+        review[at + 1].starts_with("  Telchar tools: its own model, claude-agent/some-model"),
+        "{review:?}"
+    );
+    assert!(!review[at + 1].contains("copied"), "{review:?}");
+    assert!(w.classifier_signin.is_none());
+
+    // `disable` only: auto mode is off, as on Telchar's tools.
+    b.setup = setup(&b, Some(serde_json::json!({"disable": true})));
+    w.refresh_classifier(&b);
+    assert!(!w.auto_mode_possible());
+    assert_eq!(w.auto_mode_hint(), AUTO_MODE_OFF);
+}
+
+/// #285 (review): on Claude Code's own tools the hint beside auto mode
+/// says what judges the agent's Telchar tools, as the agent will work it
+/// out: the copied model with the user's rules; the agent's own model
+/// with the user's rules (rules but no model) or with Telchar's default
+/// rules (no `autoMode`); or no classifier when `autoMode.model` doesn't
+/// resolve, and then those calls ask the sender.
+#[test]
+fn on_claude_codes_own_tools_the_hint_follows_the_classifier() {
+    let mut b = fake();
+    let mut w = auto_mode_wizard(&b, "claude-agent", "some-model");
+    let mut hint = |b: &mut Fake, auto: Option<serde_json::Value>| {
+        b.setup = setup(b, auto);
+        w.refresh_classifier(b);
+        let h = w.auto_mode_hint();
+        assert!(h.starts_with(AUTO_MODE_CLAUDE), "{h}");
+        h
+    };
+    let h = hint(&mut b, Some(serde_json::json!({"model": "judge/small"})));
+    assert!(
+        h.ends_with("Their classifier is judge/small, your autoMode.model, with your rules."),
+        "{h}"
+    );
+    let h = hint(
+        &mut b,
+        Some(serde_json::json!({"hard_deny": ["Never: touch the vault", "$defaults"]})),
+    );
+    assert!(
+        h.ends_with("Their classifier is the agent's own model, claude-agent/some-model, with your rules (you have no autoMode.model)."),
+        "{h}"
+    );
+    assert!(!h.contains("default rules"), "{h}");
+    let h = hint(&mut b, None);
+    assert!(
+        h.ends_with("You have no autoMode to copy: their classifier is the agent's own model, claude-agent/some-model, with Telchar's default rules."),
+        "{h}"
+    );
+    let h = hint(&mut b, Some(serde_json::json!({"model": "nowhere/none"})));
+    assert!(
+        h.contains("They have no classifier (autoMode.model \"nowhere/none\" doesn't resolve"),
+        "{h}"
+    );
+    assert!(h.ends_with("what would ask goes to the sender."), "{h}");
+    assert!(!h.contains("Their classifier is"), "{h}");
+}
+
+/// #285 (review): on Claude Code's own tools with an `autoMode.model`
+/// that doesn't resolve, the model is still copied, auto mode stays
+/// available (Claude Code's own decides on its tools), the review says
+/// the Telchar tools have no classifier, no classifier sign-in is asked,
+/// and saving isn't refused.
+#[test]
+fn on_claude_codes_own_tools_an_unresolvable_classifier_asks_the_sender() {
+    let mut b = fake();
+    b.setup = setup(&b, Some(serde_json::json!({"model": "nowhere/none"})));
+    let mut w = auto_mode_wizard(&b, "claude-agent", "some-model");
+    let l = Layout::new(&b.root, "worker").unwrap();
+    assert_eq!(
+        agents::config_json(&w.a, &l, &b.setup)["autoMode"]["model"],
+        "nowhere/none"
+    );
+    let review = reviewed(&mut w, &b);
+    match &w.classifier.as_ref().unwrap().classifier {
+        agents::Classifier::ClaudeCode(c) => assert!(
+            matches!(&**c, agents::Classifier::Unavailable(why) if why.contains("nowhere/none")),
+            "{c:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(w.auto_mode_possible());
+    assert!(
+        review.iter().any(|l| l.starts_with(
+            "  Telchar tools: no classifier (autoMode.model \"nowhere/none\" doesn't resolve"
+        ) && l.ends_with("): what would ask goes to the sender")),
+        "{review:?}"
+    );
+    assert!(w.classifier_signin.is_none());
+    assert!(
+        !review.iter().any(|l| l.contains("sign-in for nowhere")),
+        "{review:?}"
+    );
+    assert!(w.plan(&b).is_ok());
+    // Through the screens too: no sign-in step.
+    let mut b = b;
+    let mut w = at_permissions(&mut b, None);
+    w.a.provider = Some("claude-agent".into());
+    w.a.model = Some("some-model".into());
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity, "{}", w.note);
 }
 
 /// D113: a `{file:…}` in the user's rules is read from their side when
@@ -2054,14 +2181,20 @@ fn the_classifier_signin_step_appears_only_when_it_is_needed() {
         assert_eq!(w.screen, Screen::Identity, "{asks:?}");
         assert!(w.classifier_signin.is_none());
     }
-    // Claude Code's own tools: its own auto mode, no classifier of ours.
+    // Claude Code's own tools (#285): the classifier judges the agent's
+    // Telchar tools, so its sign-in is asked there too, and says so.
     for tools in [None, Some(ClaudeTools::Claude)] {
         let mut w = at_permissions(&mut b, None);
         w.a.provider = Some("claude-agent".into());
         w.a.model = Some("some-model".into());
         w.a.claude_tools = tools;
         enter(&mut w, &b);
-        assert_eq!(w.screen, Screen::Identity, "{tools:?}");
+        assert_eq!(w.screen, Screen::ClassifierSignIn, "{tools:?}");
+        let t = text(&w, &b);
+        assert!(
+            t.contains("for the agent's Telchar tools (Claude Code's own auto mode judges Claude Code's), judge/small (your autoMode.model)"),
+            "{tools:?}: {t}"
+        );
     }
     // On Telchar's tools there, it is asked.
     let mut w = at_permissions(&mut b, None);
@@ -2070,6 +2203,7 @@ fn the_classifier_signin_step_appears_only_when_it_is_needed() {
     w.a.claude_tools = Some(ClaudeTools::Telchar);
     enter(&mut w, &b);
     assert_eq!(w.screen, Screen::ClassifierSignIn);
+    assert!(!text(&w, &b).contains("Claude Code's own auto mode judges"));
     // The classifier on the agent's own provider: its sign-in serves.
     let mut w = at_permissions(&mut b, None);
     w.a.provider = Some("judge".into());
@@ -2460,6 +2594,79 @@ fn a_rerun_offers_to_keep_replace_or_remove_the_classifier_signin() {
     assert_eq!(p.answers.classifier_login.as_deref(), Some("judge"));
 }
 
+/// #285: an agent on Claude Code's own tools, saved in auto mode with a
+/// sign-in for its classifier's provider `judge`: a re-run offers to
+/// keep, replace or remove it, as on Telchar's tools.
+#[test]
+fn a_rerun_on_claude_codes_own_tools_keeps_replaces_or_removes_the_classifier_signin() {
+    let mut b = judged();
+    let mut a = with_classifier_login(&mut b);
+    a.provider = Some("claude-agent".into());
+    a.model = Some("some-model".into());
+    a.claude_tools = Some(ClaudeTools::Claude);
+    b.logins = vec![
+        ("worker".into(), "claude-agent".into()),
+        ("worker".into(), "judge".into()),
+    ];
+    let to_method = |b: &mut Fake| {
+        let mut w = at_permissions(b, Some(a.clone()));
+        w.a = a.clone();
+        enter(&mut w, b);
+        assert_eq!(w.screen, Screen::ClassifierMethod, "{}", w.note);
+        w
+    };
+    // Kept, the default.
+    let mut w = to_method(&mut b);
+    assert_eq!(
+        w.classifier_choices(),
+        vec![
+            ClassifierChoice::Keep,
+            ClassifierChoice::Way(0),
+            ClassifierChoice::Remove
+        ]
+    );
+    assert_eq!(w.cursor, 0);
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains("its sign-in for judge: its saved sign-in, as it is"),
+        "{review}"
+    );
+    let p = saved(&mut w, &b);
+    assert_eq!(p.classifier.unwrap().cred, Cred::Keep);
+    assert!(p.removes.is_empty());
+    assert_eq!(p.answers.classifier_login.as_deref(), Some("judge"));
+
+    // Replaced.
+    let mut w = to_method(&mut b);
+    press(&mut w, &b, KeyCode::Down);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierSignIn);
+    assert_eq!(w.source, Source::Paste);
+    typed(&mut w, &b, "judge-NEW-key");
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    let p = saved(&mut w, &b);
+    assert_eq!(
+        p.classifier.unwrap().cred,
+        Cred::Key(Secret("judge-NEW-key".into()))
+    );
+    assert_eq!(p.answers.classifier_login.as_deref(), Some("judge"));
+
+    // Removed.
+    let mut w = to_method(&mut b);
+    press(&mut w, &b, KeyCode::Down);
+    press(&mut w, &b, KeyCode::Down);
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    let p = saved(&mut w, &b);
+    assert_eq!(p.removes, vec![("judge".to_string(), Removal::Chosen)]);
+    assert_eq!(p.answers.classifier_login, None);
+    // The agent's own sign-in, Claude Code's, is never touched.
+    assert!(p.removes.iter().all(|(p, _)| p != "claude-agent"));
+}
+
 /// D113 (#273): a sign-in for the classifier's provider the answers
 /// don't record (one left from when it was the agent's own provider) is
 /// offered the same three choices, and removing it says it wasn't
@@ -2593,8 +2800,9 @@ fn an_unlisted_classifier_provider_keeps_the_warning() {
 }
 
 /// D113 (#273): the step count follows the answers as they change: a
-/// re-run moved onto the classifier's provider, or Claude Code's tools
-/// changed, counts again at once.
+/// re-run moved onto the classifier's provider counts again at once.
+/// Whose tools Claude Code runs doesn't change it (#285): the classifier
+/// judges the agent's Telchar tools on either.
 #[test]
 fn the_step_count_follows_the_provider_and_tools() {
     let mut b = judged();
@@ -2612,7 +2820,7 @@ fn the_step_count_follows_the_provider_and_tools() {
     w.a.model = Some("small".into());
     press(&mut w, &b, KeyCode::Esc);
     assert!(text(&w, &b).contains("Step 4 of 8"), "{}", text(&w, &b));
-    // Claude Code's tools: Telchar's ask it, Claude Code's own don't.
+    // Claude Code's tools: Telchar's and Claude Code's own both ask it.
     w.a.provider = Some("claude-agent".into());
     w.a.model = Some("some-model".into());
     w.a.claude_tools = Some(ClaudeTools::Telchar);
@@ -2627,7 +2835,7 @@ fn the_step_count_follows_the_provider_and_tools() {
     to_row(&mut w, &b, RowId::ClaudeTools);
     press(&mut w, &b, KeyCode::Right);
     assert_eq!(w.a.claude_tools, None);
-    assert!(text(&w, &b).contains("Step 5 of 8"), "{}", text(&w, &b));
+    assert!(text(&w, &b).contains("Step 5 of 9"), "{}", text(&w, &b));
 }
 
 /// D113 (#273): straight to the review (the dashboard's `r`) with no

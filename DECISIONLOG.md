@@ -381,8 +381,16 @@ Design: [`docs/design/askpass.md`](docs/design/askpass.md).
 <a id="d17"></a>
 ### D17. Headless runs ask a human through whoever started them (2026-11-27)
 
-A headless run can relay permission prompts and question sets over a
-generic ask channel (`CODESMITH_ASK`). A relayed answer:
+Proposed; not built. The maintainer set the direction on 2026-11-27; the
+design is a plan awaiting the maintainer's approval, and no ask channel exists:
+`telchar run` with no terminal still refuses every prompt
+([docs/headless.md](docs/headless.md)). A long-lived headless agent
+(`telchar --headless`) asks the session that sent its request over the
+local bus instead ([D101](#d101), built); that doesn't use this channel or
+cover `telchar run`.
+
+A headless run would relay permission prompts and question sets over a
+generic ask channel (`TELCHAR_ASK`). A relayed answer:
 - grants once only;
 - asks for one kind of access at a time;
 - never covers secrets, keychain reads or passwords.
