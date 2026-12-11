@@ -3,8 +3,8 @@
 
 use super::tools;
 use crate::{
-    Error, Event, FinishReason, Hosted, HostedResult, Protocol, Reason, ReasoningMeta, ToolSpec,
-    Usage,
+    ContextCompaction, Error, Event, FinishReason, Hosted, HostedResult, Protocol, Reason,
+    ReasoningMeta, ToolSpec, Usage,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -212,6 +212,14 @@ pub struct Converter {
     hosted: bool,
     /// Its calls still waiting for their results: name and input.
     open: HashMap<String, (String, Value)>,
+    /// Claude Code is compacting its context (D119).
+    compacting: bool,
+    /// The step sends Claude Code's `/compact` (D119): a result with no
+    /// compaction says why none ran.
+    command: bool,
+    /// The step told how a compaction ended (done or failed): a command's
+    /// result then adds nothing.
+    told: bool,
 }
 
 /// The tools whose results carry a diff worth keeping (`tool_use_result`).
@@ -244,6 +252,12 @@ impl Converter {
         self
     }
 
+    /// A step that sends Claude Code's own `/compact` (D119).
+    pub fn with_command(mut self, on: bool) -> Converter {
+        self.command = on;
+        self
+    }
+
     /// For a step that offered `tools`.
     pub fn new(tools: &[ToolSpec]) -> Converter {
         Converter {
@@ -257,6 +271,9 @@ impl Converter {
             rate_limit: None,
             hosted: false,
             open: HashMap::new(),
+            compacting: false,
+            command: false,
+            told: false,
         }
     }
 
@@ -283,6 +300,11 @@ impl Converter {
         }
         let top = m["parent_tool_use_id"].is_null();
         match m["type"].as_str() {
+            Some("system") if top => {
+                if let Some(c) = self.compaction(m) {
+                    out.push(Ok(Event::ContextCompaction(c)));
+                }
+            }
             Some("rate_limit_event") => self.rate_limit = Some(m["rate_limit_info"].clone()),
             Some("stream_event") if top => {
                 let ev = &m["event"];
@@ -443,6 +465,19 @@ impl Converter {
                 }
             }
             Some("result") => {
+                // `/compact` with nothing to compact ends in a success
+                // whose text says why (D119).
+                if self.command && !self.told {
+                    let why = m["result"].as_str().unwrap_or_default().trim();
+                    self.compacting = false;
+                    out.push(Ok(Event::ContextCompaction(ContextCompaction::Failed(
+                        if why.is_empty() {
+                            "Claude Code didn't compact".to_string()
+                        } else {
+                            why.to_string()
+                        },
+                    ))));
+                }
                 if m["num_turns"] == 1 {
                     self.usage.result(&m["usage"]);
                 }
@@ -457,6 +492,173 @@ impl Converter {
             _ => {}
         }
         out
+    }
+
+    /// Claude Code compacting its own context (D119): its `status`
+    /// messages (`compacting`, then `null` with `compact_result`) and its
+    /// `compact_boundary`. Each start is told once.
+    fn compaction(&mut self, m: &Value) -> Option<ContextCompaction> {
+        match m["subtype"].as_str()? {
+            "status" if m["status"] == "compacting" => {
+                (!std::mem::replace(&mut self.compacting, true))
+                    .then_some(ContextCompaction::Started)
+            }
+            "status" if m["status"].is_null() && m.get("compact_result").is_some() => {
+                let ok = m["compact_result"] == "success";
+                if ok {
+                    // Its boundary follows with the sizes.
+                    return None;
+                }
+                self.compacting = false;
+                self.told = true;
+                let why = m["compact_error"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("it failed");
+                Some(ContextCompaction::Failed(why.to_string()))
+            }
+            "compact_boundary" => {
+                self.compacting = false;
+                self.told = true;
+                let meta = &m["compact_metadata"];
+                Some(ContextCompaction::Done {
+                    trigger: meta["trigger"].as_str().map(str::to_string),
+                    before: meta["pre_tokens"].as_u64(),
+                    after: meta["post_tokens"].as_u64(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::*;
+
+    fn events(c: &mut Converter, m: Value) -> Vec<ContextCompaction> {
+        c.push(&m)
+            .into_iter()
+            .filter_map(|e| match e {
+                Ok(Event::ContextCompaction(c)) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The shapes Claude Code 2.1.345 sends when it compacts (#177): a
+    /// start, its end, and the boundary with the sizes.
+    #[test]
+    fn claude_codes_compaction_is_told_from_its_status_and_boundary() {
+        let mut c = Converter::new(&[]).with_hosted(true);
+        let requesting = json!({"type": "system", "subtype": "status", "status": "requesting"});
+        assert!(events(&mut c, requesting).is_empty());
+        let compacting = json!({"type": "system", "subtype": "status", "status": "compacting",
+            "compact_output_chars": 0});
+        assert_eq!(
+            events(&mut c, compacting.clone()),
+            [ContextCompaction::Started]
+        );
+        // Repeated while it runs: told once.
+        assert!(events(&mut c, compacting).is_empty());
+        let ended = json!({"type": "system", "subtype": "status", "status": null,
+            "compact_result": "success"});
+        assert!(events(&mut c, ended).is_empty());
+        let boundary = json!({"type": "system", "subtype": "compact_boundary",
+            "compact_metadata": {"trigger": "auto", "pre_tokens": 46664, "post_tokens": 9584,
+                "duration_ms": 5491}});
+        assert_eq!(
+            events(&mut c, boundary),
+            [ContextCompaction::Done {
+                trigger: Some("auto".into()),
+                before: Some(46664),
+                after: Some(9584),
+            }]
+        );
+        // A subagent's messages are its own.
+        let sub = json!({"type": "system", "subtype": "status", "status": "compacting",
+            "parent_tool_use_id": "toolu_1"});
+        assert!(events(&mut c, sub).is_empty());
+    }
+
+    #[test]
+    fn a_failed_compaction_says_why_and_an_old_boundary_without_sizes_still_counts() {
+        let mut c = Converter::new(&[]);
+        events(
+            &mut c,
+            json!({"type": "system", "subtype": "status", "status": "compacting"}),
+        );
+        let failed = json!({"type": "system", "subtype": "status", "status": null,
+            "compact_result": "failed", "compact_error": "Conversation too long."});
+        assert_eq!(
+            events(&mut c, failed),
+            [ContextCompaction::Failed("Conversation too long.".into())]
+        );
+        // Another one may start again.
+        assert_eq!(
+            events(
+                &mut c,
+                json!({"type": "system", "subtype": "status", "status": "compacting"})
+            ),
+            [ContextCompaction::Started]
+        );
+        let bare = json!({"type": "system", "subtype": "compact_boundary",
+            "compact_metadata": {"trigger": "manual"}});
+        assert_eq!(
+            events(&mut c, bare),
+            [ContextCompaction::Done {
+                trigger: Some("manual".into()),
+                before: None,
+                after: None,
+            }]
+        );
+    }
+
+    /// A failed `/compact` is told once: its failure, not its result too.
+    #[test]
+    fn a_failed_compact_command_is_told_once() {
+        let mut c = Converter::new(&[]).with_command(true);
+        events(
+            &mut c,
+            json!({"type": "system", "subtype": "status", "status": "compacting"}),
+        );
+        let failed = json!({"type": "system", "subtype": "status", "status": null,
+            "compact_result": "failed", "compact_error": "Conversation too long."});
+        let mut told = events(&mut c, failed);
+        told.extend(events(
+            &mut c,
+            json!({"type": "result", "subtype": "success", "is_error": false,
+                "result": "Compaction failed.", "num_turns": 0, "usage": {}}),
+        ));
+        assert_eq!(
+            told,
+            [ContextCompaction::Failed("Conversation too long.".into())]
+        );
+    }
+
+    /// `/compact` with nothing to compact: Claude Code's result says why.
+    /// Without the command, a result is only a finish.
+    #[test]
+    fn a_compact_command_that_compacted_nothing_says_why() {
+        let done = json!({"type": "result", "subtype": "success", "is_error": false,
+            "result": "Not enough messages to compact.", "num_turns": 0, "usage": {}});
+        let mut c = Converter::new(&[]).with_command(true);
+        assert_eq!(
+            events(&mut c, done.clone()),
+            [ContextCompaction::Failed(
+                "Not enough messages to compact.".into()
+            )]
+        );
+        let mut c = Converter::new(&[]);
+        assert!(events(&mut c, done.clone()).is_empty());
+        let mut c = Converter::new(&[]).with_command(true);
+        events(
+            &mut c,
+            json!({"type": "system", "subtype": "compact_boundary",
+                "compact_metadata": {"trigger": "manual", "pre_tokens": 10}}),
+        );
+        assert!(events(&mut c, done).is_empty());
     }
 }
 

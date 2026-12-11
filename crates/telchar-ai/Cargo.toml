@@ -26,6 +26,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+unicode-normalization.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
 zstd.workspace = true

@@ -563,6 +563,20 @@ fn ordered(fields: &[(&str, &Value)]) -> String {
     format!("{{{}}}", inner.join(","))
 }
 
+/// About how many characters `m` is as Claude Code is given it: its text,
+/// calls and results (attachments not counted).
+pub fn chars(m: &Msg) -> usize {
+    m.parts
+        .iter()
+        .map(|p| match p {
+            Piece::Text(t) | Piece::Reasoning(t) => t.len(),
+            Piece::File(_) => 0,
+            Piece::Call { name, input, .. } => name.len() + input.to_string().len(),
+            Piece::Result { content, .. } => content.len(),
+        })
+        .sum()
+}
+
 /// The prompt as user content. Claude cannot be given earlier turns, so
 /// when the prompt has any, each message is wrapped in a tag naming its
 /// role; attachments stay real content blocks, and reasoning is left out.

@@ -164,8 +164,10 @@ agent, each screen shows its answers; its name can't change.
      a warning, or "auto mode: a model decides (--permission-mode auto)"
      ([below](#its-asks)). Auto mode copies your global `autoMode`
      settings into the agent's config, and the review names the
-     classifier model it will use (or says that Claude Code's own auto
-     mode decides, on its own tools). Without an `autoMode.model` to
+     classifier model it will use. On Claude Code's own tools it says
+     that Claude Code's own auto mode decides on those, and names the
+     classifier that judges the agent's Telchar tools. Without an
+     `autoMode.model` to
      copy, and on a provider that can't classify, it says to set
      `autoMode.model` in your global `telchar.json` and run the wizard
      again;
@@ -182,12 +184,13 @@ agent, each screen shows its answers; its name can't change.
      stays as written and reads the agent's own environment and files.
 
    **Sign in for auto mode's classifier.** With asks set to auto mode,
-   on Telchar's tools, when the classifier (your copied `autoMode.model`)
-   is on a provider other than the agent's, not local, that needs a
-   sign-in, the wizard asks one for it next, as step 7 of 9 (the steps
-   after it move up one; Esc goes back through it like any other). The
-   count follows the answers: changing the provider, model or Claude
-   Code's tools counts again at once. It offers what step 4 offers for
+   when the classifier (your copied `autoMode.model`) is on a provider
+   other than the agent's, not local, that needs a sign-in, the wizard
+   asks one for it next, as step 7 of 9 (the steps after it move up one;
+   Esc goes back through it like any other). On Claude Code's own tools
+   too: there the classifier judges the agent's Telchar tools, and the
+   step says so. The count follows the answers: changing the provider or
+   model counts again at once. It offers what step 4 offers for
    that provider: its ways in, when it has more than one, then a key
    pasted or taken from a variable, or a browser or device login run when
    you save. A provider that signs in only with files in your own home
@@ -786,13 +789,17 @@ the request**, over the local bus, and its user answers it:
   The review names the classifier as the agent's Telchar will work it
   out, and shows its error when the model doesn't resolve. On Claude
   Code's own tools (provider `claude-agent`, its tools not set to
-  Telchar's), Claude Code's own auto mode decides on its tools with your
-  Claude settings: only `disable` is copied, `autoMode.model` and the
-  rules aren't used there, and the review says so. Telchar's own tools
-  beside Claude Code's (the bus, MCP servers) still go through Telchar's
-  auto mode ([permissions](permissions.md#auto-mode)): with nothing
-  copied, the agent's own model classifies them with Telchar's default
-  rules, and with `disable` copied they go to the sender.
+  Telchar's), Claude Code's own auto mode decides on Claude Code's tools
+  with your Claude settings. Telchar's own tools beside them (the bus,
+  MCP servers) go through Telchar's auto mode
+  ([permissions](permissions.md#auto-mode)), and the same copy is made
+  for them: `autoMode.model`, the rules, `disable`, and the classifier's
+  provider entry with its sign-in step, as above. The review says both:
+  Claude Code's own auto mode judges Claude Code's tools, and its
+  `Telchar tools:` line names the classifier that judges the rest. With
+  no global `autoMode` to copy, the agent's own model classifies its
+  Telchar tools with Telchar's default rules; with `autoMode.model` not
+  resolving they ask the sender; with `disable` set, auto mode is off.
 
   The copy is made each time the answers are saved, so after changing
   your `autoMode`, run `telchar headless` again to refresh it; choosing

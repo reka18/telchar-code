@@ -570,7 +570,7 @@ and `opencode` is used.
 | `/bus [name NAME \| pause \| resume]` | This session on the [local bus](bus.md): its name, the other sessions and what waits; rename it, or stop taking requests for a while. |
 | `/mobile [pair \| devices \| revoke DEVICE \| status \| id \| stop]` | Show this session on your phone (control of it). With no phone paired it shows a QR code to scan and asks you to confirm here; with one paired, the session shows on it at once. `pair` always shows the QR code, to pair another phone; the others list and revoke devices or look at the gateway. See [remote access](remote.md). In development. |
 | `/variant [name]` | Switch to the model's next [variant](configuration.md#provider-options-and-variants), or to the one named; `/variant default` drops it. |
-| `/compact` | Summarize older history now. See [compaction](configuration.md#compaction). |
+| `/compact` | Summarize older history now. See [compaction](configuration.md#compaction). On Claude Code's own tools, Claude Code's own `/compact` ([D119](decisions/d119.md)). |
 | `/login` | [Sign in](#signing-in-to-providers) to a provider, or sign out. |
 | `/context-import [STORE:SESSION] [--mode summary\|last\|full] [--turns N]` | Bring another session's conversation into this one, from [Claude Code or Telchar](sessions.md#importing-context): pick the store, the session and the mode, after a preview. Summary is the default: its estimated cost is shown and confirmed before anything is sent ("Don't send" is selected, so Enter alone sends nothing), Esc stops it, and its usage counts in this session. Reading Claude Code's folder asks first. |
 | `/artifacts [list \| open ID \| save ID [PATH]]` | The session's [artifacts](#artifacts): a picker of them, each with its type, version, size, id and when it goes; Enter opens one. `list` writes the list in the transcript. `save` copies one into the project, as `artifacts/NAME` or to `PATH` (from the session's folder; into it when it's a folder or ends in `/`), never outside the project; a file already there is replaced only if you choose "Replace it" ("Keep it" is selected). A saved copy never expires. ([D106](decisions/d106.md)) |
@@ -913,23 +913,30 @@ runs asks nothing. A change made from the phone doesn't ask: Claude Code
 goes on as it was, a notice says the change applies once the agents end,
 and it applies at the first request after they end.
 
-**An undo, a redo or `/compact`** changes the history Claude Code saw, so
+**An undo or a redo** changes the history Claude Code saw, so
 the next prompt needs a new Claude Code process too: while agents run it
 asks the same way ("This restarts Claude Code, which stops 2 background
 agents. Undo anyway?", Undo or Stay), and also while a finished agent's
 report is still to come ("… which cuts short its report on a finished
-background agent"). A prompt that passes the compaction limit, so the turn
-compacts first, asks too ("This compacts and restarts Claude Code, which
-stops 2 background agents. Send anyway?"); the prompt waits in the input
-meanwhile. Going ahead stops them, noted "Stopped: Claude Code restarted
-for a change"; Stay leaves the history as it was (and the prompt in the
-input). An agent started after you agreed isn't covered: it's asked
-about again. A history change made elsewhere (an undo from the phone,
-say) doesn't ask: the next prompt waits until the agents end, with a
-notice (`waiting for 1 background agent: …`), and Esc calls the wait off.
-Only when Claude Code rejects a prompt as too long mid-turn does the
-compaction stop the agents, noted the same way, and say so
+background agent"). Going ahead stops them, noted "Stopped: Claude Code
+restarted for a change"; Stay leaves the history as it was. An agent
+started after you agreed isn't covered: it's asked about again. A history
+change made elsewhere (an undo from the phone, say) doesn't ask: the next
+prompt waits until the agents end, with a notice (`waiting for 1
+background agent: …`), and Esc calls the wait off
 ([D109](decisions/d109.md)).
+
+**Compaction is Claude Code's own** on its own tools
+([D119](decisions/d119.md)): Telchar doesn't compact (not at its limit,
+not when a prompt is too long), and `/compact` runs Claude Code's own
+`/compact` in the same process. Neither restarts Claude Code, so nothing
+asks and the background agents go on. While Claude Code compacts, the
+busy title says `Compacting…`; then a line says what it came to
+(`Claude Code compacted its context (46.7k → 9.6k tokens)`). A prompt
+Claude Code still rejects as too long fails with its error. While Claude
+Code would start from Telchar's history (after you switched to it from
+another model, say), Telchar compacts that history as on any model, and
+asks first while agents run; `/compact` then runs Telchar's summary.
 
 ### The subagent and shell panel
 

@@ -292,7 +292,7 @@ impl Session {
     /// #212). An estimate: the turn decides.
     pub fn compacts_before(&self, text: &str) -> bool {
         let settings = &self.loaded.config.compaction;
-        if self.messages.is_empty() || !settings.auto() {
+        if self.messages.is_empty() || !settings.auto() || self.claude_compacts() {
             return false;
         }
         let Some(window) = self.model.context.filter(|w| *w > 0) else {
@@ -305,7 +305,7 @@ impl Session {
     pub(super) fn due_for_compaction(&self) -> bool {
         // Only a checkpoint (or nothing) left: compacting again cannot help.
         let settings = &self.loaded.config.compaction;
-        if self.messages.len() < 2 || !settings.auto() {
+        if self.messages.len() < 2 || !settings.auto() || self.claude_compacts() {
             return false;
         }
         match self.model.context {
@@ -362,7 +362,11 @@ impl Session {
     /// replaced from a newer response when it failed or fell too far behind.
     pub(super) fn precompute(&mut self) {
         let settings = self.loaded.config.compaction.clone();
-        if !settings.background() || !settings.auto() || self.model.native_compaction.is_some() {
+        if !settings.background()
+            || !settings.auto()
+            || self.model.native_compaction.is_some()
+            || self.claude_compacts()
+        {
             return;
         }
         let Some(window) = self.model.context.filter(|w| *w > 0) else {
@@ -512,6 +516,14 @@ impl Session {
     }
 
     pub(super) async fn compact_for(&mut self, sink: &mut dyn Sink, reason: Reason) -> Result<()> {
+        if self.claude_compacts() {
+            match self.compact_in_claude(sink).await {
+                // Claude Code hasn't seen the history (D119): Telchar's
+                // summary compacts it, as on any other route.
+                Err(e) if telchar_ai::claude_agent::compact_unseen(&e.to_string()) => {}
+                r => return r,
+            }
+        }
         if self.model.native_compaction.is_some() {
             return self.compact_natively(sink, reason).await;
         }
@@ -546,6 +558,62 @@ impl Session {
                 sink.compaction_end(Err(&format!("{e:#}")));
                 Err(e)
             }
+        }
+    }
+
+    /// Whether Claude Code compacts this session's context itself (D119):
+    /// on its own tools, Telchar never compacts (no ceiling, no compaction
+    /// after an overflow, no background summaries), and `/compact` is
+    /// Claude Code's own.
+    ///
+    /// Except while Claude Code would start from Telchar's history: no
+    /// Claude session yet (after a switch from another model), its
+    /// transcript gone, an undo or branch with no checkpoint to branch at,
+    /// or a catch-up of more than an eighth of the window. That history is
+    /// Telchar's to fit, so Telchar compacts it first, as on any route;
+    /// Claude Code then starts from the compacted history.
+    pub fn claude_compacts(&self) -> bool {
+        self.claude_own_tools() && !self.claude_starts_from_history()
+    }
+
+    /// See [`Session::claude_compacts`].
+    fn claude_starts_from_history(&self) -> bool {
+        let Some(window) = self.model.context.filter(|w| *w > 0) else {
+            return false;
+        };
+        if self.messages.is_empty() {
+            return false;
+        }
+        let history = self.sendable_history(&self.messages);
+        let unseen = telchar_ai::claude_agent::unseen(&self.id, &history);
+        unseen.start == 0 || (unseen.chars as u64).div_ceil(4) > window / 8
+    }
+
+    /// `/compact` on Claude Code's own tools (D119): Claude Code's own
+    /// `/compact`, sent in the Claude session that saw the history, which
+    /// compacts in place (the same process, so its background agents go
+    /// on). Its status and what it came to reach the sink as a status and
+    /// a notice; Telchar's stored history stays whole, and no summary of
+    /// Telchar's is written.
+    async fn compact_in_claude(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        if self.messages.is_empty() {
+            sink.compaction_end(Err(NOTHING_TO_COMPACT));
+            return Err(anyhow!(NOTHING_TO_COMPACT));
+        }
+        let (mut req, _) = self.step_request();
+        use telchar_ai::claude_agent as ca;
+        req.options
+            .set(ca::COMMAND_OPTION, ca::COMPACT_COMMAND.into());
+        let result = self.attempt(&req, sink).await;
+        match result {
+            Ok((_, _, usage)) => {
+                self.count_side_call(usage)?;
+                if let (Some(s), true) = (&self.store, self.stored) {
+                    self.save_usage(s);
+                }
+                Ok(())
+            }
+            Err(f) => Err(anyhow!("{}", f.error)),
         }
     }
 
