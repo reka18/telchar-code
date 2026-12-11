@@ -295,6 +295,8 @@ struct Rule {
 pub struct Seen {
     pub body: Value,
     pub rule: Option<String>,
+    /// The request's headers, names lowercased.
+    pub headers: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -347,7 +349,20 @@ pub struct Model {
     state: Arc<Mutex<State>>,
 }
 
-async fn chat(Shared(st): Shared<Arc<Mutex<State>>>, Json(body): Json<Value>) -> Response {
+async fn chat(
+    Shared(st): Shared<Arc<Mutex<State>>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_ascii_lowercase(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
     let reply = {
         let mut g = st.lock().unwrap();
         let pick = g
@@ -371,6 +386,7 @@ async fn chat(Shared(st): Shared<Arc<Mutex<State>>>, Json(body): Json<Value>) ->
         g.seen.push(Seen {
             body,
             rule: rule.as_ref().map(|r| r.0.clone()),
+            headers,
         });
         rule.map(|r| r.1)
     };
@@ -436,6 +452,15 @@ impl Model {
             .into_iter()
             .filter(|s| s.rule.as_deref() == Some(label))
             .map(|s| s.body)
+            .collect()
+    }
+
+    /// The headers of the requests answered by the rule with this label.
+    pub fn headers_by(&self, label: &str) -> Vec<Vec<(String, String)>> {
+        self.seen()
+            .into_iter()
+            .filter(|s| s.rule.as_deref() == Some(label))
+            .map(|s| s.headers)
             .collect()
     }
 

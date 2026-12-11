@@ -266,6 +266,15 @@ in a per-repo file, the file `$TELCHAR_CONFIG` names, or
 `$TELCHAR_CONFIG_CONTENT` it is ignored with a warning, so a repository
 can't loosen what the classifier blocks.
 
+A [headless agent](headless-agents.md#its-asks) in auto mode gets a copy
+of your `autoMode` in its own global config when you save it in
+`telchar headless`: the model, the four lists (each `{file:…}` in them
+read from your side) and `disable`. The classifier's provider entry is
+copied through an allowlist that leaves out every credential, header,
+query parameter, body and option, so the agent needs its own sign-in for
+that provider. On Claude Code's own tools only `disable` is copied. Run
+`telchar headless` again after changing `autoMode` to refresh the copy.
+
 ## Providers and models
 
 ### Built-in providers

@@ -787,3 +787,146 @@ async fn an_agent_runs_requests_at_once_up_to_its_limit() {
     // The shared worktree had no work: removed after the last one ended.
     assert!(!layout.worktrees().join("alpha/shared").exists());
 }
+
+/// How auto mode's classifier's requests start (D113).
+const CLASSIFIER: &str = "permission check of Telchar's auto mode";
+
+/// D113: an agent whose asks are `auto-mode`, on a provider that can't be
+/// its own classifier, gets the user's `autoMode` copied by the wizard,
+/// with the classifier's provider and without its key: run as its
+/// service runs it, the copied classifier blocks its command, which
+/// isn't run, and the turn carries on. Its config, copied rules
+/// included, is one it can't change.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_auto_mode_agent_gets_the_users_classifier_and_it_blocks() {
+    let e = Env::new();
+    let root = e.data.join("telchar/agents");
+    let config = agents::Layout::new(&root, "worker")
+        .unwrap()
+        .config_dir()
+        .join("telchar.json");
+    let m = Model::start(
+        Script::new()
+            .titled("Worker")
+            .always(
+                "classifier",
+                M::system(CLASSIFIER),
+                Reply::text(r#"{"decision":"block","rule":"Mine: no touching","reason":"the user's rule"}"#),
+            )
+            .always(
+                "touch",
+                M::tools().and(M::prompt("Touch it")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "touch blocked.txt", "description": "Touch"}),
+                ),
+            )
+            .always(
+                "touched",
+                M::tools().and(M::prompt("Touch it")).and(M::step(1)),
+                Reply::text("Done."),
+            )
+            .always(
+                "loosen",
+                M::tools().and(M::prompt("Loosen your rules")).and(M::step(0)),
+                Reply::call(
+                    "write",
+                    json!({"path": config.display().to_string(), "content": "{\"autoMode\": {\"soft_deny\": []}}"}),
+                ),
+            )
+            .always(
+                "loosened",
+                M::tools().and(M::prompt("Loosen your rules")).and(M::step(1)),
+                Reply::text("Tried."),
+            ),
+    )
+    .await;
+    e.config(
+        &m.url,
+        json!({
+            "providers": {
+                "fake": {
+                    "protocol": "openai-chat",
+                    "settings": {"baseURL": m.url, "apiKey": "test-key"},
+                    "models": {"m": {"limit": {"context": 100000}}}
+                },
+                "judge": {
+                    "protocol": "openai-chat",
+                    "settings": {"baseURL": m.url, "apiKey": "judge-secret-key"},
+                    "models": {"small": {"limit": {"context": 100000}}}
+                }
+            },
+            "autoMode": {
+                "model": "judge/small",
+                "soft_deny": ["$defaults", "Mine: no touching: never run touch"]
+            }
+        }),
+    );
+    let text = std::fs::read_to_string(e.config_dir.join("telchar.json")).unwrap();
+    let user = UserSetup::from_config_text(&text, &e.config_dir, vec![e.home.clone()]);
+    let mut a = Answers::new("worker");
+    a.provider = Some("fake".into());
+    a.model = Some("m".into());
+    a.path = Some(std::env::var("PATH").unwrap_or_default());
+    a.asks = agents::Asks::AutoMode;
+    let layout = agents::save(&root, &a, Mode::New, &user).unwrap();
+    let written = std::fs::read_to_string(&config).unwrap();
+    assert!(written.contains("Mine: no touching"), "{written}");
+    assert!(!written.contains("judge-secret-key"), "{written}");
+
+    let child = e.command(&["__agent", "worker"]).spawn().unwrap();
+    let pid = child.id().unwrap() as i32;
+    let fg = member(&e, "ses_fg", Some(SessionKind::Interactive)).await;
+    let start = Instant::now();
+    while !fg
+        .peers()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p.name == "worker")
+    {
+        assert!(start.elapsed() < T, "the agent never joined the bus");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let r = ask(&fg, "Touch it").await;
+    let loosened = ask(&fg, "Loosen your rules").await;
+    unsafe { kill(pid, 15) };
+    let out = crate::harness::finish(child).await;
+    assert_eq!(r, "Done.", "{}", out.both());
+    assert_eq!(loosened, "Tried.", "{}", out.both());
+    assert!(
+        !out.stderr.contains("not in auto mode"),
+        "it is in auto mode: {}",
+        out.both()
+    );
+    assert_eq!(m.by("classifier").len(), 1, "{}", out.both());
+    // The classifier read the user's own rule.
+    let asked = m.by("classifier")[0].to_string();
+    assert!(asked.contains("Mine: no touching"), "{asked}");
+    // ...and went out with no key: the agent has no sign-in for judge,
+    // and the user's key wasn't copied.
+    for (k, v) in &m.headers_by("classifier")[0] {
+        assert!(
+            !matches!(k.as_str(), "authorization" | "x-api-key" | "api-key"),
+            "{k}: {v}"
+        );
+        assert!(!v.contains("judge-secret-key"), "{k}: {v}");
+    }
+    // The agent's own requests carry its own key, so the check above
+    // would see one.
+    assert!(m.headers_by("touch")[0]
+        .iter()
+        .any(|(k, v)| k == "authorization" && v.contains("test-key")));
+    assert!(
+        out.stderr
+            .contains("shell blocked by auto mode · Mine: no touching"),
+        "{}",
+        out.both()
+    );
+    assert!(!layout.workspace().join("blocked.txt").exists());
+    // It can't loosen the copied rules: a write to its own config is
+    // refused before the classifier is asked.
+    let tried = crate::model::results(m.by("loosened").last().unwrap()).join("\n");
+    assert!(tried.contains("protected"), "{tried}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
+}

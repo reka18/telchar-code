@@ -643,6 +643,30 @@ impl Backend for Real {
         agents::per_repo_files(&self.config_dir, &self.home, repo)
     }
 
+    fn classifier(&self, a: &Answers) -> wizard::ClassifierView {
+        let name = if agents::valid_name(&a.name) {
+            a.name.as_str()
+        } else {
+            "agent"
+        };
+        let classifier = match agents::Layout::new(&self.root, name) {
+            Ok(layout) => agents::classifier_with(a, &layout, &self.user, |mut c| {
+                let options = telchar_core::catalog::Options::resolve(
+                    c.catalog.fetch,
+                    c.catalog.url.as_deref(),
+                );
+                c.models_dev = Some(telchar_core::catalog::ModelsDev::global(options));
+                c
+            }),
+            Err(e) => agents::Classifier::Unavailable(e),
+        };
+        wizard::ClassifierView {
+            classifier,
+            missing: self.user.auto_mode_missing.clone(),
+            copied: self.user.auto_mode.is_some(),
+        }
+    }
+
     fn secrets_ok(&self, server: &str) -> Result<(), String> {
         secrets_ok(
             &self.user,

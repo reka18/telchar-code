@@ -34,6 +34,9 @@ struct Fake {
     claude: Option<telchar_ai::claude_agent::Found>,
     /// Why that copy can't be used (too old), if it can't.
     claude_problem: Option<String>,
+    /// The user's setup (their `autoMode` and providers), for the
+    /// classifier.
+    setup: agents::UserSetup,
 }
 
 fn fake() -> Fake {
@@ -139,6 +142,7 @@ fn fake() -> Fake {
             fallback: false,
         }),
         claude_problem: None,
+        setup: agents::UserSetup::default(),
         _dir: dir,
     }
 }
@@ -255,6 +259,14 @@ impl Backend for Fake {
     }
     fn claude_problem(&self, _: &telchar_ai::claude_agent::Found) -> Option<String> {
         self.claude_problem.clone()
+    }
+    fn classifier(&self, a: &Answers) -> ClassifierView {
+        let l = Layout::new(&self.root, "worker").unwrap();
+        ClassifierView {
+            classifier: agents::classifier_of(a, &l, &self.setup),
+            missing: self.setup.auto_mode_missing.clone(),
+            copied: self.setup.auto_mode.is_some(),
+        }
     }
 }
 
@@ -861,7 +873,8 @@ fn what_it_may_do_is_checked() {
 /// classify says so.
 #[test]
 fn the_asks_row_offers_auto_mode_beside_auto() {
-    let b = fake();
+    let mut b = fake();
+    b.setup = setup(&b, None);
     let mut w = Wizard::new(&b, Some("worker"), None);
     to_review_from(&mut w, &b);
     press(&mut w, &b, KeyCode::Esc);
@@ -892,13 +905,251 @@ fn the_asks_row_offers_auto_mode_beside_auto() {
     press(&mut w, &b, KeyCode::Left);
     assert_eq!(w.a.asks, Asks::AutoMode);
     // On a tested hosted provider, auto mode can classify; elsewhere not.
+    w.a.effort = None;
+    w.a.model = Some("vendor-model".into());
     w.a.provider = Some("anthropic".into());
+    w.refresh_classifier(&b);
     assert!(w.auto_mode_possible());
     w.a.provider = Some("gateway".into());
+    w.refresh_classifier(&b);
     assert!(!w.auto_mode_possible());
     assert!(text(&w, &b).contains(AUTO_MODE_NO_CLASSIFIER));
     w.a.provider = None;
+    w.a.model = None;
+    w.refresh_classifier(&b);
     assert!(w.auto_mode_possible());
+}
+
+/// The user's setup as the wizard reads it from their global config:
+/// providers `gateway` (where the agent runs) and `judge` (a classifier
+/// on a provider of its own), and `auto` as their `autoMode`.
+fn setup(b: &Fake, auto: Option<serde_json::Value>) -> agents::UserSetup {
+    let mut cfg = serde_json::json!({"providers": {
+        "gateway": {"protocol": "openai-chat", "settings": {"baseURL": "https://gw.example.invalid/v1"},
+                    "models": {"vendor-model": {}}},
+        "judge": {"protocol": "openai-chat", "settings": {"baseURL": "https://judge.example.invalid/v1"},
+                  "models": {"small": {}}},
+        "nearby": {"protocol": "openai-chat", "local": true, "settings": {"baseURL": "http://127.0.0.1:9/v1"},
+                   "models": {"small": {}}}
+    }});
+    if let Some(a) = auto {
+        cfg["autoMode"] = a;
+    }
+    let base = b.home.join(".config/telchar");
+    agents::UserSetup::from_config_text(&cfg.to_string(), &base, vec![b.home.clone()])
+}
+
+/// The review's lines, with the classifier worked out again.
+fn reviewed(w: &mut Wizard, b: &Fake) -> Vec<String> {
+    w.refresh_classifier(b);
+    w.review(b)
+}
+
+fn classifier_line(w: &mut Wizard, b: &Fake) -> Option<String> {
+    reviewed(w, b)
+        .into_iter()
+        .find(|l| l.starts_with("Classifier"))
+}
+
+/// A wizard at the review for an agent on `provider/model` in auto mode.
+fn auto_mode_wizard(b: &Fake, provider: &str, model: &str) -> Wizard {
+    let mut w = Wizard::new(b, Some("worker"), None);
+    to_review_from(&mut w, b);
+    w.a.asks = Asks::AutoMode;
+    w.a.provider = Some(provider.into());
+    w.a.model = Some(model.into());
+    w.a.effort = None;
+    w.a.claude_tools = None;
+    w
+}
+
+/// D113: with the user's `autoMode.model` set, the wizard copies it, so
+/// auto mode is available on a provider that can't classify itself, and
+/// the review names the classifier, says when the classifier's provider
+/// entry was copied and when the agent has no sign-in for it; without
+/// one the warning says to set it and run the wizard again; the user's
+/// `autoMode.disable` is copied and said too.
+#[test]
+fn the_review_names_the_copied_classifier_or_says_how_to_get_one() {
+    let mut b = fake();
+    b.setup = setup(&b, None);
+    let mut w = auto_mode_wizard(&b, "gateway", "vendor-model");
+    // No autoMode.model: the warning, worded to point at it.
+    assert!(AUTO_MODE_NO_CLASSIFIER.contains("set autoMode.model in your global telchar.json"));
+    assert!(AUTO_MODE_NO_CLASSIFIER.contains("run telchar headless again"));
+    let r = reviewed(&mut w, &b);
+    assert!(!w.auto_mode_possible());
+    assert!(
+        r.iter().any(|l| l.contains(AUTO_MODE_NO_CLASSIFIER)),
+        "{r:?}"
+    );
+    assert_eq!(classifier_line(&mut w, &b), None);
+
+    // The user's autoMode.model on a provider of its own.
+    b.setup = setup(
+        &b,
+        Some(serde_json::json!({"model": "judge/small", "soft_deny": ["$defaults"]})),
+    );
+    let mut w = auto_mode_wizard(&b, "gateway", "vendor-model");
+    let line = classifier_line(&mut w, &b).unwrap();
+    assert!(w.auto_mode_possible());
+    assert!(line.contains("judge/small, your autoMode.model"), "{line}");
+    assert!(line.contains("your autoMode settings are copied"), "{line}");
+    assert!(
+        line.contains("its provider judge's entry is copied without its key"),
+        "{line}"
+    );
+    assert!(
+        line.contains("The agent has no sign-in for judge"),
+        "{line}"
+    );
+    assert!(!reviewed(&mut w, &b)
+        .iter()
+        .any(|l| l.contains(AUTO_MODE_NO_CLASSIFIER)));
+    let review = w.screen;
+    w.screen = Screen::Permissions;
+    assert!(w
+        .rows()
+        .iter()
+        .any(|r| r.id == RowId::Asks && r.hint == AUTO_MODE_HINT));
+    w.screen = review;
+    // With a sign-in of its own for that provider: no caveat.
+    b.logins.push(("worker".into(), "judge".into()));
+    assert!(!classifier_line(&mut w, &b).unwrap().contains("no sign-in"));
+    b.logins.clear();
+    // On the agent's own provider: nothing copied, no caveat.
+    w.a.provider = Some("judge".into());
+    w.a.model = Some("small".into());
+    let line = classifier_line(&mut w, &b).unwrap();
+    assert!(!line.contains("no sign-in"), "{line}");
+    assert!(!line.contains("entry is copied"), "{line}");
+    // Only on auto mode.
+    w.a.asks = Asks::Sender;
+    assert_eq!(classifier_line(&mut w, &b), None);
+
+    // Rules but no model, on a tested provider: its own model classifies.
+    b.setup = setup(
+        &b,
+        Some(serde_json::json!({"allow": ["$defaults", "Mine"]})),
+    );
+    let mut w = auto_mode_wizard(&b, "anthropic", "some-model");
+    let line = classifier_line(&mut w, &b).unwrap();
+    assert!(
+        line.contains("its own model, anthropic/some-model; your autoMode settings are copied"),
+        "{line}"
+    );
+
+    // autoMode.disable: copied, and said.
+    b.setup = setup(
+        &b,
+        Some(serde_json::json!({"model": "judge/small", "disable": true})),
+    );
+    let mut w = auto_mode_wizard(&b, "anthropic", "some-model");
+    let r = reviewed(&mut w, &b);
+    assert!(!w.auto_mode_possible());
+    assert!(r.iter().any(|l| l.contains(AUTO_MODE_OFF)), "{r:?}");
+    assert_eq!(classifier_line(&mut w, &b), None);
+}
+
+/// D113: the review resolves the classifier as the agent's Telchar will:
+/// a model without a provider, or on a provider nobody configured, shows
+/// the runtime's error; a built-in provider with no entry isn't said to be
+/// copied; a local one needs no key; `autoMode.model` read from the
+/// environment is refused, since the agent's environment won't have it.
+#[test]
+fn the_review_resolves_the_classifier_as_the_agent_will() {
+    let mut b = fake();
+    for (model, says) in [
+        ("small", "autoMode.model \"small\" doesn't resolve"),
+        (
+            "nobody/small",
+            "autoMode.model \"nobody/small\" doesn't resolve",
+        ),
+    ] {
+        b.setup = setup(&b, Some(serde_json::json!({ "model": model })));
+        let mut w = auto_mode_wizard(&b, "gateway", "vendor-model");
+        let r = reviewed(&mut w, &b);
+        assert!(!w.auto_mode_possible(), "{model}");
+        assert!(r.iter().any(|l| l.contains(says)), "{model}: {r:?}");
+        assert_eq!(classifier_line(&mut w, &b), None, "{model}");
+    }
+    // A built-in provider without an entry: nothing copied, the sign-in
+    // still missing.
+    b.setup = setup(
+        &b,
+        Some(serde_json::json!({"model": "anthropic/some-model"})),
+    );
+    let mut w = auto_mode_wizard(&b, "gateway", "vendor-model");
+    let line = classifier_line(&mut w, &b).unwrap();
+    assert!(!line.contains("entry is copied"), "{line}");
+    assert!(line.contains("no sign-in for anthropic"), "{line}");
+    // A local classifier needs no key.
+    b.setup = setup(&b, Some(serde_json::json!({"model": "nearby/small"})));
+    let mut w = auto_mode_wizard(&b, "gateway", "vendor-model");
+    let line = classifier_line(&mut w, &b).unwrap();
+    assert!(line.contains("entry is copied"), "{line}");
+    assert!(!line.contains("no sign-in"), "{line}");
+    // Read from the environment: refused, on the review and when saving.
+    b.setup = setup(&b, Some(serde_json::json!({"model": "{env:JUDGE_MODEL}"})));
+    let mut w = auto_mode_wizard(&b, "gateway", "vendor-model");
+    let r = reviewed(&mut w, &b);
+    assert!(
+        r.iter()
+            .any(|l| l.contains("autoMode.model is {env:JUDGE_MODEL}")),
+        "{r:?}"
+    );
+    let e = w.plan(&b).unwrap_err();
+    assert!(e.contains("the agent's environment won't fill in"), "{e}");
+    w.a.asks = Asks::Sender;
+    assert!(w.plan(&b).is_ok());
+}
+
+/// D113: on Claude Code's own tools, Claude Code's own auto mode decides:
+/// the review says so and that the user's `autoMode.model` and rules
+/// aren't used, with no key warning; on Telchar's tools the copied
+/// classifier is named.
+#[test]
+fn on_claude_codes_own_tools_the_review_says_claude_code_decides() {
+    let mut b = fake();
+    b.setup = setup(&b, Some(serde_json::json!({"model": "judge/small"})));
+    let mut w = auto_mode_wizard(&b, "claude-agent", "some-model");
+    for tools in [None, Some(ClaudeTools::Claude)] {
+        w.a.claude_tools = tools;
+        let line = classifier_line(&mut w, &b).unwrap();
+        assert!(line.contains(AUTO_MODE_CLAUDE), "{tools:?}: {line}");
+        assert!(!line.contains("judge"), "{tools:?}: {line}");
+        assert!(!line.contains("sign-in"), "{tools:?}: {line}");
+        assert!(w.auto_mode_possible());
+    }
+    w.a.claude_tools = Some(ClaudeTools::Telchar);
+    let line = classifier_line(&mut w, &b).unwrap();
+    assert!(line.contains("judge/small, your autoMode.model"), "{line}");
+}
+
+/// D113: a `{file:…}` in the user's rules is read from their side when
+/// copied; one that isn't there is copied empty and named in the review.
+#[test]
+fn the_review_names_rules_files_that_are_missing() {
+    let mut b = fake();
+    let base = b.home.join(".config/telchar");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("rules.txt"), "Mine: from a file\n").unwrap();
+    b.setup = setup(
+        &b,
+        Some(serde_json::json!({"model": "judge/small",
+            "allow": ["{file:./rules.txt}", "{file:~/gone.txt}"]})),
+    );
+    assert_eq!(
+        b.setup.auto_mode.as_ref().unwrap()["allow"][0],
+        "Mine: from a file"
+    );
+    let mut w = auto_mode_wizard(&b, "gateway", "vendor-model");
+    let r = reviewed(&mut w, &b);
+    assert!(
+        r.iter()
+            .any(|l| l.contains("Rules files   not found, copied empty: ~/gone.txt")),
+        "{r:?}"
+    );
 }
 
 /// From the name screen of a wizard named already, to the review.
