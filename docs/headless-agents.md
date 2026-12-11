@@ -678,6 +678,12 @@ folder holding them, and the hook Claude Code runs when it uses its own
 tools ([D96](../DECISIONLOG.md#d96)). Otherwise an agent could loosen its
 own permissions or give itself a key.
 
+An agent on Claude Code's own tools gets Claude Code's deny rules for
+them as well, and there only its own `workspace` and `worktrees` stay
+open: every other agent's folder is denied whole, its own `workspace`
+included. See [Claude Code's own
+tools](permissions.md#claude-codes-own-tools) for how.
+
 ## Whom it answers
 
 A headless agent answers only your **foreground sessions on this

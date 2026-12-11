@@ -2412,9 +2412,11 @@ impl Session {
             let o = &mut req.options;
             o.set(ca::TOOLS_OPTION, ca::OWN_TOOLS.into());
             o.set(ca::KEEP_OPTION, keep.into());
+            // Only this agent's own workspace and worktrees are open in
+            // the agents' folder (#282), whatever agents there are.
             // And the sessions' buckets (D105): every other session's
             // can't even be read; this one's shared folder can.
-            let mut protected = crate::host::protected_paths();
+            let mut protected = crate::agents::claude_protected(crate::host::protected_paths());
             protected.extend(crate::session_bucket::private_entries(
                 &crate::session_bucket::root(),
                 self.gate.bucket_owner(),

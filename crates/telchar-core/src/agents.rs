@@ -3183,12 +3183,68 @@ pub fn protected_in(roots: &[PathBuf], services: &[PathBuf]) -> Vec<String> {
 /// [`protected_in`] for this process: the user's agents' folder (and this
 /// `HOME`'s, when it differs) and the user's service folders.
 pub fn protected_paths() -> Vec<String> {
+    protected_in(&protected_roots(), &crate::agent_service::user_dirs())
+}
+
+/// The agents' folders [`protected_paths`] covers: the user's ([`root`])
+/// and this `HOME`'s, when it differs.
+pub fn protected_roots() -> Vec<PathBuf> {
     let mut roots = vec![root()];
     let own = crate::paths::data_dir().join("agents");
     if !roots.contains(&own) {
         roots.push(own);
     }
-    protected_in(&roots, &crate::agent_service::user_dirs())
+    roots
+}
+
+/// The headless agent this Telchar runs as ([`NAME_VAR`], set by
+/// `telchar __agent`), in the user's agents' folder; `None` for any other
+/// Telchar, or a name that can't be an agent's.
+pub fn running() -> Option<Layout> {
+    let name = std::env::var(NAME_VAR).ok()?;
+    Layout::new(&root(), &name).ok()
+}
+
+/// Protected entries ([`protected_in`]'s, among others) as Claude Code's
+/// own tools take them (D96, #282): every carve-out in an agents' folder
+/// in `roots` left out but those of agent `me`, the one running, if any.
+///
+/// Claude Code has no exception to a deny rule, so its settings name the
+/// paths around a carve-out one by one
+/// (`telchar_ai::claude_agent::query::Own::rules`); only the running
+/// agent's own `workspace` and `worktrees` need to stay open there.
+/// Another agent's folder is denied whole, and so is the whole folder in
+/// a session that isn't an agent's. It keeps the entries the same
+/// whatever agents there are, so an agent made or removed between two
+/// turns doesn't start a new Claude Code process (#257). Telchar's hook,
+/// which takes the same entries, then protects every other agent's
+/// folder whole too, one made later included; Telchar's own tools keep
+/// every agent's carve-outs.
+pub fn for_claude(entries: Vec<String>, roots: &[PathBuf], me: Option<&Layout>) -> Vec<String> {
+    let in_root = |e: &str| {
+        roots
+            .iter()
+            .any(|r| Path::new(e).starts_with(r) && Path::new(e) != r.as_path())
+    };
+    let mut out: Vec<String> = entries
+        .into_iter()
+        .filter(|e| !e.strip_prefix('!').is_some_and(in_root))
+        .collect();
+    if let Some(me) = me {
+        for open in [me.workspace(), me.worktrees()] {
+            let e = format!("!{}/*", open.display());
+            if !out.contains(&e) {
+                out.push(e);
+            }
+        }
+    }
+    out
+}
+
+/// [`for_claude`] for this process: its agents' folders and the agent it
+/// runs as ([`running`]).
+pub fn claude_protected(entries: Vec<String>) -> Vec<String> {
+    for_claude(entries, &protected_roots(), running().as_ref())
 }
 
 #[cfg(test)]

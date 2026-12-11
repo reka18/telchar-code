@@ -589,6 +589,22 @@ them, such as its MCP servers).
   for every agent's calls, a background agent's between turns included.
   The same hook refuses another session's [shared
   files](#a-sessions-shared-files), for reading too.
+- **Claude Code's own deny rules cover them too,** under the hook:
+  Telchar passes `Edit`, `Write` and `NotebookEdit` deny rules for the
+  host's files and the [headless agents](headless-agents.md#what-no-agent-can-change)'
+  folder. Claude Code has no exception to a deny rule, and a rule on a
+  folder covers everything in it, so in a headless agent's own session
+  the agents' folder isn't denied whole: what's in it is named one by
+  one as Claude Code starts, every other agent's folder whole and
+  everything in the agent's own but its `workspace` and `worktrees`.
+  Only the agent's own work stays open there; another agent's
+  `workspace` is denied, though Telchar's own tools may still change it.
+  An agent made later is kept out by Telchar's hook alone, and the
+  rules stay the same, so it doesn't restart Claude Code. The
+  `workspace` and `worktrees` folders themselves (removing them) are
+  left to the hook too. Any other session, yours included, denies the
+  whole agents' folder. If Telchar can't list it, all of it is denied,
+  the agent's own workspace included, and the session says so.
 - **`--auto`** answers *once* to every request Claude Code relays.
   Claude Code's own deny rules, and the guard on the host's files, still
   hold.

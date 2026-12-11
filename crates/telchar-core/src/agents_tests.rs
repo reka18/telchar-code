@@ -705,6 +705,57 @@ fn the_protected_entries_cover_the_folder_and_carve_out_each_agents_work() {
     assert!(g.protects(&svc).is_some());
 }
 
+/// #282: on Claude Code's own tools only the running agent's own
+/// `workspace` and `worktrees` stay carved out, the same entries whatever
+/// agents there are (an agent made between turns restarts nothing, #257);
+/// a session that isn't an agent's has none. Telchar's hook, which takes
+/// them, then keeps every other agent's folder whole, one made later
+/// included.
+#[test]
+fn claude_codes_entries_carve_out_only_the_running_agents_work() {
+    let w = world();
+    let u = user(&w);
+    for n in ["a", "me"] {
+        save(&w.root, &Answers::new(n), Mode::New, &u).unwrap();
+    }
+    let roots = std::slice::from_ref(&w.root);
+    let me = Layout::new(&w.root, "me").unwrap();
+    let r = w.root.display().to_string();
+    let before = protected_in(roots, &[]);
+    let p = for_claude(before.clone(), roots, Some(&me));
+    let carved: Vec<&String> = p.iter().filter(|e| e.starts_with('!')).collect();
+    assert_eq!(
+        carved,
+        [
+            &format!("!{r}/me/workspace/*"),
+            &format!("!{r}/me/worktrees/*")
+        ]
+    );
+    assert!(p.contains(&r) && p.contains(&format!("{r}/*")), "{p:?}");
+    // Another agent made later: the same entries.
+    save(&w.root, &Answers::new("c"), Mode::New, &u).unwrap();
+    assert_ne!(
+        protected_in(roots, &[]),
+        before,
+        "Telchar's own gate lists it"
+    );
+    assert_eq!(for_claude(protected_in(roots, &[]), roots, Some(&me)), p);
+    let g = telchar_ai::claude_agent::guard::Guard::new(&p, Some(w.home.clone()));
+    assert!(g.protects(&w.root.join("me/workspace/x.rs")).is_none());
+    assert!(g.protects(&w.root.join("me/worktrees/r/t/x.rs")).is_none());
+    assert!(g.protects(&w.root.join("me/agent.json")).is_some());
+    assert!(g.protects(&w.root.join("a/workspace/x.rs")).is_some());
+    assert!(g.protects(&w.root.join("c/workspace/x.rs")).is_some());
+    // Not an agent's session: no carve-out, before or after.
+    let fg = for_claude(protected_in(roots, &[]), roots, None);
+    assert!(!fg.iter().any(|e| e.starts_with('!')), "{fg:?}");
+    assert!(fg.contains(&r) && fg.contains(&format!("{r}/*")), "{fg:?}");
+    // Other entries are kept as they are, a `!` outside the agents'
+    // folders included.
+    let other = vec!["/x/hosting.json".to_string(), "!/x/open/*".into()];
+    assert_eq!(for_claude(other.clone(), roots, None), other);
+}
+
 #[test]
 fn this_processs_protected_paths_include_the_agents() {
     let p = crate::host::protected_paths();

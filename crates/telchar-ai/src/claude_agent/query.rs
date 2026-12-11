@@ -83,21 +83,22 @@ impl Own {
     /// The `--settings` Claude Code is given: the protected paths as deny
     /// rules for its file tools, a second layer under Telchar's hook; the
     /// private folders' paths ([`Own::protected`]'s `?…` entries, D105) as
-    /// `Read` deny rules (see [`private_reads`]); and in a read-only run
+    /// `Read` deny rules (see [`listed`]); and in a read-only run
     /// every MCP tool denied ([`DENY_MCP`]), so no allow rule, one "always"
     /// saved included, lets one act (D108, a small exception to D97's
     /// "Claude Code's own protection only"). And what went wrong listing a
-    /// private folder, for the session's notice.
+    /// folder with a carve-out in it, for the session's notice.
     ///
     /// No rule starts with `?` or `!`. Claude Code reads a deny pattern
     /// starting with `!` as a gitignore negation relative to the current
     /// folder, which can't reach the `//` rules here, and has no other way
-    /// to make an exception to a deny: a deny always wins, over any allow.
-    /// So a carve-out (`!…`, `?!…`) is never a rule. A `!` carve-out (a
-    /// headless agent's `workspace`) can't be expressed: the deny on the
-    /// folder around it stays, carve-out and all, in Claude Code's layer
-    /// (#282). A `?!` one is kept by denying the reads around it path by
-    /// path instead of the private folder whole.
+    /// to make an exception to a deny: a deny always wins, over any allow,
+    /// and a pattern that matches a folder matches everything in it. So a
+    /// carve-out (`!…`, `?!…`) is never a rule: it's kept by denying the
+    /// paths around it one by one instead of the folder around it whole
+    /// ([`listed`]). A `?!` one for reads (the session's own shared files,
+    /// D105); a `!` one for changes (#282: the running headless agent's
+    /// own `workspace` and `worktrees` in the agents' folder, D101).
     pub fn rules(&self) -> (Value, Vec<String>) {
         let mut deny = Vec::new();
         let mut problems = Vec::new();
@@ -112,8 +113,17 @@ impl Own {
             .filter_map(|e| e.strip_prefix("?!"))
             .filter_map(private_folder)
             .collect();
-        // Rule text listed so far, for every private folder together.
+        let open: Vec<PathBuf> = self
+            .protected
+            .iter()
+            .filter_map(|e| e.strip_prefix('!'))
+            .filter_map(private_folder)
+            .collect();
+        // Rule text listed so far, for every folder together.
         let mut size = 0;
+        // The protected folders listed for their carve-outs (a folder and
+        // its contents are two entries, `<dir>` and `<dir>/*`).
+        let mut around: Vec<PathBuf> = Vec::new();
         for p in &self.protected {
             if let Some(rest) = p.strip_prefix('?') {
                 if rest.starts_with('!') {
@@ -123,8 +133,8 @@ impl Own {
                     continue;
                 };
                 let mut paths = Vec::new();
-                let listed = private_reads(&dir, &reopened, &mut paths, &mut size);
-                let paths = match listed {
+                let listing = listed(&dir, &reopened, Deny::Reads, &mut paths, &mut size);
+                let paths = match listing {
                     Ok(()) => paths,
                     Err(e) => {
                         problems.push(listing_problem(&dir, &e));
@@ -132,7 +142,7 @@ impl Own {
                     }
                 };
                 for path in paths {
-                    // Every path here reads as UTF-8 ([`private_reads`]).
+                    // Every path here reads as UTF-8 ([`listed`]).
                     let rule = rule_path(&escape(&path.to_string_lossy()));
                     push(format!("Read({rule})"));
                     push(format!("Read({rule}/**)"));
@@ -142,11 +152,35 @@ impl Own {
             if p.starts_with('!') {
                 continue;
             }
+            // A protected folder with a carve-out in it: what's around the
+            // carve-out, path by path (#282).
+            if let Some(dir) = private_folder(p).filter(|d| open.iter().any(|k| k.starts_with(d))) {
+                if around.contains(&dir) {
+                    continue;
+                }
+                around.push(dir.clone());
+                let mut paths = Vec::new();
+                let paths = match listed(&dir, &open, Deny::Changes, &mut paths, &mut size) {
+                    Ok(()) => paths,
+                    Err(e) => {
+                        problems.push(changes_problem(&dir, &e));
+                        vec![dir.clone()]
+                    }
+                };
+                for path in paths {
+                    let rule = rule_path(&escape(&path.to_string_lossy()));
+                    for tool in CHANGES {
+                        push(format!("{tool}({rule})"));
+                        push(format!("{tool}({rule}/**)"));
+                    }
+                }
+                continue;
+            }
             let rule = match p.strip_suffix("/*") {
                 Some(dir) => format!("{}/**", rule_path(dir)),
                 None => rule_path(p),
             };
-            for tool in ["Edit", "Write", "NotebookEdit"] {
+            for tool in CHANGES {
                 push(format!("{tool}({rule})"));
             }
         }
@@ -157,10 +191,31 @@ impl Own {
     }
 }
 
-/// The most rule text the private folders' listings may come to. Claude
-/// Code takes a settings file of 2 MiB at most; past this, a folder is
-/// denied whole instead.
+/// Claude Code's tools whose deny rules keep a path from being changed.
+const CHANGES: [&str; 3] = ["Edit", "Write", "NotebookEdit"];
+
+/// The most rule text the folders' listings ([`listed`]) may come to.
+/// Claude Code takes a settings file of 2 MiB at most; past this, a folder
+/// is denied whole instead.
 pub const MAX_LISTED: usize = 1024 * 1024;
+
+/// What a listed folder's rules deny ([`listed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deny {
+    /// Reads, for a private folder (`?…`, D105): two rules a path.
+    Reads,
+    /// Changes, for a protected folder (#282): six rules a path.
+    Changes,
+}
+
+/// What the session is told when protected folder `dir`, with a carve-out
+/// in it, was denied whole.
+fn changes_problem(dir: &std::path::Path, why: &str) -> String {
+    format!(
+        "Telchar couldn't list {} ({why}), so Claude Code is told to deny changing anything in it, this agent's own workspace and worktrees included.",
+        dir.display()
+    )
+}
 
 /// What the session is told when private folder `dir` was denied whole.
 fn listing_problem(dir: &std::path::Path, why: &str) -> String {
@@ -198,25 +253,33 @@ fn private_folder(e: &str) -> Option<PathBuf> {
     (!p.is_empty() && !p.contains('*') && path.is_absolute()).then(|| path.to_path_buf())
 }
 
-/// The paths whose reads Claude Code is told to deny for private folder
-/// `dir` (D105), into `out`: `dir` whole when no carve-out in `reopened`
-/// is inside it; otherwise, since a deny on `dir` would deny the
-/// carve-outs too, what is in `dir` now except the carve-outs and the
-/// folders on the way to them, which are looked into the same way. For
-/// the sessions' buckets: everything in the sessions folder but this
-/// session's own `shared` and `artifacts`.
+/// The paths Claude Code is told to deny (`deny`) for folder `dir`, into
+/// `out`: `dir` whole when no carve-out in `reopened` is inside it;
+/// otherwise, since a deny on `dir` would deny the carve-outs too, what is
+/// in `dir` now except the carve-outs and the folders on the way to them,
+/// which are looked into the same way.
 ///
-/// Only what is there when Claude Code starts is named: a bucket made
-/// later is kept private by Telchar's hook alone, which checks every call
-/// first. A folder that isn't there (no bucket made yet) needs no rule.
+/// For the sessions' buckets ([`Deny::Reads`], D105): everything in the
+/// sessions folder but this session's own `shared` and `artifacts`. For
+/// the agents' folder ([`Deny::Changes`], #282): every other agent's
+/// folder whole, and everything in the running agent's but its
+/// `workspace` and `worktrees` (its config, its `home` with its saved
+/// logins, its keys and its log).
+///
+/// Only what is there when Claude Code starts is named: a bucket or an
+/// agent made later is covered by Telchar's hook alone, which checks every
+/// call first. A private folder that isn't there (no bucket made yet)
+/// needs no rule; a protected one that isn't there is denied whole, as it
+/// was without a carve-out.
 ///
 /// An error fails closed: a folder that can't be listed (other than not
 /// being there), an entry that can't be read, a name that isn't UTF-8, or
 /// a listing past [`MAX_LISTED`] (`size` counts it) is an `Err`, and the
-/// caller denies the private folder whole.
-fn private_reads(
+/// caller denies the folder whole.
+fn listed(
     dir: &std::path::Path,
     reopened: &[PathBuf],
+    deny: Deny,
     out: &mut Vec<PathBuf>,
     size: &mut usize,
 ) -> Result<(), String> {
@@ -224,18 +287,29 @@ fn private_reads(
     if inside.iter().any(|k| k.as_path() == dir) {
         return Ok(());
     }
-    if inside.is_empty() {
+    let whole = |out: &mut Vec<PathBuf>, size: &mut usize| {
         let p = dir.to_str().ok_or("a name that isn't UTF-8")?;
-        *size += 2 * p.len() + 20;
+        *size += match deny {
+            Deny::Reads => 2 * p.len() + 20,
+            Deny::Changes => 6 * p.len() + 80,
+        };
         if *size > MAX_LISTED {
             return Err(format!("more than {MAX_LISTED} bytes of rules"));
         }
         out.push(dir.to_path_buf());
-        return Ok(());
+        Ok(())
+    };
+    if inside.is_empty() {
+        return whole(out, size);
     }
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match deny {
+                Deny::Reads => Ok(()),
+                Deny::Changes => whole(out, size),
+            }
+        }
         Err(e) => return Err(e.to_string()),
     };
     let mut names = Vec::new();
@@ -246,7 +320,7 @@ fn private_reads(
     }
     names.sort();
     for n in names {
-        private_reads(&dir.join(n), reopened, out, size)?;
+        listed(&dir.join(n), reopened, deny, out, size)?;
     }
     Ok(())
 }
@@ -1002,6 +1076,189 @@ mod tests {
         drop(f);
         assert!(!path.exists());
         assert!(g.path().exists());
+    }
+
+    /// An agents' folder (D101) with the running agent `me` and another,
+    /// and its entries as a headless agent's session passes them (#282):
+    /// the folder whole, and only `me`'s `workspace` and `worktrees` open.
+    fn agents() -> (tempfile::TempDir, String, Vec<String>) {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().join("agents");
+        for d in [
+            "me/home/.local/share/telchar",
+            "me/secrets",
+            "me/workspace/home",
+            "me/worktrees/repo/t1/src",
+            "other/workspace",
+            "other/worktrees",
+        ] {
+            std::fs::create_dir_all(r.join(d)).unwrap();
+        }
+        for f in [
+            "me/agent.json",
+            "me/agent.log",
+            "me/home/.local/share/telchar/auth.json",
+            "other/agent.json",
+            ".DS_Store",
+        ] {
+            std::fs::write(r.join(f), "{}").unwrap();
+        }
+        let r = r.display().to_string();
+        let entries = vec![
+            r.clone(),
+            format!("{r}/*"),
+            format!("!{r}/me/workspace/*"),
+            format!("!{r}/me/worktrees/*"),
+        ];
+        (t, r, entries)
+    }
+
+    /// Whether any of Claude Code's change tools is denied `path`.
+    fn unchangeable(deny: &[String], path: &Path) -> Vec<&'static str> {
+        CHANGES
+            .into_iter()
+            .filter(|t| covered(deny, t, path))
+            .collect()
+    }
+
+    /// #282: the running agent's own `workspace` and `worktrees` aren't
+    /// denied changes, deep paths and names that are also its folder's
+    /// (`workspace/home`) included; its config, its `home` with its saved
+    /// logins, its keys and log, the other agents' folders and anything
+    /// else in the agents' folder are. Never the agents' folder or the
+    /// agent's own whole, which would cover its workspace too.
+    #[test]
+    fn an_agents_own_workspace_and_worktrees_stay_changeable() {
+        let (_t, r, entries) = agents();
+        let (deny, problems) = rules_of(entries);
+        assert!(problems.is_empty(), "{problems:?}");
+        let r = Path::new(&r);
+        for open in [
+            "me/workspace/notes.md",
+            "me/workspace/home/x",
+            "me/workspace/new/deep/file.rs",
+            "me/worktrees/repo/t1/src/main.rs",
+            "me/worktrees/another/t2/x",
+        ] {
+            let p = r.join(open);
+            assert!(unchangeable(&deny, &p).is_empty(), "{open}: {deny:?}");
+        }
+        for shut in [
+            "me/agent.json",
+            "me/agent.log",
+            "me/home/.local/share/telchar/auth.json",
+            "me/home/.gitconfig",
+            "me/secrets/key",
+            "other",
+            "other/agent.json",
+            "other/workspace/notes.md",
+            "other/worktrees/repo/t1/x",
+            ".DS_Store",
+        ] {
+            let p = r.join(shut);
+            assert_eq!(unchangeable(&deny, &p), CHANGES, "{shut}: {deny:?}");
+        }
+        for folder in [r.to_path_buf(), r.join("me")] {
+            let rule = format!("Edit(/{})", folder.display());
+            assert!(!deny.contains(&rule), "{rule}: {deny:?}");
+        }
+        // No rule reads: the agents' folder is only kept from changes.
+        assert!(deny.iter().all(|d| !d.starts_with("Read(")), "{deny:?}");
+    }
+
+    /// A session that isn't a headless agent's has no carve-out in the
+    /// agents' folder: it's denied whole, as before (#282).
+    #[test]
+    fn without_a_carve_out_the_agents_folder_is_denied_whole() {
+        let (_t, r, entries) = agents();
+        let (deny, problems) = rules_of(entries[..2].to_vec());
+        assert!(problems.is_empty(), "{problems:?}");
+        let mut want = Vec::new();
+        for rule in [format!("/{r}"), format!("/{r}/**")] {
+            for tool in CHANGES {
+                want.push(format!("{tool}({rule})"));
+            }
+        }
+        assert_eq!(deny, want);
+    }
+
+    /// An agents' folder that can't be listed fails closed: it's denied
+    /// whole, the agent's own workspace too, and the session is told.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_agents_folder_is_denied_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, r, entries) = agents();
+        let me = Path::new(&r).join("me");
+        std::fs::set_permissions(&me, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let listed = std::fs::read_dir(&me).is_ok();
+        let (deny, problems) = rules_of(entries);
+        std::fs::set_permissions(&me, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if listed {
+            // Running as root: nothing to show.
+            return;
+        }
+        for rule in [format!("/{r}"), format!("/{r}/**")] {
+            for tool in CHANGES {
+                let want = format!("{tool}({rule})");
+                assert!(deny.contains(&want), "{want} not in {deny:?}");
+            }
+        }
+        assert_eq!(unchangeable(&deny, &me.join("workspace/notes.md")), CHANGES);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains(&r), "{problems:?}");
+        assert!(problems[0].contains("workspace"), "{problems:?}");
+    }
+
+    /// An agents' folder that isn't there is denied whole, with nothing
+    /// wrong: there is no workspace in it to keep open.
+    #[test]
+    fn a_missing_agents_folder_is_denied_whole() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().join("gone").display().to_string();
+        let (deny, problems) = rules_of(vec![
+            r.clone(),
+            format!("{r}/*"),
+            format!("!{r}/me/workspace/*"),
+        ]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(deny.contains(&format!("Edit(/{r})")), "{deny:?}");
+        assert!(deny.contains(&format!("Edit(/{r}/**)")), "{deny:?}");
+    }
+
+    /// Names in the agents' folder Claude Code would read as patterns are
+    /// escaped, so a rule matches only that name, never the workspace.
+    #[test]
+    fn odd_names_in_the_agents_folder_are_escaped() {
+        let (_t, r, entries) = agents();
+        let base = Path::new(&r);
+        for n in ["*", "me/w*", "me/[w]orkspace", "me/work?pace", "trail "] {
+            std::fs::create_dir_all(base.join(n)).unwrap();
+        }
+        let (deny, problems) = rules_of(entries);
+        assert!(problems.is_empty(), "{problems:?}");
+        for want in [
+            format!("Edit(/{r}/\\*)"),
+            format!("Write(/{r}/me/w\\*)"),
+            format!("Edit(/{r}/me/\\[w\\]orkspace/**)"),
+            format!("NotebookEdit(/{r}/me/work\\?pace)"),
+            format!("Edit(/{r}/trail\\ )"),
+        ] {
+            assert!(deny.contains(&want), "{want} not in {deny:?}");
+        }
+        for d in &deny {
+            let body = d.strip_suffix("/**)").unwrap_or(d);
+            let mut chars = body.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => {
+                        chars.next();
+                    }
+                    '*' | '?' | '[' | ']' => panic!("{d}"),
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// D113: Telchar's mode is Claude Code's starting `--permission-mode`
