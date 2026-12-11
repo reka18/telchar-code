@@ -1305,6 +1305,11 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
     let alpn = conn.alpn().to_vec();
     let id = conn.remote_id().to_string();
     let short = super::gwlog::short(&id);
+    // Subscribed before the path is read, so no change falls between the
+    // two. The path carrying data now, which the handshake may have moved
+    // from the first packet's (D121).
+    let events = conn.path_events();
+    let current = selected_path(&conn).unwrap_or_else(|| path.clone());
     // Lines for paired devices and live pairings, and a `refused` line for
     // a device the machine knows; other refusals go into the minute's
     // summary (D94, D121).
@@ -1337,7 +1342,9 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
                 // Paired or not can't be told: every key gets a line,
                 // within the cap; none is held against its address.
                 Err(_) => {
-                    refused_line(&mut st, &short, "pairings_unreadable", &path, true);
+                    let lined = refused_line(&mut st, &short, "pairings_unreadable", &path, true);
+                    st.guard
+                        .failed(&from, Refusal::PairingsUnreadable, !lined, now);
                     false
                 }
             }
@@ -1357,7 +1364,7 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
                 &[
                     ("id", short.clone()),
                     ("alpn", alpn_name(&alpn)),
-                    ("path", path.clone()),
+                    ("path", current.clone()),
                 ],
             );
         }
@@ -1368,18 +1375,13 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
     let track = logged.then(|| {
         Arc::new(Mutex::new(PathTrack::new(
             short.clone(),
-            path.clone(),
+            current.clone(),
             started,
         )))
     });
     let watcher = track.as_ref().map(|t| {
         let log = state.lock().unwrap().log.clone();
-        tokio::spawn(watch_paths(
-            conn.path_events(),
-            conn.weak_handle(),
-            t.clone(),
-            log,
-        ))
+        tokio::spawn(watch_paths(events, conn.weak_handle(), t.clone(), log))
     });
     let closing = if alpn == PAIR_ALPN {
         pair_conn(&state, &endpoint, conn.clone()).await
@@ -1412,7 +1414,7 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
                 t.flush(&st.log);
                 t.current().to_string()
             }
-            None => path.clone(),
+            None => current.clone(),
         };
         let mut fields = vec![
             ("id", short.clone()),
@@ -1492,17 +1494,20 @@ async fn watch_paths(
                     .selected(&log, addr_path(&remote_addr), now);
             }
             PathEvent::Lagged { missed, .. } => {
-                let selected = weak.upgrade().and_then(|c| {
-                    c.paths()
-                        .iter()
-                        .find(|p| p.is_selected())
-                        .map(|p| addr_path(p.remote_addr()))
-                });
+                let selected = weak.upgrade().and_then(|c| selected_path(&c));
                 track.lock().unwrap().lagged(&log, missed, selected, now);
             }
             _ => {}
         }
     }
+}
+
+/// The path carrying `conn`'s data now, as the log shows it.
+fn selected_path(conn: &Connection) -> Option<String> {
+    conn.paths()
+        .iter()
+        .find(|p| p.is_selected())
+        .map(|p| addr_path(p.remote_addr()))
 }
 
 /// A path's address as the log shows it, as [`path_of`] does.
@@ -1639,6 +1644,8 @@ async fn pair_conn(state: &Shared, endpoint: &Endpoint, conn: Connection) -> Opt
     // A pairing connection lasts long enough for a claim and its
     // confirmation, no longer.
     let limit = state.lock().unwrap().opts.confirm_timeout + Duration::from_secs(60);
+    // Whether a claim succeeded, for the log's `end=` (D121).
+    let claimed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let serve = async {
         let mut tasks = tokio::task::JoinSet::new();
         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
@@ -1652,6 +1659,7 @@ async fn pair_conn(state: &Shared, endpoint: &Endpoint, conn: Connection) -> Opt
                 continue;
             }
             let (state, endpoint, device) = (state.clone(), endpoint.clone(), device.clone());
+            let claimed = claimed.clone();
             tasks.spawn(async move {
                 let resp = match tokio::time::timeout(
                     Duration::from_secs(10),
@@ -1664,6 +1672,9 @@ async fn pair_conn(state: &Shared, endpoint: &Endpoint, conn: Connection) -> Opt
                     Ok(Err(e)) => e.into(),
                     Ok(Ok(req)) => pair_route(&state, &endpoint, &device, req).await,
                 };
+                if resp.status == 200 {
+                    claimed.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 let _ = http::write_response(&mut send, &resp).await;
                 let _ = send.finish();
                 let _ = send.stopped().await;
@@ -1672,9 +1683,22 @@ async fn pair_conn(state: &Shared, endpoint: &Endpoint, conn: Connection) -> Opt
         }
         while tasks.join_next().await.is_some() {}
     };
-    let _ = tokio::time::timeout(limit, serve).await;
+    let timed_out = tokio::time::timeout(limit, serve).await.is_err();
     conn.close(close::STOPPING.into(), b"done");
-    Some("pairing_done")
+    Some(pairing_end(
+        claimed.load(std::sync::atomic::Ordering::SeqCst),
+        timed_out,
+    ))
+}
+
+/// How a pairing connection the gateway closed ended (D121): with a
+/// pairing made, out of time, or with none made.
+fn pairing_end(claimed: bool, timed_out: bool) -> &'static str {
+    match (claimed, timed_out) {
+        (true, _) => "pairing_done",
+        (false, true) => "pairing_timeout",
+        (false, false) => "pairing_failed",
+    }
 }
 
 async fn pair_route(
@@ -2416,6 +2440,14 @@ mod tests {
         assert_eq!(limits.bad_claims, 5);
         assert_eq!(limits.window, Duration::from_secs(60));
         assert_eq!(limits.lockout, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn a_pairing_connection_says_how_it_ended() {
+        assert_eq!(pairing_end(true, false), "pairing_done");
+        assert_eq!(pairing_end(true, true), "pairing_done");
+        assert_eq!(pairing_end(false, true), "pairing_timeout");
+        assert_eq!(pairing_end(false, false), "pairing_failed");
     }
 
     #[test]

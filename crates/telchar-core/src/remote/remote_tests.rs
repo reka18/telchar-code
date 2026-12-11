@@ -1669,7 +1669,7 @@ async fn refusals_are_summed_up_not_logged_one_by_one() {
     assert!(lines.iter().any(|l| l.contains(" relay home=")), "{log}");
     assert!(
         lines.iter().any(|l| l.contains(
-            " refusals from=127.0.0.1 unknown_key=3 revoked_key=0 no_code=3 too_many=0 tls_failed=0 protocol_mismatch=0 handshake_timeout=0 limited=0 ignored=0 window=60s"
+            " refusals from=127.0.0.1 unknown_key=3 revoked_key=0 no_code=3 too_many=0 tls_failed=0 protocol_mismatch=0 handshake_timeout=0 pairings_unreadable=0 limited=0 ignored=0 window=60s"
         )),
         "{log}"
     );
@@ -1973,6 +1973,10 @@ async fn unreadable_pairings_log_each_key_without_crashing_or_leaking() {
     assert!(refused
         .iter()
         .all(|e| e.get("why") == Some("pairings_unreadable")));
+    // The one past its key's line is counted, not lost; nothing else is.
+    let sum = all.iter().find(|e| e.event == "refusals").unwrap();
+    assert_eq!(sum.get("pairings_unreadable"), Some("1"), "{sum:?}");
+    assert_eq!(sum.get("unknown_key"), Some("0"), "{sum:?}");
     let text = super::gwlog::read_all(&path).join("\n");
     for p in [&a, &b] {
         assert!(text.contains(&super::gwlog::short(&p.id())), "{text}");
@@ -2007,4 +2011,25 @@ async fn the_gateway_drops_lines_past_30_days_when_it_starts() {
     assert!(!text.contains("aaaaaaaaaa"), "{text}");
     assert!(text.contains("bbbbbbbbbb"), "{text}");
     assert!(!super::gwlog::older(&path).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_with_no_claim_made_ends_pairing_failed() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let p2 = path.clone();
+    let gw = Gw::start(move |o| o.log = Some(p2)).await;
+    let (_d, code) = gw.dialog(Some("ses_1")).await;
+    let p = Phone::new().await.unwrap();
+    let conn = gw.dial(&p, PAIR_ALPN).await;
+    let wrong = if code.starts_with('0') { "1" } else { "0" }.repeat(code.len());
+    let r = phone::claim(&conn, &body(&wrong)).await.unwrap();
+    assert_ne!(r.status, 200, "{:?}", r.body);
+    drop(conn);
+    let d = line_where(&path, |e| {
+        e.event == "disconnect" && e.get("alpn") == Some("pair")
+    })
+    .await;
+    assert_eq!(d.get("end"), Some("pairing_failed"), "{d:?}");
+    gw.stop().await;
 }

@@ -57,9 +57,15 @@ impl Log {
     /// with spaces or quotes is quoted. Failing to write is ignored: the log
     /// never stops the gateway.
     pub fn line(&self, event: &str, fields: &[(&str, String)]) {
+        self.line_at(Utc::now(), event, fields);
+    }
+
+    /// [`Log::line`] with the time given (for tests).
+    pub fn line_at(&self, time: DateTime<Utc>, event: &str, fields: &[(&str, String)]) {
         let Some(path) = &self.path else { return };
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = format(Utc::now(), event, fields);
+        let _f = file_lock(path);
+        let mut s = format(time, event, fields);
         s.push('\n');
         let _ = append(path, &s);
     }
@@ -69,7 +75,47 @@ impl Log {
     pub fn prune(&self) {
         let Some(path) = &self.path else { return };
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _f = file_lock(path);
         prune(path, Utc::now());
+    }
+}
+
+/// The log's lock file, beside it.
+pub fn lock_path(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".lock");
+    PathBuf::from(p)
+}
+
+/// An advisory lock (`flock`) on the log's lock file, held until it's
+/// dropped, so two gateway processes (one taking over from the other) never
+/// write between a prune's read and its rewrite, and a line is never lost.
+/// `None` when it can't be had: the line is written anyway.
+fn file_lock(path: &Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(dir) = path.parent() {
+            crate::daemon::fs::secure_dir(dir).ok()?;
+        }
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(lock_path(path))
+            .ok()?;
+        // SAFETY: flock on a descriptor this process owns.
+        let locked = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0;
+        locked.then_some(f)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -214,6 +260,95 @@ pub fn tail(path: &Path, n: usize) -> Vec<String> {
     let mut lines = read_all(path);
     let skip = lines.len().saturating_sub(n);
     lines.split_off(skip)
+}
+
+/// Following the log as it grows (`telchar remote log -f`): the complete
+/// lines added since the last look. A file that was replaced (rotated, or
+/// rewritten by a prune) or cut is read again from its top, skipping what
+/// was already shown when the last line shown is still in it.
+#[derive(Debug, Default)]
+pub struct Follow {
+    ino: Option<u64>,
+    seen: u64,
+    last: Option<String>,
+}
+
+fn inode(m: &std::fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(m.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        None
+    }
+}
+
+impl Follow {
+    /// Start after what's in the file at `path` now, `last` being the last
+    /// line already shown.
+    pub fn at_end(path: &Path, last: Option<String>) -> Follow {
+        let m = std::fs::metadata(path).ok();
+        // Only up to its last whole line: a line being written is shown
+        // whole on the next look.
+        let seen = std::fs::read(path)
+            .map(|b| {
+                b.iter()
+                    .rposition(|c| *c == b'\n')
+                    .map_or(0, |i| i as u64 + 1)
+            })
+            .unwrap_or(0);
+        Follow {
+            ino: m.as_ref().and_then(inode),
+            seen,
+            last,
+        }
+    }
+
+    /// The whole lines added since the last look.
+    pub fn poll(&mut self, path: &Path) -> Vec<String> {
+        use std::io::{Read, Seek};
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return vec![];
+        };
+        let Ok(m) = f.metadata() else { return vec![] };
+        let replaced = inode(&m) != self.ino || m.len() < self.seen;
+        if replaced {
+            self.ino = inode(&m);
+            self.seen = 0;
+        }
+        if m.len() <= self.seen {
+            return vec![];
+        }
+        let mut new = Vec::new();
+        if f.seek(std::io::SeekFrom::Start(self.seen)).is_err() || f.read_to_end(&mut new).is_err()
+        {
+            return vec![];
+        }
+        let Some(end) = new.iter().rposition(|c| *c == b'\n') else {
+            return vec![];
+        };
+        self.seen += end as u64 + 1;
+        let mut lines: Vec<String> = String::from_utf8_lossy(&new[..end])
+            .split('\n')
+            .map(str::to_string)
+            .collect();
+        if replaced {
+            if let Some(i) = self
+                .last
+                .as_ref()
+                .and_then(|l| lines.iter().rposition(|x| x == l))
+            {
+                lines.drain(..=i);
+            }
+        }
+        if let Some(l) = lines.last() {
+            self.last = Some(l.clone());
+        }
+        lines
+    }
 }
 
 /// A line read back.

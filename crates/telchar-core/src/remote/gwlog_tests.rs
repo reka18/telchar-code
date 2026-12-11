@@ -497,3 +497,113 @@ fn path_lines_stop_at_ten_a_minute_then_one_count() {
         .sum();
     assert_eq!(counted, 20_000, "every change is in a line or a count");
 }
+
+/// Review of #315: two gateway processes (one taking over) share the file;
+/// a prune in one never drops a line the other wrote between its read and
+/// its rewrite. Two `Log`s on one path stand in for the two processes
+/// (their `flock`s are separate open files, as across processes).
+#[test]
+fn a_prune_in_one_process_never_loses_another_processes_line() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("gateway.log");
+    let writer = std::sync::Arc::new(Log::new(Some(path.clone())));
+    let pruner = Log::new(Some(path.clone()));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w = {
+        let (writer, done) = (writer.clone(), done.clone());
+        std::thread::spawn(move || {
+            for i in 0..2000 {
+                writer.line("line", &[("i", i.to_string())]);
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    };
+    let stale = Utc::now() - chrono::Duration::days(40);
+    let mut prunes = 0;
+    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        // Something past its time each round, so each prune rewrites.
+        pruner.line_at(stale, "stale", &[]);
+        pruner.prune();
+        prunes += 1;
+    }
+    w.join().unwrap();
+    assert!(prunes > 0);
+    let kept: Vec<String> = read_all(&path)
+        .iter()
+        .filter_map(|l| parse(l))
+        .filter(|e| e.event == "line")
+        .map(|e| e.get("i").unwrap().to_string())
+        .collect();
+    let want: Vec<String> = (0..2000).map(|i| i.to_string()).collect();
+    assert_eq!(kept, want, "every line, once, in order");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(lock_path(&path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+/// Review of #315: following the log across a prune (the file rewritten
+/// in place) shows each line once; across a rotation, the new file from its
+/// top; and never half a line.
+#[test]
+fn following_survives_prunes_and_rotations_without_repeats_or_half_lines() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("gateway.log");
+    let log = Log::new(Some(path.clone()));
+    let stale = Utc::now() - chrono::Duration::days(40);
+    log.line_at(stale, "stale", &[]);
+    for i in 0..5 {
+        log.line("line", &[("i", i.to_string())]);
+    }
+    let all = read_all(&path);
+    let mut f = Follow::at_end(&path, all.last().cloned());
+    assert!(f.poll(&path).is_empty());
+    // A prune rewrites the file smaller, then it grows past where it was.
+    log.prune();
+    for i in 5..12 {
+        log.line("line", &[("i", i.to_string())]);
+    }
+    let got: Vec<String> = f
+        .poll(&path)
+        .iter()
+        .map(|l| parse(l).unwrap().get("i").unwrap().to_string())
+        .collect();
+    assert_eq!(got, ["5", "6", "7", "8", "9", "10", "11"]);
+    // Half a line: nothing until it's whole.
+    use std::io::Write;
+    let whole = format(Utc::now(), "line", &[("i", "12".into())]);
+    let (a, b) = whole.split_at(20);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(a.as_bytes())
+        .unwrap();
+    assert!(f.poll(&path).is_empty());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(format!("{b}\n").as_bytes())
+        .unwrap();
+    assert_eq!(f.poll(&path), [whole]);
+    // Rotated: the new file, from its top.
+    std::fs::rename(&path, older(&path)).unwrap();
+    log.line("line", &[("i", "13".into())]);
+    log.line("line", &[("i", "14".into())]);
+    let got: Vec<String> = f
+        .poll(&path)
+        .iter()
+        .map(|l| parse(l).unwrap().get("i").unwrap().to_string())
+        .collect();
+    assert_eq!(got, ["13", "14"]);
+    // Gone for a moment: nothing, and no panic.
+    std::fs::remove_file(&path).unwrap();
+    assert!(f.poll(&path).is_empty());
+}

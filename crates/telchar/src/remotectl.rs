@@ -120,7 +120,10 @@ async fn log(
     since: Option<String>,
 ) -> Result<()> {
     use telchar_core::remote::gwlog;
-    let known = known_devices()?;
+    let (known, notice) = log_devices(&remote::db_path());
+    if let Some(n) = notice {
+        eprintln!("{}", crate::render::safe(&n));
+    }
     let names = names_of(&known);
     let device = device.map(|d| device_prefix(&d, &known)).transpose()?;
     let since = since
@@ -145,58 +148,52 @@ async fn log(
     if !follow {
         return Ok(());
     }
-    let mut seen = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    // Replaced by a rotation or a prune: read again from the top, without
+    // showing a line twice.
+    let mut follow = gwlog::Follow::at_end(&path, all.last().cloned());
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if len < seen {
-            // Rotated: start again from the top of the new file.
-            seen = 0;
-        }
-        if len > seen {
-            use std::io::{Read, Seek};
-            if let Ok(mut f) = std::fs::File::open(&path) {
-                let _ = f.seek(std::io::SeekFrom::Start(seen));
-                let mut new = Vec::new();
-                let _ = f.read_to_end(&mut new);
-                let new: Vec<String> = String::from_utf8_lossy(&new)
-                    .lines()
-                    .map(str::to_string)
-                    .collect();
-                for l in gwlog::shown(&new, device.as_deref(), since, &names) {
-                    println!("{}", crate::render::safe(&l));
-                }
-            }
-            seen = len;
+        let new = follow.poll(&path);
+        for l in gwlog::shown(&new, device.as_deref(), since, &names) {
+            println!("{}", crate::render::safe(&l));
         }
     }
 }
 
-/// Every device `remote.db` knows, revoked ones too, without creating it
-/// when there is none.
-fn known_devices() -> Result<Vec<store::Device>> {
-    let p = remote::db_path();
-    if !p.exists() {
-        return Ok(vec![]);
+/// Every device `remote.db` knows (id and name), revoked ones too, read
+/// without changing it; with a notice instead when it can't be read, so
+/// the log still prints, without names.
+fn log_devices(db: &std::path::Path) -> (Vec<(String, String)>, Option<String>) {
+    if !db.exists() {
+        return (vec![], None);
     }
-    store::Store::open(&p)?.devices(true)
+    match store::Store::read_names(db) {
+        Ok(v) => (v, None),
+        Err(e) => (
+            vec![],
+            Some(format!(
+                "Device names aren't shown: {} couldn't be read ({e:#}).",
+                db.display()
+            )),
+        ),
+    }
 }
 
 /// Each device's name by its short id, as the log shows it.
-fn names_of(devices: &[store::Device]) -> std::collections::HashMap<String, String> {
+fn names_of(devices: &[(String, String)]) -> std::collections::HashMap<String, String> {
     devices
         .iter()
-        .map(|d| (telchar_core::remote::gwlog::short(&d.id), d.name.clone()))
+        .map(|(id, name)| (telchar_core::remote::gwlog::short(id), name.clone()))
         .collect()
 }
 
 /// The short id (or its start) `--device` names: a known device's name,
 /// or a hex id of 4 characters or more.
-fn device_prefix(query: &str, devices: &[store::Device]) -> Result<String> {
+fn device_prefix(query: &str, devices: &[(String, String)]) -> Result<String> {
     let q = query.trim();
-    let by_name: Vec<&store::Device> = devices.iter().filter(|d| d.name == q).collect();
+    let by_name: Vec<&(String, String)> = devices.iter().filter(|d| d.1 == q).collect();
     match by_name.as_slice() {
-        [d] => return Ok(telchar_core::remote::gwlog::short(&d.id)),
+        [(id, _)] => return Ok(telchar_core::remote::gwlog::short(id)),
         [] => {}
         _ => anyhow::bail!("{q:?} names more than one device; give its short id"),
     }
@@ -641,7 +638,7 @@ async fn mobile(session: String, title: Option<String>, pair: bool) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{device_prefix, last_lines, names, names_of, since_time, title_in};
+    use super::{device_prefix, last_lines, log_devices, names, names_of, since_time, title_in};
     use chrono::TimeZone;
     use telchar_core::remote::{gwlog, store::Device};
 
@@ -723,8 +720,8 @@ mod tests {
     #[test]
     fn devices_are_named_and_found_by_name_or_id() {
         let devices = [
-            device(PHONE, "phone-a", false),
-            device(PAD, "old pad", true),
+            (PHONE.to_string(), "phone-a".to_string()),
+            (PAD.to_string(), "old pad".to_string()),
         ];
         let n = names_of(&devices);
         assert_eq!(n.get("1a2b3c4d5e").map(String::as_str), Some("phone-a"));
@@ -735,8 +732,76 @@ mod tests {
         assert_eq!(device_prefix(PHONE, &devices).unwrap(), "1a2b3c4d5e");
         assert!(device_prefix("nobody", &devices).is_err());
         assert!(device_prefix("abc", &devices).is_err(), "too short");
-        let twins = [device(PHONE, "same", false), device(PAD, "same", false)];
+        let twins = [
+            (PHONE.to_string(), "same".to_string()),
+            (PAD.to_string(), "same".to_string()),
+        ];
         assert!(device_prefix("same", &twins).is_err());
+    }
+
+    /// Review of #315: a `remote.db` that can't be read doesn't stop the
+    /// log; it prints without names, says so once, and the file is never
+    /// written (nor one made where there was none).
+    #[test]
+    fn the_log_prints_without_names_when_the_database_cant_be_read() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("remote.db");
+        let junk = b"this is not a database, just bytes".repeat(200);
+        std::fs::write(&db, &junk).unwrap();
+        let (names, notice) = log_devices(&db);
+        assert!(names.is_empty());
+        let n = notice.expect("a notice");
+        assert!(n.starts_with("Device names aren't shown: "), "{n}");
+        assert_eq!(std::fs::read(&db).unwrap(), junk, "never written");
+        let left: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["remote.db"], "no journal or WAL files made");
+        // A hex id still filters; a name that can't be looked up fails.
+        assert_eq!(device_prefix("1a2b3c", &names).unwrap(), "1a2b3c");
+        assert!(device_prefix("phone-a", &names).is_err());
+        // None at all: no notice, nothing made.
+        let none = d.path().join("none.db");
+        assert_eq!(log_devices(&none), (vec![], None));
+        assert!(!none.exists());
+    }
+
+    /// The names are read without migrating: an older database (no
+    /// `user_version`, no other tables) is left as it was.
+    #[test]
+    fn the_names_are_read_without_changing_the_database() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("remote.db");
+        {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, paired INTEGER NOT NULL, revoked INTEGER);
+                 INSERT INTO devices VALUES ('1a2b3c4d5e6f', 'phone-a', 'ios', 1, NULL);
+                 INSERT INTO devices VALUES ('9f8e7d6c5b4a', 'old pad', 'ios', 1, 2);",
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(&db).unwrap();
+        let (names, notice) = log_devices(&db);
+        assert_eq!(notice, None);
+        assert_eq!(
+            names,
+            [
+                ("1a2b3c4d5e6f".to_string(), "phone-a".to_string()),
+                ("9f8e7d6c5b4a".to_string(), "old pad".to_string())
+            ]
+        );
+        assert_eq!(std::fs::read(&db).unwrap(), before, "not migrated");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let tables: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 1);
     }
 
     #[test]

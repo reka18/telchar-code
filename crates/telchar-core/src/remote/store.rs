@@ -143,6 +143,23 @@ impl Store {
         Ok(store)
     }
 
+    /// Every device's id and name, revoked ones too, from the database at
+    /// `path`, opened read-only: nothing is created, migrated or written
+    /// (`telchar remote log`, D121).
+    pub fn read_names(path: &Path) -> Result<Vec<(String, String)>> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let mut st = conn.prepare("SELECT id, name FROM devices ORDER BY id")?;
+        let rows = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        Ok(rows)
+    }
+
     /// An in-memory store, for tests.
     pub fn memory() -> Result<Store> {
         Store::init(Connection::open_in_memory()?)

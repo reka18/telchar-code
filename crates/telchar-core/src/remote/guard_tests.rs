@@ -220,6 +220,7 @@ fn every_refusal_kind_has_its_own_counter() {
         Refusal::TlsFailed,
         Refusal::ProtocolMismatch,
         Refusal::HandshakeTimeout,
+        Refusal::PairingsUnreadable,
     ];
     for (n, k) in kinds.iter().enumerate() {
         for _ in 0..=n {
@@ -247,6 +248,7 @@ fn every_refusal_kind_has_its_own_counter() {
             "tls_failed",
             "protocol_mismatch",
             "handshake_timeout",
+            "pairings_unreadable",
             "limited",
             "ignored"
         ]
@@ -259,8 +261,12 @@ fn too_many_never_backs_an_address_off_and_uncounted_ones_still_do() {
     let now = Instant::now();
     for _ in 0..10 {
         g.failed(&ip(1), Refusal::TooMany, true, now);
+        g.failed(&ip(1), Refusal::PairingsUnreadable, true, now);
     }
-    assert!(!g.banned(ip(1).unwrap(), now), "the gateway was full");
+    assert!(
+        !g.banned(ip(1).unwrap(), now),
+        "the gateway was full, or couldn't read its pairings"
+    );
     // A refusal with a line of its own isn't summed, but still backs off.
     for _ in 0..3 {
         g.failed(&ip(2), Refusal::RevokedKey, false, now);
@@ -269,6 +275,7 @@ fn too_many_never_backs_an_address_off_and_uncounted_ones_still_do() {
     let s = g.summaries();
     assert_eq!(s.len(), 1, "{s:?}");
     assert_eq!(s[0].1.too_many, 10);
+    assert_eq!(s[0].1.pairings_unreadable, 10);
 }
 
 #[test]

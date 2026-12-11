@@ -108,13 +108,16 @@ pub enum Refusal {
     ProtocolMismatch,
     /// The handshake didn't finish in time.
     HandshakeTimeout,
+    /// The pairings couldn't be read, so whether the key is paired can't
+    /// be told (the ones past their own `refused` line's limits).
+    PairingsUnreadable,
 }
 
 impl Refusal {
     /// Whether it counts towards backing the address off: not when it was
-    /// the gateway that was full.
+    /// the gateway that was full, or couldn't read its pairings.
     fn backs_off(self) -> bool {
-        self != Refusal::TooMany
+        !matches!(self, Refusal::TooMany | Refusal::PairingsUnreadable)
     }
 }
 
@@ -128,6 +131,7 @@ pub struct Counts {
     pub tls_failed: u32,
     pub protocol_mismatch: u32,
     pub handshake_timeout: u32,
+    pub pairings_unreadable: u32,
     /// Over the rate limit or the handshake cap.
     pub limited: u32,
     /// Dropped while backed off.
@@ -140,7 +144,7 @@ impl Counts {
     }
 
     /// The counters as the log's `refusals` line names them, in its order.
-    pub fn fields(&self) -> [(&'static str, u32); 9] {
+    pub fn fields(&self) -> [(&'static str, u32); 10] {
         [
             ("unknown_key", self.unknown_key),
             ("revoked_key", self.revoked_key),
@@ -149,6 +153,7 @@ impl Counts {
             ("tls_failed", self.tls_failed),
             ("protocol_mismatch", self.protocol_mismatch),
             ("handshake_timeout", self.handshake_timeout),
+            ("pairings_unreadable", self.pairings_unreadable),
             ("limited", self.limited),
             ("ignored", self.ignored),
         ]
@@ -163,6 +168,7 @@ impl Counts {
             Refusal::TlsFailed => &mut self.tls_failed,
             Refusal::ProtocolMismatch => &mut self.protocol_mismatch,
             Refusal::HandshakeTimeout => &mut self.handshake_timeout,
+            Refusal::PairingsUnreadable => &mut self.pairings_unreadable,
         };
         *c = c.saturating_add(1);
     }

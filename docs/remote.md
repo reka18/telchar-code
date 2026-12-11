@@ -223,16 +223,19 @@ fields (a value with spaces is quoted):
 | `relay` | `home`: its home relay, or `none`. |
 | `connect` | `id` (the device's short id), `alpn` (`remote` or `pair`), `path`: `direct:<address>` or `relay:<url>`. For paired devices, and pairings while a code is live. |
 | `path` | `id`, `from`, `to`: the path carrying the connection's data changed (from the relay to a direct address, say). `lagged=N` with `to` the path now, when changes were missed. At most 10 a minute per connection; past that, one `changes=N window=60s` line for the rest. |
-| `disconnect` | `id`, `alpn`, `end` (below), `code` (the device's close code, when it closed it), `after` (how long it lasted: `5m12s`), `path` (the one it ended on). |
+| `disconnect` | `id`, `alpn`, `end` (below), `code` (a number, never text: the device's own close code with `closed_by_device`, or the QUIC transport error code with `error: transport` and `error: transport_closed`, such as 376, TLS's `no_application_protocol`), `after` (how long it lasted: `5m12s`), `path` (the one it ended on). |
 | `refused` | `id`, `why` (`revoked`, `too_many`, or `pairings_unreadable`), `path`: a device this machine knows was turned away. At most one a minute per device; the rest go in the summary. |
-| `refusals` | `from` (an address, or `relay:<url>` for ones through a relay), then counts: `unknown_key`, `revoked_key`, `no_code` (a pairing with no code live), `too_many` (too many connections open), `tls_failed`, `protocol_mismatch` (an app speaking a protocol this gateway doesn't serve), `handshake_timeout` (30 seconds), `limited` (over a limit), `ignored` (while backed off), and `window=60s`. Once a minute per address, so a flood writes a line a minute, not one per attempt. |
+| `refusals` | `from` (an address, or `relay:<url>` for ones through a relay), then counts: `unknown_key`, `revoked_key`, `no_code` (a pairing with no code live), `too_many` (too many connections open), `tls_failed`, `protocol_mismatch` (an app speaking a protocol this gateway doesn't serve), `handshake_timeout` (30 seconds), `pairings_unreadable` (any key while this machine couldn't read its pairings, past that key's own `refused` line), `limited` (over a limit), `ignored` (while backed off), and `window=60s`. Once a minute per address, so a flood writes a line a minute, not one per attempt. |
 | `refusals_more` | `addresses=N`: past 50 `refusals` lines in a minute, how many more addresses there were. |
 | `stopped` | `why`. |
 
 How a connection ended (`end=`): `closed_by_device` (with its `code`),
 `idle_timeout` (the phone went quiet, or the path died), `reset`, `error:
-<kind>`, or, when the gateway closed it, why: `stopping` (it's stopping,
-or a newer Telchar is taking over), `pairing_done`, `revoked` (revoked
+<kind>` (`version_mismatch`, `transport`, `transport_closed` or
+`cids_exhausted`), or, when the gateway closed it, why: `stopping` (it's
+stopping, or a newer Telchar is taking over), `pairing_done` (a pairing
+was made), `pairing_timeout` (none made in the time a pairing connection
+has), `pairing_failed` (none made: a wrong code, say), `revoked` (revoked
 while connected), `no_code` (the pairing code went before the pairing
 began), `pairings_unreadable`, or `closed_by_gateway`.
 
@@ -247,7 +250,11 @@ file names. The file is `remote/gateway.log` in the state folder
 (`~/.local/state/telchar`), only readable by you, kept under 1 MiB (the
 older part moves to `gateway.log.1`, so at most 2 MiB). Lines older than
 30 days are deleted from both parts on each rotation, when the gateway
-starts, and once a day while it runs.
+starts, and once a day while it runs. Writes and deletions take a lock
+(`gateway.log.lock`), so a gateway taking over from another never loses a
+line. `telchar remote log` only reads: it opens your devices read-only for
+their names, and when they can't be read it prints the log without names
+and says so.
 
 ## Settings
 
