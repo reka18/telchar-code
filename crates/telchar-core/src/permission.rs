@@ -1225,6 +1225,20 @@ impl Gate {
     /// Allow, ask, or refuse. Configured denies are checked before saved
     /// approvals, so "always allow" can never override an explicit deny.
     pub fn assert(&self, req: &Request) -> Result<(), Denied> {
+        self.assert_as(req, true)
+    }
+
+    /// Whether to take in a request from another session (`bus_receive`,
+    /// `tailbus_receive`): the same order as [`Gate::assert`], judged as
+    /// in Build mode, since it is no model's call and happens before any
+    /// turn (D113). Only the intake sites call this; a tool call with the
+    /// same action name (an MCP tool `bus_receive`, say) goes through
+    /// [`Gate::assert`], auto mode's classifier included.
+    pub fn assert_receive(&self, req: &Request) -> Result<(), Denied> {
+        self.assert_as(req, false)
+    }
+
+    fn assert_as(&self, req: &Request, judged: bool) -> Result<(), Denied> {
         if let Some(d) = self.protected_refusal(&req.action, &req.resources, req.access) {
             return Err(d);
         }
@@ -1260,10 +1274,8 @@ impl Gate {
         }
         // Auto mode (D113): the rules without the broad allows, the fast
         // path, then the classifier. Everything above refused first.
-        if let Some(judge) = self.auto() {
-            if !crate::auto_mode::NOT_TOOL_CALLS.contains(&req.action.as_str()) {
-                return self.assert_auto(req, &judge);
-            }
+        if let Some(judge) = self.auto().filter(|_| judged) {
+            return self.assert_auto(req, &judge);
         }
         let durable = self.durable_rules();
         // Granted rules are judged here, after the configured denies above:

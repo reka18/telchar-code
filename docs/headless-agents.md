@@ -143,8 +143,11 @@ agent, each screen shows its answers; its name can't change.
    off ([D97](../DECISIONLOG.md#d97)); for `claude-agent`, Claude Code's
    own tools or Telchar's ([D96](../DECISIONLOG.md#d96)).
 6. **What it may do without asking:**
-   - asks: "ask the session that sent the request" (the default), or
-     "approve what no rule denies" (`--auto`), shown with a warning;
+   - asks: "ask the session that sent the request" (the default),
+     "approve everything no rule denies (no checks, --auto)", shown with
+     a warning, or "auto mode: a model decides (--permission-mode auto)"
+     ([below](#its-asks)), which says when the agent's provider can't
+     classify;
    - deny rules: `git push --force*`, `git push -f*`, `rm -rf *` and
      `sudo *` are offered (on for a new agent), and you can add your own
      as `ACTION PATTERN`, such as `shell git reset --hard*`;
@@ -256,7 +259,8 @@ default.
   "agent": "build",
   "read_only": false,                  // --read-only (D97)
   "claude_tools": "claude",            // on claude-agent: "claude" or "telchar" (D96)
-  "asks": "sender",                    // or "auto": approve what no rule denies
+  "asks": "sender",                    // or "auto": approve everything no rule denies (no checks),
+                                       // or "auto-mode": auto mode's classifier decides (D113)
   "deny": [{"action": "shell", "resource": "git push --force*"}],
   "steps": 400,
   "websearch": "off",                  // a web search mode, or "off"
@@ -587,8 +591,27 @@ the request**, over the local bus, and its user answers it:
   answer refuses, and the agent's model is told why. A prompt still open
   then closes, saying the agent stopped waiting.
 - With `"asks": "auto"` (or `telchar --headless --auto`), a permission no
-  rule denies is approved without asking; questions still go to the
-  sender.
+  rule denies is approved without asking, with no checks; questions still
+  go to the sender.
+- With `"asks": "auto-mode"` (or `telchar --headless --permission-mode
+  auto`), [auto mode](permissions.md#auto-mode) decides, as Claude Code's
+  `-p` runs it ([D113](decisions/d113.md)): what the agent's rules would
+  ask goes to the classifier model. A blocked call isn't run, the model is
+  told why and the turn carries on; the agent's log says `shell blocked
+  by auto mode · <rule>`. After 3 blocks in a row or 20 in the session,
+  auto mode pauses and what would go to the classifier asks the sender, as
+  any ask does (after 3 in a row, unanswered for two minutes, it is
+  blocked); the sender's approval resumes auto mode. Ask rules, secret
+  files and `telchar headless sign` still ask the sender, and what the
+  agent's rules deny is never asked. The classifier is the agent's own
+  model when its provider is Anthropic, Claude Code (`claude-agent`) or
+  Fireworks: the agent's config is written by `telchar headless` and has
+  no `autoMode`, so your own `autoMode` block isn't used. On any other
+  provider auto mode isn't available: the agent runs as with `"sender"`,
+  and its log says why when it starts (`not in auto mode, so what would
+  ask goes to the sender: …`). On Claude Code's own tools it is Claude
+  Code's own auto mode. `telchar --headless --permission-mode auto` run by
+  hand reads your global `telchar.json`, `autoMode` included.
 - In a turn no request started (a response to something the agent sent,
   say), what would ask is refused, as in any
   [headless run](headless.md#what-changes-without-a-person).

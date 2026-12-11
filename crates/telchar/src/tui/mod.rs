@@ -802,6 +802,9 @@ impl Runner {
         if let Err(e) = self.reload() {
             self.app.error(format!("{e:#}"));
         }
+        // A mode chosen meanwhile (Shift+Tab into or out of Plan, a
+        // phone's, D113) applies now, as at a turn's end.
+        self.mode_after_turn();
         self.apply_remote_pending();
         self.tap_slot.get().idle();
         // The user stopped the turn: commands that already finished wait

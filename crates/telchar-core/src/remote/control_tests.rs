@@ -72,6 +72,9 @@ pub(super) struct Owner {
     pub(super) refuse: Mutex<Option<Refusal>>,
     /// The undos (true) and redos asked, in order.
     pub(super) undos: Mutex<Vec<bool>>,
+    /// Answer config changes as an older owner does: knowing nothing of
+    /// the permission mode.
+    pub(super) older: std::sync::atomic::AtomicBool,
 }
 
 impl Owner {
@@ -177,7 +180,18 @@ impl Controller for Owner {
                 if let Some(a) = c.agent {
                     cfg["agent"] = json!(a);
                 }
-                Ok(cfg.clone())
+                if self.older.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mut old = cfg.clone();
+                    if let Some(o) = old.as_object_mut() {
+                        o.remove("permission_mode");
+                    }
+                    Ok(old)
+                } else {
+                    if let Some(m) = c.permission_mode {
+                        cfg["permission_mode"] = json!(m);
+                    }
+                    Ok(cfg.clone())
+                }
             }
             (Command::Commands, Some(_)) => Ok(json!([{"name": "review", "description": "r"}])),
             (Command::Undo(undo), Some(tap)) => {
@@ -489,6 +503,23 @@ async fn bad_bodies_are_refused() {
     assert_eq!(code(&r), (400, Some("bad_request")));
     let r = send(&c, "PUT", "/v1/sessions/ses_a/config", &json!({"model": 4})).await;
     assert_eq!(code(&r), (400, Some("bad_request")));
+    // D113: a mode Telchar never sets, or none, never reaches the owner.
+    for m in [
+        json!("bypassPermissions"),
+        json!("dontAsk"),
+        json!("yolo"),
+        json!(4),
+        json!(""),
+    ] {
+        let r = send(
+            &c,
+            "PUT",
+            "/v1/sessions/ses_a/config",
+            &json!({"permission_mode": m}),
+        )
+        .await;
+        assert_eq!(code(&r), (400, Some("bad_request")), "{m}");
+    }
     let r = post(&c, m, json!({"text": "x".repeat(70 * 1024)})).await;
     assert_eq!(code(&r), (413, Some("too_large")));
     // A body that isn't JSON at all.
@@ -1708,4 +1739,100 @@ async fn a_signing_request_carries_its_plan_to_the_phone() {
     assert_eq!(p["action"], "shell");
     shown.send(Reply::Reject(None)).unwrap();
     running.await.unwrap();
+}
+
+/// D113: a phone's change of permission mode goes to the owner with the
+/// selection change, on its own or with the agent, and comes back as the
+/// owner answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_mode_change_reaches_the_owner() {
+    let w = W::start(instant()).await;
+    w.stored("ses_a");
+    let tap = w.tap("ses_a").await;
+    let (owner, _turns) = Owner::new(&[&tap]);
+    w.hub.set_controller(owner.clone());
+    let (_p, c) = w.phone(&["ses_a"]).await;
+    let r = send(
+        &c,
+        "PUT",
+        "/v1/sessions/ses_a/config",
+        &json!({"permission_mode": "auto"}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    assert_eq!(r.body["permission_mode"], "auto");
+    let r = send(
+        &c,
+        "PUT",
+        "/v1/sessions/ses_a/config",
+        &json!({"agent": "plan", "permission_mode": "plan"}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    assert_eq!(
+        (&r.body["agent"], &r.body["permission_mode"]),
+        (&json!("plan"), &json!("plan"))
+    );
+    w.stop().await;
+}
+
+/// D113: an older owner ignores `permission_mode`; its answer says nothing
+/// of the mode, so the phone is told the mode didn't change instead of a
+/// 200 that reads as done. A change without a mode is answered as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_owner_ignoring_the_mode_is_unsupported() {
+    let w = W::start(instant()).await;
+    w.stored("ses_a");
+    let tap = w.tap("ses_a").await;
+    let (owner, _turns) = Owner::new(&[&tap]);
+    owner.older.store(true, std::sync::atomic::Ordering::SeqCst);
+    w.hub.set_controller(owner.clone());
+    let (_p, c) = w.phone(&["ses_a"]).await;
+    let r = send(
+        &c,
+        "PUT",
+        "/v1/sessions/ses_a/config",
+        &json!({"permission_mode": "auto"}),
+    )
+    .await;
+    assert_eq!(code(&r), (409, Some("unsupported")), "{:?}", r.body);
+    assert!(
+        r.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("doesn't know permission_mode"),
+        "{:?}",
+        r.body
+    );
+    let r = send(
+        &c,
+        "PUT",
+        "/v1/sessions/ses_a/config",
+        &json!({"agent": "plan"}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    w.stop().await;
+}
+
+/// D113: the owner line carries the mode, and an owner reads it back.
+#[test]
+fn a_config_commands_mode_survives_the_owner_line() {
+    let c = Command::Config(crate::selection::Change {
+        permission_mode: Some("acceptEdits".into()),
+        ..Default::default()
+    });
+    let v = c.json();
+    assert_eq!(v["permission_mode"], "acceptEdits");
+    let Some(Command::Config(back)) = Command::from_json(&v) else {
+        panic!("{v}")
+    };
+    assert_eq!(back.permission_mode.as_deref(), Some("acceptEdits"));
+    // Without one the line is as before.
+    let plain = Command::Config(crate::selection::Change {
+        agent: Some("plan".into()),
+        ..Default::default()
+    })
+    .json();
+    assert!(plain.get("permission_mode").is_none());
 }

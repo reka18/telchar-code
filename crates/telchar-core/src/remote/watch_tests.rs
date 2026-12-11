@@ -298,7 +298,9 @@ async fn the_machine_and_the_granted_sessions() {
             "claude_always",
             "agents",
             "ask_comment",
-            "permission_mode"
+            "permission_mode",
+            "permission_mode_change",
+            "auto_blocked"
         ])
     );
     let l = get(&c, "/v1/sessions").await;

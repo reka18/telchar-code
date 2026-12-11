@@ -352,7 +352,7 @@ a grant on the session may use all of them: every grant is control.
  "features": ["watch", "control", "session_reply", "attachments", "undo", "diff", "jobs", "read_state",
               "media_meta", "detail_low", "tool_output", "snapshot_limit", "compression",
               "session_files", "share_upload", "artifacts", "claude_always", "agents",
-              "ask_comment", "permission_mode"],
+              "ask_comment", "permission_mode", "permission_mode_change", "auto_blocked"],
  "relay": "https://relay.example.com/",
  "addrs": ["192.168.1.20:61823", "100.64.0.7:61823"]}
 ```
@@ -397,7 +397,9 @@ listed:
 | `claude_always` | Answering `always` to a prompt Claude Code asks, one whose `permission` event has `"always": true` ([Answering prompts](#answering-prompts), [D108](decisions/d108.md)). |
 | `ask_comment` | A `permission` event's `options`, and a `comment` with any answer to it ([Answering prompts](#answering-prompts), [D112](decisions/d112.md)). |
 | `agents` | Claude Code's background agents ([D109](decisions/d109.md)): `agents` on each session, the [agents routes](#background-agents), the `agent_started`, `agent_progress` and `agent_ended` events, and `report` on a recorded report's `notice`. |
-| `permission_mode` | The session's permission mode ([D113](decisions/d113.md)): `permission_mode` on `session_status`, on each session in the list and in the snapshot. Changing it from a phone comes later. |
+| `permission_mode` | The session's permission mode ([D113](decisions/d113.md)): `permission_mode` on `session_status`, on each session in the list and in the snapshot. |
+| `permission_mode_change` | Changing the permission mode with `permission_mode` on `PUT /v1/sessions/{id}/config`, and `permission_mode`, `permission_modes` and `pending.permission_mode` on its answer ([Changing the agent, model and effort](#changing-the-agent-model-and-effort), [D113](decisions/d113.md)). |
+| `auto_blocked` | Auto mode's blocks as `notice` events with `kind` `auto_blocked`, and their `tool`, `rule` and `reason` ([D113](decisions/d113.md)). |
 | `sessions_host` | Starting, reopening and stopping background sessions ([Background sessions](#background-sessions)). Listed only while the host can start them. |
 
 With `sessions_host`, the machine also says what a phone may start
@@ -623,7 +625,7 @@ Every event has an envelope:
 | `permission` | `id`, `action`, `resources`, `title`, `save`, `origin` (who started the turn asking, as `turn_start` has it), `always: true` when a phone may answer `always` (a prompt Claude Code asks, [D108](decisions/d108.md)), and for an edit, write or patch `diff`. See [Answering prompts](#answering-prompts). |
 | `question` | `id`, `prompts`, `origin`. |
 | `prompt_resolved` | `id` (the permission's or question's), `kind`, `reply`, `by: {kind, name}`: `terminal`, `device` (with its name), `timeout` or `withdrawn` (whoever asked took it back, named: `Claude Code`, or a headless agent; see [Answering prompts](#answering-prompts)). |
-| `notice` | `message`. A background agent's report Telchar recorded ([D109](decisions/d109.md)) also has `report`, the report as the model reads it, with its heading (`background agent "…" finished`) in `message` (cut in a [low detail](#low-detail) stream, with `report_truncated` and `report_bytes`). |
+| `notice` | `message`. A background agent's report Telchar recorded ([D109](decisions/d109.md)) also has `report`, the report as the model reads it, with its heading (`background agent "…" finished`) in `message` (cut in a [low detail](#low-detail) stream, with `report_truncated` and `report_bytes`). With `auto_blocked` in `features`, a call auto mode blocked ([D113](decisions/d113.md)) has `kind: "auto_blocked"`, `tool` (the tool whose call it was), `rule` (the classifier's rule, `null` when its check had no usable answer or a paused ask's countdown ran out) and `reason`, with the transcript's text in `message` (`shell blocked by auto mode · Destructive git`). Each field is one line, without control, format or direction characters, and capped (`tool` 120, `rule` 80, `reason` 300 bytes). Auto mode's other notices (it paused, a subagent's report flagged or not checked) are plain notices. Claude Code's own auto mode's blocks come as its tool errors, not as this. A paused auto mode's asks are ordinary `permission` events. |
 | `agent_started` | `id`, `description`, `agent_type`, `started` (milliseconds since the Unix epoch): one of Claude Code's [background agents](#background-agents) started. Like the two below, it can come between turns, with `turn: null`. |
 | `agent_progress` | `id`, `tokens`, `tool_uses`, `last_tool`, `summary`: at most one every 10 seconds per agent. Not in a [low detail](#low-detail) stream. |
 | `agent_ended` | `id`, `status` (`completed`, `failed`, `killed` or `stopped`), `summary`: Claude Code's, or why Telchar stopped it (`Stopped: Telchar closed the session`, `Stopped: stopped from a paired device`, `Stopped: you stopped it in the terminal`, `Stopped: Claude Code restarted for a change`). |
@@ -1377,11 +1379,45 @@ Give any of the three. `model` is a `provider/model` from the list (a
 the model chosen. 400 `bad_request` names an agent, model or effort that
 isn't there. The answer is the same as the GET's.
 
+With `permission_mode_change` in `features` ([D113](decisions/d113.md)),
+the GET's answer also has `permission_mode` (the session's [permission
+mode](#permission-modes), as `session_status` names it) and
+`permission_modes`, the modes a phone may choose now: `build`, `plan`
+while the plan agent is there, `auto` where auto mode is available, and
+`acceptEdits`. The PUT may carry `permission_mode` (alone, or with the
+others): `build`, `plan`, `auto` or `acceptEdits`. Entering auto mode
+from a phone is allowed ([D62](../DECISIONLOG.md#d62)). It changes as
+Shift+Tab changes it: a change among `build`, `auto` and `acceptEdits`
+applies at once, mid-turn too (so a phone can always leave auto mode at
+once); `plan` switches the session to the plan agent, and leaving it goes
+back to the agent the Build slot had, so a change into or out of Plan
+waits for a running turn to end. An `agent` given with it must agree:
+`plan` with `plan`, another agent with another mode (400 otherwise).
+
+| Status | |
+|---|---|
+| 400 `bad_request` | A mode that isn't one, or `bypassPermissions` or `dontAsk`, which only Claude Code's own settings start in: Telchar never sets them. |
+| 409 `mode_unavailable` | `auto` where auto mode isn't available (no classifier model for the session's provider, or for the `model` given with it, a read-only run, or `autoMode.disable`), or `plan` with the plan agent turned off. The `message` says why, as the terminal does; nothing changes. |
+| 409 `unsupported` | The session is held by `telchar serve` or an editor (ACP): only the terminal app's sessions have permission modes. Also when the session's owner is an older Telchar that ignores `permission_mode` (its answer says nothing of the mode): the mode didn't change, though an `agent`, `model` or `effort` given with it may have, so GET the config. |
+| 409 `busy` | A change into auto mode is waiting for Claude Code's answer. |
+
+Everything a PUT asks for is checked before anything changes, and the
+mode changes before the agent, model and effort. Read the answer's
+`permission_mode` and `pending.permission_mode`: they say what the mode
+is now and what waits. On Claude
+Code's own tools Claude Code may still refuse auto mode after the 200
+(its account, model or settings don't allow it): the mode then stays,
+the terminal says why, and `session_status` keeps the mode it has.
+
 A change made while the session is idle takes effect at once. One made
 while a turn runs is pending until that turn ends: the GET's `pending`
 has it meanwhile, and the running turn keeps the selection it started
 with. When the turn ends, the change takes effect, a `config` event
-comes, and `pending` is null again. (Messages sent while the turn runs
+comes, and `pending` is null again. A change into or out of Plan is the
+same: while a turn runs it waits in `pending.permission_mode` (`pending`
+holds only that when nothing else waits), and when the turn ends (an
+abort included) the mode changes and `session_status` says so. Other
+mode changes apply at once, with a `session_status` saying `busy: true`. (Messages sent while the turn runs
 are 409 `busy`, so the next message to run, after `session_status
 {busy: false}`, runs with the new selection.) A second change while one
 is pending replaces it, applied on top of the pending values.

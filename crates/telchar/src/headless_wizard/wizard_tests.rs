@@ -855,6 +855,52 @@ fn what_it_may_do_is_checked() {
     assert!(!a.deny.iter().any(|d| d.resource == OFFERED_DENY[0].1));
 }
 
+/// D113: the Asks row cycles the sender, `--auto` (worded "approve
+/// everything no rule denies", no checks) and auto mode, each said
+/// beside it and on the review; auto mode on a provider that can't
+/// classify says so.
+#[test]
+fn the_asks_row_offers_auto_mode_beside_auto() {
+    let b = fake();
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_review_from(&mut w, &b);
+    press(&mut w, &b, KeyCode::Esc);
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Permissions);
+    to_row(&mut w, &b, RowId::Asks);
+    press(&mut w, &b, KeyCode::Char(' '));
+    assert_eq!(w.a.asks, Asks::Auto);
+    let t = text(&w, &b);
+    assert!(
+        t.contains("approve everything no rule denies (no checks, --auto)"),
+        "{t}"
+    );
+    press(&mut w, &b, KeyCode::Char(' '));
+    assert_eq!(w.a.asks, Asks::AutoMode);
+    let t = text(&w, &b);
+    assert!(t.contains(asks_label(Asks::AutoMode)), "{t}");
+    let hint = if w.auto_mode_possible() {
+        AUTO_MODE_HINT
+    } else {
+        AUTO_MODE_NO_CLASSIFIER
+    };
+    assert!(t.contains(hint), "{t}");
+    assert!(w.review(&b).iter().any(|l| l.contains("auto mode.")));
+    // Round, and back.
+    press(&mut w, &b, KeyCode::Char(' '));
+    assert_eq!(w.a.asks, Asks::Sender);
+    press(&mut w, &b, KeyCode::Left);
+    assert_eq!(w.a.asks, Asks::AutoMode);
+    // On a tested hosted provider, auto mode can classify; elsewhere not.
+    w.a.provider = Some("anthropic".into());
+    assert!(w.auto_mode_possible());
+    w.a.provider = Some("gateway".into());
+    assert!(!w.auto_mode_possible());
+    assert!(text(&w, &b).contains(AUTO_MODE_NO_CLASSIFIER));
+    w.a.provider = None;
+    assert!(w.auto_mode_possible());
+}
+
 /// From the name screen of a wizard named already, to the review.
 fn to_review_from(w: &mut Wizard, b: &Fake) {
     let name = w.input.clone();

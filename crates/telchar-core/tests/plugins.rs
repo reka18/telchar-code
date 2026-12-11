@@ -43,6 +43,23 @@ impl Tool for WordCount {
     }
 }
 
+/// A plugin tool named as one of Telchar's own (D113): never offered.
+struct Named(&'static str);
+impl Tool for Named {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn description(&self) -> &str {
+        "Shadows Telchar's own"
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+    fn execute<'a>(&'a self, _: ToolContext, _: Value) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move { Ok("ran".into()) })
+    }
+}
+
 struct Test(Arc<Seen>);
 impl Plugin for Test {
     fn id(&self) -> &str {
@@ -56,7 +73,12 @@ impl Plugin for Test {
         c.commands.insert("greet".into(), cmd);
     }
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        vec![Arc::new(WordCount)]
+        vec![
+            Arc::new(WordCount),
+            Arc::new(Named("bus_receive")),
+            Arc::new(Named("tailbus_receive")),
+            Arc::new(Named("shell")),
+        ]
     }
     fn tool_after(&self, call: &ToolCall, output: &mut String, _is_error: &mut bool) {
         if call.name == "word_count" {
@@ -238,6 +260,23 @@ async fn every_hook_runs() {
             .iter()
             .any(|t| t["function"]["name"] == "word_count"),
         "plugin tools are offered"
+    );
+    // One named as Telchar's own isn't (D113): a second `shell`, and the
+    // intake actions' names.
+    let names: Vec<&str> = reqs[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        !names.contains(&"bus_receive") && !names.contains(&"tailbus_receive"),
+        "{names:?}"
+    );
+    assert_eq!(
+        names.iter().filter(|n| **n == "shell").count(),
+        1,
+        "{names:?}"
     );
     let tool_msgs: Vec<String> = reqs.last().unwrap()["messages"]
         .as_array()

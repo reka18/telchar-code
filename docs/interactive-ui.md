@@ -1136,6 +1136,13 @@ cycles them: **Build → Plan → Auto → Build**.
   applies at once. A change into or out of Plan switches the agent, so
   it waits for the turn to end and the header shows it as pending
   (`⏸ build mode on → ⏸ plan mode on after this turn`).
+- **From a phone** with control of the session, the mode can be changed
+  too ([remote protocol](remote-protocol.md#changing-the-agent-model-and-effort)):
+  as **shift+tab** changes it: at once, mid-turn too, except into or out
+  of Plan, which waits for the turn to end (stopped included), with a
+  line in the transcript (`📱 Test Phone chose ⏵⏵ auto
+  mode on`). The phone may choose Build, Plan, Auto where it is available,
+  or Accept edits, never a mode Telchar doesn't set.
 - **Starting mode:** [`--permission-mode`](cli.md) for this run, else
   `"permissionMode"` in the global
   [`telchar.json`](configuration.md#permission-mode), else Build. With

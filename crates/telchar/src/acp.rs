@@ -1585,6 +1585,10 @@ impl Agent {
             }
             Command::GetConfig => Ok(self.device_config(&slot)),
             Command::Config(_) if late() => Err(Refusal::late()),
+            // Permission modes (D113) are the terminal app's.
+            Command::Config(change) if change.permission_mode.is_some() => {
+                Err(Refusal::unsupported(telchar_core::selection::NO_MODES))
+            }
             Command::Config(change) => {
                 let (model, mode) = slot.shown.lock().unwrap().clone();
                 let model = slot.model.lock().unwrap().clone().unwrap_or(model);

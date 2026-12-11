@@ -916,7 +916,11 @@ impl Command {
             Command::Abort => json!({"kind": "abort"}),
             Command::GetConfig => json!({"kind": "get_config"}),
             Command::Config(c) => {
-                json!({"kind": "config", "agent": c.agent, "model": c.model, "effort": c.effort})
+                let mut v = json!({"kind": "config", "agent": c.agent, "model": c.model, "effort": c.effort});
+                if let Some(m) = &c.permission_mode {
+                    v["permission_mode"] = json!(m);
+                }
+                v
             }
             Command::Commands => json!({"kind": "commands"}),
             Command::Undo(undo) => json!({"kind": if *undo { "undo" } else { "redo" }}),
@@ -963,6 +967,7 @@ impl Command {
                 agent: s("agent"),
                 model: s("model"),
                 effort: s("effort"),
+                permission_mode: s("permission_mode"),
             }),
             "commands" => Command::Commands,
             "undo" => Command::Undo(true),

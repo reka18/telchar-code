@@ -37,8 +37,11 @@ use tokio::sync::mpsc;
 /// low data mode's parts (`?detail=low`, a tool's output on demand, and
 /// `?limit=` on the snapshot, D63), compression (framed event streams
 /// and coded output pages, D64), and Claude Code's background agents
-/// (`agents`, D109), and the permission mode on `session_status`
-/// (`permission_mode`, D113); no `terminal` or `push` yet.
+/// (`agents`, D109), the permission mode on `session_status`
+/// (`permission_mode`, D113), changing it with the selection
+/// (`permission_mode_change`, D113) and auto mode's blocks as
+/// `auto_blocked` notices (`auto_blocked`, D113); no `terminal` or `push`
+/// yet.
 pub const FEATURES: &[&str] = &[
     "watch",
     "control",
@@ -60,6 +63,8 @@ pub const FEATURES: &[&str] = &[
     "agents",
     "ask_comment",
     "permission_mode",
+    "permission_mode_change",
+    "auto_blocked",
 ];
 
 /// The most photos one message may carry.
@@ -533,14 +538,21 @@ fn control_request(method: &str, rest: &[&str], body: &[u8]) -> Result<Option<Dr
                 agent: field("agent")?,
                 model: field("model")?,
                 effort: field("effort")?,
+                permission_mode: field("permission_mode")?,
             };
             if change.is_empty() {
-                return Err(bad("give agent, model or effort"));
+                return Err(bad("give agent, model, effort or permission_mode"));
+            }
+            // A mode Telchar never sets, or none at all, is refused here
+            // (D113); whether it is available is the owner's to say.
+            if let Some(m) = &change.permission_mode {
+                crate::selection::permission_mode(m).map_err(|e| bad(&e))?;
             }
             let detail = [
                 ("agent", &change.agent),
                 ("model", &change.model),
                 ("effort", &change.effort),
+                ("permission_mode", &change.permission_mode),
             ]
             .iter()
             .filter(|(_, v)| v.is_some())
@@ -685,6 +697,10 @@ async fn drive(ctx: Arc<Ctx>, id: &str, d: Drive) -> Reply {
         }
     };
     use super::owners::Controlled;
+    // A permission mode only an owner that knows the field answers about
+    // (D113): an older one ignores it.
+    let wants_mode =
+        body["command"]["kind"] == "config" && body["command"]["permission_mode"].is_string();
     let outcome = ctx.owners.control(id, body, ctx.deadline, ctx.grace).await;
     if !claimed.is_empty() {
         // Used when its turn started (202), and when nobody can tell
@@ -723,6 +739,9 @@ async fn drive(ctx: Arc<Ctx>, id: &str, d: Drive) -> Reply {
                     e["code"].as_str().unwrap_or("internal"),
                     e["message"].as_str().unwrap_or(""),
                 ),
+                None if wants_mode && (200..300).contains(&status) && !knows_mode(&line["body"]) => {
+                    Response::error(409, "unsupported", OLDER_OWNER)
+                }
                 None => super::http::Response {
                     status,
                     body: line["body"].clone(),
@@ -730,6 +749,16 @@ async fn drive(ctx: Arc<Ctx>, id: &str, d: Drive) -> Reply {
             })
         }
     }
+}
+
+/// Why a permission mode change is refused when the owner's answer says
+/// nothing of the mode: an older Telchar, which ignores the field.
+pub const OLDER_OWNER: &str = "the session's owner doesn't know permission_mode (an older Telchar): the mode didn't change, though an agent, model or effort given with it may have; GET the config to see";
+
+/// Whether an owner's answer to a config change speaks of the permission
+/// mode: the mode now, or one waiting for the turn.
+fn knows_mode(body: &Value) -> bool {
+    body["permission_mode"].is_string() || body["pending"]["permission_mode"].is_string()
 }
 
 /// `PUT /v1/sessions/{id}/read {"seq"}`: the device has read up to that

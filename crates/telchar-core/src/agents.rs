@@ -186,8 +186,13 @@ pub enum Asks {
     /// asked).
     #[default]
     Sender,
-    /// Approve what no rule denies (`--auto`).
+    /// Approve everything no rule denies, with no checks (`--auto`).
     Auto,
+    /// Auto mode (D113, `--permission-mode auto`): a classifier model
+    /// decides what the rules would ask; a block isn't run and the turn
+    /// carries on; after too many blocks, the sender is asked.
+    #[serde(rename = "auto-mode")]
+    AutoMode,
 }
 
 /// Whose tools Claude Code runs on the `claude-agent` provider (D96).
@@ -1881,8 +1886,10 @@ pub struct Launch {
     /// `--agent`.
     pub agent: Option<String>,
     pub read_only: bool,
-    /// `--auto`: approve what no rule denies.
+    /// `--auto`: approve everything no rule denies, with no checks.
     pub auto: bool,
+    /// `--permission-mode auto`: auto mode's classifier decides (D113).
+    pub auto_mode: bool,
     /// On the local bus whatever config or `TELCHAR_BUS` say (this process
     /// only: the variable is left for its commands). Always.
     pub bus_forced: bool,
@@ -1910,6 +1917,9 @@ impl Launch {
         }
         if self.auto {
             out.push("--auto".into());
+        }
+        if self.auto_mode {
+            out.extend(["--permission-mode".into(), "auto".into()]);
         }
         out
     }
@@ -1945,6 +1955,7 @@ pub fn launch(a: &Answers, layout: &Layout, user: &UserDirs) -> Launch {
         agent: a.agent.clone(),
         read_only: a.read_only,
         auto: a.asks == Asks::Auto,
+        auto_mode: a.asks == Asks::AutoMode,
         bus_forced: true,
     }
 }

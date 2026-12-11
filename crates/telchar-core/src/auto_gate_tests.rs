@@ -233,12 +233,32 @@ fn leaving_the_project_goes_to_the_classifier() {
     assert!(person.asked.lock().unwrap().is_empty());
 }
 
+/// Taking in a request (`tailbus_receive`, `bus_receive`) is no model's
+/// call: the intake sites check it with `assert_receive`, judged as in
+/// Build, and the classifier isn't asked.
 #[test]
-fn taking_in_a_tailbus_request_is_judged_as_in_build() {
+fn taking_in_a_request_is_judged_as_in_build() {
     let c = Answer::new(BLOCK);
     let (g, _) = gate_with(base_rules(), c.clone(), Arc::default());
-    assert!(g.assert(&request("tailbus_receive", "agent@host")).is_ok());
+    assert!(g
+        .assert_receive(&request("tailbus_receive", "agent@host"))
+        .is_ok());
+    assert!(g.assert_receive(&request("bus_receive", "ses-ui")).is_ok());
     assert_eq!(c.checks(), 0);
+}
+
+/// PR review fix: a tool call whose action is an intake action's name (an
+/// MCP server `bus` with a tool `receive`, a plugin tool `bus_receive`)
+/// goes through `assert`, so auto mode's classifier decides it: the
+/// built-in `* *` allow never runs it unchecked.
+#[test]
+fn a_tool_named_as_an_intake_action_goes_to_the_classifier() {
+    for action in ["bus_receive", "tailbus_receive"] {
+        let c = Answer::new(BLOCK);
+        let (g, _) = gate_with(base_rules(), c.clone(), Arc::default());
+        assert!(g.assert(&request(action, "*")).is_err(), "{action}");
+        assert_eq!(c.checks(), 1, "{action}");
+    }
 }
 
 // --- Floors: a classifier that allows everything lifts none ---

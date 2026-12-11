@@ -39,8 +39,11 @@
 //!   cancels or leaves the bus, the agent stops, or `remote.prompt_timeout`
 //!   passes, refusing on anything but an answer. With `auto` (a `telchar
 //!   headless` agent's asks setting) a permission no rule denies is
-//!   approved instead; questions still go to the sender. In a turn no
-//!   request started, what would ask is refused.
+//!   approved instead, with no checks; questions still go to the sender.
+//!   With `auto-mode` (`--permission-mode auto`, D113) auto mode's
+//!   classifier decides instead: a block isn't run and the turn carries
+//!   on, and once auto mode pauses after too many blocks the sender is
+//!   asked. In a turn no request started, what would ask is refused.
 //! - A request its sender calls off (`cancel`) is dropped if it's still
 //!   waiting, or its turn stops where it is (nothing it did is undone, and
 //!   nothing is answered), withdrawing an open ask. Other requests go on.
@@ -79,8 +82,13 @@ pub(crate) struct Opts {
     pub agent: Option<String>,
     pub any_folder: bool,
     /// Approve every permission request no rule denies, instead of asking
-    /// (a `telchar headless` agent whose asks are `auto`).
+    /// (a `telchar headless` agent whose asks are `auto`): no checks.
     pub auto: bool,
+    /// Auto mode (D113, `--permission-mode auto`, an agent whose asks are
+    /// `auto-mode`): a classifier model decides what the rules would ask;
+    /// a block isn't run and the turn carries on; once auto mode pauses
+    /// after too many blocks, the sender is asked, as any ask is.
+    pub auto_mode: bool,
     /// `XDG_STATE_HOME` for a broker it starts: a `telchar headless`
     /// agent's `HOME` is its own, and the mailbox stays the user's.
     pub state_home: Option<PathBuf>,
@@ -157,11 +165,20 @@ fn headless_args(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
     args.take_while(|a| a != "--").any(|a| a == "--headless")
 }
 
-/// A turn's output: nothing is shown.
+/// What the log says when auto mode was asked for and isn't available.
+pub(crate) fn auto_mode_refused(why: &str) -> String {
+    format!("not in auto mode, so what would ask goes to the sender: {why}")
+}
+
+/// A turn's output: nothing is shown, but auto mode's blocks and pauses
+/// go to the log (D113).
 struct Quiet;
 
 impl Sink for Quiet {
     fn text(&mut self, _delta: &str) {}
+    fn auto_notice(&mut self, n: &telchar_core::auto_mode::Notice) {
+        log(&n.text);
+    }
 }
 
 fn log(line: impl AsRef<str>) {
@@ -175,6 +192,7 @@ struct Opener {
     agent: Option<String>,
     model: Option<String>,
     auto: bool,
+    auto_mode: bool,
     asks: Arc<bus::ask::Asks>,
     mcp: Arc<telchar_core::mcp::Mcp>,
 }
@@ -212,6 +230,14 @@ impl Opener {
             },
             Some(crate::cli::open_store()?),
         )?;
+        // Auto mode (D113): without a classifier model it stays in Build,
+        // asking the sender, and the log says why.
+        if self.auto_mode {
+            if let Err(why) = s.set_permission_mode(Some(telchar_core::permission_mode::Mode::Auto))
+            {
+                log(auto_mode_refused(&why));
+            }
+        }
         // Never on tailbus, whatever `TAILBUS_AGENT` says (D101).
         s.set_tailbus_server(None);
         // Nobody attends it: a missing Claude Code says where to set it up.
@@ -259,6 +285,7 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
         agent: opts.agent.clone(),
         model: opts.model.clone(),
         auto: opts.auto,
+        auto_mode: opts.auto_mode,
         asks: asks.clone(),
         mcp: mcp.clone(),
     };
@@ -1014,7 +1041,7 @@ fn screen(
         access: None,
     };
     gate.set_origin(Some(m.from_name.clone()));
-    let allowed = tokio::task::block_in_place(|| gate.assert(&req));
+    let allowed = tokio::task::block_in_place(|| gate.assert_receive(&req));
     gate.set_origin(None);
     if let Err(e) = allowed {
         log(format!("refused a local request from {}: {e}", m.from_name));

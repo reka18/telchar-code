@@ -420,14 +420,19 @@ async fn the_ui_shows_an_agents_ask_as_its_permission_prompt() {
 }
 
 /// `--headless --auto` runs, and approves what no rule denies instead of
-/// asking the sender, as `__agent` does with asks `auto`.
+/// asking the sender, as `__agent` does with asks `auto`: no checks, even
+/// with a classifier model set for auto mode (D113).
 #[tokio::test(flavor = "multi_thread")]
 async fn headless_auto_approves_without_asking() {
     let e = Env::new();
     let a = outside(&e, "a.txt", "alpha-secret");
-    let script = reads(Script::new().titled("Headless"), "r", "Read it", &a, 1);
+    let script = reads(Script::new().titled("Headless"), "r", "Read it", &a, 1).always(
+        "classifier",
+        M::system(CLASSIFIER),
+        Reply::text(BLOCK),
+    );
     let m = Model::start(script).await;
-    e.config(&m.url, json!({}));
+    e.config(&m.url, json!({"autoMode": {"model": "fake/m"}}));
     let agent = crate::headless::start_with(&e, "api", &["--auto"], &[]);
     agent.wait_for("started as api").await;
     let ui = member(&e, "ses_ui", Some(SessionKind::Interactive)).await;
@@ -438,8 +443,164 @@ async fn headless_auto_approves_without_asking() {
     while let Ok(x) = rx.try_recv() {
         assert!(x.kind != Kind::Ask, "asked: {x:?}");
     }
+    assert!(m.by("classifier").is_empty(), "--auto never classifies");
     let (out, said) = agent.stop().await;
     assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+}
+
+/// How auto mode's classifier's requests start (D113).
+const CLASSIFIER: &str = "permission check of Telchar's auto mode";
+const BLOCK: &str =
+    r#"{"decision":"block","rule":"Destructive git","reason":"it rewrites shared history"}"#;
+
+/// Script lines: given `prompt`, the agent runs `touch` on each of
+/// `files` in turn (a call auto mode's classifier judges), then says
+/// "Done.".
+fn touches(script: Script, label: &str, prompt: &str, files: &[&str]) -> Script {
+    let mut s = script;
+    for (i, f) in files.iter().enumerate() {
+        s = s.always(
+            &format!("{label}-{i}"),
+            M::tools().and(M::prompt(prompt)).and(M::step(i)),
+            Reply::call(
+                "shell",
+                json!({"command": format!("touch {f}"), "description": "Touch"}),
+            ),
+        );
+    }
+    s.always(
+        label,
+        M::tools().and(M::prompt(prompt)).and(M::step(files.len())),
+        Reply::text("Done."),
+    )
+}
+
+/// D113: `--headless --permission-mode auto` (an agent whose asks are
+/// `auto-mode`): the classifier blocks, the blocked call isn't run and
+/// the turn carries on, the log says so; after three blocks in a row
+/// auto mode pauses and the next call asks the sender, whose approval
+/// runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_auto_mode_blocks_carries_on_and_then_asks_the_sender() {
+    let e = Env::new();
+    let script = touches(
+        Script::new().titled("Headless"),
+        "t",
+        "Touch them",
+        &["f0", "f1", "f2", "f3"],
+    )
+    .always("classifier", M::system(CLASSIFIER), Reply::text(BLOCK));
+    let m = Model::start(script).await;
+    e.config(&m.url, json!({"autoMode": {"model": "fake/m"}}));
+    let agent = crate::headless::start_with(&e, "api", &["--permission-mode", "auto"], &[]);
+    agent.wait_for("started as api").await;
+    assert!(
+        !agent.said().contains("not in auto mode"),
+        "{}",
+        agent.said()
+    );
+    let ui = member(&e, "ses_ui", Some(SessionKind::Interactive)).await;
+    let mut rx = ui.incoming().unwrap();
+    let id = send(&ui, "api", "Touch them").await;
+    // Three blocks, each not run, then auto mode pauses: the fourth call
+    // asks the sender.
+    let ask = next(&mut rx, Kind::Ask).await;
+    assert_eq!(ask.reply_to.as_deref(), Some(id.as_str()));
+    let body: AskBody = serde_json::from_str(&ask.body).unwrap();
+    let AskBody::Permission { resources, .. } = &body else {
+        panic!("{body:?}")
+    };
+    assert!(resources.iter().any(|r| r.contains("touch f3")), "{body:?}");
+    reply(&ui, &ask, &AnswerBody::of_reply(&Answer::Once(None))).await;
+    assert_eq!(response(&ui, &id).await, "Done.");
+    for f in ["f0", "f1", "f2"] {
+        assert!(!e.project.join(f).exists(), "{f} was blocked");
+    }
+    assert!(e.project.join("f3").exists(), "the sender approved it");
+    assert_eq!(m.by("classifier").len(), 3);
+    let r = results(&m, "t");
+    assert_eq!(
+        r.matches("Permission denied by auto mode (Destructive git)")
+            .count(),
+        3,
+        "{r}"
+    );
+    let said = agent.said();
+    assert!(
+        said.contains("shell blocked by auto mode · Destructive git"),
+        "{said}"
+    );
+    assert!(
+        said.contains("Auto mode paused after 3 blocks in a row"),
+        "{said}"
+    );
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+}
+
+/// D113: auto mode needs a classifier model; without one an agent asked
+/// for it stays in Build, asks the sender as before, and the log says
+/// why. `--auto` and `--permission-mode` don't go together, nor does a
+/// mode an unattended run can't take.
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_auto_mode_without_a_classifier_asks_the_sender() {
+    let e = Env::new();
+    let script = touches(Script::new().titled("Headless"), "t", "Touch it", &["g0"]).always(
+        "classifier",
+        M::system(CLASSIFIER),
+        Reply::text(BLOCK),
+    );
+    let m = Model::start(script).await;
+    e.config(
+        &m.url,
+        json!({"permissions": [{"action": "shell", "resource": "*", "effect": "ask"}]}),
+    );
+    let agent = crate::headless::start_with(&e, "api", &["--permission-mode", "auto"], &[]);
+    agent.wait_for("started as api").await;
+    agent.wait_for("not in auto mode").await;
+    assert!(agent.said().contains("auto mode needs a classifier model"));
+    let ui = member(&e, "ses_ui", Some(SessionKind::Interactive)).await;
+    let mut rx = ui.incoming().unwrap();
+    let id = send(&ui, "api", "Touch it").await;
+    let ask = next(&mut rx, Kind::Ask).await;
+    reply(&ui, &ask, &AnswerBody::of_reply(&Answer::Once(None))).await;
+    assert_eq!(response(&ui, &id).await, "Done.");
+    assert!(e.project.join("g0").exists());
+    assert!(m.by("classifier").is_empty());
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+    let conflict = "the argument '--auto' cannot be used with '--permission-mode <MODE>'";
+    let unattended =
+        "telchar run and --headless take --permission-mode build or auto (plan is --agent plan)";
+    for (args, says) in [
+        (
+            &[
+                "--headless",
+                "--name",
+                "api",
+                "--auto",
+                "--permission-mode",
+                "auto",
+            ][..],
+            conflict,
+        ),
+        (
+            &["--headless", "--name", "api", "--permission-mode", "plan"][..],
+            unattended,
+        ),
+        (
+            &["run", "--permission-mode", "acceptEdits", "hi"][..],
+            unattended,
+        ),
+        (
+            &["run", "--auto", "--permission-mode", "auto", "hi"][..],
+            conflict,
+        ),
+    ] {
+        let out = e.run(args).await;
+        assert_ne!(out.code, Some(0), "{args:?}: {}", out.both());
+        assert!(out.both().contains(says), "{args:?}: {}", out.both());
+    }
 }
 
 /// A grant "for this session" is the sender's: its later request isn't

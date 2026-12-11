@@ -150,6 +150,19 @@ impl<F: FnMut(Value) + Send> Sink for JsonEvents<F> {
     fn notice(&mut self, message: &str) {
         self.send(json!({"type": "notice", "message": message}));
     }
+    /// Auto mode's notice (D113): a block is `kind` `auto_blocked`, with
+    /// the tool, the rule (`null` when the check had no verdict) and the
+    /// reason, the same text in `message`.
+    fn auto_notice(&mut self, n: &crate::auto_mode::Notice) {
+        let mut ev = json!({"type": "notice", "message": n.text});
+        if let Some(b) = &n.blocked {
+            ev["kind"] = json!("auto_blocked");
+            ev["tool"] = json!(b.tool);
+            ev["rule"] = json!(b.rule);
+            ev["reason"] = json!(b.reason);
+        }
+        self.send(ev);
+    }
     /// A recorded report (D109): its heading as a notice, with the text the
     /// history keeps under it in `report`, so a rebuilt turn has it.
     fn report(&mut self, heading: &str, text: &str) {
@@ -263,6 +276,10 @@ impl<A: Sink, B: Sink> Sink for Tee<A, B> {
         self.first.notice(m);
         self.second.notice(m);
     }
+    fn auto_notice(&mut self, n: &crate::auto_mode::Notice) {
+        self.first.auto_notice(n);
+        self.second.auto_notice(n);
+    }
     fn report(&mut self, heading: &str, text: &str) {
         self.first.report(heading, text);
         self.second.report(heading, text);
@@ -356,6 +373,9 @@ impl Sink for Borrowed<'_> {
     fn notice(&mut self, m: &str) {
         self.0.notice(m);
     }
+    fn auto_notice(&mut self, n: &crate::auto_mode::Notice) {
+        self.0.auto_notice(n);
+    }
     fn report(&mut self, heading: &str, text: &str) {
         self.0.report(heading, text);
     }
@@ -403,6 +423,67 @@ mod tests {
         assert_eq!(v[2]["session"], "ses_child");
         assert!(v[4].get("session").is_none());
         assert_eq!(v[4]["error"], json!(false), "a JSON boolean");
+    }
+
+    /// D113: auto mode's block is a `notice` with `kind` `auto_blocked`,
+    /// its tool, rule (null with no verdict) and reason beside the same
+    /// text, through a tee and a borrowed sink alike; its other notices
+    /// are plain, and a sink that doesn't tell blocks apart gets the text.
+    #[test]
+    fn auto_modes_blocks_are_auto_blocked_notices() {
+        use crate::auto_mode::{Blocked, Notice};
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let o = out.clone();
+        let json = JsonEvents::new(SharedChildren::default(), move |v| {
+            o.lock().unwrap().push(v)
+        });
+        struct Plain(Arc<Mutex<Vec<String>>>);
+        impl Sink for Plain {
+            fn text(&mut self, _: &str) {}
+            fn notice(&mut self, m: &str) {
+                self.0.lock().unwrap().push(m.into());
+            }
+        }
+        let plain = Arc::new(Mutex::new(Vec::new()));
+        let mut tee = Tee {
+            first: json,
+            second: Plain(plain.clone()),
+        };
+        let mut s = Borrowed(&mut tee);
+        s.auto_notice(&Notice {
+            text: "shell blocked by auto mode · Destructive git".into(),
+            blocked: Some(Blocked {
+                tool: "shell".into(),
+                rule: Some("Destructive git".into()),
+                reason: "force push".into(),
+            }),
+        });
+        s.auto_notice(&Notice {
+            text: "Not run · auto mode's check had no usable answer".into(),
+            blocked: Some(Blocked {
+                tool: "webfetch".into(),
+                rule: None,
+                reason: "auto mode's check had no usable answer".into(),
+            }),
+        });
+        s.auto_notice(&Notice {
+            text: "Auto mode paused".into(),
+            blocked: None,
+        });
+        let v = out.lock().unwrap();
+        assert_eq!(
+            v[0],
+            json!({"type": "notice", "message": "shell blocked by auto mode · Destructive git",
+                   "kind": "auto_blocked", "tool": "shell", "rule": "Destructive git",
+                   "reason": "force push"})
+        );
+        assert_eq!(v[1]["rule"], Value::Null);
+        assert_eq!(v[1]["kind"], "auto_blocked");
+        assert_eq!(
+            v[2],
+            json!({"type": "notice", "message": "Auto mode paused"})
+        );
+        assert_eq!(plain.lock().unwrap().len(), 3);
     }
 
     /// The bucket's events (D106): `{"type": "artifact", "action",

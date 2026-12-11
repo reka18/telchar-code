@@ -291,6 +291,31 @@ pub const ALL: [Tool; 19] = [
     Tool::BusCancel,
 ];
 
+/// The actions the gate checks when a session takes in another session's
+/// request, before any turn: never a model's tool call
+/// ([`crate::permission::Gate::assert_receive`]).
+pub const INTAKE_ACTIONS: &[&str] = &["bus_receive", "tailbus_receive"];
+
+/// Whether `name` is Telchar's own: a built-in tool, a tool the session
+/// adds itself, or an intake action. An MCP or plugin tool whose final
+/// name is one isn't offered, so no rule, fast path or dispatch meant for
+/// Telchar's own applies to another's tool (D113).
+pub fn reserved(name: &str) -> bool {
+    Tool::from_name(name).is_some()
+        || INTAKE_ACTIONS.contains(&name)
+        || [
+            crate::artifact::TOOL,
+            crate::automation::TOOL,
+            crate::codemode::TOOL,
+            image_generate::NAME,
+            video_generate::NAME,
+            crate::mcp::LIST_RESOURCES,
+            crate::mcp::READ_RESOURCE,
+            crate::mcp::LIST_EVENTS,
+        ]
+        .contains(&name)
+}
+
 impl Tool {
     pub fn name(self) -> &'static str {
         match self {
@@ -1296,6 +1321,26 @@ mod nested_worktree_tests;
 mod hosting_protected_tests;
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn telchars_own_names_are_reserved() {
+        for n in [
+            "shell",
+            "subagent",
+            "bus_send",
+            "bus_receive",
+            "tailbus_receive",
+            "artifact",
+            "execute",
+            "list_mcp_resources",
+        ] {
+            assert!(reserved(n), "{n}");
+        }
+        for n in ["bus_fail_now", "web_fetch_page", "receive", "word_count"] {
+            assert!(!reserved(n), "{n}");
+        }
+    }
+
     use super::testing::Env;
     use super::*;
     use serde_json::json;

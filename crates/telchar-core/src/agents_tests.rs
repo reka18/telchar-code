@@ -1984,3 +1984,73 @@ fn a_copy_reads_a_relative_file_from_the_projects_folder_and_drops_worktree() {
     );
     assert_eq!(c.rewritten.len(), 1, "{:?}", c.rewritten);
 }
+
+/// D113: an agent's asks may be `auto-mode` (Claude Code's auto mode, a
+/// classifier deciding), written and read under that name; `auto` stays
+/// what it was. Its launch passes `--permission-mode auto`, never
+/// `--auto`.
+#[test]
+fn auto_mode_asks_launch_with_the_permission_mode() {
+    let a: Answers = serde_json::from_str(r#"{"name": "n", "asks": "auto-mode"}"#).unwrap();
+    assert_eq!(a.asks, Asks::AutoMode);
+    assert_eq!(serde_json::to_value(&a).unwrap()["asks"], "auto-mode");
+    let old: Answers = serde_json::from_str(r#"{"name": "n", "asks": "auto"}"#).unwrap();
+    assert_eq!(old.asks, Asks::Auto);
+    assert!(serde_json::from_str::<Answers>(r#"{"name": "n", "asks": "auto_mode"}"#).is_err());
+    let w = world();
+    let mut a = Answers::new("checked");
+    a.model = Some("m".into());
+    a.asks = Asks::AutoMode;
+    let l = Layout::new(&w.root, "checked").unwrap();
+    let r = launch(&a, &l, &user_dirs());
+    assert!(r.auto_mode && !r.auto);
+    assert_eq!(
+        r.args(),
+        [
+            "--headless",
+            "--name",
+            "checked",
+            "-m",
+            "m",
+            "--permission-mode",
+            "auto"
+        ]
+    );
+    a.asks = Asks::Auto;
+    let r = launch(&a, &l, &user_dirs());
+    assert!(r.auto && !r.auto_mode);
+    assert!(!r.args().contains(&"--permission-mode".to_string()));
+}
+
+/// D113: an agent's own config (the wizard writes it, and it is the
+/// agent's global file) has no `autoMode`, so its classifier is its own
+/// model, which needs a tested hosted provider: an agent on Anthropic has
+/// one, an agent on another provider has none.
+#[test]
+fn an_agents_classifier_is_its_own_model_on_a_tested_provider() {
+    let w = world();
+    let mut u = user(&w);
+    u.providers.insert(
+        "anthropic".into(),
+        json!({"settings": {"apiKey": "{env:ANTHROPIC_KEY}"}}),
+    );
+    for (provider, available) in [("anthropic", true), ("gateway", false)] {
+        let mut a = Answers::new("checked");
+        a.provider = Some(provider.into());
+        a.model = Some("model-a".into());
+        a.asks = Asks::AutoMode;
+        let l = Layout::new(&w.root, "checked").unwrap();
+        let c = config_json(&a, &l, &u);
+        assert!(c.get("autoMode").is_none(), "{c}");
+        let text = serde_json::to_string(&c).unwrap();
+        let cfg: crate::config::Config =
+            serde_json::from_value(crate::config::parse(&text, &w.root).unwrap()).unwrap();
+        let spec = format!("{provider}/model-a");
+        let m = cfg.resolve_model(&spec).unwrap();
+        assert_eq!(
+            crate::auto_mode::classifier_spec(&cfg, &spec, &m).is_ok(),
+            available,
+            "{provider}"
+        );
+    }
+}

@@ -158,17 +158,44 @@ pub fn effort(config: &Config, value: &str, current: &str) -> Result<String, Ref
     }
 }
 
-/// A requested change of agent, model and effort, as a phone sends it.
+/// A requested change of agent, model and effort, and (D113) of the
+/// permission mode, as a phone sends it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Change {
     pub agent: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The permission mode as `session_status` names it (`build`, `plan`,
+    /// `auto`, `acceptEdits`): see [`permission_mode`].
+    pub permission_mode: Option<String>,
 }
 
 impl Change {
     pub fn is_empty(&self) -> bool {
-        self.agent.is_none() && self.model.is_none() && self.effort.is_none()
+        self.agent.is_none()
+            && self.model.is_none()
+            && self.effort.is_none()
+            && self.permission_mode.is_none()
+    }
+}
+
+/// Why an owner without permission modes (`telchar serve`, an editor over
+/// ACP) refuses a change of mode.
+pub const NO_MODES: &str =
+    "this session's owner has no permission modes: only the terminal app's sessions do";
+
+/// The permission mode a phone's change asks for (D113): one Telchar sets,
+/// `build` (or Claude Code's `default`, `manual`), `plan`, `auto` or
+/// `acceptEdits`. Claude Code's `bypassPermissions` and `dontAsk` are
+/// refused: Telchar never sets them.
+pub fn permission_mode(value: &str) -> Result<crate::permission_mode::Mode, String> {
+    match value.trim() {
+        v @ ("bypassPermissions" | "dontAsk") => Err(format!(
+            "permission_mode {v} is one only Claude Code's own settings start in: Telchar never sets it; use build, plan, auto or acceptEdits"
+        )),
+        v => crate::permission_mode::Mode::parse(v).ok_or_else(|| {
+            format!("unknown permission_mode {v:?}: use build, plan, auto or acceptEdits")
+        }),
     }
 }
 

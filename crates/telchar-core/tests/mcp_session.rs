@@ -267,6 +267,83 @@ async fn a_deny_on_a_shared_name_still_denies_the_renamed_tools() {
     );
 }
 
+/// D113 review fix: an MCP tool whose final name is one of Telchar's own
+/// (`bus_receive`, `tailbus_receive`, a built-in tool) isn't offered or
+/// run, so nothing meant for Telchar's own (an intake check, a rule, the
+/// fast path) applies to a server's tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_tool_named_as_telchars_own_isnt_offered() {
+    let Some(py) = python() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let base = model(log.clone()).await;
+    let fixture = std::fs::read_to_string(format!(
+        "{}/tests/fixtures/mcp_stdio.py",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+    .replace("\"name\": \"echo\"", "\"name\": \"receive\"")
+    .replace("name == \"echo\"", "name == \"receive\"");
+    let script = dir.path().join("server.py");
+    std::fs::write(&script, fixture).unwrap();
+    let script = script.display().to_string();
+    let config: Config = serde_json::from_value(json!({
+        "model": "fake/m", "snapshots": false, "codemode": false,
+        "providers": {"fake": {"protocol": "openai-chat", "settings": {"baseURL": base, "apiKey": "x"}}},
+        "mcp": {"servers": {
+            "bus": {"type": "local", "command": [py, &script]},
+            "tailbus": {"type": "local", "command": [py, &script]}
+        }}
+    }))
+    .unwrap();
+    let loaded = Loaded {
+        config,
+        files: vec![],
+        root: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let mcp: Arc<Mcp> = Mcp::connect(&loaded.config.mcp, &loaded.root).await;
+    let names: Vec<String> = mcp.tools().into_iter().map(|t| t.name).collect();
+    assert!(names.contains(&"bus_receive".to_string()), "{names:?}");
+    assert!(names.contains(&"tailbus_receive".to_string()), "{names:?}");
+    let mut s = Session::new(
+        &loaded,
+        dir.path().to_path_buf(),
+        Options {
+            agent: None,
+            model: None,
+            resume: None,
+            title: Some("t".into()),
+            parent: None,
+            id: None,
+            questioner: None,
+            mcp: Some(mcp.clone()),
+        },
+        Arc::new(Fixed(Reply::Once(None))),
+        None,
+    )
+    .unwrap();
+    for name in ["bus_receive", "tailbus_receive"] {
+        let mut out = Collect(String::new());
+        s.prompt(&format!("call {name} {{\"text\": \"hi\"}}"), &mut out)
+            .await
+            .unwrap();
+        assert!(!out.0.contains("echo: hi"), "{name} ran: {}", out.0);
+    }
+    let req = log.lock().unwrap()[0].clone();
+    let offered: Vec<&str> = req["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        !offered.contains(&"bus_receive") && !offered.contains(&"tailbus_receive"),
+        "{offered:?}"
+    );
+    assert!(offered.contains(&"bus_fail_now"), "{offered:?}");
+}
+
 /// A local MCP server's environment is Telchar's without the local
 /// server's token (OpenCode's `cli/test/env`, "session environment omits
 /// server credentials", for MCP servers). Every test in this file spawns

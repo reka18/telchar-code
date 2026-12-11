@@ -236,7 +236,7 @@ impl Runner {
                 access: None,
             };
             gate.set_origin(Some(m.from_name.clone()));
-            let allowed = tokio::task::block_in_place(|| gate.assert(&req));
+            let allowed = tokio::task::block_in_place(|| gate.assert_receive(&req));
             gate.set_origin(None);
             if let Err(e) = allowed {
                 self.session = Some(s);
