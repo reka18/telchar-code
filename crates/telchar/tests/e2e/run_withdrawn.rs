@@ -586,10 +586,16 @@ async fn a_comment_on_yes_reaches_claude_code_after_the_approval() {
 
 // #238 in the interactive UI: a prompt Claude Code withdraws closes with
 // the notice and is never answered; Enter afterwards answers nothing.
+// The reply streams only once the notice shows: the asker says the prompt
+// was withdrawn from its own thread, so a reply streamed at once could
+// have the notice land between its deltas, splitting it on screen.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_withdrawn_inline_ask_closes_unanswered() {
     let e = Env::new();
-    let Some(fake) = Fake::new(&e, json!([{"ask": "w1"}, {"wait": "go"}, {"cancel": "w1"}])) else {
+    let Some(fake) = Fake::new(
+        &e,
+        json!([{"ask": "w1"}, {"wait": "go"}, {"cancel": "w1"}, {"wait": "shown"}]),
+    ) else {
         return;
     };
     let Some(mut ui) = start_ui(&e, &fake) else {
@@ -599,6 +605,7 @@ async fn a_withdrawn_inline_ask_closes_unanswered() {
     fake.go("go");
     ui.wait_for("withdrew the prompt").await;
     ui.wait_gone("Do you want to proceed?").await;
+    fake.go("shown");
     ui.wait_for(REPLY).await;
     assert!(fake.answers_to("w1").is_empty());
     ui.quit().await;
