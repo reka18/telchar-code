@@ -850,6 +850,12 @@ impl Fake {
                     if run.exited.load(Ordering::SeqCst) {
                         return;
                     }
+                    // An attachment is kept in the transcript only, never
+                    // written on stdout, as Claude Code keeps them.
+                    if reply["type"] == "attachment" {
+                        me.remember(&run, &reply);
+                        continue;
+                    }
                     if reply["type"] == "control_response" {
                         if step.kind == Kind::Exchange {
                             let recorded = reply["response"]["request_id"]
@@ -878,11 +884,18 @@ impl Fake {
     }
 
     /// Keep a user or assistant message in the run's transcript, as
-    /// Claude Code does.
+    /// Claude Code does, and the entries it keeps on the same chain: an
+    /// attachment, and a compaction's boundary, which starts the chain
+    /// again (its parent is null) and names the messages the compaction
+    /// kept (#177).
     fn remember(&self, run: &Run, message: &Value) {
+        let boundary = message["type"] == "system" && message["subtype"] == "compact_boundary";
         if run.args.iter().any(|a| a == "--no-session-persistence")
             || !message["uuid"].is_string()
-            || !(message["type"] == "user" || message["type"] == "assistant")
+            || !(message["type"] == "user"
+                || message["type"] == "assistant"
+                || message["type"] == "attachment"
+                || boundary)
         {
             return;
         }
@@ -920,6 +933,27 @@ impl Fake {
             if let Some(v) = message.get(k) {
                 entry[k] = v.clone();
             }
+        }
+        if message["type"] == "attachment" {
+            entry["attachment"] = message["attachment"].clone();
+            entry.as_object_mut().unwrap().remove("message");
+        }
+        if boundary {
+            let uuids = run.uuids.lock().unwrap();
+            let id = |k: &str| {
+                let v = &message["compact_metadata"]["preserved_segment"][k];
+                v.as_str()
+                    .and_then(|s| uuids.get(s))
+                    .map_or(v.clone(), |a| json!(a))
+            };
+            entry["subtype"] = json!("compact_boundary");
+            entry["logicalParentUuid"] = entry["parentUuid"].take();
+            entry["compactMetadata"] = json!({"preservedSegment": {
+                "headUuid": id("head_uuid"),
+                "anchorUuid": id("anchor_uuid"),
+                "tailUuid": id("tail_uuid"),
+            }});
+            entry.as_object_mut().unwrap().remove("message");
         }
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut text = text;

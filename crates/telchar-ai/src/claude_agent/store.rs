@@ -319,36 +319,86 @@ impl Transcripts {
     }
 }
 
-/// The user and assistant entries on the chain that ends at the latest
-/// one, oldest first.
-fn chain(entries: &[Value]) -> Vec<Value> {
-    let conversational = |e: &&Value| {
-        matches!(e["type"].as_str(), Some("user" | "assistant")) && e["uuid"].is_string()
-    };
-    let by_id: HashMap<&str, &Value> = entries
-        .iter()
-        .filter(conversational)
-        .filter_map(|e| Some((e["uuid"].as_str()?, e)))
-        .collect();
-    let Some(mut at) = entries.iter().rev().find(conversational) else {
-        return Vec::new();
-    };
-    let mut out = vec![at.clone()];
-    let mut seen = std::collections::HashSet::new();
-    while let Some(parent) = at["parentUuid"].as_str() {
-        if !seen.insert(parent.to_string()) {
+fn conversational(e: &Value) -> bool {
+    matches!(e["type"].as_str(), Some("user" | "assistant")) && e["uuid"].is_string()
+}
+
+/// The entries from `from` back along `parentUuid` while they're in
+/// `by_id`, newest first, stopping at `stop` (included) or a loop.
+fn walk<'a>(
+    by_id: &HashMap<&str, &'a Value>,
+    from: &'a Value,
+    stop: Option<&str>,
+) -> Vec<&'a Value> {
+    let mut out = vec![from];
+    let mut seen: std::collections::HashSet<&str> = from["uuid"].as_str().into_iter().collect();
+    let mut at = from;
+    while stop.is_none() || at["uuid"].as_str() != stop {
+        let Some(parent) = at["parentUuid"].as_str() else {
+            break;
+        };
+        if !seen.insert(parent) {
             break;
         }
         match by_id.get(parent) {
             Some(p) => {
-                out.push((*p).clone());
+                out.push(*p);
                 at = p;
             }
             None => break,
         }
     }
-    out.reverse();
     out
+}
+
+/// The user and assistant entries of the conversation that ends at the
+/// latest one, oldest first, as Claude Code loads it: the chain passes
+/// through its other entries (attachments, hook and system notes), and
+/// after a compaction starts at the compact boundary (whose parent is
+/// null), with the messages the compaction kept verbatim (its preserved
+/// segment) right after its summary.
+fn chain(entries: &[Value]) -> Vec<Value> {
+    let by_id: HashMap<&str, &Value> = entries
+        .iter()
+        .filter_map(|e| Some((e["uuid"].as_str()?, e)))
+        .collect();
+    let Some(last) = entries.iter().rev().find(|e| conversational(e)) else {
+        return Vec::new();
+    };
+    let mut path = walk(&by_id, last, None);
+    path.reverse();
+    let boundary = path
+        .first()
+        .filter(|e| e["type"] == "system" && e["subtype"] == "compact_boundary");
+    let kept = boundary.map(|b| &b["compactMetadata"]["preservedSegment"]);
+    if let Some(seg) = kept {
+        let (head, anchor, tail) = (
+            seg["headUuid"].as_str(),
+            seg["anchorUuid"].as_str(),
+            seg["tailUuid"].as_str(),
+        );
+        let at = anchor.and_then(|a| path.iter().position(|e| e["uuid"] == a));
+        let tail = tail.and_then(|t| by_id.get(t));
+        if let (Some(head), Some(at), Some(tail)) = (head, at, tail) {
+            let mut segment = walk(&by_id, tail, Some(head));
+            // Only a segment that reaches its head, and none of what
+            // follows the boundary: anything else is left out.
+            let on_path: std::collections::HashSet<&str> =
+                path.iter().filter_map(|e| e["uuid"].as_str()).collect();
+            if segment.last().is_some_and(|e| e["uuid"] == head)
+                && segment
+                    .iter()
+                    .all(|e| e["uuid"].as_str().is_none_or(|u| !on_path.contains(u)))
+            {
+                segment.reverse();
+                path.splice(at + 1..at + 1, segment);
+            }
+        }
+    }
+    path.into_iter()
+        .filter(|e| conversational(e))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -404,5 +454,86 @@ mod tail_tests {
         // A session with no transcript, or a bad id, reads nothing.
         assert_eq!(t.tail("nope", 1024).unwrap(), (Vec::new(), true));
         assert_eq!(t.tail("../x", 1024).unwrap(), (Vec::new(), true));
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn e(kind: &str, uuid: &str, parent: Option<&str>) -> Value {
+        json!({"type": kind, "uuid": uuid, "parentUuid": parent})
+    }
+
+    fn ids(v: &[Value]) -> Vec<&str> {
+        v.iter().map(|m| m["uuid"].as_str().unwrap()).collect()
+    }
+
+    fn boundary(head: &str, anchor: &str, tail: &str) -> Value {
+        json!({"type": "system", "subtype": "compact_boundary", "uuid": "b",
+            "parentUuid": null, "logicalParentUuid": tail,
+            "compactMetadata": {"preservedSegment":
+                {"headUuid": head, "anchorUuid": anchor, "tailUuid": tail}}})
+    }
+
+    /// #177: the chain passes through attachments and other entries, which
+    /// Claude Code puts between messages, and keeps only the messages.
+    #[test]
+    fn attachments_on_the_chain_are_passed_through() {
+        let entries = [
+            e("user", "u1", None),
+            e("attachment", "x1", Some("u1")),
+            e("assistant", "a1", Some("x1")),
+            e("system", "s1", Some("a1")),
+            e("user", "u2", Some("s1")),
+            // Not on the chain: an earlier branch, and an entry after it.
+            e("assistant", "old", Some("u1")),
+            e("assistant", "a2", Some("u2")),
+            e("attachment", "x2", Some("a2")),
+        ];
+        assert_eq!(ids(&chain(&entries)), ["u1", "a1", "u2", "a2"]);
+    }
+
+    /// A compacted session starts at its boundary: its summary, then the
+    /// messages it kept, then what came after; the history before it
+    /// isn't on the chain.
+    #[test]
+    fn a_compacted_chain_is_summary_kept_messages_then_the_rest() {
+        let entries = [
+            e("user", "u1", None),
+            e("assistant", "a1", Some("u1")),
+            e("attachment", "x1", Some("a1")),
+            e("user", "u2", Some("x1")),
+            boundary("a1", "sum", "u2"),
+            e("attachment", "x2", Some("b")),
+            e("user", "sum", Some("x2")),
+            e("attachment", "x3", Some("sum")),
+            e("assistant", "a2", Some("x3")),
+        ];
+        assert_eq!(ids(&chain(&entries)), ["sum", "a1", "u2", "a2"]);
+        // A kept segment that doesn't reach its head, or whose anchor
+        // isn't on the chain, is left out.
+        let mut broken = entries.clone();
+        broken[4] = boundary("gone", "sum", "u2");
+        assert_eq!(ids(&chain(&broken)), ["sum", "a2"]);
+        broken[4] = boundary("a1", "gone", "u2");
+        assert_eq!(ids(&chain(&broken)), ["sum", "a2"]);
+        // One that would repeat what follows the boundary, too.
+        broken[4] = boundary("sum", "sum", "a2");
+        assert_eq!(ids(&chain(&broken)), ["sum", "a2"]);
+    }
+
+    /// A parent loop, or a missing parent, ends the chain.
+    #[test]
+    fn a_loop_or_a_gap_ends_the_chain() {
+        let looped = [
+            e("user", "u1", Some("a1")),
+            e("assistant", "a1", Some("u1")),
+        ];
+        assert_eq!(ids(&chain(&looped)), ["u1", "a1"]);
+        let gap = [e("user", "u1", None), e("assistant", "a1", Some("gone"))];
+        assert_eq!(ids(&chain(&gap)), ["a1"]);
+        assert!(chain(&[]).is_empty());
     }
 }
