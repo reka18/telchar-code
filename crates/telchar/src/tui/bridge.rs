@@ -108,7 +108,13 @@ pub enum Ev {
     /// An item of the session's bucket was created, updated or removed
     /// (D106), right after the call that did it.
     Artifact(Box<telchar_core::artifact::Change>),
+    /// A notice from anywhere: one that comes while a reply streams is
+    /// drawn after the reply (#293).
     Notice(String),
+    /// A notice from the session's own stream, in order with its text: a
+    /// retry, or a request sent again (#293). What streams after it is a
+    /// new attempt, so it ends the reply that was streaming.
+    StreamNotice(String),
     /// What the provider is busy with apart from the answer (D119), or
     /// `None` once it's over.
     Status(Option<String>),
@@ -347,7 +353,7 @@ impl Sink for ChanSink {
         let _ = self.tx.send(Ev::StepEnd(*usage));
     }
     fn retry(&mut self, attempt: u32, error: &str, wait: Duration) {
-        let _ = self.tx.send(Ev::Notice(format!(
+        let _ = self.tx.send(Ev::StreamNotice(format!(
             "retry {attempt} in {:.1}s: {error}",
             wait.as_secs_f32()
         )));
@@ -359,7 +365,7 @@ impl Sink for ChanSink {
         let _ = self.tx.send(Ev::Todos(todos.to_vec()));
     }
     fn notice(&mut self, message: &str) {
-        let _ = self.tx.send(Ev::Notice(message.to_string()));
+        let _ = self.tx.send(Ev::StreamNotice(message.to_string()));
     }
     fn status(&mut self, status: Option<&str>) {
         let _ = self.tx.send(Ev::Status(status.map(str::to_string)));
