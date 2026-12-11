@@ -1317,6 +1317,10 @@ pub struct State {
     usage: Mutex<telchar_ai::Usage>,
     /// Checks made, for the usage line.
     checks: AtomicU64,
+    /// The session was told its Telchar tools ask with no classifier
+    /// ([`asking_notice`]): once per session, however often a judge is
+    /// made for it.
+    asking_told: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1629,8 +1633,9 @@ impl Judge {
         j
     }
 
+    #[cfg(test)]
     /// Why this judge has no classifier and asks instead, if it has none.
-    pub fn asks_instead(&self) -> Option<&str> {
+    pub(crate) fn asks_instead(&self) -> Option<&str> {
         self.shared.asking.as_deref()
     }
 
@@ -1669,7 +1674,7 @@ impl Judge {
             self.shared.state.push_notice(LOCAL_WARNING.into());
         }
         if let Some(why) = &self.shared.asking {
-            if !self.shared.warned.swap(true, Ordering::SeqCst) {
+            if !self.shared.state.asking_told.swap(true, Ordering::SeqCst) {
                 self.shared.state.push_notice(asking_notice(why));
             }
         }

@@ -556,10 +556,10 @@ pub struct ModeSwitch {
     gate: Gate,
     edits: Option<crate::permission::AcceptEdits>,
     recipe: Option<AutoRecipe>,
-    /// The session runs on Claude Code's own tools (D96): with no recipe
-    /// (a read-only run), Auto is Claude Code's alone and changes nothing
-    /// here.
-    claude: bool,
+    /// A read-only run on Claude Code's own tools (D96): Auto is Claude
+    /// Code's alone there, with none of Telchar's tools, and changes
+    /// nothing here.
+    claude_read_only: bool,
 }
 
 impl ModeSwitch {
@@ -572,7 +572,7 @@ impl ModeSwitch {
         use crate::permission_mode::Mode;
         let judge = match (mode == Some(Mode::Auto), &self.recipe) {
             (true, Some(r)) => Some(r.judge()),
-            (true, None) if self.claude => None,
+            (true, None) if self.claude_read_only => None,
             (true, None) => return Err(crate::auto_mode::NO_CLASSIFIER.into()),
             (false, _) => None,
         };
@@ -2419,13 +2419,17 @@ impl Session {
         mode: Option<crate::permission_mode::Mode>,
     ) -> std::result::Result<(), String> {
         use crate::permission_mode::Mode;
-        let auto = mode == Some(Mode::Auto) && self.parent.is_none();
+        let claude = self.claude_own_tools();
+        // With no mode of Telchar's, Claude Code's own settings may start
+        // it in auto: then Telchar's tools are in auto too (#270).
+        let auto = self.parent.is_none()
+            && (mode == Some(Mode::Auto)
+                || (mode.is_none() && claude && self.claude_reports_auto()));
         let judge = if !auto {
             None
-        } else if self.claude_own_tools() {
-            // Claude Code's auto mode: a read-only run has none of
-            // Telchar's tools, and stays as it was.
-            self.auto_recipe().ok().map(|r| r.judge())
+        } else if claude {
+            // Claude Code's auto mode: Telchar's judge, or a person.
+            self.claude_recipe().map(|r| r.judge())
         } else {
             if let Some(why) = self.auto_unavailable() {
                 return Err(why);
@@ -2514,16 +2518,67 @@ impl Session {
         if let (Err(why), false) = (&classifier, claude) {
             return Err(why.clone());
         }
-        Ok(AutoRecipe {
+        Ok(self.recipe_with(classifier))
+    }
+
+    /// A recipe for this session's judge with `classifier` (or why there
+    /// is none, making a judge that asks a person).
+    fn recipe_with(
+        &self,
+        classifier: std::result::Result<(String, crate::config::ModelRef), String>,
+    ) -> AutoRecipe {
+        use crate::auto_mode as am;
+        AutoRecipe {
             session_model: self.model_spec.clone(),
             classifier,
             client: self.client.clone(),
-            lists: am::Lists::of(config.auto_mode.as_ref()),
+            lists: am::Lists::of(self.loaded.config.auto_mode.as_ref()),
             state: am::state(&self.id),
             at: self.gate_boundary(),
             context: self.auto_ctx.clone(),
             cell: self.auto_cell.clone(),
-        })
+        }
+    }
+
+    /// On Claude Code's own tools (D96), what judges Telchar's own tools
+    /// in auto mode: `None` only in a read-only run, which offers none of
+    /// them. Fails closed: with no classifier for any reason, a judge that
+    /// asks a person, never no judge (#270).
+    fn claude_recipe(&self) -> Option<AutoRecipe> {
+        if crate::permission::read_only() {
+            return None;
+        }
+        Some(
+            self.auto_recipe()
+                .unwrap_or_else(|why| self.recipe_with(Err(why))),
+        )
+    }
+
+    /// Whether this session's Claude Code says it runs in auto mode (its
+    /// `init` or a later status), whatever Telchar's mode.
+    fn claude_reports_auto(&self) -> bool {
+        crate::claude_agents::permission_mode(&self.id) == Some(crate::permission_mode::Mode::Auto)
+    }
+
+    /// Before a tool call runs: on Claude Code's own tools with no mode of
+    /// Telchar's, a Claude Code its own settings put in auto puts
+    /// Telchar's own tools in auto too, so none runs on the broad allows
+    /// in between (#270). Only turns the judge on: a judge that stays
+    /// after Claude Code left auto asks more, never less, until the mode
+    /// is next set.
+    fn follow_claude_auto(&mut self) {
+        if self.permission_mode.is_some()
+            || self.parent.is_some()
+            || self.gate.auto().is_some()
+            || !self.claude_own_tools()
+            || !self.claude_reports_auto()
+        {
+            return;
+        }
+        if let Some(j) = self.claude_recipe().map(|r| r.judge()) {
+            j.entering();
+            self.gate.set_auto(Some(j));
+        }
     }
 
     /// Bring what auto mode's classifier reads up to date: the
@@ -2557,17 +2612,17 @@ impl Session {
     /// (D113: Build, Auto and accept edits switch at once): it shares the
     /// session's gate, and makes the judge only if Auto is entered.
     pub fn mode_switch(&mut self) -> ModeSwitch {
-        let recipe = if self.parent.is_none() {
-            self.auto_recipe().ok()
-        } else {
-            None
+        let recipe = match (self.parent.is_none(), self.claude_own_tools()) {
+            (false, _) => None,
+            (true, true) => self.claude_recipe(),
+            (true, false) => self.auto_recipe().ok(),
         };
         self.refresh_auto();
         ModeSwitch {
             gate: self.gate.clone(),
             edits: self.gate_boundary(),
             recipe,
-            claude: self.claude_own_tools(),
+            claude_read_only: self.claude_own_tools() && crate::permission::read_only(),
         }
     }
 
@@ -3920,7 +3975,9 @@ impl Session {
                 // Changes already settled per inner call (`execute`'s).
                 let mut settled: Vec<tool::Before> = Vec::new();
                 let mut media = Vec::new();
-                // Auto mode's classifier is shown the call (D113).
+                // Auto mode's classifier is shown the call (D113); on Claude
+                // Code's route, Claude Code's own auto counts (#270).
+                self.follow_claude_auto();
                 let auto = self.gate.auto();
                 if let Some(j) = &auto {
                     j.set_call(Some((name.clone(), input.clone())));
@@ -7916,5 +7973,64 @@ mod tests {
         assert!(
             matches!(&parts[1], Part::Text(t) if t.meta.as_ref().unwrap().model.as_deref() == Some("provider/b"))
         );
+    }
+
+    /// #270 review: a Telchar subagent of a session on Claude Code's own
+    /// tools follows its parent's judge of Telchar's tools in auto mode,
+    /// with the parent's conversation and counts.
+    #[test]
+    fn a_subagent_follows_a_claude_route_parents_judge() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "model": "claude-agent/haiku", "snapshots": false,
+            "providers": {"judge": {"protocol": "openai-chat", "local": false,
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "x"}}},
+            "autoMode": {"model": "judge/c"}
+        }))
+        .unwrap();
+        let loaded = Loaded {
+            config,
+            files: vec![],
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let opts = |parent: Option<String>| Options {
+            agent: None,
+            model: None,
+            resume: None,
+            title: Some("t".into()),
+            parent,
+            id: None,
+            questioner: None,
+            mcp: None,
+        };
+        let asker = || -> Arc<dyn crate::permission::Asker> {
+            Arc::new(crate::permission::Fixed(crate::permission::Reply::Reject(
+                None,
+            )))
+        };
+        let mut parent =
+            Session::new(&loaded, dir.path().to_path_buf(), opts(None), asker(), None).unwrap();
+        assert!(parent.claude_own_tools());
+        parent
+            .set_permission_mode(Some(crate::permission_mode::Mode::Auto))
+            .unwrap();
+        let judge = parent.gate.auto().expect("the parent's judge");
+        let mut child = Session::new(
+            &loaded,
+            dir.path().to_path_buf(),
+            opts(Some(parent.id.clone())),
+            asker(),
+            None,
+        )
+        .unwrap();
+        parent.pass_mode_to(&mut child);
+        let sub = child.gate.auto().expect("the subagent follows it");
+        assert!(sub.same(&judge));
+        // Leaving auto reaches the subagent too.
+        parent
+            .set_permission_mode(Some(crate::permission_mode::Mode::Build))
+            .unwrap();
+        assert!(child.gate.auto().is_none());
     }
 }

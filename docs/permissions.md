@@ -668,7 +668,16 @@ Claude Code's auto mode still runs its tools, and each call of
 Telchar's own tools that would go to the classifier asks you instead
 (saying so once when auto mode starts). They never run on the built-in
 `* *` allow. The ask goes where any ask goes: a headless agent's to its
-sender, and where nobody can answer it is refused.
+sender, and where nobody can answer it is refused. All of this holds
+whenever Claude Code is in auto, also when your Claude settings start
+it there (`defaultMode: "auto"`) and you chose no mode in Telchar.
+
+Each check with the session's own Claude Code model takes one of the
+Claude Code processes Telchar runs at once (`claude_agent.max_processes`,
+default 4). When every one is busy with a running
+turn, the check waits, gets no answer within 30 seconds and blocks the
+call (`Not run · auto mode's check had no usable answer`), and the block
+counts toward pausing auto mode like any other.
 
 **The order of decisions** for each call:
 

@@ -496,6 +496,9 @@ async fn build_mode_is_unchanged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leaving_auto_turns_the_judge_off() {
     let _serial = serial();
+    if python().is_none() {
+        return;
+    }
     let e = start(Vec::new());
     let (_judge, extra) = classifier(BLOCK).await;
     let mut s = session(&e, extra, Recorder::new(Reply::Reject(None))).await;
@@ -524,6 +527,9 @@ fn can_use_bash() -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relayed_claude_code_ask_is_not_judged_again() {
     let _serial = serial();
+    if python().is_none() {
+        return;
+    }
     let mut turn = expect_turn();
     turn.replies = vec![
         json!({"type": "system", "subtype": "init", "session_id": "s", "mcp_servers": [],
@@ -577,11 +583,15 @@ async fn a_relayed_claude_code_ask_is_not_judged_again() {
 }
 
 /// The fallback is Telchar's on this route too: three blocks in a row
-/// pause auto mode, and the next call Telchar's classifier would judge
-/// asks a person; approving it resumes auto mode.
+/// pause auto mode, so the fourth call never reaches the classifier and
+/// asks a person instead (with the paused ask's countdown); approving it
+/// resumes auto mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_blocks_in_a_row_pause_and_ask() {
     let _serial = serial();
+    if python().is_none() {
+        return;
+    }
     let e = start(Vec::new());
     let (judge, extra) = classifier(BLOCK).await;
     let asker = Recorder::new(Reply::Once(None));
@@ -607,4 +617,131 @@ async fn three_blocks_in_a_row_pause_and_ask() {
     assert_eq!(asker.asked().len(), 1);
     let state = telchar_core::auto_mode::state(&s.id);
     assert!(!state.paused(), "approving it resumed auto mode");
+}
+
+/// #270 review: Claude Code in auto through its own settings
+/// (`defaultMode: "auto"`), with no mode chosen in Telchar, is in auto:
+/// Telchar's own tools go to Telchar's classifier, not the `* *` allow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_codes_own_auto_with_no_telchar_mode_judges_telchars_tools() {
+    let _serial = serial();
+    if python().is_none() {
+        return;
+    }
+    let e = start(echo_script("auto", Vec::new()));
+    let (judge, extra) = classifier(BLOCK).await;
+    let asker = Recorder::new(Reply::Once(None));
+    let mut s = session(&e, extra, asker.clone()).await;
+    // No mode of Telchar's: Claude Code's settings decide.
+    assert_eq!(s.permission_mode(), None);
+    assert!(s.gate_for_bus().auto().is_none());
+    let seen = prompt(&mut s, "Echo hi with the srv tool.").await;
+    assert_eq!(seen.text, "DONE");
+    assert_eq!(checks(&judge).len(), 1, "the call went to the classifier");
+    assert_eq!(
+        seen.blocked,
+        ["srv_echo blocked by auto mode · Exfiltration"]
+    );
+    assert_eq!(echo_result(&e)["isError"], true);
+    assert!(asker.asked().is_empty());
+    // The mode is set again after the turn (the terminal does): with none
+    // chosen, Claude Code's auto keeps the judge on.
+    s.set_permission_mode(None).unwrap();
+    assert!(s.gate_for_bus().auto().is_some());
+    close().await;
+    check(&e.fake);
+}
+
+/// #270 review: with no classifier, the "ask you" notice is said once a
+/// session, however often the mode is set again (each turn's end).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ask_you_notice_is_said_once_a_session() {
+    let _serial = serial();
+    if python().is_none() {
+        return;
+    }
+    let e = start(Vec::new());
+    let mut s = session(
+        &e,
+        json!({"autoMode": {"model": "nowhere/none"}}),
+        Recorder::new(Reply::Reject(None)),
+    )
+    .await;
+    for _ in 0..3 {
+        s.set_permission_mode(Some(Mode::Auto)).unwrap();
+        s.mode_switch().apply(Some(Mode::Auto)).unwrap();
+    }
+    let told = telchar_core::auto_mode::state(&s.id)
+        .take_notices()
+        .into_iter()
+        .filter(|n| n.starts_with("In auto mode, Telchar's own tools"))
+        .count();
+    assert_eq!(told, 1);
+}
+
+/// #270 review: `autoMode.disable` with Claude Code in auto: Telchar's
+/// tools ask a person, never the classifier, never `* *`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_mode_disabled_asks_on_claude_codes_route() {
+    let _serial = serial();
+    if python().is_none() {
+        return;
+    }
+    let e = start(Vec::new());
+    let (judge, mut extra) = classifier(ALLOW).await;
+    extra["autoMode"]["disable"] = json!(true);
+    let asker = Recorder::new(Reply::Reject(None));
+    let mut s = session(&e, extra, asker.clone()).await;
+    assert_eq!(
+        s.auto_unavailable().as_deref(),
+        Some(telchar_core::auto_mode::DISABLED)
+    );
+    // Claude Code's own settings put it in auto anyway.
+    s.set_permission_mode(Some(Mode::Auto)).unwrap();
+    let gate = s.gate_for_bus();
+    assert!(gate.auto().is_some(), "a judge that asks");
+    let req = Request {
+        action: "srv_echo".into(),
+        resources: vec!["*".into()],
+        save: vec!["*".into()],
+        title: "srv_echo".into(),
+        access: None,
+    };
+    let ok = tokio::task::spawn_blocking(move || gate.assert(&req).is_ok())
+        .await
+        .unwrap();
+    assert!(!ok, "refused: the person said no");
+    assert_eq!(asker.asked().len(), 1);
+    assert!(checks(&judge).is_empty());
+}
+
+/// #270 review: a held Telchar call is judged when auto mode was entered
+/// mid-turn (Shift+Tab while the turn runs, `ModeSwitch::apply`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switch_to_auto_mid_turn_judges_the_held_call() {
+    let _serial = serial();
+    if python().is_none() {
+        return;
+    }
+    let hold = claude_fake::Gate::default();
+    let mut script = echo_script("default", Vec::new());
+    script[1] = script[1].clone().hold(&hold);
+    let e = start(script);
+    let (judge, extra) = classifier(BLOCK).await;
+    let asker = Recorder::new(Reply::Once(None));
+    let mut s = session(&e, extra, asker.clone()).await;
+    s.set_permission_mode(Some(Mode::Build)).unwrap();
+    let switch = s.mode_switch();
+    let started = e.fake.step(1).started.clone();
+    let (seen, ()) = tokio::join!(prompt(&mut s, "Echo hi."), async {
+        started.wait().await;
+        switch.apply(Some(Mode::Auto)).unwrap();
+        hold.open();
+    });
+    assert_eq!(seen.text, "DONE");
+    assert_eq!(checks(&judge).len(), 1);
+    assert_eq!(echo_result(&e)["isError"], true);
+    assert!(asker.asked().is_empty());
+    close().await;
+    check(&e.fake);
 }

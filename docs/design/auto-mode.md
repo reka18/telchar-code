@@ -369,7 +369,13 @@ calls. Decided 2026-12-09:
   Its fallback prompts arrive as relayed asks, as now.
 - **Telchar's own tools beside Claude Code's** (MCP, the bus) go through
   Telchar's gate in Telchar's auto, with the session's model or
-  `autoMode.model` classifying.
+  `autoMode.model` classifying. That holds whenever Claude Code is in
+  auto, also when its own settings put it there and Telchar chose no
+  mode. With no classifier for them (`autoMode.model` doesn't resolve,
+  or `autoMode.disable` while Claude Code is in auto), they ask a person
+  as a paused auto mode does: never the built-in `* *` (#270, decided in
+  its review). Claude Code's relayed prompts are never judged by
+  Telchar's classifier.
 - **Unchanged:** the hosting-files hook, `--read-only` as plan mode with
   only reading tools and `mcp__*` denied ([D108](../decisions/d108.md)),
   and D108's rule that a relayed prompt's `setMode` suggestion is never

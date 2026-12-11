@@ -401,7 +401,7 @@ pub const AUTO_MODE_NO_CLASSIFIER: &str = "This agent has no classifier model: s
 pub const AUTO_MODE_OFF: &str = "Your global autoMode.disable is set, and it's copied: auto mode isn't available and what would ask goes to the sender.";
 
 /// Said beside auto mode's choice on Claude Code's own tools.
-pub const AUTO_MODE_CLAUDE: &str = "On Claude Code's own tools, Claude Code's own auto mode decides, with your Claude settings: your autoMode.model and rules aren't used there.";
+pub const AUTO_MODE_CLAUDE: &str = "On Claude Code's own tools, Claude Code's own auto mode decides, with your Claude settings. The agent's Telchar tools beside them (the bus, MCP servers) are classified by its own model with Telchar's default rules: your autoMode.model and rules aren't copied.";
 
 /// What would classify for an agent in auto mode, as the review says it.
 #[derive(Debug, Clone, PartialEq)]

@@ -1127,9 +1127,10 @@ fn the_review_resolves_the_classifier_as_the_agent_will() {
 }
 
 /// D113: on Claude Code's own tools, Claude Code's own auto mode decides:
-/// the review says so and that the user's `autoMode.model` and rules
-/// aren't used, with no key warning; on Telchar's tools the copied
-/// classifier is named.
+/// the review says so, that the agent's Telchar tools are classified by
+/// its own model with Telchar's default rules (#270), and that the user's
+/// `autoMode.model` and rules aren't copied, with no key warning; on
+/// Telchar's tools the copied classifier is named.
 #[test]
 fn on_claude_codes_own_tools_the_review_says_claude_code_decides() {
     let mut b = fake();
@@ -1139,6 +1140,10 @@ fn on_claude_codes_own_tools_the_review_says_claude_code_decides() {
         w.a.claude_tools = tools;
         let line = classifier_line(&mut w, &b).unwrap();
         assert!(line.contains(AUTO_MODE_CLAUDE), "{tools:?}: {line}");
+        assert!(
+            line.contains("Telchar tools") && line.contains("Telchar's default rules"),
+            "{tools:?}: {line}"
+        );
         assert!(!line.contains("judge"), "{tools:?}: {line}");
         assert!(!line.contains("sign-in"), "{tools:?}: {line}");
         assert!(w.auto_mode_possible());
