@@ -974,6 +974,22 @@ mod tests {
         assert_eq!(denied(entries), deny);
     }
 
+    /// Folders with long names in `dir` until their own rules (`deny`)
+    /// come to more than [`MAX_LISTED`], counted as [`listed`] counts
+    /// them, so it doesn't rest on how long the temporary folder's path
+    /// is (short on Linux, long on macOS).
+    fn fill_past_the_cap(dir: &Path, deny: Deny) {
+        let long = "x".repeat(200);
+        let mut size = 0;
+        let mut i = 0;
+        while size <= MAX_LISTED {
+            let d = dir.join(format!("{long}{i:06}"));
+            std::fs::create_dir(&d).unwrap();
+            size += rule_bytes(d.to_str().unwrap(), deny);
+            i += 1;
+        }
+    }
+
     /// The rules and problems `rules` gives for `protected`.
     fn rules_of(protected: Vec<String>) -> (Vec<String>, Vec<String>) {
         let (v, problems) = Own {
@@ -1044,11 +1060,7 @@ mod tests {
     #[test]
     fn too_many_buckets_deny_the_folder_whole() {
         let (_t, r, entries) = buckets();
-        // Each bucket's two rules come to more than 500 bytes.
-        let long = "x".repeat(244);
-        for i in 0..(MAX_LISTED / 500 + 1) {
-            std::fs::create_dir(Path::new(&r).join(format!("{long}{i:06}"))).unwrap();
-        }
+        fill_past_the_cap(Path::new(&r), Deny::Reads);
         let (deny, problems) = rules_of(entries);
         denied_whole(&r, &deny, &problems);
         // And under it, every bucket is named, none denied whole.
@@ -1281,11 +1293,7 @@ mod tests {
     #[test]
     fn too_many_agents_deny_the_folder_whole() {
         let (_t, r, entries) = agents();
-        // Each folder's six rules come to more than 1500 bytes.
-        let long = "x".repeat(200);
-        for i in 0..(MAX_LISTED / 1500 + 1) {
-            std::fs::create_dir(Path::new(&r).join(format!("{long}{i:06}"))).unwrap();
-        }
+        fill_past_the_cap(Path::new(&r), Deny::Changes);
         let (deny, problems) = rules_of(entries);
         assert!(deny.contains(&format!("Edit(/{r})")), "{deny:?}");
         assert!(deny.contains(&format!("Edit(/{r}/**)")), "{deny:?}");
@@ -1299,10 +1307,7 @@ mod tests {
     #[test]
     fn the_listings_share_one_cap() {
         let (_a, r, mut entries) = agents();
-        let long = "x".repeat(200);
-        for i in 0..(MAX_LISTED / 1500 + 1) {
-            std::fs::create_dir(Path::new(&r).join(format!("{long}{i:06}"))).unwrap();
-        }
+        fill_past_the_cap(Path::new(&r), Deny::Changes);
         let (_b, sessions, buckets) = buckets();
         entries.extend(buckets);
         let (deny, problems) = rules_of(entries);
