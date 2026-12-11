@@ -104,6 +104,11 @@ pub(crate) fn plain(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// How long what a test found on the screen stays put before it clicks
+/// there: longer than the gaps between the redraws of one change (the
+/// turn's end, the title) on a busy CI runner.
+pub(crate) const SETTLE: Duration = Duration::from_millis(500);
+
 /// The UI running in a pseudo-terminal, read and typed into.
 pub(crate) struct Ui {
     child: tokio::process::Child,
@@ -361,6 +366,78 @@ impl Ui {
             "the screen never settled:\n{}",
             self.term.screen().contents()
         );
+    }
+
+    /// Where `text` is on the screen as drawn (its column and row, 0-based,
+    /// on one row), once it has stayed there for [`SETTLE`]: a test that
+    /// clicks or drags there acts where the text is. A row read while the screen still changes (the turn's end puts
+    /// the title in the header and a footer under the reply) can hold other
+    /// text by the time the mouse events arrive (#178).
+    pub(crate) async fn locate(&mut self, text: &str) -> (u16, u16) {
+        let at = |screen: &vt100::Screen| {
+            let (rows, cols) = screen.size();
+            (0..rows).find_map(|r| {
+                let line = screen.contents_between(r, 0, r, cols);
+                line.find(text)
+                    .map(|i| (line[..i].chars().count() as u16, r))
+            })
+        };
+        self.settled(&format!("{text:?} on one row"), at).await
+    }
+
+    /// The first row (0-based) of the screen as drawn whose text `want`
+    /// accepts, read once the screen has settled, as [`Self::locate`].
+    pub(crate) async fn locate_row(&mut self, what: &str, want: impl Fn(&str) -> bool) -> u16 {
+        let at = |screen: &vt100::Screen| {
+            let (rows, cols) = screen.size();
+            (0..rows).find(|&r| want(&screen.contents_between(r, 0, r, cols)))
+        };
+        self.settled(what, at).await
+    }
+
+    /// `at` on the screen once its answer has stayed the same, through
+    /// every redraw, for [`SETTLE`]: read until it has, for at most 30 s.
+    /// Only the answer has to stay: a turn still running animates the
+    /// input's title, so the whole screen never stays the same then.
+    async fn settled<T: Clone + PartialEq>(
+        &mut self,
+        what: &str,
+        at: impl Fn(&vt100::Screen) -> Option<T>,
+    ) -> T {
+        let mut buf = [0u8; 8192];
+        let (stdout, term, screen) = (&mut self.stdout, &mut self.term, &mut self.screen);
+        let found = tokio::time::timeout(Duration::from_secs(30), async {
+            let mut now = at(term.screen());
+            let mut since = tokio::time::Instant::now();
+            loop {
+                let left = SETTLE.saturating_sub(since.elapsed());
+                if let Some(found) = now.as_ref().filter(|_| left.is_zero()) {
+                    return Some(found.clone());
+                }
+                let wait = if now.is_some() { left } else { SETTLE };
+                match tokio::time::timeout(wait, stdout.read(&mut buf)).await {
+                    Err(_) => {}
+                    Ok(Ok(0)) | Ok(Err(_)) => return None,
+                    Ok(Ok(n)) => {
+                        term.process(&buf[..n]);
+                        screen.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        let next = at(term.screen());
+                        if next != now {
+                            now = next;
+                            since = tokio::time::Instant::now();
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        match found {
+            Ok(Some(found)) => found,
+            _ => panic!(
+                "{what} is not on the screen, or never stayed put:\n{}",
+                self.term.screen().contents()
+            ),
+        }
     }
 
     /// How the UI exited, after `read_to_end`.

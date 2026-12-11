@@ -9,20 +9,11 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 
 /// Where `text` is on the screen: its column and row (0-based), once the
-/// screen has settled. A row found while it still changes (the turn's
-/// end puts the title in the header and a footer under the reply) can
-/// hold other text by the time the mouse events arrive (issue #178).
+/// whole screen has settled (no turn runs here, so it does) and the text
+/// stayed put (#178).
 async fn find(ui: &mut Ui, text: &str) -> (u16, u16) {
-    ui.wait_still(Duration::from_millis(300)).await;
-    let screen = ui.term.screen();
-    let (rows, _) = screen.size();
-    for r in 0..rows {
-        let line = screen.contents_between(r, 0, r, 200);
-        if let Some(i) = line.find(text) {
-            return (line[..i].chars().count() as u16, r);
-        }
-    }
-    panic!("{text:?} not on screen:\n{}", screen.contents());
+    ui.wait_still(crate::tui::SETTLE).await;
+    ui.locate(text).await
 }
 
 /// The SGR mouse sequence for a left-button event at a 0-based cell.
@@ -220,7 +211,7 @@ async fn twice(e: &Env) -> Option<(Ui, String)> {
 /// The last cell of the notice that starts at `start`, however it
 /// wrapped: the last character of the last row before a blank one.
 async fn notice_end(ui: &mut Ui, start: (u16, u16)) -> (u16, u16) {
-    ui.wait_still(Duration::from_millis(300)).await;
+    ui.wait_still(crate::tui::SETTLE).await;
     let screen = ui.term.screen();
     let (rows, _) = screen.size();
     let row_text = |r: u16| screen.contents_between(r, 0, r, 200);
