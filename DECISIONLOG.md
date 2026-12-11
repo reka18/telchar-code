@@ -382,7 +382,7 @@ Design: [`docs/design/askpass.md`](docs/design/askpass.md).
 ### D17. Headless runs ask a human through whoever started them (2026-11-27)
 
 Proposed; not built. The maintainer set the direction on 2026-11-27; the
-design is a plan awaiting his approval, and no ask channel exists:
+design is a plan awaiting the maintainer's approval, and no ask channel exists:
 `telchar run` with no terminal still refuses every prompt
 ([docs/headless.md](docs/headless.md)). A long-lived headless agent
 (`telchar --headless`) asks the session that sent its request over the
