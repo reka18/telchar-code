@@ -398,6 +398,11 @@ pub struct Answers {
     /// The `PATH` of the terminal it was set up from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The provider whose sign-in in its auth store is there for auto
+    /// mode's classifier (D113), not for its own model: removed from the
+    /// store once the classifier no longer needs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_login: Option<String>,
     /// Answers a newer Telchar saved, kept as they are.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -489,6 +494,7 @@ impl Answers {
             git: Git::default(),
             signing: Signing::default(),
             path: None,
+            classifier_login: None,
             extra: BTreeMap::new(),
         }
     }
@@ -2238,6 +2244,14 @@ pub fn save(root: &Path, a: &Answers, mode: Mode, user: &UserSetup) -> Result<La
     write_file(&layout.gitconfig(), text.as_bytes())?;
     write_file(&layout.answers(), &answers)?;
     Ok(layout)
+}
+
+/// Write agent `layout`'s answers `a` alone, as [`save`] writes them.
+pub fn save_answers(layout: &Layout, a: &Answers) -> Result<(), String> {
+    let mut current = a.clone();
+    current.version = VERSION;
+    let bytes = serde_json::to_vec_pretty(&current).map_err(|e| e.to_string())?;
+    write_file(&layout.answers(), &bytes)
 }
 
 /// Replace the agent's per-repo copies (its config folder's `projects/`)

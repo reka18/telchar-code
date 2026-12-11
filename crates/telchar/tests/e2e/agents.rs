@@ -930,3 +930,128 @@ async fn an_auto_mode_agent_gets_the_users_classifier_and_it_blocks() {
     assert!(tried.contains("protected"), "{tried}");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
 }
+
+/// D113 (#273): an auto mode agent on a provider that can't classify, its
+/// classifier on another provider it was signed in to by the wizard (the
+/// sign-in saved in its own auth store under that provider, as the
+/// wizard's save writes it): run as its service runs it, the classifier's
+/// requests carry that sign-in, its config doesn't, and neither the
+/// user's own key for the classifier's provider nor the classifier's key
+/// goes anywhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_auto_mode_agent_signs_its_classifier_in_with_its_own_signin() {
+    let e = Env::new();
+    let root = e.data.join("telchar/agents");
+    let m = Model::start(
+        Script::new()
+            .titled("Worker")
+            .always(
+                "classifier",
+                M::system(CLASSIFIER),
+                Reply::text(
+                    r#"{"decision":"block","rule":"Mine: no touching","reason":"the user's rule"}"#,
+                ),
+            )
+            .always(
+                "touch",
+                M::tools().and(M::prompt("Touch it")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "touch blocked.txt", "description": "Touch"}),
+                ),
+            )
+            .always(
+                "touched",
+                M::tools().and(M::prompt("Touch it")).and(M::step(1)),
+                Reply::text("Done."),
+            ),
+    )
+    .await;
+    e.config(
+        &m.url,
+        json!({
+            "providers": {
+                "fake": {
+                    "protocol": "openai-chat",
+                    "settings": {"baseURL": m.url, "apiKey": "test-key"},
+                    "models": {"m": {"limit": {"context": 100000}}}
+                },
+                "judge": {
+                    "protocol": "openai-chat",
+                    "env": ["JUDGE_API_KEY"],
+                    "settings": {"baseURL": m.url, "apiKey": "judge-USER-key"},
+                    "models": {"small": {"limit": {"context": 100000}}}
+                }
+            },
+            "autoMode": {
+                "model": "judge/small",
+                "soft_deny": ["$defaults", "Mine: no touching: never run touch"]
+            }
+        }),
+    );
+    let text = std::fs::read_to_string(e.config_dir.join("telchar.json")).unwrap();
+    let user = UserSetup::from_config_text(&text, &e.config_dir, vec![e.home.clone()]);
+    let mut a = Answers::new("worker");
+    a.provider = Some("fake".into());
+    a.model = Some("m".into());
+    a.path = Some(std::env::var("PATH").unwrap_or_default());
+    a.asks = agents::Asks::AutoMode;
+    a.classifier_login = Some("judge".into());
+    let layout = agents::save(&root, &a, Mode::New, &user).unwrap();
+    // The classifier's sign-in, where the wizard saves it.
+    let auth = telchar::core::home::auth_file(&layout.home());
+    telchar::core::auth::set_in(&auth, "judge", "judge-AGENT-key").unwrap();
+    let config = std::fs::read_to_string(layout.config_dir().join("telchar.json")).unwrap();
+    assert!(!config.contains("judge-AGENT-key"), "{config}");
+    assert!(!config.contains("judge-USER-key"), "{config}");
+
+    let child = e.command(&["__agent", "worker"]).spawn().unwrap();
+    let pid = child.id().unwrap() as i32;
+    let fg = member(&e, "ses_fg", Some(SessionKind::Interactive)).await;
+    let start = Instant::now();
+    while !fg
+        .peers()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p.name == "worker")
+    {
+        assert!(start.elapsed() < T, "the agent never joined the bus");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let r = ask(&fg, "Touch it").await;
+    unsafe { kill(pid, 15) };
+    let out = crate::harness::finish(child).await;
+    assert_eq!(r, "Done.", "{}", out.both());
+    assert_eq!(m.by("classifier").len(), 1, "{}", out.both());
+    // The classifier's request carries the agent's own sign-in for judge,
+    // and not the user's key.
+    let headers = &m.headers_by("classifier")[0];
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v.contains("judge-AGENT-key")),
+        "{headers:?}"
+    );
+    assert!(
+        headers.iter().all(|(_, v)| !v.contains("judge-USER-key")),
+        "{headers:?}"
+    );
+    // The agent's own requests carry its own key, never the classifier's.
+    for h in m.headers_by("touch").iter().chain(&m.headers_by("touched")) {
+        assert!(h
+            .iter()
+            .any(|(k, v)| k == "authorization" && v.contains("test-key")));
+        assert!(h.iter().all(|(_, v)| !v.contains("judge-AGENT-key")));
+    }
+    assert!(
+        out.stderr
+            .contains("shell blocked by auto mode · Mine: no touching"),
+        "{}",
+        out.both()
+    );
+    assert!(!layout.workspace().join("blocked.txt").exists());
+    // Its config still holds no key.
+    let after = std::fs::read_to_string(layout.config_dir().join("telchar.json")).unwrap();
+    assert!(!after.contains("judge-AGENT-key"), "{after}");
+}

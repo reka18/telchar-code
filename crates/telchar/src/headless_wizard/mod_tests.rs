@@ -50,3 +50,60 @@ fn the_help_names_the_agent_argument() {
     assert!(h.contains("NAME"), "{h}");
     assert!(h.contains("dashboard"), "{h}");
 }
+
+/// D113 (#273): the classifier's provider signs in as the provider step
+/// would offer it: a key or the browser where it has them, nothing for a
+/// local server, and a provider whose only way in rests on the user's
+/// files is said to be not offered, with that way.
+#[test]
+fn the_classifiers_provider_signs_in_as_the_provider_step_offers_it() {
+    use telchar_core::providers::signin::Kind;
+    use wizard::ClassifierSignIn;
+    let dir = tempfile::tempdir().unwrap();
+    let none = dir.path().join("auth.json");
+    let cfg: config::Config = serde_json::from_value(json!({"providers": {
+        "judge": {"protocol": "openai-chat", "env": ["JUDGE_API_KEY"],
+                  "settings": {"baseURL": "https://judge.example.invalid/v1"}},
+        "nearby": {"protocol": "openai-chat", "local": true,
+                   "settings": {"baseURL": "http://127.0.0.1:9/v1"}}
+    }}))
+    .unwrap();
+    let kinds = |s: ClassifierSignIn| match s {
+        ClassifierSignIn::Offered(row) => row.methods.into_iter().map(|m| m.kind).collect(),
+        other => panic!("{other:?}"),
+    };
+    let judge: Vec<Kind> = kinds(classifier_signin(&cfg, &none, "judge"));
+    assert_eq!(judge, vec![Kind::Key]);
+    let openai = kinds(classifier_signin(
+        &cfg,
+        &none,
+        telchar_core::providers::chatgpt::ID,
+    ));
+    assert!(openai.contains(&Kind::Key), "{openai:?}");
+    assert!(
+        openai.iter().any(|k| matches!(k, Kind::Browser { .. })),
+        "{openai:?}"
+    );
+    assert_eq!(
+        classifier_signin(&cfg, &none, "nearby"),
+        ClassifierSignIn::NotNeeded
+    );
+    match classifier_signin(&cfg, &none, telchar_core::providers::vertex::ID) {
+        ClassifierSignIn::NotOffered { ways, .. } => {
+            assert_eq!(
+                ways,
+                vec!["Use Application Default Credentials".to_string()]
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    // Not listed, and not local (Claude on Vertex): not offered here, so
+    // the review keeps its warning; a provider nobody configured too.
+    for id in [telchar_core::providers::vertex::ANTHROPIC_ID, "nobody"] {
+        match classifier_signin(&cfg, &none, id) {
+            ClassifierSignIn::NotOffered { ways, .. } => assert!(ways.is_empty(), "{id}"),
+            other => panic!("{id}: {other:?}"),
+        }
+    }
+    assert!(!none.exists(), "nothing is written");
+}

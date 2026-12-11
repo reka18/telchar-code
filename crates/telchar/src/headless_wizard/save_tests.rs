@@ -90,6 +90,17 @@ pub(crate) fn answers(w: &World, name: &str) -> Answers {
 }
 
 pub(crate) async fn run(w: &World, r: &Recorder, gpg: Gpg, plan: &Plan) -> Result<Saved, String> {
+    run_as(w, r, gpg, plan, user(w)).await
+}
+
+/// [`run`] for the user `user`.
+pub(crate) async fn run_as(
+    w: &World,
+    r: &Recorder,
+    gpg: Gpg,
+    plan: &Plan,
+    user: UserSetup,
+) -> Result<Saved, String> {
     let said = Mutex::new(Vec::<String>::new());
     let env = |k: &str| match k {
         "TELCHAR_TEST_MCP_TOKEN" => Some("env-secret".to_string()),
@@ -99,7 +110,7 @@ pub(crate) async fn run(w: &World, r: &Recorder, gpg: Gpg, plan: &Plan) -> Resul
     let say = |m: &str| said.lock().unwrap().push(m.to_string());
     let ctx = Ctx {
         root: w.root.clone(),
-        user: user(w),
+        user,
         user_dirs: dirs(w),
         places: w.places.clone(),
         runner: r,
@@ -153,6 +164,8 @@ async fn a_new_agent_is_saved_with_its_key_secrets_and_service() {
     a.mcp_secrets = vec!["tok".into(), "filed".into()];
     let plan = Plan {
         prune: Vec::new(),
+        classifier: None,
+        removes: Vec::new(),
         mode: Mode::New,
         answers: a,
         cred: Cred::Key(Secret("sk-test-SECRET-123".into())),
@@ -228,6 +241,8 @@ async fn a_bad_plan_writes_nothing() {
     let r = Recorder::default();
     let plan = Plan {
         prune: Vec::new(),
+        classifier: None,
+        removes: Vec::new(),
         mode: Mode::New,
         answers: answers(&w, "worker"),
         cred: Cred::None,
@@ -287,6 +302,8 @@ async fn changing_an_agent_restarts_its_service_and_keeps_its_sign_in() {
     let r = Recorder::default();
     let plan = Plan {
         prune: Vec::new(),
+        classifier: None,
+        removes: Vec::new(),
         mode: Mode::New,
         answers: answers(&w, "worker"),
         cred: Cred::Token(Secret(TOKEN.into())),
@@ -302,6 +319,8 @@ async fn changing_an_agent_restarts_its_service_and_keeps_its_sign_in() {
     a.steps = Some(9);
     let plan = Plan {
         prune: Vec::new(),
+        classifier: None,
+        removes: Vec::new(),
         mode: Mode::Update,
         answers: a,
         cred: Cred::Keep,
@@ -332,6 +351,8 @@ async fn a_subkey_is_made_checked_and_moved_into_the_agents_home() {
     let fpr = primary(&user_home);
     let plan = Plan {
         prune: Vec::new(),
+        classifier: None,
+        removes: Vec::new(),
         mode: Mode::New,
         answers: answers(&w, "sg"),
         cred: Cred::None,
@@ -382,6 +403,8 @@ async fn a_subkey_is_made_checked_and_moved_into_the_agents_home() {
     // Back to "you sign": its key goes.
     let plan = Plan {
         prune: Vec::new(),
+        classifier: None,
+        removes: Vec::new(),
         mode: Mode::Update,
         answers: s.answers.clone(),
         cred: Cred::Keep,
@@ -422,6 +445,8 @@ async fn a_key_file_is_imported_and_removed_only_when_asked() {
         std::fs::write(&file, &out.stdout).unwrap();
         let plan = Plan {
             prune: Vec::new(),
+            classifier: None,
+            removes: Vec::new(),
             mode: Mode::New,
             answers: answers(&w, name),
             cred: Cred::None,
@@ -447,6 +472,8 @@ async fn a_key_file_is_imported_and_removed_only_when_asked() {
     std::fs::write(&wrong, "not a key").unwrap();
     let plan = Plan {
         prune: Vec::new(),
+        classifier: None,
+        removes: Vec::new(),
         mode: Mode::New,
         answers: answers(&w, "wr"),
         cred: Cred::None,
@@ -481,6 +508,8 @@ fn the_files_listed_for_review_follow_the_plan() {
     a.mcp_secrets = vec!["tok".into()];
     let plan = Plan {
         prune: Vec::new(),
+        classifier: None,
+        removes: Vec::new(),
         mode: Mode::New,
         answers: a,
         cred: Cred::Key(Secret("the-key".into())),
@@ -497,6 +526,8 @@ fn the_files_listed_for_review_follow_the_plan() {
     assert!(!format!("{plan:?}").contains("the-key"), "never in Debug");
     let plan = Plan {
         prune: Vec::new(),
+        classifier: None,
+        removes: Vec::new(),
         cred: Cred::Keep,
         sign: SignPlan::YouSign,
         ..plan
@@ -554,6 +585,8 @@ async fn the_users_per_repo_config_is_copied_when_saved_and_a_file_left_out_goes
     }];
     let mut plan = Plan {
         prune: Vec::new(),
+        classifier: None,
+        removes: Vec::new(),
         mode: Mode::New,
         answers: a,
         cred: Cred::None,
@@ -618,6 +651,8 @@ async fn the_clean_worktrees_of_a_removed_repository_go_and_their_branches_stay(
     a.add_repository(agents::Repository::named_from(repo.clone()));
     let mut plan = Plan {
         prune: Vec::new(),
+        classifier: None,
+        removes: Vec::new(),
         mode: Mode::New,
         answers: a,
         cred: Cred::None,
@@ -729,4 +764,419 @@ async fn the_clean_worktrees_of_a_removed_repository_go_and_their_branches_stay(
     );
     assert!(notes.contains("Left") && notes.contains("alone"), "{notes}");
     assert!(notes.contains("last commit isn't signed"), "{notes}");
+}
+
+/// The test user with a classifier on a provider of its own, `judge`,
+/// whose key in their config must never reach the agent.
+fn judging_user(w: &World) -> UserSetup {
+    let mut u = user(w);
+    u.providers.insert(
+        "judge".into(),
+        json!({"protocol": "openai-chat",
+               "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "judge-USER-secret"},
+               "models": {"small": {}}}),
+    );
+    u.auto_mode = Some(json!({"model": "judge/small"}));
+    u
+}
+
+/// A plan for `worker` on `gateway` in auto mode, with `classifier` as
+/// its classifier's sign-in for `judge`.
+fn judged_plan(w: &World, mode: Mode, classifier: Option<Cred>) -> Plan {
+    let mut a = answers(w, "worker");
+    a.asks = agents::Asks::AutoMode;
+    a.classifier_login = classifier
+        .as_ref()
+        .filter(|c| **c != Cred::None)
+        .map(|_| "judge".to_string());
+    Plan {
+        prune: Vec::new(),
+        classifier: classifier.map(|cred| ClassifierLogin {
+            provider: "judge".into(),
+            cred,
+        }),
+        removes: Vec::new(),
+        mode,
+        answers: a,
+        cred: if mode == Mode::New {
+            Cred::Key(Secret("gateway-AGENT-key".into()))
+        } else {
+            Cred::Keep
+        },
+        sign: SignPlan::YouSign,
+    }
+}
+
+/// D113 (#273): the classifier's sign-in is saved in the agent's own auth
+/// store under the classifier's provider, beside its main one, and in no
+/// other file; its config holds the classifier's provider without any
+/// key, and the user's own key for it is nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_classifiers_signin_is_saved_in_the_agents_store_and_nowhere_else() {
+    let w = world();
+    let r = Recorder::default();
+    let plan = judged_plan(
+        &w,
+        Mode::New,
+        Some(Cred::Key(Secret("judge-AGENT-key".into()))),
+    );
+    let s = run_as(&w, &r, no_gpg(), &plan, judging_user(&w))
+        .await
+        .unwrap();
+    let l = &s.layout;
+    let auth = telchar_core::home::auth_file(&l.home());
+    assert_eq!(mode(&auth), 0o600);
+    assert_eq!(
+        telchar_core::auth::key_in(&auth, "judge").as_deref(),
+        Some("judge-AGENT-key")
+    );
+    assert_eq!(
+        telchar_core::auth::key_in(&auth, "gateway").as_deref(),
+        Some("gateway-AGENT-key")
+    );
+    let holders: Vec<PathBuf> = all_files(&l.dir())
+        .into_iter()
+        .filter(|(_, t)| t.contains("judge-AGENT-key"))
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(holders, vec![auth.clone()], "only its auth store holds it");
+    assert!(all_files(&l.dir())
+        .iter()
+        .all(|(_, t)| !t.contains("judge-USER-secret")));
+    let config = std::fs::read_to_string(l.config_dir().join("telchar.json")).unwrap();
+    let cfg: serde_json::Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(cfg["autoMode"]["model"], "judge/small");
+    assert_eq!(cfg["providers"]["judge"]["protocol"], "openai-chat");
+    assert!(!config.contains("judge-AGENT-key"), "{config}");
+    assert_eq!(
+        agents::load(&w.root, "worker")
+            .unwrap()
+            .classifier_login
+            .as_deref(),
+        Some("judge")
+    );
+}
+
+/// D113 (#273): saved again, the classifier's sign-in is kept as it is or
+/// replaced; skipped, switched away from auto mode, or with the
+/// classifier on the agent's own provider, it's removed from the store,
+/// the agent's own sign-in staying; once it is the agent's own sign-in,
+/// it stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_classifiers_signin_is_kept_replaced_or_removed() {
+    let w = world();
+    let r = Recorder::default();
+    let user = || judging_user(&w);
+    let first = Some(Cred::Key(Secret("judge-AGENT-key".into())));
+    let s = run_as(
+        &w,
+        &r,
+        no_gpg(),
+        &judged_plan(&w, Mode::New, first.clone()),
+        user(),
+    )
+    .await
+    .unwrap();
+    let auth = telchar_core::home::auth_file(&s.layout.home());
+    let judge = || telchar_core::auth::key_in(&auth, "judge");
+    let gateway = || telchar_core::auth::key_in(&auth, "gateway");
+    // Kept.
+    let before = std::fs::read(&auth).unwrap();
+    run_as(
+        &w,
+        &r,
+        no_gpg(),
+        &judged_plan(&w, Mode::Update, Some(Cred::Keep)),
+        user(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&auth).unwrap(), before);
+    // Replaced.
+    let new = Some(Cred::Key(Secret("judge-NEWER-key".into())));
+    run_as(
+        &w,
+        &r,
+        no_gpg(),
+        &judged_plan(&w, Mode::Update, new),
+        user(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(judge().as_deref(), Some("judge-NEWER-key"));
+    assert_eq!(gateway().as_deref(), Some("gateway-AGENT-key"));
+
+    // Switched away from auto mode: removed, its own sign-in stays.
+    let mut p = judged_plan(&w, Mode::Update, None);
+    p.answers.asks = agents::Asks::Sender;
+    let s = run_as(&w, &r, no_gpg(), &p, user()).await.unwrap();
+    assert_eq!(judge(), None);
+    assert_eq!(gateway().as_deref(), Some("gateway-AGENT-key"));
+    assert!(
+        s.notes
+            .iter()
+            .any(|n| n.contains("Removed its sign-in for judge")),
+        "{:?}",
+        s.notes
+    );
+    assert_eq!(
+        agents::load(&w.root, "worker").unwrap().classifier_login,
+        None
+    );
+
+    // Skipped on a re-run: removed.
+    run_as(
+        &w,
+        &r,
+        no_gpg(),
+        &judged_plan(&w, Mode::Update, first.clone()),
+        user(),
+    )
+    .await
+    .unwrap();
+    assert!(judge().is_some());
+    run_as(
+        &w,
+        &r,
+        no_gpg(),
+        &judged_plan(&w, Mode::Update, Some(Cred::None)),
+        user(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(judge(), None);
+    assert_eq!(gateway().as_deref(), Some("gateway-AGENT-key"));
+
+    // The classifier on the agent's own provider now: removed.
+    run_as(
+        &w,
+        &r,
+        no_gpg(),
+        &judged_plan(&w, Mode::Update, first.clone()),
+        user(),
+    )
+    .await
+    .unwrap();
+    let mut u = user();
+    u.auto_mode = Some(json!({"model": "gateway/model"}));
+    run_as(&w, &r, no_gpg(), &judged_plan(&w, Mode::Update, None), u)
+        .await
+        .unwrap();
+    assert_eq!(judge(), None);
+    assert_eq!(gateway().as_deref(), Some("gateway-AGENT-key"));
+
+    // The agent moved onto judge: that sign-in is its own now, and stays.
+    run_as(
+        &w,
+        &r,
+        no_gpg(),
+        &judged_plan(&w, Mode::Update, first),
+        user(),
+    )
+    .await
+    .unwrap();
+    let mut p = judged_plan(&w, Mode::Update, None);
+    p.answers.provider = Some("judge".into());
+    p.answers.model = Some("small".into());
+    run_as(&w, &r, no_gpg(), &p, user()).await.unwrap();
+    assert_eq!(judge().as_deref(), Some("judge-AGENT-key"));
+}
+
+/// The agent `worker` saved in auto mode with a sign-in for `judge`
+/// recorded as its classifier's, beside its own for `gateway`; its auth
+/// store.
+async fn with_judge(w: &World, r: &Recorder) -> PathBuf {
+    let first = Some(Cred::Key(Secret("judge-AGENT-key".into())));
+    let s = run_as(
+        w,
+        r,
+        no_gpg(),
+        &judged_plan(w, Mode::New, first),
+        judging_user(w),
+    )
+    .await
+    .unwrap();
+    telchar_core::home::auth_file(&s.layout.home())
+}
+
+/// No key stays in the store that the answers don't record as the
+/// classifier's: either `provider` is gone from it, or it is recorded.
+fn no_unrecorded_key(w: &World, auth: &Path, provider: &str) {
+    let recorded = agents::load(&w.root, "worker").unwrap().classifier_login;
+    let there = std::fs::read_to_string(auth)
+        .unwrap_or_default()
+        .contains(&format!("\"{provider}\""));
+    assert!(
+        !there || recorded.as_deref() == Some(provider),
+        "{provider} is in its store, recorded: {recorded:?}"
+    );
+}
+
+/// D113 (#273): a save that fails after the answers are written (the
+/// main sign-in, or the classifier's, fails) has already removed the
+/// classifier sign-in nothing uses now: no key is left that the answers
+/// don't record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_sign_in_leaves_no_unrecorded_classifier_key() {
+    let w = world();
+    let r = Recorder::default();
+    let auth = with_judge(&w, &r).await;
+    // Switched away from auto mode, and the main sign-in fails.
+    let mut p = judged_plan(&w, Mode::Update, None);
+    p.answers.asks = agents::Asks::Sender;
+    p.cred = Cred::Key(Secret("   ".into()));
+    let e = run_as(&w, &r, no_gpg(), &p, judging_user(&w))
+        .await
+        .unwrap_err();
+    assert!(e.contains("saving its key"), "{e}");
+    no_unrecorded_key(&w, &auth, "judge");
+    assert_eq!(telchar_core::auth::key_in(&auth, "judge"), None);
+
+    // The classifier moved to judge2, whose sign-in fails.
+    let w = world();
+    let auth = with_judge(&w, &r).await;
+    let mut u = judging_user(&w);
+    u.providers.insert(
+        "judge2".into(),
+        json!({"protocol": "openai-chat", "settings": {"baseURL": "http://127.0.0.1:9/v1"},
+               "models": {"small": {}}}),
+    );
+    u.auto_mode = Some(json!({"model": "judge2/small"}));
+    let mut p = judged_plan(&w, Mode::Update, None);
+    p.classifier = Some(ClassifierLogin {
+        provider: "judge2".into(),
+        cred: Cred::Key(Secret("   ".into())),
+    });
+    p.answers.classifier_login = Some("judge2".into());
+    let e = run_as(&w, &r, no_gpg(), &p, u).await.unwrap_err();
+    assert!(e.contains("auto mode's classifier (judge2)"), "{e}");
+    no_unrecorded_key(&w, &auth, "judge");
+    assert_eq!(telchar_core::auth::key_in(&auth, "judge"), None);
+}
+
+/// D113 (#273): when the classifier sign-in nothing uses can't be removed
+/// (its auth store unreadable), saving fails and the answers record it as
+/// the classifier's again, so saving again retries.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_that_fails_fails_the_save_and_stays_recorded() {
+    let w = world();
+    let r = Recorder::default();
+    let auth = with_judge(&w, &r).await;
+    let good = std::fs::read_to_string(&auth).unwrap();
+    // Unreadable: refused for any change, not overwritten.
+    std::fs::write(&auth, format!("{good} not json")).unwrap();
+    let mut p = judged_plan(&w, Mode::Update, None);
+    p.answers.asks = agents::Asks::Sender;
+    let e = run_as(&w, &r, no_gpg(), &p, judging_user(&w))
+        .await
+        .unwrap_err();
+    assert!(e.contains("removing its sign-in for judge"), "{e}");
+    assert!(e.contains("saving again removes it"), "{e}");
+    assert_eq!(
+        agents::load(&w.root, "worker")
+            .unwrap()
+            .classifier_login
+            .as_deref(),
+        Some("judge")
+    );
+    // Put right, saving again removes it.
+    std::fs::write(&auth, good).unwrap();
+    let s = run_as(&w, &r, no_gpg(), &p, judging_user(&w))
+        .await
+        .unwrap();
+    assert_eq!(telchar_core::auth::key_in(&auth, "judge"), None);
+    assert!(s
+        .notes
+        .iter()
+        .any(|n| n == "Removed its sign-in for judge: auto mode's classifier no longer uses it."));
+    assert_eq!(
+        agents::load(&w.root, "worker").unwrap().classifier_login,
+        None
+    );
+}
+
+/// D113 (#273): removing a sign-in for the classifier's provider that the
+/// answers didn't record (left from when it was the agent's own
+/// provider) works from what the store has, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unrecorded_signin_the_user_removes_is_removed() {
+    let w = world();
+    let r = Recorder::default();
+    let auth = with_judge(&w, &r).await;
+    // As if it had been the agent's own: recorded as nobody's.
+    let mut a = agents::load(&w.root, "worker").unwrap();
+    a.classifier_login = None;
+    agents::save_answers(&agents::Layout::new(&w.root, "worker").unwrap(), &a).unwrap();
+    let s = run_as(
+        &w,
+        &r,
+        no_gpg(),
+        &judged_plan(&w, Mode::Update, Some(Cred::None)),
+        judging_user(&w),
+    )
+    .await
+    .unwrap();
+    assert_eq!(telchar_core::auth::key_in(&auth, "judge"), None);
+    assert!(
+        s.notes.iter().any(|n| n
+            == "Removed its sign-in for judge: you chose to remove it (it wasn't recorded as the classifier's)."),
+        "{:?}",
+        s.notes
+    );
+}
+
+/// D113 (#273): the classifier moved from judge to judge2: judge2's
+/// sign-in is saved and recorded, judge's removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classifier_moved_to_another_provider_swaps_its_signin() {
+    let w = world();
+    let r = Recorder::default();
+    let auth = with_judge(&w, &r).await;
+    let mut u = judging_user(&w);
+    u.providers.insert(
+        "judge2".into(),
+        json!({"protocol": "openai-chat", "settings": {"baseURL": "http://127.0.0.1:9/v1"},
+               "models": {"small": {}}}),
+    );
+    u.auto_mode = Some(json!({"model": "judge2/small"}));
+    let mut p = judged_plan(&w, Mode::Update, None);
+    p.classifier = Some(ClassifierLogin {
+        provider: "judge2".into(),
+        cred: Cred::Key(Secret("judge2-AGENT-key".into())),
+    });
+    p.answers.classifier_login = Some("judge2".into());
+    run_as(&w, &r, no_gpg(), &p, u).await.unwrap();
+    assert_eq!(telchar_core::auth::key_in(&auth, "judge"), None);
+    assert_eq!(
+        telchar_core::auth::key_in(&auth, "judge2").as_deref(),
+        Some("judge2-AGENT-key")
+    );
+    assert_eq!(
+        telchar_core::auth::key_in(&auth, "gateway").as_deref(),
+        Some("gateway-AGENT-key")
+    );
+    assert_eq!(
+        agents::load(&w.root, "worker")
+            .unwrap()
+            .classifier_login
+            .as_deref(),
+        Some("judge2")
+    );
+}
+
+/// D113 (#273): a save that only removes a sign-in leaves its auth store
+/// owner-only, even one that had been loosened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_only_save_leaves_the_store_owner_only() {
+    let w = world();
+    let r = Recorder::default();
+    let auth = with_judge(&w, &r).await;
+    std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut p = judged_plan(&w, Mode::Update, None);
+    p.answers.asks = agents::Asks::Sender;
+    run_as(&w, &r, no_gpg(), &p, judging_user(&w))
+        .await
+        .unwrap();
+    assert_eq!(telchar_core::auth::key_in(&auth, "judge"), None);
+    assert_eq!(mode(&auth), 0o600);
 }

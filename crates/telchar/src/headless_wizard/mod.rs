@@ -402,6 +402,66 @@ impl Real {
     }
 }
 
+/// How an agent signs in to `provider` for auto mode's classifier (D113),
+/// in the user's providers `cfg`, as the provider step would offer it
+/// (`none`: an auth store with nothing in it): nothing needed when the
+/// sign-in picker doesn't list it and it's a local server; not offered
+/// when it isn't listed otherwise (Claude on Vertex, say); else only the
+/// ways in an agent can use on its own.
+fn classifier_signin(
+    cfg: &config::Config,
+    none: &Path,
+    provider: &str,
+) -> wizard::ClassifierSignIn {
+    use telchar_core::providers::signin;
+    let Some(choice) = signin::choices(cfg, none, &crate::cli::no_env())
+        .into_iter()
+        .find(|c| c.id == provider)
+    else {
+        // Not listed: nothing to sign in to for a local server; any other
+        // isn't offered here, and keeps the review's warning.
+        let p = cfg.provider(provider).unwrap_or_default();
+        let local = p
+            .settings
+            .base_url
+            .as_deref()
+            .is_some_and(|u| p.is_local(u));
+        return if local {
+            wizard::ClassifierSignIn::NotNeeded
+        } else {
+            wizard::ClassifierSignIn::NotOffered {
+                name: p.name.clone().unwrap_or_else(|| provider.to_string()),
+                ways: Vec::new(),
+            }
+        };
+    };
+    let name = choice.name.clone();
+    let ways: Vec<String> = choice.methods.iter().map(|m| m.label.clone()).collect();
+    match crate::cli::portable_choices(vec![choice], false).pop() {
+        Some(c) => wizard::ClassifierSignIn::Offered(provider_row(cfg, c)),
+        None => wizard::ClassifierSignIn::NotOffered { name, ways },
+    }
+}
+
+/// A provider as the wizard offers it, with its ways in `c`.
+fn provider_row(cfg: &config::Config, c: telchar_core::providers::signin::Choice) -> ProviderRow {
+    ProviderRow {
+        untested: !telchar_core::providers::verified::verified(&c.id),
+        env_var: crate::cli::key_var(cfg, &c.id),
+        methods: c
+            .methods
+            .iter()
+            .map(|m| wizard::MethodRow {
+                label: m.label.clone(),
+                kind: m.kind,
+            })
+            .collect(),
+        key_page: c.key_page.map(str::to_string),
+        name: c.name,
+        id: c.id,
+    }
+}
+
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
 }
@@ -434,7 +494,7 @@ impl Backend for Real {
     }
 
     fn providers(&self) -> Vec<ProviderRow> {
-        use telchar_core::providers::{signin, verified};
+        use telchar_core::providers::signin;
         let Some(cfg) = self.config_of(&serde_json::json!({"providers": self.user.providers}))
         else {
             return Vec::new();
@@ -442,21 +502,7 @@ impl Backend for Real {
         let none = self.scratch.join("auth.json");
         crate::cli::portable_choices(signin::choices(&cfg, &none, &crate::cli::no_env()), false)
             .into_iter()
-            .map(|c| ProviderRow {
-                untested: !verified::verified(&c.id),
-                env_var: crate::cli::key_var(&cfg, &c.id),
-                methods: c
-                    .methods
-                    .iter()
-                    .map(|m| wizard::MethodRow {
-                        label: m.label.clone(),
-                        kind: m.kind,
-                    })
-                    .collect(),
-                key_page: c.key_page.map(str::to_string),
-                name: c.name,
-                id: c.id,
-            })
+            .map(|c| provider_row(&cfg, c))
             .collect()
     }
 
@@ -664,6 +710,17 @@ impl Backend for Real {
             classifier,
             missing: self.user.auto_mode_missing.clone(),
             copied: self.user.auto_mode.is_some(),
+        }
+    }
+
+    fn classifier_signin(&self, provider: &str) -> wizard::ClassifierSignIn {
+        match self.config_of(&serde_json::json!({"providers": self.user.providers})) {
+            Some(cfg) => classifier_signin(&cfg, &self.scratch.join("auth.json"), provider),
+            // Not known to need nothing: the review keeps its warning.
+            None => wizard::ClassifierSignIn::NotOffered {
+                name: provider.to_string(),
+                ways: Vec::new(),
+            },
         }
     }
 

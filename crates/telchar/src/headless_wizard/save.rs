@@ -47,6 +47,88 @@ impl Cred {
     }
 }
 
+impl Cred {
+    /// Whether saving writes it into the auth store.
+    pub fn writes(&self) -> bool {
+        matches!(self, Cred::Key(_) | Cred::Token(_) | Cred::OAuth(_))
+    }
+}
+
+/// The sign-in for auto mode's classifier (D113), when its provider isn't
+/// the agent's own and needs one: saved in the agent's own auth store
+/// under that provider, as its main sign-in is, never in its config.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassifierLogin {
+    pub provider: String,
+    /// [`Cred::None`]: skipped, so the agent goes without (and an earlier
+    /// one for it is removed).
+    pub cred: Cred,
+}
+
+/// Why a sign-in in the agent's auth store is removed when saving (D113).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// The user chose to remove the classifier's sign-in.
+    Chosen,
+    /// The same, for a sign-in the answers didn't record as the
+    /// classifier's (one left from an earlier provider, say).
+    ChosenUnrecorded,
+    /// The one recorded for the classifier, which no longer uses it.
+    Unused,
+}
+
+impl Removal {
+    /// Why, as the review and saving's notes say it.
+    pub fn why(self) -> &'static str {
+        match self {
+            Removal::Chosen => "you chose to remove it",
+            Removal::ChosenUnrecorded => {
+                "you chose to remove it (it wasn't recorded as the classifier's)"
+            }
+            Removal::Unused => "auto mode's classifier no longer uses it",
+        }
+    }
+
+    fn note(self, provider: &str) -> String {
+        format!("Removed its sign-in for {provider}: {}.", self.why())
+    }
+}
+
+/// The sign-ins saving removes from the agent's store (D113), for the
+/// final answers `a` (their `classifier_login` set) and the classifier's
+/// sign-in `classifier`: the classifier's provider's, when the user chose
+/// none for it and the store `has` one; and the one recorded before,
+/// `old`, once the classifier no longer uses it. Never the agent's own
+/// provider's.
+pub fn removals(
+    a: &Answers,
+    classifier: Option<&ClassifierLogin>,
+    old: Option<&str>,
+    has: &dyn Fn(&str) -> bool,
+) -> Vec<(String, Removal)> {
+    let main = a.provider.as_deref();
+    let mut out = Vec::new();
+    if let Some(c) = classifier
+        .filter(|c| c.cred == Cred::None && Some(c.provider.as_str()) != main && has(&c.provider))
+    {
+        let why = if old == Some(c.provider.as_str()) {
+            Removal::Chosen
+        } else {
+            Removal::ChosenUnrecorded
+        };
+        out.push((c.provider.clone(), why));
+    }
+    if let Some(q) = old.filter(|q| {
+        Some(*q) != a.classifier_login.as_deref()
+            && Some(*q) != main
+            && !out.iter().any(|(p, _)| p == q)
+            && has(q)
+    }) {
+        out.push((q.to_string(), Removal::Unused));
+    }
+    out
+}
+
 /// How the agent's signing is set up when saving.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignPlan {
@@ -71,6 +153,13 @@ pub struct Plan {
     /// Worktrees to remove, with their repositories: the clean ones of a
     /// repository taken off the list (D110). Their branches stay.
     pub prune: Vec<(PathBuf, PathBuf)>,
+    /// Auto mode's classifier's sign-in, when the classifier needs one of
+    /// its own (D113).
+    pub classifier: Option<ClassifierLogin>,
+    /// The sign-ins saving removes from its store, as the wizard worked
+    /// them out ([`removals`]); saving works them out again from what's
+    /// there.
+    pub removes: Vec<(String, Removal)>,
 }
 
 /// Where and how saving works.
@@ -123,7 +212,10 @@ pub fn files(plan: &Plan, layout: &Layout, places: &Places) -> Vec<String> {
         layout.config_dir().join("AGENTS.md").display().to_string(),
         layout.gitconfig().display().to_string(),
     ];
-    if matches!(plan.cred, Cred::Key(_) | Cred::Token(_) | Cred::OAuth(_)) {
+    if plan.cred.writes()
+        || plan.classifier.as_ref().is_some_and(|c| c.cred.writes())
+        || !plan.removes.is_empty()
+    {
         out.push(
             telchar_core::home::auth_file(&layout.home())
                 .display()
@@ -436,6 +528,14 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
         (SignPlan::YouSign, _) if a.has_key() => a.signing = Signing::default(),
         _ => {}
     }
+    // The classifier's sign-in saved last time, if any: removed below
+    // once nothing uses it.
+    let old_classifier = match plan.mode {
+        Mode::Update => agents::load(&ctx.root, &a.name)
+            .ok()
+            .and_then(|o| o.classifier_login),
+        Mode::New => None,
+    };
     (ctx.say)(&format!("Saving {}…", a.name));
     let saved = agents::save(&ctx.root, &a, plan.mode, &user);
     let layout = match saved {
@@ -484,8 +584,8 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
     // HOME).
     let home = layout.home();
     let auth = telchar_core::home::auth_file(&home);
-    let login = |kind: Kind, key: Option<Secret>| crate::cli::LoginRequest {
-        provider: a.provider.clone().unwrap_or_default(),
+    let login = |provider: &str, kind: Kind, key: Option<Secret>| crate::cli::LoginRequest {
+        provider: provider.to_string(),
         kind,
         key,
         answers: Default::default(),
@@ -498,33 +598,47 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
             quiet_io()
         }
     };
-    match &plan.cred {
-        Cred::Keep | Cred::None => {}
-        Cred::Key(k) => {
-            private_chain(&home, &[".local", "share", "telchar"])?;
-            crate::cli::run_login(
-                &auth,
-                &ctx.cwd,
-                Some(&home),
-                login(Kind::Key, Some(k.clone())),
-                io(),
-            )
+    // A classifier sign-in nothing uses or wants now, removed before the
+    // sign-ins that can fail are saved, so a failure never leaves a key
+    // the answers don't record. One that can't be removed stays recorded
+    // (saving again retries), and saving stops.
+    // A store that can't be read may hold anything: removing is tried, and
+    // fails the save rather than leave a key nothing records.
+    let unreadable = std::fs::read_to_string(&auth).is_ok_and(|t| {
+        serde_json::from_str::<serde_json::Value>(&t).map_or(true, |v| !v.is_object())
+    });
+    let has = |p: &str| unreadable || telchar_core::auth::entry_in(&auth, p).is_some();
+    for (p, why) in removals(
+        &a,
+        plan.classifier.as_ref(),
+        old_classifier.as_deref(),
+        &has,
+    ) {
+        if let Err(e) = telchar_core::auth::remove_in(&auth, &p) {
+            let mut kept = a.clone();
+            kept.classifier_login = Some(p.clone());
+            let recorded = agents::save_answers(&layout, &kept);
+            return Err(format!(
+                "removing its sign-in for {p} from {}: {e:#}{}",
+                auth.display(),
+                match recorded {
+                    Ok(()) => " (it's still recorded as auto mode's classifier's, so saving again removes it)".to_string(),
+                    Err(r) => format!(" (and recording it failed too: {r})"),
+                }
+            ));
+        }
+        notes.push(why.note(&p));
+    }
+    let main = a.provider.clone().unwrap_or_default();
+    save_cred(ctx, &home, &auth, &main, &plan.cred, &login, &io)
+        .await
+        .map_err(CredError::main)?;
+    // Auto mode's classifier's sign-in, beside it under its own provider
+    // (D113).
+    if let Some(c) = &plan.classifier {
+        save_cred(ctx, &home, &auth, &c.provider, &c.cred, &login, &io)
             .await
-            .map_err(|e| format!("saving its key: {e:#}"))?;
-        }
-        Cred::Token(t) => {
-            private_chain(&home, &[".local", "share", "telchar"])?;
-            crate::claude_token::save(&auth, &t.0).map_err(|e| format!("{e:#}"))?;
-        }
-        Cred::OAuth(kind) => {
-            private_chain(&home, &[".local", "share", "telchar"])?;
-            (ctx.say)("Signing it in, in the browser…");
-            let done =
-                crate::cli::run_login(&auth, &ctx.cwd, Some(&home), login(*kind, None), io())
-                    .await
-                    .map_err(|e| format!("signing it in: {e:#}"))?;
-            (ctx.say)(&done);
-        }
+            .map_err(|e| e.classifier(&c.provider))?;
     }
     for (file, value) in &secrets {
         let p = layout.secrets().join(file);
@@ -585,6 +699,75 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
         service,
         notes,
     })
+}
+
+/// Why saving a sign-in failed, worded for the main one or the
+/// classifier's.
+struct CredError(String, &'static str);
+
+impl CredError {
+    fn main(self) -> String {
+        format!("{} {}", self.1, self.0)
+    }
+
+    fn classifier(self, provider: &str) -> String {
+        format!(
+            "{} for auto mode's classifier ({provider}): {}",
+            self.1.trim_end_matches(':'),
+            self.0
+        )
+    }
+}
+
+/// Save `cred` for `provider` in the agent's auth store `auth` (in its
+/// `home`), through the logins `telchar auth login` uses.
+async fn save_cred(
+    ctx: &Ctx<'_>,
+    home: &Path,
+    auth: &Path,
+    provider: &str,
+    cred: &Cred,
+    login: &dyn Fn(&str, Kind, Option<Secret>) -> crate::cli::LoginRequest,
+    io: &dyn Fn() -> crate::cli::LoginIo,
+) -> Result<(), CredError> {
+    let chain = || {
+        private_chain(home, &[".local", "share", "telchar"]).map_err(|e| CredError(e, "saving:"))
+    };
+    match cred {
+        Cred::Keep | Cred::None => {}
+        Cred::Key(k) => {
+            chain()?;
+            crate::cli::run_login(
+                auth,
+                &ctx.cwd,
+                Some(home),
+                login(provider, Kind::Key, Some(k.clone())),
+                io(),
+            )
+            .await
+            .map_err(|e| CredError(format!("{e:#}"), "saving its key:"))?;
+        }
+        Cred::Token(t) => {
+            chain()?;
+            crate::claude_token::save(auth, &t.0)
+                .map_err(|e| CredError(format!("{e:#}"), "saving its token:"))?;
+        }
+        Cred::OAuth(kind) => {
+            chain()?;
+            (ctx.say)(&format!("Signing it in to {provider}, in the browser…"));
+            let done = crate::cli::run_login(
+                auth,
+                &ctx.cwd,
+                Some(home),
+                login(provider, *kind, None),
+                io(),
+            )
+            .await
+            .map_err(|e| CredError(format!("{e:#}"), "signing it in:"))?;
+            (ctx.say)(&done);
+        }
+    }
+    Ok(())
 }
 
 /// Git for the wizard's worktree commands (in tests, with the user's git

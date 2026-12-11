@@ -37,6 +37,9 @@ struct Fake {
     /// The user's setup (their `autoMode` and providers), for the
     /// classifier.
     setup: agents::UserSetup,
+    /// How each provider signs in for the classifier; any other is
+    /// offered a key.
+    classifier_signins: HashMap<String, ClassifierSignIn>,
 }
 
 fn fake() -> Fake {
@@ -143,6 +146,7 @@ fn fake() -> Fake {
         }),
         claude_problem: None,
         setup: agents::UserSetup::default(),
+        classifier_signins: HashMap::new(),
         _dir: dir,
     }
 }
@@ -259,6 +263,24 @@ impl Backend for Fake {
     }
     fn claude_problem(&self, _: &telchar_ai::claude_agent::Found) -> Option<String> {
         self.claude_problem.clone()
+    }
+    fn classifier_signin(&self, provider: &str) -> ClassifierSignIn {
+        self.classifier_signins
+            .get(provider)
+            .cloned()
+            .unwrap_or_else(|| {
+                ClassifierSignIn::Offered(ProviderRow {
+                    id: provider.into(),
+                    name: format!("The {provider} provider"),
+                    untested: true,
+                    methods: vec![MethodRow {
+                        label: "API key".into(),
+                        kind: Kind::Key,
+                    }],
+                    key_page: None,
+                    env_var: Some("JUDGE_API_KEY".into()),
+                })
+            })
     }
     fn classifier(&self, a: &Answers) -> ClassifierView {
         let l = Layout::new(&self.root, "worker").unwrap();
@@ -1932,4 +1954,715 @@ fn only_the_question_with_the_subscription_selected_can_install() {
     assert!(crate::claude_setup::picked_in_wizard(&w).is_some());
     press(&mut w, &b, KeyCode::Down);
     assert!(crate::claude_setup::picked_in_wizard(&w).is_none());
+}
+
+/// The fake backend with the user's `autoMode.model` on `judge`.
+fn judged() -> Fake {
+    let mut b = fake();
+    b.setup = setup(&b, Some(serde_json::json!({"model": "judge/small"})));
+    b
+}
+
+/// A wizard for `worker` on `gateway` on the permissions screen, asks set
+/// to auto mode.
+fn at_permissions(b: &mut Fake, existing: Option<Answers>) -> Wizard {
+    let mut w = Wizard::new(b, Some("worker"), existing.clone());
+    if existing.is_some() {
+        // Changing it: Enter through to the permissions.
+        for _ in 0..40 {
+            if w.screen == Screen::Permissions {
+                break;
+            }
+            enter(&mut w, b);
+        }
+    } else {
+        to_review_from(&mut w, b);
+        press(&mut w, b, KeyCode::Esc);
+        press(&mut w, b, KeyCode::Esc);
+    }
+    assert_eq!(w.screen, Screen::Permissions, "{}", w.note);
+    w.a.asks = Asks::AutoMode;
+    w
+}
+
+/// An agent `worker` on `gateway` in auto mode, saved with a sign-in for
+/// its classifier's provider `judge`.
+fn with_classifier_login(b: &mut Fake) -> Answers {
+    b.agents = vec!["worker".into()];
+    b.logins = vec![
+        ("worker".into(), "gateway".into()),
+        ("worker".into(), "judge".into()),
+    ];
+    let mut a = Answers::new("worker");
+    a.add_repository(Repository::named_from(b.repo.clone()));
+    a.provider = Some("gateway".into());
+    a.model = Some("m-old".into());
+    a.asks = Asks::AutoMode;
+    a.classifier_login = Some("judge".into());
+    a.path = Some("/saved/path".into());
+    a
+}
+
+fn saved(w: &mut Wizard, b: &Fake) -> Box<Plan> {
+    assert_eq!(w.screen, Screen::Review, "{}", w.note);
+    match enter(w, b) {
+        Action::Save(p) => p,
+        other => panic!("{other:?}: {}", w.note),
+    }
+}
+
+/// D113 (#273): the classifier's sign-in is asked only with asks
+/// `auto-mode`, on Telchar's tools, with the classifier on a provider
+/// other than the agent's, not local, that needs a sign-in; each
+/// condition not met goes straight on to the identity.
+#[test]
+fn the_classifier_signin_step_appears_only_when_it_is_needed() {
+    let mut b = judged();
+    let mut w = at_permissions(&mut b, None);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierSignIn, "{}", w.note);
+    let t = text(&w, &b);
+    assert!(t.contains("judge/small (your autoMode.model)"), "{t}");
+    assert!(t.contains("The judge provider"), "{t}");
+
+    // Asks isn't auto mode.
+    for asks in [Asks::Sender, Asks::Auto] {
+        let mut w = at_permissions(&mut b, None);
+        w.a.asks = asks;
+        enter(&mut w, &b);
+        assert_eq!(w.screen, Screen::Identity, "{asks:?}");
+        assert!(w.classifier_signin.is_none());
+    }
+    // Claude Code's own tools: its own auto mode, no classifier of ours.
+    for tools in [None, Some(ClaudeTools::Claude)] {
+        let mut w = at_permissions(&mut b, None);
+        w.a.provider = Some("claude-agent".into());
+        w.a.model = Some("some-model".into());
+        w.a.claude_tools = tools;
+        enter(&mut w, &b);
+        assert_eq!(w.screen, Screen::Identity, "{tools:?}");
+    }
+    // On Telchar's tools there, it is asked.
+    let mut w = at_permissions(&mut b, None);
+    w.a.provider = Some("claude-agent".into());
+    w.a.model = Some("some-model".into());
+    w.a.claude_tools = Some(ClaudeTools::Telchar);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierSignIn);
+    // The classifier on the agent's own provider: its sign-in serves.
+    let mut w = at_permissions(&mut b, None);
+    w.a.provider = Some("judge".into());
+    w.a.model = Some("small".into());
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity);
+    // A local classifier.
+    b.setup = setup(&b, Some(serde_json::json!({"model": "nearby/small"})));
+    let mut w = at_permissions(&mut b, None);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity);
+    // A provider that needs nothing to sign in to.
+    b.setup = setup(&b, Some(serde_json::json!({"model": "judge/small"})));
+    b.classifier_signins
+        .insert("judge".into(), ClassifierSignIn::NotNeeded);
+    let mut w = at_permissions(&mut b, None);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity);
+    assert!(!w.review(&b).iter().any(|l| l.contains("sign-in for judge")));
+    // No classifier at all.
+    b.classifier_signins.clear();
+    b.setup = setup(&b, None);
+    let mut w = at_permissions(&mut b, None);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity);
+}
+
+/// D113 (#273): the step is step 7 of 9, the ones after it move up one,
+/// and Esc walks back through it, its way-in screen included.
+#[test]
+fn the_classifier_signin_has_its_step_and_esc_goes_back_through_it() {
+    let mut b = judged();
+    let mut w = at_permissions(&mut b, None);
+    assert!(text(&w, &b).contains("Step 6 of 8"));
+    // Choosing auto mode counts it at once.
+    w.a.asks = Asks::Auto;
+    to_row(&mut w, &b, RowId::Asks);
+    press(&mut w, &b, KeyCode::Right);
+    assert_eq!(w.a.asks, Asks::AutoMode);
+    assert!(text(&w, &b).contains("Step 6 of 9"), "{}", text(&w, &b));
+    enter(&mut w, &b);
+    assert!(text(&w, &b).contains("Step 7 of 9: Sign in for auto mode's classifier"));
+    typed(&mut w, &b, "judge-SECRET-key");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity);
+    assert!(text(&w, &b).contains("Step 8 of 9: Identity and signing"));
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review);
+    assert!(text(&w, &b).contains("Step 9 of 9: Review"));
+    let mut seen = vec![w.screen];
+    for _ in 0..3 {
+        press(&mut w, &b, KeyCode::Esc);
+        seen.push(w.screen);
+    }
+    assert_eq!(
+        seen,
+        vec![
+            Screen::Review,
+            Screen::Identity,
+            Screen::ClassifierSignIn,
+            Screen::Permissions
+        ]
+    );
+    // Back on it, what was given is still the draft; Enter goes on.
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierSignIn);
+    assert_eq!(
+        w.classifier_cred,
+        Cred::Key(Secret("judge-SECRET-key".into()))
+    );
+    // Switched off, it's gone from the count and the way.
+    press(&mut w, &b, KeyCode::Esc);
+    to_row(&mut w, &b, RowId::Asks);
+    press(&mut w, &b, KeyCode::Right);
+    assert_eq!(w.a.asks, Asks::Sender);
+    assert!(text(&w, &b).contains("Step 6 of 8"));
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity);
+    assert!(text(&w, &b).contains("Step 7 of 8"));
+
+    // A provider with more than one way in: its own way-in screen first,
+    // then the sign-in, and back.
+    let mut b = judged();
+    let oauthy = b.providers[3].clone();
+    b.classifier_signins
+        .insert("judge".into(), ClassifierSignIn::Offered(oauthy));
+    let mut w = at_permissions(&mut b, None);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierMethod);
+    let t = text(&w, &b);
+    assert!(t.contains("Step 7 of 9: Sign in for auto mode's classifier: how it signs in"));
+    assert!(t.contains("Browser") && t.contains("API key"), "{t}");
+    assert!(t.contains(Source::Skip.label()), "{t}");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierSignIn);
+    assert_eq!(w.source, Source::OAuth);
+    assert!(text(&w, &b).contains("Step 7 of 9"));
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::ClassifierMethod);
+    press(&mut w, &b, KeyCode::Down);
+    enter(&mut w, &b);
+    assert_eq!(w.source, Source::Paste);
+    typed(&mut w, &b, "judge-SECRET-key");
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    let p = saved(&mut w, &b);
+    assert_eq!(
+        p.classifier,
+        Some(ClassifierLogin {
+            provider: "judge".into(),
+            cred: Cred::Key(Secret("judge-SECRET-key".into()))
+        })
+    );
+    // The browser's way: an OAuth login when saving, for judge.
+    let mut w = at_permissions(&mut b, None);
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    let p = saved(&mut w, &b);
+    assert_eq!(
+        p.classifier.unwrap().cred,
+        Cred::OAuth(Kind::Browser { paste: true })
+    );
+    assert_eq!(p.answers.classifier_login.as_deref(), Some("judge"));
+}
+
+/// D113 (#273): the sign-in is the main step's: a key pasted (never
+/// shown) or from a variable; saved as a second sign-in in the plan,
+/// recorded in the answers, and the review's key warning gone.
+#[test]
+fn the_classifier_signin_takes_a_key_like_the_main_one() {
+    let mut b = judged();
+    b.env
+        .insert("JUDGE_API_KEY".into(), "judge-from-env-SECRET".into());
+    let mut w = at_permissions(&mut b, None);
+    enter(&mut w, &b);
+    assert_eq!(
+        w.sources(&b),
+        vec![Source::Paste, Source::EnvVar, Source::Skip]
+    );
+    assert_eq!(w.source, Source::Paste);
+    // Nothing pasted: stays.
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierSignIn);
+    assert!(w.note.contains("paste it first"), "{}", w.note);
+    to_row(&mut w, &b, RowId::CredSource);
+    press(&mut w, &b, KeyCode::Right);
+    assert_eq!(w.source, Source::EnvVar);
+    press(&mut w, &b, KeyCode::Down);
+    assert!(text(&w, &b).contains("such as JUDGE_API_KEY"));
+    typed(&mut w, &b, "JUDGE_API_KEY");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity, "{}", w.note);
+    enter(&mut w, &b);
+    let review = w.review(&b).join("\n");
+    assert!(!review.contains("judge-from-env-SECRET"), "{review}");
+    assert!(
+        review.contains("its sign-in for judge: an API key (not shown), saved in its auth store"),
+        "{review}"
+    );
+    assert!(!review.contains("each check fails"), "{review}");
+    let p = saved(&mut w, &b);
+    assert_eq!(p.cred, Cred::Key(Secret("sk-pasted-SECRET".into())));
+    assert_eq!(
+        p.classifier,
+        Some(ClassifierLogin {
+            provider: "judge".into(),
+            cred: Cred::Key(Secret("judge-from-env-SECRET".into()))
+        })
+    );
+    assert_eq!(p.answers.classifier_login.as_deref(), Some("judge"));
+    // Its auth store is among the files it writes, its config never
+    // holds the key.
+    let l = Layout::new(&b.root, "worker").unwrap();
+    let mut q = (*p).clone();
+    q.cred = Cred::Keep;
+    let files = super::super::save::files(&q, &l, &b.places());
+    assert!(files.iter().any(|f| f.ends_with("auth.json")), "{files:?}");
+}
+
+/// D113 (#273): the step can be skipped (from its form or its way-in
+/// screen); the review then keeps the warning, and the plan has no
+/// sign-in for it.
+#[test]
+fn skipping_the_classifier_signin_keeps_the_warning() {
+    let mut b = judged();
+    let mut w = at_permissions(&mut b, None);
+    enter(&mut w, &b);
+    to_row(&mut w, &b, RowId::CredSource);
+    press(&mut w, &b, KeyCode::Left);
+    assert_eq!(w.source, Source::Skip);
+    assert!(text(&w, &b).contains(Source::Skip.label()));
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity, "{}", w.note);
+    enter(&mut w, &b);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains("The agent has no sign-in for judge: unless judge needs no key, each check fails and the action is blocked"),
+        "{review}"
+    );
+    assert!(
+        review.contains("its sign-in for judge: none, skipped"),
+        "{review}"
+    );
+    let p = saved(&mut w, &b);
+    assert_eq!(
+        p.classifier,
+        Some(ClassifierLogin {
+            provider: "judge".into(),
+            cred: Cred::None
+        })
+    );
+    assert_eq!(p.answers.classifier_login, None);
+    // Nothing is written for it: with no main key either, no auth store.
+    let mut q = (*p).clone();
+    q.cred = Cred::None;
+    let l = Layout::new(&b.root, "worker").unwrap();
+    let files = super::super::save::files(&q, &l, &b.places());
+    assert!(!files.iter().any(|f| f.ends_with("auth.json")), "{files:?}");
+
+    // Skipped from the way-in screen.
+    let oauthy = b.providers[3].clone();
+    b.classifier_signins
+        .insert("judge".into(), ClassifierSignIn::Offered(oauthy));
+    let mut w = at_permissions(&mut b, None);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierMethod);
+    press(&mut w, &b, KeyCode::Down);
+    press(&mut w, &b, KeyCode::Down);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity);
+    enter(&mut w, &b);
+    assert!(w.review(&b).iter().any(|l| l.contains("each check fails")));
+    assert_eq!(saved(&mut w, &b).classifier.unwrap().cred, Cred::None);
+}
+
+/// D113 (#273): a provider whose only ways in rest on the user's own
+/// files isn't offered, as on the provider step: the step says so
+/// plainly, and only skipping is left.
+#[test]
+fn a_classifier_provider_with_no_way_in_for_an_agent_says_so() {
+    let mut b = judged();
+    b.classifier_signins.insert(
+        "judge".into(),
+        ClassifierSignIn::NotOffered {
+            name: "Judge Cloud".into(),
+            ways: vec!["AWS profile".into()],
+        },
+    );
+    let mut w = at_permissions(&mut b, None);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierSignIn);
+    let t = text(&w, &b);
+    assert!(
+        t.contains(
+            "Judge Cloud signs in only with AWS profile, which rests on files in your own home"
+        ),
+        "{t}"
+    );
+    assert_eq!(w.sources(&b), vec![Source::Skip]);
+    assert_eq!(w.source, Source::Skip);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity);
+    enter(&mut w, &b);
+    assert!(w.review(&b).iter().any(|l| l.contains("each check fails")));
+    assert_eq!(saved(&mut w, &b).classifier.unwrap().cred, Cred::None);
+}
+
+/// D113 (#273): changing an agent whose store has a sign-in for the
+/// classifier's provider offers exactly three choices, on the way-in
+/// list and the sign-in screen: keep it (the default), replace it, or
+/// remove it; straight to the review (the dashboard's `r`), it's kept.
+#[test]
+fn a_rerun_offers_to_keep_replace_or_remove_the_classifier_signin() {
+    let mut b = judged();
+    let a = with_classifier_login(&mut b);
+    let mut w = at_permissions(&mut b, Some(a.clone()));
+    assert!(
+        text(&w, &b).contains("Step 6 of 9"),
+        "counted from the start"
+    );
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierMethod);
+    assert_eq!(
+        w.classifier_choices(),
+        vec![
+            ClassifierChoice::Keep,
+            ClassifierChoice::Way(0),
+            ClassifierChoice::Remove
+        ]
+    );
+    assert_eq!(w.cursor, 0, "keeping it is the default");
+    let t = text(&w, &b);
+    for row in [
+        "keep its saved sign-in",
+        "replace it: API key",
+        "remove its saved sign-in for judge (each check then fails)",
+    ] {
+        assert!(t.contains(row), "{row}: {t}");
+    }
+    assert!(!t.contains(Source::Skip.label()), "{t}");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity);
+    enter(&mut w, &b);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains("its sign-in for judge: its saved sign-in, as it is"),
+        "{review}"
+    );
+    assert!(!review.contains("each check fails"), "{review}");
+    assert!(!review.contains("Removed       its sign-in"), "{review}");
+    let p = saved(&mut w, &b);
+    assert_eq!(p.classifier.unwrap().cred, Cred::Keep);
+    assert!(p.removes.is_empty());
+    assert_eq!(p.answers, a, "nothing changed, nothing differs");
+
+    // Replaced: the way picked, its sign-in screen starts on it, and
+    // offers the same three.
+    let mut w = at_permissions(&mut b, Some(a.clone()));
+    enter(&mut w, &b);
+    press(&mut w, &b, KeyCode::Down);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierSignIn);
+    assert_eq!(
+        w.sources(&b),
+        vec![Source::Keep, Source::Paste, Source::EnvVar, Source::Remove]
+    );
+    assert_eq!(w.source, Source::Paste);
+    typed(&mut w, &b, "judge-NEW-key");
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    let p = saved(&mut w, &b);
+    assert_eq!(
+        p.classifier.unwrap().cred,
+        Cred::Key(Secret("judge-NEW-key".into()))
+    );
+    assert_eq!(p.answers.classifier_login.as_deref(), Some("judge"));
+
+    // Removed, from the list.
+    let mut w = at_permissions(&mut b, Some(a.clone()));
+    enter(&mut w, &b);
+    press(&mut w, &b, KeyCode::Down);
+    press(&mut w, &b, KeyCode::Down);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity);
+    enter(&mut w, &b);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains("Removed       its sign-in for judge: you chose to remove it"),
+        "{review}"
+    );
+    assert!(
+        review.contains("its sign-in for judge: none: its saved one is removed when saving"),
+        "{review}"
+    );
+    assert!(review.contains("each check fails"), "{review}");
+    let p = saved(&mut w, &b);
+    assert_eq!(p.removes, vec![("judge".to_string(), Removal::Chosen)]);
+    assert_eq!(p.answers.classifier_login, None);
+    // Only removing changes its auth store: listed all the same.
+    assert_eq!(p.cred, Cred::Keep);
+    let l = Layout::new(&b.root, "worker").unwrap();
+    let files = super::super::save::files(&p, &l, &b.places());
+    assert!(files.iter().any(|f| f.ends_with("auth.json")), "{files:?}");
+
+    // Removed, from the sign-in screen.
+    let mut w = at_permissions(&mut b, Some(a.clone()));
+    enter(&mut w, &b);
+    press(&mut w, &b, KeyCode::Down);
+    enter(&mut w, &b);
+    to_row(&mut w, &b, RowId::CredSource);
+    press(&mut w, &b, KeyCode::Left);
+    press(&mut w, &b, KeyCode::Left);
+    assert_eq!(w.source, Source::Remove);
+    assert!(text(&w, &b).contains("remove its saved sign-in for judge"));
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    let p = saved(&mut w, &b);
+    assert_eq!(p.removes, vec![("judge".to_string(), Removal::Chosen)]);
+
+    // Straight to the review: kept.
+    let mut w = Wizard::new(&b, Some("worker"), Some(a.clone()));
+    w.open_repositories(&b);
+    enter(&mut w, &b);
+    let p = saved(&mut w, &b);
+    assert_eq!(p.classifier.unwrap().cred, Cred::Keep);
+    assert_eq!(p.answers.classifier_login.as_deref(), Some("judge"));
+}
+
+/// D113 (#273): a sign-in for the classifier's provider the answers
+/// don't record (one left from when it was the agent's own provider) is
+/// offered the same three choices, and removing it says it wasn't
+/// recorded; the review never says the agent has none while its store
+/// holds one.
+#[test]
+fn an_unrecorded_signin_for_the_classifiers_provider_can_be_kept_or_removed() {
+    let mut b = judged();
+    let mut a = with_classifier_login(&mut b);
+    a.classifier_login = None;
+    let mut w = at_permissions(&mut b, Some(a.clone()));
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierMethod);
+    assert_eq!(w.classifier_choices()[0], ClassifierChoice::Keep);
+    assert!(!text(&w, &b).contains(Source::Skip.label()));
+    press(&mut w, &b, KeyCode::Down);
+    press(&mut w, &b, KeyCode::Down);
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains(
+            "Removed       its sign-in for judge: you chose to remove it (it wasn't recorded as the classifier's)"
+        ),
+        "{review}"
+    );
+    assert!(!review.contains("none, skipped"), "{review}");
+    let p = saved(&mut w, &b);
+    assert_eq!(
+        p.removes,
+        vec![("judge".to_string(), Removal::ChosenUnrecorded)]
+    );
+    // Kept, it's recorded from now on.
+    let mut w = at_permissions(&mut b, Some(a.clone()));
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    assert_eq!(
+        saved(&mut w, &b).answers.classifier_login.as_deref(),
+        Some("judge")
+    );
+}
+
+/// D113 (#273): switching away from auto mode, or to a classifier on the
+/// agent's own provider, drops the classifier's sign-in; one that's now
+/// the agent's own sign-in stays.
+#[test]
+fn switching_away_drops_the_classifier_signin() {
+    let mut b = judged();
+    let a = with_classifier_login(&mut b);
+    // Asks no longer auto mode.
+    let mut w = at_permissions(&mut b, Some(a.clone()));
+    w.a.asks = Asks::Sender;
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity);
+    enter(&mut w, &b);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains(
+            "Removed       its sign-in for judge: auto mode's classifier no longer uses it"
+        ),
+        "{review}"
+    );
+    let p = saved(&mut w, &b);
+    assert_eq!(p.classifier, None);
+    assert_eq!(p.answers.classifier_login, None);
+    assert_eq!(p.removes, vec![("judge".to_string(), Removal::Unused)]);
+    // The classifier on the agent's own provider now.
+    b.setup = setup(
+        &b,
+        Some(serde_json::json!({"model": "gateway/vendor-model"})),
+    );
+    let mut w = at_permissions(&mut b, Some(a.clone()));
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity);
+    enter(&mut w, &b);
+    assert!(w.review(&b).iter().any(|l| l.contains(
+        "Removed       its sign-in for judge: auto mode's classifier no longer uses it"
+    )));
+    let p = saved(&mut w, &b);
+    assert_eq!((p.classifier, p.answers.classifier_login), (None, None));
+    // The agent moved onto judge itself: that sign-in is its own now.
+    b.setup = setup(&b, Some(serde_json::json!({"model": "judge/small"})));
+    let mut w = at_permissions(&mut b, Some(a.clone()));
+    w.a.provider = Some("judge".into());
+    w.a.model = Some("small".into());
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity);
+    enter(&mut w, &b);
+    assert!(!w.review(&b).iter().any(|l| l.contains("Removed")));
+    let p = saved(&mut w, &b);
+    assert_eq!(p.answers.classifier_login, None);
+    assert!(p.removes.is_empty());
+}
+
+/// D113 (#273): a provider the sign-in picker doesn't list, and that
+/// isn't local, isn't offered: the step says so and the review keeps its
+/// warning, unless the agent has a sign-in for it.
+#[test]
+fn an_unlisted_classifier_provider_keeps_the_warning() {
+    let mut b = judged();
+    b.classifier_signins.insert(
+        "judge".into(),
+        ClassifierSignIn::NotOffered {
+            name: "Judge on a cloud".into(),
+            ways: vec![],
+        },
+    );
+    let mut w = at_permissions(&mut b, None);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierSignIn);
+    let t = text(&w, &b);
+    assert!(
+        t.contains(
+            "Judge on a cloud isn't among the providers Telchar can sign an agent in to here"
+        ),
+        "{t}"
+    );
+    assert_eq!(w.sources(&b), vec![Source::Skip]);
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    assert!(w.review(&b).iter().any(|l| l.contains("each check fails")));
+    // With a sign-in for it: no warning, and keep or remove.
+    b.logins.push(("worker".into(), "judge".into()));
+    let mut w = at_permissions(&mut b, None);
+    enter(&mut w, &b);
+    assert_eq!(w.sources(&b), vec![Source::Keep, Source::Remove]);
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    assert!(!w.review(&b).iter().any(|l| l.contains("each check fails")));
+}
+
+/// D113 (#273): the step count follows the answers as they change: a
+/// re-run moved onto the classifier's provider, or Claude Code's tools
+/// changed, counts again at once.
+#[test]
+fn the_step_count_follows_the_provider_and_tools() {
+    let mut b = judged();
+    let a = with_classifier_login(&mut b);
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    assert!(text(&w, &b).contains("of 9"));
+    for _ in 0..40 {
+        if w.screen == Screen::Model {
+            break;
+        }
+        enter(&mut w, &b);
+    }
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+    w.a.provider = Some("judge".into());
+    w.a.model = Some("small".into());
+    press(&mut w, &b, KeyCode::Esc);
+    assert!(text(&w, &b).contains("Step 4 of 8"), "{}", text(&w, &b));
+    // Claude Code's tools: Telchar's ask it, Claude Code's own don't.
+    w.a.provider = Some("claude-agent".into());
+    w.a.model = Some("some-model".into());
+    w.a.claude_tools = Some(ClaudeTools::Telchar);
+    for _ in 0..40 {
+        if w.screen == Screen::Mode {
+            break;
+        }
+        enter(&mut w, &b);
+    }
+    assert_eq!(w.screen, Screen::Mode, "{}", w.note);
+    assert!(text(&w, &b).contains("Step 5 of 9"), "{}", text(&w, &b));
+    to_row(&mut w, &b, RowId::ClaudeTools);
+    press(&mut w, &b, KeyCode::Right);
+    assert_eq!(w.a.claude_tools, None);
+    assert!(text(&w, &b).contains("Step 5 of 8"), "{}", text(&w, &b));
+}
+
+/// D113 (#273): straight to the review (the dashboard's `r`) with no
+/// sign-in for the classifier, the review says it wasn't asked and how
+/// to add one, beside the warning.
+#[test]
+fn straight_to_the_review_says_the_classifier_signin_wasnt_asked() {
+    let mut b = judged();
+    let mut a = with_classifier_login(&mut b);
+    a.classifier_login = None;
+    b.logins.retain(|(_, p)| p != "judge");
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    w.open_repositories(&b);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains("its sign-in for judge: none: not asked. To add one, change the agent (Enter on it in telchar headless) and sign it in at step 7"),
+        "{review}"
+    );
+    assert!(review.contains("each check fails"), "{review}");
+    assert!(!review.contains("none, skipped"), "{review}");
+}
+
+/// D113 (#273): a re-run of an agent in auto mode already, with no
+/// sign-in for its classifier, starts on skipping, so Enter all the way
+/// through schedules no browser login.
+#[test]
+fn a_rerun_without_a_classifier_signin_starts_on_skip() {
+    let mut b = judged();
+    let oauthy = b.providers[3].clone();
+    b.classifier_signins
+        .insert("judge".into(), ClassifierSignIn::Offered(oauthy));
+    let mut a = with_classifier_login(&mut b);
+    a.classifier_login = None;
+    b.logins.retain(|(_, p)| p != "judge");
+    let mut w = at_permissions(&mut b, Some(a.clone()));
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierMethod);
+    assert_eq!(
+        w.classifier_choices().get(w.cursor),
+        Some(&ClassifierChoice::Skip)
+    );
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    let p = saved(&mut w, &b);
+    assert_eq!(p.classifier.unwrap().cred, Cred::None);
+    // One way in: the sign-in screen starts on skipping too.
+    b.classifier_signins.clear();
+    let mut w = at_permissions(&mut b, Some(a.clone()));
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::ClassifierSignIn);
+    assert_eq!(w.source, Source::Skip);
+    // A new agent starts on the first way in.
+    b.agents.clear();
+    let mut w = at_permissions(&mut b, None);
+    enter(&mut w, &b);
+    assert_eq!(w.source, Source::Paste);
 }
