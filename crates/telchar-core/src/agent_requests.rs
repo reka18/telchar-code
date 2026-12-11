@@ -815,14 +815,10 @@ pub fn progress_note(a: &Answers, t: &Target, wt: &Worktree, home: Option<&Path>
     s
 }
 
-/// How a request's place line ([`place_line`]) starts, so a transcript
-/// rebuilt from history can tell it from the body (`crate::bus::unframe`).
-pub const PLACE_START: &str = "[Telchar: this request works in the repository ";
-
 /// The line Telchar writes first in the framed request: where it runs.
 pub fn place_line(t: &Target, wt: &Worktree) -> String {
     format!(
-        "{PLACE_START}{} ({}), in the worktree {} on the branch {}, starting in {}. Work and commit only there, and don't push.]",
+        "[Telchar: this request works in the repository {} ({}), in the worktree {} on the branch {}, starting in {}. Work and commit only there, and don't push.]",
         t.repo.name,
         t.repo.path.display(),
         wt.dir.display(),

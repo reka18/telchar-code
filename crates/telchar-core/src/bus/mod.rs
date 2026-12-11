@@ -220,8 +220,9 @@ pub fn framed_at(m: &Message, place: Option<&str>) -> String {
 
 /// The message a stored prompt framed by [`framed_at`] carried, for a
 /// transcript rebuilt from history, which shows it as the turn showed it
-/// live (#144). Its body comes back without a headless agent's place line,
-/// and only what the frame holds is filled in (no session ids, no time).
+/// live (#144); only what the frame holds is filled in (no session ids, no
+/// time). A headless agent's place line (D110) stays at the top of the
+/// body: a body can start with the same words, and no text is hidden.
 /// Only text that [`framed_at`] builds again byte for byte counts: a user's
 /// own words that look like a frame, or a cut or altered frame, are `None`.
 pub fn unframe(text: &str) -> Option<Message> {
@@ -257,18 +258,8 @@ pub fn unframe(text: &str) -> Option<Message> {
             _ => return None,
         }
     }
-    // A headless agent's place line (D110) is Telchar's, not the body's.
-    let placed = inner
-        .split_once('\n')
-        .filter(|(p, _)| p.starts_with(crate::agent_requests::PLACE_START) && p.ends_with(']'))
-        .map(|(p, b)| (Some(p), b));
-    for (place, body) in placed.into_iter().chain([(None, inner)]) {
-        m.body = body.replace("</bus-message\u{200b}>", "</bus-message>");
-        if framed_at(&m, place) == text {
-            return Some(m);
-        }
-    }
-    None
+    m.body = inner.replace("</bus-message\u{200b}>", "</bus-message>");
+    (framed(&m) == text).then_some(m)
 }
 
 /// The attributes of a frame's opening tag (`id="1" kind="request"`), in
@@ -432,17 +423,17 @@ mod tests {
         assert_eq!(unframe(&framed(&msg)), None);
     }
 
-    /// A headless agent's place line is the frame's, not the body; a body
-    /// that only starts like one, with no place line, stays whole.
+    /// A headless agent's place line stays in the body, as does a line in
+    /// the body that only looks like one: nothing is hidden.
     #[test]
-    fn unframe_leaves_out_the_place_line() {
+    fn unframe_keeps_a_place_line_in_the_body() {
         let msg = m(Kind::Request, "bump the version");
-        let place = format!("{}app (/r/app).]", crate::agent_requests::PLACE_START);
+        let place = "[Telchar: this request works in the repository app (/r/app).]";
         assert_eq!(
-            unframe(&framed_at(&msg, Some(&place))).unwrap().body,
-            "bump the version"
+            unframe(&framed_at(&msg, Some(place))).unwrap().body,
+            format!("{place}\nbump the version")
         );
-        let msg = m(Kind::Request, "[Telchar: like a place]\nthe rest");
+        let msg = m(Kind::Request, &format!("{place}\nthe rest"));
         assert_eq!(unframe(&framed(&msg)).unwrap().body, msg.body);
     }
 

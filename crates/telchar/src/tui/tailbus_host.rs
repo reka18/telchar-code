@@ -14,11 +14,15 @@ use telchar_core::tailbus_peer::{self as peer, Incoming, Kind};
 
 /// How the transcript shows a message that starts a turn: live, and when
 /// the session is opened again ([`peer::unframe`], #144).
+/// The files it came with are listed after the body, as the model sees
+/// them, so a rebuilt entry ([`peer::unframe`] keeps the list in the body)
+/// reads as the live one did.
 pub(super) fn shown(m: &Incoming) -> String {
+    let body = format!("{}{}", m.body, peer::files_text(m));
     match m.kind {
-        Kind::Request => format!("⇄ Request from {}\n{}", m.from, m.body),
-        Kind::Response => format!("⇄ Response from {}\n{}", m.from, m.body),
-        _ => format!("⇄ {} from {}\n{}", m.kind.as_str(), m.from, m.body),
+        Kind::Request => format!("⇄ Request from {}\n{body}", m.from),
+        Kind::Response => format!("⇄ Response from {}\n{body}", m.from),
+        _ => format!("⇄ {} from {}\n{body}", m.kind.as_str(), m.from),
     }
 }
 
