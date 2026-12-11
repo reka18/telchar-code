@@ -9,9 +9,12 @@
 //! default and how many requests run at once), provider (its URL, how it
 //! signs in, the credential, the model and the effort), agent and mode,
 //! what it may do without asking, identity and signing, and the review.
+//! A ninth, after what it may do, signs it in for auto mode's classifier
+//! when the classifier is on another provider that needs a sign-in
+//! (D113, [`classifier_step`]).
 //! Esc goes back a screen; Enter checks the screen's answers and goes on.
 
-use super::save::{Cred, Plan, SignPlan};
+use super::save::{ClassifierLogin, Cred, Plan, SignPlan};
 use super::signing::SecretKey;
 use crate::cli::Secret;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -128,6 +131,23 @@ pub trait Backend {
     /// What would classify for the agent with answers `a` in auto mode
     /// (D113), from the copy of the user's `autoMode` its config gets.
     fn classifier(&self, a: &Answers) -> ClassifierView;
+    /// How an agent can sign in to `provider` for auto mode's classifier
+    /// (D113): the ways in the provider step would offer for it.
+    fn classifier_signin(&self, provider: &str) -> ClassifierSignIn;
+}
+
+/// How an agent signs in to auto mode's classifier's provider (D113).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClassifierSignIn {
+    /// It needs nothing to sign in to (a local server, say).
+    NotNeeded,
+    /// The ways in an agent can use on its own, as the provider step
+    /// offers them.
+    Offered(ProviderRow),
+    /// Only ways in that rest on files in the user's own home (an AWS
+    /// profile, Google's or the Azure CLI's login), which the provider
+    /// step doesn't offer either: the provider's name and those ways.
+    NotOffered { name: String, ways: Vec<String> },
 }
 
 /// What the keys on the repositories screen go to.
@@ -165,13 +185,18 @@ pub enum Screen {
     Effort,
     Mode,
     Permissions,
+    /// Auto mode's classifier's provider: how it signs in (D113).
+    ClassifierMethod,
+    /// Auto mode's classifier's provider: its sign-in (D113).
+    ClassifierSignIn,
     Identity,
     Review,
     Done,
 }
 
 impl Screen {
-    /// Its step, of eight.
+    /// Its step, of eight, without the classifier's sign-in
+    /// ([`Wizard::step`] counts it).
     pub fn step(self) -> usize {
         match self {
             Screen::Name => 1,
@@ -186,7 +211,7 @@ impl Screen {
             | Screen::Effort => 4,
             Screen::Mode => 5,
             Screen::Permissions => 6,
-            Screen::Identity => 7,
+            Screen::ClassifierMethod | Screen::ClassifierSignIn | Screen::Identity => 7,
             Screen::Review | Screen::Done => 8,
         }
     }
@@ -205,6 +230,8 @@ impl Screen {
             Screen::Effort => "Provider: effort",
             Screen::Mode => "Agent and mode",
             Screen::Permissions => "What it may do without asking",
+            Screen::ClassifierMethod => "Sign in for auto mode's classifier: how it signs in",
+            Screen::ClassifierSignIn => "Sign in for auto mode's classifier",
             Screen::Identity => "Identity and signing",
             Screen::Review => "Review",
             Screen::Done => "Done",
@@ -239,11 +266,14 @@ pub enum Source {
     EnvVar,
     SetupToken,
     OAuth,
+    /// No sign-in (auto mode's classifier's step only).
+    Skip,
 }
 
 impl Source {
     fn label(self) -> &'static str {
         match self {
+            Source::Skip => "skip: the agent gets no sign-in for it",
             Source::Keep => "keep its saved sign-in",
             Source::Paste => "paste it (not shown)",
             Source::EnvVar => "from an environment variable",
@@ -440,6 +470,45 @@ pub struct Wizard {
     /// What would classify in auto mode (D113), worked out on entering
     /// the permissions and review screens.
     pub classifier: Option<ClassifierView>,
+    /// Auto mode's classifier's provider and how it signs in, when the
+    /// wizard asks a sign-in for it (D113): worked out with
+    /// [`Wizard::classifier`] ([`classifier_step`]).
+    pub classifier_signin: Option<(String, ClassifierSignIn)>,
+    /// The classifier's sign-in drafted, and the provider it was given
+    /// for.
+    pub classifier_cred: Cred,
+    classifier_for: Option<String>,
+    classifier_method: usize,
+    /// The provider its classifier's sign-in was saved for (changing an
+    /// agent).
+    had_classifier: Option<String>,
+}
+
+/// The provider auto mode's classifier needs a sign-in of its own for, and
+/// how it signs in (D113): only with asks `auto-mode`, on Telchar's tools
+/// (Claude Code's own auto mode needs none), with the classifier on a
+/// provider other than the agent's, not local, that needs a sign-in.
+pub fn classifier_step(
+    a: &Answers,
+    view: &ClassifierView,
+    b: &dyn Backend,
+) -> Option<(String, ClassifierSignIn)> {
+    if a.asks != Asks::AutoMode {
+        return None;
+    }
+    let agents::Classifier::Copied {
+        provider,
+        own_provider: false,
+        local: false,
+        ..
+    } = &view.classifier
+    else {
+        return None;
+    };
+    match b.classifier_signin(provider) {
+        ClassifierSignIn::NotNeeded => None,
+        how => Some((provider.clone(), how)),
+    }
 }
 
 /// What the agent's saved `PATH` needs for its service to find Claude
@@ -510,7 +579,123 @@ impl Wizard {
 
     /// Work out [`Wizard::classifier`] again for the current answers.
     pub fn refresh_classifier(&mut self, b: &dyn Backend) {
-        self.classifier = Some(b.classifier(&self.a));
+        let view = b.classifier(&self.a);
+        self.classifier_signin = classifier_step(&self.a, &view, b);
+        self.classifier = Some(view);
+    }
+
+    /// This screen's step, and how many there are: nine when the
+    /// classifier's sign-in is asked (step 7), else eight.
+    pub fn step(&self) -> (usize, usize) {
+        let extra = usize::from(self.classifier_signin.is_some());
+        let n = match self.screen {
+            Screen::Identity => 7 + extra,
+            Screen::Review | Screen::Done => 8 + extra,
+            s => s.step(),
+        };
+        (n, 8 + extra)
+    }
+
+    /// Whether this screen asks the classifier's sign-in, not the agent's.
+    fn for_classifier(&self) -> bool {
+        matches!(
+            self.screen,
+            Screen::ClassifierMethod | Screen::ClassifierSignIn
+        )
+    }
+
+    /// The provider whose sign-in this screen asks, as offered.
+    fn signin_row(&self) -> Option<&ProviderRow> {
+        if !self.for_classifier() {
+            return self.provider();
+        }
+        match &self.classifier_signin {
+            Some((_, ClassifierSignIn::Offered(row))) => Some(row),
+            _ => None,
+        }
+    }
+
+    /// The classifier's sign-in as saving takes it (D113), for answers
+    /// `a`: none when the classifier needs none of its own. What was
+    /// drafted for another provider doesn't count; never asked, a sign-in
+    /// the agent has for it is kept.
+    pub fn classifier_plan(&self, b: &dyn Backend, a: &Answers) -> Option<ClassifierLogin> {
+        let (provider, _) = classifier_step(a, &b.classifier(a), b)?;
+        let has = b.has_login(&a.name, &provider);
+        let cred = if self.classifier_for.as_deref() == Some(provider.as_str()) {
+            self.classifier_cred.clone()
+        } else if has {
+            Cred::Keep
+        } else {
+            Cred::None
+        };
+        let cred = match cred {
+            Cred::Keep if !has => Cred::None,
+            c => c,
+        };
+        Some(ClassifierLogin { provider, cred })
+    }
+
+    /// The provider whose classifier sign-in saving removes, if any: the
+    /// one saved before, once nothing uses it.
+    fn classifier_dropped(&self, b: &dyn Backend) -> Option<String> {
+        let old = self.had_classifier.clone()?;
+        let now = self
+            .classifier_plan(b, &self.a)
+            .filter(|c| c.cred != Cred::None)
+            .map(|c| c.provider);
+        (Some(&old) != now.as_ref() && Some(&old) != self.a.provider.as_ref()).then_some(old)
+    }
+
+    /// After the permissions: the classifier's sign-in when it needs one
+    /// (D113), else the identity.
+    fn after_permissions(&mut self, b: &dyn Backend) {
+        self.refresh_classifier(b);
+        let Some((p, how)) = self.classifier_signin.clone() else {
+            self.go(b, Screen::Identity);
+            return;
+        };
+        if self.classifier_for.as_deref() != Some(p.as_str()) {
+            // Another provider: its sign-in is asked again.
+            self.classifier_for = Some(p);
+            self.classifier_cred = Cred::None;
+            self.classifier_method = 0;
+        }
+        match how {
+            ClassifierSignIn::Offered(row) if row.methods.len() > 1 => {
+                self.go(b, Screen::ClassifierMethod)
+            }
+            _ => {
+                self.classifier_method = 0;
+                self.go(b, Screen::ClassifierSignIn)
+            }
+        }
+    }
+
+    /// What the classifier's sign-in screens say first.
+    fn classifier_intro(&self) -> Vec<String> {
+        let Some((p, how)) = &self.classifier_signin else {
+            return Vec::new();
+        };
+        let spec = match self.classifier.as_ref().map(|v| &v.classifier) {
+            Some(agents::Classifier::Copied { spec, .. }) => spec.clone(),
+            _ => p.clone(),
+        };
+        let name = match how {
+            ClassifierSignIn::Offered(r) => r.name.clone(),
+            ClassifierSignIn::NotOffered { name, .. } => name.clone(),
+            ClassifierSignIn::NotNeeded => p.clone(),
+        };
+        let mut out = vec![format!(
+            "Auto mode's classifier, {spec} (your autoMode.model), is on {name}, not the agent's own provider: the agent needs a sign-in of its own for it, saved in its auth store beside its main one. Skipped, each check fails and the action is blocked."
+        )];
+        if let ClassifierSignIn::NotOffered { ways, .. } = how {
+            out.push(format!(
+                "{name} signs in only with {}, which rests on files in your own home, so an agent can't use it on its own and the wizard can't sign it in, as for the agent's own provider. Skip this, or set autoMode.model to a model on a provider that signs in with a key or in the browser and run telchar headless again.",
+                ways.join(" or ")
+            ));
+        }
+        out
     }
 
     /// The hint beside auto mode's choice.
@@ -566,7 +751,12 @@ impl Wizard {
                 } else {
                     String::new()
                 };
-                let key = if *own_provider || *local || b.has_login(&self.a.name, provider) {
+                // Signed in, or none needed: no warning. Only a skipped or
+                // missing sign-in leaves the checks failing.
+                let signed_in = self
+                    .classifier_plan(b, &self.a)
+                    .is_none_or(|c| c.cred != Cred::None);
+                let key = if *own_provider || *local || signed_in {
                     String::new()
                 } else {
                     format!(". The agent has no sign-in for {provider}: unless {provider} needs no key, each check fails and the action is blocked")
@@ -574,6 +764,13 @@ impl Wizard {
                 out.push(format!(
                     "Classifier    {spec}, your autoMode.model{rules}{entry}{key}"
                 ));
+                if let Some(c) = self.classifier_plan(b, &self.a) {
+                    let how = match &c.cred {
+                        Cred::None => "none, skipped".to_string(),
+                        cred => cred.describe(),
+                    };
+                    out.push(format!("  its sign-in for {}: {how}", c.provider));
+                }
             }
             agents::Classifier::Own(spec) => {
                 out.push(format!("Classifier    its own model, {spec}{rules}"));
@@ -600,6 +797,7 @@ impl Wizard {
             Mode::New
         };
         let mut a = existing.unwrap_or_else(|| Answers::new(name.unwrap_or("")));
+        let had_classifier = a.classifier_login.clone();
         let had_key = match &a.signing {
             Signing::Agent { subkey } => Some(subkey.clone()),
             _ => None,
@@ -698,10 +896,20 @@ impl Wizard {
             prune: Vec::new(),
             repo_files: Vec::new(),
             classifier: None,
+            classifier_signin: None,
+            classifier_cred: Cred::None,
+            classifier_for: None,
+            classifier_method: 0,
+            had_classifier,
             a,
         };
         if w.a.path.is_none() {
             w.a.path = Some(b.path());
+        }
+        if w.a.asks == Asks::AutoMode {
+            // The step count includes the classifier's sign-in from the
+            // first screen.
+            w.refresh_classifier(b);
         }
         w.enter(b, Screen::Name);
         w
@@ -721,15 +929,26 @@ impl Wizard {
     }
 
     fn method_kind(&self) -> Option<Kind> {
-        self.provider()
-            .and_then(|p| p.methods.get(self.method))
+        let i = if self.for_classifier() {
+            self.classifier_method
+        } else {
+            self.method
+        };
+        self.signin_row()
+            .and_then(|p| p.methods.get(i))
             .map(|m| m.kind)
     }
 
     /// The credential sources the current way in offers.
     pub fn sources(&self, b: &dyn Backend) -> Vec<Source> {
         let mut v = Vec::new();
-        if self.mode == Mode::Update {
+        if self.for_classifier() {
+            if let Some((p, _)) = &self.classifier_signin {
+                if b.has_login(&self.a.name, p) {
+                    v.push(Source::Keep);
+                }
+            }
+        } else if self.mode == Mode::Update {
             if let Some(p) = &self.a.provider {
                 if b.has_login(&self.a.name, p) {
                     v.push(Source::Keep);
@@ -746,6 +965,9 @@ impl Wizard {
             }
             Some(Kind::Browser { .. } | Kind::Device) => v.push(Source::OAuth),
             _ => {}
+        }
+        if self.for_classifier() {
+            v.push(Source::Skip);
         }
         v
     }
@@ -784,11 +1006,17 @@ impl Wizard {
                 }
             }
             Screen::Method => self.cursor = self.method,
-            Screen::Credential => {
+            Screen::ClassifierMethod => self.cursor = self.classifier_method,
+            Screen::Credential | Screen::ClassifierSignIn => {
                 let sources = self.sources(b);
-                self.source = match &self.cred {
+                let cred = if s == Screen::Credential {
+                    &self.cred
+                } else {
+                    &self.classifier_cred
+                };
+                self.source = match cred {
                     Cred::Keep if sources.contains(&Source::Keep) => Source::Keep,
-                    Cred::OAuth(_) => Source::OAuth,
+                    Cred::OAuth(_) if sources.contains(&Source::OAuth) => Source::OAuth,
                     _ => sources.first().copied().unwrap_or(Source::Paste),
                 };
                 self.cred_text.clear();
@@ -933,11 +1161,14 @@ impl Wizard {
             Screen::Provider
             | Screen::ClaudeChoice
             | Screen::Method
+            | Screen::ClassifierMethod
             | Screen::Model
             | Screen::Effort => self.pick_key(k, b),
-            Screen::Credential | Screen::Mode | Screen::Permissions | Screen::Identity => {
-                self.form_key(k, b)
-            }
+            Screen::Credential
+            | Screen::ClassifierSignIn
+            | Screen::Mode
+            | Screen::Permissions
+            | Screen::Identity => self.form_key(k, b),
             Screen::Review => {
                 match k.code {
                     KeyCode::Enter => {
@@ -1268,6 +1499,8 @@ impl Wizard {
             Screen::Provider => self.shown_providers().len(),
             Screen::ClaudeChoice => CLAUDE_ROWS.len(),
             Screen::Method => self.provider().map_or(0, |p| p.methods.len()),
+            // Its ways in, then skipping it.
+            Screen::ClassifierMethod => self.signin_row().map_or(0, |p| p.methods.len()) + 1,
             Screen::Model => self.shown_models().len(),
             Screen::Effort => self.efforts.len() + 1,
             _ => 0,
@@ -1343,6 +1576,15 @@ impl Wizard {
                 self.method = self.cursor;
                 self.go(b, Screen::Credential);
             }
+            Screen::ClassifierMethod => {
+                if self.cursor < self.signin_row().map_or(0, |p| p.methods.len()) {
+                    self.classifier_method = self.cursor;
+                    self.go(b, Screen::ClassifierSignIn);
+                } else {
+                    self.classifier_cred = Cred::None;
+                    self.go(b, Screen::Identity);
+                }
+            }
             Screen::Model => {
                 let chosen = match self.shown_models().get(self.cursor) {
                     Some(m) => m.id.clone(),
@@ -1399,7 +1641,7 @@ impl Wizard {
         };
         let o = |v: &Option<String>| v.clone().unwrap_or_default();
         match self.screen {
-            Screen::Credential => {
+            Screen::Credential | Screen::ClassifierSignIn => {
                 push(
                     RowId::CredSource,
                     "Sign-in",
@@ -1425,7 +1667,7 @@ impl Wizard {
                         "Variable",
                         text(&self.cred_text),
                         &self
-                            .provider()
+                            .signin_row()
                             .and_then(|p| p.env_var.clone())
                             .map(|v| format!("such as {v}"))
                             .unwrap_or_default(),
@@ -1668,7 +1910,11 @@ impl Wizard {
                 let v = [None, Some(ClaudeTools::Claude), Some(ClaudeTools::Telchar)];
                 self.a.claude_tools = cycle(&v, &self.a.claude_tools, by);
             }
-            RowId::Asks => self.a.asks = cycle(&ASKS, &self.a.asks, by),
+            RowId::Asks => {
+                self.a.asks = cycle(&ASKS, &self.a.asks, by);
+                // The hint and the step count follow.
+                self.refresh_classifier(b);
+            }
             RowId::Deny(i) => {
                 if let Some(d) = self.deny.get_mut(i) {
                     d.1 = !d.1;
@@ -1819,7 +2065,7 @@ impl Wizard {
 
     fn commit_form(&mut self, b: &dyn Backend) -> Action {
         match self.screen {
-            Screen::Credential => return self.commit_credential(b),
+            Screen::Credential | Screen::ClassifierSignIn => return self.commit_credential(b),
             Screen::Mode => self.go(b, Screen::Permissions),
             Screen::Permissions => {
                 if !self.new_deny.trim().is_empty() {
@@ -1866,7 +2112,7 @@ impl Wizard {
                         return Action::None;
                     }
                 }
-                self.go(b, Screen::Identity);
+                self.after_permissions(b);
             }
             Screen::Identity => {
                 for v in [&mut self.a.git.name, &mut self.a.git.email] {
@@ -1936,11 +2182,10 @@ impl Wizard {
 
     fn commit_credential(&mut self, b: &dyn Backend) -> Action {
         let token = matches!(self.method_kind(), Some(Kind::ClaudeToken { .. }));
-        match self.source {
-            Source::Keep => self.cred = Cred::Keep,
-            Source::OAuth => {
-                self.cred = Cred::OAuth(self.method_kind().unwrap_or(Kind::Device));
-            }
+        let cred = match self.source {
+            Source::Keep => Cred::Keep,
+            Source::Skip => Cred::None,
+            Source::OAuth => Cred::OAuth(self.method_kind().unwrap_or(Kind::Device)),
             Source::SetupToken => return Action::SetupToken,
             Source::Paste => {
                 let v = self.cred_text.trim().to_string();
@@ -1950,14 +2195,14 @@ impl Wizard {
                 }
                 if token {
                     match b.check_token(&v) {
-                        Ok(t) => self.cred = Cred::Token(Secret(t)),
+                        Ok(t) => Cred::Token(Secret(t)),
                         Err(e) => {
                             self.note = e;
                             return Action::None;
                         }
                     }
                 } else {
-                    self.cred = Cred::Key(Secret(v));
+                    Cred::Key(Secret(v))
                 }
             }
             Source::EnvVar => {
@@ -1971,8 +2216,9 @@ impl Wizard {
                 }
                 match b.env(&name).filter(|v| !v.trim().is_empty()) {
                     Some(v) => {
-                        self.cred = Cred::Key(Secret(v.trim().to_string()));
+                        let c = Cred::Key(Secret(v.trim().to_string()));
                         self.note = format!("Took the key from ${name} (not shown).");
+                        c
                     }
                     None => {
                         self.note = format!("${name} isn't set here, or is empty");
@@ -1980,20 +2226,28 @@ impl Wizard {
                     }
                 }
             }
-        }
+        };
         self.cred_text.clear();
-        self.go(b, Screen::Model);
+        self.credential_given(b, cred);
         Action::None
+    }
+
+    /// The sign-in this screen asked is `cred`: on to the next screen.
+    fn credential_given(&mut self, b: &dyn Backend, cred: Cred) {
+        if self.for_classifier() {
+            self.classifier_cred = cred;
+            self.go(b, Screen::Identity);
+        } else {
+            self.cred = cred;
+            self.go(b, Screen::Model);
+        }
     }
 
     /// `claude setup-token` ran: the token it printed, if any.
     pub fn token_made(&mut self, b: &dyn Backend, r: Result<Option<String>, String>) {
         match r {
             Ok(Some(t)) => match b.check_token(&t) {
-                Ok(t) => {
-                    self.cred = Cred::Token(Secret(t));
-                    self.go(b, Screen::Model);
-                }
+                Ok(t) => self.credential_given(b, Cred::Token(Secret(t))),
                 Err(e) => self.note = e,
             },
             Ok(None) => {
@@ -2159,6 +2413,11 @@ impl Wizard {
             // The key's fingerprint is known once it's made.
             _ => a.signing = Signing::default(),
         }
+        let classifier = self.classifier_plan(b, &a);
+        a.classifier_login = classifier
+            .as_ref()
+            .filter(|c| c.cred != Cred::None)
+            .map(|c| c.provider.clone());
         a.check(&b.root(), &[b.home()])?;
         Ok(Plan {
             mode: self.mode,
@@ -2166,6 +2425,7 @@ impl Wizard {
             cred: self.cred.clone(),
             sign,
             prune: self.prune.clone(),
+            classifier,
         })
     }
 
@@ -2255,6 +2515,11 @@ impl Wizard {
             }
         ));
         out.extend(self.classifier_lines(b));
+        if let Some(old) = self.classifier_dropped(b) {
+            out.push(format!(
+                "Removed       its sign-in for {old}, which auto mode's classifier no longer uses"
+            ));
+        }
         let deny: Vec<String> = self
             .deny
             .iter()
@@ -2372,8 +2637,9 @@ impl Wizard {
             Span::styled("Telchar headless", bold),
             Span::styled(format!("  {what}"), dim),
         ]));
+        let (step, steps) = self.step();
         out.push(Line::from(vec![Span::styled(
-            format!("Step {} of 8: {}", self.screen.step(), self.screen.title()),
+            format!("Step {step} of {steps}: {}", self.screen.title()),
             bold,
         )]));
         out.push(Line::from(""));
@@ -2573,6 +2839,29 @@ impl Wizard {
                     }
                 }
             }
+            Screen::ClassifierMethod => {
+                for l in self.classifier_intro() {
+                    out.push(plain(l));
+                }
+                out.push(Line::from(""));
+                out.push(Line::styled(
+                    "How should it sign in for the classifier?".to_string(),
+                    bold,
+                ));
+                let mut labels: Vec<String> = self
+                    .signin_row()
+                    .map(|p| p.methods.iter().map(|m| m.label.clone()).collect())
+                    .unwrap_or_default();
+                labels.push(Source::Skip.label().to_string());
+                for (i, l) in labels.iter().enumerate() {
+                    let s = format!("  {l}");
+                    out.push(if i == self.cursor {
+                        Line::styled(s, rev)
+                    } else {
+                        Line::from(s)
+                    });
+                }
+            }
             Screen::Model => {
                 out.push(Line::from(vec![
                     Span::styled("Which model? (newest first) ", bold),
@@ -2608,10 +2897,24 @@ impl Wizard {
                     });
                 }
             }
-            Screen::Credential | Screen::Mode | Screen::Permissions | Screen::Identity => {
-                if self.screen == Screen::Credential {
-                    if let Some(p) = self.provider() {
-                        let mut s = format!("How {} signs in for the agent alone.", p.name);
+            Screen::Credential
+            | Screen::ClassifierSignIn
+            | Screen::Mode
+            | Screen::Permissions
+            | Screen::Identity => {
+                if self.screen == Screen::ClassifierSignIn {
+                    for l in self.classifier_intro() {
+                        out.push(plain(l));
+                    }
+                }
+                if self.screen == Screen::Credential || self.screen == Screen::ClassifierSignIn {
+                    if let Some(p) = self.signin_row() {
+                        let what = if self.for_classifier() {
+                            "the agent's classifier"
+                        } else {
+                            "the agent"
+                        };
+                        let mut s = format!("How {} signs in for {what} alone.", p.name);
                         if let Some(page) = &p.key_page {
                             s.push_str(&format!(" Keys are made at {page}."));
                         }
@@ -2709,10 +3012,14 @@ impl Wizard {
             },
             Screen::Folder => "Enter next  Esc back",
             Screen::Provider | Screen::Model => "type to filter  ↑↓ move  Enter choose  Esc back",
-            Screen::Method | Screen::Effort | Screen::ClaudeChoice => {
+            Screen::Method | Screen::ClassifierMethod | Screen::Effort | Screen::ClaudeChoice => {
                 "↑↓ move  Enter choose  Esc back"
             }
-            Screen::Credential | Screen::Mode | Screen::Permissions | Screen::Identity => {
+            Screen::Credential
+            | Screen::ClassifierSignIn
+            | Screen::Mode
+            | Screen::Permissions
+            | Screen::Identity => {
                 "↑↓ move  Space or ← → change  type to edit  Enter next  Esc back"
             }
             Screen::Review if !self.repo_files.is_empty() => {

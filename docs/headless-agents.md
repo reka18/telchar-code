@@ -164,6 +164,27 @@ agent, each screen shows its answers; its name can't change.
      whether to copy it: copied, the value goes into its `secrets` folder
      (0600) and its config reads the copy; not copied, the reference
      stays as written and reads the agent's own environment and files.
+
+   **Sign in for auto mode's classifier.** With asks set to auto mode,
+   on Telchar's tools, when the classifier (your copied `autoMode.model`)
+   is on a provider other than the agent's, not local, that needs a
+   sign-in, the wizard asks one for it next, as step 7 of 9 (the steps
+   after it move up one; Esc goes back through it like any other). It
+   offers what step 4 offers for that provider: its ways in, when it has
+   more than one, then a key pasted or taken from a variable, or a
+   browser or device login run when you save. A provider that signs in
+   only with files in your own home (an AWS profile, Google's
+   Application Default Credentials, the Azure CLI) isn't offered there
+   either, and the step says so. The step can be skipped, from its
+   sign-in or its list of ways in; the review then warns that each check
+   fails and the action is blocked. The sign-in is saved in the agent's
+   own auth store under the classifier's provider, beside its own, never
+   in its config, and the agent's answers note which provider it is for.
+   Changing the agent, "keep its saved sign-in" is offered (straight to
+   the review, it's kept); choosing asks other than auto mode, a
+   classifier on the agent's own provider, or skipping the step removes
+   it from the agent's store when you save, unless it has become the
+   agent's own sign-in, and the review says so.
 7. **Identity and signing:** its git name and email and whether it signs
    off (`-s`), defaulting to your global git config; then how its commits
    are signed:
@@ -276,7 +297,8 @@ default.
   "git": {"name": "Worker", "email": "worker@example.com", "signoff": true},
   "signing": {"by": "user", "profile": {"name": "Me", "email": "me@example.com",
               "key": "KEYID", "gnupghome": "/home/me/.gnupg", "program": "gpg"}},
-  "path": "/opt/homebrew/bin:/usr/bin:/bin"
+  "path": "/opt/homebrew/bin:/usr/bin:/bin",
+  "classifier_login": "judge"          // its sign-in for auto mode's classifier's provider (D113)
 }
 ```
 
@@ -313,6 +335,11 @@ default.
   (`mcp-SERVER-VAR`, or `mcp-SERVER-FILENAME`) instead.
 - **`agent`**: one of yours (from your `telchar.json` or its `agents/`
   Markdown files) is copied into its config.
+- **`classifier_login`**: the provider whose sign-in in the agent's auth
+  store the wizard saved for auto mode's classifier, not for its own
+  model ([Sign in for auto mode's classifier](#the-wizard)). Saving the
+  answers removes that sign-in from the store once the classifier no
+  longer needs it; the key itself is only in the store.
 - **Fields a newer Telchar saved** are kept as they are when the answers
   are saved again.
 
@@ -634,8 +661,11 @@ the request**, over the local bus, and its user answers it:
   left out: `apiKey` and every other credential, `headers`,
   `queryParams`, `body`, `options`, `swap`, and any value that reads the
   environment or a file. So no key is copied: the agent needs its own
-  sign-in for that provider unless it's local or needs no key, and the
-  review says when it has none.
+  sign-in for that provider unless it's local or needs no key, which the
+  wizard asks for ([Sign in for auto mode's
+  classifier](#the-wizard)) and saves in the agent's auth store,
+  where its Telchar finds it when it calls the classifier. The review
+  says when it has none: the sign-in was skipped, or is missing.
 
   The review names the classifier as the agent's Telchar will work it
   out, and shows its error when the model doesn't resolve. On Claude

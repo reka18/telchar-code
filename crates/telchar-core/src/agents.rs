@@ -398,6 +398,11 @@ pub struct Answers {
     /// The `PATH` of the terminal it was set up from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The provider whose sign-in in its auth store is there for auto
+    /// mode's classifier (D113), not for its own model: removed from the
+    /// store once the classifier no longer needs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_login: Option<String>,
     /// Answers a newer Telchar saved, kept as they are.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -489,6 +494,7 @@ impl Answers {
             git: Git::default(),
             signing: Signing::default(),
             path: None,
+            classifier_login: None,
             extra: BTreeMap::new(),
         }
     }
