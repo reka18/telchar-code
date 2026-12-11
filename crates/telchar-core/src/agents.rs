@@ -1362,8 +1362,9 @@ pub fn read_rule_files(block: &mut Value, base: &Path, home: &Path) -> Vec<Strin
 }
 
 /// Whether the agent with answers `a` runs on Claude Code's own tools
-/// (D96), where Claude Code's own auto mode decides and Telchar runs no
-/// classifier: its provider is Claude Code's, and its tools aren't set to
+/// (D96), where Claude Code's own auto mode decides on Claude Code's
+/// tools and Telchar's auto mode only on Telchar's own tools beside them
+/// (#270): its provider is Claude Code's, and its tools aren't set to
 /// Telchar's (here, or in the provider entry copied from the user).
 pub fn claude_code_decides(a: &Answers, user: &UserSetup) -> bool {
     let Some(p) = a.provider.as_deref() else {
@@ -1420,10 +1421,10 @@ pub fn auto_mode_copy(a: &Answers, user: &UserSetup) -> Option<Value> {
 
 /// The classifier's provider whose entry the agent's config gets (D113):
 /// the one the user's `autoMode.model` names, when it isn't the agent's
-/// own provider and the user has an entry for it, and the agent runs on
-/// Telchar's tools.
+/// own provider and the user has an entry for it. On Claude Code's own
+/// tools too (#285): the classifier judges the agent's Telchar tools.
 pub fn classifier_provider(a: &Answers, user: &UserSetup) -> Option<String> {
-    if a.asks != Asks::AutoMode || claude_code_decides(a, user) {
+    if a.asks != Asks::AutoMode {
         return None;
     }
     let m = user.auto_mode_model()?;
@@ -1435,9 +1436,12 @@ pub fn classifier_provider(a: &Answers, user: &UserSetup) -> Option<String> {
 /// work it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Classifier {
-    /// Claude Code's own auto mode, on its own tools: `autoMode.model`
-    /// and the rules aren't used.
-    ClaudeCode,
+    /// Claude Code's own auto mode, on Claude Code's own tools, with what
+    /// judges the agent's Telchar tools beside them (#270, #285): the
+    /// copied `autoMode.model` ([`Classifier::Copied`]), its own model
+    /// ([`Classifier::Own`]), none ([`Classifier::Unavailable`]: those
+    /// calls ask the sender), or [`Classifier::Unknown`].
+    ClaudeCode(Box<Classifier>),
     /// The user's `autoMode.model`, copied.
     Copied {
         spec: String,
@@ -1460,6 +1464,17 @@ pub enum Classifier {
     Unknown,
 }
 
+impl Classifier {
+    /// What judges the agent's Telchar tools: on Claude Code's own tools,
+    /// the classifier beside Claude Code's auto mode; else this.
+    pub fn telchar_tools(&self) -> &Classifier {
+        match self {
+            Classifier::ClaudeCode(c) => c,
+            c => c,
+        }
+    }
+}
+
 /// What classifies for the agent `a` would be in auto mode, given `cfg`,
 /// its config as [`config_json`] writes it (for `a` in auto mode), parsed
 /// without substitution: the same checks its Telchar makes
@@ -1476,20 +1491,27 @@ pub fn classifier(a: &Answers, user: &UserSetup, cfg: &crate::config::Config) ->
             "autoMode.model is {m}, which the agent's environment won't fill in: write the provider/model itself in your global telchar.json"
         ));
     }
+    // On Claude Code's own tools, the classifier judges only the agent's
+    // Telchar tools (#270), and is worked out the same way (#285).
     let claude = claude_code_decides(&a, user);
-    let spec: Result<(String, bool), String> = if claude {
-        Ok((String::new(), false))
-    } else if let Some(c) = &copied {
-        cfg.resolve_model(c)
-            .map(|m| (c.clone(), m.local))
-            .map_err(|e| format!("autoMode.model {c:?} doesn't resolve: {e:#}"))
-    } else if let Some(own) = a.model_spec() {
-        cfg.resolve_model(&own)
-            .map_err(|e| format!("{e:#}"))
-            .and_then(|m| crate::auto_mode::classifier_spec(cfg, &own, &m).map(|s| (s, m.local)))
+    let spec: Option<Result<(String, bool), String>> = if let Some(c) = &copied {
+        Some(
+            cfg.resolve_model(c)
+                .map(|m| (c.clone(), m.local))
+                .map_err(|e| format!("autoMode.model {c:?} doesn't resolve: {e:#}")),
+        )
     } else {
-        return Classifier::Unknown;
+        a.model_spec().map(|own| {
+            cfg.resolve_model(&own)
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|m| {
+                    crate::auto_mode::classifier_spec(cfg, &own, &m).map(|s| (s, m.local))
+                })
+        })
     };
+    if spec.is_none() && !claude {
+        return Classifier::Unknown;
+    }
     let route = if claude {
         Route::ClaudeCode
     } else {
@@ -1499,28 +1521,34 @@ pub fn classifier(a: &Answers, user: &UserSetup, cfg: &crate::config::Config) ->
         route,
         a.read_only,
         crate::auto_mode::disabled(cfg),
-        spec.as_ref().err().map(String::as_str),
+        spec.as_ref()
+            .and_then(|s| s.as_ref().err())
+            .map(String::as_str),
     ) {
         return Classifier::Unavailable(why);
     }
-    let Ok((spec, local)) = spec else {
-        return Classifier::Unknown;
+    let telchar = match spec {
+        None => Classifier::Unknown,
+        // Only on Claude Code's route: its Telchar tools ask the sender.
+        Some(Err(why)) => Classifier::Unavailable(why),
+        Some(Ok((spec, local))) => match copied {
+            Some(c) => {
+                let provider = c.split_once('/').map(|(p, _)| p).unwrap_or(&c).to_string();
+                Classifier::Copied {
+                    own_provider: a.provider.as_deref() == Some(provider.as_str()),
+                    entry_copied: classifier_provider(&a, user).is_some(),
+                    provider,
+                    spec,
+                    local,
+                }
+            }
+            None => Classifier::Own(spec),
+        },
     };
     if claude {
-        return Classifier::ClaudeCode;
-    }
-    match copied {
-        Some(c) => {
-            let provider = c.split_once('/').map(|(p, _)| p).unwrap_or(&c).to_string();
-            Classifier::Copied {
-                own_provider: a.provider.as_deref() == Some(provider.as_str()),
-                entry_copied: classifier_provider(&a, user).is_some(),
-                provider,
-                spec,
-                local,
-            }
-        }
-        None => Classifier::Own(spec),
+        Classifier::ClaudeCode(Box::new(telchar))
+    } else {
+        telchar
     }
 }
 
@@ -2436,18 +2464,14 @@ pub fn config_json(a: &Answers, layout: &Layout, user: &UserSetup) -> Value {
     c.insert("repo_warning".into(), json!(false));
     let mut providers = Map::new();
     // Auto mode's settings, the user's own (D113), and the classifier's
-    // provider when it isn't the agent's, without its key.
-    // On Claude Code's own tools, Claude Code's own auto mode decides:
-    // only `disable` applies, and no classifier's provider is copied.
-    if let Some(mut copy) = auto_mode_copy(a, user) {
-        if claude_code_decides(a, user) {
-            copy.as_object_mut().unwrap().retain(|k, _| k == "disable");
-        } else if let Some(p) = classifier_provider(a, user) {
+    // provider when it isn't the agent's, without its key. On Claude
+    // Code's own tools too (#285): there they judge the agent's Telchar
+    // tools, and Claude Code's own auto mode judges Claude Code's.
+    if let Some(copy) = auto_mode_copy(a, user) {
+        if let Some(p) = classifier_provider(a, user) {
             providers.insert(p.clone(), without_secrets(&user.providers[&p]));
         }
-        if copy.as_object().is_some_and(|o| !o.is_empty()) {
-            c.insert("autoMode".into(), copy);
-        }
+        c.insert("autoMode".into(), copy);
     }
     if let Some(p) = &a.provider {
         // Through the allowlist (#274): its key comes from its own
