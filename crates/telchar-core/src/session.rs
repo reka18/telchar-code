@@ -2272,7 +2272,15 @@ impl Session {
     /// As in OpenCode, the output limit leaves the prompt its room in the
     /// window, so a long conversation is not rejected for asking for more
     /// than is left.
+    ///
+    /// Not on Claude Code (#257): it takes the limit when it starts, so a
+    /// limit that shrank with each turn needed a new process each turn. It
+    /// gets the configured limit, and fits its requests to the window
+    /// itself, as it does when it runs on its own.
     fn fit_output(&self, req: &mut Request) {
+        if self.model.provider.protocol == telchar_ai::Protocol::ClaudeAgent {
+            return;
+        }
         if let (Some(window), Some(max)) = (self.model.context.filter(|w| *w > 0), req.max_tokens) {
             let size = self.measured_prompt().unwrap_or(compaction::Estimate {
                 measured: 0,
@@ -3286,7 +3294,7 @@ impl Session {
             finished: false,
         };
         // However the turn ends, a Claude turn still waiting for tool
-        // results will not get them: its idle timer starts.
+        // results will not get them: it is interrupted after a while.
         let _idle = (self.model.provider.protocol == telchar_ai::Protocol::ClaudeAgent)
             .then(|| ClaudeIdle(self.id.clone()));
         let r = self.turn_inner(origin, text, attached, sink).await;
@@ -4187,8 +4195,15 @@ impl Session {
     /// Register this session's relay of Claude Code's prompts with its jobs
     /// handle, which the front end holds for as long as it holds the
     /// session, so a background agent's prompt between turns reaches it
-    /// (D109). Nothing unless the session runs Claude Code's own tools.
+    /// (D109), and the session's id, so its Claude Code process stops once
+    /// the session is let go (#257). The relay only when the session runs
+    /// Claude Code's own tools.
     fn hold_claude_relay(&self) {
+        // Its Claude Code process lives as long as the front end holds the
+        // session (#257), whoever's tools it runs.
+        if self.model.provider.protocol == telchar_ai::Protocol::ClaudeAgent {
+            self.jobs.hold_claude_session(&self.id);
+        }
         if !self.claude_own_tools() {
             return;
         }

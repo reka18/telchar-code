@@ -570,6 +570,9 @@ struct Held {
     /// The session's background agents recorded in the session database
     /// for as long as the session is held (D109); cleared when let go.
     claude_rows: Option<crate::claude_agents::Recorder>,
+    /// The session runs on Claude Code: once let go, its process stops
+    /// (#257), whoever's tools it runs.
+    claude_session: Option<String>,
 }
 
 impl Drop for Owner {
@@ -581,11 +584,20 @@ impl Drop for Owner {
         // relay. Its rows in the session database go first.
         let held = self.1.get_mut().map(|h| {
             h.claude_rows.take();
-            h.claude_relay.take()
+            (h.claude_relay.take(), h.claude_session.take())
         });
-        if let Ok(Some(relay)) = held {
-            let id = relay.session().to_string();
-            drop(relay);
+        // Its process stops with them (#257): Claude Code's process lives
+        // as long as the session, not longer.
+        let id = match held {
+            Ok((Some(relay), _)) => {
+                let id = relay.session().to_string();
+                drop(relay);
+                Some(id)
+            }
+            Ok((None, id)) => id,
+            Err(_) => None,
+        };
+        if let Some(id) = id {
             if telchar_ai::claude_agent::relay::get(&id).is_none() {
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
                     rt.spawn(async move {
@@ -845,6 +857,12 @@ impl Jobs {
         // Dropped after the new one is in place, so the session is never
         // left without a relay.
         drop(old);
+    }
+
+    /// The session `id` runs on Claude Code: its process stops once the
+    /// last handle goes (#257).
+    pub fn hold_claude_session(&self, id: &str) {
+        self._owner.1.lock().unwrap().claude_session = Some(id.to_string());
     }
 
     /// Record the session's background agents in `db` while the session

@@ -63,6 +63,20 @@ fn io_for(dir: &std::path::Path) -> Io {
     }
 }
 
+/// Short spare and parked-turn times: a test that waits [`LONG_IDLE`]
+/// waits several times either, as a session's process would once have
+/// waited out its idle limit.
+fn short() -> Timing {
+    Timing {
+        spare: Duration::from_millis(100),
+        parked: Duration::from_millis(100),
+        ..Timing::default()
+    }
+}
+
+/// Long past [`short`]'s times (and under a second).
+const LONG_IDLE: Duration = Duration::from_millis(600);
+
 fn pool(prewarm: bool, spare: usize, max_processes: usize) -> Pool {
     Pool {
         prewarm,
@@ -127,6 +141,26 @@ impl Test {
             .records()
             .get(session)
             .unwrap_or_else(|| panic!("no record for {session}"))
+    }
+
+    /// The registry's process log (#257).
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("storage").join(registry::PROCESS_LOG))
+            .unwrap_or_default()
+    }
+
+    /// Wait until the process log has a line containing `what`.
+    async fn logged(&self, what: &str) -> String {
+        within(&format!("the log says {what:?}"), async {
+            loop {
+                let log = self.log();
+                if log.contains(what) {
+                    return log;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
     }
 
     /// No more fake `claude`s alive than the cap, now or ever.
@@ -387,6 +421,11 @@ async fn a_spare_serves_one_new_session_and_a_used_process_never_serves_another(
     let (ra, rb, rc, rd) = (t.fake.run(0), t.fake.run(1), t.fake.run(2), t.fake.run(3));
     within("A's process stopped", ra.closed.wait()).await;
     assert_eq!(ra.requests("interrupt").len(), 1);
+    t.logged(&format!(
+        "session=session-a pid={} stopped: evicted to make room (claude_agent.max_processes)",
+        ra.pid
+    ))
+    .await;
     t.assert_capped();
 
     // A again: B's process (now the least recently used) stops, and A
@@ -801,57 +840,61 @@ async fn a_request_over_the_cap_waits_then_fails_or_is_cancelled_without_startin
     check(&t.fake);
 }
 
-// Idle stop still applies: a prewarmed process that no turn used stops
-// after the idle time without an interrupt (it has nothing to drain), a
-// session's process stops after it as before, and so does an unclaimed
-// spare.
+// No idle limit (#257): a prewarmed process stays however long nothing
+// runs, and serves its session's turn; so does the session's process after
+// it. Only an unclaimed spare stops after `Timing::spare` (it never carried
+// a conversation, so nothing is lost), and the log says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unused_prewarmed_and_spare_processes_stop_after_the_idle_time() {
+async fn only_an_unclaimed_spare_stops_when_nothing_runs() {
     let t = Test::new(
         vec![
-            expect_startup(), // 0: prewarmed, never used
-            expect_startup(), // 1: A's turn
-            expect_turn(),
-            expect_startup(),   // 2: the spare
-            expect_interrupt(), // A's process, idle
+            expect_startup(),   // 0: prewarmed for A, then A's turn
+            expect_turn(),      //
+            expect_startup(),   // 1: the spare
+            expect_interrupt(), // A's process, at close
         ],
         pool(true, 1, 4),
-        Timing {
-            idle: Duration::from_secs(1),
-            ..Timing::default()
-        },
+        short(),
     )
     .await;
     let ask = Ask::new("session-a", vec![user(A_TEXT)]);
     t.registry.prewarm(t.request(&ask));
     t.settled().await;
     let warm = t.fake.run(0);
-    within("the prewarmed process idled out", warm.closed.wait()).await;
-    assert!(warm.users().is_empty());
-    assert!(warm.requests("interrupt").is_empty());
-    within("its slot was given back", t.registry.live_until(|n| n == 0)).await;
+    tokio::time::sleep(LONG_IDLE).await;
+    assert!(!warm.closed.is_open(), "the prewarmed process stays");
 
     answered(&t.reply(ask).await);
     t.settled().await;
     assert_eq!(t.registry.spares(), 1);
-    let (used, spare) = (t.fake.run(1), t.fake.run(2));
-    within("A's process idled out", used.closed.wait()).await;
-    within("the spare idled out", spare.closed.wait()).await;
-    assert_eq!(used.requests("interrupt").len(), 1);
+    let spare = t.fake.run(1);
+    within("the spare stopped", spare.closed.wait()).await;
     assert!(spare.requests("interrupt").is_empty());
     assert!(spare.users().is_empty());
+    tokio::time::sleep(LONG_IDLE).await;
+    assert!(!warm.closed.is_open(), "A's process stays");
+    assert_eq!(said(&warm), [A_TEXT]);
+    assert_eq!(t.registry.spares(), 0);
     within(
-        "every slot was given back",
-        t.registry.live_until(|n| n == 0),
+        "the spare's slot was given back",
+        t.registry.live_until(|n| n == 1),
     )
     .await;
-    assert_eq!(t.registry.spares(), 0);
-    // A resumes its own Claude session next time, as after any idle stop.
-    assert_eq!(
-        t.record("session-a").claude_session_id,
-        used.session().unwrap()
+    let log = t.log();
+    assert!(
+        log.contains(&format!("pid={} stopped: spare not needed", spare.pid)),
+        "{log}"
     );
+    assert!(!log.contains(&format!("pid={} stopped", warm.pid)), "{log}");
     t.close().await;
+    let log = t.log();
+    assert!(
+        log.contains(&format!(
+            "session=session-a pid={} stopped: Telchar closed its Claude Code processes",
+            warm.pid
+        )),
+        "{log}"
+    );
     check(&t.fake);
 }
 
@@ -936,4 +979,177 @@ async fn a_spare_starts_in_no_permission_mode_and_takes_its_claimers() {
         t.close().await;
         check(&t.fake);
     }
+}
+
+// ---------------------------------------------------------------------------
+// A session's process lives as long as the session (#257)
+
+// However long the session sits between turns, its process stays and
+// takes the next turn: no new process, no `--resume`, so what Claude Code
+// holds for the session (MCP connections, session grants) is still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sessions_process_outlives_a_long_idle_and_takes_its_next_turn() {
+    let t = Test::new(
+        vec![
+            expect_startup(),
+            expect_turn(),
+            turn("text", 1),
+            expect_interrupt(), // close
+        ],
+        pool(false, 0, 4),
+        short(),
+    )
+    .await;
+    answered(&t.reply(Ask::new("session-a", vec![user(A_TEXT)])).await);
+    let run = t.fake.run(0);
+    tokio::time::sleep(LONG_IDLE).await;
+    assert!(!run.closed.is_open(), "stopped while idle");
+    assert_eq!(t.registry.live(), 1);
+    answered(&t.reply(Ask::new("session-a", followup(A_TEXT))).await);
+    assert_eq!(t.fake.runs().len(), 1, "no new process");
+    assert_eq!(said(&run), [A_TEXT, FOLLOWUP]);
+    assert!(run.requests("interrupt").is_empty());
+    let log = t.log();
+    assert_eq!(log.matches(" started: ").count(), 1, "{log}");
+    assert!(!log.contains(" stopped: "), "{log}");
+    t.close().await;
+    check(&t.fake);
+}
+
+// A request that needs another launch (here another agent's system
+// prompt) retires the process, and the log names what changed; the new
+// process resumes the session's Claude session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_change_retires_the_process_naming_what_changed() {
+    let t = Test::new(
+        vec![
+            expect_startup(),
+            expect_turn(),
+            expect_interrupt(), // retired for the change
+            expect_startup(),
+            turn("text-resume", 0),
+            expect_interrupt(), // close
+        ],
+        pool(false, 0, 4),
+        short(),
+    )
+    .await;
+    answered(&t.reply(Ask::new("session-a", vec![user(A_TEXT)])).await);
+    answered(
+        &t.reply(Ask::new("session-a", followup(A_TEXT)).role("Another agent's role."))
+            .await,
+    );
+    let (r0, r1) = (t.fake.run(0), t.fake.run(1));
+    assert!(r0.closed.is_open());
+    assert_eq!(r1.arg("--resume="), r0.session());
+    let log = t.log();
+    assert!(
+        log.contains(&format!(
+            "session=session-a pid={} stopped: launch changed (system prompt)",
+            r0.pid
+        )),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "session=session-a pid={} started: resuming its Claude session",
+            r1.pid
+        )),
+        "{log}"
+    );
+    t.close().await;
+    check(&t.fake);
+}
+
+// A process that exits by itself is logged as it exits, with its code,
+// once; the next turn resumes in a new process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exit_is_logged_with_its_code_and_the_next_turn_resumes() {
+    let t = Test::new(
+        vec![
+            expect_startup(),
+            expect_turn(),
+            expect_startup(),
+            turn("text-resume", 0),
+            expect_interrupt(), // close
+        ],
+        pool(false, 0, 4),
+        short(),
+    )
+    .await;
+    answered(&t.reply(Ask::new("session-a", vec![user(A_TEXT)])).await);
+    let r0 = t.fake.run(0);
+    r0.exit(3).await;
+    let line = format!(
+        "session=session-a pid={} stopped: exited with code 3",
+        r0.pid
+    );
+    t.logged(&line).await;
+    answered(&t.reply(Ask::new("session-a", followup(A_TEXT))).await);
+    assert_eq!(t.fake.run(1).arg("--resume="), r0.session());
+    let log = t.log();
+    assert_eq!(
+        log.matches(&format!("pid={} stopped", r0.pid)).count(),
+        1,
+        "{log}"
+    );
+    t.close().await;
+    check(&t.fake);
+}
+
+// Closing the session (its last front end let it go) retires its process,
+// logged; opened again, it resumes its Claude session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_a_session_retires_its_process() {
+    let t = Test::new(
+        vec![
+            expect_startup(),
+            expect_turn(),
+            expect_interrupt(), // the session closed
+            expect_startup(),
+            turn("text-resume", 0),
+            expect_interrupt(), // close
+        ],
+        pool(false, 0, 4),
+        short(),
+    )
+    .await;
+    answered(&t.reply(Ask::new("session-a", vec![user(A_TEXT)])).await);
+    let r0 = t.fake.run(0);
+    within("the session closed", t.registry.session_closed("session-a")).await;
+    within("its process stopped", r0.closed.wait()).await;
+    within("its slot was given back", t.registry.live_until(|n| n == 0)).await;
+    t.logged(&format!(
+        "session=session-a pid={} stopped: session closed",
+        r0.pid
+    ))
+    .await;
+    answered(&t.reply(Ask::new("session-a", followup(A_TEXT))).await);
+    assert_eq!(t.fake.run(1).arg("--resume="), r0.session());
+    t.close().await;
+    check(&t.fake);
+}
+
+// A close that comes while a request runs (the session was opened again
+// meanwhile) leaves the process to that request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_racing_a_new_request_leaves_its_process() {
+    let held = Gate::default();
+    let a_turn = expect_turn().before_result(&held);
+    let t = Test::new(
+        vec![expect_startup(), a_turn.clone(), expect_interrupt()],
+        pool(false, 0, 4),
+        short(),
+    )
+    .await;
+    let a = t.spawn(&Ask::new("session-a", vec![user(A_TEXT)]));
+    within("A's turn started", a_turn.started.wait()).await;
+    within("the session closed", t.registry.session_closed("session-a")).await;
+    held.open();
+    answered(&within("A finished", a).await.unwrap());
+    let r0 = t.fake.run(0);
+    assert!(!r0.closed.is_open());
+    assert!(!t.log().contains(" stopped: "), "{}", t.log());
+    t.close().await;
+    check(&t.fake);
 }

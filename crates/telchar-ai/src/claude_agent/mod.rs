@@ -16,10 +16,11 @@
 //! Claude Code keeps its own transcript; [`history`] keeps it in step with
 //! Telchar's history, which stays the source of truth.
 //!
-//! How many processes run is capped ([`Pool`]): a process belongs to one
-//! session for good once it carried a turn, the least recently used idle
-//! one is stopped to make room, and a session's process can be started
-//! ahead of its turn (see [`registry`]).
+//! A session's process lives as long as the session, as Claude Code's
+//! does when it runs on its own (#257). How many processes run is capped
+//! ([`Pool`]): a process belongs to one session for good once it carried a
+//! turn, the least recently used idle one is stopped to make room, and a
+//! session's process can be started ahead of its turn (see [`registry`]).
 
 pub mod catalog;
 pub mod convert;
@@ -426,10 +427,20 @@ impl Io {
 }
 
 /// How long things may take.
+///
+/// A session's process has no idle limit (#257): like Claude Code on its
+/// own, it lives as long as the session, so its MCP connections and the
+/// grants it holds for the session last between turns. See [`registry`]
+/// for what stops one.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
-    /// A session's process (and a spare) stops after this long idle.
-    pub idle: Duration,
+    /// An unclaimed spare stops after this long: it never carried a
+    /// conversation, so nothing is lost.
+    pub spare: Duration,
+    /// A turn left waiting for tool results after Telchar stopped running
+    /// its session is interrupted after this long, so it holds its slot no
+    /// longer. The process goes on.
+    pub parked: Duration,
     /// `claude` must start within this.
     pub startup: Duration,
     /// How long a request waits for a process slot while every process
@@ -440,7 +451,8 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Timing {
-            idle: Duration::from_secs(5 * 60),
+            spare: Duration::from_secs(5 * 60),
+            parked: Duration::from_secs(5 * 60),
             startup: Duration::from_secs(30),
             queue: Duration::from_secs(120),
         }

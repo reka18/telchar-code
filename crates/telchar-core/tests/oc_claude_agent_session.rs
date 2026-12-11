@@ -163,9 +163,9 @@ async fn oc_tags_requests_by_kind_and_marks_a_forks_primary_requests_with_its_so
     let e = start(vec![
         expect_startup(),
         expect_turn(),
+        claude_fake::expect_interrupt(), // the source let go (#257)
         expect_startup(),
         claude_fake::turn("text", 1),
-        claude_fake::expect_interrupt(),
         claude_fake::expect_interrupt(),
     ]);
     let l = loaded(e.dir.path(), json!({}));
@@ -187,6 +187,16 @@ async fn oc_tags_requests_by_kind_and_marks_a_forks_primary_requests_with_its_so
     .unwrap();
     let source = s.id.clone();
     drop(s);
+    // Let go, the source's process stops (#257).
+    let chat = e
+        .fake
+        .runs()
+        .into_iter()
+        .find(|r| r.args.iter().any(|a| a == "--include-partial-messages"))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), chat.closed.wait())
+        .await
+        .expect("the source's process stopped");
     let mut st = Store::open(&db).unwrap();
     let fork = st.fork(&source, "fork").unwrap();
     let mut o = options();
@@ -439,5 +449,96 @@ async fn claude_prewarm_starts_the_sessions_process_as_its_turn_begins_and_that_
     assert_eq!(chats[0].users().len(), 1);
     close().await;
     global().set_pool(Pool::default());
+    check(&e.fake);
+}
+
+// #257: Claude Code takes its output limit when it starts, so the limit
+// Telchar fits to the room left in the window (smaller with each turn of a
+// long conversation) would need a new process every turn. It gets the
+// configured limit, and one process takes both turns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_code_gets_the_configured_output_limit_and_keeps_its_process() {
+    let _serial = serial();
+    let e = start(vec![
+        expect_startup(),
+        expect_turn(),
+        claude_fake::turn("text", 1),
+        claude_fake::expect_interrupt(),
+    ]);
+    let l = loaded(
+        e.dir.path(),
+        json!({"providers": {"claude-agent": {"settings": {"tools": "telchar"},
+            "models": {"haiku": {"limit": {"context": 200000, "output": 198000}}}}}}),
+    );
+    let mut s = Session::new(
+        &l,
+        e.dir.path().to_path_buf(),
+        options(),
+        Arc::new(Fixed(Reply::Once(None))),
+        None,
+    )
+    .unwrap();
+    for text in [
+        "Remember the marker COPPER-OTTER. Reply only with that marker.",
+        "What was the marker? Reply only with it.",
+    ] {
+        let mut sink = Collect::default();
+        tokio::time::timeout(Duration::from_secs(20), s.prompt(text, &mut sink))
+            .await
+            .expect("the turn finished")
+            .unwrap();
+        assert_eq!(sink.0, "COPPER-OTTER");
+    }
+    assert_eq!(e.fake.runs().len(), 1, "one process for both turns");
+    let run = e.fake.run(0);
+    assert_eq!(
+        run.env
+            .get("CLAUDE_CODE_MAX_OUTPUT_TOKENS")
+            .map(String::as_str),
+        Some("198000")
+    );
+    assert_eq!(run.users().len(), 2);
+    close().await;
+    check(&e.fake);
+}
+
+// #257: letting a session go (its last front end dropped it) stops its
+// Claude Code process, on Telchar's tools as on Claude Code's own: it
+// lives as long as the session, not longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn letting_a_session_go_stops_its_claude_code_process() {
+    let _serial = serial();
+    let e = start(vec![
+        expect_startup(),
+        expect_turn(),
+        claude_fake::expect_interrupt(),
+    ]);
+    let l = loaded(e.dir.path(), json!({}));
+    let mut s = Session::new(
+        &l,
+        e.dir.path().to_path_buf(),
+        options(),
+        Arc::new(Fixed(Reply::Once(None))),
+        None,
+    )
+    .unwrap();
+    let mut sink = Collect::default();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        s.prompt(
+            "Remember the marker COPPER-OTTER. Reply only with that marker.",
+            &mut sink,
+        ),
+    )
+    .await
+    .expect("the turn finished")
+    .unwrap();
+    let run = e.fake.run(0);
+    assert!(!run.closed.is_open());
+    drop(s);
+    tokio::time::timeout(Duration::from_secs(20), run.closed.wait())
+        .await
+        .expect("the process stopped once the session was let go");
+    close().await;
     check(&e.fake);
 }

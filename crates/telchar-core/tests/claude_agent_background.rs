@@ -2,7 +2,7 @@
 //! against the fake `claude` (see `claude_fake`) driven through the
 //! `background-agent` recording: the task table fed between turns and
 //! during them, the turn Claude Code starts by itself never taken for
-//! Telchar's reply, the idle timer and eviction waiting for agents, Esc
+//! Telchar's reply, the process outliving them and eviction waiting for them, Esc
 //! sparing them (`perTaskStopAffordance`), `stop_task`, and their prompts
 //! relayed between turns with the agent named, or refused as nobody can
 //! answer now.
@@ -15,7 +15,8 @@ mod claude_fake;
 mod plugin_support;
 
 use claude_fake::{
-    exchange_part, expect_interrupt, expect_startup, part_replies, turn_part, Fake, Gate, Run, Step,
+    exchange_part, expect_interrupt, expect_startup, expect_turn, part_replies, turn, turn_part,
+    Fake, Gate, Run, Step,
 };
 use futures_util::StreamExt;
 use plugin_support::{options, serial};
@@ -216,12 +217,18 @@ fn pool(max_processes: usize) -> Pool {
     }
 }
 
-fn timing(idle: Duration) -> Timing {
+/// Short spare and parked-turn times, so a wait of [`LONG_IDLE`] is long
+/// past either (#257: a session's process has no idle limit of its own).
+fn short() -> Timing {
     Timing {
-        idle,
+        spare: Duration::from_millis(50),
+        parked: Duration::from_millis(50),
         ..Timing::default()
     }
 }
+
+/// Long past [`short`]'s times (and under a second).
+const LONG_IDLE: Duration = Duration::from_millis(600);
 
 /// A Claude Code message of the recording's part `name`, its control
 /// request id made unique so several tests' answers can't mix.
@@ -395,10 +402,11 @@ async fn a_claude_started_turn_racing_the_prompt_is_not_its_reply() {
 // ---------------------------------------------------------------------------
 // Keeping the process alive
 
-// The idle timer waits while the agent runs; once it ends (and Claude
-// Code's own turn with it), the process stops after the idle time.
+// The process runs on while the agent runs, through Claude Code's own
+// turn on its report, and after both: a session's process has no idle
+// limit (#257).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_idle_timer_waits_for_background_agents() {
+async fn the_process_outlives_its_background_agents() {
     let _serial = serial();
     let t = Test::new(
         vec![
@@ -407,26 +415,29 @@ async fn the_idle_timer_waits_for_background_agents() {
             expect_interrupt(),
         ],
         pool(4),
-        timing(Duration::from_millis(200)),
+        short(),
     );
     let run = t.launch("bg-idle").await;
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    tokio::time::sleep(LONG_IDLE).await;
     assert!(!run.closed.is_open(), "stopped under a running agent");
     assert_eq!(t.registry.live(), 1);
     run.push_all(&part_replies(REC, "end")).await;
-    // Claude Code's own turn keeps it busy too.
     let own = part_replies(REC, "own-turn");
     let at = own.iter().position(|m| m["type"] == "result").unwrap();
     run.push_all(&own[..at]).await;
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(LONG_IDLE).await;
     assert!(
         !run.closed.is_open(),
         "stopped under Claude Code's own turn"
     );
     run.push_all(&own[at..]).await;
-    within("the process idled out", run.closed.wait()).await;
-    within("its slot was given back", t.registry.live_until(|n| n == 0)).await;
-    assert!(t.registry.agents("bg-idle").is_empty());
+    until("the agent ended", || {
+        t.registry.agents("bg-idle").is_empty()
+    })
+    .await;
+    tokio::time::sleep(LONG_IDLE).await;
+    assert!(!run.closed.is_open(), "stopped once idle");
+    assert_eq!(t.registry.live(), 1);
     t.close().await;
     check(&t.fake);
 }
@@ -669,6 +680,70 @@ impl relay::Relay for Recorder {
     }
 }
 
+// A grant Claude Code holds for the session ("for this session", #257)
+// lasts between turns: however long the session sits idle, its next turn
+// runs in the process that holds it, never in a new one resuming without
+// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_grant_survives_between_turns() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            expect_turn(),
+            turn("text", 1),
+            expect_interrupt(), // close
+        ],
+        pool(4),
+        short(),
+    );
+    let first = vec![Message::user("Remember COPPER-OTTER.")];
+    let parts = t.reply("bg-grant", first.clone()).await;
+    assert_eq!(error(&parts), None);
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    let run = t.fake.run(0);
+    let r = Recorder::new(relay::Answer::Session(None));
+    let _reg = relay::register("bg-grant", r.clone());
+    let grant = json!({"type": "control_request", "request_id": "grant-1", "request": {
+        "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "toolu_grant",
+        "input": {"command": "npm test"},
+        "permission_suggestions": [{"type": "addRules",
+            "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}],
+            "behavior": "allow", "destination": "localSettings"}]}});
+    let a = ask(&run, &grant).await;
+    let granted = &a["response"]["updatedPermissions"][0];
+    assert_eq!(granted["destination"], "session", "{a}");
+    assert_eq!(granted["rules"][0]["ruleContent"], "npm test:*", "{a}");
+
+    tokio::time::sleep(LONG_IDLE).await;
+    assert!(!run.closed.is_open(), "stopped while idle");
+    let mut next = first;
+    next.push(Message {
+        role: Role::Assistant,
+        parts: vec![Part::text("COPPER-OTTER")],
+    });
+    next.push(Message::user(FOLLOWUP));
+    let parts = t.reply("bg-grant", next).await;
+    assert_eq!(error(&parts), None);
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    // The process that took the grant took the next turn too.
+    assert_eq!(t.fake.runs().len(), 1, "no new process");
+    assert!(run.arg("--resume=").is_none());
+    let received = run.received();
+    let at = |f: &dyn Fn(&Value) -> bool| received.iter().position(f).unwrap();
+    let granted_at = at(&|m| m["response"]["request_id"] == "grant-1");
+    let users: Vec<usize> = received
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["type"] == "user")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert!(users[0] < granted_at && granted_at < users[1]);
+    t.close().await;
+    check(&t.fake);
+}
+
 // With no front end holding the session, a background agent's prompt
 // between turns is refused as nobody can answer now, without interrupting,
 // and so is a forged agent id's and a question; another session's relay
@@ -805,11 +880,11 @@ async fn the_guard_and_telchars_tools_hold_between_turns() {
 // ---------------------------------------------------------------------------
 // Edge and stress
 
-// The idle timer racing agents' ends: with a very short idle time, agents
-// start and end at random moments around it; the process is never stopped
-// while one runs, and stops once the last one ended.
+// Agents starting and ending at random moments, with the spare and
+// parked-turn times short: the process is never stopped, while one runs or
+// after the last one ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_idle_timer_racing_agents_never_stops_one_mid_run() {
+async fn agents_starting_and_ending_never_stop_the_process() {
     let _serial = serial();
     let t = Test::new(
         vec![
@@ -818,7 +893,7 @@ async fn the_idle_timer_racing_agents_never_stops_one_mid_run() {
             expect_interrupt(),
         ],
         pool(4),
-        timing(Duration::from_millis(40)),
+        short(),
     );
     let run = t.launch("bg-race-idle").await;
     let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
@@ -845,14 +920,16 @@ async fn the_idle_timer_racing_agents_never_stops_one_mid_run() {
         )
         .await;
         tokio::time::sleep(Duration::from_millis(next() % 10)).await;
-        if run.closed.is_open() {
-            break;
-        }
+        assert!(!run.closed.is_open(), "stopped after agent {i}");
     }
-    // The recorded agent still runs: the process waits for it.
     assert!(!run.closed.is_open());
     run.push_all(&part_replies(REC, "end")).await;
-    within("the process idled out", run.closed.wait()).await;
+    until("every agent ended", || {
+        t.registry.agents("bg-race-idle").is_empty()
+    })
+    .await;
+    tokio::time::sleep(LONG_IDLE).await;
+    assert!(!run.closed.is_open(), "stopped once idle");
     t.close().await;
     check(&t.fake);
 }
@@ -1068,17 +1145,24 @@ async fn launch_in(s: &mut Session, fake: &Fake) -> Arc<Run> {
 }
 
 /// A session whose front end lets it go stops its agents first (item 4).
-fn session_script() -> Vec<Step> {
-    vec![
-        guarded_startup(),
-        turn_part(REC, "launch"),
-        exchange_part(REC, "stop"),
-        expect_interrupt(),
-    ]
+/// A session's script, and the gate that holds the stop of its process
+/// once the session is let go (#257): until it opens, what the process ran
+/// can still be read.
+fn session_script() -> (Vec<Step>, Gate) {
+    let stopping = Gate::default();
+    (
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            exchange_part(REC, "stop"),
+            expect_interrupt().hold(&stopping),
+        ],
+        stopping,
+    )
 }
 
 /// Let the session go, as its last front end does, and wait until its
-/// agents were stopped and say why.
+/// agents were stopped and say why, and its process is being stopped.
 async fn let_go(s: Session, run: &Run) {
     let id = s.id.clone();
     drop(s);
@@ -1088,6 +1172,16 @@ async fn let_go(s: Session, run: &Run) {
     .await;
     let tasks = agent::global().tasks(&id);
     assert_eq!(tasks[0].why.as_deref(), Some(registry::CLOSED_SESSION));
+    until("its process is being stopped", || {
+        !run.requests("interrupt").is_empty()
+    })
+    .await;
+}
+
+/// Let the process of a session let go stop, and wait until it did.
+async fn gone(stopping: &Gate, run: &Run) {
+    stopping.open();
+    within("the process stopped", run.closed.wait()).await;
 }
 
 // Where nobody answers between turns (a headless agent's session in this
@@ -1097,7 +1191,8 @@ async fn let_go(s: Session, run: &Run) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_answers_nobody_between_turns_refuses() {
     let _serial = serial();
-    let e = start(session_script());
+    let (script, stopping) = session_script();
+    let e = start(script);
     let asker = Asked::new(Reply::Once(None));
     let mut s = session(&e, asker.clone());
     let run = launch_in(&mut s, &e.fake).await;
@@ -1109,6 +1204,7 @@ async fn a_session_that_answers_nobody_between_turns_refuses() {
     assert_eq!(a["response"]["message"], relay::NOBODY_NOW_QUESTION);
     assert!(asker.titles().is_empty(), "nobody was asked");
     let_go(s, &run).await;
+    gone(&stopping, &run).await;
     close_global().await;
     check(&e.fake);
 }
@@ -1141,7 +1237,8 @@ async fn a_session_that_answers_between_turns_asks_naming_the_agent() {
             Some(relay::NOBODY_NOW),
         ),
     ] {
-        let e = start(session_script());
+        let (script, stopping) = session_script();
+        let e = start(script);
         let asker = Asked::new(reply.clone());
         let mut s = session(&e, asker.clone());
         s.answer_claude_between_turns();
@@ -1171,6 +1268,7 @@ async fn a_session_that_answers_between_turns_asks_naming_the_agent() {
             asker.titles()
         );
         let_go(s, &run).await;
+        gone(&stopping, &run).await;
         close_global().await;
         check(&e.fake);
     }
@@ -1182,7 +1280,8 @@ async fn a_session_that_answers_between_turns_asks_naming_the_agent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_relay_survives_a_rebuild_and_goes_with_the_session() {
     let _serial = serial();
-    let e = start(session_script());
+    let (script, stopping) = session_script();
+    let e = start(script);
     let first = Asked::new(Reply::Once(None));
     let mut s = session(&e, first.clone());
     s.answer_claude_between_turns();
@@ -1212,6 +1311,7 @@ async fn the_relay_survives_a_rebuild_and_goes_with_the_session() {
     assert!(relay::get(&id).is_none(), "unregistered with the session");
     let a = ask(&run, &request_in("ask", "rb-3")).await;
     assert_eq!(a["response"]["message"], relay::NOBODY_NOW);
+    gone(&stopping, &run).await;
     close_global().await;
     check(&e.fake);
 }
@@ -1531,12 +1631,17 @@ async fn a_stopped_process_lists_no_tasks() {
             expect_interrupt(),
         ],
         pool(4),
-        timing(Duration::from_millis(100)),
+        Timing::default(),
     );
     let run = t.launch("bg-gone").await;
     run.push_all(&part_replies(REC, "end")).await;
     assert!(!t.registry.tasks("bg-gone").is_empty());
-    within("the process idled out", run.closed.wait()).await;
+    until("the agent ended", || {
+        t.registry.agents("bg-gone").is_empty()
+    })
+    .await;
+    within("the session closed", t.registry.session_closed("bg-gone")).await;
+    within("the process stopped", run.closed.wait()).await;
     until("its tasks are gone", || {
         t.registry.tasks("bg-gone").is_empty()
     })
@@ -1548,12 +1653,13 @@ async fn a_stopped_process_lists_no_tasks() {
 }
 
 // Item 4: letting the session go (its last front end closed) stops its
-// agents with `stop_task`, noting why; the process then idles out as usual.
+// agents with `stop_task`, noting why, then its process (#257).
 // A session another session's relay serves isn't touched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_the_session_stops_its_agents() {
     let _serial = serial();
-    let e = start(session_script());
+    let (script, stopping) = session_script();
+    let e = start(script);
     let asker = Asked::new(Reply::Once(None));
     let mut s = session(&e, asker.clone());
     s.answer_claude_between_turns();
@@ -1563,7 +1669,17 @@ async fn closing_the_session_stops_its_agents() {
     let task = agent::global().tasks(&id)[0].clone();
     assert_eq!(task.status.as_deref(), Some("stopped"));
     assert_eq!(run.requests("stop_task")[0]["request"]["task_id"], AGENT);
-    assert!(!run.closed.is_open(), "the process idles out as usual");
+    // Then its process stops too (#257), the reason in the log.
+    gone(&stopping, &run).await;
+    let log =
+        std::fs::read_to_string(agent::global().io().storage.join(registry::PROCESS_LOG)).unwrap();
+    assert!(
+        log.contains(&format!(
+            "session={id} pid={} stopped: session closed",
+            run.pid
+        )),
+        "{log}"
+    );
     close_global().await;
     check(&e.fake);
 }
@@ -2246,8 +2362,8 @@ async fn a_history_change_after_the_agents_end_goes_ahead() {
 }
 
 // Only background agents and workflows hold a history change: a background
-// shell (a dev server, which may never end) doesn't, as for the idle timer
-// and `telchar run` (D109).
+// shell (a dev server, which may never end) doesn't, as for eviction and
+// `telchar run` (D109).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_background_shell_never_holds_a_history_change() {
     let _serial = serial();
@@ -2717,7 +2833,8 @@ impl Asker for Racing {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_closes_a_prompt_claude_code_withdraws() {
     let _serial = serial();
-    let e = start(session_script());
+    let (script, stopping) = session_script();
+    let e = start(script);
     let asker = Arc::new(Racing::default());
     let mut s = session(&e, asker.clone());
     s.answer_claude_between_turns();
@@ -2740,6 +2857,7 @@ async fn a_session_closes_a_prompt_claude_code_withdraws() {
     assert_eq!(a["response"]["behavior"], "allow", "{a}");
     assert_eq!(answers_to(&run, "sw-2"), 0);
     let_go(s, &run).await;
+    gone(&stopping, &run).await;
     close_global().await;
     check(&e.fake);
 }
@@ -2874,7 +2992,8 @@ async fn probe(run: &Run, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Showing>
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawal_before_the_answer_is_sent_always_wins_and_says_so() {
     let _serial = serial();
-    let e = start(session_script());
+    let (script, stopping) = session_script();
+    let e = start(script);
     let (asker, mut shown) = Claiming::new();
     let mut s = session(&e, asker.clone());
     s.answer_claude_between_turns();
@@ -2921,6 +3040,7 @@ async fn a_withdrawal_before_the_answer_is_sent_always_wins_and_says_so() {
         assert_eq!(answers_to(&run, id), n, "{id}");
     }
     let_go(s, &run).await;
+    gone(&stopping, &run).await;
     close_global().await;
     check(&e.fake);
 }
