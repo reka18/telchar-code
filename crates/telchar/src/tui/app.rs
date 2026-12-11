@@ -524,6 +524,11 @@ pub struct App {
     /// Keys are ignored until then.
     guard_until: Option<std::time::Instant>,
     pub entries: Vec<Entry>,
+    /// A model step's text or reasoning is streaming (#293): notices
+    /// pushed meanwhile go after its entry, which keeps growing, so they
+    /// never split it. Cleared when the step ends or the transcript is
+    /// replaced.
+    streaming: bool,
     pub input: Editor,
     pub history: Vec<String>,
     /// The files each history entry attached, by index.
@@ -1666,12 +1671,29 @@ impl App {
         self.entries.push(Entry::Notice(s.into()));
     }
 
+    /// The entry the next text or reasoning delta may extend: the last
+    /// one, or, while a step streams, the last one before the notices
+    /// that came in the middle of it (#293). A notice comes from another
+    /// thread than the stream, so it may land in a reply; drawn after the
+    /// reply, it doesn't cut the reply in two.
+    fn streaming_entry(&mut self) -> Option<&mut Entry> {
+        let at = if self.streaming {
+            self.entries
+                .iter()
+                .rposition(|e| !matches!(e, Entry::Notice(_)))?
+        } else {
+            self.entries.len().checked_sub(1)?
+        };
+        self.entries.get_mut(at)
+    }
+
     /// Replace the transcript (a session loaded or cleared).
     /// Groups opened by hand stay so (their keys are call ids, the same
     /// when the session is read again), and the transcript cursor stays on
     /// its group while it is still there.
     pub fn set_entries(&mut self, entries: Vec<Entry>) {
         self.entries = entries;
+        self.streaming = false;
         if let Some(k) = &self.tool_cursor {
             if !super::view::tool_groups(self).iter().any(|g| &g.key == k) {
                 self.tool_cursor = None;
@@ -1825,6 +1847,7 @@ impl App {
 
     /// The turn ended: its footer (when a model step ran).
     pub fn end_turn(&mut self, interrupted: bool) {
+        self.streaming = false;
         let Some(r) = self.recorder.take() else {
             return;
         };
@@ -1956,14 +1979,20 @@ impl App {
             Ev::Browse(r) => {
                 self.browse_answer(*r);
             }
-            Ev::Text(d) => match self.entries.last_mut() {
-                Some(Entry::Assistant(t)) => t.push_str(&d),
-                _ => self.entries.push(Entry::Assistant(d)),
-            },
-            Ev::Reasoning(d) => match self.entries.last_mut() {
-                Some(Entry::Reasoning(t)) => t.push_str(&d),
-                _ => self.entries.push(Entry::Reasoning(d)),
-            },
+            Ev::Text(d) => {
+                match self.streaming_entry() {
+                    Some(Entry::Assistant(t)) => t.push_str(&d),
+                    _ => self.entries.push(Entry::Assistant(d)),
+                }
+                self.streaming = true;
+            }
+            Ev::Reasoning(d) => {
+                match self.streaming_entry() {
+                    Some(Entry::Reasoning(t)) => t.push_str(&d),
+                    _ => self.entries.push(Entry::Reasoning(d)),
+                }
+                self.streaming = true;
+            }
             Ev::ToolInput { id, name } => self.entries.push(Entry::Tool(Tool {
                 id,
                 name,
@@ -2116,6 +2145,7 @@ impl App {
                 self.notice(format!("compacted context: ~{b} → ~{a} tokens"))
             }
             Ev::StepEnd(u) => {
+                self.streaming = false;
                 telchar_core::stats::add(&mut self.usage, &u);
                 self.spend.add(&u);
                 self.context = u.input + u.cache_read + u.cache_write + u.output;
@@ -4869,6 +4899,61 @@ mod tests {
                 }),
                 Entry::Assistant("Done".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn a_notice_mid_reply_goes_after_the_whole_reply() {
+        // #293: a notice comes from another thread than the stream; the
+        // reply stays one entry and the notice is drawn after it.
+        let mut a = App::new();
+        a.on_event(Ev::Reasoning("Th".into()));
+        a.notice("one");
+        a.on_event(Ev::Reasoning("ink".into()));
+        a.on_event(Ev::Text("COPPER-OTT".into()));
+        a.notice("two");
+        a.on_event(Ev::Notice("three".into()));
+        a.on_event(Ev::Text("ER".into()));
+        assert_eq!(
+            a.entries,
+            vec![
+                Entry::Reasoning("Think".into()),
+                Entry::Notice("one".into()),
+                Entry::Assistant("COPPER-OTTER".into()),
+                Entry::Notice("two".into()),
+                Entry::Notice("three".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_notice_still_parts_replies_a_call_or_a_step_parts() {
+        let mut a = App::new();
+        a.on_event(Ev::Text("a".into()));
+        a.on_event(start("c1", "read", "a.rs"));
+        a.notice("n1");
+        a.on_event(Ev::Text("b".into()));
+        a.on_event(Ev::StepEnd(Default::default()));
+        a.notice("n2");
+        a.on_event(Ev::Text("c".into()));
+        a.end_turn(false);
+        a.on_event(Ev::Text("d".into()));
+        a.notice("n3");
+        a.set_entries(a.entries.clone());
+        a.on_event(Ev::Text("e".into()));
+        let shape: Vec<String> = a
+            .entries
+            .iter()
+            .map(|e| match e {
+                Entry::Assistant(t) => format!("A:{t}"),
+                Entry::Notice(t) => format!("N:{t}"),
+                Entry::Tool(t) => format!("T:{}", t.id),
+                e => format!("{e:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            ["A:a", "T:c1", "N:n1", "A:b", "N:n2", "A:cd", "N:n3", "A:e"]
         );
     }
 
