@@ -2116,7 +2116,10 @@ fn input_hint(app: &App, p: &theme::Palette) -> Line<'static> {
     if app.busy {
         let elapsed = app.busy_since.map(|t| t.elapsed()).unwrap_or_default();
         let key = k.hint("session.interrupt");
-        return Line::from(forge_title(elapsed, &key, ForgeLook::from_palette(p)));
+        let look = ForgeLook::from_palette(p);
+        // Claude Code compacting its context (D119) says so.
+        let verb = app.provider_status.as_deref().map(status_verb);
+        return Line::from(forge_title_with(elapsed, &key, look, verb.as_deref()));
     }
     let mut parts = vec![app.header.agent.clone()];
     let cycle = k.hint("agent.cycle");
@@ -2297,13 +2300,40 @@ impl ForgeLook {
 /// band running along it, and how to stop the turn. Pure in `elapsed`, so it
 /// is deterministic to test; `elapsed` is zero (the first step) when the
 /// turn's start time is not yet known.
+#[cfg(test)]
 pub(crate) fn forge_title(
     elapsed: std::time::Duration,
     interrupt_key: &str,
     look: ForgeLook,
 ) -> Vec<Span<'static>> {
+    forge_title_with(elapsed, interrupt_key, look, None)
+}
+
+/// A provider status (`compacting`, D119) as the busy title's verb:
+/// `Compacting`, its first letter capitalized, one word of letters and
+/// spaces at most 24 long.
+pub(crate) fn status_verb(status: &str) -> String {
+    let clean: String = status
+        .chars()
+        .filter(|c| c.is_alphabetic() || *c == ' ')
+        .take(24)
+        .collect();
+    let mut chars = clean.trim().chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => "Working".to_string(),
+    }
+}
+
+/// [`forge_title`] with `verb` in place of the forge verbs when given.
+pub(crate) fn forge_title_with(
+    elapsed: std::time::Duration,
+    interrupt_key: &str,
+    look: ForgeLook,
+    verb: Option<&str>,
+) -> Vec<Span<'static>> {
     let ms = elapsed.as_millis();
-    let verb = FORGE_VERBS[(ms / FORGE_VERB_MS) as usize % FORGE_VERBS.len()];
+    let verb = verb.unwrap_or(FORGE_VERBS[(ms / FORGE_VERB_MS) as usize % FORGE_VERBS.len()]);
     let muted = Style::default().fg(look.muted);
 
     // First the cold hammer heats up; then the ember breathes, starting
@@ -4586,6 +4616,43 @@ mod tests {
 
     fn forge_ember<'a>(spans: &'a [Span<'static>]) -> &'a Span<'static> {
         &spans[1]
+    }
+
+    /// D119: while Claude Code compacts its context, the busy title says
+    /// `Compacting` instead of a forge verb, and goes back to the verbs
+    /// when it's done; a turn's end clears it.
+    #[test]
+    fn claude_codes_compaction_names_the_busy_title() {
+        use crate::tui::bridge::Ev;
+        let p = theme::current();
+        let mut a = App::new();
+        a.busy = true;
+        let title = |a: &App| -> String {
+            input_hint(a, &p)
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect()
+        };
+        assert!(!title(&a).contains("Compacting"), "{}", title(&a));
+        a.on_event(Ev::Status(Some("compacting".into())));
+        assert!(title(&a).contains("Compacting…"), "{}", title(&a));
+        a.on_event(Ev::Status(None));
+        assert!(!title(&a).contains("Compacting"), "{}", title(&a));
+        a.on_event(Ev::Status(Some("compacting".into())));
+        a.end_turn(false);
+        assert_eq!(a.provider_status, None);
+        // What it came to moves the gauge, with no notice of its own (the
+        // session's says it).
+        a.context = 46_664;
+        let entries = a.entries.len();
+        a.on_event(Ev::ContextSize(9_584));
+        assert_eq!(a.context, 9_584);
+        assert_eq!(a.entries.len(), entries);
+        // Whatever the status says, the title gets one clean word.
+        assert_eq!(status_verb("compacting"), "Compacting");
+        assert_eq!(status_verb("\x1b[2Jbad\nthing"), "Jbadthing");
+        assert_eq!(status_verb("\n"), "Working");
     }
 
     #[test]

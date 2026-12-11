@@ -1626,6 +1626,31 @@ async fn oc_compaction_leaves_a_parked_tool_turn_running_and_the_next_primary_re
     check(&t.fake);
 }
 
+// D119 (not OpenCode's): `/compact` while Claude Code's turn waits on
+// Telchar's tool results is refused before anything is sent; the parked
+// turn goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slash_compact_while_a_turn_waits_on_telchars_tools_is_refused() {
+    let t = Test::start(replay("tools")).await;
+    let mut prompt = tool_prompt();
+    let parts = t.step(Ask::new(prompt.clone()).tools(lookup_tools())).await;
+    append(&mut prompt, &parts, output);
+    let mut command = Ask::new(prompt.clone())
+        .tools(lookup_tools())
+        .request(&t.work());
+    command.command = Some(agent::COMPACT_COMMAND.into());
+    let parts = collect(agent::stream_with(&t.registry, command)).await;
+    let e = error(&parts).unwrap_or_default();
+    assert!(e.contains(registry::COMMAND_MID_TURN), "{parts:?}");
+    let parts = t.step(Ask::new(prompt.clone()).tools(lookup_tools())).await;
+    append(&mut prompt, &parts, output);
+    let parts = t.step(Ask::new(prompt.clone()).tools(lookup_tools())).await;
+    assert_eq!(text(&parts), "COPPER-OTTER");
+    assert_eq!(t.fake.runs().len(), 1);
+    t.close().await;
+    check(&t.fake);
+}
+
 // --- sync.test.ts (claude) ---
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

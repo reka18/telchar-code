@@ -301,6 +301,9 @@ struct Runner {
     tap_slot: TapSlot,
     /// The running turn told the phones it started (`/compact` doesn't).
     remote_turn: bool,
+    /// The running `/compact` went to Claude Code (D119): if it compacted
+    /// there, the history didn't change and phones needn't reload.
+    compact_in_claude: bool,
     /// The turn about to start is a device's (see `remote_host`).
     from_device: Option<remote_host::FromDevice>,
     /// The id of the turn `remote_start` last started.
@@ -557,6 +560,7 @@ impl Runner {
             return;
         };
         self.app.busy = true;
+        self.compact_in_claude = s.claude_compacts();
         let tx = self.tx.clone();
         let cwd = s.cwd.clone();
         self.task = Some(tokio::spawn(async move {
@@ -2913,9 +2917,10 @@ impl Runner {
                 });
                 self.app.end_turn(false);
                 let tap = self.tap_slot.get();
+                let in_claude = std::mem::take(&mut self.compact_in_claude);
                 if std::mem::take(&mut self.remote_turn) {
                     tap.end(&session, result.as_ref().err().map(String::as_str));
-                } else {
+                } else if agents_host::compact_rewrote(in_claude, session.claude_compacts()) {
                     // `/compact` rewrote the history.
                     tap.history_changed(&session);
                 }
@@ -3505,6 +3510,7 @@ async fn run_in(
             h
         },
         remote_turn: false,
+        compact_in_claude: false,
         from_device: None,
         last_turn: None,
         remote_pending: None,

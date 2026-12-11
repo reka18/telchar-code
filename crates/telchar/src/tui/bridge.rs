@@ -109,6 +109,12 @@ pub enum Ev {
     /// (D106), right after the call that did it.
     Artifact(Box<telchar_core::artifact::Change>),
     Notice(String),
+    /// What the provider is busy with apart from the answer (D119), or
+    /// `None` once it's over.
+    Status(Option<String>),
+    /// The context's size after Claude Code compacted it (D119): the
+    /// gauge only, as the history didn't change.
+    ContextSize(u64),
     Compacted(u64, u64),
     StepEnd(Usage),
     Permission(Request, oneshot::Sender<Reply>),
@@ -354,6 +360,12 @@ impl Sink for ChanSink {
     }
     fn notice(&mut self, message: &str) {
         let _ = self.tx.send(Ev::Notice(message.to_string()));
+    }
+    fn status(&mut self, status: Option<&str>) {
+        let _ = self.tx.send(Ev::Status(status.map(str::to_string)));
+    }
+    fn context(&mut self, tokens: u64) {
+        let _ = self.tx.send(Ev::ContextSize(tokens));
     }
     fn artifact(&mut self, change: &telchar_core::artifact::Change) {
         let _ = self.tx.send(Ev::Artifact(Box::new(change.clone())));
