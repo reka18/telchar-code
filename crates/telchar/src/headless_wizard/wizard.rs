@@ -134,6 +134,13 @@ pub trait Backend {
     /// How an agent can sign in to `provider` for auto mode's classifier
     /// (D113): the ways in the provider step would offer for it.
     fn classifier_signin(&self, provider: &str) -> ClassifierSignIn;
+    /// The key the user's config gives `provider` (`apiKey`), read as
+    /// their own Telchar reads it, which the agent's copy of the entry
+    /// leaves out (#274).
+    fn config_key(&self, provider: &str) -> Option<agents::ConfigKey>;
+    /// What the user's entry for `provider` has that the agent's copy
+    /// leaves out, by name (#274).
+    fn left_out(&self, provider: &str) -> Vec<String>;
 }
 
 /// How an agent signs in to auto mode's classifier's provider (D113).
@@ -272,6 +279,12 @@ pub enum Source {
     Skip,
     /// Remove the saved one (auto mode's classifier's step only).
     Remove,
+    /// The key the user's config gives the provider, saved in the
+    /// agent's own store (#274).
+    Config,
+    /// Not that key: the agent goes without one (a provider with no other
+    /// way in, #274).
+    NoKey,
 }
 
 impl Source {
@@ -284,6 +297,8 @@ impl Source {
             Source::EnvVar => "from an environment variable",
             Source::SetupToken => "run claude setup-token now",
             Source::OAuth => "sign in in the browser when saving",
+            Source::Config => "the key your telchar.json gives it, saved in its own auth store",
+            Source::NoKey => "no: don't save it (the agent has no key for it)",
         }
     }
 }
@@ -495,6 +510,11 @@ pub struct Wizard {
     had_classifier: Option<String>,
     /// Changing an agent that was in auto mode already.
     had_auto_mode: bool,
+    /// The key the user's config gives the agent's provider (#274),
+    /// worked out on entering each screen.
+    own_key: Option<agents::ConfigKey>,
+    /// The sign-in drafted is that key, saved in its store (#274).
+    pub cred_from_config: bool,
 }
 
 /// A row of the classifier's way-in list.
@@ -740,6 +760,13 @@ impl Wizard {
             (Source::Remove, Some((p, _))) => {
                 format!("remove its saved sign-in for {p} (each check then fails)")
             }
+            (Source::Config, _) => match &self.own_key {
+                Some(k) => format!(
+                    "the key your telchar.json gives it ({}), saved in its own auth store",
+                    Self::own_key_where(k)
+                ),
+                None => s.label().to_string(),
+            },
             _ => s.label().to_string(),
         }
     }
@@ -1014,6 +1041,8 @@ impl Wizard {
             classifier_way_picked: false,
             had_classifier,
             had_auto_mode: mode == Mode::Update && a.asks == Asks::AutoMode,
+            own_key: None,
+            cred_from_config: false,
             a,
         };
         if w.a.path.is_none() {
@@ -1054,11 +1083,16 @@ impl Wizard {
             if self.classifier_has {
                 v.push(Source::Keep);
             }
-        } else if self.mode == Mode::Update {
-            if let Some(p) = &self.a.provider {
-                if b.has_login(&self.a.name, p) {
-                    v.push(Source::Keep);
+        } else {
+            if self.mode == Mode::Update {
+                if let Some(p) = &self.a.provider {
+                    if b.has_login(&self.a.name, p) {
+                        v.push(Source::Keep);
+                    }
                 }
+            }
+            if self.config_key_offered() {
+                v.push(Source::Config);
             }
         }
         match self.method_kind() {
@@ -1078,8 +1112,47 @@ impl Wizard {
             } else {
                 Source::Skip
             });
+        } else if self.method_kind().is_none() && v.contains(&Source::Config) {
+            v.push(Source::NoKey);
         }
         v
+    }
+
+    /// Whether the agent's sign-in step offers the key the user's config
+    /// gives its provider (#274): one that reads a value here, on any
+    /// provider but Claude Code's.
+    fn config_key_offered(&self) -> bool {
+        self.a.provider.as_deref() != Some(telchar_core::providers::claude_agent::ID)
+            && self.own_key.as_ref().is_some_and(|k| k.value.is_some())
+    }
+
+    /// Where the user's config gives the key, for the screens.
+    fn own_key_where(k: &agents::ConfigKey) -> String {
+        match &k.from {
+            agents::KeyRef::Literal => format!("written in settings.{}", k.setting),
+            agents::KeyRef::Env(v) => format!("in ${v} (settings.{} reads it)", k.setting),
+            agents::KeyRef::File(f) => format!("in {f} (settings.{} reads it)", k.setting),
+            agents::KeyRef::Mixed => format!("in settings.{}", k.setting),
+        }
+    }
+
+    /// The agent's own sign-in as saving takes it, and whether it's the
+    /// key the user's config gives (#274): what was drafted, except that
+    /// keeping a sign-in the store doesn't have, with that key readable
+    /// here (changing an agent saved when keys were copied, straight to
+    /// the review, or a provider with no other way in), saves that key,
+    /// as the sign-in step's default does.
+    pub fn main_cred(&self, b: &dyn Backend) -> (Cred, bool) {
+        if self.cred == Cred::Keep {
+            if let Some(p) = self.a.provider.as_deref().filter(|p| {
+                *p != telchar_core::providers::claude_agent::ID && !b.has_login(&self.a.name, p)
+            }) {
+                if let Some(v) = b.config_key(p).and_then(|k| k.value) {
+                    return (Cred::Key(Secret(v)), true);
+                }
+            }
+        }
+        (self.cred.clone(), self.cred_from_config)
     }
 
     /// Go to `s`, remembering this screen for Esc.
@@ -1093,6 +1166,7 @@ impl Wizard {
         // The step count and the classifier's sign-in follow the answers
         // (provider, model, tools, asks) as they change.
         self.refresh_classifier(b);
+        self.own_key = self.a.provider.as_deref().and_then(|p| b.config_key(p));
         self.screen = s;
         self.note.clear();
         self.offered.clear();
@@ -1129,6 +1203,14 @@ impl Wizard {
                     match &self.cred {
                         Cred::Keep if sources.contains(&Source::Keep) => Source::Keep,
                         Cred::OAuth(_) if sources.contains(&Source::OAuth) => Source::OAuth,
+                        // A key given here before: where it came from.
+                        Cred::Key(_) | Cred::Token(_) if !self.cred_from_config => sources
+                            .iter()
+                            .copied()
+                            .find(|s| !matches!(s, Source::Keep | Source::Config))
+                            .unwrap_or(Source::Paste),
+                        // Else the key the user's config gives, when it
+                        // does (#274): yes by default.
                         _ => sources.first().copied().unwrap_or(Source::Paste),
                     }
                 } else {
@@ -1229,7 +1311,22 @@ impl Wizard {
                 } else {
                     Cred::None
                 };
-                self.go(b, Screen::Model)
+                self.cred_from_config = false;
+                // No way in, but a key in the user's config (#274): offered
+                // for its own store.
+                let key = self
+                    .a
+                    .provider
+                    .as_deref()
+                    .filter(|p| *p != telchar_core::providers::claude_agent::ID)
+                    .and_then(|p| b.config_key(p))
+                    .is_some_and(|k| k.value.is_some());
+                if key {
+                    self.method = 0;
+                    self.go(b, Screen::Credential)
+                } else {
+                    self.go(b, Screen::Model)
+                }
             }
         }
     }
@@ -1677,6 +1774,7 @@ impl Wizard {
                     self.a.base_url = None;
                     self.method = 0;
                     self.cred = Cred::None;
+                    self.cred_from_config = false;
                     if p.id != telchar_core::providers::claude_agent::ID {
                         self.a.claude_tools = None;
                     }
@@ -2317,9 +2415,17 @@ impl Wizard {
 
     fn commit_credential(&mut self, b: &dyn Backend) -> Action {
         let token = matches!(self.method_kind(), Some(Kind::ClaudeToken { .. }));
+        let from_config = self.source == Source::Config;
         let cred = match self.source {
             Source::Keep => Cred::Keep,
-            Source::Skip | Source::Remove => Cred::None,
+            Source::Skip | Source::Remove | Source::NoKey => Cred::None,
+            Source::Config => match self.own_key.as_ref().and_then(|k| k.value.clone()) {
+                Some(v) => Cred::Key(Secret(v)),
+                None => {
+                    self.note = "your telchar.json's key can't be read here".into();
+                    return Action::None;
+                }
+            },
             Source::OAuth => Cred::OAuth(self.method_kind().unwrap_or(Kind::Device)),
             Source::SetupToken => return Action::SetupToken,
             Source::Paste => {
@@ -2363,7 +2469,11 @@ impl Wizard {
             }
         };
         self.cred_text.clear();
+        let main = !self.for_classifier();
         self.credential_given(b, cred);
+        if main {
+            self.cred_from_config = from_config;
+        }
         Action::None
     }
 
@@ -2375,6 +2485,7 @@ impl Wizard {
             self.go(b, Screen::Identity);
         } else {
             self.cred = cred;
+            self.cred_from_config = false;
             self.go(b, Screen::Model);
         }
     }
@@ -2417,6 +2528,7 @@ impl Wizard {
             self.a.effort = None;
             self.a.claude_tools = None;
             self.cred = Cred::None;
+            self.cred_from_config = false;
         }
         self.method = p
             .methods
@@ -2478,6 +2590,7 @@ impl Wizard {
             self.a.base_url = None;
         }
         self.cred = Cred::None;
+        self.cred_from_config = false;
         self.method = p
             .methods
             .iter()
@@ -2560,12 +2673,55 @@ impl Wizard {
         Ok(Plan {
             mode: self.mode,
             answers: a,
-            cred: self.cred.clone(),
+            cred: self.main_cred(b).0,
             sign,
             prune: self.prune.clone(),
             classifier,
             removes,
         })
+    }
+
+    /// What the review says of the user's entry for the agent's provider
+    /// (#274): its key, when the agent's config would lose it and it
+    /// isn't saved in the agent's store; and what of the entry isn't
+    /// copied.
+    fn own_key_lines(&self, b: &dyn Backend, cred: &Cred, from_config: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(p) = self.a.provider.as_deref() else {
+            return out;
+        };
+        let has = b.has_login(&self.a.name, p);
+        if let Some(k) = self.own_key.as_ref().filter(|_| !from_config) {
+            let signed_in = match cred {
+                Cred::Keep => has,
+                Cred::None => false,
+                _ => true,
+            };
+            if !signed_in {
+                let s = &k.setting;
+                let why = match (&k.from, &k.value) {
+                    (agents::KeyRef::Env(v), None) => format!(
+                        "its config reads ${v} from its service's environment instead, and ${v} isn't set here, so nothing was saved for it"
+                    ),
+                    (_, None) => "and it couldn't be read here, so nothing was saved for it: sign it in at step 4".to_string(),
+                    (agents::KeyRef::Env(v), Some(_)) => format!(
+                        "you chose not to save it in its store: it has a key only if its service's environment sets ${v}"
+                    ),
+                    (_, Some(_)) => "you chose not to save it in its store, so it has no key for it".to_string(),
+                };
+                out.push(format!(
+                    "Its key       your telchar.json's settings.{s} for {p} isn't copied into its config any more: {why}"
+                ));
+            }
+        }
+        let gone = b.left_out(p);
+        if !gone.is_empty() {
+            out.push(format!(
+                "Not copied    from your entry for {p}: {} (keys, headers and query parameters stay out of its config; its key comes from its own sign-in)",
+                gone.join(", ")
+            ));
+        }
+        out
     }
 
     /// The review screen's lines: the answers, the files, the command.
@@ -2621,7 +2777,15 @@ impl Wizard {
         if let Some(u) = &a.base_url {
             out.push(format!("Gateway       {u}"));
         }
-        out.push(format!("Sign-in       {}", self.cred.describe()));
+        let (cred, from_config) = self.main_cred(b);
+        match (&self.own_key, from_config) {
+            (Some(k), true) => out.push(format!(
+                "Sign-in       the key your telchar.json gives it ({}, not shown), saved in its own auth store: its config holds no key",
+                Self::own_key_where(k)
+            )),
+            _ => out.push(format!("Sign-in       {}", cred.describe())),
+        }
+        out.extend(self.own_key_lines(b, &cred, from_config));
         match self.claude_path(b) {
             ClaudePath::Add(d) => out.push(format!(
                 "PATH          adds {}, where Claude Code is, to its saved PATH",
@@ -3072,6 +3236,15 @@ impl Wizard {
                             s.push_str(&format!(" Keys are made at {page}."));
                         }
                         out.push(plain(s));
+                    }
+                }
+                if self.screen == Screen::Credential && self.config_key_offered() {
+                    if let Some(k) = &self.own_key {
+                        out.push(plain(format!(
+                            "Your telchar.json gives {} a key, {}. The agent's config doesn't copy keys: save it in the agent's own auth store, and it signs in with it.",
+                            self.a.provider.clone().unwrap_or_default(),
+                            Self::own_key_where(k)
+                        )));
                     }
                 }
                 let rows = self.rows();

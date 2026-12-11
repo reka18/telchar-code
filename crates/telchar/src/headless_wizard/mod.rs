@@ -724,6 +724,21 @@ impl Backend for Real {
         }
     }
 
+    fn config_key(&self, provider: &str) -> Option<agents::ConfigKey> {
+        let def = self.user.providers.get(provider)?;
+        agents::config_key(provider, def, &self.config_dir, &self.home, &|v| {
+            std::env::var(v).ok()
+        })
+    }
+
+    fn left_out(&self, provider: &str) -> Vec<String> {
+        self.user
+            .providers
+            .get(provider)
+            .map(|def| agents::own_entry_left_out(provider, def))
+            .unwrap_or_default()
+    }
+
     fn secrets_ok(&self, server: &str) -> Result<(), String> {
         secrets_ok(
             &self.user,
