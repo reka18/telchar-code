@@ -277,9 +277,14 @@ pub struct Asks {
     cancels: Arc<Cancels>,
     /// Approvals "for this session", by the session that gave them: one
     /// set for the agent, shared by every request's asks ([`Asks::child`]).
-    grants: Arc<Mutex<HashMap<String, Vec<crate::permission::Rule>>>>,
+    grants: Arc<Mutex<HashMap<String, Vec<Grant>>>>,
     guarded: Mutex<Option<Guarded>>,
 }
+
+/// A rule a sender's "for this session" answer granted, with the race
+/// that answer settled, if any: an answer taken back (#238, #245) grants
+/// nothing, as a withdrawn answer on the local route saves nothing.
+type Grant = (crate::permission::Rule, Option<Race<Reply>>);
 
 impl Asks {
     /// Asks that wait up to `timeout` (`None`: until answered, cancelled
@@ -343,14 +348,21 @@ impl Asks {
     /// Whether `session` granted `req` for the session already.
     fn granted(&self, session: &str, req: &Request) -> bool {
         let grants = self.grants.lock().unwrap();
-        grants.get(session).is_some_and(|rules| {
-            crate::permission::evaluate_all(&req.action, &req.resources, rules)
+        grants.get(session).is_some_and(|granted| {
+            let rules: Vec<crate::permission::Rule> = granted
+                .iter()
+                .filter(|(_, race)| race.as_ref().is_none_or(|r| r.revoked().is_none()))
+                .map(|(rule, _)| rule.clone())
+                .collect();
+            crate::permission::evaluate_all(&req.action, &req.resources, &rules)
                 == crate::permission::Effect::Allow
         })
     }
 
-    /// Keep `session`'s grant of `req` for its later requests.
-    fn grant(&self, session: &str, req: &Request) {
+    /// Keep `session`'s grant of `req` for its later requests, given by
+    /// the answer that settled `race`: if that answer is taken back, so
+    /// is the grant.
+    fn grant(&self, session: &str, req: &Request, race: Option<&Race<Reply>>) {
         let guarded = self
             .guarded
             .lock()
@@ -360,14 +372,24 @@ impl Asks {
         if guarded {
             return;
         }
-        let mut grants = self.grants.lock().unwrap();
-        let rules = grants.entry(session.to_string()).or_default();
-        for s in crate::permission::always_saves(req) {
-            rules.push(crate::permission::Rule::new(
-                &req.action,
-                &s,
-                crate::permission::Effect::Allow,
-            ));
+        {
+            let mut grants = self.grants.lock().unwrap();
+            let rules = grants.entry(session.to_string()).or_default();
+            for s in crate::permission::always_saves(req) {
+                rules.push((
+                    crate::permission::Rule::new(&req.action, &s, crate::permission::Effect::Allow),
+                    race.cloned(),
+                ));
+            }
+        }
+        // Dropped once taken back ([`Asks::granted`] already skips it).
+        if let Some(r) = race {
+            let grants = self.grants.clone();
+            r.on_revoked(move |_| {
+                for rules in grants.lock().unwrap().values_mut() {
+                    rules.retain(|(_, race)| race.as_ref().is_none_or(|r| r.revoked().is_none()));
+                }
+            });
         }
     }
 
@@ -438,12 +460,12 @@ impl Asks {
 
 /// An answer the sender gave to an ask: what it said, who it is, and the
 /// ask, to take the answer back by if it isn't used.
-struct Exchanged {
-    answer: AnswerBody,
-    name: String,
-    ask: String,
-    bus: Option<Bus>,
-    handle: tokio::runtime::Handle,
+pub(super) struct Exchanged {
+    pub(super) answer: AnswerBody,
+    pub(super) name: String,
+    pub(super) ask: String,
+    pub(super) bus: Option<Bus>,
+    pub(super) handle: tokio::runtime::Handle,
 }
 
 impl Exchanged {
@@ -452,7 +474,7 @@ impl Exchanged {
     /// one taken back after it won (Claude Code withdrew the prompt
     /// before the answer reached it, #238, or it never could, #245) is
     /// told when that happens. Its prompt there says so (#245).
-    fn claim<T: Clone>(&self, race: &Race<T>, value: T) -> Option<T> {
+    pub(super) fn claim<T: Clone>(&self, race: &Race<T>, value: T) -> Option<T> {
         if !race.settle(value.clone(), Answerer::terminal()) {
             if let Some((_, by)) = race.won() {
                 self.revoke(&gone_why(&by));
@@ -463,6 +485,8 @@ impl Exchanged {
         race.on_revoked(move |by| {
             if let Some(bus) = bus {
                 let why = gone_why(by);
+                // Not awaited: one the agent's shutdown cuts off is lost,
+                // and the sender's prompt just says nothing more.
                 handle.spawn(async move { revoke(&bus, &ask, &why).await });
             }
         });
@@ -473,6 +497,7 @@ impl Exchanged {
     fn revoke(&self, why: &str) {
         if let Some(bus) = self.bus.clone() {
             let (ask, why) = (self.ask.clone(), why.to_string());
+            // Not awaited, as above: lost if the agent shuts down first.
             self.handle
                 .spawn(async move { revoke(&bus, &ask, &why).await });
         }
@@ -492,11 +517,15 @@ fn gone_why(by: &Answerer) -> String {
     if by.is_withdrawn() {
         format!("{} withdrew it", by.name)
     } else if by.is_lost() {
-        format!("{} stopped before the answer reached it", by.name)
+        format!("{}{LOST_WHY}", by.name)
     } else {
         "it was answered elsewhere".to_string()
     }
 }
+
+/// How the reason of an answer taken back because it never reached
+/// Claude Code ends (#245): the sender's prompt says it was lost.
+const LOST_WHY: &str = " stopped before the answer reached it";
 
 /// A [`Gone`] for `race`: once anyone settled it.
 fn gone_for<T: Clone + Send + 'static>(race: &Race<T>) -> Gone {
@@ -592,9 +621,7 @@ async fn converse(
                     // Answered meanwhile: the broker refuses the
                     // withdrawal, so the answer is taken back instead,
                     // and the sender's prompt says so (#245).
-                    if !withdraw(bus, &id, &why).await {
-                        revoke(bus, &id, &why).await;
-                    }
+                    take_back(bus, &id, &why).await;
                     return Ok(None);
                 }
             }
@@ -648,6 +675,15 @@ async fn withdraw(bus: &Bus, id: &str, why: &str) -> bool {
     bus.send("", Kind::Answer, &text, Some(id), 0).await.is_ok()
 }
 
+/// Withdraw ask `id`, or, when the broker refuses that because the
+/// session asked has answered meanwhile, take that answer back, so its
+/// prompt says so (#245).
+pub(super) async fn take_back(bus: &Bus, id: &str, why: &str) {
+    if !withdraw(bus, id, why).await {
+        revoke(bus, id, why).await;
+    }
+}
+
 /// Tell the session asked that its answer to ask `id` wasn't used, and
 /// why (#245). The broker takes it once, after that session's answer.
 async fn revoke(bus: &Bus, id: &str, why: &str) {
@@ -691,7 +727,7 @@ impl Asks {
                     // Kept here, for this sender, not in the agent's session.
                     Reply::Session(c) | Reply::Always(c) => {
                         if let Some(s) = &sender {
-                            self.grant(s, req);
+                            self.grant(s, req, race);
                         }
                         Reply::Once(c)
                     }
@@ -973,7 +1009,14 @@ impl Asked {
         let a: AnswerBody = serde_json::from_str(&m.body).ok()?;
         let why = a.revoked?;
         let id = m.reply_to.as_deref()?;
-        let by = Answerer::withdrawn(&m.from_name);
+        // Lost on its way to the agent's Claude Code, said in its own
+        // words (a phone still gets `withdrawn`); anything else was
+        // withdrawn, by the agent as its sender sees it.
+        let by = if why.ends_with(LOST_WHY) {
+            Answerer::lost(&format!("{}'s Claude Code", m.from_name))
+        } else {
+            Answerer::withdrawn(&m.from_name)
+        };
         let found = {
             let given = self.given.lock().unwrap();
             given.iter().find(|(g, _)| g == id).map(|(_, o)| o.clone())

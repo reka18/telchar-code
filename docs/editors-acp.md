@@ -78,7 +78,7 @@ the terminal (see [configuration](configuration.md)).
   `notice` session update (severity `warning`, the notice as its `title`,
   such as `Claude Code withdrew the prompt: nothing was answered.`) when
   it advertised `clientCapabilities.session.notices`, and otherwise with
-  the same line as an agent message of its own. ACP has no message about a
+  the same line as an agent message of its own, a paragraph apart from the reply. ACP has no message about a
   request already answered, so this is the closest it offers.
 - **MCP servers** the editor passes in (`mcpServers`, stdio and HTTP) are
   added to the session, in place of a configured server of the same name:

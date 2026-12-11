@@ -146,7 +146,9 @@ impl Conn {
                 chunk(
                     "agent_message_chunk",
                     &unique("notice"),
-                    &format!("{text}\n"),
+                    // A paragraph of its own, so it never runs into the
+                    // reply's text around it.
+                    &format!("\n\n{text}\n\n"),
                 )
             },
         );
@@ -3693,7 +3695,7 @@ mod tests {
         assert_eq!(m["sessionUpdate"], "agent_message_chunk");
         assert_eq!(
             m["content"]["text"],
-            "Claude Code stopped before the answer reached it: nothing was answered.\n"
+            "\n\nClaude Code stopped before the answer reached it: nothing was answered.\n\n"
         );
 
         // Beaten: withdrawn first, or answered on a phone first.
