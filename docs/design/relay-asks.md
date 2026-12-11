@@ -1,8 +1,23 @@
 # Design: headless runs that ask a human through whoever started them
 
-Status: **plan for approval.** Nothing here is built yet. tailbus-dev reviewed
-an earlier, tailbus-specific draft on 2026-11-27. Its points are kept here
-as one implementation of a protocol that any parent process can serve.
+Status: **plan for approval ([D17](../../DECISIONLOG.md#d17), proposed).**
+Nothing here is built yet: `TELCHAR_ASK` isn't read, and a headless
+`telchar run` refuses every prompt. tailbus-dev reviewed an earlier,
+tailbus-specific draft on 2026-11-27. Its points are kept here as one
+implementation of a protocol that any parent process can serve.
+
+Since then:
+- **Headless agents ask over the local bus** ([D101](../../DECISIONLOG.md#d101),
+  built): `telchar --headless` sends a permission or question to the
+  session whose request it serves ([headless-agents.md](headless-agents.md)).
+  That is its own mechanism, not this channel, and it doesn't cover
+  `telchar run`.
+- **The tailbus bridges are gone** (D101), so the [tailbus
+  section](#tailbus-the-first-implementation) below describes a server
+  that no longer exists. It stays as a worked example.
+- **Outside-folder requests are classified** `read` or `write` already
+  ([permissions](../permissions.md)), but rules don't use the split yet,
+  and the dialog and reference reads below aren't built.
 
 ## Why
 
