@@ -997,7 +997,8 @@ mod tests {
     }
 
     // #249, for a question: withdrawn before the asker waits is `None`,
-    // said once; not won, a closed question is still a stop (`Some(None)`).
+    // said once; not won first, closing it is this UI's dismissal, which wins
+    // the race (`Some(None)`).
     #[test]
     fn a_question_withdrawn_before_the_asker_waits_always_wins() {
         use telchar_core::race::Answerer;
@@ -1014,8 +1015,8 @@ mod tests {
         assert_eq!(by, "Claude Code");
         assert!(rx.try_recv().is_err(), "said once");
 
-        // The race is never won, so however the asker's polling falls,
-        // it sees the question closed: a stop.
+        // Not won first: closing the question is this UI's dismissal,
+        // which wins the race, however the asker's polling falls.
         let race: Race<Answers> = Race::new(false);
         let asking = {
             let (p, race) = (p.clone(), race.clone());
