@@ -562,7 +562,20 @@ them, such as its MCP servers).
   for that prompt and a row says why. Only what the prompt shows is sent:
   allow rules, and folders Claude Code may work in (`add folder /x`,
   shown as the real folder with any symlink resolved, and never `/`, your
-  home folder or above it, whatever link leads there). Anything else
+  home folder or above it, whatever link leads there). A `Read` or `Edit`
+  rule with a path keeps Claude Code's words, but Telchar checks its
+  folder first, the part before the first wildcard, read from Claude
+  Code's anchors (`//` from `/`, `~/` from home, `/` from the project
+  folder, or from `~/.claude` for a rule saved in every folder, and a
+  relative path from the folder the session runs in). The rule isn't
+  shown or sent when that folder is `/`, your home folder or above it
+  (`Read(//**)`, `Read(~/**)`, by any spelling or firmlink), when it is a
+  symlink or reached through one (Claude Code's rule would match nothing:
+  on macOS that includes anything under `/tmp` or `/etc`), when it can't
+  be resolved or has a `..` step or an invisible character, or when it is
+  a relative rule to save in every folder, since its folder would be
+  wherever a later session runs ([D116](decisions/d116.md)). Other
+  tools' rules are sent as Claude Code suggests them. Anything else
   Claude Code suggests, such as switching its permission mode or removing
   or replacing rules, is neither shown nor applied. **When it suggests
   nothing,** as for most MCP tools, only *Yes* and *No* are offered:

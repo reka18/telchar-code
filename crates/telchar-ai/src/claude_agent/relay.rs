@@ -510,7 +510,8 @@ const DESTINATIONS: &[&str] = &[
 ///
 /// - `addRules` with `behavior: allow`: its rules that read as a rule
 ///   (`toolName`, and `ruleContent` when it's a string), shown as
-///   `allow …`;
+///   `allow …`, word for word; a `Read` or `Edit` rule with a path only
+///   when its folder passes [`shown_path_rule`] (D116);
 /// - `addDirectories`: its folders, shown as `add folder …`, each absolute
 ///   and plain, and never `/`, the home folder or a folder above it;
 /// - only at a destination Claude Code names ([`DESTINATIONS`]).
@@ -520,12 +521,19 @@ const DESTINATIONS: &[&str] = &[
 /// (they take rules away, a deny rule included, which a line can't show
 /// safely), a deny or ask rule (the answer allows), and any kind Claude
 /// Code adds later.
-pub fn shown_suggestions(suggestions: &[Value]) -> Vec<Value> {
-    shown_suggestions_at(suggestions, dirs::home_dir().as_deref())
+///
+/// `cwd` is Claude Code's working directory, which its `/path` and relative
+/// path rules start from; with none, such a rule is dropped (D116).
+pub fn shown_suggestions(suggestions: &[Value], cwd: Option<&std::path::Path>) -> Vec<Value> {
+    shown_suggestions_at(suggestions, dirs::home_dir().as_deref(), cwd)
 }
 
 /// [`shown_suggestions`] with `home` as the home folder.
-pub fn shown_suggestions_at(suggestions: &[Value], home: Option<&std::path::Path>) -> Vec<Value> {
+pub fn shown_suggestions_at(
+    suggestions: &[Value],
+    home: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+) -> Vec<Value> {
     suggestions
         .iter()
         .filter_map(|s| {
@@ -538,6 +546,7 @@ pub fn shown_suggestions_at(suggestions: &[Value], home: Option<&std::path::Path
                         .as_array()?
                         .iter()
                         .filter_map(shown_rule)
+                        .filter(|r| shown_path_rule(r, destination, home, cwd))
                         .collect();
                     (!rules.is_empty()).then(|| {
                         json!({"type": "addRules", "rules": rules,
@@ -576,6 +585,132 @@ fn shown_rule(rule: &Value) -> Option<Value> {
     }
 }
 
+/// The tools whose rules Claude Code matches against paths: `Write` and
+/// `NotebookEdit` use `Edit` rules, `Glob` and `Grep` use `Read` rules
+/// (D116).
+const PATH_TOOLS: &[&str] = &["Read", "Edit"];
+
+/// The characters that start a wildcard in a path rule (gitignore's, and
+/// `{`, `}` and `!` to be safe): a rule's folder is the part before the
+/// first.
+const WILDCARDS: &[char] = &['*', '?', '[', ']', '{', '}', '\\', '!'];
+
+/// Whether a suggested allow rule (as [`shown_rule`] gives it) may be shown
+/// and sent (D116). A `Read` or `Edit` rule with a path is checked on disk,
+/// never rewritten: its words stay Claude Code's. Its folder
+/// ([`rule_path`]) must be absolute and plain, not a link or through one
+/// (Claude Code's rule would match nothing then: `/tmp` and `/etc` on
+/// macOS), and pass [`real_folder`]: never `/`, home or a folder above it,
+/// by its text or in fact. Any other rule (another tool's, or `Read` with
+/// no path) passes unchanged.
+fn shown_path_rule(
+    rule: &Value,
+    destination: &str,
+    home: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+) -> bool {
+    let tool = rule["toolName"].as_str().unwrap_or_default();
+    let Some(content) = rule["ruleContent"].as_str() else {
+        return true;
+    };
+    if !PATH_TOOLS.contains(&tool) {
+        return true;
+    }
+    let Some(path) = rule_path(content, destination, home, cwd) else {
+        return false;
+    };
+    if !plain_folder(&path) {
+        return false;
+    }
+    let at = std::path::Path::new(&path);
+    // Through a link, or another spelling the disk resolves: dropped.
+    match real_path(at) {
+        Some(real) if real.to_str() == Some(path.as_str()) => {}
+        _ => return false,
+    }
+    // A rule naming a file: its folder is the one the file is in.
+    let folder = match std::fs::metadata(at) {
+        Ok(m) if !m.is_dir() => match at.parent() {
+            Some(p) => p,
+            None => return false,
+        },
+        _ => at,
+    };
+    real_folder(folder, home).is_some()
+}
+
+/// The folder a `Read` or `Edit` rule's path `content` names, by Claude
+/// Code's anchors (D116): `//path` from `/`, `~/path` from `home`, `/path`
+/// from the settings it is saved to (`~/.claude` for `userSettings`, else
+/// Claude Code's working directory `cwd`), and `path` or `./path` from
+/// `cwd`. Then its steps up to the first [`WILDCARDS`] character, whole
+/// steps only. None when the anchor can't be told: a relative rule saved
+/// to `userSettings` (its folder is wherever a later session runs), `~`
+/// not followed by `/`, a leading `!`, no `home` or `cwd` to start from;
+/// or when the content isn't plain: a control or [`invisible`] character
+/// anywhere, an empty, `.` or `..` step.
+fn rule_path(
+    content: &str,
+    destination: &str,
+    home: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+) -> Option<String> {
+    if content.chars().any(|c| c.is_control() || invisible(c)) {
+        return None;
+    }
+    // Claude Code runs in the real folder (the kernel's working directory),
+    // so its rules start from that.
+    let cwd = || cwd.and_then(|c| std::fs::canonicalize(c).ok());
+    let (root, rest) = if let Some(r) = content.strip_prefix("//") {
+        (std::path::PathBuf::from("/"), r)
+    } else if let Some(r) = content.strip_prefix("~/") {
+        (home?.to_path_buf(), r)
+    } else if let Some(r) = content.strip_prefix('/') {
+        let root = if destination == "userSettings" {
+            home?.join(".claude")
+        } else {
+            cwd()?
+        };
+        (root, r)
+    } else if content.starts_with('~')
+        || content.starts_with('!')
+        // Relative, saved to user settings: from wherever a later session
+        // runs.
+        || destination == "userSettings"
+    {
+        return None;
+    } else {
+        let r = match content {
+            "." => "",
+            c => c.strip_prefix("./").unwrap_or(c),
+        };
+        (cwd()?, r)
+    };
+    // Plain: no empty step but a trailing `/`, no `.` or `..` step.
+    let steps = rest.strip_suffix('/').unwrap_or(rest);
+    if !steps.is_empty()
+        && steps
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return None;
+    }
+    let literal = match rest.find(WILDCARDS) {
+        Some(i) => rest[..i].rfind('/').map_or("", |j| &rest[..j]),
+        None => steps,
+    };
+    let root = root.to_str()?.trim_end_matches('/');
+    Some(if literal.is_empty() {
+        if root.is_empty() {
+            "/".to_string()
+        } else {
+            root.to_string()
+        }
+    } else {
+        format!("{root}/{literal}")
+    })
+}
+
 /// A suggested folder as `add folder …` shows it, and as it is sent: its
 /// [`real_folder`], so the line never names a link to somewhere else, and
 /// never `/`, the home folder or a folder above it, in fact as well as by
@@ -593,7 +728,8 @@ fn shown_folder(path: &str, home: Option<&std::path::Path>) -> Option<String> {
 /// The real folder `dir` names, as text ([`real_path`]): none when it is
 /// `/`, the home folder or a folder above it, by its path or in fact, or
 /// when that can't be told: for `addDirectories` ([`shown_folder`], #208,
-/// #226), which then checks the real text.
+/// #226), which then checks the real text, and for the folder of a `Read`
+/// or `Edit` rule ([`shown_path_rule`], D116).
 fn real_folder(dir: &std::path::Path, home: Option<&std::path::Path>) -> Option<String> {
     real_folder_in(dir, home, Volumes::system())
 }
@@ -864,12 +1000,22 @@ pub fn invisible(c: char) -> bool {
 /// prompt can show them all ([`MAX_SAVE_LINES`]); else nothing, and then
 /// the prompt offers only a one-time yes and no, as Claude Code's own does
 /// (D112, amending D108). Telchar makes no rule of its own for the call.
+///
+/// With no working directory, Claude Code's `/path` and relative path rules
+/// are dropped ([`always_updates_in`]).
 pub fn always_updates(request: &Value) -> Vec<Value> {
+    always_updates_in(request, None)
+}
+
+/// [`always_updates`] for Claude Code running in `cwd`, which its `/path`
+/// and relative path rules start from (D116).
+pub fn always_updates_in(request: &Value, cwd: Option<&std::path::Path>) -> Vec<Value> {
     let suggestions = shown_suggestions(
         request["permission_suggestions"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default(),
+        cwd,
     );
     match saves(&suggestions).len() {
         n if n > 0 && n <= MAX_SAVE_LINES => suggestions,
@@ -920,8 +1066,15 @@ pub fn title(tool: &str, input: &Value) -> String {
 /// The most of a plan a plan approval's title holds, in characters.
 pub const MAX_PLAN: usize = 64 * 1024;
 
-/// The request Claude Code's `can_use_tool` makes.
+/// The request Claude Code's `can_use_tool` makes, with no working
+/// directory known ([`ask_in`]).
 pub fn ask_of(request: &Value) -> Ask {
+    ask_in(request, None)
+}
+
+/// The request Claude Code's `can_use_tool` makes, for Claude Code running
+/// in `cwd`: its updates are worked out once, here ([`always_updates_in`]).
+pub fn ask_in(request: &Value, cwd: Option<&std::path::Path>) -> Ask {
     let tool = request["tool_name"]
         .as_str()
         .unwrap_or_default()
@@ -932,7 +1085,7 @@ pub fn ask_of(request: &Value) -> Ask {
         .or(request["description"].as_str())
         .map(strip_ansi)
         .filter(|r| !r.is_empty());
-    let updates = always_updates(request);
+    let updates = always_updates_in(request, cwd);
     Ask {
         title: title(&tool, &input),
         save: saves(&updates),
@@ -1294,6 +1447,7 @@ mod tests {
         shown_suggestions_at(
             suggestions.as_array().unwrap(),
             Some(std::path::Path::new(HOME)),
+            None,
         )
     }
 
@@ -2046,3 +2200,7 @@ mod tests {
         assert_eq!(ask_of(&json!({"tool_name": "Bash"})).by, By::Turn);
     }
 }
+
+#[cfg(test)]
+#[path = "relay_rules_tests.rs"]
+mod rules_tests;
