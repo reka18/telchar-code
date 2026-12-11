@@ -5,7 +5,8 @@
 //! the same process (its background agents go on), Telchar's stored
 //! history stays whole, and Claude Code's compaction is shown as a status
 //! while it runs and a notice once it's done. On Telchar's tools nothing
-//! changes.
+//! changes, and a history Claude Code hasn't seen (another model's, after
+//! a switch) is still Telchar's to compact (#292's review).
 //!
 //! The shapes are those Claude Code 2.1.345 sent in a real run (#177):
 //! `status` `compacting`, `status` `null` with `compact_result`, then
@@ -83,13 +84,19 @@ fn start(script: Vec<Step>) -> Env {
 /// A session on `claude-agent/haiku` with a window so small that any reply
 /// passes Telchar's ceiling; `telchar` puts it on Telchar's tools.
 fn loaded(dir: &std::path::Path, telchar: bool) -> Loaded {
-    let mut provider = json!({"models": {"haiku": {"limit": {"context": 4000, "output": 1000}}}});
+    loaded_with(dir, telchar, 4000, 1000)
+}
+
+fn loaded_with(dir: &std::path::Path, telchar: bool, context: u64, output: u64) -> Loaded {
+    let mut provider =
+        json!({"models": {"haiku": {"limit": {"context": context, "output": output}}}});
     if telchar {
         provider["settings"] = json!({"tools": "telchar"});
     }
     let config: Config = serde_json::from_value(json!({
         "model": "claude-agent/haiku",
         "snapshots": false,
+        "compaction": {"background": false},
         "providers": {"claude-agent": provider},
     }))
     .unwrap();
@@ -102,8 +109,12 @@ fn loaded(dir: &std::path::Path, telchar: bool) -> Loaded {
 }
 
 fn session(e: &Env, telchar: bool) -> Session {
+    session_on(e, loaded(e.dir.path(), telchar))
+}
+
+fn session_on(e: &Env, loaded: Loaded) -> Session {
     Session::new(
-        &loaded(e.dir.path(), telchar),
+        &loaded,
         e.dir.path().to_path_buf(),
         options(),
         Arc::new(Fixed(Reply::Once(None))),
@@ -171,7 +182,93 @@ fn result(t: &str, input: u64) -> Value {
 /// A turn answering `t`, its prompt `input` tokens: far over the ceiling
 /// of [`loaded`]'s window.
 fn answer(t: &str) -> Step {
-    turn_with(vec![init(), text(t, 30_000), result(t, 30_000)])
+    answer_at(t, 30_000)
+}
+
+/// A turn answering `t`, its prompt `input` tokens.
+fn answer_at(t: &str, input: u64) -> Step {
+    turn_with(vec![init(), text(t, input), result(t, input)])
+}
+
+/// Claude Code rejecting the prompt as too long.
+fn too_long() -> Step {
+    turn_with(vec![
+        json!({"type": "result", "subtype": "success", "is_error": true,
+        "result": "Prompt is too long", "num_turns": 1, "session_id": "s",
+        "stop_reason": null, "usage": {"input_tokens": 0, "output_tokens": 0}}),
+    ])
+}
+
+/// What Telchar's own summary request is answered with.
+const SUMMARY: &str = "SUMMARY-OF-TELCHAR";
+
+/// A side call of Telchar's (its summary): a process of its own.
+fn side_call(t: &str) -> Vec<Step> {
+    let t = &format!("## Objective\n- {t}");
+    vec![
+        expect_startup(),
+        turn_with(vec![init(), text(t, 100), result(t, 100)]),
+        expect_interrupt(),
+    ]
+}
+
+/// A session whose history another model wrote before the switch to
+/// Claude Code: `n` exchanges of `size` characters each, stored and
+/// reopened as the terminal reopens a session.
+fn foreign(e: &Env, n: usize, size: usize) -> Session {
+    use telchar_core::store::Info;
+    let store = Store::open(&db(e)).unwrap();
+    let id = format!("ses_foreign{n}x{size}");
+    store
+        .create(&Info {
+            id: id.clone(),
+            directory: e.dir.path().display().to_string(),
+            title: Some("t".into()),
+            agent: "build".into(),
+            // Switched to Claude Code since.
+            model: "claude-agent/haiku".into(),
+            parent_id: None,
+            created: 1,
+            updated: 1,
+            usage: Default::default(),
+        })
+        .unwrap();
+    another_model(e, &id, n, size);
+    reopen(e, &id)
+}
+
+/// Store `n` exchanges of `size` characters each in session `id`, as
+/// another model would have answered them.
+fn another_model(e: &Env, id: &str, n: usize, size: usize) {
+    use telchar_core::store::Record;
+    let store = Store::open(&db(e)).unwrap();
+    let add = |message| {
+        store.append(id, &Record::Message { message }).unwrap();
+    };
+    for i in 0..n {
+        add(telchar_ai::Message::user(format!(
+            "Q{i} {}",
+            "q".repeat(size)
+        )));
+        add(telchar_ai::Message {
+            role: Role::Assistant,
+            parts: vec![telchar_ai::Part::text(format!("A{i} {}", "a".repeat(size)))],
+        });
+    }
+}
+
+/// Session `id` reopened from the store, on Claude Code's own tools.
+fn reopen(e: &Env, id: &str) -> Session {
+    let mut options = options();
+    options.resume = Some(id.to_string());
+    Session::new(
+        &loaded(e.dir.path(), false),
+        e.dir.path().to_path_buf(),
+        options,
+        Arc::new(Fixed(Reply::Once(None))),
+        Some(Store::open(&db(e)).unwrap()),
+    )
+    .unwrap()
 }
 
 fn turn_with(replies: Vec<Value>) -> Step {
@@ -279,6 +376,9 @@ impl Sink for Shown {
             .unwrap()
             .push(format!("compacted {before} {after}"));
     }
+    fn context(&mut self, tokens: u64) {
+        self.0.lock().unwrap().push(format!("context:{tokens}"));
+    }
 }
 
 async fn prompt(s: &mut Session, text: &str) -> Shown {
@@ -372,11 +472,27 @@ async fn no_ceiling_compaction_on_claude_codes_own_tools() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn telchars_tools_still_compact_at_the_ceiling() {
     let _serial = serial();
-    let e = start(vec![expect_startup(), answer("FIRST"), expect_interrupt()]);
+    let mut script = vec![expect_startup(), answer("FIRST")];
+    script.extend(side_call(SUMMARY));
+    script.extend([
+        expect_interrupt(),
+        expect_startup(),
+        answer("SECOND"),
+        expect_interrupt(),
+    ]);
+    let e = start(script);
     let mut s = session(&e, true);
     assert!(!s.claude_compacts());
     prompt(&mut s, "First question.").await;
     assert!(s.compacts_before("Second question."));
+    let shown = prompt(&mut s, "Second question.").await;
+    assert!(shown.telchar_compacted(), "{:?}", shown.all());
+    assert_eq!(shown.text(), "SECOND");
+    assert!(
+        layout(&s).iter().any(|l| l.contains(SUMMARY)),
+        "{:?}",
+        layout(&s)
+    );
     close().await;
     check(&e.fake);
 }
@@ -439,6 +555,8 @@ async fn slash_compact_is_forwarded_and_writes_no_summary() {
         .unwrap();
     assert_eq!(shown.statuses(), ["compacting", "-"]);
     assert_eq!(shown.notices(), [COMPACTED]);
+    // The gauge follows what it came to.
+    assert_eq!(shown.with("context:"), ["9584"]);
     assert!(!shown.telchar_compacted(), "{:?}", shown.all());
     assert_eq!(layout(&s), ["user:First question.", "assistant:FIRST"]);
     let run = chats(&e.fake).remove(0);
@@ -556,6 +674,260 @@ async fn slash_compact_leaves_background_agents_running() {
     let shown = prompt(&mut s, "What was the marker? Reply only with it.").await;
     assert_eq!(shown.text(), "COPPER-OTTER");
     assert_eq!(chats(&e.fake).len(), 1);
+    close().await;
+    check(&e.fake);
+}
+
+// D119 review: a history Claude Code hasn't seen (another model wrote it
+// before the switch) is sent whole to a new Claude session, so it's
+// Telchar's to fit: past the ceiling Telchar compacts it first, as on any
+// route, and Claude Code starts from the summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_history_claude_code_hasnt_seen_is_compacted_at_the_ceiling() {
+    let _serial = serial();
+    let mut script = side_call(SUMMARY);
+    script.extend([guarded_startup(), answer("AFTER"), expect_interrupt()]);
+    let e = start(script);
+    let mut s = foreign(&e, 4, 4000);
+    assert_eq!(layout(&s).len(), 8);
+    assert!(!s.claude_compacts(), "Claude Code would start from it");
+    assert!(s.compacts_before("Next question."));
+    let shown = prompt(&mut s, "Next question.").await;
+    assert!(shown.telchar_compacted(), "{:?}", shown.all());
+    assert_eq!(shown.text(), "AFTER");
+    let runs = chats(&e.fake);
+    assert_eq!(runs.len(), 2, "the summary's, then Claude Code's");
+    let sent = runs[1].users()[0]["message"]["content"].to_string();
+    assert!(sent.contains(SUMMARY), "{sent}");
+    assert!(!sent.contains("qqqq"), "the whole history was sent");
+    // Claude Code holds the session now: it compacts from here on.
+    assert!(s.claude_compacts());
+    close().await;
+    check(&e.fake);
+}
+
+// D119 review: Claude Code rejecting as too long the history it was given
+// from Telchar's (after a switch from another model) isn't its own
+// context to compact: Telchar compacts it and the turn goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_too_long_history_after_a_switch_is_compacted_and_the_turn_recovers() {
+    let _serial = serial();
+    // The rejected process stops before the summary's starts.
+    let mut script = vec![guarded_startup(), too_long(), expect_interrupt()];
+    script.extend(side_call(SUMMARY));
+    script.extend([guarded_startup(), answer("RECOVERED"), expect_interrupt()]);
+    let e = start(script);
+    let mut s = foreign(&e, 6, 400);
+    let mut shown = Shown::default();
+    within("the turn", s.prompt("Next question.", &mut shown))
+        .await
+        .unwrap();
+    assert!(shown.telchar_compacted(), "{:?}", shown.all());
+    assert_eq!(shown.text(), "RECOVERED");
+    close().await;
+    check(&e.fake);
+}
+
+// D119 review: `/compact` while Claude Code is behind (another model
+// answered since its last turn) can't go to Claude Code; Telchar's summary
+// compacts instead of a refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slash_compact_while_claude_code_is_behind_uses_telchars_summary() {
+    let _serial = serial();
+    let mut script = vec![guarded_startup(), answer("FIRST")];
+    script.extend(side_call(SUMMARY));
+    script.push(expect_interrupt());
+    let e = start(script);
+    let mut s = session(&e, false);
+    prompt(&mut s, "First question.").await;
+    let id = s.id.clone();
+    drop(s);
+    another_model(&e, &id, 1, 10);
+    let mut s = reopen(&e, &id);
+    assert_eq!(layout(&s).len(), 4);
+    assert!(s.claude_compacts(), "a small catch-up: Claude Code's");
+    let mut shown = Shown::default();
+    within("the compaction", s.compact(&mut shown))
+        .await
+        .unwrap();
+    assert!(shown.telchar_compacted(), "{:?}", shown.all());
+    assert!(!shown.notices().iter().any(|n| n.contains("hasn't seen")));
+    let main = chats(&e.fake).remove(0);
+    assert!(
+        !main
+            .users()
+            .iter()
+            .any(|u| u["message"]["content"] == "/compact"),
+        "sent to Claude Code"
+    );
+    assert!(
+        layout(&s).iter().any(|l| l.contains(SUMMARY)),
+        "{:?}",
+        layout(&s)
+    );
+    close().await;
+    check(&e.fake);
+}
+
+// D119 review: a session that fell back to Telchar's tools is on Telchar's
+// route: Telchar compacts it at the ceiling, and `/compact` is Telchar's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_fell_back_compacts_as_telchars_route() {
+    let _serial = serial();
+    let e = start(vec![
+        expect_startup(),
+        expect_startup(),
+        answer("FIRST"),
+        expect_interrupt(),
+    ]);
+    let mut s = session(&e, false);
+    let shown = prompt(&mut s, "First question.").await;
+    assert!(
+        shown
+            .notices()
+            .iter()
+            .any(|n| n == agent::registry::GUARD_REFUSED),
+        "{:?}",
+        shown.notices()
+    );
+    assert!(!s.claude_compacts());
+    assert!(s.compacts_before("Second question."));
+    close().await;
+    check(&e.fake);
+}
+
+// D119 review: `/compact` goes in the process the turns ran in, near a
+// full window too, where a turn's output limit is fitted to the room left:
+// it's sent with the same limit, so it never needs a new process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slash_compact_near_a_full_window_keeps_the_process() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        answer_at("FIRST", 99_500),
+        // The next turn's output is fitted to the room left: a new
+        // process, as for any turn whose limit changed.
+        expect_interrupt(),
+        guarded_startup(),
+        answer_at("SECOND", 99_500),
+        compact_command(),
+        expect_interrupt(),
+    ]);
+    let mut s = session_on(&e, loaded_with(e.dir.path(), false, 100_000, 32_000));
+    prompt(&mut s, "First question.").await;
+    prompt(&mut s, "Second question.").await;
+    let before = chats(&e.fake).len();
+    let mut shown = Shown::default();
+    within("the compaction", s.compact(&mut shown))
+        .await
+        .unwrap();
+    assert_eq!(shown.notices(), [COMPACTED]);
+    assert_eq!(chats(&e.fake).len(), before, "a new process for /compact");
+    assert!(
+        !shown.notices().iter().any(|n| n.contains("background")),
+        "{:?}",
+        shown.notices()
+    );
+    close().await;
+    check(&e.fake);
+}
+
+// D119 review: Claude Code exiting during `/compact` fails it with the
+// status cleared; the next prompt goes on in a new process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_code_exiting_during_slash_compact_fails_it_cleanly() {
+    let _serial = serial();
+    // Compacting, and nothing after it: Claude Code exits.
+    let mut compacting = status(json!("compacting"));
+    compacting["compact_output_chars"] = json!(0);
+    let e = start(vec![
+        guarded_startup(),
+        answer("FIRST"),
+        turn_with(vec![compacting]),
+        guarded_startup(),
+        answer("SECOND"),
+        expect_interrupt(),
+    ]);
+    let mut s = session(&e, false);
+    prompt(&mut s, "First question.").await;
+    let shown = Shown::default();
+    let mut sink = shown.clone();
+    let run = chats(&e.fake).remove(0);
+    let exit = {
+        let shown = shown.clone();
+        let run = run.clone();
+        async move {
+            until("compacting", || {
+                shown.statuses().iter().any(|s| s == "compacting")
+            })
+            .await;
+            run.exit(1).await;
+        }
+    };
+    let (r, _) = within("the compaction", async {
+        tokio::join!(s.compact(&mut sink), exit)
+    })
+    .await;
+    assert!(r.is_err(), "{:?}", shown.all());
+    assert_eq!(shown.statuses(), ["compacting", "-"]);
+    assert_eq!(layout(&s).len(), 2);
+    let shown = prompt(&mut s, "Second question.").await;
+    assert_eq!(shown.text(), "SECOND");
+    assert_eq!(chats(&e.fake).len(), 2);
+    close().await;
+    check(&e.fake);
+}
+
+// D119 review: Esc during `/compact` (the front end drops it) interrupts
+// Claude Code's command and leaves the session free: the next prompt goes
+// to the same process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn esc_during_slash_compact_interrupts_it_and_frees_the_session() {
+    let _serial = serial();
+    let held = claude_fake::Gate::default();
+    let mut compacting = status(json!("compacting"));
+    compacting["compact_output_chars"] = json!(0);
+    let command = turn_with(vec![
+        compacting,
+        json!({"type": "result", "subtype": "success", "is_error": false,
+            "result": "", "num_turns": 0, "session_id": "s",
+            "usage": {"input_tokens": 0, "output_tokens": 0}}),
+    ])
+    .before_result(&held);
+    let e = start(vec![
+        guarded_startup(),
+        answer("FIRST"),
+        command,
+        expect_interrupt(), // Esc
+        answer("SECOND"),
+        expect_interrupt(),
+    ]);
+    let mut s = session(&e, false);
+    prompt(&mut s, "First question.").await;
+    let id = s.id.clone();
+    let shown = Shown::default();
+    let mut sink = shown.clone();
+    let task = tokio::spawn(async move {
+        let _ = s.compact(&mut sink).await;
+        s
+    });
+    until("compacting", || {
+        shown.statuses().iter().any(|s| s == "compacting")
+    })
+    .await;
+    task.abort();
+    let _ = task.await;
+    let run = chats(&e.fake).remove(0);
+    until("the interrupt was sent", || {
+        !run.requests("interrupt").is_empty()
+    })
+    .await;
+    held.open();
+    // The front end reopens the session, as the terminal does after Esc.
+    let mut s = reopen(&e, &id);
+    let shown = prompt(&mut s, "Second question.").await;
+    assert_eq!(shown.text(), "SECOND");
+    assert_eq!(chats(&e.fake).len(), 1, "the same process");
     close().await;
     check(&e.fake);
 }

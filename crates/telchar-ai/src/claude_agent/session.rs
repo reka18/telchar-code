@@ -534,6 +534,23 @@ struct State {
 }
 
 impl State {
+    /// Open Telchar's turn for user message `uuid` (empty: a command's,
+    /// which takes every message to its result). Claude-started turns not
+    /// shown yet came before it in Claude's transcript ([`OwnTurn::behind`])
+    /// unless it's a command (`/compact`, D119): that adds nothing to
+    /// Telchar's history for them to come before.
+    fn open_turn(&mut self, uuid: &str, command: bool) {
+        self.turn = Some(Turn {
+            uuid: (!uuid.is_empty()).then(|| uuid.to_string()),
+            ..Turn::default()
+        });
+        if !command {
+            for t in self.own.iter_mut() {
+                t.behind = true;
+            }
+        }
+    }
+
     fn turn_open(&self) -> bool {
         self.turn.as_ref().is_some_and(|t| !t.finished)
     }
@@ -1053,7 +1070,7 @@ impl Session {
         cancel: impl std::future::Future<Output = ()>,
     ) -> Result<bool, String> {
         let message = Self::user(content, uuid, false);
-        self.begin_with(message, uuid, cancel).await
+        self.begin_with(message, uuid, false, cancel).await
     }
 
     /// Start a turn that runs one of Claude Code's own commands
@@ -1072,13 +1089,14 @@ impl Session {
             "message": {"role": "user", "content": command},
             "parent_tool_use_id": null,
         });
-        self.begin_with(message, "", cancel).await
+        self.begin_with(message, "", true, cancel).await
     }
 
     async fn begin_with(
         &self,
         message: Value,
         uuid: &str,
+        command: bool,
         cancel: impl std::future::Future<Output = ()>,
     ) -> Result<bool, String> {
         let mut cancel = std::pin::pin!(cancel);
@@ -1098,13 +1116,7 @@ impl Session {
             if s.turn_open() {
                 return Err("Claude Code is still finishing the previous turn".into());
             }
-            s.turn = Some(Turn {
-                uuid: (!uuid.is_empty()).then(|| uuid.to_string()),
-                ..Turn::default()
-            });
-            for t in s.own.iter_mut() {
-                t.behind = true;
-            }
+            s.open_turn(uuid, command);
             self.board.turn_open.store(true, Ordering::SeqCst);
             break;
         }

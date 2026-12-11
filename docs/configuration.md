@@ -1675,7 +1675,9 @@ With Claude Code's own tools (`"tools": "claude"`, the default):
   notice says `Claude Code compacted its context (46.7k → 9.6k tokens)`;
   phones, `serve` and `telchar run --format json` get that as a plain
   `notice`. If your Claude settings turn its auto-compact off, use
-  `/compact`.
+  `/compact`. While Claude Code would start from Telchar's history
+  (after a switch from another model, or once its transcript is gone),
+  Telchar compacts that history first, as on any provider.
 - **Undo** hides the turn but restores no files: Telchar tracks only
   the files its own tools change ([D111](decisions/d111.md)), and Claude
   Code keeps its own checkpoints of its edits. Claude

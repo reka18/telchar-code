@@ -933,7 +933,10 @@ not when a prompt is too long), and `/compact` runs Claude Code's own
 asks and the background agents go on. While Claude Code compacts, the
 busy title says `Compacting…`; then a line says what it came to
 (`Claude Code compacted its context (46.7k → 9.6k tokens)`). A prompt
-Claude Code still rejects as too long fails with its error.
+Claude Code still rejects as too long fails with its error. While Claude
+Code would start from Telchar's history (after you switched to it from
+another model, say), Telchar compacts that history as on any model, and
+asks first while agents run; `/compact` then runs Telchar's summary.
 
 ### The subagent and shell panel
 

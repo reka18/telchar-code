@@ -4642,6 +4642,13 @@ mod tests {
         a.on_event(Ev::Status(Some("compacting".into())));
         a.end_turn(false);
         assert_eq!(a.provider_status, None);
+        // What it came to moves the gauge, with no notice of its own (the
+        // session's says it).
+        a.context = 46_664;
+        let entries = a.entries.len();
+        a.on_event(Ev::ContextSize(9_584));
+        assert_eq!(a.context, 9_584);
+        assert_eq!(a.entries.len(), entries);
         // Whatever the status says, the title gets one clean word.
         assert_eq!(status_verb("compacting"), "Compacting");
         assert_eq!(status_verb("\x1b[2Jbad\nthing"), "Jbadthing");

@@ -517,7 +517,12 @@ impl Session {
 
     pub(super) async fn compact_for(&mut self, sink: &mut dyn Sink, reason: Reason) -> Result<()> {
         if self.claude_compacts() {
-            return self.compact_in_claude(sink).await;
+            match self.compact_in_claude(sink).await {
+                // Claude Code hasn't seen the history (D119): Telchar's
+                // summary compacts it, as on any other route.
+                Err(e) if telchar_ai::claude_agent::compact_unseen(&e.to_string()) => {}
+                r => return r,
+            }
         }
         if self.model.native_compaction.is_some() {
             return self.compact_natively(sink, reason).await;
@@ -560,8 +565,28 @@ impl Session {
     /// on its own tools, Telchar never compacts (no ceiling, no compaction
     /// after an overflow, no background summaries), and `/compact` is
     /// Claude Code's own.
+    ///
+    /// Except while Claude Code would start from Telchar's history: no
+    /// Claude session yet (after a switch from another model), its
+    /// transcript gone, an undo or branch with no checkpoint to branch at,
+    /// or a catch-up of more than an eighth of the window. That history is
+    /// Telchar's to fit, so Telchar compacts it first, as on any route;
+    /// Claude Code then starts from the compacted history.
     pub fn claude_compacts(&self) -> bool {
-        self.claude_own_tools()
+        self.claude_own_tools() && !self.claude_starts_from_history()
+    }
+
+    /// See [`Session::claude_compacts`].
+    fn claude_starts_from_history(&self) -> bool {
+        let Some(window) = self.model.context.filter(|w| *w > 0) else {
+            return false;
+        };
+        if self.messages.is_empty() {
+            return false;
+        }
+        let history = self.sendable_history(&self.messages);
+        let unseen = telchar_ai::claude_agent::unseen(&self.id, &history);
+        unseen.start == 0 || (unseen.chars as u64).div_ceil(4) > window / 8
     }
 
     /// `/compact` on Claude Code's own tools (D119): Claude Code's own
@@ -575,7 +600,7 @@ impl Session {
             sink.compaction_end(Err(NOTHING_TO_COMPACT));
             return Err(anyhow!(NOTHING_TO_COMPACT));
         }
-        let (mut req, _) = self.request_for(crate::plugin::RequestKind::Primary);
+        let (mut req, _) = self.step_request();
         use telchar_ai::claude_agent as ca;
         req.options
             .set(ca::COMMAND_OPTION, ca::COMPACT_COMMAND.into());

@@ -210,6 +210,16 @@ The maintainer decided on 2026-12-11, in #177 ([D119](../decisions/d119.md)):
   (`DISABLE_AUTO_COMPACT` is one of the features left to them), so it
   compacts in place, in the same process, keeping its transcript and tool
   context. Telchar's stored history is never summarized.
+- **Except while Claude Code would start from Telchar's history**
+  (#292's review): `claude_compacts` is false when `Registry::unseen`
+  says the next request would start Claude Code at 0 (no record, a
+  transcript gone with no process running it, a changed history with no
+  boundary to branch at) or catch it up on more than an eighth of the
+  window (other models' turns, about four characters a token). That
+  message is the history itself, which Claude Code can't compact before
+  taking it, so Telchar's ceiling and overflow compaction apply, and the
+  terminal asks about background agents as for any compaction. One gate,
+  `claude_compacts`, serves all of them.
 - **An overflow** fails the turn with Claude Code's error: Claude Code
   already compacts reactively when a prompt is too long, so when the
   error reaches Telchar there's nothing Telchar's summary could add but a
@@ -226,8 +236,15 @@ The maintainer decided on 2026-12-11, in #177 ([D119](../decisions/d119.md)):
   message to its result whatever their stamps, and nothing is recorded:
   the record of Claude's session still maps Telchar's whole history, and
   the next request continues with only the new prompt. With no Claude
-  session yet, a turn parked on Telchar's tools, or messages Claude
-  hasn't seen, it fails with a reason and sends nothing.
+  session yet, or messages Claude hasn't seen, it fails before sending
+  anything (`COMMAND_NO_SESSION`, `COMMAND_BEHIND`) and `compact_for`
+  runs Telchar's summary instead. A turn parked on Telchar's tools is
+  refused (`COMMAND_MID_TURN`), and a request the registry holds for
+  background agents (`HISTORY_HELD`) is refused as `COMMAND_HELD`. It's
+  built as a step's request (`Session::step_request`: the output fitted
+  to the window), so its launch key is a turn's and it never needs a new
+  process; opening it doesn't put Claude-started turns behind it, as it
+  adds nothing to Telchar's history.
 - **What Claude Code says when it compacts** (2.1.345): `system` `status`
   with `status: "compacting"`; then `status: null` with
   `compact_result` (`success`, or a failure with `compact_error`); then
@@ -238,7 +255,9 @@ The maintainer decided on 2026-12-11, in #177 ([D119](../decisions/d119.md)):
   `Done`, `Failed`); the session shows `Started` as `Sink::status
   (Some("compacting"))` and the end as `Sink::status(None)` and one
   notice. The synthetic message is a user message without tool results,
-  so it's never shown.
+  so it's never shown. `post_tokens` also goes to `Sink::context`, which
+  moves the terminal's gauge. A failed compaction is told once: a
+  command's result adds nothing after its failure.
 - **Views:** the terminal's busy title takes the status as its verb
   (`Compacting…`); `telchar run` prints a line on stderr; JSON views
   (phones, `serve`, `telchar run --format json`) get only the notice, as

@@ -217,8 +217,9 @@ pub struct Converter {
     /// The step sends Claude Code's `/compact` (D119): a result with no
     /// compaction says why none ran.
     command: bool,
-    /// Claude Code compacted during the step.
-    compacted: bool,
+    /// The step told how a compaction ended (done or failed): a command's
+    /// result then adds nothing.
+    told: bool,
 }
 
 /// The tools whose results carry a diff worth keeping (`tool_use_result`).
@@ -272,7 +273,7 @@ impl Converter {
             open: HashMap::new(),
             compacting: false,
             command: false,
-            compacted: false,
+            told: false,
         }
     }
 
@@ -466,7 +467,7 @@ impl Converter {
             Some("result") => {
                 // `/compact` with nothing to compact ends in a success
                 // whose text says why (D119).
-                if self.command && !self.compacted {
+                if self.command && !self.told {
                     let why = m["result"].as_str().unwrap_or_default().trim();
                     self.compacting = false;
                     out.push(Ok(Event::ContextCompaction(ContextCompaction::Failed(
@@ -509,6 +510,7 @@ impl Converter {
                     return None;
                 }
                 self.compacting = false;
+                self.told = true;
                 let why = m["compact_error"]
                     .as_str()
                     .map(str::trim)
@@ -518,7 +520,7 @@ impl Converter {
             }
             "compact_boundary" => {
                 self.compacting = false;
-                self.compacted = true;
+                self.told = true;
                 let meta = &m["compact_metadata"];
                 Some(ContextCompaction::Done {
                     trigger: meta["trigger"].as_str().map(str::to_string),
@@ -610,6 +612,28 @@ mod compaction_tests {
                 before: None,
                 after: None,
             }]
+        );
+    }
+
+    /// A failed `/compact` is told once: its failure, not its result too.
+    #[test]
+    fn a_failed_compact_command_is_told_once() {
+        let mut c = Converter::new(&[]).with_command(true);
+        events(
+            &mut c,
+            json!({"type": "system", "subtype": "status", "status": "compacting"}),
+        );
+        let failed = json!({"type": "system", "subtype": "status", "status": null,
+            "compact_result": "failed", "compact_error": "Conversation too long."});
+        let mut told = events(&mut c, failed);
+        told.extend(events(
+            &mut c,
+            json!({"type": "result", "subtype": "success", "is_error": false,
+                "result": "Compaction failed.", "num_turns": 0, "usage": {}}),
+        ));
+        assert_eq!(
+            told,
+            [ContextCompaction::Failed("Conversation too long.".into())]
         );
     }
 

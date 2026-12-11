@@ -627,6 +627,19 @@ pub fn agent_request(p: &Provider, req: &Request) -> Result<registry::Request, E
     })
 }
 
+/// What of `messages` Claude Code would be given from Telchar's history
+/// on session `session_id` rather than hold in its own session (D119, see
+/// [`Registry::unseen`]).
+pub fn unseen(session_id: &str, messages: &[crate::Message]) -> registry::Unseen {
+    global().unseen(session_id, &history::from_messages(messages))
+}
+
+/// Whether `error` says `/compact` couldn't go to Claude Code as it hasn't
+/// seen the history (D119): Telchar's own compaction does instead.
+pub fn compact_unseen(error: &str) -> bool {
+    error.contains(registry::COMMAND_NO_SESSION) || error.contains(registry::COMMAND_BEHIND)
+}
+
 /// Stream a request through `registry`.
 pub fn stream_with(registry: &Registry, request: registry::Request) -> EventStream {
     use futures_util::StreamExt;

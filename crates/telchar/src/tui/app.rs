@@ -2109,6 +2109,7 @@ impl App {
             }
             Ev::Notice(n) => self.notice(n),
             Ev::Status(s) => self.provider_status = s,
+            Ev::ContextSize(tokens) => self.context = tokens,
             Ev::Compacted(b, a) => {
                 self.usage_log.compacted();
                 self.context = a;

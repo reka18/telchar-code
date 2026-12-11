@@ -1544,8 +1544,17 @@ impl Registry {
                 }
                 let permit = entry.restart.lock().unwrap().take();
                 let restart = permits(st.process.as_ref(), permit.as_ref());
-                let (start, continuation) =
-                    self.prepare(&entry, &mut st, &request, restart).await?;
+                let (start, continuation) = self
+                    .prepare(&entry, &mut st, &request, restart)
+                    .await
+                    .map_err(|e| {
+                        // `/compact` says why in its own words (D119).
+                        if e == HISTORY_HELD && request.command.is_some() {
+                            COMMAND_HELD.to_string()
+                        } else {
+                            e
+                        }
+                    })?;
                 match self
                     .turn(
                         &entry,
@@ -1580,6 +1589,47 @@ impl Registry {
         // A waiting request may now stop this process for room.
         self.0.slots.bump();
         r
+    }
+
+    /// What of `prompt` Claude Code would be given from Telchar's history
+    /// rather than hold in its own session (D119): where the request would
+    /// start in `prompt` (0: a new Claude session, from everything) and
+    /// the characters of the history it would be sent, the turns it missed
+    /// (new user input after them not counted). As the next request would
+    /// decide, from the saved record: no record, a history that no longer
+    /// matches with no checkpoint to branch at, or a transcript that's
+    /// gone with no process running it all start from 0.
+    pub fn unseen(&self, session_id: &str, prompt: &[history::Msg]) -> Unseen {
+        let record = self.0.records.get(session_id);
+        let start = match history::decide(prompt, record.as_ref()) {
+            Decision::Fresh => 0,
+            Decision::Changed => history::boundary(prompt, record.as_ref()).map_or(0, |b| b.start),
+            d => {
+                let gone = record.as_ref().is_some_and(|r| {
+                    self.current(session_id).is_none()
+                        && !self.0.io.transcripts().exists(&r.claude_session_id)
+                });
+                if gone {
+                    0
+                } else {
+                    d.start()
+                }
+            }
+        };
+        let missed = &prompt[start.min(prompt.len())..];
+        let end = if start == 0 {
+            missed.len()
+        } else {
+            history::groups(missed, &[])
+                .iter()
+                .rev()
+                .find(|g| g.who != history::Who::User)
+                .map_or(0, |g| g.end)
+        };
+        Unseen {
+            start,
+            chars: missed[..end].iter().map(history::chars).sum(),
+        }
     }
 
     /// A notice for `session_id`'s user, once: why it fell back to
@@ -2711,6 +2761,18 @@ impl Registry {
         step
     }
 }
+
+/// What [`Registry::unseen`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unseen {
+    pub start: usize,
+    pub chars: usize,
+}
+
+/// Why `/compact` can't go to Claude Code (D119): background agents run
+/// and the history changed, which needs a new process; it can run once
+/// they end.
+pub const COMMAND_HELD: &str = "Claude Code can't compact now: the history changed (an undo or an edit) while background agents run, which needs a new Claude Code process. /compact can run once they end";
 
 /// Why `/compact` can't go to Claude Code (D119): a turn of Telchar's
 /// waits there for its tools' results.

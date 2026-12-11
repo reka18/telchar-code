@@ -108,6 +108,10 @@ pub trait Sink: Send {
     /// D119), and `None` once it's over. A status line shows it; views
     /// without one ignore it (the notice that follows is what stays).
     fn status(&mut self, _status: Option<&str>) {}
+    /// The context's size in tokens changed outside a step: Claude Code
+    /// compacted its own (D119). A context gauge shows it; the history
+    /// didn't change.
+    fn context(&mut self, _tokens: u64) {}
     /// A notice of auto mode's (D113): a block says what was blocked, for
     /// views that show blocks apart (a phone's `auto_blocked` notice).
     /// Views without that show its text as a notice. A subagent's reach
@@ -156,6 +160,9 @@ fn show_context_compaction(sink: &mut dyn Sink, c: &telchar_ai::ContextCompactio
         C::Done { before, after, .. } => {
             sink.status(None);
             sink.notice(&compacted_notice(*before, *after));
+            if let Some(a) = after {
+                sink.context(*a);
+            }
         }
         C::Failed(why) => {
             sink.status(None);
@@ -2281,6 +2288,15 @@ impl Session {
         self.request_for(crate::plugin::RequestKind::Primary)
     }
 
+    /// A step's request: [`Session::request`] with its output fitted to
+    /// the window. `/compact` on Claude Code's own tools sends the same
+    /// (D119), so it runs in the process the turns did.
+    pub(super) fn step_request(&self) -> (Request, std::collections::HashMap<String, String>) {
+        let (mut req, renamed) = self.request();
+        self.fit_output(&mut req);
+        (req, renamed)
+    }
+
     /// The request a `kind` model call starts from, after the plugins'
     /// context and request hooks, and the tools a context hook renamed
     /// (offered name, then the session's).
@@ -3680,11 +3696,13 @@ impl Session {
                 // OpenCode. When the summary fails, the overflow is what
                 // the turn reports; the compaction's own error went to the
                 // sink.
-                // Not on Claude Code's own tools (D119): Claude Code compacts
-                // on its own, and its error is what's left when it couldn't.
+                // Not where Claude Code compacts (D119): it compacts on its
+                // own, and its error is what's left when it couldn't. Where
+                // it would start from Telchar's history, Telchar's history
+                // is what's too long, and Telchar compacts it.
                 Err(e)
                     if !overflow_compacted
-                        && !self.claude_own_tools()
+                        && !self.claude_compacts()
                         && self.loaded.config.compaction.auto()
                         && self.messages.len() == before
                         && compaction::is_overflow(&e.to_string()) =>
@@ -4704,6 +4722,10 @@ impl Session {
     /// - **It can't:** stop them, each noted [`registry::STOPPED_RESTART`],
     ///   and say how many stopped, and that a report's turn was cut short
     ///   when one ran or was expected.
+    ///
+    /// On Claude Code's own tools Telchar compacts only while Claude Code
+    /// would start from Telchar's history (D119): an undo or branch with
+    /// no checkpoint to branch at can still get here with agents running.
     ///
     /// The caller then sends the request again.
     async fn hold_for_claude_agents(&mut self, sink: &mut dyn Sink) {
@@ -6616,8 +6638,7 @@ impl Session {
         let mut search_retried = false;
         'build: loop {
             let hosted_search = self.search_plan().hosted.is_some();
-            let (mut req, renamed) = self.request();
-            self.fit_output(&mut req);
+            let (mut req, renamed) = self.step_request();
             self.turn.offered = req.tools.iter().map(|t| t.name.clone()).collect();
             self.turn.schemas = req
                 .tools

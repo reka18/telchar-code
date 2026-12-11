@@ -2924,3 +2924,36 @@ async fn a_withdrawal_before_the_answer_is_sent_always_wins_and_says_so() {
     close_global().await;
     check(&e.fake);
 }
+
+// D119: `/compact` after a history change while a background agent runs
+// would need a new process: it's refused in its own words, with nothing
+// sent or stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slash_compact_after_a_history_change_waits_for_the_agents() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![
+            guarded_startup(),
+            turn_part(REC, "launch"),
+            expect_interrupt(),
+        ],
+        pool(4),
+        Timing::default(),
+    );
+    let run = t.launch("bg-compact-held").await;
+    let mut command = t.request("bg-compact-held", vec![Message::user("Something else.")]);
+    command.command = Some(agent::COMPACT_COMMAND.into());
+    let parts = within(
+        "the refusal",
+        collect(agent::stream_with(&t.registry, command)),
+    )
+    .await;
+    let e = error(&parts).unwrap_or_default();
+    assert!(e.contains(registry::COMMAND_HELD), "{e}");
+    assert_eq!(run.users().len(), 1, "nothing sent");
+    assert!(run.requests("stop_task").is_empty());
+    assert!(!run.closed.is_open());
+    assert_eq!(t.registry.agents("bg-compact-held").len(), 1);
+    t.close().await;
+    check(&t.fake);
+}
