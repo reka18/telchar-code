@@ -879,7 +879,13 @@ and `v` prints a request in full if it was shortened (requests over 2,000
 characters are). `--auto` approves every request that no rule denies, and
 `serve --auto` does the same for the local server, except a model's
 `telchar headless sign`, which only a person approves (see
-[below](#telchar-headless-sign-always-asks)).
+[below](#telchar-headless-sign-always-asks)). It shows one prompt at a
+time, in the order they were asked: a prompt asked while another shows
+waits until that one closes, and one that is withdrawn or answered
+elsewhere while it waits never shows. One that times out while it waits
+never shows either; when its turn comes, a line says `Nobody answered in
+time: refused.` and what it was for
+([#289](https://github.com/reka18/telchar-code/issues/289)).
 
 **`telchar run` holds what you type ahead.** Like Claude Code's queued
 input, text you type while the model works never answers a prompt. When a
