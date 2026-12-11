@@ -428,12 +428,21 @@ So:
 
 ## Step limit and resuming
 
-Each agent has a step limit: at most `steps` model calls per turn, 200 by
-default ([Configuring agents](agents-and-subagents.md#configuring-agents)).
-The last step has its tools turned off and the model is told to stop and
-summarize what's done, what isn't and what to do next. The run then ends
-normally, with exit code 0, so read the answer to know whether the work
-is finished.
+A turn has no step limit unless one is set, as in Claude Code
+([D120](decisions/d120.md)): it ends when the model stops calling tools,
+an error ends it, or it is stopped. Set one for a run with
+`telchar run --max-steps N`, or for an agent with its `steps`
+([Configuring agents](agents-and-subagents.md#configuring-agents));
+`--max-steps 0` lifts the agent's for that run.
+
+At a limit, the last step has its tools turned off and the model is told
+to stop and summarize what's done, what isn't and what to do next. The
+run then stops and says so, outside the model's words: stderr gets
+`Stopped at the step limit (50 steps). To carry on: telchar run -s ID
+"continue"`, `--format json`'s `done` event has `"stopped":
+"step_limit"`, and the exit code is 3. A run never asks to go on, with or
+without a terminal. (The terminal UI asks instead, Yes going on for
+another block of steps: see [Asks](interactive-ui.md).)
 
 A model that would end a turn without replying (no text at all, often
 after its tool calls failed) is asked once, out of sight, to say what it
@@ -442,7 +451,7 @@ isn't asked again in the same turn, nor after a stop or an error, and
 the forced last step is never asked
 ([D90](../DECISIONLOG.md#d90)).
 
-For long unattended work, raise it for the agent the unit uses:
+To cap a unit's turns, set a limit for the agent it uses:
 
 ```jsonc
 { "agents": { "build": { "steps": 500 } } }
@@ -456,8 +465,8 @@ telchar run -c "continue"                     # the latest session in this folde
 ```
 
 The session keeps its full history, and the new turn gets a fresh budget
-of steps. There's no unlimited setting, on purpose: a run that loops
-should stop and say where it got to, not spend without end.
+of steps. Headless agents keep a step limit
+([D117](decisions/d117.md)); elsewhere there is none unless you set one.
 
 ## Attachments
 
@@ -554,9 +563,10 @@ For scripts ([`telchar run`](cli.md#telchar-run)):
 
 | Exit code | Meaning |
 |---|---|
-| 0 | The turn finished. The model may still have been refused things, or stopped at the step limit: read the answer. |
+| 0 | The turn finished. The model may still have been refused things: read the answer. |
 | 1 | An error: before anything was sent (an unknown model, no key, a `-f` file it can't read, `-c` with nothing to continue, starting in the home folder or `/`), from the provider, or the run was stopped (the first Ctrl-C or SIGTERM). The reason is on stderr. |
 | 2 | A flag Telchar doesn't know, or a value it can't parse (an unknown `--format` or `--output`). |
+| 3 | The turn stopped at a step limit that was set (`--max-steps` or the agent's `steps`), after its summary ([Step limit and resuming](#step-limit-and-resuming), [D120](decisions/d120.md)). |
 | 130 | A second Ctrl-C or SIGTERM while the first was being handled. |
 
 Sessions:

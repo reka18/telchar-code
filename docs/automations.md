@@ -76,6 +76,10 @@ instant, a wall-clock time in the trigger's zone, or `"in 8 hours"`, as
   See [The tools a program calls](#the-tools-a-program-calls).
 
 Each run's outcome, session and answer are kept for `automation log ID`.
+A run whose turn stopped at a step limit its agent sets (there is none by
+default) is never asked to go on: its summary step runs and its outcome
+is `step_limit`, its answer starting `Stopped at the step limit (N
+steps).` ([D120](decisions/d120.md)).
 
 Automations created before child sessions became the default keep the
 target they were stored with: one created to continue a session still

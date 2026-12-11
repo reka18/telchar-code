@@ -1599,7 +1599,13 @@ fn start_turn(
             } => device_text(&st2, &mut s, &text, &prompt, media, &mut sink).await,
         };
         let error = r.err().map(|e| format!("{e:#}"));
-        let done = json!({"type": "done", "error": error, "usage": s.usage, "title": s.title});
+        let mut done = json!({"type": "done", "error": error, "usage": s.usage, "title": s.title});
+        // Stopped at a step limit someone set (D120): a client is never
+        // asked to go on, since one that always says yes would make the
+        // limit none.
+        if error.is_none() && s.limit_stopped().is_some() {
+            done["stopped"] = json!(crate::cli::STEP_LIMIT_STOP);
+        }
         let mut g = live2.lock().await;
         tap.end(&s, error.as_deref());
         g.session = Some(s);
@@ -1826,7 +1832,10 @@ fn resume(live: &Arc<tokio::sync::Mutex<Live>>, g: &mut Live) {
         };
         let r = s.resume_background(&mut sink).await;
         let error = r.err().map(|e| format!("{e:#}"));
-        let done = json!({"type": "done", "resumed": true, "error": error, "usage": s.usage, "title": s.title});
+        let mut done = json!({"type": "done", "resumed": true, "error": error, "usage": s.usage, "title": s.title});
+        if error.is_none() && s.limit_stopped().is_some() {
+            done["stopped"] = json!(crate::cli::STEP_LIMIT_STOP);
+        }
         let mut g = live2.lock().await;
         tap.end_with(&s, error.as_deref(), json!({"resumed": true}));
         g.session = Some(s);

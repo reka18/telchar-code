@@ -497,6 +497,21 @@ fn stop_reason(finish: Option<Reason>) -> &'static str {
     }
 }
 
+/// [`turn_reply`] for a turn that may have stopped at a step limit
+/// someone set (D120): ACP's own `max_turn_requests` ("the maximum number
+/// of model requests in a single turn is exceeded"), after the summary
+/// step. The editor's user carries on with a follow-up.
+fn reply_at(
+    result: &Result<()>,
+    finish: Option<Reason>,
+    at_limit: bool,
+) -> Result<&'static str, RpcError> {
+    if at_limit && result.is_ok() {
+        return Ok("max_turn_requests");
+    }
+    turn_reply(result, finish)
+}
+
 /// How a finished prompt turn answers: its stop reason, or the error. As in
 /// OpenCode, a content filter's failure is a refusal rather than an error,
 /// running out of output is `max_tokens`, a provider's 401 or 403 asks for
@@ -2962,6 +2977,8 @@ impl Agent {
                     &mut phones,
                 )
                 .await;
+            // Stopped at a step limit someone set (D120).
+            let at_limit = s.limit_stopped().is_some();
             sink.settle();
             #[cfg(test)]
             tests::settle_pause(&sid).await;
@@ -3006,7 +3023,7 @@ impl Agent {
                 }
                 me.conn.respond(&rpc, r)
             };
-            match turn_reply(&result, stats.finish) {
+            match reply_at(&result, stats.finish, at_limit) {
                 Ok(reason) => response(reason),
                 Err(err) => me.conn.error(&rpc, &err),
             }
@@ -4681,6 +4698,56 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         (dir, cwd, fake_model().await)
+    }
+
+    /// D120: at a step limit someone set (the agent's `steps`), the
+    /// editor gets ACP's own `max_turn_requests` after the summary step;
+    /// with none set the same turn ends `end_turn`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_at_the_step_limit_stops_with_max_turn_requests() {
+        for (extra, want) in [
+            (
+                json!({"agents": {"build": {"steps": 2}}}),
+                "max_turn_requests",
+            ),
+            (json!({}), "end_turn"),
+        ] {
+            let (_d, cwd, base) = tmp().await;
+            std::fs::write(cwd.join("a.txt"), "x").unwrap();
+            let mut c = start_with(&cwd, &base, extra.clone());
+            c.request(
+                "initialize",
+                json!({"protocolVersion": 1, "clientCapabilities": {}}),
+            )
+            .await;
+            let new = c
+                .request("session/new", json!({"cwd": cwd, "mcpServers": []}))
+                .await;
+            let sid = new["result"]["sessionId"].as_str().unwrap().to_string();
+            let id = c
+                .call(
+                    "session/prompt",
+                    json!({"sessionId": sid, "prompt": [{"type": "text", "text": "leaf read"}]}),
+                )
+                .await;
+            let (done, seen) = c.until(id, |m| panic!("asked: {m}")).await;
+            assert_eq!(done["result"]["stopReason"], want, "{extra}");
+            // The read ran either way: the limit allowed one round.
+            let upd = updates(&seen, "tool_call_update");
+            assert!(
+                upd.iter().any(|u| u["status"] == "completed"),
+                "{extra}: {upd:?}"
+            );
+        }
+        assert_eq!(
+            reply_at(&Err(anyhow!("HTTP 429: slow down")), None, true)
+                .unwrap_err()
+                .0,
+            turn_reply(&Err(anyhow!("HTTP 429: slow down")), None)
+                .unwrap_err()
+                .0,
+            "an error is an error, limit or not"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

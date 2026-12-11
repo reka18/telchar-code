@@ -9,8 +9,11 @@
 //!   update, not an assistant message: several providers reject or misread
 //!   a trailing assistant message (prefill), and Telchar speaks to many.
 //!   Models without native system updates see it as wrapped user text.
-//! - Agents without a `steps` setting still stop at `DEFAULT_MAX_STEPS`
-//!   (OpenCode has no limit); the final step is forced to text either way.
+//! - As in OpenCode (and Claude Code), an agent without a `steps` setting
+//!   has no step limit (D120); only a headless agent stops at
+//!   `DEFAULT_MAX_STEPS` without one (D117). Where a person watches, a
+//!   limit that was set asks to go on before its final step; elsewhere the
+//!   final step is forced to text.
 //! - Tools run after the model's stream ends rather than while it streams,
 //!   so a failed stream never leaves a half-run tool behind; retrying it
 //!   starts from the prompt.

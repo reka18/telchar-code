@@ -249,6 +249,8 @@ struct Setup {
     store: bool,
     agent: Option<&'static str>,
     questioner: Option<Arc<dyn telchar_core::question::Questioner>>,
+    /// Asks instead of answering every request with `reply`.
+    asker: Option<Arc<dyn telchar_core::permission::Asker>>,
 }
 
 impl Default for Setup {
@@ -261,6 +263,7 @@ impl Default for Setup {
             store: false,
             agent: None,
             questioner: None,
+            asker: None,
         }
     }
 }
@@ -291,7 +294,8 @@ async fn start(setup: Setup) -> T {
         questioner: setup.questioner,
         mcp: None,
     };
-    let mut s = Session::new(&loaded, root, opts, Arc::new(Fixed(setup.reply)), store).unwrap();
+    let asker = setup.asker.unwrap_or_else(|| Arc::new(Fixed(setup.reply)));
+    let mut s = Session::new(&loaded, root, opts, asker, store).unwrap();
     s.set_retry_scale(0.0001);
     T {
         s,
@@ -550,6 +554,223 @@ async fn oc_session_forces_a_text_response_on_an_agents_configured_final_step() 
     assert!(!t.s.messages.iter().any(|m| m
         .parts
         .contains(&Part::Text(runner::MAX_STEPS_PROMPT.into()))));
+}
+
+/// The step limit asks (D120): what each ask was, whether the loop marked
+/// it as its own, and the answers given in turn (`Once` when they run out).
+#[derive(Default)]
+struct LimitAsks {
+    asked: Mutex<Vec<(String, String, bool)>>,
+    answers: Mutex<VecDeque<Reply>>,
+}
+
+impl telchar_core::permission::Asker for LimitAsks {
+    fn ask(&self, req: &telchar_core::permission::Request) -> Reply {
+        self.asked.lock().unwrap().push((
+            req.action.clone(),
+            req.title.clone(),
+            telchar_core::permission::step_limit_asked(),
+        ));
+        self.answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Reply::Once(None))
+    }
+}
+
+/// A session with `steps` set and `asks` answering, asking at the limit as
+/// the terminal does (D120).
+async fn watched(steps: u32, answers: &[Reply]) -> (T, Arc<LimitAsks>) {
+    let asks = Arc::new(LimitAsks::default());
+    asks.answers.lock().unwrap().extend(answers.iter().cloned());
+    let mut t = start(Setup {
+        extra: json!({"agents": {"build": {"steps": steps}}}),
+        asker: Some(asks.clone()),
+        ..Default::default()
+    })
+    .await;
+    t.s.ask_at_step_limit();
+    (t, asks)
+}
+
+/// D120: with no `steps`, there's no limit: no forced last step however
+/// long the turn, as in Claude Code. A `steps` of 0 is none too.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_step_limit_unless_one_is_set() {
+    for extra in [json!({}), json!({"agents": {"build": {"steps": 0}}})] {
+        let mut t = start(Setup {
+            extra: extra.clone(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(t.s.opted_step_limit(), None, "{extra}");
+        t.push((0..5).map(|i| {
+            call(
+                &format!("c{i}"),
+                "glob",
+                json!({"pattern": format!("{i}*")}),
+            )
+        }));
+        t.push([text("Done")]);
+        t.prompt("Go").await.unwrap();
+        let reqs = t.requests();
+        assert_eq!(reqs.len(), 6, "{extra}");
+        assert!(
+            reqs.iter().all(|r| r.get("tool_choice").is_none()),
+            "{extra}"
+        );
+        assert_eq!(t.s.limit_stopped(), None);
+    }
+}
+
+/// D120: an opt-in limit, the agent's `steps` (an existing config's still
+/// applies) or `telchar run --max-steps` over it; `0` lifts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_is_opt_in() {
+    let mut t = start(Setup {
+        extra: json!({"agents": {"build": {"steps": 3}}}),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(t.s.opted_step_limit(), Some(3));
+    t.s.set_max_steps(Some(7));
+    assert_eq!(t.s.opted_step_limit(), Some(7));
+    t.s.set_max_steps(Some(0));
+    assert_eq!(t.s.opted_step_limit(), None);
+    t.s.set_max_steps(None);
+    // Unasked (`telchar run`, serve, ACP, automations): the summary step
+    // runs and the stop is recorded.
+    t.push([
+        call("c1", "glob", json!({"pattern": "a*"})),
+        call("c2", "glob", json!({"pattern": "b*"})),
+        text("Summary"),
+    ]);
+    t.prompt("Go").await.unwrap();
+    let reqs = t.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[2]["tool_choice"], "none");
+    assert_eq!(t.s.limit_stopped(), Some(3));
+    // The next turn starts afresh.
+    t.push([text("Hi")]);
+    t.prompt("Again").await.unwrap();
+    assert_eq!(t.s.limit_stopped(), None);
+}
+
+/// D117 regression under D120: a headless agent keeps its limit, `steps`
+/// or 200, whatever the default elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_headless_agent_keeps_its_limit() {
+    let mut t = plain().await;
+    t.s.set_unattended(true);
+    assert_eq!(t.s.opted_step_limit(), Some(session::DEFAULT_MAX_STEPS));
+    let mut t = start(Setup {
+        extra: json!({"agents": {"build": {"steps": 2}}}),
+        ..Default::default()
+    })
+    .await;
+    t.s.set_unattended(true);
+    // A flag meant for `telchar run` never lifts it.
+    t.s.set_max_steps(Some(0));
+    assert_eq!(t.s.opted_step_limit(), Some(2));
+    t.push([
+        call("c1", "glob", json!({"pattern": "a*"})),
+        text("Summary"),
+    ]);
+    t.prompt("Go").await.unwrap();
+    assert_eq!(t.requests()[1]["tool_choice"], "none");
+    assert_eq!(t.s.limit_stopped(), Some(2));
+}
+
+/// D120: where a person watches, the limit asks "Keep going?" once the
+/// model wants another round; Yes goes on in the same turn, nothing added
+/// to the history, the count started over, and asks again a block later.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_limit_yes_keeps_going() {
+    let (mut t, asks) = watched(2, &[Reply::Once(None), Reply::Once(None)]).await;
+    t.push([
+        call("c1", "glob", json!({"pattern": "a*"})),
+        call("c2", "glob", json!({"pattern": "b*"})),
+        call("c3", "glob", json!({"pattern": "c*"})),
+        text("All done"),
+    ]);
+    t.prompt("Go").await.unwrap();
+    let asked = asks.asked.lock().unwrap().clone();
+    let ask = (
+        "step_limit".to_string(),
+        "Reached the step limit (2 steps). Keep going?".to_string(),
+        true,
+    );
+    assert_eq!(asked, vec![ask.clone(), ask.clone(), ask]);
+    let reqs = t.requests();
+    assert_eq!(reqs.len(), 4);
+    assert!(reqs.iter().all(|r| r.get("tool_choice").is_none()));
+    // The model is never told: no limit text anywhere in what it got.
+    assert!(!reqs.iter().any(|r| r.to_string().contains("MAXIMUM STEPS")));
+    assert!(!reqs.iter().any(|r| r.to_string().contains("step limit")));
+    assert_eq!(texts(&t.s), ["All done"]);
+    assert_eq!(t.s.limit_stopped(), None);
+    assert_eq!(
+        roles(&reqs[3]),
+        [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "tool",
+            "assistant",
+            "tool"
+        ]
+    );
+}
+
+/// D120: No runs today's summary step, with tools off, and the turn ends
+/// with its summary; the stop is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_limit_no_summarizes() {
+    let (mut t, asks) = watched(2, &[Reply::Reject(None)]).await;
+    t.push([
+        call("c1", "glob", json!({"pattern": "a*"})),
+        text("Summary"),
+    ]);
+    t.prompt("Go").await.unwrap();
+    assert_eq!(asks.asked.lock().unwrap().len(), 1);
+    let reqs = t.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[1]["tool_choice"], "none");
+    assert!(last_message(&reqs[1])["content"]
+        .to_string()
+        .contains("MAXIMUM STEPS REACHED"));
+    assert_eq!(texts(&t.s), ["Summary"]);
+    assert_eq!(t.s.limit_stopped(), Some(2));
+}
+
+/// D120: the first step of a turn never asks (the model hasn't asked for
+/// a round yet), and with no limit set nothing ever does.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_set_limit_asks() {
+    let (mut t, asks) = watched(1, &[]).await;
+    t.push([text("Short")]);
+    t.prompt("Go").await.unwrap();
+    assert!(asks.asked.lock().unwrap().is_empty());
+    let asks = Arc::new(LimitAsks::default());
+    let mut t = start(Setup {
+        asker: Some(asks.clone()),
+        ..Default::default()
+    })
+    .await;
+    t.s.ask_at_step_limit();
+    t.push((0..4).map(|i| {
+        call(
+            &format!("c{i}"),
+            "glob",
+            json!({"pattern": format!("{i}*")}),
+        )
+    }));
+    t.push([text("Done")]);
+    t.prompt("Go").await.unwrap();
+    assert!(asks.asked.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1557,6 +1778,45 @@ async fn oc_subagent_starts_a_child_session_and_returns_its_report() {
     assert_eq!(info.parent_id.as_deref(), Some(t.s.id.as_str()));
     assert_eq!(info.agent, "reviewer");
     assert_eq!(info.title.as_deref(), Some("review"));
+}
+
+/// D120: a subagent with a `steps` never asks: its summary step runs and
+/// its report says `state="step_limit"`, to continue with its sessionID.
+/// Without one it has no limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_at_its_limit_reports_step_limit() {
+    let asks = Arc::new(LimitAsks::default());
+    let mut setup = reviewer(json!({}));
+    setup.extra["agents"]["reviewer"]["steps"] = json!(2);
+    setup.asker = Some(asks.clone());
+    let mut t = start(setup).await;
+    // The parent is watched; its child still never asks.
+    t.s.ask_at_step_limit();
+    t.push([
+        subagent(
+            "call-subagent",
+            json!({"agent": "reviewer", "description": "review", "prompt": "review this"}),
+        ),
+        call("child-1", "glob", json!({"pattern": "a*"})),
+        text("Partial review."),
+        text("Parent done"),
+    ]);
+    t.prompt("Delegate").await.unwrap();
+    assert!(
+        asks.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|a| a.0 != "step_limit"),
+        "{:?}",
+        asks.asked.lock().unwrap()
+    );
+    let reqs = t.requests();
+    assert_eq!(reqs[2]["tool_choice"], "none");
+    let r = &results(&t.s)[0];
+    assert!(!r.2, "{}", r.1);
+    let re = regex::Regex::new(r#"^<subagent sessionID="ses_[0-9a-f]+" state="step_limit" description="review">\nStopped at the step limit\. Pass this sessionID to continue\.\n\nPartial review\.\n</subagent>$"#).unwrap();
+    assert!(re.is_match(&r.1), "{}", r.1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -352,7 +352,8 @@ a grant on the session may use all of them: every grant is control.
  "features": ["watch", "control", "session_reply", "attachments", "undo", "diff", "jobs", "read_state",
               "media_meta", "detail_low", "tool_output", "snapshot_limit", "compression",
               "session_files", "share_upload", "artifacts", "claude_always", "agents",
-              "ask_comment", "permission_mode", "permission_mode_change", "auto_blocked"],
+              "ask_comment", "permission_mode", "permission_mode_change", "auto_blocked",
+              "step_limit_ask"],
  "relay": "https://relay.example.com/",
  "addrs": ["192.168.1.20:61823", "100.64.0.7:61823"]}
 ```
@@ -400,6 +401,7 @@ listed:
 | `permission_mode` | The session's permission mode ([D113](decisions/d113.md)): `permission_mode` on `session_status`, on each session in the list and in the snapshot. |
 | `permission_mode_change` | Changing the permission mode with `permission_mode` on `PUT /v1/sessions/{id}/config`, and `permission_mode`, `permission_modes` and `pending.permission_mode` on its answer ([Changing the agent, model and effort](#changing-the-agent-model-and-effort), [D113](decisions/d113.md)). |
 | `auto_blocked` | Auto mode's blocks as `notice` events with `kind` `auto_blocked`, and their `tool`, `rule` and `reason` ([D113](decisions/d113.md)). |
+| `step_limit_ask` | The step limit ask ([D120](decisions/d120.md)): a `permission` event with `action: "step_limit"`, answered `once` (Yes, another block of steps) or `reject` (No, stop and summarize), with no comment ([Answering prompts](#answering-prompts)). |
 | `sessions_host` | Starting, reopening and stopping background sessions ([Background sessions](#background-sessions)). Listed only while the host can start them. |
 
 With `sessions_host`, the machine also says what a phone may start
@@ -1298,6 +1300,21 @@ ends, a session in Telchar's Plan agent goes on in Build) and `No, keep
 planning` (`reject`, with a comment saying what to change). It has no
 `save` and no `always`, and `always` or `session` for it is 400
 `bad_request`.
+
+**The step limit ask** (on a machine with `step_limit_ask` in
+`features`, [D120](decisions/d120.md)). A turn has a step limit only when
+one was set; where the terminal UI runs the session, reaching it asks
+whether to go on, on the terminal and on the phone at once, the first
+answer winning. It is a `permission` event with `action: "step_limit"`,
+the step count in its `title` (`Reached the step limit (50 steps). Keep
+going?`) and in `resources` (`["50"]`), and two `options`: `Yes, 50 more
+steps` (`once`: the turn goes on, its count started over, nothing added
+to the history) and `No, stop and summarize` (`reject`: the summary step
+runs with tools off). It has no `save` and no `always`; `always` or
+`session` is 400 `bad_request`, and so is a `comment` or `message` with
+either answer, since there is nowhere for one to go. An app that doesn't
+know the action still shows a yes/no prompt that answers it correctly.
+Aborting the turn (`POST /abort`) stops it there, with no summary.
 
 ```
 POST /v1/sessions/{id}/questions/{qid}

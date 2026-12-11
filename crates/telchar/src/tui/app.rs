@@ -386,6 +386,9 @@ pub enum Modal {
         /// The countdown a paused auto mode's ask runs (D113): the call
         /// is blocked when it runs out; an arrow key stops it.
         countdown: Option<telchar_core::permission::Countdown>,
+        /// The step limit ask (D120): "Keep going?", its Yes another block
+        /// of steps, its No the summary step; Esc stops the turn.
+        step_limit: bool,
     },
     /// A question form (the question tool's, or an MCP server's).
     Question {
@@ -1203,6 +1206,28 @@ impl App {
         self.permission_with(req, reply, by, relayed, comments);
     }
 
+    /// Show the step limit ask (D120): Yes or No, no comment, and Esc
+    /// stops the turn.
+    fn step_limit_ask(&mut self, req: Request, reply: tokio::sync::oneshot::Sender<Reply>) {
+        self.asks += 1;
+        let countdown = self.counting.take();
+        self.prompt(Modal::Permission {
+            req,
+            reply: Some(reply),
+            cursor: super::ask::Pick::Once,
+            comments: super::ask::Comments::None,
+            comment: None,
+            diff: None,
+            from: None,
+            by: None,
+            relayed: false,
+            fits: std::cell::Cell::new(true),
+            tag: self.tag,
+            countdown,
+            step_limit: true,
+        });
+    }
+
     /// [`App::permission`], taking `comments` (D112).
     fn permission_with(
         &mut self,
@@ -1263,6 +1288,7 @@ impl App {
             fits: std::cell::Cell::new(!relayed),
             tag: self.tag,
             countdown,
+            step_limit: false,
         });
     }
 
@@ -1485,13 +1511,16 @@ impl App {
     /// it was (D112): `📱 Answered on Phone: allowed once · $ make`.
     pub fn prompt_closed(&mut self, by: &str, answer: Option<&str>) {
         self.slot.retain_held(|m| !abandoned(m));
+        let mut step_limit = false;
         let (what, plan) = match self.slot.get() {
             Some(Modal::Permission {
                 req,
                 relayed,
                 by: b,
+                step_limit: s,
                 ..
             }) => {
+                step_limit = *s;
                 let shape = super::ask::Shape {
                     req,
                     relayed: *relayed,
@@ -1514,6 +1543,12 @@ impl App {
             self.guard();
             self.notice(match (by.is_empty(), answer, what) {
                 (true, _, _) => "Nobody answered in time: refused.".to_string(),
+                // The step limit ask (D120): went on, or stopped.
+                (false, Some(how), Some(_)) if step_limit => format!(
+                    "📱 Answered on {}: {}",
+                    super::view::display_safe(by),
+                    super::ask::step_limit_answered(how)
+                ),
                 (false, Some(how), Some(_)) if plan => format!(
                     "📱 Answered on {}: plan {how}",
                     super::view::display_safe(by)
@@ -2134,6 +2169,7 @@ impl App {
             Ev::Uncommented(req, reply) => {
                 self.permission_with(req, reply, None, false, super::ask::Comments::None)
             }
+            Ev::StepLimit(req, reply) => self.step_limit_ask(req, reply),
             Ev::PermissionBy(req, by, reply) => self.permission(req, reply, Some(by), false),
             Ev::Relayed(req, by, reply) => {
                 let by = by.or_else(|| self.bus_origin.clone());
@@ -3793,17 +3829,23 @@ impl App {
             by,
             relayed,
             fits,
+            step_limit,
             ..
         }) = self.slot.get_mut()
         else {
             return None;
         };
+        let step_limit = *step_limit;
         let shape = super::ask::Shape {
             req,
             relayed: *relayed,
             peer: by.is_some(),
         };
-        let opts = shape.options_in(fits.get(), self.modes.offer());
+        let opts = if step_limit {
+            super::ask::step_limit_opts(req)
+        } else {
+            shape.options_in(fits.get(), self.modes.offer())
+        };
         let shown = |p: Pick| opts.iter().any(|o| o.pick == p);
         let pick = chosen.unwrap_or(*cursor);
         // Option 2 gone since (a resize): it's Yes once, never more.
@@ -3815,7 +3857,11 @@ impl App {
             .filter(|_| pick == *cursor && comments.on(pick));
         let answer = super::ask::reply(pick, shape.peer, said.as_deref());
         let what = super::view::display_safe(shape.what());
-        let record = super::ask::record_pick(pick, &answer, &shape, &what);
+        let record = if step_limit {
+            super::ask::step_limit_record(&answer, req)
+        } else {
+            super::ask::record_pick(pick, &answer, &shape, &what)
+        };
         // The mode the answer switches to (D113), set by Telchar's own
         // switch once the answer stands.
         // A plan's mode goes with its agent switch at the turn's end; an
@@ -3898,6 +3944,7 @@ impl App {
                 relayed,
                 fits,
                 countdown,
+                step_limit,
                 ..
             } => {
                 use super::ask::Pick;
@@ -3916,7 +3963,11 @@ impl App {
                     relayed: *relayed,
                     peer: by.is_some(),
                 };
-                let opts = shape.options_in(fits.get(), self.modes.offer());
+                let opts = if *step_limit {
+                    super::ask::step_limit_opts(req)
+                } else {
+                    shape.options_in(fits.get(), self.modes.offer())
+                };
                 let last = opts.len() - 1;
                 let picks: Vec<Pick> = opts.iter().map(|o| o.pick).collect();
                 // Where the highlight is: option 2 gone since (a resize)
@@ -3975,6 +4026,9 @@ impl App {
                     KeyCode::Up => *cursor = picks[at.saturating_sub(1)],
                     KeyCode::Down => *cursor = picks[(at + 1).min(last)],
                     KeyCode::Enter => return self.answer_ask(None),
+                    // The step limit ask (D120): Esc stops the turn, as an
+                    // abort does, with no summary step.
+                    KeyCode::Esc if *step_limit => return Some(Action::Interrupt),
                     KeyCode::Esc => return self.answer_ask(Some(Pick::No)),
                     // A number picks; one past the last moves to No. Not
                     // with Ctrl or Alt, as typing goes.

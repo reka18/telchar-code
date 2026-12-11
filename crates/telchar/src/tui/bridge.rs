@@ -121,6 +121,9 @@ pub enum Ev {
     /// A permission prompt whose answer carries no text (a tailbus ask):
     /// no comment is offered (D112).
     Uncommented(Request, oneshot::Sender<Reply>),
+    /// The step limit ask (D120): "Keep going?", Yes or No, with no
+    /// comment; Esc stops the turn.
+    StepLimit(Request, oneshot::Sender<Reply>),
     /// A permission prompt that says who is asking: another session that
     /// started the turn, or a headless agent serving this session's
     /// request (D101).
@@ -588,6 +591,10 @@ fn permission_ev(req: &Request, by: Option<&str>, tx: oneshot::Sender<Reply>) ->
 
 /// [`permission_ev`] without a countdown.
 fn plain_permission_ev(req: &Request, by: Option<&str>, tx: oneshot::Sender<Reply>) -> Ev {
+    // Only the session's own loop asks it (D120).
+    if telchar_core::permission::step_limit_asked() {
+        return Ev::StepLimit(req.clone(), tx);
+    }
     if telchar_core::permission::relayed() {
         return Ev::Relayed(req.clone(), by.map(str::to_string), tx);
     }

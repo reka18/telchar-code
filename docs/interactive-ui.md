@@ -1279,6 +1279,34 @@ the command and switches the tab to Auto, `✓ Allowed · $ … · auto mode
 on`. Not for `telchar headless sign`, which only you may approve, nor
 for another session's or a headless agent's ask.
 
+**At a step limit you set.** A turn has no step limit unless you set
+one with an agent's `steps`, as in Claude Code
+([D120](decisions/d120.md)). When a turn reaches one and the model wants
+another round, Telchar asks:
+
+```
+ Reached the step limit (50 steps).
+
+ Keep going?
+ ❯ 1. Yes, 50 more steps
+   2. No, stop and summarize
+
+ Esc to cancel
+```
+
+**Yes** goes on in the same turn: nothing is added to the history, the
+model is never told about the limit, and the count starts over, so the
+next ask comes another block later. **No** runs the summary step: tools
+off, the model says what's done and what isn't, and the turn ends with
+that. **Esc** stops the turn, as an interrupt does, with no summary. It
+takes no comment and remembers nothing. Only a person answers it, here
+or on the paired phone, whichever is first: not `--auto`, auto mode, a
+rule, a plugin or another session. It waits for an answer as any ask
+does. The record reads `✓ Kept going: 50 more steps` or `✗ Stopped at
+the step limit: summarizing`. Subagents, `telchar run`, `serve`
+clients, editors and automations never ask: they stop at their limit
+and say so ([Step limit and resuming](headless.md#step-limit-and-resuming)).
+
 **Questions** are drawn the same way, in the transcript with their
 choices pinned above the input box:
 

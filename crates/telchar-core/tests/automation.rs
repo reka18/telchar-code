@@ -536,6 +536,59 @@ async fn unattended_runs_deny_shell_unless_config_opts_in() {
     }
 }
 
+/// D120: an automation never asks to go on at a step limit its agent
+/// sets: the summary step runs, and the log records the run as stopped
+/// at the step limit. With no limit set, the same prompt just runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_at_the_step_limit_is_logged_as_stopped_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = model().await;
+    let d = dir.path().display().to_string();
+    let job = |name: &str| au::New {
+        name: name.into(),
+        directory: d.clone(),
+        session_id: None,
+        trigger: Trigger::Every {
+            every: "1 hour".into(),
+            tz: None,
+        },
+        action: Action::Prompt {
+            prompt: r#"call glob {"pattern": "*.zz"}"#.into(),
+            to: Target::Subagent {
+                subagent: "build".into(),
+            },
+        },
+    };
+    for (n, extra, stopped) in [
+        (1, json!({"agents": {"build": {"steps": 2}}}), true),
+        (2, json!({}), false),
+    ] {
+        let dbp = dir.path().join(format!("s{n}.db"));
+        let db = Store::open(&dbp).unwrap();
+        let runner = Runner::new(dbp.clone(), open_loader(base.clone(), extra));
+        let a = au::create(&db, job("limited")).unwrap();
+        due_now(&db, &a.id);
+        runner.tick().await.unwrap();
+        let r = &runs_of(&db, &a.id)[0];
+        if stopped {
+            assert_eq!(r.outcome, au::STEP_LIMIT_OUTCOME, "{}", r.detail);
+            assert!(
+                r.detail
+                    .starts_with("Stopped at the step limit (2 steps).\n\n"),
+                "{}",
+                r.detail
+            );
+            assert_eq!(
+                au::list(&db, None).unwrap()[0].last_outcome.as_deref(),
+                Some(au::STEP_LIMIT_OUTCOME)
+            );
+        } else {
+            assert_eq!(r.outcome, "fired", "{}", r.detail);
+            assert!(r.detail.starts_with("tool said:"), "{}", r.detail);
+        }
+    }
+}
+
 /// Answers every request with `reply`, recording the actions asked (and
 /// each request's title and resources).
 struct Record(

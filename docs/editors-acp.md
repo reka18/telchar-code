@@ -53,7 +53,10 @@ the terminal (see [configuration](configuration.md)).
 - **Turn results.** Each turn ends with a stop reason (`end_turn`,
   `max_tokens`, `refusal`, `max_turn_requests`, `cancelled`) and token usage,
   followed by the context window use and cost when the model's limit and
-  price are configured.
+  price are configured. `max_turn_requests` is a turn that stopped at a
+  step limit that was set (the agent's `steps`; there is none by default),
+  after its summary step; a follow-up prompt carries on with the session's
+  history ([D120](decisions/d120.md)).
 - **Commands.** Slash commands, including `/review`, `/calibrate` and
   `/compact`, are offered.
 - **Background commands** wake the idle session when they finish (see

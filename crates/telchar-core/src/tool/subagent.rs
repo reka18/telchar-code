@@ -55,7 +55,14 @@ pub enum State {
     Error,
     /// The user stopped it (declined a tool call or dismissed a question).
     Cancelled,
+    /// It stopped at the step limit its agent sets (D120): its summary is
+    /// partial, and the parent can continue it with its `sessionID`.
+    StepLimit,
 }
+
+/// The first line of the report of a subagent that stopped at its step
+/// limit (D120), outside the model's words.
+pub const STEP_LIMIT_LINE: &str = "Stopped at the step limit. Pass this sessionID to continue.";
 
 impl State {
     fn as_str(self) -> &'static str {
@@ -63,6 +70,7 @@ impl State {
             State::Completed => "completed",
             State::Error => "error",
             State::Cancelled => "cancelled",
+            State::StepLimit => "step_limit",
         }
     }
 }

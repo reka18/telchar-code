@@ -276,10 +276,16 @@ impl Printer {
         error: Option<String>,
         session: &str,
         title: Option<&str>,
+        stopped: Option<&str>,
     ) {
         self.end_reasoning();
         if self.json {
-            self.emit(json!({"type": "done", "session": session, "title": title, "usage": usage_json(usage), "error": error}));
+            let mut done = json!({"type": "done", "session": session, "title": title, "usage": usage_json(usage), "error": error});
+            // What stopped the turn short of its end (D120): `step_limit`.
+            if let Some(s) = stopped {
+                done["stopped"] = json!(s);
+            }
+            self.emit(done);
             return;
         }
         if let Some(mut f) = self.final_only.take() {

@@ -369,6 +369,45 @@ pub fn record(reply: &Reply, shape: &Shape<'_>, what: &str) -> String {
     }
 }
 
+/// The step limit ask's options (D120): Yes, another block of steps
+/// (Enter), and No, stop and summarize. Nothing is remembered.
+pub fn step_limit_opts(req: &Request) -> Vec<Opt> {
+    telchar_core::permission::step_limit_options(req)
+        .into_iter()
+        .map(|(label, reply)| Opt {
+            label,
+            rows: Vec::new(),
+            pick: if reply == "once" {
+                Pick::Once
+            } else {
+                Pick::No
+            },
+        })
+        .collect()
+}
+
+/// The one-line record an answer to the step limit ask leaves (D120):
+/// `✓ Kept going: 50 more steps`, `✗ Stopped at the step limit: summarizing`.
+pub fn step_limit_record(reply: &Reply, req: &Request) -> String {
+    if reply.allows() {
+        let more = telchar_core::permission::step_limit_yes(req);
+        let more = more.strip_prefix("Yes, ").unwrap_or("more steps");
+        format!("✓ Kept going: {more}")
+    } else {
+        "✗ Stopped at the step limit: summarizing".into()
+    }
+}
+
+/// How a phone's answer to the step limit ask reads in the record (D120),
+/// from [`answered`]'s words.
+pub fn step_limit_answered(how: &str) -> &'static str {
+    if how.starts_with("allowed") {
+        "kept going"
+    } else {
+        "stopped at the step limit"
+    }
+}
+
 /// How a phone's (or another device's) answer reads in the record:
 /// `allowed once`, `declined`.
 pub fn answered(reply: &Reply) -> &'static str {
