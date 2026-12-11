@@ -368,13 +368,32 @@ async fn in_auto_an_allowed_call_runs() {
 /// rules, the classifier's provider entry without its key), and its
 /// Telchar tools are judged with that model and those rules: the check
 /// goes to the copied classifier, with the user's rule in it, signed in
-/// with the agent's own key, never the user's.
+/// with the agent's own key from its service environment, never the
+/// user's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_wizards_copy_judges_the_telchar_tools_with_the_users_model_and_rules() {
     let _serial = serial();
     if python().is_none() {
         return;
     }
+    wizards_copy_run(false).await;
+}
+
+/// #285: the same, with the classifier's key from the agent's own auth
+/// store, where the wizard's classifier sign-in step saves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wizards_copy_signs_the_classifier_in_from_the_agents_auth_store() {
+    let _serial = serial();
+    if python().is_none() {
+        return;
+    }
+    wizards_copy_run(true).await;
+}
+
+/// An agent's run on its config as the wizard writes it for a Claude
+/// Code's own tools agent, its classifier's key in its auth store
+/// (`from_store`) or its environment.
+async fn wizards_copy_run(from_store: bool) {
     let e = start(echo_script("auto", Vec::new()));
     let judge = plugin_support::serve(move |_| plugin_support::text(BLOCK)).await;
     // The user's own global config: their classifier, its key, their rules.
@@ -403,8 +422,13 @@ async fn the_wizards_copy_judges_the_telchar_tools_with_the_users_model_and_rule
     let text = cfg.to_string();
     assert!(!text.contains("user-SECRET"), "{text}");
     // The agent's config as its Telchar reads it; its key from its own
-    // service environment.
-    std::env::set_var("JUDGE_AGENT_KEY_285", "agent-OWN-key");
+    // auth store (in the test's data folder) or service environment.
+    let store = telchar_core::paths::auth_file();
+    if from_store {
+        telchar_core::auth::set_in(&store, "judge", "agent-OWN-key").unwrap();
+    } else {
+        std::env::set_var("JUDGE_AGENT_KEY_285", "agent-OWN-key");
+    }
     let mut extra = json!({});
     for k in ["autoMode", "providers"] {
         if let Some(v) = cfg.get(k) {
@@ -416,6 +440,9 @@ async fn the_wizards_copy_judges_the_telchar_tools_with_the_users_model_and_rule
     s.set_permission_mode(Some(Mode::Auto)).unwrap();
     let seen = prompt(&mut s, "Echo hi with the srv tool.").await;
     std::env::remove_var("JUDGE_AGENT_KEY_285");
+    if from_store {
+        telchar_core::auth::remove_in(&store, "judge").unwrap();
+    }
     assert_eq!(seen.text, "DONE");
     let reqs: Vec<_> = judge
         .requests()

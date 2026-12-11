@@ -1152,7 +1152,7 @@ fn the_review_resolves_the_classifier_as_the_agent_will() {
 fn on_claude_codes_own_tools_the_review_says_what_judges_which_tools() {
     assert!(AUTO_MODE_CLAUDE.contains("Claude Code's own auto mode decides"));
     assert!(AUTO_MODE_CLAUDE.contains(
-        "Telchar tools beside them (the bus, MCP servers) are judged by Telchar's auto mode, with your global autoMode settings copied"
+        "Telchar tools beside them (the bus, MCP servers) are judged by Telchar's auto mode."
     ));
     assert!(!AUTO_MODE_CLAUDE.contains("aren't copied"));
     let mut b = fake();
@@ -1204,6 +1204,96 @@ fn on_claude_codes_own_tools_the_review_says_what_judges_which_tools() {
     w.refresh_classifier(&b);
     assert!(!w.auto_mode_possible());
     assert_eq!(w.auto_mode_hint(), AUTO_MODE_OFF);
+}
+
+/// #285 (review): on Claude Code's own tools the hint beside auto mode
+/// says what judges the agent's Telchar tools, as the agent will work it
+/// out: the copied model with the user's rules; the agent's own model
+/// with the user's rules (rules but no model) or with Telchar's default
+/// rules (no `autoMode`); or no classifier when `autoMode.model` doesn't
+/// resolve, and then those calls ask the sender.
+#[test]
+fn on_claude_codes_own_tools_the_hint_follows_the_classifier() {
+    let mut b = fake();
+    let mut w = auto_mode_wizard(&b, "claude-agent", "some-model");
+    let mut hint = |b: &mut Fake, auto: Option<serde_json::Value>| {
+        b.setup = setup(b, auto);
+        w.refresh_classifier(b);
+        let h = w.auto_mode_hint();
+        assert!(h.starts_with(AUTO_MODE_CLAUDE), "{h}");
+        h
+    };
+    let h = hint(&mut b, Some(serde_json::json!({"model": "judge/small"})));
+    assert!(
+        h.ends_with("Their classifier is judge/small, your autoMode.model, with your rules."),
+        "{h}"
+    );
+    let h = hint(
+        &mut b,
+        Some(serde_json::json!({"hard_deny": ["Never: touch the vault", "$defaults"]})),
+    );
+    assert!(
+        h.ends_with("Their classifier is the agent's own model, claude-agent/some-model, with your rules (you have no autoMode.model)."),
+        "{h}"
+    );
+    assert!(!h.contains("default rules"), "{h}");
+    let h = hint(&mut b, None);
+    assert!(
+        h.ends_with("You have no autoMode to copy: their classifier is the agent's own model, claude-agent/some-model, with Telchar's default rules."),
+        "{h}"
+    );
+    let h = hint(&mut b, Some(serde_json::json!({"model": "nowhere/none"})));
+    assert!(
+        h.contains("They have no classifier (autoMode.model \"nowhere/none\" doesn't resolve"),
+        "{h}"
+    );
+    assert!(h.ends_with("what would ask goes to the sender."), "{h}");
+    assert!(!h.contains("Their classifier is"), "{h}");
+}
+
+/// #285 (review): on Claude Code's own tools with an `autoMode.model`
+/// that doesn't resolve, the model is still copied, auto mode stays
+/// available (Claude Code's own decides on its tools), the review says
+/// the Telchar tools have no classifier, no classifier sign-in is asked,
+/// and saving isn't refused.
+#[test]
+fn on_claude_codes_own_tools_an_unresolvable_classifier_asks_the_sender() {
+    let mut b = fake();
+    b.setup = setup(&b, Some(serde_json::json!({"model": "nowhere/none"})));
+    let mut w = auto_mode_wizard(&b, "claude-agent", "some-model");
+    let l = Layout::new(&b.root, "worker").unwrap();
+    assert_eq!(
+        agents::config_json(&w.a, &l, &b.setup)["autoMode"]["model"],
+        "nowhere/none"
+    );
+    let review = reviewed(&mut w, &b);
+    match &w.classifier.as_ref().unwrap().classifier {
+        agents::Classifier::ClaudeCode(c) => assert!(
+            matches!(&**c, agents::Classifier::Unavailable(why) if why.contains("nowhere/none")),
+            "{c:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(w.auto_mode_possible());
+    assert!(
+        review.iter().any(|l| l.starts_with(
+            "  Telchar tools: no classifier (autoMode.model \"nowhere/none\" doesn't resolve"
+        ) && l.ends_with("): what would ask goes to the sender")),
+        "{review:?}"
+    );
+    assert!(w.classifier_signin.is_none());
+    assert!(
+        !review.iter().any(|l| l.contains("sign-in for nowhere")),
+        "{review:?}"
+    );
+    assert!(w.plan(&b).is_ok());
+    // Through the screens too: no sign-in step.
+    let mut b = b;
+    let mut w = at_permissions(&mut b, None);
+    w.a.provider = Some("claude-agent".into());
+    w.a.model = Some("some-model".into());
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Identity, "{}", w.note);
 }
 
 /// D113: a `{file:…}` in the user's rules is read from their side when

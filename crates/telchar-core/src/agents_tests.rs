@@ -3048,6 +3048,33 @@ fn on_claude_codes_own_tools_no_auto_mode_or_disable_only() {
     assert!(!claude_code_decides(&a, &auto_user(&w, &mine)));
 }
 
+/// #285 (review): on Claude Code's own tools an `autoMode.model` that
+/// doesn't resolve is still copied as written; Claude Code's own auto
+/// mode is still there, and its Telchar tools have no classifier, so they
+/// ask the sender.
+#[test]
+fn on_claude_codes_own_tools_an_unresolvable_model_leaves_the_telchar_tools_without_a_classifier() {
+    let w = world();
+    let a = claude_route_agent();
+    let l = Layout::new(&w.root, "cc").unwrap();
+    let u = auto_user(&w, r#"{"autoMode": {"model": "nowhere/none"}}"#);
+    let c = config_json(&a, &l, &u);
+    assert_eq!(c["autoMode"], json!({"model": "nowhere/none"}));
+    match classifier_of(&a, &l, &u) {
+        Classifier::ClaudeCode(c) => match *c {
+            Classifier::Unavailable(why) => {
+                assert!(
+                    why.contains("autoMode.model \"nowhere/none\" doesn't resolve"),
+                    "{why}"
+                )
+            }
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(classifier_provider(&a, &u), None);
+}
+
 /// #285: re-saving an agent on Claude Code's own tools refreshes the copy
 /// and the classifier's provider entry; the global `autoMode` gone, the
 /// copy goes; switching asks away from auto mode removes it.

@@ -415,10 +415,34 @@ pub const AUTO_MODE_NO_CLASSIFIER: &str = "This agent has no classifier model: s
 /// set: the copy turns it off for the agent too.
 pub const AUTO_MODE_OFF: &str = "Your global autoMode.disable is set, and it's copied: auto mode isn't available and what would ask goes to the sender.";
 
-/// Said beside auto mode's choice on Claude Code's own tools: Claude
-/// Code's own auto mode judges Claude Code's tools, and the copy of the
-/// user's `autoMode` judges the agent's Telchar tools (#270, #285).
-pub const AUTO_MODE_CLAUDE: &str = "On Claude Code's own tools, Claude Code's own auto mode decides, with your Claude settings. The agent's Telchar tools beside them (the bus, MCP servers) are judged by Telchar's auto mode, with your global autoMode settings copied into its config: your autoMode.model and rules, or without them its own model and Telchar's default rules.";
+/// Said beside auto mode's choice on Claude Code's own tools, and in its
+/// review: Claude Code's own auto mode judges Claude Code's tools, and
+/// Telchar's the agent's Telchar tools (#270, #285). What judges those is
+/// said after it ([`claude_route_detail`] and the review's `Telchar
+/// tools:` line), from the classifier the agent will work out.
+pub const AUTO_MODE_CLAUDE: &str = "On Claude Code's own tools, Claude Code's own auto mode decides, with your Claude settings. The agent's Telchar tools beside them (the bus, MCP servers) are judged by Telchar's auto mode.";
+
+/// What judges the agent's Telchar tools on Claude Code's own tools, for
+/// the hint beside auto mode's choice: `telchar`, the classifier inside
+/// [`agents::Classifier::ClaudeCode`], and whether the user has an
+/// `autoMode` to copy.
+pub fn claude_route_detail(telchar: &agents::Classifier, copied: bool) -> String {
+    match telchar {
+        agents::Classifier::Copied { spec, .. } => {
+            format!("Their classifier is {spec}, your autoMode.model, with your rules.")
+        }
+        agents::Classifier::Own(spec) if copied => format!(
+            "Their classifier is the agent's own model, {spec}, with your rules (you have no autoMode.model)."
+        ),
+        agents::Classifier::Own(spec) => format!(
+            "You have no autoMode to copy: their classifier is the agent's own model, {spec}, with Telchar's default rules."
+        ),
+        agents::Classifier::Unavailable(why) => {
+            format!("They have no classifier ({why}): what would ask goes to the sender.")
+        }
+        _ => String::new(),
+    }
+}
 
 /// What would classify for an agent in auto mode, as the review says it.
 #[derive(Debug, Clone, PartialEq)]
@@ -853,7 +877,15 @@ impl Wizard {
     /// The hint beside auto mode's choice.
     fn auto_mode_hint(&self) -> String {
         match self.classifier.as_ref().map(|v| &v.classifier) {
-            Some(agents::Classifier::ClaudeCode(_)) => AUTO_MODE_CLAUDE.into(),
+            Some(agents::Classifier::ClaudeCode(telchar)) => {
+                let copied = self.classifier.as_ref().is_some_and(|v| v.copied);
+                let detail = claude_route_detail(telchar, copied);
+                if detail.is_empty() {
+                    AUTO_MODE_CLAUDE.into()
+                } else {
+                    format!("{AUTO_MODE_CLAUDE} {detail}")
+                }
+            }
             Some(agents::Classifier::Refused(why)) => format!("{why}."),
             Some(agents::Classifier::Unavailable(why))
                 if why == telchar_core::auto_mode::DISABLED =>
