@@ -2139,7 +2139,12 @@ impl App {
                 self.entries.push(Entry::Todos(t));
             }
             Ev::Notice(n) => self.notice(n),
+            Ev::StreamNotice(n) => {
+                self.streaming = false;
+                self.notice(n)
+            }
             Ev::Compacted(b, a) => {
+                self.streaming = false;
                 self.usage_log.compacted();
                 self.context = a;
                 self.notice(format!("compacted context: ~{b} → ~{a} tokens"))
@@ -4926,6 +4931,22 @@ mod tests {
         );
     }
 
+    /// The transcript as short strings: `A:` replies, `R:` reasoning,
+    /// `N:` notices, `T:` calls, `U:` prompts.
+    fn shape(a: &App) -> Vec<String> {
+        a.entries
+            .iter()
+            .map(|e| match e {
+                Entry::Assistant(t) => format!("A:{t}"),
+                Entry::Reasoning(t) => format!("R:{t}"),
+                Entry::Notice(t) => format!("N:{t}"),
+                Entry::Tool(t) => format!("T:{}", t.id),
+                Entry::User(t) => format!("U:{t}"),
+                e => format!("{e:?}"),
+            })
+            .collect()
+    }
+
     #[test]
     fn a_notice_still_parts_replies_a_call_or_a_step_parts() {
         let mut a = App::new();
@@ -4936,24 +4957,60 @@ mod tests {
         a.on_event(Ev::StepEnd(Default::default()));
         a.notice("n2");
         a.on_event(Ev::Text("c".into()));
-        a.end_turn(false);
-        a.on_event(Ev::Text("d".into()));
+        // A turn that ended mid-step (interrupted) leaves no reply open.
+        a.end_turn(true);
         a.notice("n3");
+        a.on_event(Ev::Text("d".into()));
+        a.notice("n4");
         a.set_entries(a.entries.clone());
         a.on_event(Ev::Text("e".into()));
-        let shape: Vec<String> = a
-            .entries
-            .iter()
-            .map(|e| match e {
-                Entry::Assistant(t) => format!("A:{t}"),
-                Entry::Notice(t) => format!("N:{t}"),
-                Entry::Tool(t) => format!("T:{}", t.id),
-                e => format!("{e:?}"),
-            })
-            .collect();
+        a.on_event(Ev::StepEnd(Default::default()));
+        a.end_turn(false);
+        a.entries.push(Entry::User("next".into()));
+        a.on_event(Ev::Text("f".into()));
         assert_eq!(
-            shape,
-            ["A:a", "T:c1", "N:n1", "A:b", "N:n2", "A:cd", "N:n3", "A:e"]
+            shape(&a),
+            [
+                "A:a", "T:c1", "N:n1", "A:b", "N:n2", "A:c", "N:n3", "A:d", "N:n4", "A:e",
+                "U:next", "A:f"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_retry_starts_the_reply_over_below_its_notice() {
+        // #293: a stream cut off mid-reply is retried with no step end
+        // between; the session's own notices end the reply that streamed.
+        use telchar_core::session::Sink;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut sink = super::super::bridge::ChanSink::new(tx, std::path::PathBuf::new());
+        sink.reasoning("Thi");
+        sink.text("Here is the ans");
+        sink.retry(1, "cut off", std::time::Duration::from_millis(1500));
+        sink.reasoning("Think");
+        sink.text("Here is the answer");
+        sink.notice("search dropped");
+        sink.text("Again");
+        drop(sink);
+        let mut a = App::new();
+        while let Ok(ev) = rx.try_recv() {
+            a.on_event(ev);
+        }
+        a.on_event(Ev::Compacted(10, 5));
+        a.on_event(Ev::Text("After".into()));
+        assert_eq!(
+            shape(&a),
+            [
+                "R:Thi",
+                "A:Here is the ans",
+                "N:retry 1 in 1.5s: cut off",
+                "R:Think",
+                "A:Here is the answer",
+                "N:search dropped",
+                "A:Again",
+                "N:compacted context: ~10 → ~5 tokens",
+                "A:After",
+            ]
         );
     }
 
