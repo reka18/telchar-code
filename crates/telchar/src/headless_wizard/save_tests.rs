@@ -1180,3 +1180,74 @@ async fn a_removal_only_save_leaves_the_store_owner_only() {
     assert_eq!(telchar_core::auth::key_in(&auth, "judge"), None);
     assert_eq!(mode(&auth), 0o600);
 }
+
+/// #274: an agent saved before its provider entry went through the
+/// allowlist has the user's key in its config. Saved again, with the key
+/// from the user's config as its sign-in (what the wizard's default
+/// gives an agent with none in its store), its config is rewritten
+/// without the key or anything else of a credential, and the key is in
+/// its auth store alone, where its Telchar reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_again_rewrites_an_old_copied_entry_through_the_allowlist() {
+    let w = world();
+    let r = Recorder::default();
+    let mut u = user(&w);
+    u.providers = serde_json::from_value(json!({
+        "gateway": {
+            "env": ["GATEWAY_API_KEY"],
+            "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "lit-OLD-key",
+                         "queryParams": {"sig": "lit-sig"}},
+            "headers": {"Authorization": "Bearer lit-header"},
+            "models": {"model": {"limit": {"context": 1000}}}
+        }
+    }))
+    .unwrap();
+    let a = answers(&w, "worker");
+    // Saved as before #274: the user's entry copied whole.
+    let l = agents::save(&w.root, &a, Mode::New, &u).unwrap();
+    let config = l.config_dir().join("telchar.json");
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    old["providers"]["gateway"] = u.providers["gateway"].clone();
+    std::fs::write(&config, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+    let auth = telchar_core::home::auth_file(&l.home());
+    assert!(telchar_core::auth::entry_in(&auth, "gateway").is_none());
+
+    let plan = Plan {
+        prune: Vec::new(),
+        classifier: None,
+        removes: Vec::new(),
+        mode: Mode::Update,
+        answers: a,
+        cred: Cred::Key(Secret("lit-OLD-key".into())),
+        sign: SignPlan::YouSign,
+    };
+    let s = run_as(&w, &r, no_gpg(), &plan, u).await.unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    for secret in ["lit-OLD-key", "lit-sig", "lit-header"] {
+        assert!(
+            !text.contains(secret),
+            "{secret} still in its config: {text}"
+        );
+    }
+    let cfg: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        cfg["providers"]["gateway"],
+        json!({
+            "env": ["GATEWAY_API_KEY"],
+            "settings": {"baseURL": "http://127.0.0.1:9/v1"},
+            "models": {"model": {"limit": {"context": 1000}}}
+        })
+    );
+    // The key is in its store, and nowhere else of the agent's.
+    assert_eq!(
+        telchar_core::auth::key_in(&auth, "gateway").as_deref(),
+        Some("lit-OLD-key")
+    );
+    let holders: Vec<PathBuf> = all_files(&s.layout.dir())
+        .into_iter()
+        .filter(|(_, t)| t.contains("lit-OLD-key"))
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(holders, vec![auth]);
+}

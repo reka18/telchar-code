@@ -132,6 +132,22 @@ agent, each screen shows its answers; its name can't change.
      Code its answers say what to run at a terminal;
    - an OAuth login runs in the browser when you save;
    - changing an agent, "keep its saved sign-in" is offered;
+   - when your config gives the provider a key (`apiKey`; Snowflake's
+     `token`, read before it; SAP AI Core's `serviceKey`) written in or
+     read from a file (`{file:PATH}`), "the key your telchar.json gives
+     it, saved in its own auth store" is offered first, so it is the
+     default (after "keep its saved sign-in" when there is one). The
+     agent's config never gets that key ([Its provider
+     entry](#its-provider-entry)): this is how an agent that relied on it
+     keeps it. A provider with no other way in the wizard offers is asked
+     this alone, with "no: don't save it". An agent opened straight to
+     the review (`r` on the dashboard) with no sign-in in its store gets
+     that key the same way, and the review says so. A key read from a
+     variable (`{env:VAR}`) is different: the agent's config reads `VAR`
+     from its service's environment as yours does, so nothing is saved by
+     default, and straight to the review never. Saving "your shell's
+     current $VAR" in its store is offered last, as a choice: a copy,
+     which changing the variable later doesn't change;
    - then the model, newest first (type to narrow the list, or type an
      id when none is listed), and that model's own effort levels.
 
@@ -368,9 +384,10 @@ agent starts. Saving writes, from `agent.json`:
 - `home/.config/telchar/telchar.json`: the model (`provider/model#effort`),
   the agent, the deny rules, the step limit, web search, the sandbox's
   write folders (a request adds its own worktree and its repository's
-  `.git`: [Its requests](#its-requests)), the chosen MCP servers and provider (copied from your
+  `.git`: [Its requests](#its-requests)), the chosen MCP servers (copied from your
   own config, with `{env:...}` and `{file:...}` left as written, so no
-  secret is copied), skills, Claude Code's tools setting, and `"bus":
+  secret is copied) and provider (through an allowlist, without its key:
+  [Its provider entry](#its-provider-entry)), skills, Claude Code's tools setting, and `"bus":
   true`, `"tailbus": false`; with `"asks": "auto-mode"`, a copy of your
   global `autoMode` (see [Its asks](#its-asks));
 - `home/.config/telchar/AGENTS.md`: its repositories and the default,
@@ -387,6 +404,72 @@ agent starts. Saving writes, from `agent.json`:
 
 These files are rewritten whenever the answers are saved, so change
 `agent.json`, not them.
+
+### Its provider entry
+
+The agent's config gets your config's entry for its provider through an
+allowlist, as auto mode's classifier's provider does ([Its
+asks](#its-asks)): no key is copied, and its key comes from its own
+sign-in (its auth store) or its own environment, never from text in its
+config. Kept, as for the classifier: `name`, `local`, `protocol`, `env`
+(the variables' names) and `models`, and the settings that say where
+and how to reach it. Kept besides, because the agent's own requests and
+sign-in need them:
+
+- `apiKeyHeader`, when it's a plain header name: the key from its store
+  goes in that header;
+- `clientId`, `oauthScope` and `register`: its own browser or device
+  sign-in reads them;
+- the settings `quota` and `cache`;
+- `headers`, one by one: a header is copied when its name doesn't look
+  secret and its value reads no variable or file, doesn't start with
+  `Bearer ` or `Basic ` and doesn't look like a key (`sk-…`, 32 or more
+  hex digits, or 40 or more base64 characters mixing digits and both
+  cases). A name looks secret when it has `auth` in it
+  (`Authorization`, `cf-aig-authorization`, `X-Auth-…`), ends in `key`,
+  `token` or `secret` (`x-api-key`, `api-key`), has `apikey`,
+  `password`, `credential`, `cookie` or `bearer` in it, or is the
+  entry's own `apiKeyHeader`. **A key in a harmlessly named header with
+  a harmless-looking value is copied:** name such a header plainly (say
+  `X-Gateway-Key`), or put the key in the agent's store and name its
+  header with `apiKeyHeader`;
+- `body`, `options`, `cache`, `compaction` and `compatibility`, and each
+  model's `body`, `options` (also spelled `settings`) and `variants` (its
+  effort levels), at any depth without: a field whose name says it holds
+  a credential (`apiKey`, `secret`, `password`, `authorization`,
+  `credential`, `cookie`, any name ending in `token` or `key` except
+  `prompt_cache_key`, `cache_key`, `idempotency_key` and the like; never
+  a count such as `max_tokens`), a header that isn't copied by the rule
+  above (as an object or a list of `[name, value]` pairs), a value that
+  reads the environment or a file; and with every URL's userinfo, query
+  and fragment taken off;
+- `swap`, whole, unless anything in it reads the environment or a file,
+  has `key`, `pass`, `token`, `secret`, `auth` or `bearer` in it (any
+  case), passes `-u user:password` (a `-u` whose next word has a colon),
+  or looks like a key as above: then all of it goes, never part of a
+  command.
+
+Left out: `apiKey`, Snowflake's `token`, Vertex's `accessToken`, SAP's
+`serviceKey`, `queryParams`, and every other value that reads the
+environment or a file. A key read from a variable, `"apiKey":
+"{env:VAR}"` (or SAP's `serviceKey`, Snowflake's `token`), becomes `VAR`
+in `env`, so an agent whose service environment sets `VAR` still has its
+key. SAP AI Core reads a service key saved as its key in the agent's
+store when `AICORE_SERVICE_KEY` and `settings.serviceKey` aren't there,
+so the wizard offers your `serviceKey` for its store as it does `apiKey`.
+Vertex's `accessToken` is a short-lived token, never one to copy.
+
+The review says what went in and what didn't, by name, never a value:
+`Headers` lists every header copied; `Not copied` lists what of your
+entry is left out, nested fields included (`headers.Authorization`,
+`body.user_token`); and `Its key` lists what was left out that may be a
+credential the provider needs (each header left out, each query
+parameter, Vertex's `accessToken`), and says when the agent has no key
+of its own because the one your config gives wasn't saved.
+
+Agents saved before this keep the entry copied then, key included,
+until the wizard saves them again: then the entry is rewritten through
+the allowlist, and the key your config gives is offered for its store.
 
 ## Its repositories
 
@@ -684,7 +767,10 @@ the request**, over the local bus, and its user answers it:
   wizard asks for ([Sign in for auto mode's
   classifier](#the-wizard)) and saves in the agent's auth store,
   where its Telchar finds it when it calls the classifier. The review
-  says when it has none: the sign-in was skipped, or is missing.
+  says when it has none: the sign-in was skipped, or is missing. The
+  agent's own provider's entry goes through the same allowlist, with a
+  few more fields its own requests need ([Its provider
+  entry](#its-provider-entry)).
 
   The review names the classifier as the agent's Telchar will work it
   out, and shows its error when the model doesn't resolve. On Claude

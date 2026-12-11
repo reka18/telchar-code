@@ -32,9 +32,18 @@ pub fn owns(input: &Input) -> bool {
     input.provider_id == ID
 }
 
-/// The service key: the variable, then the setting.
+/// The service key: the variable, then the setting, then a service key
+/// saved as the provider's key (a headless agent's own store, #274; a
+/// plain key is a gateway's, used with `baseURL`).
 pub fn service_key(input: &Input) -> Option<String> {
-    (input.env)(KEY_VAR).or_else(|| set(&input.settings.plugin.service_key).map(str::to_string))
+    (input.env)(KEY_VAR)
+        .or_else(|| set(&input.settings.plugin.service_key).map(str::to_string))
+        .or_else(|| input.api_key.clone().filter(|k| is_service_key(k)))
+}
+
+/// Whether `k` is a service key (JSON), not a plain key.
+pub fn is_service_key(k: &str) -> bool {
+    k.trim_start().starts_with('{')
 }
 
 /// What a service key holds.
