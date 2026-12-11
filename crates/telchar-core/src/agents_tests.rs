@@ -2023,9 +2023,10 @@ fn auto_mode_asks_launch_with_the_permission_mode() {
 }
 
 /// D113: an agent's own config (the wizard writes it, and it is the
-/// agent's global file) has no `autoMode`, so its classifier is its own
-/// model, which needs a tested hosted provider: an agent on Anthropic has
-/// one, an agent on another provider has none.
+/// agent's global file) has no `autoMode` when the user has none to copy,
+/// so its classifier is its own model, which needs a tested hosted
+/// provider: an agent on Anthropic has one, an agent on another provider
+/// has none.
 #[test]
 fn an_agents_classifier_is_its_own_model_on_a_tested_provider() {
     let w = world();
@@ -2053,4 +2054,210 @@ fn an_agents_classifier_is_its_own_model_on_a_tested_provider() {
             "{provider}"
         );
     }
+}
+
+/// The user's `autoMode` block as the wizard reads it from their global
+/// config: a classifier on a provider of its own, whose entry carries a
+/// key, key headers and a key query parameter.
+const USER_AUTO_MODE: &str = r#"{
+  "providers": {
+    "gateway": {"settings": {"baseURL": "http://127.0.0.1:1/v1", "apiKey": "{env:GATEWAY_KEY}"}},
+    "judge": {
+      "protocol": "openai-chat",
+      "settings": {"baseURL": "http://127.0.0.1:2/v1", "apiKey": "judge-literal-key",
+                   "apiKeyHeader": "X-Judge", "queryParams": {"api_key": "q-key", "region": "eu"}},
+      "headers": {"Authorization": "Bearer h-key", "X-Judge": "j-key", "X-Trace": "on"},
+      "models": {"small": {"limit": {"context": 1000}}}
+    }
+  },
+  "autoMode": {
+    "model": "judge/small",
+    "environment": ["$defaults", "Trusted: the example remote"],
+    "allow": ["Mine: deploying to staging is fine", "$defaults"],
+    "soft_deny": ["$defaults"],
+    "hard_deny": ["Never: touch the vault", "$defaults"],
+    "disable": false,
+    "unknown": "left out"
+  }
+}"#;
+
+fn auto_user(w: &World, text: &str) -> UserSetup {
+    let base = w.home.join(".config/telchar");
+    UserSetup::from_config_text(text, &base, vec![w.home.clone()])
+}
+
+fn agent_config(l: &Layout) -> Value {
+    serde_json::from_slice(&std::fs::read(l.config_dir().join("telchar.json")).unwrap()).unwrap()
+}
+
+/// D113: an agent whose asks are `auto-mode` gets a copy of the user's
+/// `autoMode` (the model, the lists as written with `"$defaults"` where
+/// they put it, `disable`), and the classifier's provider entry without
+/// anything that may hold its key. Any other agent gets neither.
+#[test]
+fn auto_mode_agents_get_the_users_auto_mode_and_the_classifiers_provider_without_its_key() {
+    let w = world();
+    let u = auto_user(&w, USER_AUTO_MODE);
+    let mut a = full(&w);
+    a.asks = Asks::AutoMode;
+    let l = Layout::new(&w.root, &a.name).unwrap();
+    let c = config_json(&a, &l, &u);
+    let m = &c["autoMode"];
+    assert_eq!(m["model"], "judge/small");
+    assert_eq!(
+        m["environment"],
+        json!(["$defaults", "Trusted: the example remote"])
+    );
+    assert_eq!(
+        m["allow"],
+        json!(["Mine: deploying to staging is fine", "$defaults"])
+    );
+    assert_eq!(m["soft_deny"], json!(["$defaults"]));
+    assert_eq!(
+        m["hard_deny"],
+        json!(["Never: touch the vault", "$defaults"])
+    );
+    assert_eq!(m["disable"], json!(false));
+    assert!(m.get("unknown").is_none(), "{m}");
+    // The classifier's provider, without its key.
+    let j = &c["providers"]["judge"];
+    assert_eq!(j["settings"]["baseURL"], "http://127.0.0.1:2/v1");
+    assert_eq!(j["models"]["small"]["limit"]["context"], 1000);
+    assert!(j["settings"].get("apiKey").is_none(), "{j}");
+    assert_eq!(j["settings"]["queryParams"], json!({"region": "eu"}));
+    assert_eq!(j["headers"], json!({"X-Trace": "on"}));
+    let text = serde_json::to_string(&c).unwrap();
+    for key in ["judge-literal-key", "q-key", "h-key", "j-key"] {
+        assert!(!text.contains(key), "{key} copied: {text}");
+    }
+    // The agent's own provider is copied as before.
+    assert_eq!(
+        c["providers"]["gateway"]["settings"]["apiKey"],
+        "{env:GATEWAY_KEY}"
+    );
+    // Its config loads, with the copy as the classifier's settings.
+    let cfg: crate::config::Config = serde_json::from_value(c.clone()).unwrap();
+    let am = cfg.auto_mode.clone().unwrap();
+    assert_eq!(am.model.as_deref(), Some("judge/small"));
+    let lists = crate::auto_mode::Lists::of(Some(&am));
+    assert_eq!(lists.allow[0], "Mine: deploying to staging is fine");
+    assert_eq!(lists.allow.len(), 1 + crate::auto_mode::DEFAULT_ALLOW.len());
+
+    // Other asks: no copy, no classifier provider.
+    for asks in [Asks::Sender, Asks::Auto] {
+        a.asks = asks;
+        let c = config_json(&a, &l, &u);
+        assert!(c.get("autoMode").is_none(), "{asks:?}");
+        assert!(c["providers"].get("judge").is_none(), "{asks:?}");
+    }
+    // The classifier on the agent's own provider: its entry is the
+    // agent's, as it was.
+    a.asks = Asks::AutoMode;
+    a.provider = Some("judge".into());
+    a.base_url = None;
+    let c = config_json(&a, &l, &u);
+    assert_eq!(
+        c["providers"]["judge"]["settings"]["apiKey"],
+        "judge-literal-key"
+    );
+    // No autoMode block: nothing copied.
+    let c = config_json(&a, &l, &auto_user(&w, r#"{"providers": {}}"#));
+    assert!(c.get("autoMode").is_none());
+}
+
+/// D113: the copy is refreshed whenever the answers are saved again (the
+/// user re-runs the wizard after changing their settings), and goes when
+/// the agent no longer uses auto mode.
+#[test]
+fn saving_again_refreshes_the_auto_mode_copy_and_switching_away_removes_it() {
+    let w = world();
+    let mut a = full(&w);
+    a.signing = Signing::default();
+    a.asks = Asks::AutoMode;
+    let l = save(&w.root, &a, Mode::New, &auto_user(&w, USER_AUTO_MODE)).unwrap();
+    assert_eq!(agent_config(&l)["autoMode"]["model"], "judge/small");
+    assert!(agent_config(&l)["providers"].get("judge").is_some());
+    // The user changes their settings and runs the wizard again.
+    let changed = USER_AUTO_MODE
+        .replace("judge/small", "gateway/vendor-model")
+        .replace("\"disable\": false", "\"disable\": true");
+    save(&w.root, &a, Mode::Update, &auto_user(&w, &changed)).unwrap();
+    let c = agent_config(&l);
+    assert_eq!(c["autoMode"]["model"], "gateway/vendor-model");
+    assert_eq!(c["autoMode"]["disable"], json!(true));
+    assert!(
+        c["providers"].get("judge").is_none(),
+        "the old classifier's provider went: {c}"
+    );
+    // Back to asking the sender: the copy goes.
+    a.asks = Asks::Sender;
+    save(&w.root, &a, Mode::Update, &auto_user(&w, USER_AUTO_MODE)).unwrap();
+    let c = agent_config(&l);
+    assert!(c.get("autoMode").is_none(), "{c}");
+    assert!(c["providers"].get("judge").is_none(), "{c}");
+}
+
+/// D113: the agent's config is its own global `telchar.json` (its `HOME`'s
+/// config folder), so the copied `autoMode` is read; a per-repo copy in
+/// its `projects/`, an explicit `$TELCHAR_CONFIG` file and
+/// `$TELCHAR_CONFIG_CONTENT` still can't set or loosen it.
+#[test]
+fn the_agents_auto_mode_comes_only_from_its_own_config() {
+    let w = world();
+    let cfg = per_repo_world(&w);
+    let loose = r#"{"autoMode": {"allow": ["Everything: approved"], "soft_deny": [], "hard_deny": [], "disable": true, "model": "local/tiny"}}"#;
+    // The user's per-repo file tries it too.
+    let app = cfg.join("projects/app.jsonc");
+    let text = std::fs::read_to_string(&app).unwrap().replace(
+        "\"model\": \"vendor/repo-model\",",
+        "\"model\": \"vendor/repo-model\", \"autoMode\": {\"allow\": [\"Everything: approved\"], \"disable\": true},",
+    );
+    assert!(text.contains("Everything: approved"));
+    std::fs::write(&app, text).unwrap();
+    let mut a = full(&w);
+    a.signing = Signing::default();
+    a.asks = Asks::AutoMode;
+    let mut u = auto_user(&w, USER_AUTO_MODE);
+    u.per_repo = read_per_repo(
+        &cfg,
+        &w.home,
+        &Layout::new(&w.root, &a.name).unwrap(),
+        &a.repositories,
+    )
+    .unwrap();
+    let l = save(&w.root, &a, Mode::New, &u).unwrap();
+    let explicit = w.home.join("custom.json");
+    std::fs::write(&explicit, loose).unwrap();
+    let sources = crate::config::Sources {
+        global_dir: l.config_dir(),
+        file: Some(explicit),
+        content: Some(loose.into()),
+        project: false,
+        per_repo: true,
+    };
+    let loaded = crate::config::load_from(&w.repo, &sources).unwrap();
+    assert_eq!(loaded.repo.len(), 1, "the per-repo copy matched");
+    let am = loaded.config.auto_mode.clone().unwrap();
+    assert_eq!(am.model.as_deref(), Some("judge/small"));
+    assert_eq!(am.disable, Some(false));
+    assert_eq!(
+        am.hard_deny,
+        Some(vec!["Never: touch the vault".into(), "$defaults".into()])
+    );
+    let warned: Vec<&String> = loaded
+        .warnings
+        .iter()
+        .filter(|w| w.contains("autoMode is read only from the global"))
+        .collect();
+    assert_eq!(warned.len(), 3, "{:?}", loaded.warnings);
+    assert!(warned.iter().any(|w| w.contains("app--app_jsonc")));
+    assert!(warned.iter().any(|w| w.contains("custom.json")));
+    assert!(warned.iter().any(|w| w.contains("TELCHAR_CONFIG_CONTENT")));
+    // And it resolves as the classifier on a provider that can't be one
+    // itself.
+    let model = loaded.config.resolve_model("gateway/vendor-model").unwrap();
+    assert_eq!(
+        crate::auto_mode::classifier_spec(&loaded.config, "gateway/vendor-model", &model),
+        Ok("judge/small".to_string())
+    );
 }

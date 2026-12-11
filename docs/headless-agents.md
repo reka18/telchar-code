@@ -146,8 +146,12 @@ agent, each screen shows its answers; its name can't change.
    - asks: "ask the session that sent the request" (the default),
      "approve everything no rule denies (no checks, --auto)", shown with
      a warning, or "auto mode: a model decides (--permission-mode auto)"
-     ([below](#its-asks)), which says when the agent's provider can't
-     classify;
+     ([below](#its-asks)). Auto mode copies your global `autoMode`
+     settings into the agent's config, and the review names the
+     classifier model it will use. Without an `autoMode.model` to copy,
+     and on a provider that can't classify, it says to set
+     `autoMode.model` in your global `telchar.json` and run the wizard
+     again;
    - deny rules: `git push --force*`, `git push -f*`, `rm -rf *` and
      `sudo *` are offered (on for a new agent), and you can add your own
      as `ACTION PATTERN`, such as `shell git reset --hard*`;
@@ -320,7 +324,8 @@ agent starts. Saving writes, from `agent.json`:
   `.git`: [Its requests](#its-requests)), the chosen MCP servers and provider (copied from your
   own config, with `{env:...}` and `{file:...}` left as written, so no
   secret is copied), skills, Claude Code's tools setting, and `"bus":
-  true`, `"tailbus": false`;
+  true`, `"tailbus": false`; with `"asks": "auto-mode"`, a copy of your
+  global `autoMode` (see [Its asks](#its-asks));
 - `home/.config/telchar/AGENTS.md`: its repositories and the default,
   that Telchar makes a worktree for each request under
   `worktrees/REPO/TASK`, on the branch `NAME/TASK`, and removes it when
@@ -603,13 +608,30 @@ the request**, over the local bus, and its user answers it:
   any ask does (after 3 in a row, unanswered for two minutes, it is
   blocked); the sender's approval resumes auto mode. Ask rules, secret
   files and `telchar headless sign` still ask the sender, and what the
-  agent's rules deny is never asked. The classifier is the agent's own
+  agent's rules deny is never asked.
+
+  **Its auto mode settings are a copy of yours.** Saving the answers
+  copies your global `telchar.json`'s `autoMode` into the agent's config:
+  the classifier `model`, the `environment`, `allow`, `soft_deny` and
+  `hard_deny` lists as you wrote them (`"$defaults"` included), and
+  `disable`. When the classifier's provider isn't the agent's own, its
+  `providers` entry is copied too, without its key: `settings.apiKey`,
+  and headers and query parameters that may carry one, are left out. The
+  agent then needs a key of its own for that provider (its sign-in, if
+  it's the provider you gave it), unless the provider needs none; the
+  review says so. The copy is made each time the answers are saved, so
+  after changing your `autoMode`, run `telchar headless` again to
+  refresh it; choosing another asks setting removes it. The agent's
+  config is its own global config (in its `HOME`), so the copy is read
+  as yours is, and like the rest of its folder no agent can change it;
+  `autoMode` in a per-repo copy, `$TELCHAR_CONFIG` or
+  `$TELCHAR_CONFIG_CONTENT` is still ignored.
+
+  With no `autoMode.model` to copy, the classifier is the agent's own
   model when its provider is Anthropic, Claude Code (`claude-agent`) or
-  Fireworks: the agent's config is written by `telchar headless` and has
-  no `autoMode`, so your own `autoMode` block isn't used. On any other
-  provider auto mode isn't available: the agent runs as with `"sender"`,
-  and its log says why when it starts (`not in auto mode, so what would
-  ask goes to the sender: …`). On Claude Code's own tools it is Claude
+  Fireworks. On any other provider auto mode isn't available: the agent
+  runs as with `"sender"`, and its log says why when it starts (`not in
+  auto mode, so what would ask goes to the sender: …`). On Claude Code's own tools it is Claude
   Code's own auto mode. `telchar --headless --permission-mode auto` run by
   hand reads your global `telchar.json`, `autoMode` included.
 - In a turn no request started (a response to something the agent sent,

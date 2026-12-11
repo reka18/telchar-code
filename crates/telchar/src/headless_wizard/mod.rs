@@ -643,6 +643,10 @@ impl Backend for Real {
         agents::per_repo_files(&self.config_dir, &self.home, repo)
     }
 
+    fn auto_mode(&self) -> Option<serde_json::Value> {
+        self.user.auto_mode.clone()
+    }
+
     fn secrets_ok(&self, server: &str) -> Result<(), String> {
         secrets_ok(
             &self.user,

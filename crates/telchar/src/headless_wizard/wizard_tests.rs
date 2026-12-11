@@ -34,6 +34,8 @@ struct Fake {
     claude: Option<telchar_ai::claude_agent::Found>,
     /// Why that copy can't be used (too old), if it can't.
     claude_problem: Option<String>,
+    /// The user's `autoMode` block.
+    auto_mode: Option<serde_json::Value>,
 }
 
 fn fake() -> Fake {
@@ -139,6 +141,7 @@ fn fake() -> Fake {
             fallback: false,
         }),
         claude_problem: None,
+        auto_mode: None,
         _dir: dir,
     }
 }
@@ -255,6 +258,9 @@ impl Backend for Fake {
     }
     fn claude_problem(&self, _: &telchar_ai::claude_agent::Found) -> Option<String> {
         self.claude_problem.clone()
+    }
+    fn auto_mode(&self) -> Option<serde_json::Value> {
+        self.auto_mode.clone()
     }
 }
 
@@ -899,6 +905,99 @@ fn the_asks_row_offers_auto_mode_beside_auto() {
     assert!(text(&w, &b).contains(AUTO_MODE_NO_CLASSIFIER));
     w.a.provider = None;
     assert!(w.auto_mode_possible());
+}
+
+/// D113: with the user's `autoMode.model` set, the wizard copies it, so
+/// auto mode is available on a provider that can't classify itself, and
+/// the review names the classifier and says when its provider's key isn't
+/// the agent's; without one the warning says to set it and run the wizard
+/// again; the user's `autoMode.disable` is copied and said too.
+#[test]
+fn the_review_names_the_copied_classifier_or_says_how_to_get_one() {
+    let mut b = fake();
+    let classifier = |w: &Wizard, b: &Fake| -> Option<String> {
+        w.review(b)
+            .into_iter()
+            .find(|l| l.starts_with("Classifier"))
+    };
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_review_from(&mut w, &b);
+    w.a.asks = Asks::AutoMode;
+    w.a.provider = Some("gateway".into());
+    w.a.model = Some("vendor-model".into());
+    // No autoMode.model: the warning, worded to point at it.
+    assert!(!w.auto_mode_possible());
+    assert!(AUTO_MODE_NO_CLASSIFIER.contains("set autoMode.model in your global telchar.json"));
+    assert!(AUTO_MODE_NO_CLASSIFIER.contains("run telchar headless again"));
+    assert!(
+        w.review(&b)
+            .iter()
+            .any(|l| l.contains(AUTO_MODE_NO_CLASSIFIER)),
+        "{:?}",
+        w.review(&b)
+    );
+    assert_eq!(classifier(&w, &b), None);
+
+    // The user's autoMode.model on a provider of its own.
+    b.auto_mode = Some(serde_json::json!({"model": "judge/small", "soft_deny": ["$defaults"]}));
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_review_from(&mut w, &b);
+    w.a.asks = Asks::AutoMode;
+    w.a.provider = Some("gateway".into());
+    w.a.model = Some("vendor-model".into());
+    assert!(w.auto_mode_possible());
+    assert_eq!(w.copied_classifier().as_deref(), Some("judge/small"));
+    let line = classifier(&w, &b).unwrap();
+    assert!(line.contains("judge/small, your autoMode.model"), "{line}");
+    assert!(line.contains("your autoMode settings are copied"), "{line}");
+    assert!(
+        line.contains("judge is copied without its key and the agent has no sign-in for it"),
+        "{line}"
+    );
+    assert!(!w
+        .review(&b)
+        .iter()
+        .any(|l| l.contains(AUTO_MODE_NO_CLASSIFIER)));
+    let review = w.screen;
+    w.screen = Screen::Permissions;
+    assert!(w
+        .rows()
+        .iter()
+        .any(|r| r.id == RowId::Asks && r.hint == AUTO_MODE_HINT));
+    w.screen = review;
+    // With a sign-in of its own for that provider, or on it: no caveat.
+    b.logins.push(("worker".into(), "judge".into()));
+    assert!(!classifier(&w, &b).unwrap().contains("without its key"));
+    b.logins.clear();
+    w.a.provider = Some("judge".into());
+    assert!(!classifier(&w, &b).unwrap().contains("without its key"));
+    // Only on auto mode.
+    w.a.asks = Asks::Sender;
+    assert_eq!(classifier(&w, &b), None);
+
+    // Rules but no model, on a tested provider: its own model classifies.
+    b.auto_mode = Some(serde_json::json!({"allow": ["$defaults", "Mine"]}));
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    w.a.asks = Asks::AutoMode;
+    w.a.provider = Some("anthropic".into());
+    w.a.model = Some("some-model".into());
+    let line = classifier(&w, &b).unwrap();
+    assert!(
+        line.contains("its own model, anthropic/some-model; your autoMode settings are copied"),
+        "{line}"
+    );
+
+    // autoMode.disable: copied, and said.
+    b.auto_mode = Some(serde_json::json!({"model": "judge/small", "disable": true}));
+    let w2 = {
+        let mut w = Wizard::new(&b, Some("worker"), None);
+        w.a.asks = Asks::AutoMode;
+        w.a.provider = Some("anthropic".into());
+        w
+    };
+    assert!(!w2.auto_mode_possible());
+    assert!(w2.review(&b).iter().any(|l| l.contains(AUTO_MODE_OFF)));
+    assert_eq!(classifier(&w2, &b), None);
 }
 
 /// From the name screen of a wizard named already, to the review.

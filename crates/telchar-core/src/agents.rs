@@ -993,6 +993,10 @@ pub struct UserSetup {
     /// repositories (D110), read when its answers are saved
     /// ([`read_per_repo`]).
     pub per_repo: Vec<RepoConfig>,
+    /// The user's own `autoMode` block (D113), as written (`"$defaults"`
+    /// kept, `{env:…}` and `{file:…}` left as they are): copied into an
+    /// agent whose asks are `auto-mode` ([`auto_mode_copy`]).
+    pub auto_mode: Option<Value>,
 }
 
 /// One of the user's per-repo config files (`projects/*.json[c]`, see
@@ -1266,8 +1270,106 @@ impl UserSetup {
                 .unwrap_or_default(),
             homes,
             per_repo: Vec::new(),
+            auto_mode: v.get("autoMode").filter(|a| a.is_object()).cloned(),
         }
     }
+
+    /// The classifier model the user's `autoMode` names
+    /// (`provider/model`), if any.
+    pub fn auto_mode_model(&self) -> Option<String> {
+        auto_mode_model(self.auto_mode.as_ref())
+    }
+}
+
+/// The classifier model an `autoMode` block names (`provider/model`), if
+/// any.
+pub fn auto_mode_model(block: Option<&Value>) -> Option<String> {
+    block?
+        .get("model")?
+        .as_str()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+}
+
+/// Whether an `autoMode` block turns auto mode off (`disable: true`).
+pub fn auto_mode_off(block: Option<&Value>) -> bool {
+    block
+        .and_then(|a| a.get("disable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The `autoMode` settings copied into an agent's config (D113): the
+/// classifier model, the four rules lists as written (`"$defaults"`
+/// where the user put it) and `disable`. Anything else in the block is
+/// left out.
+pub const AUTO_MODE_KEYS: &[&str] = &[
+    "model",
+    "environment",
+    "allow",
+    "soft_deny",
+    "hard_deny",
+    "disable",
+];
+
+/// The copy of the user's `autoMode` an agent whose asks are
+/// `auto-mode` gets (D113), or `None` for any other agent or a user with
+/// none. Its config is the agent's own global `telchar.json` (in its
+/// `HOME`, which no agent may write), so the copy is read like the user's
+/// own; a per-repo file, `$TELCHAR_CONFIG` and `$TELCHAR_CONFIG_CONTENT`
+/// still can't set it.
+pub fn auto_mode_copy(a: &Answers, user: &UserSetup) -> Option<Value> {
+    if a.asks != Asks::AutoMode {
+        return None;
+    }
+    let src = user.auto_mode.as_ref()?.as_object()?;
+    let out: Map<String, Value> = src
+        .iter()
+        .filter(|(k, _)| AUTO_MODE_KEYS.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// Whether a header or query parameter named `name` may carry a
+/// credential.
+fn secret_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["auth", "key", "token", "secret", "password", "cookie"]
+        .iter()
+        .any(|w| n.contains(w))
+}
+
+/// The user's provider entry `def` without what may hold a key: its
+/// `settings.apiKey`, and headers and query parameters that may carry
+/// one (the one `settings.apiKeyHeader` names among them). For the
+/// classifier's provider (D113), whose key stays where it is: the agent
+/// gets one only from its own sign-in or its environment.
+pub fn without_secrets(def: &Value) -> Value {
+    let mut d = def.clone();
+    let Some(o) = d.as_object_mut() else {
+        return json!({});
+    };
+    let mut key_header: Option<String> = None;
+    if let Some(s) = o.get_mut("settings").and_then(Value::as_object_mut) {
+        s.remove("apiKey");
+        s.remove("api_key");
+        key_header = s
+            .get("apiKeyHeader")
+            .or_else(|| s.get("api_key_header"))
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase);
+        for q in ["queryParams", "query_params"] {
+            if let Some(p) = s.get_mut(q).and_then(Value::as_object_mut) {
+                p.retain(|k, _| !secret_name(k));
+            }
+        }
+    }
+    if let Some(h) = o.get_mut("headers").and_then(Value::as_object_mut) {
+        h.retain(|k, _| !secret_name(k) && key_header.as_deref() != Some(&k.to_ascii_lowercase()));
+    }
+    d
 }
 
 /// Where an MCP server's secret comes from, as its definition writes it.
@@ -1377,6 +1479,18 @@ pub fn config_json(a: &Answers, layout: &Layout, user: &UserSetup) -> Value {
     c.insert("tailbus".into(), json!(false));
     c.insert("repo_warning".into(), json!(false));
     let mut providers = Map::new();
+    // Auto mode's settings, the user's own (D113), and the classifier's
+    // provider when it isn't the agent's, without its key.
+    if let Some(copy) = auto_mode_copy(a, user) {
+        let classifier = auto_mode_model(Some(&copy))
+            .and_then(|m| m.split_once('/').map(|(p, _)| p.to_string()));
+        if let Some(p) = classifier.filter(|p| a.provider.as_deref() != Some(p.as_str())) {
+            if let Some(def) = user.providers.get(&p) {
+                providers.insert(p, without_secrets(def));
+            }
+        }
+        c.insert("autoMode".into(), copy);
+    }
     if let Some(p) = &a.provider {
         if let Some(def) = user.providers.get(p) {
             providers.insert(p.clone(), def.clone());

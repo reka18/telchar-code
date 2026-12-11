@@ -266,6 +266,12 @@ in a per-repo file, the file `$TELCHAR_CONFIG` names, or
 `$TELCHAR_CONFIG_CONTENT` it is ignored with a warning, so a repository
 can't loosen what the classifier blocks.
 
+A [headless agent](headless-agents.md#its-asks) in auto mode gets a copy
+of your `autoMode` in its own global config when you save it in
+`telchar headless`, with the classifier's provider entry but not its
+key. Run `telchar headless` again after changing `autoMode` to refresh
+the copy.
+
 ## Providers and models
 
 ### Built-in providers
