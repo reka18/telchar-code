@@ -996,6 +996,43 @@ enum Debug {
 /// Asks on the controlling terminal.
 pub(crate) struct Terminal;
 
+/// One prompt at a time on the terminal (#289). Claude Code's requests are
+/// answered side by side, so without it a prompt asked while another still
+/// showed (one withdrawn a moment before, its close not seen yet) was drawn
+/// under it, took the keys typed for it, and could leave it reading the
+/// terminal for good, its notice never shown.
+static PROMPTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// How often a prompt waiting for the terminal checks whether it was
+/// settled elsewhere meanwhile.
+const PROMPT_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The terminal's turn for one prompt, once no other shows there. `None`
+/// once `settled` says the prompt was settled elsewhere first (withdrawn,
+/// answered on a phone, run out): it's never drawn, so nothing closes. A
+/// prompt nothing else can settle waits for its turn.
+fn prompt_turn(settled: Settled) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let Some(settled) = settled else {
+        return Some(PROMPTING.lock().unwrap_or_else(|p| p.into_inner()));
+    };
+    loop {
+        if settled().is_some() {
+            return None;
+        }
+        match PROMPTING.try_lock() {
+            Ok(turn) => {
+                // Settled while it waited: not drawn after all.
+                return settled().is_none().then_some(turn);
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let turn = p.into_inner();
+                return settled().is_none().then_some(turn);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(PROMPT_WAIT_POLL),
+        }
+    }
+}
+
 /// Request text longer than this is shortened in the prompt; `v` shows it all.
 const PROMPT_CHARS: usize = 2000;
 
@@ -1506,6 +1543,7 @@ impl Terminal {
 
 impl Asker for Terminal {
     fn ask(&self, req: &Request) -> Reply {
+        let _turn = prompt_turn(None);
         self.permission(req, None)
             .map_or(Reply::Reject(None), |(r, _)| r)
     }
@@ -1521,9 +1559,9 @@ impl Asker for Terminal {
         _by: Option<&str>,
         race: &telchar_core::race::Race<Reply>,
     ) -> Option<Reply> {
-        if race.is_won() {
-            return None;
-        }
+        // Its turn on the terminal held until the prompt is closed and
+        // its answer claimed, so the next one shows after it (#289).
+        let _turn = prompt_turn(Some(&|| settled_by(race)))?;
         let asked = self.permission(req, Some(&|| settled_by(race)));
         let r = asked.and_then(|(r, typed)| claim(race, r, &typed));
         tell_if_revoked(race);
@@ -1533,6 +1571,7 @@ impl Asker for Terminal {
 
 impl telchar_core::question::Questioner for Terminal {
     fn ask(&self, prompts: &[telchar_core::question::Prompt]) -> Option<Vec<Vec<String>>> {
+        let _turn = prompt_turn(None);
         self.questions(prompts, None).and_then(|(a, _)| a)
     }
 
@@ -1542,13 +1581,54 @@ impl telchar_core::question::Questioner for Terminal {
         prompts: &[telchar_core::question::Prompt],
         race: &telchar_core::race::Race<telchar_core::question::Answers>,
     ) -> Option<telchar_core::question::Answers> {
-        if race.is_won() {
-            return None;
-        }
+        let _turn = prompt_turn(Some(&|| settled_by(race)))?;
         let asked = self.questions(prompts, Some(&|| settled_by(race)));
         let a = asked.and_then(|(a, typed)| claim(race, a, &typed));
         tell_if_revoked(race);
         a
+    }
+}
+
+#[cfg(test)]
+mod prompt_turn_tests {
+    use super::{prompt_turn, PROMPTING};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use telchar_core::race::Answerer;
+
+    // A prompt waits while another shows (#289). Settled meanwhile, it
+    // gets no turn, so it's never drawn; otherwise it gets the turn once
+    // the one before lets go. One that nothing else settles just waits.
+    #[test]
+    fn a_prompt_waits_for_the_one_before_and_is_never_drawn_once_settled() {
+        let shown = PROMPTING.lock().unwrap_or_else(|p| p.into_inner());
+        let gone = Arc::new(AtomicBool::new(false));
+        let g = gone.clone();
+        let withdrawn = std::thread::spawn(move || {
+            let settled = || {
+                g.load(Ordering::SeqCst)
+                    .then(|| Answerer::withdrawn("Claude Code"))
+            };
+            prompt_turn(Some(&settled)).is_some()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!withdrawn.is_finished(), "it waits for its turn");
+        gone.store(true, Ordering::SeqCst);
+        assert!(!withdrawn.join().unwrap(), "settled while it waited");
+
+        let waiting = std::thread::spawn(|| {
+            let settled = || None;
+            prompt_turn(Some(&settled)).is_some()
+        });
+        let plain = std::thread::spawn(|| prompt_turn(None).is_some());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!waiting.is_finished() && !plain.is_finished());
+        drop(shown);
+        assert!(waiting.join().unwrap());
+        assert!(plain.join().unwrap());
+        // Settled before it asked: no turn, though the terminal is free.
+        let settled = || Some(Answerer::withdrawn("Claude Code"));
+        assert!(prompt_turn(Some(&settled)).is_none());
     }
 }
 

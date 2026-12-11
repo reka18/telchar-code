@@ -94,6 +94,8 @@ def play(plan):
                 "tool_use_id": "toolu_" + i}})
         elif "wait" in step:
             until(lambda: os.path.exists(os.path.join(D, step["wait"])), 30)
+        elif "sleep" in step:
+            time.sleep(step["sleep"])
         elif "cancel" in step:
             send({"type": "control_cancel_request", "request_id": step["cancel"]})
         elif "answered" in step:
@@ -302,6 +304,54 @@ async fn a_prompt_claude_code_withdraws_closes_on_the_terminal() {
         "{}",
         crate::tui::plain(&ui.screen)
     );
+    assert_eq!(not_sent(&ui).as_deref(), Some("\"zq\""), "{}", ui.screen);
+}
+
+// A prompt asked while another still shows waits for it (#289): drawn
+// only once the one before closed, never under it. Here Claude Code asks
+// w2 while w1 shows, then withdraws w1 a second later: w1 closes with its
+// notice, holding what was typed for it, and only then w2 shows and takes
+// its own answer. (Before the fix, w2 was drawn under w1 at once, took
+// w1's keys, and w1 could be left reading the terminal, its notice
+// never shown.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_asked_while_another_shows_waits_for_it() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(
+        &e,
+        json!([
+            {"ask": "w1"}, {"wait": "go"}, {"ask": "w2"}, {"sleep": 1},
+            {"cancel": "w1"}, {"answered": "w2"}
+        ]),
+    ) else {
+        return;
+    };
+    let Some(mut ui) = start(&e, &fake) else {
+        return;
+    };
+    ui.wait_for("touch w1").await;
+    ui.wait_for("[y/a/v/N] >").await;
+    ui.send(b"zq").await;
+    ui.wait_for("> zq").await;
+    fake.go("go");
+    ui.wait_for(WITHDREW).await;
+    ui.wait_for("touch w2").await;
+    ui.wait_for("[y/a/v/N] >").await;
+    ui.send(b"y\n").await;
+    let w2 = fake.answered("w2").await;
+    finishes(&mut ui).await;
+    let shown = crate::tui::plain(&ui.screen);
+    // The notice came first, and w2 was drawn once, after it.
+    let notice = shown.find(WITHDREW).expect("the notice");
+    assert_eq!(shown.matches("touch w2").count(), 1, "{shown}");
+    assert!(shown.find("touch w2").unwrap() > notice, "{shown}");
+    assert!(
+        fake.answers_to("w1").is_empty(),
+        "{:?}",
+        fake.answers_to("w1")
+    );
+    assert_eq!(w2.len(), 1, "{w2:?}");
+    assert_eq!(behavior(&w2[0]), "allow", "{}", w2[0]);
     assert_eq!(not_sent(&ui).as_deref(), Some("\"zq\""), "{}", ui.screen);
 }
 
