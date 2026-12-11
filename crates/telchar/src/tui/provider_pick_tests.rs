@@ -358,3 +358,98 @@ fn omlx_is_listed_as_a_local_server_with_or_without_a_key() {
     let off: Config = serde_json::from_value(json!({"disabled_providers": ["omlx"]})).unwrap();
     assert!(!providers(&off, &choices).iter().any(|p| p.id == "omlx"));
 }
+
+fn cluster_peer(id: &str, name: &str) -> telchar_core::providers::omlx_cluster::Peer {
+    telchar_core::providers::omlx_cluster::Peer {
+        id: id.into(),
+        name: name.into(),
+        http_port: 8000,
+        addrs: vec!["192.0.2.10".parse().unwrap()],
+        skipped: vec![],
+    }
+}
+
+/// D122: on a cluster's worker, `oMLX cluster (<head>)` takes the place
+/// of `oMLX (local)`, also when the local server has a saved key; with the
+/// head unknown, the row asks to choose it.
+#[test]
+fn on_a_worker_the_cluster_row_replaces_the_local_one() {
+    use telchar_core::providers::omlx_cluster::{Role, Source, ID};
+    let c: Config = serde_json::from_value(json!({})).unwrap();
+    let choices = vec![
+        choice("omlx", "oMLX (local)", State::Saved("saved key".into())),
+        choice(ID, "oMLX cluster", State::None),
+    ];
+    let worker = Role::Worker(cluster_peer("node-h", "head-mac"), Source::Deployment);
+    let list = providers_as(&c, &choices, &worker);
+    assert!(!list.iter().any(|p| p.id == "omlx"), "{list:?}");
+    let rows: Vec<&Provider> = list.iter().filter(|p| p.id == ID).collect();
+    assert_eq!(rows.len(), 1, "listed once, as a local server");
+    assert_eq!(rows[0].name, "oMLX cluster (head-mac)");
+    let choose = Role::Choose(vec![cluster_peer("a", "a"), cluster_peer("b", "b")]);
+    let list = providers_as(&c, &choices, &choose);
+    assert!(!list.iter().any(|p| p.id == "omlx"));
+    assert_eq!(
+        list.iter().find(|p| p.id == ID).unwrap().name,
+        "oMLX cluster (choose the head)"
+    );
+}
+
+/// D122: on the head, the `omlx` row is the cluster; outside a cluster
+/// nothing changes and no cluster row is listed (`host:port` stays).
+#[test]
+fn on_the_head_and_outside_the_local_row_stays() {
+    use telchar_core::providers::omlx_cluster::{Role, ID};
+    let c: Config = serde_json::from_value(json!({})).unwrap();
+    let choices = vec![
+        choice("omlx", "oMLX (local)", State::None),
+        choice(ID, "oMLX cluster", State::Saved("saved".into())),
+    ];
+    let head = providers_as(&c, &choices, &Role::Head);
+    assert_eq!(
+        head.iter().find(|p| p.id == "omlx").unwrap().name,
+        "oMLX cluster (this Mac)"
+    );
+    assert!(!head.iter().any(|p| p.id == ID));
+    let outside = providers_as(&c, &choices, &Role::Outside("no files".into()));
+    assert_eq!(
+        outside.iter().find(|p| p.id == "omlx").unwrap().name,
+        "oMLX (local)"
+    );
+    assert!(!outside.iter().any(|p| p.id == ID), "{outside:?}");
+    // The real check here: this test process has no cluster files.
+    assert!(!providers(&c, &choices).iter().any(|p| p.id == ID));
+}
+
+/// D122: when the head can't be used yet, the row says why in plain words.
+#[test]
+fn the_cluster_row_says_what_blocks_it() {
+    use telchar_core::providers::local::{set_probe, Probe};
+    use telchar_core::providers::omlx_cluster::{Role, Source, ID};
+    let c: Config = serde_json::from_value(json!({})).unwrap();
+    set_probe(
+        ID,
+        Probe::Failed(
+            "oMLX cluster: the head (head-mac) isn't answering at its last known addresses; is oMLX running there?"
+                .into(),
+        ),
+    );
+    let worker = Role::Worker(cluster_peer("node-h", "head-mac"), Source::Deployment);
+    let list = providers_as(&c, &[], &worker);
+    let row = list.iter().find(|p| p.id == ID).unwrap();
+    assert_eq!(
+        row.status,
+        Status::Blocked(
+            "the head (head-mac) isn't answering at its last known addresses; is oMLX running there?"
+                .into()
+        )
+    );
+    let items = provider_items(&list, "");
+    let item = items.iter().find(|i| i.id == ID).unwrap();
+    assert!(
+        item.detail
+            .starts_with("local · the head (head-mac) isn't answering"),
+        "{}",
+        item.detail
+    );
+}

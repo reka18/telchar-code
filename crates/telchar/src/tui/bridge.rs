@@ -42,6 +42,16 @@ pub enum Ev {
     /// A local server was asked for its models because the user chose it
     /// (see `connect_local`).
     Connected(super::local_host::Connected),
+    /// Looking for an oMLX cluster's head found a route, or what it needs
+    /// (see `cluster_host`).
+    ClusterRoute(
+        Box<
+            Result<
+                telchar_core::providers::omlx_cluster::Route,
+                telchar_core::providers::omlx_cluster::Needs,
+            >,
+        >,
+    ),
     /// A model swap's output line or result (see `swap`).
     Swap(super::swap::Progress),
     Text(String),

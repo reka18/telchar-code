@@ -230,6 +230,11 @@ pub enum Pick {
     Artifact,
     /// `/artifacts save`: whether to replace the file in the way.
     ArtifactOverwrite,
+    /// An oMLX cluster's head, when this Mac's files don't say (D122).
+    ClusterHead,
+    /// An oMLX cluster question: send the key to a new address, or start
+    /// Telchar's ssh tunnel (D122).
+    ClusterConfirm,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2208,6 +2213,7 @@ impl App {
             | Ev::Files(_)
             | Ev::LocalModels
             | Ev::Connected(_)
+            | Ev::ClusterRoute(_)
             | Ev::Swap(_)
             | Ev::Done { .. }
             | Ev::Stopped
