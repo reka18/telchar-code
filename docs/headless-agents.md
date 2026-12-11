@@ -174,7 +174,8 @@ agent, each screen shows its answers; its name can't change.
    - deny rules: `git push --force*`, `git push -f*`, `rm -rf *` and
      `sudo *` are offered (on for a new agent), and you can add your own
      as `ACTION PATTERN`, such as `shell git reset --hard*`;
-   - the step limit (empty: Telchar's, 200). Its subagents keep it too:
+   - the step limit (empty: Telchar's, 200; see
+     [At the step limit](#at-the-step-limit)). Its subagents keep it too:
      each has its own agent's `steps`, else 200, where a subagent
      elsewhere has no limit unless one is set ([D120](decisions/d120.md));
    - web search: Telchar's default, `off`, or a mode;
@@ -683,6 +684,15 @@ folder holding them, and the hook Claude Code runs when it uses its own
 tools ([D96](../DECISIONLOG.md#d96)). Otherwise an agent could loosen its
 own permissions or give itself a key.
 
+The hook Claude Code runs keeps these carve-outs on every route, for
+every agent, one made later included. An agent on Claude Code's own
+tools also gets Claude Code's deny rules for them, which are narrower:
+there only its own `workspace` and `worktrees` stay open, and every
+other agent's folder is denied whole, that agent's `workspace`
+included. Another agent made later, or a new file in the agent's own
+folder, is covered by the hook alone. See [Claude Code's own
+tools](permissions.md#claude-codes-own-tools) for how.
+
 ## Whom it answers
 
 A headless agent answers only your **foreground sessions on this
@@ -834,6 +844,48 @@ the request**, over the local bus, and its user answers it:
 
 The agent's own rules come first: what they deny is never asked. The bus
 messages are described in [the bus's docs](bus.md#a-headless-agents-asks).
+
+## At the step limit
+
+Each turn takes at most the agent's step limit (`steps` in `agent.json`,
+200 when empty), and a turn that reaches it stops there
+([D117](decisions/d117.md)). Nothing goes on by itself: the sender (its
+model, or you in a session you run) decides whether to spend more.
+
+- **On Telchar's own loop,** the last step has its tools turned off and
+  the model summarizes what's done, what isn't and what to do next, as
+  in any run ([Step limit and resuming](headless.md#step-limit-and-resuming)).
+  A tool it calls on that step anyway doesn't run.
+- **The answer says it stopped.** Its first line is Telchar's, not the
+  model's, followed by the model's summary:
+  - with repositories: `Stopped at the step limit (200 steps). Send a
+    follow-up with task NAME to carry on.`, `NAME` being the request's
+    worktree (its `task`, or the one the agent made). When the request's
+    repository isn't the agent's default, the line names it too (`with
+    task NAME and repo REPO`), so the follow-up lands in the same
+    worktree;
+  - with none: `Stopped at the step limit (200 steps). Send a follow-up
+    to carry on.`
+- **To carry on,** send a follow-up request, with the same `task` (and
+  `repo`) where there is one. It continues that worktree's session, with its history
+  ([Its requests](#its-requests)), and the new turn gets a fresh budget.
+- **On Claude Code's own tools** (`"claude_tools": "claude"`), Claude
+  Code runs its own loop, so the agent's limit is passed to it as
+  `--max-turns`, for headless agents only: your own sessions on Claude
+  Code have no limit, as in its terminal. Only Claude Code stopping at
+  that limit is a stop there: Telchar counts a whole Claude Code run as
+  one step, so its own count never adds the line. There's no summary
+  step: the answer is the stop line, then whatever Claude Code said
+  before it stopped.
+- **When Claude Code's background agents run on** after the turn stopped,
+  the request stays open until they end, and the answer is what the turn
+  their reports start says ([D109](decisions/d109.md)). Claude Code
+  carried on there, so that answer has no stop line, even when the turn
+  before it stopped at the limit.
+
+On Telchar's own tools, a turn answered on its last step still counts as
+stopped there, since its tools were off, and a limit of 1 stops every
+turn at its first step.
 
 ## Calling a request off
 

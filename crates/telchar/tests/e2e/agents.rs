@@ -1181,3 +1181,130 @@ async fn an_agent_whose_service_sets_its_key_variable_still_has_its_key() {
     assert!(!config.contains("svc-ENV-key"), "{config}");
     assert!(config.contains("\"WORKER_SERVICE_KEY\""), "{config}");
 }
+
+/// D117, for an agent with repositories: a request whose turn stops at the
+/// step limit is answered with the stop line naming its worktree's task
+/// (the one it sent, or the one the agent made), and its repository when
+/// it isn't the default; a follow-up with that task carries on in the
+/// same session and worktree, with a fresh budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_stopped_at_the_step_limit_names_its_task_to_follow_up() {
+    let e = Env::new();
+    let alpha = repo_in(&e, "code/alpha");
+    let beta = repo_in(&e, "code/beta");
+    let last = || M::last("MAXIMUM STEPS REACHED");
+    let m = Model::start(
+        Script::new()
+            .titled("Worker")
+            .always(
+                "summary",
+                M::prompt("Make files").and(last()),
+                Reply::text("Made one file; one is left."),
+            )
+            .always(
+                "make",
+                M::prompt("Make files"),
+                Reply::call(
+                    "shell",
+                    json!({"command": "echo one > one.txt", "description": "make"}),
+                ),
+            )
+            .always(
+                "rest-done",
+                M::prompt("Make the rest").and(M::step(1)).and(last().not()),
+                Reply::text("Made the rest."),
+            )
+            .always(
+                "rest",
+                M::prompt("Make the rest").and(last().not()),
+                Reply::call(
+                    "shell",
+                    json!({"command": "echo two > two.txt", "description": "make"}),
+                ),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let root = e.data.join("telchar/agents");
+    let text = std::fs::read_to_string(e.config_dir.join("telchar.json")).unwrap();
+    let user = UserSetup::from_config_text(&text, &e.config_dir, vec![e.home.clone()]);
+    let mut a = Answers::new("worker");
+    a.provider = Some("fake".into());
+    a.model = Some("m".into());
+    a.path = Some(std::env::var("PATH").unwrap_or_default());
+    a.asks = agents::Asks::Auto;
+    a.steps = Some(3);
+    a.add_repository(agents::Repository::named_from(alpha.clone()));
+    a.add_repository(agents::Repository::named_from(beta.clone()));
+    let layout = agents::save(&root, &a, Mode::New, &user).unwrap();
+    let mut child = e.command(&["__agent", "worker"]).spawn().unwrap();
+    let pid = child.id().unwrap() as i32;
+    let fg = member(&e, "ses_fg", Some(SessionKind::Interactive)).await;
+    let start = Instant::now();
+    while !fg
+        .peers()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p.name == "worker")
+    {
+        if start.elapsed() > T || child.try_wait().unwrap().is_some() {
+            unsafe { kill(pid, 15) };
+            let out = crate::harness::finish(child).await;
+            panic!("the agent never joined the bus:\n{}", out.both());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // With a task: the line names it. Step 1 is under the limit of 3, so
+    // the model calls again on step 2, which is the last.
+    let first = sent(&fg, "Make files", None, Some("fix")).await;
+    let (_, r) = notes_and_answer(&fg, &first).await;
+    assert_eq!(
+        r,
+        "Stopped at the step limit (3 steps). Send a follow-up with task fix to carry on.\n\nMade one file; one is left."
+    );
+    assert_eq!(m.by("make").len(), 2);
+    let fix = layout.worktrees().join("alpha/fix");
+    assert!(fix.join("one.txt").exists());
+
+    // The follow-up with that task: the same worktree and session, a
+    // fresh budget (two steps, neither the last).
+    let again = sent(&fg, "Make the rest", None, Some("fix")).await;
+    let (notes, r) = notes_and_answer(&fg, &again).await;
+    assert_eq!(r, "Made the rest.");
+    assert!(
+        notes[0].contains("carrying on in the worktree"),
+        "{notes:?}"
+    );
+    assert!(fix.join("two.txt").exists());
+
+    // Without a task: the one the agent made for it.
+    let id = sent(&fg, "Make files", None, None).await;
+    let (notes, r) = notes_and_answer(&fg, &id).await;
+    let made = r
+        .strip_prefix("Stopped at the step limit (3 steps). Send a follow-up with task ")
+        .and_then(|r| r.split_once(" to carry on.\n\n"))
+        .map(|(t, _)| t.to_string())
+        .unwrap_or_else(|| panic!("{r}"));
+    assert!(
+        notes[0].contains(&format!("on worker/{made}")),
+        "{made}: {notes:?}"
+    );
+
+    // Not the default repository: the follow-up names it too, or it
+    // would land in the default.
+    let other = sent(&fg, "Make files", Some("beta"), Some("side")).await;
+    let (_, r) = notes_and_answer(&fg, &other).await;
+    assert_eq!(
+        r,
+        "Stopped at the step limit (3 steps). Send a follow-up with task side and repo beta to carry on.\n\nMade one file; one is left."
+    );
+    assert!(layout.worktrees().join("beta/side/one.txt").exists());
+
+    unsafe { kill(pid, 15) };
+    let out = crate::harness::finish(child).await;
+    let sessions = sessions_of(&out.stderr);
+    assert_eq!(sessions.get(&first), sessions.get(&again), "{sessions:?}");
+    assert!(sessions.contains_key(&first), "{}", out.both());
+}

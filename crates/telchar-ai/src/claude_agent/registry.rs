@@ -219,6 +219,10 @@ pub struct Request {
     /// running one is switched to it before the turn's input; it never
     /// needs a new process. `None`: Claude Code's own settings decide.
     pub permission_mode: Option<String>,
+    /// With Claude Code's own tools: its `--max-turns`, a headless agent's
+    /// step limit (D117). `None`: no limit. It needs a new process to
+    /// change.
+    pub max_turns: Option<u32>,
     /// With Claude Code's own tools: a command of Claude Code's own
     /// (`/compact`, D119, see [`super::COMMAND_OPTION`]) sent instead of
     /// new input, its reply shown and never recorded.
@@ -243,6 +247,7 @@ impl Request {
                 .own
                 .as_ref()
                 .map(|o| (o.read_only, o.protected.clone())),
+            max_turns: self.max_turns,
         }
     }
 
@@ -255,6 +260,7 @@ impl Request {
             own: None,
             tools: self.fallback_tools.clone(),
             fallback_tools: Vec::new(),
+            max_turns: None,
             ..self.clone()
         }
     }
@@ -284,6 +290,8 @@ pub struct LaunchKey {
     directory: Option<PathBuf>,
     /// Claude Code's own tools: read-only, and the protected paths.
     own: Option<(bool, Vec<String>)>,
+    /// Its `--max-turns` (D117).
+    max_turns: Option<u32>,
 }
 
 impl LaunchKey {
@@ -317,6 +325,9 @@ impl LaunchKey {
             }
             (None, None) => {}
             _ => out.push("whose tools"),
+        }
+        if self.max_turns != other.max_turns {
+            out.push("turn limit");
         }
         out
     }
@@ -520,8 +531,9 @@ struct Inner {
     /// Per session: why Claude Code refused the session's permission mode
     /// at the last turn's start (D113), once.
     mode_notices: Mutex<HashMap<String, String>>,
-    /// Per session: why a private folder was denied whole in Claude
-    /// Code's settings as its process started (#258), once.
+    /// Per session: why a folder with a carve-out in it (a private one,
+    /// #258, or the agents', #282) was denied whole in Claude Code's
+    /// settings as its process started, once.
     settings_notices: Mutex<HashMap<String, String>>,
     /// Notices that a change waits for background agents to end (D109,
     /// Q6), taken by Telchar's session.
@@ -1398,6 +1410,7 @@ impl Registry {
         launch.resume = resume;
         launch.own = request.own.clone();
         launch.permission_mode = request.permission_mode.clone();
+        launch.max_turns = request.max_turns;
         let own = request.own.as_ref().map(|o| {
             let home = launch
                 .env
@@ -1908,8 +1921,9 @@ impl Registry {
         self.0.mode_notices.lock().unwrap().remove(session_id)
     }
 
-    /// A notice for `session_id`'s user, once: a private folder Claude
-    /// Code's settings deny whole, since Telchar couldn't list it (#258).
+    /// A notice for `session_id`'s user, once: a folder with a carve-out
+    /// in it that Claude Code's settings deny whole, since Telchar couldn't
+    /// list it (#258, #282).
     pub fn take_settings_notice(&self, session_id: &str) -> Option<String> {
         self.0.settings_notices.lock().unwrap().remove(session_id)
     }

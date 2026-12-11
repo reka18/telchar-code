@@ -132,7 +132,8 @@ agent. Esc goes back a step, and nothing is written until the last screen.
      denies" (`--auto`), with a plain warning about the second.
    - **Never:** paths or commands it must never touch, as `deny` rules
      (with a few offered, such as `git push --force` and `rm -rf`).
-   - **Step limit,** and whether a run that hits it resumes.
+   - **Step limit.** A turn that hits it stops and says so, and a
+     follow-up carries on ([D117](../decisions/d117.md)).
    - **Web search** choice, and **sandbox write folders.**
    - **MCP servers and skills** from the user's own config: pick which the
      agent gets. Their secrets are copied into `secrets` only when the

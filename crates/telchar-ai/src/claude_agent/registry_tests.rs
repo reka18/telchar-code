@@ -96,6 +96,49 @@ fn two_turns_with_the_same_settings_have_equal_launch_keys() {
     assert_eq!(b.permission_mode.as_deref(), Some("auto"));
 }
 
+// A headless agent's step limit reaches Claude Code's own tools as its
+// turn limit (D117); a zero, a negative or no limit is none, and Telchar's
+// tools (the fallback included) never take one.
+#[test]
+fn the_turn_limit_reaches_only_claude_codes_own_tools() {
+    let with = |n: Option<Value>, own: bool| -> Request {
+        let mut o = serde_json::Map::new();
+        o.insert(agent::DIRECTORY_OPTION.into(), json!("/work/project"));
+        if own {
+            o.insert(agent::TOOLS_OPTION.into(), json!(agent::OWN_TOOLS));
+        }
+        if let Some(n) = n {
+            o.insert(agent::MAX_TURNS_OPTION.into(), n);
+        }
+        let req = crate::Request {
+            model: "haiku".into(),
+            messages: vec![crate::Message::user("hello")],
+            options: Options::from_map(o),
+            headers: vec![
+                (agent::SESSION_HEADER.to_string(), "s-1".to_string()),
+                (agent::KIND_HEADER.to_string(), "primary".to_string()),
+            ],
+            ..Default::default()
+        };
+        let p = Provider {
+            protocol: Protocol::ClaudeAgent,
+            name: agent::ID.into(),
+            ..Default::default()
+        };
+        agent::agent_request(&p, &req).unwrap()
+    };
+    assert_eq!(with(Some(json!(1)), true).max_turns, Some(1));
+    assert_eq!(with(Some(json!(200)), true).max_turns, Some(200));
+    assert_eq!(with(Some(json!(0)), true).max_turns, None);
+    assert_eq!(with(Some(json!(-3)), true).max_turns, None);
+    assert_eq!(with(None, true).max_turns, None);
+    assert_eq!(with(Some(json!(5)), false).max_turns, None);
+    // Falling back to Telchar's tools drops it.
+    let r = with(Some(json!(5)), true);
+    assert_eq!(r.telchar().max_turns, None);
+    assert_ne!(r.launch(), with(None, true).launch());
+}
+
 // Each part that does need a new process is named, and only that part.
 #[test]
 fn a_changed_part_is_named_alone() {
@@ -133,6 +176,9 @@ fn a_changed_part_is_named_alone() {
     let mut r = base.clone();
     r.own.as_mut().unwrap().read_only = true;
     cases.push((r, vec!["read-only"]));
+    let mut r = base.clone();
+    r.max_turns = Some(200);
+    cases.push((r, vec!["turn limit"]));
     let r = base.telchar();
     cases.push((r, vec!["whose tools"]));
     for (r, want) in cases {

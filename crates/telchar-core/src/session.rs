@@ -582,6 +582,12 @@ pub struct Session {
     /// missing Claude Code says where to set it up, not "at its terminal"
     /// (D114).
     unattended: bool,
+    /// The worktree (`task`) a headless agent's request runs in (D110),
+    /// and its repository when it isn't the agent's default: named in the
+    /// answer of a turn stopped at the step limit, to carry on with a
+    /// follow-up there (D117).
+    bus_task: Option<String>,
+    bus_repo: Option<String>,
     /// Requests this session answered with `bus_send`.
     bus_answered: std::collections::HashSet<String>,
     /// The tailbus message the current turn answers, if one started it
@@ -801,6 +807,9 @@ struct Turn {
     /// parent's, so a fan-out can't search past the budget; a user's next
     /// message starts a fresh one.
     searches: Arc<AtomicU32>,
+    /// The step limit the latest turn stopped at, if it did (D117): its
+    /// forced last step, or Claude Code's `--max-turns`.
+    step_limit: Option<u32>,
 }
 
 /// [`tool::shell::ClaudeWatch`] for a session on Claude Code's own tools.
@@ -1312,6 +1321,7 @@ impl Session {
                 resume_due: None,
                 observed: false,
                 searches: Arc::new(AtomicU32::new(0)),
+                step_limit: None,
             },
             shared: Shared {
                 seen,
@@ -1325,6 +1335,8 @@ impl Session {
             bus_turn: None,
             bus_place: None,
             unattended: false,
+            bus_task: None,
+            bus_repo: None,
             bus_answered: Default::default(),
             tailbus_turn: None,
             tailbus_answered: Default::default(),
@@ -1387,9 +1399,32 @@ impl Session {
         format!("The session couldn't finish this request: {e}")
     }
 
-    /// Mark the session as one nobody attends (a headless agent).
+    /// Mark the session as one nobody attends (a headless agent). Its
+    /// answers to requests say when a turn stopped at the step limit, and
+    /// on Claude Code's own tools the limit is Claude Code's `--max-turns`
+    /// (D117).
     pub fn set_unattended(&mut self, unattended: bool) {
         self.unattended = unattended;
+    }
+
+    /// The worktree (`task`) the requests this session takes from the bus
+    /// run in (D110), and its repository when it isn't the agent's
+    /// default: a turn stopped at the step limit says to send a follow-up
+    /// with them (D117).
+    pub fn set_bus_follow_up(&mut self, task: Option<String>, repo: Option<String>) {
+        self.bus_task = task;
+        self.bus_repo = repo;
+    }
+
+    /// The most steps a turn takes: the agent's `steps`, or
+    /// [`DEFAULT_MAX_STEPS`]; at least 1.
+    pub fn step_limit(&self) -> u32 {
+        self.agent.steps.unwrap_or(DEFAULT_MAX_STEPS).max(1)
+    }
+
+    /// The step limit the latest turn stopped at, if it did (D117).
+    pub fn stopped_at_step_limit(&self) -> Option<u32> {
+        self.turn.step_limit
     }
 
     /// The session's permission gate (a clone sharing its approvals and
@@ -1575,10 +1610,22 @@ impl Session {
             let body = match &r {
                 Ok(()) => {
                     let a = self.last_answer();
-                    if a.trim().is_empty() {
-                        "(The session finished without an answer.)".to_string()
-                    } else {
-                        a
+                    // A headless agent's turn stopped at the step limit
+                    // says so first, in Telchar's words (D117).
+                    let stopped = self.turn.step_limit.filter(|_| self.unattended).map(|n| {
+                        crate::agent_requests::step_limit_line(
+                            n,
+                            self.bus_task.as_deref(),
+                            self.bus_repo.as_deref(),
+                        )
+                    });
+                    match stopped {
+                        Some(line) if a.trim().is_empty() => line,
+                        Some(line) => format!("{line}\n\n{a}"),
+                        None if a.trim().is_empty() => {
+                            "(The session finished without an answer.)".to_string()
+                        }
+                        None => a,
                     }
                 }
                 Err(e) => self.request_failed(e),
@@ -2524,9 +2571,11 @@ impl Session {
             let o = &mut req.options;
             o.set(ca::TOOLS_OPTION, ca::OWN_TOOLS.into());
             o.set(ca::KEEP_OPTION, keep.into());
+            // Only this agent's own workspace and worktrees are open in
+            // the agents' folder (#282), whatever agents there are.
             // And the sessions' buckets (D105): every other session's
             // can't even be read; this one's shared folder can.
-            let mut protected = crate::host::protected_paths();
+            let mut protected = crate::agents::claude_protected(crate::host::protected_paths());
             protected.extend(crate::session_bucket::private_entries(
                 &crate::session_bucket::root(),
                 self.gate.bucket_owner(),
@@ -2543,6 +2592,12 @@ impl Session {
             // Claude Code's own settings decide.
             if let Some(m) = self.permission_mode.filter(|m| m.settable()) {
                 o.set(ca::PERMISSION_MODE_OPTION, m.claude().into());
+            }
+            // Claude Code runs its own loop, which Telchar's steps don't
+            // count: a headless agent's step limit is its `--max-turns`
+            // (D117). Elsewhere it has none, as in its own terminal.
+            if self.unattended {
+                o.set(ca::MAX_TURNS_OPTION, self.step_limit().into());
             }
         }
     }
@@ -3778,6 +3833,8 @@ impl Session {
         // alike, and between turns for its background agents (D109).
         self.hold_claude_relay();
         let _turn = TurnFlag::on(&self.claude_turn);
+        let max_steps = self.step_limit();
+        self.turn.step_limit = None;
         let mut overflow_compacted = false;
         let mut steps = 0;
         // A step limit is opt-in, as in Claude Code (D120): without one the
@@ -4014,7 +4071,19 @@ impl Session {
             }
             tool_round = !calls.is_empty();
             if calls.is_empty() {
+                // Claude Code stopped at its `--max-turns` (D117): the turn
+                // ends here, with what it said, and is never nudged on.
+                if reason.raw.as_deref() == Some(telchar_ai::claude_agent::MAX_TURNS) {
+                    self.turn.step_limit = Some(max_steps);
+                    return Ok(());
+                }
                 if final_step {
+                    // On Claude Code's own tools a step is a whole Claude
+                    // Code run, so only its `--max-turns` is a stop at
+                    // the limit (above).
+                    if !adopted && !self.claude_own_tools() {
+                        self.turn.step_limit = Some(max_steps);
+                    }
                     return Ok(());
                 }
                 if length {
@@ -4413,6 +4482,9 @@ impl Session {
                 return Ok(());
             }
             if final_step {
+                if !adopted && !self.claude_own_tools() {
+                    self.turn.step_limit = Some(max_steps);
+                }
                 return Ok(());
             }
         }

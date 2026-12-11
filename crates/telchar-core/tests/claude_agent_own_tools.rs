@@ -422,6 +422,131 @@ async fn the_buckets_reach_claude_code_as_rules_it_reads() {
     }
 }
 
+/// Two turns of a session on Claude Code's own tools in an agents' folder
+/// with agents `me` and `other`, run as agent `agent` (`None`: not a
+/// headless agent's session), with agent `later` made between the turns.
+/// The agents' folder, how many processes ran, and the deny rules the
+/// first was given.
+async fn agents_folder_run(agent: Option<&str>) -> (std::path::PathBuf, usize, Vec<String>) {
+    use telchar_core::agents;
+    let e = start(vec![
+        guarded_startup(),
+        turn_with(vec![init(), text("HI"), result("HI")]),
+        turn_with(vec![init(), text("AGAIN"), result("AGAIN")]),
+        expect_interrupt(),
+    ]);
+    // The agents are in the test's data folder, never a real one.
+    let _data = Restore(
+        agents::USER_DATA_VAR,
+        std::env::var_os(agents::USER_DATA_VAR),
+    );
+    std::env::remove_var(agents::USER_DATA_VAR);
+    let _name = Restore(agents::NAME_VAR, std::env::var_os(agents::NAME_VAR));
+    match agent {
+        Some(n) => std::env::set_var(agents::NAME_VAR, n),
+        None => std::env::remove_var(agents::NAME_VAR),
+    }
+    let root = agents::root();
+    assert!(root.starts_with(data()), "{}", root.display());
+    for d in [
+        "me/workspace",
+        "me/worktrees/repo/t1",
+        "me/home/.local/share/telchar",
+        "other/workspace",
+    ] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    for f in ["me/agent.json", "me/home/.local/share/telchar/auth.json"] {
+        std::fs::write(root.join(f), "{}").unwrap();
+    }
+    let l = loaded(e.dir.path());
+    let mut s = Session::new(
+        &l,
+        e.dir.path().to_path_buf(),
+        options(),
+        Arc::new(Fixed(Reply::Once(None))),
+        None,
+    )
+    .unwrap();
+    prompt(&mut s, "Say hi.").await;
+    // An agent made between turns.
+    std::fs::create_dir_all(root.join("later/workspace")).unwrap();
+    prompt(&mut s, "Again.").await;
+    let chats = e.fake.runs().into_iter().filter(|r| !r.is_probe()).count();
+    let deny: Vec<String> = e.fake.run(0).settings()["permissions"]["deny"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap().to_string())
+        .collect();
+    close().await;
+    check(&e.fake);
+    let _ = std::fs::remove_dir_all(&root);
+    (root, chats, deny)
+}
+
+/// Whether Claude Code's settings deny every change tool `path`.
+fn unchangeable(deny: &[String], path: &std::path::Path) -> bool {
+    ["Edit", "Write", "NotebookEdit"]
+        .iter()
+        .all(|t| deny.iter().any(|r| covers(r, t, path)))
+}
+
+/// #282: a headless agent on Claude Code's own tools may change its own
+/// `workspace` and `worktrees` as far as Claude Code's rules go; its
+/// config, its saved logins, its log and keys (there yet or not) and the
+/// other agents' folders it may not. An
+/// agent made between turns starts no new process (#257), and Telchar's
+/// hook, not a rule, covers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_headless_agents_own_work_is_open_in_claude_codes_rules() {
+    let _serial = serial();
+    let (root, chats, deny) = agents_folder_run(Some("me")).await;
+    assert_eq!(chats, 1, "a new process for the second turn");
+    for open in ["me/workspace/notes.md", "me/worktrees/repo/t1/src/x.rs"] {
+        let p = root.join(open);
+        assert!(
+            !["Edit", "Write", "NotebookEdit"]
+                .iter()
+                .any(|t| deny.iter().any(|r| covers(r, t, &p))),
+            "{open}: {deny:?}"
+        );
+    }
+    for shut in [
+        "me/agent.json",
+        "me/home/.local/share/telchar/auth.json",
+        "other/workspace/notes.md",
+        // Its own files that aren't there yet are named all the same.
+        "me/agent.log",
+        "me/secrets/key",
+    ] {
+        assert!(unchangeable(&deny, &root.join(shut)), "{shut}: {deny:?}");
+    }
+    assert!(!deny.iter().any(|r| r.contains("/later")), "{deny:?}");
+    for rule in &deny {
+        let path = rule.split_once('(').map(|(_, p)| p).unwrap_or_default();
+        assert!(!path.starts_with('?') && !path.starts_with('!'), "{rule}");
+    }
+}
+
+/// #282: a session that isn't a headless agent's keeps the agents'
+/// folder denied whole in Claude Code's rules, and an agent made between
+/// turns starts no new process (#257).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreground_session_denies_the_whole_agents_folder() {
+    let _serial = serial();
+    let (root, chats, deny) = agents_folder_run(None).await;
+    assert_eq!(chats, 1, "a new process for the second turn");
+    let r = root.display().to_string();
+    for rule in [format!("/{r}"), format!("/{r}/**")] {
+        for tool in ["Edit", "Write", "NotebookEdit"] {
+            let want = format!("{tool}({rule})");
+            assert!(deny.contains(&want), "{want} not in {deny:?}");
+        }
+    }
+    assert!(unchangeable(&deny, &root.join("me/workspace/notes.md")));
+}
+
 async fn relay_with(reply: Reply) -> (Value, Vec<Request>, Session) {
     let e = start(permission_script());
     let l = loaded(e.dir.path());
