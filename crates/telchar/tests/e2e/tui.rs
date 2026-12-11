@@ -370,16 +370,30 @@ impl Ui {
 
     /// Where `text` is on the screen as drawn (its column and row, 0-based,
     /// on one row), once it has stayed there for [`SETTLE`]: a test that
-    /// clicks or drags there acts where the text is. A row read while the screen still changes (the turn's end puts
-    /// the title in the header and a footer under the reply) can hold other
-    /// text by the time the mouse events arrive (#178).
+    /// clicks or drags there acts where the text is. A row read while the
+    /// screen still changes (the turn's end puts the title in the header
+    /// and a footer under the reply) can hold other text by the time the
+    /// mouse events arrive (#178). The column counts cells, so a wide
+    /// character before the text counts as two.
     pub(crate) async fn locate(&mut self, text: &str) -> (u16, u16) {
         let at = |screen: &vt100::Screen| {
             let (rows, cols) = screen.size();
             (0..rows).find_map(|r| {
-                let line = screen.contents_between(r, 0, r, cols);
-                line.find(text)
-                    .map(|i| (line[..i].chars().count() as u16, r))
+                // The row's text, and the cell each byte of it came from.
+                let (mut line, mut from) = (String::new(), Vec::new());
+                for c in 0..cols {
+                    let Some(cell) = screen.cell(r, c) else { break };
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    let mut shown = cell.contents().to_string();
+                    if shown.is_empty() {
+                        shown.push(' ');
+                    }
+                    line.push_str(&shown);
+                    from.extend(std::iter::repeat_n(c, shown.len()));
+                }
+                line.find(text).map(|i| (from[i], r))
             })
         };
         self.settled(&format!("{text:?} on one row"), at).await

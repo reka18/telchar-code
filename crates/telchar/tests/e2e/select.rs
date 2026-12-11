@@ -9,10 +9,8 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 
 /// Where `text` is on the screen: its column and row (0-based), once the
-/// whole screen has settled (no turn runs here, so it does) and the text
-/// stayed put (#178).
+/// text has stayed put (#178).
 async fn find(ui: &mut Ui, text: &str) -> (u16, u16) {
-    ui.wait_still(crate::tui::SETTLE).await;
     ui.locate(text).await
 }
 
