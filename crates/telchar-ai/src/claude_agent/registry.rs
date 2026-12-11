@@ -118,6 +118,10 @@ pub struct Request {
     /// running one is switched to it before the turn's input; it never
     /// needs a new process. `None`: Claude Code's own settings decide.
     pub permission_mode: Option<String>,
+    /// With Claude Code's own tools: a command of Claude Code's own
+    /// (`/compact`, D119, see [`super::COMMAND_OPTION`]) sent instead of
+    /// new input, its reply shown and never recorded.
+    pub command: Option<String>,
 }
 
 impl Request {
@@ -2522,6 +2526,11 @@ impl Registry {
         emit: &mut (dyn FnMut(&Value) + Send),
         cancel: &mut Cancel,
     ) -> Result<(), String> {
+        if let Some(command) = &request.command {
+            return self
+                .command(st, request, start, continuation, command, emit, cancel)
+                .await;
+        }
         // Check before opening a process: a rejected rebuild must not pair
         // an empty process with the old record.
         let content = if request.session_id.is_some() || st.record.is_some() {
@@ -2647,6 +2656,73 @@ impl Registry {
         step
     }
 }
+
+impl Registry {
+    /// Send Claude Code one of its own commands (`/compact`, D119) in the
+    /// Claude session that already saw the whole history: alone, as Claude
+    /// Code's own input (not composed by Telchar, so Claude Code runs it),
+    /// its reply read to its result. Nothing is recorded: Telchar's history
+    /// stays as it was, and the next request continues the session.
+    #[allow(clippy::too_many_arguments)]
+    async fn command(
+        &self,
+        st: &mut EntryState,
+        request: &Request,
+        start: usize,
+        continuation: Option<Continuation>,
+        command: &str,
+        emit: &mut (dyn FnMut(&Value) + Send),
+        cancel: &mut Cancel,
+    ) -> Result<(), String> {
+        if continuation.is_some() {
+            return Err(COMMAND_MID_TURN.into());
+        }
+        if st.record.is_none() {
+            return Err(COMMAND_NO_SESSION.into());
+        }
+        if !history::catch_up(&request.prompt, start)?.is_empty() {
+            return Err(COMMAND_BEHIND.into());
+        }
+        let (session, pending) = self.open(st, request, cancel).await?;
+        let mut reply = Reply::default();
+        let mut completed = false;
+        let step: Result<(), String> = async {
+            let sent = session.begin_command(command, cancel.wait()).await?;
+            if !sent {
+                return Err(CANCELLED.to_string());
+            }
+            let tools = &request.tools;
+            let mut handle = |m: &Value| -> Result<(), String> {
+                observe(m, tools, &pending, &mut reply)?;
+                emit(m);
+                Ok(())
+            };
+            tokio::select! {
+                r = session.read_step(&mut handle, &[]) => r?,
+                _ = cancel.wait() => return Err(CANCELLED.to_string()),
+            };
+            completed = true;
+            Ok(())
+        }
+        .await;
+        if !completed {
+            let _ = interrupt(st).await;
+        }
+        step
+    }
+}
+
+/// Why `/compact` can't go to Claude Code (D119): a turn of Telchar's
+/// waits there for its tools' results.
+pub const COMMAND_MID_TURN: &str =
+    "Claude Code is still in the middle of a turn: /compact can run once it ends";
+/// Why `/compact` can't go to Claude Code: it has no session for this one.
+pub const COMMAND_NO_SESSION: &str = "Claude Code has no conversation to compact yet";
+/// Why `/compact` can't go to Claude Code: the history has messages it
+/// hasn't seen (another model's turns, an undo), which only a prompt
+/// gives it.
+pub const COMMAND_BEHIND: &str =
+    "Claude Code hasn't seen the latest history yet: send a prompt first, then /compact";
 
 /// The checkpoint of the message Telchar records for `reports` (see
 /// [`report::message`]) right after the reply of the turn that took them,

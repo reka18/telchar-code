@@ -198,6 +198,54 @@ session's prompts are answered from the phone.
   then come to Telchar (and the phone) more often. Telchar doesn't mark
   folders trusted for the user.
 
+## Compaction on Claude Code's own tools (D119)
+
+The maintainer decided on 2026-12-11, in #177 ([D119](../decisions/d119.md)):
+"Let Claude Code compact" and "Show a notice".
+
+- **Telchar's compaction is off on this route:** `due_for_compaction`,
+  `compacts_before`, background summaries and the compaction after an
+  overflow all check `Session::claude_compacts` (Claude Code's own tools,
+  not fallen back). Claude Code's auto-compact is the user's setting here
+  (`DISABLE_AUTO_COMPACT` is one of the features left to them), so it
+  compacts in place, in the same process, keeping its transcript and tool
+  context. Telchar's stored history is never summarized.
+- **An overflow** fails the turn with Claude Code's error: Claude Code
+  already compacts reactively when a prompt is too long, so when the
+  error reaches Telchar there's nothing Telchar's summary could add but a
+  new process.
+- **`/compact`** (`Session::compact`, so the terminal, a phone, `serve`,
+  ACP and plugins alike) sets the request option `claudeCodeCommand` to
+  `/compact`. The registry prepares the request as usual (the same
+  process, the same Claude session) and, when the history adds nothing
+  Claude hasn't seen, sends `{"type": "user", "message": {"role": "user",
+  "content": "/compact"}}` without `client_composed`, so Claude Code runs
+  the command (Claude Code's SDK docs: a prompt starting with `/<name>`
+  runs the command; `/compact` reports a `compact_boundary`, or, with
+  nothing to compact, a success result saying why). The turn reads every
+  message to its result whatever their stamps, and nothing is recorded:
+  the record of Claude's session still maps Telchar's whole history, and
+  the next request continues with only the new prompt. With no Claude
+  session yet, a turn parked on Telchar's tools, or messages Claude
+  hasn't seen, it fails with a reason and sends nothing.
+- **What Claude Code says when it compacts** (2.1.345): `system` `status`
+  with `status: "compacting"`; then `status: null` with
+  `compact_result` (`success`, or a failure with `compact_error`); then
+  `system` `compact_boundary` with `compact_metadata` (`trigger`,
+  `pre_tokens`, `post_tokens`, `duration_ms`, the preserved segment);
+  then a synthetic user message holding the summary; then the reply. The
+  converter turns these into `Event::ContextCompaction` (`Started`,
+  `Done`, `Failed`); the session shows `Started` as `Sink::status
+  (Some("compacting"))` and the end as `Sink::status(None)` and one
+  notice. The synthetic message is a user message without tool results,
+  so it's never shown.
+- **Views:** the terminal's busy title takes the status as its verb
+  (`Compacting…`); `telchar run` prints a line on stderr; JSON views
+  (phones, `serve`, `telchar run --format json`) get only the notice, as
+  a `notice` event.
+- **D109's restart rules** no longer apply to `/compact` or a prompt past
+  the ceiling here: neither needs a new process. Undo and redo still do.
+
 ## Tests
 
 - The arguments each mode passes, and that this mode never passes the

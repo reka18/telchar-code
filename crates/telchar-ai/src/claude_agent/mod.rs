@@ -229,6 +229,13 @@ pub const KEEP_OPTION: &str = "claudeCodeKeep";
 /// records it as the reply to the history it carries (which ends with the
 /// reports the turn took, [`report::message`]).
 pub const ADOPT_OPTION: &str = "claudeCodeAdopt";
+/// With Claude Code's own tools: send this command of Claude Code's own
+/// (`/compact`, D119) as the user message, after the history Claude's
+/// session already saw, instead of new input. Its reply is shown, never
+/// recorded: Telchar's history doesn't change.
+pub const COMMAND_OPTION: &str = "claudeCodeCommand";
+/// The one command [`COMMAND_OPTION`] takes.
+pub const COMPACT_COMMAND: &str = "/compact";
 
 /// With Claude Code's own tools: the permission mode Telchar's session is
 /// in (D113), as Claude Code names it (`default`, `plan`, `auto` or
@@ -562,6 +569,11 @@ pub fn agent_request(p: &Provider, req: &Request) -> Result<registry::Request, E
         }
         None => (tools, Vec::new()),
     };
+    // Only Claude Code's own `/compact`, on its own tools (D119).
+    let command = o
+        .str(COMMAND_OPTION)
+        .filter(|c| *c == COMPACT_COMMAND && own.is_some() && !adopt)
+        .map(str::to_string);
     let effort = match o.get("effort") {
         None | Some(Value::Null) => None,
         Some(Value::String(e)) if EFFORTS.contains(&e.as_str()) => Some(e.clone()),
@@ -611,6 +623,7 @@ pub fn agent_request(p: &Provider, req: &Request) -> Result<registry::Request, E
         fallback_tools,
         adopt,
         permission_mode,
+        command,
     })
 }
 
@@ -622,8 +635,11 @@ pub fn stream_with(registry: &Registry, request: registry::Request) -> EventStre
     let registry = registry.clone();
     let tools = request.known_tools().to_vec();
     let own = request.own.is_some();
+    let command = request.command.is_some();
     tokio::spawn(async move {
-        let mut converter = convert::Converter::new(&tools).with_hosted(own);
+        let mut converter = convert::Converter::new(&tools)
+            .with_hosted(own)
+            .with_command(command);
         let events = tx.clone();
         let mut emit = move |m: &Value| {
             for e in converter.push(m) {

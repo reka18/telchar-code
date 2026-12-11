@@ -1659,13 +1659,23 @@ With Claude Code's own tools (`"tools": "claude"`, the default):
   runs asks nothing. Anywhere else (a phone, `serve`, a headless
   agent) Claude Code goes on as it was, with a notice saying the change
   applies once the agents end, and the change applies at the first
-  request after that. An undo, a redo or a compaction changes the history
-  Claude Code saw, which needs a new process too: the terminal UI asks
-  the same way ("… Undo anyway?"), as it does for a prompt that compacts
-  at the turn's start, Stay cancelling the change; anywhere else the next
-  request waits until the agents end, with a notice. Only the compaction
-  after Claude Code rejected a prompt as too long, mid-turn, stops them
-  instead, noted the same way ([D109](decisions/d109.md)).
+  request after that. An undo or a redo changes the history Claude Code
+  saw, which needs a new process too: the terminal UI asks the same way
+  ("… Undo anyway?"), Stay cancelling the change; anywhere else the next
+  request waits until the agents end, with a notice
+  ([D109](decisions/d109.md)). Compaction doesn't: see below.
+- **Claude Code compacts its own context** ([D119](decisions/d119.md)).
+  Telchar's [compaction](#compaction) is off here: none at the ceiling,
+  no background summaries, none when a prompt is too long (Claude Code
+  compacts by itself then, and if it still fails the turn fails with its
+  error). `/compact` sends Claude Code's own `/compact` in the same
+  process, so it stops no background agents and asks nothing. Telchar's
+  stored history stays whole. While Claude Code compacts the terminal's
+  busy title says `Compacting…` (`telchar run` prints a line), and then a
+  notice says `Claude Code compacted its context (46.7k → 9.6k tokens)`;
+  phones, `serve` and `telchar run --format json` get that as a plain
+  `notice`. If your Claude settings turn its auto-compact off, use
+  `/compact`.
 - **Undo** hides the turn but restores no files: Telchar tracks only
   the files its own tools change ([D111](decisions/d111.md)), and Claude
   Code keeps its own checkpoints of its edits. Claude
@@ -2295,6 +2305,10 @@ tokens of the newest turns are kept beside the summary.
 | `buffer` | 15% (min 16,000) | Room kept free below the window: a number of tokens, or a share such as `"20%"`. |
 | `keep.tokens` | `15000` | Tokens of recent history kept verbatim. |
 | `background` | `true` | Write the summary in the background as the session nears automatic compaction, so compaction swaps it in instead of waiting for one. A summary that is never used still costs tokens. Needs `auto`. On a [local server](#using-a-local-server-omlx-lm-studio-llamacpp-ollama) it is written only while the session is idle. |
+
+On Claude Code's own tools these settings don't apply: Claude Code
+compacts its own context, and `/compact` is its own
+([D119](decisions/d119.md), see [Claude Agent](#claude-agent-your-claude-code-login)).
 
 The prompt size is the provider's token count for the latest response, plus
 an estimate (four characters per token) of what came after it; before the

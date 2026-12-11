@@ -292,7 +292,7 @@ impl Session {
     /// #212). An estimate: the turn decides.
     pub fn compacts_before(&self, text: &str) -> bool {
         let settings = &self.loaded.config.compaction;
-        if self.messages.is_empty() || !settings.auto() {
+        if self.messages.is_empty() || !settings.auto() || self.claude_compacts() {
             return false;
         }
         let Some(window) = self.model.context.filter(|w| *w > 0) else {
@@ -305,7 +305,7 @@ impl Session {
     pub(super) fn due_for_compaction(&self) -> bool {
         // Only a checkpoint (or nothing) left: compacting again cannot help.
         let settings = &self.loaded.config.compaction;
-        if self.messages.len() < 2 || !settings.auto() {
+        if self.messages.len() < 2 || !settings.auto() || self.claude_compacts() {
             return false;
         }
         match self.model.context {
@@ -362,7 +362,11 @@ impl Session {
     /// replaced from a newer response when it failed or fell too far behind.
     pub(super) fn precompute(&mut self) {
         let settings = self.loaded.config.compaction.clone();
-        if !settings.background() || !settings.auto() || self.model.native_compaction.is_some() {
+        if !settings.background()
+            || !settings.auto()
+            || self.model.native_compaction.is_some()
+            || self.claude_compacts()
+        {
             return;
         }
         let Some(window) = self.model.context.filter(|w| *w > 0) else {
@@ -512,6 +516,9 @@ impl Session {
     }
 
     pub(super) async fn compact_for(&mut self, sink: &mut dyn Sink, reason: Reason) -> Result<()> {
+        if self.claude_compacts() {
+            return self.compact_in_claude(sink).await;
+        }
         if self.model.native_compaction.is_some() {
             return self.compact_natively(sink, reason).await;
         }
@@ -546,6 +553,42 @@ impl Session {
                 sink.compaction_end(Err(&format!("{e:#}")));
                 Err(e)
             }
+        }
+    }
+
+    /// Whether Claude Code compacts this session's context itself (D119):
+    /// on its own tools, Telchar never compacts (no ceiling, no compaction
+    /// after an overflow, no background summaries), and `/compact` is
+    /// Claude Code's own.
+    pub fn claude_compacts(&self) -> bool {
+        self.claude_own_tools()
+    }
+
+    /// `/compact` on Claude Code's own tools (D119): Claude Code's own
+    /// `/compact`, sent in the Claude session that saw the history, which
+    /// compacts in place (the same process, so its background agents go
+    /// on). Its status and what it came to reach the sink as a status and
+    /// a notice; Telchar's stored history stays whole, and no summary of
+    /// Telchar's is written.
+    async fn compact_in_claude(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        if self.messages.is_empty() {
+            sink.compaction_end(Err(NOTHING_TO_COMPACT));
+            return Err(anyhow!(NOTHING_TO_COMPACT));
+        }
+        let (mut req, _) = self.request_for(crate::plugin::RequestKind::Primary);
+        use telchar_ai::claude_agent as ca;
+        req.options
+            .set(ca::COMMAND_OPTION, ca::COMPACT_COMMAND.into());
+        let result = self.attempt(&req, sink).await;
+        match result {
+            Ok((_, _, usage)) => {
+                self.count_side_call(usage)?;
+                if let (Some(s), true) = (&self.store, self.stored) {
+                    self.save_usage(s);
+                }
+                Ok(())
+            }
+            Err(f) => Err(anyhow!("{}", f.error)),
         }
     }
 

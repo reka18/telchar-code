@@ -13,8 +13,9 @@
 //!   stops each with the reason recorded.
 //! - **Asked about before a restart (Q6):** a change that needs a new
 //!   Claude Code process (switching agent, opening the session in another
-//!   folder, and an undo, redo or `/compact`, which change the history
-//!   Claude saw, #212) asks while agents run; going ahead stops them
+//!   folder, and an undo or redo, which change the history Claude saw,
+//!   #212; `/compact` no longer, as Claude Code compacts in place, D119)
+//!   asks while agents run; going ahead stops them
 //!   first, and saying no cancels the change. Telchar restarting in
 //!   another folder asks about every tab's background commands too, and
 //!   stops them with it (#219). Other front ends (and
@@ -74,6 +75,13 @@ pub(crate) struct HeldPrompt {
 /// cut short; never when the change would do nothing (`possible`).
 pub(crate) fn history_asks(agents: usize, reporting: bool, possible: bool) -> bool {
     possible && (agents > 0 || reporting)
+}
+
+/// Whether `/compact` needs a new Claude Code process (#212): Telchar's
+/// compaction does, Claude Code's own (on its own tools, `claude`) compacts
+/// in place (D119).
+pub(crate) fn compact_restarts(claude: bool) -> bool {
+    !claude
 }
 
 /// Whether an agreed change still goes ahead when the answer comes: the
@@ -505,12 +513,15 @@ impl Runner {
     /// `/undo`, `/redo` or `/compact` in the terminal: asked about first
     /// while background agents run or a report's turn is still to come
     /// (#212), never when an undo or redo would do nothing; otherwise made
-    /// at once.
+    /// at once. `/compact` on Claude Code's own tools is Claude Code's own,
+    /// which compacts in place without a restart (D119): it never asks.
     pub(super) fn history_command(&mut self, change: History) -> anyhow::Result<()> {
         let possible = match change {
             History::Undo => self.history_possible(true),
             History::Redo => self.history_possible(false),
-            History::Compact => true,
+            History::Compact => {
+                compact_restarts(self.session.as_ref().is_some_and(|s| s.claude_compacts()))
+            }
         };
         if possible && self.ask_history(change) {
             return Ok(());
@@ -700,6 +711,17 @@ mod tests {
     /// they ask with agents running or a report's turn to come, never for
     /// nothing; an answer applies only to the session still shown, with
     /// no turn begun meanwhile (else nothing stops and nothing changes).
+    /// D119: `/compact` on Claude Code's own tools is Claude Code's own,
+    /// which compacts in place: it needs no new process, so it never asks
+    /// about background agents; Telchar's compaction still does.
+    #[test]
+    fn compact_on_claude_codes_own_tools_never_asks() {
+        assert!(!compact_restarts(true));
+        assert!(compact_restarts(false));
+        assert!(!history_asks(2, true, compact_restarts(true)));
+        assert!(history_asks(2, false, compact_restarts(false)));
+    }
+
     #[test]
     fn a_history_change_asks_only_when_it_would_stop_something() {
         assert_eq!(history_slash("undo"), Some(History::Undo));

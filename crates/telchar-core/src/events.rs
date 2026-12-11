@@ -276,6 +276,10 @@ impl<A: Sink, B: Sink> Sink for Tee<A, B> {
         self.first.notice(m);
         self.second.notice(m);
     }
+    fn status(&mut self, s: Option<&str>) {
+        self.first.status(s);
+        self.second.status(s);
+    }
     fn auto_notice(&mut self, n: &crate::auto_mode::Notice) {
         self.first.auto_notice(n);
         self.second.auto_notice(n);
@@ -372,6 +376,9 @@ impl Sink for Borrowed<'_> {
     }
     fn notice(&mut self, m: &str) {
         self.0.notice(m);
+    }
+    fn status(&mut self, s: Option<&str>) {
+        self.0.status(s);
     }
     fn auto_notice(&mut self, n: &crate::auto_mode::Notice) {
         self.0.auto_notice(n);

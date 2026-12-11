@@ -103,6 +103,11 @@ pub trait Sink: Send {
     fn artifact(&mut self, _change: &crate::artifact::Change) {}
     /// Something worth telling the user that is not part of the answer.
     fn notice(&mut self, _message: &str) {}
+    /// What the provider is busy with apart from the answer, while it
+    /// lasts (`Some("compacting")`: Claude Code compacting its context,
+    /// D119), and `None` once it's over. A status line shows it; views
+    /// without one ignore it (the notice that follows is what stays).
+    fn status(&mut self, _status: Option<&str>) {}
     /// A notice of auto mode's (D113): a block says what was blocked, for
     /// views that show blocks apart (a phone's `auto_blocked` notice).
     /// Views without that show its text as a notice. A subagent's reach
@@ -140,6 +145,71 @@ pub struct ChildSession {
     /// 1 for a subagent of the top session.
     pub depth: u32,
     pub title: String,
+}
+
+/// Claude Code compacting its own context (D119): a status while it runs,
+/// then a notice saying what it came to.
+fn show_context_compaction(sink: &mut dyn Sink, c: &telchar_ai::ContextCompaction) {
+    use telchar_ai::ContextCompaction as C;
+    match c {
+        C::Started => sink.status(Some(COMPACTING_STATUS)),
+        C::Done { before, after, .. } => {
+            sink.status(None);
+            sink.notice(&compacted_notice(*before, *after));
+        }
+        C::Failed(why) => {
+            sink.status(None);
+            sink.notice(&format!(
+                "Claude Code didn't compact its context: {}",
+                one_line(why)
+            ));
+        }
+    }
+}
+
+/// The status while Claude Code compacts its context (D119).
+pub const COMPACTING_STATUS: &str = "compacting";
+
+/// What Claude Code's compaction came to (D119):
+/// `Claude Code compacted its context (46.7k → 9.6k tokens)`.
+pub fn compacted_notice(before: Option<u64>, after: Option<u64>) -> String {
+    match (before, after) {
+        (Some(b), Some(a)) => format!(
+            "Claude Code compacted its context ({} → {} tokens)",
+            short_tokens(b),
+            short_tokens(a)
+        ),
+        (Some(b), None) => format!(
+            "Claude Code compacted its context (from {} tokens)",
+            short_tokens(b)
+        ),
+        _ => "Claude Code compacted its context".to_string(),
+    }
+}
+
+/// Token counts as the notices give them: 950, 9.6k, 46.7k, 1.2M.
+fn short_tokens(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_949 => format!("{:.1}k", n as f64 / 1e3).replace(".0k", "k"),
+        _ => format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M"),
+    }
+}
+
+/// Text from Claude Code on one line, cut to 300 characters, without
+/// control characters.
+fn one_line(s: &str) -> String {
+    let flat: String = s
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    match flat.char_indices().nth(300) {
+        Some((at, _)) => format!("{}…", &flat[..at]),
+        None => flat,
+    }
 }
 
 fn forward_progress(sink: &mut dyn Sink, id: &str, p: tool::Progress) {
@@ -3610,8 +3680,11 @@ impl Session {
                 // OpenCode. When the summary fails, the overflow is what
                 // the turn reports; the compaction's own error went to the
                 // sink.
+                // Not on Claude Code's own tools (D119): Claude Code compacts
+                // on its own, and its error is what's left when it couldn't.
                 Err(e)
                     if !overflow_compacted
+                        && !self.claude_own_tools()
                         && self.loaded.config.compaction.auto()
                         && self.messages.len() == before
                         && compaction::is_overflow(&e.to_string()) =>
@@ -6687,6 +6760,8 @@ impl Session {
                 slot: self.interrupted.clone(),
             }),
         };
+        // Claude Code is compacting its context (D119).
+        let mut compacting = false;
         let r = telchar_ai::assemble(stream, |ev| {
             streamed.parts.push(ev);
             inputs.push(ev, &mut *sink);
@@ -6696,10 +6771,18 @@ impl Session {
                 Event::ReasoningDelta(d) => sink.reasoning(d),
                 Event::Media(m) => sink.media(m),
                 Event::Served(s) => sink.served(s),
+                Event::ContextCompaction(c) => {
+                    compacting = *c == telchar_ai::ContextCompaction::Started;
+                    show_context_compaction(&mut *sink, c);
+                }
                 _ => {}
             }
         })
         .await;
+        // A compaction cut short never leaves its status up.
+        if compacting {
+            sink.status(None);
+        }
         streamed.keep = None;
         inputs.settle(sink);
         hosted.settle(sink);

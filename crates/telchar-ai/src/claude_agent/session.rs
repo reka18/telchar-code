@@ -1052,6 +1052,35 @@ impl Session {
         uuid: &str,
         cancel: impl std::future::Future<Output = ()>,
     ) -> Result<bool, String> {
+        let message = Self::user(content, uuid, false);
+        self.begin_with(message, uuid, cancel).await
+    }
+
+    /// Start a turn that runs one of Claude Code's own commands
+    /// (`/compact`, D119): the text alone, as Claude Code's own SDK sends a
+    /// prompt, so Claude Code runs it rather than taking it as a message
+    /// for the model. The turn takes every message until its result, as
+    /// Claude Code may not stamp a command's replies.
+    pub async fn begin_command(
+        &self,
+        command: &str,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> Result<bool, String> {
+        let message = json!({
+            "type": "user",
+            "uuid": super::uuid(),
+            "message": {"role": "user", "content": command},
+            "parent_tool_use_id": null,
+        });
+        self.begin_with(message, "", cancel).await
+    }
+
+    async fn begin_with(
+        &self,
+        message: Value,
+        uuid: &str,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> Result<bool, String> {
         let mut cancel = std::pin::pin!(cancel);
         loop {
             tokio::select! {
@@ -1080,10 +1109,7 @@ impl Session {
             break;
         }
         self.board.bump();
-        self.process
-            .send(&Self::user(content, uuid, false))
-            .await
-            .map(|_| true)
+        self.process.send(&message).await.map(|_| true)
     }
 
     /// Steer the running turn with more input, ahead of anything queued.
