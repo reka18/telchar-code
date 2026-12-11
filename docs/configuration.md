@@ -1732,10 +1732,13 @@ A provider's config reaches Claude Code as its environment:
 `settings.apiKey` and `settings.authToken` are not passed:
 put a key where Claude Code reads it. Changing any of these, the system
 prompt or the tools starts a new process; the model, effort and
-permission mode change on the running one. The output limit is the one
-you set, as is: unlike other providers' requests, it isn't lowered to the
-room left in the context window, which would need a new process every
-turn of a long conversation. Temperature and other sampling options do not apply, and
+permission mode change on the running one. Claude Code picks its own
+output limit unless you set the model's `limit.output`; then it gets
+that, capped once at the room compaction leaves in the context window
+(`compaction.buffer`, 15% by default), so the prompt and the reply
+always fit. Unlike other providers' requests, it isn't lowered each turn
+to the room left, which would need a new process every turn of a long
+conversation. Temperature and other sampling options do not apply, and
 the HTTP hooks of plugins never run, since Claude Code makes the API calls.
 `claude` must run on the same machine.
 
@@ -1767,12 +1770,16 @@ is open, however long it sits between turns. It stops only when
 - it exits by itself;
 - another process needs its slot (below);
 - its session closes: the tab is closed, `telchar run` ends, an editor or
-  `serve` lets the session go, or Telchar quits.
+  `serve` lets the session go, or Telchar quits (a session closed while
+  its turn runs keeps the process until the turn ends);
+- the session moves to another provider.
 
 Each start and stop is written to `claude-agent/processes.log` in the data
 folder, with the reason: which part of the launch changed (never its
-value), the exit code, `evicted to make room`, `session closed`. A
-session that resumes after a stop resumes its Claude session.
+value), the exit code, `evicted to make room`, `session closed`, `the
+session moved to another provider`, or `Telchar closed its Claude Code
+processes` for each one still running when Telchar quits. A session that
+resumes after a stop resumes its Claude session.
 
 - **`max_processes`** (default 4) counts every `claude` Telchar runs:
   sessions' (subagents' included), spares, titles, summaries, compactions
@@ -1810,7 +1817,8 @@ session that resumes after a stop resumes its Claude session.
 
 A turn left waiting for tool results after Telchar stopped running the
 session (it was cancelled while a tool ran, say) is interrupted after five
-minutes, so it no longer holds its slot; the process stays.
+minutes, so it no longer holds its slot; the process stays. One that
+doesn't take the interrupt within another five minutes is stopped.
 
 What does not change: a process belongs to one session (a subagent's
 child session has its own) and is never handed to another once it carried

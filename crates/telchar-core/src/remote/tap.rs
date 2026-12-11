@@ -444,8 +444,10 @@ struct HubInner {
     grants: Mutex<ControlGrants>,
     /// `remote.prompt_timeout` (C7); `None` waits for ever.
     prompt_timeout: Mutex<Option<Duration>>,
-    /// Each session's commands, as its owner last gave them.
-    jobs: Mutex<HashMap<String, crate::tool::shell::Jobs>>,
+    /// Each session's commands, as its owner last gave them: weak, so the
+    /// hub never keeps a session the front end let go (its commands, and
+    /// its Claude Code process and background agents: #257, D109).
+    jobs: Mutex<HashMap<String, crate::tool::shell::WeakJobs>>,
     /// Where Claude Code's background agents are read from (D109): the
     /// global registry unless a test sets another.
     agent_source: Mutex<Option<Arc<dyn AgentSource>>>,
@@ -568,7 +570,9 @@ impl Hub {
     /// to the background ([`Command::is_jobs`]); [`Hub::tap`] sets them.
     pub fn set_jobs(&self, id: &str, jobs: crate::tool::shell::Jobs) {
         if let Some(h) = &self.0 {
-            h.jobs.lock().unwrap().insert(id.to_string(), jobs);
+            let mut all = h.jobs.lock().unwrap();
+            all.retain(|_, j| !j.is_gone());
+            all.insert(id.to_string(), jobs.downgrade());
         }
     }
 
@@ -789,7 +793,7 @@ impl HubInner {
             .lock()
             .unwrap()
             .get(session)
-            .cloned()
+            .and_then(|j| j.upgrade())
             .unwrap_or_default();
         jobs_answer(&jobs, command)
     }

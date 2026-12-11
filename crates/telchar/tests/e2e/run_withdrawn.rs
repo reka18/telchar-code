@@ -138,9 +138,9 @@ for raw in sys.stdin:
 "#;
 
 /// What the fake says, as the `text` recording has it.
-const REPLY: &str = "COPPER-OTTER";
+pub(crate) const REPLY: &str = "COPPER-OTTER";
 
-struct Fake {
+pub(crate) struct Fake {
     dir: PathBuf,
     vars: Vec<(String, String)>,
 }
@@ -148,7 +148,7 @@ struct Fake {
 impl Fake {
     /// The fake `claude` in `e`, playing `plan` in its first turn; `None`
     /// without `python3`.
-    fn new(e: &Env, plan: Value) -> Option<Fake> {
+    pub(crate) fn new(e: &Env, plan: Value) -> Option<Fake> {
         let Some(py) = harness::python() else {
             eprintln!("skipped: python3 is not installed");
             return None;
@@ -181,7 +181,7 @@ impl Fake {
         Some(Fake { dir, vars })
     }
 
-    fn vars(&self) -> Vec<(&str, &str)> {
+    pub(crate) fn vars(&self) -> Vec<(&str, &str)> {
         self.vars
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -189,7 +189,7 @@ impl Fake {
     }
 
     /// Let the plan's `wait` for `name` go on.
-    fn go(&self, name: &str) {
+    pub(crate) fn go(&self, name: &str) {
         std::fs::write(self.dir.join(name), "").unwrap();
     }
 
@@ -528,7 +528,7 @@ fn start_ui_with(e: &Env, fake: &Fake, args: &str) -> Option<Ui> {
 }
 
 /// The user messages Telchar sent the fake.
-fn user_messages(fake: &Fake) -> Vec<Value> {
+pub(crate) fn user_messages(fake: &Fake) -> Vec<Value> {
     std::fs::read_to_string(fake.dir.join("received.jsonl"))
         .unwrap_or_default()
         .lines()
@@ -726,4 +726,56 @@ async fn claude_codes_question_is_asked_inline() {
     );
     ui.wait_for(REPLY).await;
     ui.quit().await;
+}
+
+// #257: every Claude Code process Telchar started has its stop in
+// `processes.log` once Telchar quits, with why: none is left to die
+// unlogged with the program, not even a spare kept ready.
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_logs_every_claude_code_process_stopped() {
+    let e = Env::new();
+    let Some(fake) = Fake::new(&e, json!([])) else {
+        return;
+    };
+    std::fs::write(
+        e.config_dir.join("telchar.json"),
+        json!({"model": "claude-agent/haiku", "permissions": [],
+            "claude_agent": {"prewarm": true, "spare": 1}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut c = e.command(&["run", "--format", "json", "Remember the marker."]);
+    c.envs(fake.vars());
+    let out = harness::finish(c.spawn().unwrap()).await;
+    out.ok();
+    assert_eq!(out.text(), REPLY, "{}", out.both());
+    let log = std::fs::read_to_string(
+        e.data
+            .join("telchar")
+            .join("claude-agent")
+            .join("processes.log"),
+    )
+    .unwrap_or_default();
+    let pid = |l: &str| {
+        l.split_whitespace()
+            .find_map(|w| w.strip_prefix("pid="))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let started: Vec<String> = log
+        .lines()
+        .filter(|l| l.contains(" started: "))
+        .map(pid)
+        .collect();
+    assert!(started.len() >= 2, "the session's and a spare: {log}");
+    assert!(
+        log.contains("stopped: Telchar closed its Claude Code processes"),
+        "{log}"
+    );
+    for p in started {
+        assert!(
+            log.lines().any(|l| pid(l) == p && l.contains(" stopped: ")),
+            "pid {p} has no stop: {log}"
+        );
+    }
 }

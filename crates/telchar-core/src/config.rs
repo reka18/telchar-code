@@ -1820,6 +1820,9 @@ pub struct ModelRef {
     /// the configured ones merged in.
     pub variant_list: Vec<(String, telchar_ai::Variant)>,
     pub max_output: Option<u32>,
+    /// `max_output` is the model's configured `limit.output`, not the
+    /// catalog's.
+    pub output_configured: bool,
     pub context: Option<u64>,
     pub temperature: Option<f32>,
     /// Input modalities (`text`, `image`, `pdf`, …); `None` when unknown,
@@ -2482,6 +2485,7 @@ impl Config {
             variants: variants.iter().map(|v| v.0.clone()).collect(),
             variant_list: variants,
             max_output,
+            output_configured: m.limit.output.is_some(),
             context,
             temperature: m.temperature,
             input,

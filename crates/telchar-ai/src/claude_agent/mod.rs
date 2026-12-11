@@ -439,7 +439,8 @@ pub struct Timing {
     pub spare: Duration,
     /// A turn left waiting for tool results after Telchar stopped running
     /// its session is interrupted after this long, so it holds its slot no
-    /// longer. The process goes on.
+    /// longer. The process goes on, unless the interrupt isn't taken
+    /// within this long again: then it stops.
     pub parked: Duration,
     /// `claude` must start within this.
     pub startup: Duration,
@@ -512,6 +513,25 @@ static GLOBAL: OnceLock<Registry> = OnceLock::new();
 /// life of the process.
 pub fn global() -> &'static Registry {
     GLOBAL.get_or_init(|| Registry::new(Io::real(), Timing::default()))
+}
+
+/// The registry Telchar's requests use, if any request used it yet.
+pub fn started() -> Option<&'static Registry> {
+    GLOBAL.get()
+}
+
+/// How long quitting Telchar waits for its Claude Code processes to stop
+/// (each one's stop is logged, [`registry::PROCESS_LOG`]); what's left is
+/// killed as Telchar exits.
+pub const QUIT_WAIT: Duration = Duration::from_secs(5);
+
+/// Stop every Claude Code process as Telchar quits, so each one's stop is
+/// logged with why, within [`QUIT_WAIT`]. Nothing when no request used the
+/// registry.
+pub async fn close_on_quit() {
+    if let Some(r) = started() {
+        let _ = tokio::time::timeout(QUIT_WAIT, r.close()).await;
+    }
 }
 
 /// The efforts Claude Code takes.

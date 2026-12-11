@@ -455,7 +455,8 @@ async fn claude_prewarm_starts_the_sessions_process_as_its_turn_begins_and_that_
 // #257: Claude Code takes its output limit when it starts, so the limit
 // Telchar fits to the room left in the window (smaller with each turn of a
 // long conversation) would need a new process every turn. It gets the
-// configured limit, and one process takes both turns.
+// configured limit, capped once at the room compaction leaves (here 15% of
+// the window), and one process takes both turns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_code_gets_the_configured_output_limit_and_keeps_its_process() {
     let _serial = serial();
@@ -495,7 +496,7 @@ async fn claude_code_gets_the_configured_output_limit_and_keeps_its_process() {
         run.env
             .get("CLAUDE_CODE_MAX_OUTPUT_TOKENS")
             .map(String::as_str),
-        Some("198000")
+        Some("30000")
     );
     assert_eq!(run.users().len(), 2);
     close().await;
@@ -503,8 +504,10 @@ async fn claude_code_gets_the_configured_output_limit_and_keeps_its_process() {
 }
 
 // #257: letting a session go (its last front end dropped it) stops its
-// Claude Code process, on Telchar's tools as on Claude Code's own: it
-// lives as long as the session, not longer.
+// Claude Code process on Telchar's tools, which have no relay of Claude
+// Code's prompts to go with it (Claude Code's own tools:
+// `claude_agent_background.rs`): it lives as long as the session, not
+// longer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn letting_a_session_go_stops_its_claude_code_process() {
     let _serial = serial();
@@ -534,11 +537,263 @@ async fn letting_a_session_go_stops_its_claude_code_process() {
     .expect("the turn finished")
     .unwrap();
     let run = e.fake.run(0);
+    assert!(run
+        .args
+        .contains(&"--allowedTools=mcp__telchar__*".to_string()));
+    assert!(telchar_ai::claude_agent::relay::get(&s.id).is_none());
     assert!(!run.closed.is_open());
+    let id = s.id.clone();
     drop(s);
     tokio::time::timeout(Duration::from_secs(20), run.closed.wait())
         .await
         .expect("the process stopped once the session was let go");
+    assert!(logged(&id, "stopped: session closed"));
+    close().await;
+    check(&e.fake);
+}
+
+/// Whether the registry's process log has `what` for session `id`.
+fn logged(id: &str, what: &str) -> bool {
+    let log = std::fs::read_to_string(
+        telchar_ai::claude_agent::global()
+            .io()
+            .storage
+            .join(telchar_ai::claude_agent::registry::PROCESS_LOG),
+    )
+    .unwrap_or_default();
+    log.lines()
+        .any(|l| l.contains(&format!("session={id} ")) && l.contains(what))
+}
+
+/// A new session on `l`, stored in `db`, resuming `resume` on `model`.
+fn session_in(
+    l: &Loaded,
+    dir: &std::path::Path,
+    db: &std::path::Path,
+    resume: Option<&str>,
+    model: Option<&str>,
+) -> Session {
+    let mut o = options();
+    o.resume = resume.map(str::to_string);
+    o.model = model.map(str::to_string);
+    Session::new(
+        l,
+        dir.to_path_buf(),
+        o,
+        Arc::new(Fixed(Reply::Once(None))),
+        Some(Store::open(db).unwrap()),
+    )
+    .unwrap()
+}
+
+async fn prompt(s: &mut Session, text: &str) -> String {
+    let mut sink = Collect::default();
+    tokio::time::timeout(Duration::from_secs(20), s.prompt(text, &mut sink))
+        .await
+        .expect("the turn finished")
+        .unwrap();
+    sink.0
+}
+
+const FIRST: &str = "Remember the marker COPPER-OTTER. Reply only with that marker.";
+const SECOND: &str = "What was the marker? Reply only with it.";
+
+/// The `claude` processes that ran chats (not login checks).
+fn chats(fake: &Fake) -> Vec<Arc<claude_fake::Run>> {
+    fake.runs()
+        .into_iter()
+        .filter(|r| r.args.iter().any(|a| a == "--include-partial-messages"))
+        .collect()
+}
+
+// #257, D109: with the remote hub on (as in the terminal app, serve and
+// editors), letting a session go still stops its process: the hub reads
+// the session's commands without holding them.
+#[cfg(all(unix, feature = "remote"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn letting_a_session_go_with_the_remote_hub_on_stops_its_process() {
+    use telchar_core::remote::tap::{kind, Hub};
+    let _serial = serial();
+    let e = start(vec![
+        expect_startup(),
+        expect_turn(),
+        claude_fake::expect_interrupt(),
+    ]);
+    let hub = Hub::connect_to(
+        kind::TUI,
+        e.dir.path().join("no-gateway"),
+        Default::default(),
+        Duration::from_millis(50),
+    );
+    assert!(hub.is_on());
+    let l = loaded(e.dir.path(), json!({}));
+    let db = e.dir.path().join("db.sqlite");
+    let mut s = session_in(&l, e.dir.path(), &db, None, None);
+    let tap = hub.tap(&s);
+    assert_eq!(prompt(&mut s, FIRST).await, "COPPER-OTTER");
+    let run = e.fake.run(0);
+    let id = s.id.clone();
+    // The tab closes: its tap and its session go; the hub stays.
+    drop(tap);
+    drop(s);
+    tokio::time::timeout(Duration::from_secs(20), run.closed.wait())
+        .await
+        .expect("the process stopped once the session was let go");
+    assert!(logged(&id, "stopped: session closed"));
+    drop(hub);
+    close().await;
+    check(&e.fake);
+}
+
+// #257: a front end rebuilding a session (`serve` after an abort, an undo
+// or a model change: a fresh session that takes over the jobs it holds)
+// keeps its process: the fresh session's own jobs, let go, are not the
+// session let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuilding_a_session_as_serve_does_keeps_its_process() {
+    let _serial = serial();
+    let e = start(vec![
+        expect_startup(),
+        expect_turn(),
+        claude_fake::turn("text", 1),
+        claude_fake::expect_interrupt(),
+    ]);
+    let l = loaded(e.dir.path(), json!({}));
+    let db = e.dir.path().join("db.sqlite");
+    // `make_with`: the session, answering between turns; serve keeps its
+    // jobs.
+    let mut s = session_in(&l, e.dir.path(), &db, None, None);
+    s.answer_claude_between_turns();
+    let held = s.jobs();
+    assert_eq!(prompt(&mut s, FIRST).await, "COPPER-OTTER");
+    let id = s.id.clone();
+    // `reload`: a fresh build, which adopts the jobs serve holds.
+    let mut fresh = session_in(&l, e.dir.path(), &db, Some(&id), None);
+    fresh.answer_claude_between_turns();
+    fresh.set_id(&id);
+    fresh.adopt_jobs(held.clone());
+    drop(s);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let run = e.fake.run(0);
+    assert!(!run.closed.is_open(), "the rebuild kept the process");
+    assert!(!logged(&id, "stopped:"));
+    assert_eq!(prompt(&mut fresh, SECOND).await, "COPPER-OTTER");
+    assert_eq!(chats(&e.fake).len(), 1, "one process for both turns");
+    // Serve lets the session go: now it stops.
+    drop(fresh);
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(20), run.closed.wait())
+        .await
+        .expect("the process stopped once the session was let go");
+    close().await;
+    check(&e.fake);
+}
+
+/// A catalog in which Claude Code's two models have different output
+/// limits; neither is configured.
+fn catalog() -> Arc<telchar_core::catalog::ModelsDev> {
+    let json = telchar_core::catalog::Json::parse(
+        r#"{"claude-agent": {"id": "claude-agent", "name": "Claude Code", "env": [],
+            "npm": "@ai-sdk/anthropic", "api": "https://api.test.invalid/v1",
+            "models": {
+              "haiku": {"id": "haiku", "name": "Haiku", "release_date": "2026-01-01",
+                "tool_call": true, "limit": {"context": 200000, "output": 8000}},
+              "sonnet": {"id": "sonnet", "name": "Sonnet", "release_date": "2026-01-01",
+                "tool_call": true, "limit": {"context": 200000, "output": 64000}}}}}"#,
+    )
+    .unwrap();
+    Arc::new(telchar_core::catalog::ModelsDev::fixed(
+        telchar_core::catalog::normalize(&json),
+    ))
+}
+
+// #257: switching between Claude Code's models keeps the process, even
+// when the catalog gives them different output limits: unless one is
+// configured, Claude Code picks its own, so the limit is never part of
+// the launch. The model changes on the running process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_switch_keeps_the_process_whatever_the_catalogs_output_limits() {
+    let _serial = serial();
+    let set_model = claude_fake::replay("controls")
+        .into_iter()
+        .find(|s| s.is_exchange_of("set_model"))
+        .unwrap();
+    let e = start(vec![
+        expect_startup(),
+        expect_turn(),
+        set_model,
+        claude_fake::turn("text", 1),
+        claude_fake::expect_interrupt(),
+    ]);
+    let mut l = loaded(e.dir.path(), json!({}));
+    l.config.models_dev = Some(catalog());
+    for (spec, limit) in [("claude-agent/haiku", 8000), ("claude-agent/sonnet", 64000)] {
+        let m = l.config.resolve_model(spec).unwrap();
+        assert_eq!((m.max_output, m.output_configured), (Some(limit), false));
+    }
+    let db = e.dir.path().join("db.sqlite");
+    let mut s = session_in(&l, e.dir.path(), &db, None, Some("claude-agent/haiku"));
+    let held = s.jobs();
+    assert_eq!(prompt(&mut s, FIRST).await, "COPPER-OTTER");
+    let id = s.id.clone();
+    let mut fresh = session_in(
+        &l,
+        e.dir.path(),
+        &db,
+        Some(&id),
+        Some("claude-agent/sonnet"),
+    );
+    fresh.adopt_jobs(held.clone());
+    drop(s);
+    assert_eq!(prompt(&mut fresh, SECOND).await, "COPPER-OTTER");
+    assert_eq!(chats(&e.fake).len(), 1, "one process for both models");
+    let run = e.fake.run(0);
+    assert!(!run.env.contains_key("CLAUDE_CODE_MAX_OUTPUT_TOKENS"));
+    assert_eq!(run.requests("set_model").len(), 1);
+    assert!(!logged(&id, "stopped:"));
+    drop(fresh);
+    drop(held);
+    close().await;
+    check(&e.fake);
+}
+
+// #257: a session that moves from Claude Code to another provider lets
+// its `claude` process go at once, with the reason in the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moving_a_session_to_another_provider_stops_its_claude_code_process() {
+    let _serial = serial();
+    let e = start(vec![
+        expect_startup(),
+        expect_turn(),
+        claude_fake::expect_interrupt(),
+    ]);
+    let l = loaded(
+        e.dir.path(),
+        json!({"providers": {
+            "claude-agent": {"settings": {"tools": "telchar"}},
+            "other": {"protocol": "openai-chat", "models": {"m": {}},
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "x"}}}}),
+    );
+    let db = e.dir.path().join("db.sqlite");
+    let mut s = session_in(&l, e.dir.path(), &db, None, None);
+    let held = s.jobs();
+    assert_eq!(prompt(&mut s, FIRST).await, "COPPER-OTTER");
+    let id = s.id.clone();
+    let run = e.fake.run(0);
+    // The front end rebuilds the session on the other provider, keeping
+    // its jobs.
+    let mut other = session_in(&l, e.dir.path(), &db, Some(&id), Some("other/m"));
+    other.adopt_jobs(held.clone());
+    drop(s);
+    tokio::time::timeout(Duration::from_secs(20), run.closed.wait())
+        .await
+        .expect("the process stopped once the session moved");
+    assert!(logged(
+        &id,
+        "stopped: the session moved to another provider"
+    ));
+    drop(other);
+    drop(held);
     close().await;
     check(&e.fake);
 }

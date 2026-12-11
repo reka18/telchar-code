@@ -2275,10 +2275,11 @@ impl Session {
     ///
     /// Not on Claude Code (#257): it takes the limit when it starts, so a
     /// limit that shrank with each turn needed a new process each turn. It
-    /// gets the configured limit, and fits its requests to the window
-    /// itself, as it does when it runs on its own.
+    /// gets one fixed limit for the session, or none
+    /// ([`Session::claude_output_limit`]).
     fn fit_output(&self, req: &mut Request) {
         if self.model.provider.protocol == telchar_ai::Protocol::ClaudeAgent {
+            req.max_tokens = self.claude_output_limit();
             return;
         }
         if let (Some(window), Some(max)) = (self.model.context.filter(|w| *w > 0), req.max_tokens) {
@@ -2289,6 +2290,28 @@ impl Session {
             let fitted = compaction::turn_output_limit(window, max, size);
             req.max_tokens = Some(fitted.min(max as u64) as u32);
         }
+    }
+
+    /// The output limit Claude Code is started with (#257): none unless
+    /// the model's `limit.output` is configured, so Claude Code picks its
+    /// own (a catalog's limit, different for each model, would restart the
+    /// process at every model switch). A configured one is capped at the
+    /// room compaction leaves in the window, so the prompt and the reply
+    /// always fit; it is the same for every turn of the session.
+    fn claude_output_limit(&self) -> Option<u32> {
+        if !self.model.output_configured {
+            return None;
+        }
+        let max = self.requested_output()?;
+        let Some(window) = self.model.context.filter(|w| *w > 0) else {
+            return Some(max);
+        };
+        let room = window - self.loaded.config.compaction.ceiling(window);
+        Some(
+            (max as u64)
+                .min(room.max(compaction::OUTPUT_TOKEN_MIN))
+                .min(u32::MAX as u64) as u32,
+        )
     }
 
     /// On a Claude Agent model: apply the global `claude_agent` pool
@@ -4203,6 +4226,9 @@ impl Session {
         // session (#257), whoever's tools it runs.
         if self.model.provider.protocol == telchar_ai::Protocol::ClaudeAgent {
             self.jobs.hold_claude_session(&self.id);
+        } else {
+            // It moved to another provider: its Claude Code process stops.
+            self.jobs.release_claude_session();
         }
         if !self.claude_own_tools() {
             return;

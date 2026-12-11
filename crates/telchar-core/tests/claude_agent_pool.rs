@@ -1130,10 +1130,10 @@ async fn closing_a_session_retires_its_process() {
     check(&t.fake);
 }
 
-// A close that comes while a request runs (the session was opened again
-// meanwhile) leaves the process to that request.
+// #257: a session let go while its turn runs (a tab closed mid-turn)
+// stops its process as the turn ends, with the reason in the log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_close_racing_a_new_request_leaves_its_process() {
+async fn a_session_closed_mid_turn_stops_its_process_as_the_turn_ends() {
     let held = Gate::default();
     let a_turn = expect_turn().before_result(&held);
     let t = Test::new(
@@ -1145,11 +1145,12 @@ async fn a_close_racing_a_new_request_leaves_its_process() {
     let a = t.spawn(&Ask::new("session-a", vec![user(A_TEXT)]));
     within("A's turn started", a_turn.started.wait()).await;
     within("the session closed", t.registry.session_closed("session-a")).await;
+    let r0 = t.fake.run(0);
+    assert!(!r0.closed.is_open(), "the turn goes on");
     held.open();
     answered(&within("A finished", a).await.unwrap());
-    let r0 = t.fake.run(0);
-    assert!(!r0.closed.is_open());
-    assert!(!t.log().contains(" stopped: "), "{}", t.log());
+    within("the process stopped", r0.closed.wait()).await;
+    t.logged("stopped: session closed").await;
     t.close().await;
     check(&t.fake);
 }

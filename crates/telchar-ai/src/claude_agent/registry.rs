@@ -14,14 +14,17 @@
 //! - it exited by itself;
 //! - another process needs its slot ([`Pool::max_processes`]);
 //! - its session closed ([`Registry::session_closed`]: the last front end
-//!   holding it let it go), or Telchar closed the registry.
+//!   holding it let it go; a request running then ends first) or moved to
+//!   another provider ([`Registry::session_left`]), or Telchar closed the
+//!   registry (it quits: [`super::close_on_quit`]);
+//! - its parked turn (below) didn't take the interrupt.
 //!
 //! Each start and stop is written, with the reason, to
 //! [`PROCESS_LOG`] in the registry's storage folder.
 //!
 //! A turn left waiting for tool results once Telchar stopped running the
 //! session ([`Registry::idle`]) is interrupted after [`Timing::parked`],
-//! so it holds its slot no longer; the process goes on.
+//! so it holds its slot no longer; the process goes on if it takes it.
 //!
 //! The pool ([`Pool`]) bounds and warms these processes:
 //!
@@ -103,6 +106,8 @@ pub enum Why {
     Evicted,
     /// Its session closed: the last front end holding it let it go.
     SessionClosed,
+    /// Its session moved to another provider.
+    ProviderChanged,
     /// Telchar closed the registry (quitting, or a new login).
     Closing,
     /// It did not start, or started without Telchar's guard (D96).
@@ -123,6 +128,7 @@ impl std::fmt::Display for Why {
             Why::Exited(None) => f.write_str("ended by a signal"),
             Why::Evicted => f.write_str("evicted to make room (claude_agent.max_processes)"),
             Why::SessionClosed => f.write_str("session closed"),
+            Why::ProviderChanged => f.write_str("the session moved to another provider"),
             Why::Closing => f.write_str("Telchar closed its Claude Code processes"),
             Why::Failed(what) => write!(f, "failed: {what}"),
             Why::SideCall => f.write_str("side call done"),
@@ -401,6 +407,10 @@ struct Entry {
     parked: AtomicU64,
     /// Cancels the running request.
     active: Mutex<Option<watch::Sender<bool>>>,
+    /// The session was let go while a request ran or held the state: why,
+    /// for whoever holds it next to retire the process (#257). A new
+    /// request clears it.
+    closed: Mutex<Option<Why>>,
     /// When it was last used (the registry's clock), for eviction.
     used: AtomicU64,
     /// The process bound now, to read what it runs without waiting for a
@@ -450,6 +460,7 @@ impl Default for Entry {
             }),
             parked: AtomicU64::new(0),
             active: Mutex::default(),
+            closed: Mutex::default(),
             used: AtomicU64::new(0),
             current: Mutex::default(),
             leftover,
@@ -1733,6 +1744,10 @@ impl Registry {
         };
         entry.parked.fetch_add(1, Ordering::SeqCst);
         entry.used.store(self.tick(), Ordering::SeqCst);
+        // The session is in use again: a close before this request
+        // started is over (#257). Before `active`, so a close that sees no
+        // request running waits for the state and finds its mark.
+        entry.closed.lock().unwrap().take();
         *entry.active.lock().unwrap() = Some(close_tx);
         // Reports a turn took that Telchar's session never collected (its
         // step failed after them) are stale now.
@@ -1882,6 +1897,13 @@ impl Registry {
             self.forget(entry, request);
             return;
         }
+        // The session was let go while this request ran (#257).
+        let closed = entry.closed.lock().unwrap().take();
+        if let Some(why) = closed {
+            entry.parked.fetch_add(1, Ordering::SeqCst);
+            self.retire(st, request.session_id.as_deref(), why).await;
+            return;
+        }
         if let Some(live) = st.process.as_mut().filter(|l| l.refill) {
             live.refill = false;
             self.fill_later(request);
@@ -1921,7 +1943,23 @@ impl Registry {
                 pid,
                 "interrupted a turn left waiting for tool results (the process stays)",
             );
-            let _ = interrupt(&mut st).await;
+            // One that won't take the interrupt would hold its slot for
+            // good: it stops instead.
+            let r = tokio::time::timeout(me.0.timing.parked, interrupt(&mut st)).await;
+            if !matches!(r, Ok(Ok(()))) {
+                let why =
+                    Why::Failed("its turn left waiting for tool results didn't take the interrupt");
+                if let Some(live) = st.process.as_ref() {
+                    me.log(
+                        Some(&session_id),
+                        live.session.pid(),
+                        &format!("stopped: {why}"),
+                    );
+                    // It doesn't answer: no interrupt on the way out.
+                    live.session.kill();
+                }
+                stop(&mut st).await;
+            }
             drop(st);
             // A request waiting for a slot may now stop it for room.
             me.0.slots.bump();
@@ -2029,19 +2067,32 @@ impl Registry {
     /// opened again. A request running by then (the session was opened
     /// again meanwhile) keeps it.
     pub async fn session_closed(&self, session_id: &str) {
+        self.session_left(session_id, Why::SessionClosed).await;
+    }
+
+    /// [`Registry::session_closed`], for `why`: the session closed, or
+    /// moved to another provider. A request running then retires the
+    /// process as it ends; one that holds the state briefly, once it lets
+    /// go. A request that starts meanwhile (the session was opened again)
+    /// keeps it.
+    pub async fn session_left(&self, session_id: &str, why: Why) {
         self.stop_agents(session_id, CLOSED_SESSION).await;
         let Some(entry) = self.0.entries.lock().unwrap().get(session_id).cloned() else {
             return;
         };
+        *entry.closed.lock().unwrap() = Some(why);
         if entry.active.lock().unwrap().is_some() {
+            // The request retires it as it ends (`release`).
             return;
         }
-        let Ok(mut st) = entry.state.try_lock() else {
+        let mut st = entry.state.lock().await;
+        // A request took the state first and saw the close, or a new one
+        // took it back.
+        let Some(why) = entry.closed.lock().unwrap().take() else {
             return;
         };
         entry.parked.fetch_add(1, Ordering::SeqCst);
-        self.retire(&mut st, Some(session_id), Why::SessionClosed)
-            .await;
+        self.retire(&mut st, Some(session_id), why).await;
         drop(st);
         self.0.slots.bump();
     }

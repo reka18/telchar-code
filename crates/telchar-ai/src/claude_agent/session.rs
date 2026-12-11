@@ -1246,6 +1246,13 @@ impl Session {
             .await;
     }
 
+    /// Kill the process now, as Telchar's stop (not an exit of its own):
+    /// for one that no longer answers.
+    pub fn kill(&self) {
+        self.state.lock().unwrap().stopping = true;
+        self.process.kill();
+    }
+
     pub async fn set_model(&self, model: &str) -> Result<(), String> {
         self.process
             .request(json!({"subtype": "set_model", "model": model}))

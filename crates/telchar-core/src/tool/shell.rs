@@ -586,26 +586,93 @@ impl Drop for Owner {
             h.claude_rows.take();
             (h.claude_relay.take(), h.claude_session.take())
         });
-        // Its process stops with them (#257): Claude Code's process lives
-        // as long as the session, not longer.
-        let id = match held {
-            Ok((Some(relay), _)) => {
-                let id = relay.session().to_string();
-                drop(relay);
-                Some(id)
-            }
-            Ok((None, id)) => id,
-            Err(_) => None,
+        let Ok((relay, session)) = held else {
+            return;
         };
-        if let Some(id) = id {
-            if telchar_ai::claude_agent::relay::get(&id).is_none() {
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    rt.spawn(async move {
-                        telchar_ai::claude_agent::global().session_closed(&id).await;
-                    });
-                }
+        let relay = relay.map(|r| {
+            let id = r.session().to_string();
+            drop(r);
+            id
+        });
+        // Its process stops with them (#257): Claude Code's process lives
+        // as long as the session, not longer. Not while another front
+        // end's jobs still hold the session (a rebuild's, say).
+        let last = session.as_deref().is_none_or(claude_let_go);
+        if let Some(id) = session.or(relay) {
+            if last && telchar_ai::claude_agent::relay::get(&id).is_none() {
+                claude_left(id, telchar_ai::claude_agent::registry::Why::SessionClosed);
             }
         }
+    }
+}
+
+/// How many [`Jobs`] (by their shared owner) hold each Claude Code
+/// session (#257): a front end rebuilding a session makes jobs that hold
+/// it beside the ones it keeps, and lets one of them go.
+fn claude_holders() -> &'static Mutex<HashMap<String, usize>> {
+    static HOLDERS: std::sync::OnceLock<Mutex<HashMap<String, usize>>> = std::sync::OnceLock::new();
+    HOLDERS.get_or_init(Mutex::default)
+}
+
+/// One more holder of Claude Code session `id`.
+fn claude_hold(id: &str) {
+    *claude_holders()
+        .lock()
+        .unwrap()
+        .entry(id.to_string())
+        .or_default() += 1;
+}
+
+/// One holder of Claude Code session `id` fewer: whether it was the last.
+fn claude_let_go(id: &str) -> bool {
+    let mut holders = claude_holders().lock().unwrap();
+    match holders.get_mut(id) {
+        Some(n) if *n > 1 => {
+            *n -= 1;
+            false
+        }
+        _ => {
+            holders.remove(id);
+            true
+        }
+    }
+}
+
+/// Tell the registry nobody holds session `id` now, for `why`: its
+/// background agents and its process stop (#257).
+fn claude_left(id: String, why: telchar_ai::claude_agent::registry::Why) {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            telchar_ai::claude_agent::global()
+                .session_left(&id, why)
+                .await;
+        });
+    }
+}
+
+/// A handle on a session's commands that doesn't keep them (or what the
+/// front end holds with them) alive: for a reader such as the remote hub,
+/// which must not outlive the front end's hold on the session (#257).
+#[derive(Clone, Default)]
+pub struct WeakJobs {
+    shared: std::sync::Weak<Shared>,
+    next: std::sync::Weak<AtomicU32>,
+    owner: std::sync::Weak<Owner>,
+}
+
+impl WeakJobs {
+    /// The commands, while a front end still holds them.
+    pub fn upgrade(&self) -> Option<Jobs> {
+        Some(Jobs {
+            shared: self.shared.upgrade()?,
+            next: self.next.upgrade()?,
+            _owner: self.owner.upgrade()?,
+        })
+    }
+
+    /// Whether every handle went.
+    pub fn is_gone(&self) -> bool {
+        self.owner.strong_count() == 0
     }
 }
 
@@ -862,7 +929,46 @@ impl Jobs {
     /// The session `id` runs on Claude Code: its process stops once the
     /// last handle goes (#257).
     pub fn hold_claude_session(&self, id: &str) {
-        self._owner.1.lock().unwrap().claude_session = Some(id.to_string());
+        let mut held = self._owner.1.lock().unwrap();
+        if held.claude_session.as_deref() == Some(id) {
+            return;
+        }
+        claude_hold(id);
+        let old = held.claude_session.replace(id.to_string());
+        drop(held);
+        if let Some(old) = old {
+            if claude_let_go(&old) && telchar_ai::claude_agent::relay::get(&old).is_none() {
+                claude_left(old, telchar_ai::claude_agent::registry::Why::SessionClosed);
+            }
+        }
+    }
+
+    /// The session left Claude Code for another provider: its process
+    /// stops now, unless other jobs still hold it there (#257). Its relay
+    /// of Claude Code's prompts goes with it (D109).
+    pub fn release_claude_session(&self) {
+        let (old, relay) = {
+            let mut held = self._owner.1.lock().unwrap();
+            (held.claude_session.take(), held.claude_relay.take())
+        };
+        drop(relay);
+        if let Some(old) = old {
+            if claude_let_go(&old) && telchar_ai::claude_agent::relay::get(&old).is_none() {
+                claude_left(
+                    old,
+                    telchar_ai::claude_agent::registry::Why::ProviderChanged,
+                );
+            }
+        }
+    }
+
+    /// A handle that doesn't keep the commands alive.
+    pub fn downgrade(&self) -> WeakJobs {
+        WeakJobs {
+            shared: Arc::downgrade(&self.shared),
+            next: Arc::downgrade(&self.next),
+            owner: Arc::downgrade(&self._owner),
+        }
     }
 
     /// Record the session's background agents in `db` while the session
