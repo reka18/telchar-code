@@ -1773,23 +1773,38 @@ pub const OWN_SETTINGS_DROPPED: &[&str] = &[
 ];
 
 /// The parts of the agent's own provider entry kept besides
-/// [`ENTRY_KEPT`], without any credential-named field or string that
-/// reads the environment or a file ([`scrubbed`]): how requests are
-/// shaped (`body`, `options`), cached, compacted, and the Chat overrides.
-/// `headers` always goes, `swap` when anything in it reads one or names a
-/// key.
+/// [`ENTRY_KEPT`], scrubbed ([`Scrub`]): how requests are shaped (`body`,
+/// `options`), cached, compacted, and the Chat overrides. `headers` are
+/// kept one by one ([`header_kept`]), `swap` only whole ([`swap_kept`]).
 const OWN_ENTRY_KEPT: &[&str] = &["body", "options", "cache", "compaction", "compatibility"];
 
 /// What a model's entry keeps in the agent's own copy, scrubbed: its
-/// request body, options and variants (its effort levels).
-const OWN_MODEL_KEPT: &[&str] = &["body", "options", "variants"];
+/// request body, options (also spelled `settings`) and variants (its
+/// effort levels).
+const OWN_MODEL_KEPT: &[&str] = &["body", "options", "settings", "variants"];
 
-/// Whether the field name `k` says it holds a credential, or headers
-/// (which may): `apiKey`, `api_key`, `accessToken`, `secret`, `password`,
-/// `authorization`, `credential`, `cookie`, `headers`, `key`; never a
-/// count such as `max_tokens`.
-fn secret_name(k: &str) -> bool {
-    let n = k.to_ascii_lowercase().replace(['_', '-', '.'], "");
+/// Names ending in `key` that hold no credential.
+const NOT_SECRET_KEYS: &[&str] = &[
+    "promptcachekey",
+    "cachekey",
+    "idempotencykey",
+    "partitionkey",
+    "sortkey",
+    "groupkey",
+    "routingkey",
+];
+
+/// A field name, lowercased, without `_`, `-` or `.`.
+fn normalized(k: &str) -> String {
+    k.to_ascii_lowercase().replace(['_', '-', '.'], "")
+}
+
+/// Whether the field name `k` says it holds a credential: `apiKey`,
+/// `accessToken`, `secret`, `password`, `authorization`, `credential`,
+/// `cookie`, any name ending in `key` or `token` (not `prompt_cache_key`
+/// and the like, [`NOT_SECRET_KEYS`]; never a count such as `max_tokens`).
+pub fn secret_name(k: &str) -> bool {
+    let n = normalized(k);
     [
         "apikey",
         "secret",
@@ -1798,51 +1813,191 @@ fn secret_name(k: &str) -> bool {
         "authorization",
         "credential",
         "cookie",
-        "headers",
         "bearer",
     ]
     .iter()
     .any(|w| n.contains(w))
         || n.ends_with("token")
-        || n.ends_with("accesskey")
-        || n.ends_with("privatekey")
-        || n.ends_with("servicekey")
-        || ["key", "auth", "header"].contains(&n.as_str())
+        || (n.ends_with("key") && !NOT_SECRET_KEYS.contains(&n.as_str()))
+        || n == "auth"
 }
 
-/// `v` without credential-named fields ([`secret_name`]) at any depth
-/// and without strings that read the environment or a file.
-fn scrubbed(v: &Value) -> Value {
-    fn strip(v: &mut Value) {
-        match v {
-            Value::Object(o) => {
-                o.retain(|k, _| !secret_name(k));
-                o.values_mut().for_each(strip);
+/// Whether a header named `k` may carry a credential: [`secret_name`],
+/// and any name with `auth` in it (`Authorization`,
+/// `cf-aig-authorization`, `X-Auth-…`), or ending in `secret`.
+pub fn secret_header(k: &str) -> bool {
+    let n = normalized(k);
+    secret_name(k) || n.contains("auth") || n.ends_with("secret") || n == "apikey"
+}
+
+/// Whether the text `s` looks like it holds a key: `sk-…`, a run of 32
+/// or more hex digits, or of 40 or more base64 characters with a digit,
+/// a capital and a small letter.
+pub fn token_like(s: &str) -> bool {
+    if s.contains("sk-") {
+        return true;
+    }
+    let hex = regex::Regex::new(r"[0-9a-fA-F]{32,}").unwrap();
+    let b64 = regex::Regex::new(r"[A-Za-z0-9+/=_-]{40,}").unwrap();
+    hex.is_match(s)
+        || b64.find_iter(s).any(|m| {
+            let t = m.as_str();
+            t.chars().any(|c| c.is_ascii_digit())
+                && t.chars().any(|c| c.is_ascii_uppercase())
+                && t.chars().any(|c| c.is_ascii_lowercase())
+        })
+}
+
+/// Whether a header `name: value` is copied: a plain header name that
+/// doesn't look secret ([`secret_header`]) and isn't the entry's key
+/// header (`apiKeyHeader`, `key_header`), and a value that reads neither
+/// the environment nor a file, isn't `Bearer …` or `Basic …`, and doesn't
+/// look like a key.
+fn header_kept(name: &str, value: &Value, key_header: Option<&str>) -> bool {
+    header_name(name)
+        && !secret_header(name)
+        && key_header.is_none_or(|k| !k.eq_ignore_ascii_case(name))
+        && value.as_str().is_some_and(|v| {
+            let lower = v.trim_start().to_ascii_lowercase();
+            !substituted(v)
+                && !token_like(v)
+                && !lower.starts_with("bearer ")
+                && !lower.starts_with("basic ")
+        })
+}
+
+/// Whether the swap commands `swap` are copied: nothing in them reads
+/// the environment or a file, mentions a key (`key`, `pass`, `token`,
+/// `secret`, `auth`, `bearer`), passes `-u user:password`, or looks like
+/// a key ([`token_like`]).
+fn swap_kept(swap: &Value) -> bool {
+    let text = swap.to_string();
+    let lower = text.to_ascii_lowercase();
+    let user = regex::Regex::new(r"-u\s*\S*:").unwrap();
+    let joined: String = swap
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.values())
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    !substituted(&text)
+        && !["key", "pass", "token", "secret", "auth", "bearer"]
+            .iter()
+            .any(|w| lower.contains(w))
+        && !user.is_match(&joined)
+        && !token_like(&text)
+}
+
+/// Scrubbing a kept part of the entry, noting what goes.
+struct Scrub {
+    /// What went, by path (`body.user_token`), never a value.
+    gone: Vec<String>,
+    /// Headers that went, by name.
+    headers: Vec<String>,
+    /// The entry's `apiKeyHeader`, never copied as a header.
+    key_header: Option<String>,
+}
+
+impl Scrub {
+    /// `v` at `path` without credential-named fields ([`secret_name`]),
+    /// headers that aren't kept ([`header_kept`], as an object or a list
+    /// of pairs), strings that read the environment or a file or look
+    /// like a key, and with URLs bare ([`bare_url`]).
+    fn clean(&mut self, v: &Value, path: &str) -> Option<Value> {
+        let at = |k: &str| {
+            if path.is_empty() {
+                k.to_string()
+            } else {
+                format!("{path}.{k}")
             }
-            Value::Array(a) => a.iter_mut().for_each(strip),
-            _ => {}
+        };
+        match v {
+            Value::String(s) if substituted(s) => {
+                self.gone.push(path.to_string());
+                None
+            }
+            Value::String(s) if s.contains("://") => match bare_url(s) {
+                Some(u) => {
+                    if u != *s && u.trim_end_matches('/') != s.trim_end_matches('/') {
+                        self.gone
+                            .push(format!("{path} (its URL's userinfo, query or fragment)"));
+                    }
+                    Some(Value::String(u))
+                }
+                None => {
+                    self.gone.push(path.to_string());
+                    None
+                }
+            },
+            Value::Object(o) => {
+                let mut out = Map::new();
+                for (k, x) in o {
+                    if normalized(k) == "headers" {
+                        if let Some(h) = self.headers(x, &at(k)) {
+                            out.insert(k.clone(), h);
+                        }
+                    } else if secret_name(k) || substituted(k) {
+                        self.gone.push(at(k));
+                    } else if let Some(x) = self.clean(x, &at(k)) {
+                        out.insert(k.clone(), x);
+                    }
+                }
+                Some(Value::Object(out))
+            }
+            Value::Array(a) => Some(Value::Array(
+                a.iter()
+                    .enumerate()
+                    .filter_map(|(i, x)| self.clean(x, &format!("{path}[{i}]")))
+                    .collect(),
+            )),
+            _ => Some(v.clone()),
         }
     }
-    let mut v = v.clone();
-    strip(&mut v);
-    without_substitutions(&mut v);
-    v
-}
 
-/// Whether the text `s` mentions a key (a `swap` command's `--api-key`,
-/// say).
-fn secret_text(s: &str) -> bool {
-    let n = s.to_ascii_lowercase().replace(['_', '-'], "");
-    [
-        "apikey",
-        "token",
-        "secret",
-        "password",
-        "authorization",
-        "bearer",
-    ]
-    .iter()
-    .any(|w| n.contains(w))
+    /// The headers `v` at `path` keeps ([`header_kept`]): an object of
+    /// names and values, or a list of `[name, value]` pairs.
+    fn headers(&mut self, v: &Value, path: &str) -> Option<Value> {
+        match v {
+            Value::Object(o) => Some(Value::Object(
+                o.iter()
+                    .filter(|(k, x)| {
+                        let keep = header_kept(k, x, self.key_header.as_deref());
+                        if !keep {
+                            self.gone.push(format!("{path}.{k}"));
+                            self.headers.push(k.to_string());
+                        }
+                        keep
+                    })
+                    .map(|(k, x)| (k.clone(), x.clone()))
+                    .collect(),
+            )),
+            Value::Array(a) => Some(Value::Array(
+                a.iter()
+                    .filter(|pair| {
+                        let (name, value) = match pair.as_array().map(Vec::as_slice) {
+                            Some([Value::String(n), x]) => (n.clone(), x.clone()),
+                            _ => (String::new(), Value::Null),
+                        };
+                        let keep = header_kept(&name, &value, self.key_header.as_deref());
+                        if !keep {
+                            let shown = if header_name(&name) { name } else { "?".into() };
+                            self.gone.push(format!("{path}.{shown}"));
+                            self.headers.push(shown);
+                        }
+                        keep
+                    })
+                    .cloned()
+                    .collect(),
+            )),
+            _ => {
+                self.gone.push(path.to_string());
+                None
+            }
+        }
+    }
 }
 
 /// Whether `s` is a plain HTTP header name.
@@ -1860,32 +2015,69 @@ fn var_name(s: &str) -> bool {
 }
 
 /// The settings of `provider` the agent's own sign-in can stand in for
-/// (#274): `apiKey`, read as a key by every provider, before its key
-/// variables and its saved key; and Snowflake's `token`, which it reads
-/// before the saved key.
+/// (#274), in the order its Telchar reads them: `apiKey`, read as a key
+/// by every provider before its key variables and its saved key;
+/// Snowflake's `token`, which it reads before `apiKey` and the saved
+/// key; and SAP AI Core's `serviceKey`, which it reads after
+/// `AICORE_SERVICE_KEY` and before a service key saved as its key.
 fn key_settings(provider: &str) -> &'static [&'static str] {
     if provider == crate::providers::snowflake::ID {
-        &["apiKey", "api_key", "token"]
+        &["token", "apiKey", "api_key"]
+    } else if provider == crate::providers::sap::ID {
+        &["serviceKey", "service_key", "apiKey", "api_key"]
     } else {
         &["apiKey", "api_key"]
     }
 }
 
+/// The agent's own copy of the user's provider entry (#274), and what it
+/// leaves out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnCopy {
+    /// The entry its config gets ([`own_provider_entry`]).
+    pub entry: Value,
+    /// What of the user's entry it leaves out, by name or path
+    /// (`headers.Authorization`, `settings.apiKey`, `body.user_token`),
+    /// never a value.
+    pub left_out: Vec<String>,
+    /// The headers it copies, by name, wherever they are.
+    pub headers: Vec<String>,
+    /// What it leaves out that may be a credential the provider needs,
+    /// besides the key the wizard offers for the agent's store: headers,
+    /// query parameters, Vertex's `accessToken`.
+    pub credentials: Vec<String>,
+}
+
 /// The user's provider entry `def` as the agent's own provider gets it
-/// (#274): [`without_secrets`], the classifier's allowlist, and besides
-/// it [`OWN_SETTINGS_KEPT`]; `body`, `options`, `cache`, `compaction` and
-/// `compatibility`, and each model's `body`, `options` and `variants`,
-/// without credential-named fields or strings that read the environment
-/// or a file; and `swap` when nothing in it reads one or names a key.
-/// `headers`, `queryParams` and every credential go. A key `{env:VAR}`
-/// becomes `VAR` in `env`, the variables its key is read from, so a
-/// service environment that sets it still serves: no secret is copied,
-/// and the agent's key comes from its own environment or its own store.
-pub fn own_provider_entry(provider: &str, def: &Value) -> Value {
+/// (#274), and what it leaves out: [`without_secrets`], the classifier's
+/// allowlist, and besides it [`OWN_SETTINGS_KEPT`]; `body`, `options`,
+/// `cache`, `compaction` and `compatibility`, and each model's `body`,
+/// `options` and `variants`, scrubbed ([`Scrub`]); the headers that
+/// don't look secret ([`header_kept`]); and `swap` when nothing in it
+/// looks like a key ([`swap_kept`]). `queryParams` and every credential
+/// go. A key `{env:VAR}` becomes `VAR` in `env`, the variables its key is
+/// read from, so a service environment that sets it still serves: no
+/// secret is copied, and the agent's key comes from its own environment
+/// or its own store.
+pub fn own_copy(provider: &str, def: &Value) -> OwnCopy {
     let mut out = without_secrets(def);
-    let (Some(o), Some(out_o)) = (def.as_object(), out.as_object_mut()) else {
-        return out;
+    let mut scrub = Scrub {
+        gone: Vec::new(),
+        headers: Vec::new(),
+        key_header: ["apiKeyHeader", "api_key_header"]
+            .iter()
+            .find_map(|k| def["settings"][*k].as_str().map(str::to_string)),
     };
+    let mut credentials = Vec::new();
+    let Some(o) = def.as_object() else {
+        return OwnCopy {
+            entry: out,
+            left_out: Vec::new(),
+            headers: Vec::new(),
+            credentials,
+        };
+    };
+    let out_o = out.as_object_mut().unwrap();
     if let Some(settings) = o.get("settings").and_then(Value::as_object) {
         let mut kept = Map::new();
         for (k, v) in settings {
@@ -1900,7 +2092,9 @@ pub fn own_provider_entry(provider: &str, def: &Value) -> Value {
                 _ => !matches!(v, Value::String(s) if substituted(s)),
             };
             if keep {
-                kept.insert(k.clone(), scrubbed(v));
+                if let Some(v) = scrub.clean(v, &format!("settings.{k}")) {
+                    kept.insert(k.clone(), v);
+                }
             }
         }
         if !kept.is_empty() {
@@ -1909,15 +2103,35 @@ pub fn own_provider_entry(provider: &str, def: &Value) -> Value {
                 s.extend(kept);
             }
         }
+        for k in ["accessToken", "access_token"] {
+            if settings.contains_key(k) {
+                credentials.push(format!("settings.{k}"));
+            }
+        }
+        for k in ["queryParams", "query_params"] {
+            if let Some(q) = settings.get(k).and_then(Value::as_object) {
+                credentials.extend(q.keys().map(|n| format!("query parameter {n}")));
+            }
+        }
     }
     for k in OWN_ENTRY_KEPT {
         if let Some(v) = o.get(*k) {
-            out_o.insert(k.to_string(), scrubbed(v));
+            if let Some(v) = scrub.clean(v, k) {
+                out_o.insert(k.to_string(), v);
+            }
+        }
+    }
+    if let Some(h) = o.get("headers") {
+        if let Some(h) = scrub.headers(h, "headers") {
+            if h.as_object().is_some_and(|m| !m.is_empty())
+                || h.as_array().is_some_and(|a| !a.is_empty())
+            {
+                out_o.insert("headers".into(), h);
+            }
         }
     }
     if let Some(swap) = o.get("swap") {
-        let text = swap.to_string();
-        if !substituted(&text) && !secret_text(&text) {
+        if swap_kept(swap) {
             out_o.insert("swap".into(), swap.clone());
         }
     }
@@ -1932,7 +2146,9 @@ pub fn own_provider_entry(provider: &str, def: &Value) -> Value {
             };
             for k in OWN_MODEL_KEPT {
                 if let Some(v) = m.get(*k) {
-                    dst.insert(k.to_string(), scrubbed(v));
+                    if let Some(v) = scrub.clean(v, &format!("models.{id}.{k}")) {
+                        dst.insert(k.to_string(), v);
+                    }
                 }
             }
         }
@@ -1966,30 +2182,74 @@ pub fn own_provider_entry(provider: &str, def: &Value) -> Value {
             }
         }
     }
-    out
-}
-
-/// What the user's provider entry `def` has that the agent's own copy
-/// ([`own_provider_entry`]) leaves out, by name (`headers`,
-/// `settings.apiKey`, …), for the review; never a value.
-pub fn own_entry_left_out(provider: &str, def: &Value) -> Vec<String> {
-    let out = own_provider_entry(provider, def);
-    let Some(o) = def.as_object() else {
-        return Vec::new();
-    };
-    let mut gone: Vec<String> = o
+    // What's gone: whole fields and settings, then what scrubbing took.
+    let mut left_out: Vec<String> = o
         .keys()
         .filter(|k| *k != "settings" && out.get(k.as_str()).is_none())
         .cloned()
         .collect();
     if let Some(s) = o.get("settings").and_then(Value::as_object) {
-        gone.extend(
+        left_out.extend(
             s.keys()
                 .filter(|k| out["settings"].get(k.as_str()).is_none())
                 .map(|k| format!("settings.{k}")),
         );
     }
-    gone
+    for g in scrub.gone {
+        if !left_out.contains(&g) {
+            left_out.push(g);
+        }
+    }
+    credentials.extend(scrub.headers.iter().map(|h| format!("header {h}")));
+    let mut headers = Vec::new();
+    collect_headers(&out, &mut headers);
+    OwnCopy {
+        entry: out,
+        left_out,
+        headers,
+        credentials,
+    }
+}
+
+/// The names of every header in `v`, wherever they are.
+fn collect_headers(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o {
+                if normalized(k) == "headers" {
+                    let names: Vec<String> = match x {
+                        Value::Object(h) => h.keys().cloned().collect(),
+                        Value::Array(a) => a
+                            .iter()
+                            .filter_map(|p| p.get(0).and_then(Value::as_str).map(str::to_string))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    for n in names {
+                        if !out.contains(&n) {
+                            out.push(n);
+                        }
+                    }
+                } else {
+                    collect_headers(x, out);
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| collect_headers(x, out)),
+        _ => {}
+    }
+}
+
+/// The user's provider entry `def` as the agent's own provider gets it
+/// ([`own_copy`]).
+pub fn own_provider_entry(provider: &str, def: &Value) -> Value {
+    own_copy(provider, def).entry
+}
+
+/// What the user's provider entry `def` has that the agent's own copy
+/// leaves out, by name ([`OwnCopy::left_out`]).
+pub fn own_entry_left_out(provider: &str, def: &Value) -> Vec<String> {
+    own_copy(provider, def).left_out
 }
 
 /// Where the user's config gives a provider's key (#274).
@@ -2009,15 +2269,16 @@ pub enum KeyRef {
 /// agent's own copy leaves out (#274).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigKey {
-    /// The setting, as written (`apiKey`, `api_key`, Snowflake's `token`).
+    /// The setting, as written (`apiKey`, `api_key`, Snowflake's `token`,
+    /// SAP's `serviceKey`).
     pub setting: String,
     pub from: KeyRef,
     /// Its value as the user's own Telchar reads it here, if it reads one.
     pub value: Option<String>,
 }
 
-/// The key the user's entry `def` for `provider` gives (`apiKey`, or
-/// Snowflake's `token`), read as the user's own Telchar reads it: `{env:}`
+/// The key the user's entry `def` for `provider` gives ([`key_settings`],
+/// the first set), read as the user's own Telchar reads it: `{env:}`
 /// through `env`, `{file:}` with `~/` the user's `home` and other paths
 /// relative to their config folder `base`. `None` when it gives none.
 pub fn config_key(

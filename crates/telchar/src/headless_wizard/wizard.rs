@@ -140,7 +140,7 @@ pub trait Backend {
     fn config_key(&self, provider: &str) -> Option<agents::ConfigKey>;
     /// What the user's entry for `provider` has that the agent's copy
     /// leaves out, by name (#274).
-    fn left_out(&self, provider: &str) -> Vec<String>;
+    fn own_copy(&self, provider: &str) -> Option<agents::OwnCopy>;
 }
 
 /// How an agent signs in to auto mode's classifier's provider (D113).
@@ -761,12 +761,25 @@ impl Wizard {
                 format!("remove its saved sign-in for {p} (each check then fails)")
             }
             (Source::Config, _) => match &self.own_key {
+                Some(agents::ConfigKey {
+                    from: agents::KeyRef::Env(v),
+                    ..
+                }) => format!(
+                    "your shell's current ${v}, saved in its own auth store (a copy: changing ${v} later doesn't change it)"
+                ),
                 Some(k) => format!(
                     "the key your telchar.json gives it ({}), saved in its own auth store",
                     Self::own_key_where(k)
                 ),
                 None => s.label().to_string(),
             },
+            (Source::NoKey, _) if self.own_key_from_env() => {
+                let v = match self.own_key.as_ref().map(|k| &k.from) {
+                    Some(agents::KeyRef::Env(v)) => v.clone(),
+                    _ => String::new(),
+                };
+                format!("no: it reads ${v} from its service's environment, as your config does")
+            }
             _ => s.label().to_string(),
         }
     }
@@ -1091,7 +1104,11 @@ impl Wizard {
                     }
                 }
             }
-            if self.config_key_offered() {
+            // The config's key, first (the default) when it moved out of
+            // its config; one read from a variable stays in its config as
+            // that variable, so saving your shell's value is a choice
+            // after the others.
+            if self.config_key_offered() && !self.own_key_from_env() {
                 v.push(Source::Config);
             }
         }
@@ -1112,10 +1129,24 @@ impl Wizard {
             } else {
                 Source::Skip
             });
+        } else if self.config_key_offered() && self.own_key_from_env() {
+            if self.method_kind().is_none() {
+                v.push(Source::NoKey);
+            }
+            v.push(Source::Config);
         } else if self.method_kind().is_none() && v.contains(&Source::Config) {
             v.push(Source::NoKey);
         }
         v
+    }
+
+    /// Whether the user's config reads the provider's key from a variable
+    /// (`{env:VAR}`), which the agent's config names in its `env` instead.
+    fn own_key_from_env(&self) -> bool {
+        matches!(
+            self.own_key.as_ref().map(|k| &k.from),
+            Some(agents::KeyRef::Env(_))
+        )
     }
 
     /// Whether the agent's sign-in step offers the key the user's config
@@ -1138,16 +1169,21 @@ impl Wizard {
 
     /// The agent's own sign-in as saving takes it, and whether it's the
     /// key the user's config gives (#274): what was drafted, except that
-    /// keeping a sign-in the store doesn't have, with that key readable
-    /// here (changing an agent saved when keys were copied, straight to
-    /// the review, or a provider with no other way in), saves that key,
-    /// as the sign-in step's default does.
+    /// keeping a sign-in the store doesn't have, with that key written in
+    /// or read from a file here (changing an agent saved when keys were
+    /// copied, straight to the review, or a provider with no other way
+    /// in), saves that key, as the sign-in step's default does. A key read
+    /// from a variable never is: its config reads that variable still.
     pub fn main_cred(&self, b: &dyn Backend) -> (Cred, bool) {
         if self.cred == Cred::Keep {
             if let Some(p) = self.a.provider.as_deref().filter(|p| {
                 *p != telchar_core::providers::claude_agent::ID && !b.has_login(&self.a.name, p)
             }) {
-                if let Some(v) = b.config_key(p).and_then(|k| k.value) {
+                if let Some(v) = b
+                    .config_key(p)
+                    .filter(|k| !matches!(k.from, agents::KeyRef::Env(_)))
+                    .and_then(|k| k.value)
+                {
                     return (Cred::Key(Secret(v)), true);
                 }
             }
@@ -1209,6 +1245,7 @@ impl Wizard {
                             .copied()
                             .find(|s| !matches!(s, Source::Keep | Source::Config))
                             .unwrap_or(Source::Paste),
+                        Cred::Key(_) if sources.contains(&Source::Config) => Source::Config,
                         // Else the key the user's config gives, when it
                         // does (#274): yes by default.
                         _ => sources.first().copied().unwrap_or(Source::Paste),
@@ -2705,7 +2742,7 @@ impl Wizard {
                     ),
                     (_, None) => "and it couldn't be read here, so nothing was saved for it: sign it in at step 4".to_string(),
                     (agents::KeyRef::Env(v), Some(_)) => format!(
-                        "you chose not to save it in its store: it has a key only if its service's environment sets ${v}"
+                        "its config reads ${v} from its service's environment instead, as yours does; your shell's value isn't saved in its store unless you choose so at step 4"
                     ),
                     (_, Some(_)) => "you chose not to save it in its store, so it has no key for it".to_string(),
                 };
@@ -2714,11 +2751,25 @@ impl Wizard {
                 ));
             }
         }
-        let gone = b.left_out(p);
-        if !gone.is_empty() {
+        let Some(copy) = b.own_copy(p) else {
+            return out;
+        };
+        if !copy.credentials.is_empty() {
             out.push(format!(
-                "Not copied    from your entry for {p}: {} (keys, headers and query parameters stay out of its config; its key comes from its own sign-in)",
-                gone.join(", ")
+                "Its key       not copied, as each may hold a key: {}. If {p} needs one, its key must come from its own sign-in: sign it in at step 4, and for a header of its own set apiKeyHeader in your telchar.json",
+                copy.credentials.join(", ")
+            ));
+        }
+        if !copy.headers.is_empty() {
+            out.push(format!(
+                "Headers       copied from your entry for {p} (their names don't look secret): {}",
+                copy.headers.join(", ")
+            ));
+        }
+        if !copy.left_out.is_empty() {
+            out.push(format!(
+                "Not copied    from your entry for {p}: {} (keys, secret-looking headers and query parameters stay out of its config; its key comes from its own sign-in)",
+                copy.left_out.join(", ")
             ));
         }
         out
@@ -3238,12 +3289,30 @@ impl Wizard {
                         out.push(plain(s));
                     }
                 }
-                if self.screen == Screen::Credential && self.config_key_offered() {
+                if self.screen == Screen::Credential
+                    && self.config_key_offered()
+                    && !self.own_key_from_env()
+                {
                     if let Some(k) = &self.own_key {
                         out.push(plain(format!(
                             "Your telchar.json gives {} a key, {}. The agent's config doesn't copy keys: save it in the agent's own auth store, and it signs in with it.",
                             self.a.provider.clone().unwrap_or_default(),
                             Self::own_key_where(k)
+                        )));
+                    }
+                }
+                if self.screen == Screen::Credential
+                    && self.config_key_offered()
+                    && self.own_key_from_env()
+                {
+                    if let Some(agents::ConfigKey {
+                        from: agents::KeyRef::Env(v),
+                        ..
+                    }) = &self.own_key
+                    {
+                        out.push(plain(format!(
+                            "Your telchar.json reads {}'s key from ${v}: the agent's config reads ${v} from its service's environment the same way. Saving your shell's current value in its own store is a choice below.",
+                            self.a.provider.clone().unwrap_or_default()
                         )));
                     }
                 }

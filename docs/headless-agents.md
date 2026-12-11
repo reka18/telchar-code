@@ -132,17 +132,22 @@ agent, each screen shows its answers; its name can't change.
      Code its answers say what to run at a terminal;
    - an OAuth login runs in the browser when you save;
    - changing an agent, "keep its saved sign-in" is offered;
-   - when your config gives the provider a key (`apiKey`, or Snowflake's
-     `token`: written in, `{env:VAR}` or `{file:PATH}`) that reads a value
-     here, "the key your telchar.json gives it, saved in its own auth
-     store" is offered first, so it is the default (after "keep its saved
-     sign-in" when there is one). The agent's config never gets that key
-     ([Its provider entry](#its-provider-entry)): this is how an agent
-     that relied on it keeps it. A provider with no other way in the
-     wizard offers is asked this alone, with "no: don't save it". An
-     agent opened straight to the review (`r` on the dashboard) with no
-     sign-in in its store gets that key the same way, and the review says
-     so;
+   - when your config gives the provider a key (`apiKey`; Snowflake's
+     `token`, read before it; SAP AI Core's `serviceKey`) written in or
+     read from a file (`{file:PATH}`), "the key your telchar.json gives
+     it, saved in its own auth store" is offered first, so it is the
+     default (after "keep its saved sign-in" when there is one). The
+     agent's config never gets that key ([Its provider
+     entry](#its-provider-entry)): this is how an agent that relied on it
+     keeps it. A provider with no other way in the wizard offers is asked
+     this alone, with "no: don't save it". An agent opened straight to
+     the review (`r` on the dashboard) with no sign-in in its store gets
+     that key the same way, and the review says so. A key read from a
+     variable (`{env:VAR}`) is different: the agent's config reads `VAR`
+     from its service's environment as yours does, so nothing is saved by
+     default, and straight to the review never. Saving "your shell's
+     current $VAR" in its store is offered last, as a choice: a copy,
+     which changing the variable later doesn't change;
    - then the model, newest first (type to narrow the list, or type an
      id when none is listed), and that model's own effort levels.
 
@@ -409,35 +414,58 @@ sign-in (its auth store) or its own environment, never from text in its
 config. Kept, as for the classifier: `name`, `local`, `protocol`, `env`
 (the variables' names) and `models`, and the settings that say where
 and how to reach it. Kept besides, because the agent's own requests and
-sign-in need them and none holds a key:
+sign-in need them:
 
 - `apiKeyHeader`, when it's a plain header name: the key from its store
   goes in that header;
 - `clientId`, `oauthScope` and `register`: its own browser or device
   sign-in reads them;
 - the settings `quota` and `cache`;
+- `headers`, one by one: a header is copied when its name doesn't look
+  secret and its value reads no variable or file, doesn't start with
+  `Bearer ` or `Basic ` and doesn't look like a key (`sk-…`, 32 or more
+  hex digits, or 40 or more base64 characters mixing digits and both
+  cases). A name looks secret when it has `auth` in it
+  (`Authorization`, `cf-aig-authorization`, `X-Auth-…`), ends in `key`,
+  `token` or `secret` (`x-api-key`, `api-key`), has `apikey`,
+  `password`, `credential`, `cookie` or `bearer` in it, or is the
+  entry's own `apiKeyHeader`. **A key in a harmlessly named header with
+  a harmless-looking value is copied:** name such a header plainly (say
+  `X-Gateway-Key`), or put the key in the agent's store and name its
+  header with `apiKeyHeader`;
 - `body`, `options`, `cache`, `compaction` and `compatibility`, and each
-  model's `body`, `options` and `variants` (its effort levels), without
-  any field whose name says it holds a credential (`apiKey`, `token`,
-  `secret`, `password`, `authorization`, `headers`, …; never a count such
-  as `max_tokens`) and without any value that reads the environment or a
-  file;
-- `swap`, unless anything in it reads the environment or a file or
-  mentions a key (`--api-key`, a token): then all of it goes, never part
-  of a command.
+  model's `body`, `options` (also spelled `settings`) and `variants` (its
+  effort levels), at any depth without: a field whose name says it holds
+  a credential (`apiKey`, `secret`, `password`, `authorization`,
+  `credential`, `cookie`, any name ending in `token` or `key` except
+  `prompt_cache_key`, `cache_key`, `idempotency_key` and the like; never
+  a count such as `max_tokens`), a header that isn't copied by the rule
+  above (as an object or a list of `[name, value]` pairs), a value that
+  reads the environment or a file; and with every URL's userinfo, query
+  and fragment taken off;
+- `swap`, whole, unless anything in it reads the environment or a file,
+  has `key`, `pass`, `token`, `secret`, `auth` or `bearer` in it (any
+  case), passes `-u user:password` (a `-u` whose next word has a colon),
+  or looks like a key as above: then all of it goes, never part of a
+  command.
 
 Left out: `apiKey`, Snowflake's `token`, Vertex's `accessToken`, SAP's
-`serviceKey`, `queryParams`, `headers` (any of them may carry a key),
-and every other value that reads the environment or a file. A key read
-from a variable, `"apiKey": "{env:VAR}"`, becomes `VAR` in `env`, so an
-agent whose service environment sets `VAR` still has its key. SAP AI
-Core reads its service key only from `settings.serviceKey` or
-`AICORE_SERVICE_KEY`, not from an auth store, so an SAP agent needs that
-variable in its service's environment; Vertex's `accessToken` is a
-short-lived token, never one to copy. The
-review's `Not copied` line names what of your entry is left out (names,
-never values), and its `Its key` line says when the agent has no key of
-its own because of it.
+`serviceKey`, `queryParams`, and every other value that reads the
+environment or a file. A key read from a variable, `"apiKey":
+"{env:VAR}"` (or SAP's `serviceKey`, Snowflake's `token`), becomes `VAR`
+in `env`, so an agent whose service environment sets `VAR` still has its
+key. SAP AI Core reads a service key saved as its key in the agent's
+store when `AICORE_SERVICE_KEY` and `settings.serviceKey` aren't there,
+so the wizard offers your `serviceKey` for its store as it does `apiKey`.
+Vertex's `accessToken` is a short-lived token, never one to copy.
+
+The review says what went in and what didn't, by name, never a value:
+`Headers` lists every header copied; `Not copied` lists what of your
+entry is left out, nested fields included (`headers.Authorization`,
+`body.user_token`); and `Its key` lists what was left out that may be a
+credential the provider needs (each header left out, each query
+parameter, Vertex's `accessToken`), and says when the agent has no key
+of its own because the one your config gives wasn't saved.
 
 Agents saved before this keep the entry copied then, key included,
 until the wizard saves them again: then the entry is rewritten through

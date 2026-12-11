@@ -2535,7 +2535,8 @@ fn the_agents_own_provider_is_copied_without_any_credential() {
     assert_eq!(out["options"], json!({}));
     assert_eq!(
         out["models"]["small"],
-        json!({"limit": {"context": 1000}, "body": {}, "options": {}, "variants": {"x": {}}})
+        json!({"limit": {"context": 1000}, "body": {}, "options": {}, "settings": {},
+               "variants": {"x": {"headers": {}}}})
     );
 
     // Request shaping is kept, credential-named fields out of it.
@@ -2544,7 +2545,7 @@ fn the_agents_own_provider_is_copied_without_any_credential() {
                      "apiKeyHeader": "X-Gateway-Key", "cache": true, "quota": false},
         "headers": {"X-Title": "on"},
         "body": {"max_tokens": 900, "user_token": "lit-user-token"},
-        "options": {"serviceTier": "flex", "headers": {"x": "lit-h"}},
+        "options": {"serviceTier": "flex", "headers": {"Authorization": "lit-h"}},
         "cache": {"ttl": "5m"},
         "compatibility": {"developer_role": false},
         "swap": {"use": ["server", "load", "{model}", "--api-key", "lit-swap-key"]},
@@ -2571,7 +2572,12 @@ fn the_agents_own_provider_is_copied_without_any_credential() {
     assert_eq!(out["settings"]["cache"], true);
     assert_eq!(out["settings"]["quota"], false);
     assert_eq!(out["body"], json!({"max_tokens": 900}));
-    assert_eq!(out["options"], json!({"serviceTier": "flex"}));
+    assert_eq!(
+        out["options"],
+        json!({"serviceTier": "flex", "headers": {}})
+    );
+    // A header whose name doesn't look secret is copied.
+    assert_eq!(out["headers"], json!({"X-Title": "on"}));
     assert_eq!(out["cache"], json!({"ttl": "5m"}));
     assert_eq!(out["compatibility"], json!({"developer_role": false}));
     // A swap command that passes a key goes whole, never cut up.
@@ -2584,7 +2590,8 @@ fn the_agents_own_provider_is_copied_without_any_credential() {
     assert_eq!(
         m["variants"],
         json!({"high": {"options": {"reasoningEffort": "high"},
-                        "body": {"thinking": {"budget_tokens": 8000}}}})
+                        "body": {"thinking": {"budget_tokens": 8000}},
+                        "headers": {}}})
     );
     // A key header that isn't a header name goes.
     let out = own_provider_entry(
@@ -2603,6 +2610,173 @@ fn the_agents_own_provider_is_copied_without_any_credential() {
             .api_key_header
             .as_deref(),
         Some("X-Gateway-Key")
+    );
+}
+
+/// #274 (review): headers are copied one by one, as an object or a list
+/// of pairs, when the name doesn't look secret and the value reads no
+/// variable or file, isn't `Bearer`/`Basic` and doesn't look like a key;
+/// never the entry's key header. Names ending in `key` are secret but
+/// for `prompt_cache_key` and the like; URLs anywhere kept lose their
+/// userinfo and query; the model's `settings` (its options) is kept
+/// scrubbed; and every removal, nested too, is named.
+#[test]
+fn headers_names_urls_and_nested_removals_in_the_agents_copy() {
+    let def = json!({
+        "settings": {"apiKeyHeader": "X-Gw"},
+        "headers": {
+            "X-Title": "my agents", "HTTP-Referer": "https://example.invalid/app",
+            "Authorization": "lit-auth", "cf-aig-authorization": "lit-cf", "Cookie": "lit-cookie",
+            "x-api-key": "lit-xak", "api-key": "lit-ak", "X-Session-Token": "lit-st",
+            "X-Client-Secret": "lit-cs", "X-Auth-User": "lit-au", "X-Gw": "lit-gw",
+            "X-Plain": "Bearer lit-bearer", "X-Env": "{env:LIT_ENV}",
+            "X-Hex": "0123456789abcdef0123456789abcdef", "X-Sk": "sk-lit-sk"
+        },
+        "body": {
+            "prompt_cache_key": "agent-cache", "private_key": "lit-pk", "signing-key": "lit-sk2",
+            "callback": "https://user:lit-pass@hooks.example.invalid/cb?sig=lit-sig",
+            "nested": {"deep": {"secretKey": "lit-deep"}}
+        },
+        "models": {"m": {
+            "settings": {"reasoningEffort": "low", "apiKey": "lit-model-key"},
+            "variants": {"fast": {"headers": [["X-Mode", "fast"], ["Authorization", "lit-pair"]]}}
+        }}
+    });
+    let c = own_copy("gw", &def);
+    let text = c.entry.to_string();
+    assert!(!text.contains("lit-"), "{text}");
+    assert_eq!(
+        c.entry["headers"],
+        json!({"X-Title": "my agents", "HTTP-Referer": "https://example.invalid/app"})
+    );
+    assert_eq!(c.entry["body"]["prompt_cache_key"], "agent-cache");
+    assert_eq!(
+        c.entry["body"]["callback"],
+        "https://hooks.example.invalid/cb"
+    );
+    assert_eq!(c.entry["body"]["nested"], json!({"deep": {}}));
+    assert_eq!(
+        c.entry["models"]["m"]["settings"],
+        json!({"reasoningEffort": "low"})
+    );
+    assert_eq!(
+        c.entry["models"]["m"]["variants"]["fast"]["headers"],
+        json!([["X-Mode", "fast"]])
+    );
+    assert_eq!(c.headers, ["HTTP-Referer", "X-Title", "X-Mode"]);
+    for h in [
+        "Authorization",
+        "cf-aig-authorization",
+        "Cookie",
+        "x-api-key",
+        "api-key",
+        "X-Session-Token",
+        "X-Client-Secret",
+        "X-Auth-User",
+        "X-Gw",
+        "X-Plain",
+        "X-Env",
+        "X-Hex",
+        "X-Sk",
+    ] {
+        assert!(
+            c.credentials.contains(&format!("header {h}")),
+            "{h}: {:?}",
+            c.credentials
+        );
+        assert!(
+            c.left_out.contains(&format!("headers.{h}")),
+            "{h}: {:?}",
+            c.left_out
+        );
+    }
+    for gone in [
+        "body.private_key",
+        "body.signing-key",
+        "body.nested.deep.secretKey",
+        "body.callback (its URL's userinfo, query or fragment)",
+        "models.m.settings.apiKey",
+        "models.m.variants.fast.headers.Authorization",
+    ] {
+        assert!(
+            c.left_out.contains(&gone.to_string()),
+            "{gone}: {:?}",
+            c.left_out
+        );
+    }
+    assert!(
+        c.left_out.iter().all(|g| !g.contains("lit-")),
+        "{:?}",
+        c.left_out
+    );
+    // Vertex's access token and query parameters are named as credentials.
+    let c = own_copy(
+        "gw",
+        &json!({"settings": {"accessToken": "lit-at", "queryParams": {"sig": "lit-q"}}}),
+    );
+    assert_eq!(
+        c.credentials,
+        ["settings.accessToken", "query parameter sig"]
+    );
+}
+
+/// #274 (review): `swap` is copied whole, or not at all when anything in
+/// it reads the environment or a file, mentions a key, a password or a
+/// token, passes `-u user:password`, or looks like a key.
+#[test]
+fn swap_is_refused_when_anything_in_it_may_be_a_key() {
+    let ok = json!({"list": ["llama-swap", "list"], "use": ["llama-swap", "load", "{model}"]});
+    assert_eq!(own_provider_entry("gw", &json!({"swap": ok}))["swap"], ok);
+    for bad in [
+        json!({"use": ["srv", "--key", "x", "{model}"]}),
+        json!({"use": ["srv", "--password=x", "{model}"]}),
+        json!({"use": ["srv", "--pass", "x"]}),
+        json!({"use": ["curl", "-u", "me:pw", "http://127.0.0.1:1/load"]}),
+        json!({"use": ["curl", "-ume:pw", "http://127.0.0.1:1/load"]}),
+        json!({"use": ["srv", "sk-abc"]}),
+        json!({"use": ["srv", "0123456789abcdef0123456789abcdef"]}),
+        json!({"use": ["srv", "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2Yz3Ab"]}),
+        json!({"use": ["srv", "{env:X}"]}),
+        json!({"use": ["srv", "--auth", "x"]}),
+    ] {
+        let out = own_provider_entry("gw", &json!({"swap": bad.clone()}));
+        assert!(out.get("swap").is_none(), "{bad}: {out}");
+    }
+}
+
+/// #274 (review): SAP AI Core's `serviceKey` is the key the wizard offers
+/// for the agent's store (its Telchar reads a service key saved as its
+/// key), and a `{env:VAR}` one becomes a key variable; Snowflake's
+/// `token` is read before its `apiKey`, as Snowflake reads them.
+#[test]
+fn saps_service_key_and_snowflakes_token_order() {
+    let w = world();
+    let none = |_: &str| None;
+    let k = config_key(
+        crate::providers::sap::ID,
+        &json!({"settings": {"serviceKey": "{\"clientid\": \"x\"}"}}),
+        &w.home,
+        &w.home,
+        &none,
+    )
+    .unwrap();
+    assert_eq!(k.setting, "serviceKey");
+    let out = own_provider_entry(
+        crate::providers::sap::ID,
+        &json!({"settings": {"serviceKey": "{env:SAP_KEY}"}}),
+    );
+    assert_eq!(out["env"], json!(["SAP_KEY"]));
+    let k = config_key(
+        crate::providers::snowflake::ID,
+        &json!({"settings": {"apiKey": "lit-api", "token": "lit-token"}}),
+        &w.home,
+        &w.home,
+        &none,
+    )
+    .unwrap();
+    assert_eq!(
+        (k.setting.as_str(), k.value.as_deref()),
+        ("token", Some("lit-token"))
     );
 }
 

@@ -731,12 +731,11 @@ impl Backend for Real {
         })
     }
 
-    fn left_out(&self, provider: &str) -> Vec<String> {
+    fn own_copy(&self, provider: &str) -> Option<agents::OwnCopy> {
         self.user
             .providers
             .get(provider)
-            .map(|def| agents::own_entry_left_out(provider, def))
-            .unwrap_or_default()
+            .map(|def| agents::own_copy(provider, def))
     }
 
     fn secrets_ok(&self, server: &str) -> Result<(), String> {

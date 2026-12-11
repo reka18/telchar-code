@@ -1132,7 +1132,8 @@ async fn own_key_run(
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agents_own_requests_carry_the_key_from_its_store() {
     let (config, headers) = own_key_run(
-        json!({"settings": {"apiKey": "lit-USER-key"}, "headers": {"X-Extra": "lit-HEADER"}}),
+        json!({"settings": {"apiKey": "lit-USER-key"},
+               "headers": {"X-Session-Token": "lit-HEADER", "X-Title": "plain-title"}}),
         Some("lit-USER-key"),
         &[],
     )
@@ -1147,6 +1148,13 @@ async fn an_agents_own_requests_carry_the_key_from_its_store() {
     assert!(!config.contains("lit-HEADER"), "{config}");
     assert!(
         headers.iter().all(|(_, v)| !v.contains("lit-HEADER")),
+        "{headers:?}"
+    );
+    // A header whose name doesn't look secret is copied, and sent.
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k == "x-title" && v == "plain-title"),
         "{headers:?}"
     );
 }

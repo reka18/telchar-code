@@ -292,12 +292,11 @@ impl Backend for Fake {
             &|v| self.env.get(v).cloned(),
         )
     }
-    fn left_out(&self, provider: &str) -> Vec<String> {
+    fn own_copy(&self, provider: &str) -> Option<agents::OwnCopy> {
         self.setup
             .providers
             .get(provider)
-            .map(|def| agents::own_entry_left_out(provider, def))
-            .unwrap_or_default()
+            .map(|def| agents::own_copy(provider, def))
     }
     fn classifier(&self, a: &Answers) -> ClassifierView {
         let l = Layout::new(&self.root, "worker").unwrap();
@@ -2802,19 +2801,33 @@ fn a_key_in_your_config_is_offered_for_the_agents_store_by_default() {
     assert_eq!(w.source, Source::Paste);
 }
 
-/// #274: a key read from a variable or a file is offered the same way,
-/// read here as the user's own Telchar reads it; one that reads nothing
-/// here (a variable not set) isn't offered.
+/// #274: a key read from a file is offered the same way, read here as
+/// the user's own Telchar reads it. One read from a variable stays in the
+/// agent's config as that variable, so saving the shell's current value
+/// is only a choice, after the others and worded as a copy of it; one
+/// that reads nothing here (a variable not set) isn't offered.
 #[test]
 fn a_key_your_config_reads_from_a_variable_or_a_file_is_offered_too() {
     let mut b = fake();
     b.setup = keyed_setup(&b, serde_json::json!({"apiKey": "{env:MY_KEY}"}));
     let mut w = Wizard::new(&b, None, None);
     to_signin(&mut w, &b, "gate");
+    assert_eq!(w.source, Source::Paste, "not the default");
+    assert_eq!(
+        w.sources(&b),
+        [Source::Paste, Source::EnvVar, Source::Config]
+    );
+    let shown = text(&w, &b);
+    assert!(
+        shown.contains("Your telchar.json reads gateway's key from $MY_KEY"),
+        "{shown}"
+    );
+    to_row(&mut w, &b, RowId::CredSource);
+    press(&mut w, &b, KeyCode::Left);
     assert_eq!(w.source, Source::Config);
     let shown = text(&w, &b);
     assert!(
-        shown.contains("in $MY_KEY (settings.apiKey reads it)"),
+        shown.contains("your shell's current $MY_KEY, saved in its own auth store"),
         "{shown}"
     );
     enter(&mut w, &b);
@@ -2923,4 +2936,110 @@ fn a_provider_with_no_way_in_is_offered_its_config_key_or_none() {
     let mut w = Wizard::new(&b, None, None);
     to_signin(&mut w, &b, "plain");
     assert_eq!(w.screen, Screen::Model, "{}", w.note);
+}
+
+/// #274: straight to the review, a key the user's config reads from a
+/// variable set in their shell is not saved in the agent's store: its
+/// config reads that variable from its service's environment, as the
+/// user's does, and the review says so.
+#[test]
+fn a_variable_key_is_never_saved_on_the_way_straight_to_the_review() {
+    let mut b = fake();
+    b.setup = keyed_setup(&b, serde_json::json!({"apiKey": "{env:MY_KEY}"}));
+    assert!(b.env.contains_key("MY_KEY"));
+    let mut a = Answers::new("worker");
+    a.add_repository(agents::Repository::named_from(b.repo.clone()));
+    a.provider = Some("gateway".into());
+    a.model = Some("m-new".into());
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    w.open_repositories(&b);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review, "{}", w.note);
+    assert_eq!(w.plan(&b).unwrap().cred, Cred::Keep);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains(
+            "its config reads $MY_KEY from its service's environment instead, as yours does"
+        ),
+        "{review}"
+    );
+    assert!(!review.contains("from-env-SECRET"), "{review}");
+}
+
+/// #274: SAP AI Core's service key, and Snowflake's token, are offered as
+/// `apiKey` is: SAP (no way in the wizard offers) straight to the review
+/// gets its `serviceKey` saved; Snowflake's sign-in step offers its
+/// `token`, which it reads before `apiKey`.
+#[test]
+fn saps_service_key_and_snowflakes_token_are_offered() {
+    let mut b = fake();
+    let cfg = serde_json::json!({"providers": {
+        "sap-ai-core": {"settings": {"serviceKey": "{\"clientid\": \"lit-SAP-key\"}"}},
+        "snowflake-cortex": {"settings": {"account": "acct", "apiKey": "lit-SF-api",
+                                          "token": "lit-SF-token"}}
+    }});
+    b.setup = agents::UserSetup::from_config_text(
+        &cfg.to_string(),
+        &b.home.join(".config/telchar"),
+        vec![b.home.clone()],
+    );
+    let mut a = Answers::new("worker");
+    a.add_repository(agents::Repository::named_from(b.repo.clone()));
+    a.provider = Some("sap-ai-core".into());
+    a.model = Some("m-new".into());
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    w.open_repositories(&b);
+    enter(&mut w, &b);
+    assert_eq!(
+        w.plan(&b).unwrap().cred,
+        Cred::Key(Secret("{\"clientid\": \"lit-SAP-key\"}".into()))
+    );
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains("written in settings.serviceKey"),
+        "{review}"
+    );
+
+    b.providers.push(ProviderRow {
+        id: "snowflake-cortex".into(),
+        name: "Snowflake Cortex".into(),
+        untested: true,
+        methods: vec![MethodRow {
+            label: "API key".into(),
+            kind: Kind::Key,
+        }],
+        key_page: None,
+        env_var: None,
+    });
+    let mut w = Wizard::new(&b, None, None);
+    to_signin(&mut w, &b, "snow");
+    assert_eq!(w.screen, Screen::Credential, "{}", w.note);
+    assert_eq!(w.source, Source::Config);
+    assert!(text(&w, &b).contains("written in settings.token"));
+    enter(&mut w, &b);
+    assert_eq!(w.cred, Cred::Key(Secret("lit-SF-token".into())));
+}
+
+/// #274: the review lists the headers copied (names that don't look
+/// secret) and, as credentials the provider may need, the ones left out.
+#[test]
+fn the_review_lists_headers_copied_and_left_out() {
+    let mut b = fake();
+    let mut setup = keyed_setup(&b, serde_json::json!({}));
+    setup.providers["gateway"]["headers"] =
+        serde_json::json!({"X-Title": "my agents", "X-Gateway-Key": "lit-H-key"});
+    b.setup = setup;
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_review_from(&mut w, &b);
+    let review = w.review(&b).join("\n");
+    assert!(
+        review.contains("Headers       copied from your entry for gateway (their names don't look secret): X-Title"),
+        "{review}"
+    );
+    assert!(
+        review.contains("Its key       not copied, as each may hold a key: header X-Gateway-Key"),
+        "{review}"
+    );
+    assert!(review.contains("headers.X-Gateway-Key"), "{review}");
+    assert!(!review.contains("lit-H-key"), "{review}");
 }
