@@ -657,6 +657,9 @@ struct ChatHandler {
     /// Claude Code's own tools (D96): the guard on the hosting files, and
     /// the folder relative paths resolve against.
     own: Option<(Guard, PathBuf)>,
+    /// The folder Claude Code runs in, which its suggested `/path` and
+    /// relative path rules start from (D116).
+    dir: Option<PathBuf>,
     /// The Telchar session the process serves now, whose relay shows
     /// Claude Code's prompts.
     session: Mutex<Option<String>>,
@@ -880,7 +883,7 @@ impl ChatHandler {
                 Err(_) => relay::refusal(request, relay::UNSHOWN_QUESTION, false),
             });
         }
-        let mut ask = relay::ask_of(request);
+        let mut ask = relay::ask_in(request, self.dir.as_deref());
         ask.by = by.clone();
         // Only a person's refusal stops the turn, and only the turn on
         // screen's: a prompt that failed to show is refused saying so.
@@ -1427,6 +1430,10 @@ impl Registry {
             tools: request.tools.clone(),
             cancelled: Mutex::default(),
             own,
+            dir: request
+                .directory
+                .clone()
+                .or_else(|| std::env::current_dir().ok()),
             session: Mutex::new(request.session_id.clone()),
             board: board.clone(),
         });
