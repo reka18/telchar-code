@@ -446,6 +446,15 @@ session's.
   a shell command naming even the session's own shared folder is
   refused: its Read tool reads the files instead. Like the host's files,
   this is checked before any rule.
+- **Claude Code's own rules say so too,** under Telchar's hook: Telchar
+  passes `Read` deny rules in `--settings` for every other session's
+  folder in the sessions folder, and for what's in this session's
+  beside its shared and artifacts folders; changes to the whole sessions
+  folder are denied as for the host's files. Claude Code has no
+  exception to a deny rule, so the sessions folder can't be denied whole
+  without denying the session's own shared folder too: the folders are
+  named one by one, as they are when Claude Code starts. A session
+  started later is kept out by Telchar's hook alone.
 - **What isn't caught** on Claude Code's own tools: a `Grep` or `Glob`
   from above the data folder (your home folder, say), which Telchar
   can't tell from any other search there.

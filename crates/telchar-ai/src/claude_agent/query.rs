@@ -68,34 +68,121 @@ pub struct Own {
     /// A read-only run: Claude Code's plan mode with its reading tools.
     pub read_only: bool,
     /// The paths no tool call may change (D92's hosting files): each a
-    /// path, or `<path>/*` for a folder's contents.
+    /// path, or `<path>/*` for a folder's contents; in the forms of
+    /// Telchar's guard ([`super::guard::Guard::new`]), carve-outs (`!…`)
+    /// and private folders (`?…`, `?!…`) included.
     pub protected: Vec<String>,
 }
 
 impl Own {
     /// The `--settings` Claude Code is given: the protected paths as deny
-    /// rules for its file tools, a second layer under Telchar's hook; and
-    /// in a read-only run every MCP tool denied ([`DENY_MCP`]), so no allow
-    /// rule, one "always" saved included, lets one act (D108, a small
-    /// exception to D97's "Claude Code's own protection only").
+    /// rules for its file tools, a second layer under Telchar's hook; the
+    /// private folders' paths ([`Own::protected`]'s `?…` entries, D105) as
+    /// `Read` deny rules (see [`private_reads`]); and in a read-only run
+    /// every MCP tool denied ([`DENY_MCP`]), so no allow rule, one "always"
+    /// saved included, lets one act (D108, a small exception to D97's
+    /// "Claude Code's own protection only").
+    ///
+    /// No rule starts with `?` or `!`. Claude Code reads a deny pattern
+    /// starting with `!` as a gitignore negation relative to the current
+    /// folder, which can't reach the `//` rules here, and has no other way
+    /// to make an exception to a deny: a deny always wins, over any allow.
+    /// So a carve-out (`!…`, `?!…`) is never a rule. A `!` carve-out (a
+    /// headless agent's `workspace`) is left to Telchar's hook; a `?!` one
+    /// is kept by denying the reads around it path by path instead of the
+    /// private folder whole.
     pub fn settings(&self) -> Value {
         let mut deny = Vec::new();
+        let mut push = |r: String| {
+            if !deny.contains(&r) {
+                deny.push(r);
+            }
+        };
+        let reopened: Vec<PathBuf> = self
+            .protected
+            .iter()
+            .filter_map(|e| e.strip_prefix("?!"))
+            .filter_map(private_folder)
+            .collect();
         for p in &self.protected {
+            if let Some(rest) = p.strip_prefix('?') {
+                if rest.starts_with('!') {
+                    continue;
+                }
+                let Some(dir) = private_folder(rest) else {
+                    continue;
+                };
+                let mut paths = Vec::new();
+                private_reads(&dir, &reopened, &mut paths);
+                for path in paths {
+                    let rule = rule_path(&path.display().to_string());
+                    push(format!("Read({rule})"));
+                    push(format!("Read({rule}/**)"));
+                }
+                continue;
+            }
+            if p.starts_with('!') {
+                continue;
+            }
             let rule = match p.strip_suffix("/*") {
                 Some(dir) => format!("{}/**", rule_path(dir)),
                 None => rule_path(p),
             };
             for tool in ["Edit", "Write", "NotebookEdit"] {
-                let r = format!("{tool}({rule})");
-                if !deny.contains(&r) {
-                    deny.push(r);
-                }
+                push(format!("{tool}({rule})"));
             }
         }
         if self.read_only {
             deny.push(DENY_MCP.to_string());
         }
         json!({"permissions": {"deny": deny}})
+    }
+}
+
+/// The folder a `?<path>/*` or `?!<path>/*` entry names (without its
+/// marker): an absolute path without a wildcard, as Telchar's guard reads
+/// them; `None` for any other form, which the guard skips too.
+fn private_folder(e: &str) -> Option<PathBuf> {
+    let p = e.strip_suffix("/*").unwrap_or(e).trim_end_matches('/');
+    let path = std::path::Path::new(p);
+    (!p.is_empty() && !p.contains('*') && path.is_absolute()).then(|| path.to_path_buf())
+}
+
+/// The paths whose reads Claude Code is told to deny for private folder
+/// `dir` (D105), into `out`: `dir` whole when no carve-out in `reopened`
+/// is inside it; otherwise, since a deny on `dir` would deny the
+/// carve-outs too, what is in `dir` now except the carve-outs and the
+/// folders on the way to them, which are looked into the same way. For
+/// the sessions' buckets: every other session's bucket (and the viewer's
+/// copies), and what is in this session's bucket except its `shared` and
+/// `artifacts`.
+///
+/// Only what is there when Claude Code starts is named: a bucket made
+/// later (another session started since) is kept private by Telchar's
+/// hook alone, which checks every call first. So is a name Claude Code
+/// would read as a pattern (with `*`, `?`, `[`, `]` or `\`, or ending in
+/// a space), which is skipped rather than risk a pattern that matches a
+/// carve-out.
+fn private_reads(dir: &std::path::Path, reopened: &[PathBuf], out: &mut Vec<PathBuf>) {
+    let inside: Vec<&PathBuf> = reopened.iter().filter(|k| k.starts_with(dir)).collect();
+    if inside.iter().any(|k| k.as_path() == dir) {
+        return;
+    }
+    if inside.is_empty() {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| !n.contains(['*', '?', '[', ']', '\\']) && !n.ends_with(' '))
+        .collect();
+    names.sort();
+    for n in names {
+        private_reads(&dir.join(n), reopened, out);
     }
 }
 
@@ -374,6 +461,7 @@ pub fn utility(system: &str) -> System {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn chat(own: Option<Own>) -> Launch {
         Launch {
@@ -511,6 +599,167 @@ mod tests {
         let a = chat(Some(own(false))).args();
         assert!(!a.iter().any(|x| x.starts_with("--permission-mode")));
         assert!(!a.iter().any(|x| x.starts_with("--tools")));
+    }
+
+    /// The deny rules `settings` gives for `protected`.
+    fn denied(protected: Vec<String>) -> Vec<String> {
+        let o = Own {
+            read_only: false,
+            protected,
+        };
+        o.settings()["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Whether a deny rule `rule` for `tool` covers absolute `path`, for
+    /// the rule shapes `settings` writes: `Tool(//p)` covers `p` and what
+    /// is in it (a pattern matching a folder matches what is under it),
+    /// `Tool(//p/**)` what is in `p`.
+    fn covers(rule: &str, tool: &str, path: &Path) -> bool {
+        let Some(pat) = rule
+            .strip_prefix(tool)
+            .and_then(|r| r.strip_prefix("(/"))
+            .and_then(|r| r.strip_suffix(')'))
+        else {
+            return false;
+        };
+        match pat.strip_suffix("/**") {
+            Some(dir) => path.starts_with(dir) && path != Path::new(dir),
+            None => path.starts_with(pat),
+        }
+    }
+
+    fn covered(deny: &[String], tool: &str, path: &Path) -> bool {
+        deny.iter().any(|r| covers(r, tool, path))
+    }
+
+    /// A sessions' folder with this session's bucket (`own`) and another's.
+    fn buckets() -> (tempfile::TempDir, String, Vec<String>) {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().join("sessions");
+        for d in [
+            "own/shared",
+            "own/artifacts/a1",
+            "other/shared",
+            ".viewer/x",
+        ] {
+            std::fs::create_dir_all(r.join(d)).unwrap();
+        }
+        std::fs::write(r.join("own/bucket.json"), "{}").unwrap();
+        std::fs::write(r.join("other/bucket.json"), "{}").unwrap();
+        let r = r.display().to_string();
+        let entries = vec![
+            format!("?{r}/*"),
+            format!("?!{r}/own/shared/*"),
+            format!("?!{r}/own/artifacts/*"),
+        ];
+        (t, r, entries)
+    }
+
+    /// No rule Claude Code is given starts with a marker of Telchar's own
+    /// (#258): `?` and `?!` aren't Claude Code syntax, and a `!` is its
+    /// gitignore negation, relative to the current folder.
+    #[test]
+    fn no_rule_starts_with_a_marker() {
+        let (_t, r, mut entries) = buckets();
+        entries.extend([
+            "/data/telchar/hosting.json".to_string(),
+            "/data/agents".into(),
+            "/data/agents/*".into(),
+            "!/data/agents/a/workspace/*".into(),
+            "/data/services/telchar-agent-*.plist".into(),
+            r.clone(),
+            format!("{r}/*"),
+        ]);
+        let deny = denied(entries);
+        assert!(!deny.is_empty());
+        for rule in &deny {
+            let (_, path) = rule.split_once('(').unwrap();
+            assert!(
+                !path.starts_with('?') && !path.starts_with('!'),
+                "{rule} in {deny:?}"
+            );
+            assert!(
+                path.starts_with("//") || rule == DENY_MCP,
+                "{rule} in {deny:?}"
+            );
+        }
+    }
+
+    /// `?<dir>/*` with no carve-out in it: every read in `dir` denied,
+    /// and no change rule from it (the plain entries deny changes).
+    #[test]
+    fn a_private_folder_is_a_read_deny() {
+        let deny = denied(vec!["?/data/telchar/sessions/*".into()]);
+        assert_eq!(
+            deny,
+            [
+                "Read(//data/telchar/sessions)",
+                "Read(//data/telchar/sessions/**)"
+            ]
+        );
+    }
+
+    /// With this session's `?!` carve-outs, every other session's bucket
+    /// and what else is in this one are denied reads, but the carve-outs
+    /// aren't, nor the folders on the way to them.
+    #[test]
+    fn a_private_carve_out_stays_readable_and_the_rest_is_denied() {
+        let (_t, r, entries) = buckets();
+        let deny = denied(entries);
+        let r = Path::new(&r);
+        for open in [
+            "own/shared",
+            "own/shared/photo.jpg",
+            "own/artifacts",
+            "own/artifacts/a1/1.html",
+        ] {
+            assert!(!covered(&deny, "Read", &r.join(open)), "{open}: {deny:?}");
+        }
+        for private in [
+            "other",
+            "other/shared/photo.jpg",
+            "other/bucket.json",
+            ".viewer/x/f.png",
+            "own/bucket.json",
+        ] {
+            assert!(
+                covered(&deny, "Read", &r.join(private)),
+                "{private}: {deny:?}"
+            );
+        }
+        // Never the whole folder or this session's: that would deny the
+        // carve-outs too, since a deny always wins in Claude Code.
+        for folder in [r.to_path_buf(), r.join("own")] {
+            let rule = format!("Read(/{})", folder.display());
+            assert!(!deny.contains(&rule), "{rule}: {deny:?}");
+        }
+        assert!(deny.iter().all(|d| d.starts_with("Read(")), "{deny:?}");
+    }
+
+    /// A name Claude Code would read as a pattern is left to Telchar's
+    /// hook, so it can't widen into a carve-out; and an entry the guard
+    /// skips (not absolute, a wildcard) gives no rule either; nor a
+    /// private folder that isn't there.
+    #[test]
+    fn odd_names_and_entries_give_no_rule() {
+        let (t, r, mut entries) = buckets();
+        std::fs::create_dir_all(Path::new(&r).join("*")).unwrap();
+        std::fs::create_dir_all(Path::new(&r).join("o[w]n")).unwrap();
+        let deny = denied(entries.clone());
+        assert!(
+            !deny.iter().any(|d| d.contains('*') && !d.ends_with("/**)")),
+            "{deny:?}"
+        );
+        assert!(!deny.iter().any(|d| d.contains('[')), "{deny:?}");
+        entries.extend(["?relative/*".to_string(), "?/data/*/x/*".into()]);
+        assert_eq!(denied(entries), deny);
+        let gone = t.path().join("gone").display().to_string();
+        assert!(denied(vec![format!("?{gone}/*"), format!("?!{gone}/own/shared/*")]).is_empty());
     }
 
     /// D113: Telchar's mode is Claude Code's starting `--permission-mode`

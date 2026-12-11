@@ -294,6 +294,87 @@ async fn claude_code_is_started_with_its_own_tools_by_default() {
     check(&e.fake);
 }
 
+/// Whether deny rule `rule` for `tool` covers absolute `path`, for the
+/// shapes Telchar writes: `Tool(//p)` covers `p` and what is in it,
+/// `Tool(//p/**)` what is in `p`.
+fn covers(rule: &str, tool: &str, path: &std::path::Path) -> bool {
+    let Some(pat) = rule
+        .strip_prefix(tool)
+        .and_then(|r| r.strip_prefix("(/"))
+        .and_then(|r| r.strip_suffix(')'))
+    else {
+        return false;
+    };
+    match pat.strip_suffix("/**") {
+        Some(dir) => path.starts_with(dir) && path != std::path::Path::new(dir),
+        None => path.starts_with(pat),
+    }
+}
+
+/// The sessions' buckets reach Claude Code's `--settings` as rules it
+/// reads (#258, D105/D106): another session's bucket is a denied read,
+/// this session's `shared` and `artifacts` aren't, no rule carries
+/// Telchar's `?`/`!` markers, and no bucket may be changed, this one's
+/// included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_buckets_reach_claude_code_as_rules_it_reads() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_with(vec![init(), text("HI"), result("HI")]),
+        expect_interrupt(),
+    ]);
+    // The buckets are in the test's data folder, never a real one.
+    std::env::remove_var("TELCHAR_DB");
+    let root = telchar_core::session_bucket::root();
+    assert!(root.starts_with(data()), "{}", root.display());
+    let l = loaded(e.dir.path());
+    let mut s = Session::new(
+        &l,
+        e.dir.path().to_path_buf(),
+        options(),
+        Arc::new(Fixed(Reply::Once(None))),
+        None,
+    )
+    .unwrap();
+    let own = root.join(&s.id);
+    let other = root.join("ses_other258");
+    for d in [
+        own.join("shared"),
+        own.join("artifacts/a1"),
+        other.join("shared"),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    prompt(&mut s, "Say hi.").await;
+    let run = e.fake.run(0);
+    let at = run.args.iter().position(|a| a == "--settings").unwrap();
+    let settings: Value = serde_json::from_str(&run.args[at + 1]).unwrap();
+    let deny: Vec<String> = settings["permissions"]["deny"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap().to_string())
+        .collect();
+    for rule in &deny {
+        let path = rule.split_once('(').map(|(_, p)| p).unwrap_or_default();
+        assert!(!path.starts_with('?') && !path.starts_with('!'), "{rule}");
+    }
+    let readable = |p: &std::path::Path| !deny.iter().any(|r| covers(r, "Read", p));
+    assert!(readable(&own.join("shared/photo.jpg")), "{deny:?}");
+    assert!(readable(&own.join("artifacts/a1/1.html")), "{deny:?}");
+    assert!(!readable(&other.join("shared/photo.jpg")), "{deny:?}");
+    assert!(!readable(&other), "{deny:?}");
+    // No agent changes a bucket, its own shared files included (D105).
+    for p in [own.join("shared/photo.jpg"), other.join("shared/photo.jpg")] {
+        assert!(deny.iter().any(|r| covers(r, "Edit", &p)), "{deny:?}");
+    }
+    close().await;
+    check(&e.fake);
+    let _ = std::fs::remove_dir_all(&other);
+    let _ = std::fs::remove_dir_all(&own);
+}
+
 async fn relay_with(reply: Reply) -> (Value, Vec<Request>, Session) {
     let e = start(permission_script());
     let l = loaded(e.dir.path());
