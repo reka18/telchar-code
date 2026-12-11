@@ -459,6 +459,14 @@ The session keeps its full history, and the new turn gets a fresh budget
 of steps. There's no unlimited setting, on purpose: a run that loops
 should stop and say where it got to, not spend without end.
 
+A headless agent's answer to a request that stopped at its limit starts
+with a line saying so, such as `Stopped at the step limit (200 steps).
+Send a follow-up with task NAME to carry on.`, and its sender carries on
+with a follow-up request. On Claude Code's own tools the limit is passed
+to Claude Code as `--max-turns`. See
+[At the step limit](headless-agents.md#at-the-step-limit)
+([D117](decisions/d117.md)).
+
 ## Attachments
 
 `telchar run -f PATH` (repeatable) attaches a file

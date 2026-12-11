@@ -236,6 +236,14 @@ pub const ADOPT_OPTION: &str = "claudeCodeAdopt";
 /// `acceptEdits`). Unset: Claude Code's own settings decide. A read-only
 /// run ignores it.
 pub const PERMISSION_MODE_OPTION: &str = "claudeCodePermissionMode";
+/// With Claude Code's own tools: the most turns Claude Code takes for one
+/// message (`--max-turns`), a headless agent's step limit (D117). Unset,
+/// as in every other session: no limit, as in Claude Code's own terminal.
+pub const MAX_TURNS_OPTION: &str = "claudeCodeMaxTurns";
+/// The raw finish reason of a turn Claude Code ended at its `--max-turns`
+/// (its result's `error_max_turns`): a stop at the limit, not a failure
+/// (D117).
+pub const MAX_TURNS: &str = "error_max_turns";
 /// The value of [`TOOLS_OPTION`] for Claude Code's own tools.
 pub const OWN_TOOLS: &str = "claude";
 /// The value of [`TOOLS_OPTION`] for Telchar's tools.
@@ -574,6 +582,13 @@ pub fn agent_request(p: &Provider, req: &Request) -> Result<registry::Request, E
         .and_then(|_| o.str(PERMISSION_MODE_OPTION))
         .filter(|m| query::settable(m))
         .map(str::to_string);
+    // A headless agent's step limit, on Claude Code's own tools only
+    // (D117): on Telchar's tools, Telchar's own loop counts the steps.
+    let max_turns = own
+        .as_ref()
+        .and_then(|_| o.int(MAX_TURNS_OPTION))
+        .filter(|n| *n > 0)
+        .map(|n| n.min(u32::MAX as i64) as u32);
     // A turn being shown calls none of Telchar's tools: its calls were
     // refused (D109), so none is read as one.
     let (tools, fallback_tools) = match &own {
@@ -643,6 +658,7 @@ pub fn agent_request(p: &Provider, req: &Request) -> Result<registry::Request, E
         fallback_tools,
         adopt,
         permission_mode,
+        max_turns,
     })
 }
 

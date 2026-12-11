@@ -827,6 +827,20 @@ pub fn place_line(t: &Target, wt: &Worktree) -> String {
     )
 }
 
+/// The first line of the answer to a request whose turn stopped at the
+/// step limit `limit` (D117): fixed text, outside the model's words, saying
+/// how to carry on. With repositories, the follow-up names the request's
+/// worktree, `task`; an agent with none (its `workspace`) has no task.
+pub fn step_limit_line(limit: u32, task: Option<&str>) -> String {
+    let steps = if limit == 1 { "step" } else { "steps" };
+    match task {
+        Some(t) => format!(
+            "Stopped at the step limit ({limit} {steps}). Send a follow-up with task {t} to carry on."
+        ),
+        None => format!("Stopped at the step limit ({limit} {steps}). Send a follow-up to carry on."),
+    }
+}
+
 #[cfg(test)]
 #[path = "agent_requests_tests.rs"]
 mod tests;

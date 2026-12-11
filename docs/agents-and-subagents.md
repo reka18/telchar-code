@@ -56,7 +56,7 @@ one:
 | `mode` | `primary` (the default for new agents), `subagent`, or `all` (both). |
 | `system` | The system prompt, replacing the default one. An agent with the shell still gets the short "Separate checkouts" guidance after it (worktrees go in `<repo>/.worktrees/`), and "Signed commits" (sign as configured, or stop and say what failed; never sign another way or turn signing off). |
 | `model` | Model as `provider/model` (or `provider/model#variant`), or `{"providerID": "...", "model": "...", "variant": "..."}`; otherwise the session's model. |
-| `steps` | The most model calls per turn (default 200). |
+| `steps` | The most model calls per turn (default 200). A headless agent's answer says when a turn stopped there, and on Claude Code's own tools it is Claude Code's `--max-turns` ([At the step limit](headless-agents.md#at-the-step-limit)). |
 | `hidden` | `true` leaves a subagent out of the list the `subagent` tool shows, and a primary agent out of agent cycling; it is never the default agent, but can still be chosen by name. |
 | `color` | A `#rrggbb` color. Anything else (such as a theme name) is ignored. |
 | `request` | Extra `headers` and `body` fields for the agent's model requests, over the model's own: `{"body": {"temperature": 0.2, "top_p": 0.9}}`. |

@@ -353,6 +353,9 @@ pub struct Launch {
     /// to ([`write_settings`]), named in place of the JSON itself, which
     /// grows with the sessions' buckets past what one argument may hold.
     pub settings_path: Option<PathBuf>,
+    /// With Claude Code's own tools: `--max-turns`, a headless agent's
+    /// step limit (D117). Claude Code counts it afresh for each message.
+    pub max_turns: Option<u32>,
 }
 
 impl Launch {
@@ -415,6 +418,9 @@ impl Launch {
         } else if let Some(m) = self.permission_mode.as_deref().filter(|m| settable(m)) {
             // The mode Telchar's session is in (D113).
             a.push(format!("--permission-mode={m}"));
+        }
+        if let Some(n) = self.max_turns {
+            a.push(format!("--max-turns={n}"));
         }
         if self.chat {
             a.push("--include-partial-messages".into());
@@ -1028,6 +1034,28 @@ mod tests {
         let mut l = chat(None);
         l.permission_mode = Some("auto".into());
         assert_eq!(modes(&l), vec!["--permission-mode=dontAsk".to_string()]);
+    }
+
+    /// A headless agent's step limit is Claude Code's `--max-turns`, on
+    /// its own tools only (D117): Telchar's tools are counted by Telchar's
+    /// own loop, and without a limit none is passed.
+    #[test]
+    fn the_turn_limit_is_passed_to_claude_codes_own_tools_only() {
+        let limits = |l: &Launch| -> Vec<String> {
+            l.args()
+                .into_iter()
+                .filter(|a| a.starts_with("--max-turns"))
+                .collect()
+        };
+        for (read_only, n) in [(false, 1), (false, 200), (true, 7)] {
+            let mut l = chat(Some(own(read_only)));
+            l.max_turns = Some(n);
+            assert_eq!(limits(&l), vec![format!("--max-turns={n}")]);
+        }
+        assert!(limits(&chat(Some(own(false)))).is_empty());
+        let mut l = chat(None);
+        l.max_turns = Some(5);
+        assert!(limits(&l).is_empty());
     }
 
     /// Negative: a mode Telchar never sets, or text that isn't a mode, is

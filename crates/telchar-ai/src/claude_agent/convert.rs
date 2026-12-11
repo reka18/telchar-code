@@ -101,6 +101,11 @@ impl Failures {
         if m["type"] != "result" {
             return None;
         }
+        // Stopped at `--max-turns` (D117): a stop at the limit, which the
+        // finish says, not a failure.
+        if m["subtype"] == super::MAX_TURNS {
+            return None;
+        }
         let success = m["subtype"] == "success";
         let status = if success {
             m["api_error_status"].as_u64()
@@ -448,6 +453,10 @@ impl Converter {
                 }
                 let raw = m["stop_reason"].as_str();
                 let reason = match raw {
+                    // At `--max-turns`, whatever the last reply's reason.
+                    _ if m["subtype"] == super::MAX_TURNS => {
+                        FinishReason::new(Reason::Stop, super::MAX_TURNS)
+                    }
                     Some("max_tokens") => FinishReason::new(Reason::Length, "max_tokens"),
                     Some(r) => FinishReason::new(Reason::Stop, r),
                     None => FinishReason::inferred(Reason::Stop),
@@ -515,6 +524,34 @@ mod hosted_tests {
         assert!(c
             .push(&result_msg("t1", json!("x"), json!(null)))
             .is_empty());
+    }
+
+    /// Claude Code's `error_max_turns` (D117) finishes the step as a stop
+    /// at the limit, its last reply's reason aside; any other error result
+    /// is still a failure.
+    #[test]
+    fn a_stop_at_max_turns_finishes_and_other_errors_fail() {
+        let mut c = Converter::new(&[]).with_hosted(true);
+        let ev = c.push(
+            &json!({"type": "result", "subtype": crate::claude_agent::MAX_TURNS,
+            "is_error": true, "num_turns": 4, "stop_reason": "tool_use", "result": null,
+            "errors": ["Reached maximum number of turns (3)"], "usage": {}}),
+        );
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        let Ok(Event::Finish { reason, .. }) = &ev[0] else {
+            panic!("{ev:?}")
+        };
+        assert_eq!(reason.raw.as_deref(), Some(crate::claude_agent::MAX_TURNS));
+        assert_eq!(reason.normalized, Reason::Stop);
+        for subtype in ["error_during_execution", "error_max_budget_usd"] {
+            let mut c = Converter::new(&[]);
+            let ev = c.push(&json!({"type": "result", "subtype": subtype,
+                "is_error": true, "errors": ["it broke"], "usage": {}}));
+            assert!(
+                matches!(&ev[..], [Err(Error::Provider { message, .. })] if message.contains("it broke")),
+                "{subtype}: {ev:?}"
+            );
+        }
     }
 
     #[test]

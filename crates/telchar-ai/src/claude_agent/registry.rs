@@ -219,6 +219,10 @@ pub struct Request {
     /// running one is switched to it before the turn's input; it never
     /// needs a new process. `None`: Claude Code's own settings decide.
     pub permission_mode: Option<String>,
+    /// With Claude Code's own tools: its `--max-turns`, a headless agent's
+    /// step limit (D117). `None`: no limit. It needs a new process to
+    /// change.
+    pub max_turns: Option<u32>,
 }
 
 impl Request {
@@ -239,6 +243,7 @@ impl Request {
                 .own
                 .as_ref()
                 .map(|o| (o.read_only, o.protected.clone())),
+            max_turns: self.max_turns,
         }
     }
 
@@ -251,6 +256,7 @@ impl Request {
             own: None,
             tools: self.fallback_tools.clone(),
             fallback_tools: Vec::new(),
+            max_turns: None,
             ..self.clone()
         }
     }
@@ -280,6 +286,8 @@ pub struct LaunchKey {
     directory: Option<PathBuf>,
     /// Claude Code's own tools: read-only, and the protected paths.
     own: Option<(bool, Vec<String>)>,
+    /// Its `--max-turns` (D117).
+    max_turns: Option<u32>,
 }
 
 impl LaunchKey {
@@ -313,6 +321,9 @@ impl LaunchKey {
             }
             (None, None) => {}
             _ => out.push("whose tools"),
+        }
+        if self.max_turns != other.max_turns {
+            out.push("turn limit");
         }
         out
     }
@@ -1391,6 +1402,7 @@ impl Registry {
         launch.resume = resume;
         launch.own = request.own.clone();
         launch.permission_mode = request.permission_mode.clone();
+        launch.max_turns = request.max_turns;
         let own = request.own.as_ref().map(|o| {
             let home = launch
                 .env
