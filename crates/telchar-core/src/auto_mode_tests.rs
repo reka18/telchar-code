@@ -555,6 +555,49 @@ fn a_subagents_judge_shares_the_conversation_and_counts() {
     assert!(p.action.contains("Asked by: the explore subagent"));
 }
 
+/// #270: with no classifier (Claude Code's route), what would go to the
+/// classifier asks a person, every time and without pausing; reviews are
+/// unchecked; entering says so once.
+#[test]
+fn a_judge_with_no_classifier_asks_instead() {
+    let j = Judge::asking(
+        "no classifier here".into(),
+        Lists::defaults(),
+        Arc::new(State::default()),
+        None,
+        Arc::default(),
+    );
+    assert_eq!(j.asks_instead(), Some("no classifier here"));
+    for _ in 0..5 {
+        assert_eq!(
+            j.decide(&req("srv_echo", "*")),
+            Decision::Ask { countdown: false }
+        );
+    }
+    assert_eq!(j.state().blocks(), (0, 0));
+    assert_eq!(j.state().checks(), 0);
+    // The fast path still holds.
+    assert!(j.fast_path(&req("read", "/etc/hosts")));
+    let r = j.review(Review {
+        agent: "explore",
+        task: "look",
+        actions: &[],
+        report: "done",
+    });
+    assert!(matches!(r, Reviewed::Unchecked(Unseen::NoAnswer)));
+    j.entering();
+    j.entering();
+    let said: Vec<String> = j
+        .state()
+        .take_notices()
+        .into_iter()
+        .filter(|n| n.starts_with("In auto mode, Telchar's own tools"))
+        .collect();
+    assert_eq!(said, [asking_notice("no classifier here")]);
+    // A judge with a classifier asks nothing instead.
+    assert_eq!(judge(Fixed::new(&[])).asks_instead(), None);
+}
+
 fn at(dir: &std::path::Path) -> Option<AcceptEdits> {
     Some(AcceptEdits {
         root: dir.to_path_buf(),

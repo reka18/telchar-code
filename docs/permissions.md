@@ -652,12 +652,15 @@ edits is Claude Code's `acceptEdits`, with Claude Code's own rules.
 ## Auto mode
 
 In auto mode ([D113](decisions/d113.md)) a model, the classifier,
-decides what the rules leave open instead of asking you. On Claude
+decides what the rules leave open instead of asking you. On Telchar's
+own tools it is Telchar's classifier, as described here. On Claude
 Code's own tools it is Claude Code's own auto mode, with Claude Code's
-own rules ([below](#claude-codes-own-tools)); Telchar's own tools that
-run beside Claude Code's there (its MCP servers and bus tools) are
-judged by your rules as in Build, not by Telchar's classifier. On
-Telchar's own tools it is Telchar's classifier, as described here.
+own rules ([below](#claude-codes-own-tools)), and Telchar runs no
+classifier for those calls or for the prompts Claude Code relays.
+Telchar's own tools that run beside Claude Code's there (its MCP servers
+and bus tools) go through Telchar's auto mode as described here: the
+same order, broad allows dropped, the fast path, Telchar's classifier
+with your `autoMode` rules, its blocks, notices and fallback.
 
 **Which model classifies:** `autoMode.model` in your global
 `telchar.json` if set ([configuration](configuration.md#auto-mode));
@@ -667,6 +670,27 @@ available: **shift+tab** skips it and `--permission-mode auto` starts in
 Build, saying why. A local model as the classifier works, with a warning
 the first time: small models judge badly. `"autoMode": {"disable":
 true}` turns auto mode off.
+
+On Claude Code's own tools, Telchar's own tools beside them are
+classified by `autoMode.model` if set, otherwise by the session's own
+Claude Code model, each check in a Claude Code process of its own that
+keeps nothing, never the one running your session. When there's no
+classifier for them there (`autoMode.model` doesn't resolve, or
+`autoMode.disable` is set while Claude Code is in its own auto mode),
+Claude Code's auto mode still runs its tools, and each call of
+Telchar's own tools that would go to the classifier asks you instead
+(saying so once when auto mode starts). They never run on the built-in
+`* *` allow. The ask goes where any ask goes: a headless agent's to its
+sender, and where nobody can answer it is refused. All of this holds
+whenever Claude Code is in auto, also when your Claude settings start
+it there (`defaultMode: "auto"`) and you chose no mode in Telchar.
+
+Each check with the session's own Claude Code model takes one of the
+Claude Code processes Telchar runs at once (`claude_agent.max_processes`,
+default 4). When every one is busy with a running
+turn, the check waits, gets no answer within 30 seconds and blocks the
+call (`Not run · auto mode's check had no usable answer`), and the block
+counts toward pausing auto mode like any other.
 
 **The order of decisions** for each call:
 

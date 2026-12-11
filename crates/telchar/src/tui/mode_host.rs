@@ -260,15 +260,14 @@ impl Runner {
     /// Code says it changed to by itself (its settings, a plan approval,
     /// its own fallback), unless a change made here is on its way.
     pub(super) fn watch_mode(&mut self) {
+        // Telchar's own auto mode paused after too many blocks, or resumed
+        // (D113), on either route (on Claude Code's, its judge of
+        // Telchar's own tools, #270): the label and the phones follow.
+        let paused = telchar_core::auto_mode::state(&self.session_id).paused();
+        if self.app.modes.follow_pause(paused) {
+            self.tap_slot.get().permission_mode(self.app.modes.wire());
+        }
         if !self.app.modes.claude_route {
-            // Telchar's own auto mode paused after too many blocks, or
-            // resumed (D113): the label and the phones follow.
-            let paused = self.app.modes.mode == Mode::Auto
-                && telchar_core::auto_mode::state(&self.session_id).paused();
-            if paused != self.app.modes.paused {
-                self.app.modes.paused = paused;
-                self.tap_slot.get().permission_mode(self.app.modes.wire());
-            }
             return;
         }
         let said = claude_agents::permission_mode(&self.session_id);

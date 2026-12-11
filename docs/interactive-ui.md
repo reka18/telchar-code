@@ -1100,7 +1100,7 @@ cycles them: **Build → Plan → Auto → Build**.
 |---|---|---|
 | Build | `⏸ build mode on` | Your rules as they are: what they ask, you're asked. With one of your own primary agents current, the label names it (`⏸ review mode on`). |
 | Plan | `⏸ plan mode on` | The `plan` agent: it looks and plans, and doesn't edit. |
-| Auto | `⏵⏵ auto mode on` | A classifier model decides what your rules would ask about, instead of asking you ([Auto mode](permissions.md#auto-mode)). On Claude Code's own tools (`claude-agent`) it is Claude Code's own auto mode. While paused after too many blocks: `⏸ auto mode paused · asking`. |
+| Auto | `⏵⏵ auto mode on` | A classifier model decides what your rules would ask about, instead of asking you ([Auto mode](permissions.md#auto-mode)). On Claude Code's own tools (`claude-agent`) it is Claude Code's own auto mode, and Telchar's classifier judges only Telchar's own tools beside them (MCP servers, the bus). While paused after too many blocks: `⏸ auto mode paused · asking`. |
 | Accept edits | `⏵⏵ accept edits on` | Outside the cycle. Edits inside the project run without asking; on Claude Code's route this is its `acceptEdits`. |
 
 - **Plan is the `plan` agent.** Entering it switches to `plan`, and

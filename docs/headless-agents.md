@@ -775,9 +775,13 @@ the request**, over the local bus, and its user answers it:
   The review names the classifier as the agent's Telchar will work it
   out, and shows its error when the model doesn't resolve. On Claude
   Code's own tools (provider `claude-agent`, its tools not set to
-  Telchar's), Claude Code's own auto mode decides with your Claude
-  settings: only `disable` is copied, `autoMode.model` and the rules
-  aren't used there, and the review says so.
+  Telchar's), Claude Code's own auto mode decides on its tools with your
+  Claude settings: only `disable` is copied, `autoMode.model` and the
+  rules aren't used there, and the review says so. Telchar's own tools
+  beside Claude Code's (the bus, MCP servers) still go through Telchar's
+  auto mode ([permissions](permissions.md#auto-mode)): with nothing
+  copied, the agent's own model classifies them with Telchar's default
+  rules, and with `disable` copied they go to the sender.
 
   The copy is made each time the answers are saved, so after changing
   your `autoMode`, run `telchar headless` again to refresh it; choosing
