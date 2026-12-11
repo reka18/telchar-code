@@ -1543,7 +1543,14 @@ impl App {
     /// only the notice says the answer went nowhere.
     pub fn answer_withdrawn(&mut self, by: &str) {
         self.unsent();
-        self.notice(format!("{by} withdrew the prompt: nothing was answered."));
+        self.notice(telchar_core::race::Answerer::withdrawn(by).unsent_notice());
+    }
+
+    /// The answer given here never reached whoever asked (`by`): it had
+    /// stopped, and the answer couldn't be written to it (#245).
+    pub fn answer_lost(&mut self, by: &str) {
+        self.unsent();
+        self.notice(telchar_core::race::Answerer::lost(by).unsent_notice());
     }
 
     /// The answer given here last wasn't sent (withdrawn, or beaten by a
@@ -2128,6 +2135,7 @@ impl App {
             Ev::PromptClosed { by, answer } => self.prompt_closed(&by, answer),
             Ev::PromptWithdrawn { id, by } => self.prompt_withdrawn(id, &by),
             Ev::AnswerWithdrawn { by } => self.answer_withdrawn(&by),
+            Ev::AnswerLost { by } => self.answer_lost(&by),
             Ev::SwitchStayed => self.modes.after_plan = None,
             Ev::AnswerStood => {
                 if let Some(m) = self.mode_pending.take() {

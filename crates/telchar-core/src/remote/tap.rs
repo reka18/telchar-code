@@ -1734,7 +1734,14 @@ fn of_child(mut ev: Value, child: &Option<String>) -> Value {
 }
 
 fn answerer_json(a: &Answerer) -> Value {
-    json!({"kind": a.kind, "name": a.name})
+    // An answer lost on its way to whoever asked (#245) wasn't used, as a
+    // withdrawn one isn't: said as `withdrawn`, which every app knows.
+    let kind = if a.is_lost() {
+        crate::race::WITHDRAWN
+    } else {
+        a.kind
+    };
+    json!({"kind": kind, "name": a.name})
 }
 
 /// Takes an open prompt off the hub when it's resolved.

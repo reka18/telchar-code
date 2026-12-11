@@ -210,7 +210,21 @@ impl Mailbox {
                 r.get::<_, i64>(0)
             })
             .optional()?
-            .is_some_and(|a| a == 1))
+            .is_some_and(|a| a != 0))
+    }
+
+    /// Mark ask `id`'s answer taken back by its asker (#245): only once,
+    /// and only after `answerer` (the session asked) answered it. False
+    /// otherwise. (`answered` 2: an older broker's `mark_answered` still
+    /// refuses another answer to it.)
+    pub fn mark_revoked(&self, id: &str, answerer: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE message SET answered = 2 WHERE id = ?1 AND answered = 1 AND EXISTS (
+                SELECT 1 FROM message a WHERE a.reply_to = ?1 AND a.kind = 'answer'
+                AND a.from_session = ?2)",
+            params![id, answerer],
+        )?;
+        Ok(n == 1)
     }
 
     /// Messages to `session` not yet handled, in the order they were sent

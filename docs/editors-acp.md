@@ -68,6 +68,18 @@ the terminal (see [configuration](configuration.md)).
   use.
 - **Questions.** When the editor supports form elicitation, the agent can ask
   questions with the `question` tool.
+- **Answers that went nowhere.** An answer the editor gave isn't used
+  when Claude Code withdraws the prompt before the answer is sent
+  ([#238](https://github.com/reka18/telchar-code/issues/238)), when it
+  came after the prompt was settled elsewhere (withdrawn, or answered on
+  a phone first), or when it can't be written to Claude Code because
+  Claude Code exited. The editor is told so
+  ([#245](https://github.com/reka18/telchar-code/issues/245)): with a
+  `notice` session update (severity `warning`, the notice as its `title`,
+  such as `Claude Code withdrew the prompt: nothing was answered.`) when
+  it advertised `clientCapabilities.session.notices`, and otherwise with
+  the same line as an agent message of its own. ACP has no message about a
+  request already answered, so this is the closest it offers.
 - **MCP servers** the editor passes in (`mcpServers`, stdio and HTTP) are
   added to the session, in place of a configured server of the same name:
   the editor stands for you, so they count as your own config. Their tools

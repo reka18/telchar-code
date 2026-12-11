@@ -361,7 +361,8 @@ pub const WITHDRAWN_BY: &str = "Claude Code";
 /// wins with `value`, so it closes wherever it shows. One that comes
 /// after the prompt was answered, before the answer was sent, still wins
 /// (#238): the answer is taken back, so whoever gave it says it was
-/// withdrawn, and it isn't sent.
+/// withdrawn, and it isn't sent. One that couldn't be written to Claude
+/// Code is taken back the same way, said as lost (#245).
 fn withdrawn_race<T: Clone + Send + 'static>(
     cancel: Option<&telchar_ai::claude_agent::relay::Cancel>,
     value: T,
@@ -374,6 +375,13 @@ fn withdrawn_race<T: Clone + Send + 'static>(
             if !r.settle(value, by.clone()) {
                 r.revoke(by);
             }
+        });
+        // The answer was taken to be sent, but Claude Code's input had
+        // closed (#245): taken back, as a withdrawal takes it, so whoever
+        // gave it says it went nowhere.
+        let r = race.clone();
+        c.on_lost(move || {
+            r.revoke(crate::race::Answerer::lost(WITHDRAWN_BY));
         });
     }
     race
@@ -625,5 +633,41 @@ mod own_tools_tests {
         ] {
             assert!(kept_with_own_tools(t), "{t}");
         }
+    }
+}
+
+#[cfg(test)]
+mod lost_tests {
+    use super::*;
+    use crate::permission::Reply;
+    use crate::race::Answerer;
+
+    // #245: an answer taken to be sent that couldn't be written to Claude
+    // Code (its input closed) is taken back, said as lost, and whoever
+    // gave it hears so once; a withdrawal after that changes nothing. An
+    // answer not given yet isn't taken back by it.
+    #[test]
+    fn an_answer_lost_on_its_way_is_taken_back() {
+        let cancel = telchar_ai::claude_agent::relay::Cancel::default();
+        let race = withdrawn_race(Some(&cancel), Reply::Reject(None));
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let h = heard.clone();
+        race.on_revoked(move |by| h.lock().unwrap().push(by.clone()));
+        assert!(claim(&race, &Reply::Once(None)));
+        cancel.lose();
+        assert_eq!(race.revoked(), Some(Answerer::lost(WITHDRAWN_BY)));
+        assert!(withdrawn(&race), "not used");
+        cancel.lose();
+        cancel.cancel();
+        assert_eq!(*heard.lock().unwrap(), vec![Answerer::lost(WITHDRAWN_BY)]);
+        assert_eq!(
+            Answerer::lost(WITHDRAWN_BY).unsent_notice(),
+            "Claude Code stopped before the answer reached it: nothing was answered."
+        );
+
+        let cancel = telchar_ai::claude_agent::relay::Cancel::default();
+        let race = withdrawn_race(Some(&cancel), Reply::Reject(None));
+        cancel.lose();
+        assert_eq!(race.revoked(), None, "nothing given");
     }
 }

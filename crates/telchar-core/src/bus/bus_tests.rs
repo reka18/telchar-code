@@ -1641,6 +1641,121 @@ mod asks {
         assert_eq!(asking.await.unwrap(), Reply::Once(None));
     }
 
+    /// An asker for the sender's side that answers "once" at once, and
+    /// says on `told` who took its answer back, as the UI does.
+    struct Tells(std::sync::mpsc::Sender<String>);
+    impl Asker for Tells {
+        fn ask(&self, _req: &Request) -> Reply {
+            unreachable!("asked without a race")
+        }
+        fn ask_racing(
+            &self,
+            _req: &Request,
+            _by: Option<&str>,
+            race: &crate::race::Race<Reply>,
+        ) -> Option<Reply> {
+            let told = std::sync::Mutex::new(self.0.clone());
+            race.on_revoked(move |by| {
+                let _ = told.lock().unwrap().send(by.name.clone());
+            });
+            Some(Reply::Once(None))
+        }
+    }
+
+    /// #245: the sender answered an ask, and the agent then didn't use the
+    /// answer (Claude Code withdrew the prompt the ask relays before the
+    /// answer reached it). The agent's own taking back of the answer goes
+    /// over the bus (`revoked`), once and only after an answer, and the
+    /// sender's prompt says it was withdrawn, named for the agent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_the_agent_took_back_is_said_withdrawn_by_the_sender() {
+        use crate::race::{Answerer, Race};
+        let w = World::new().await;
+        let mut a = agent(&w, Some(T * 4)).await;
+        let ui = join(&w, "ses_ui", "UI", Some(SessionKind::Interactive)).await;
+        let mut ui_rx = ui.incoming().unwrap();
+        let m = request(&ui, &mut a.rx, "go").await;
+        a.asks.begin(&m);
+        let asked = Asked::new();
+        let (told_tx, told) = std::sync::mpsc::channel();
+
+        // Answered, then taken back.
+        let race: Race<Reply> = Race::new(false);
+        let asking = {
+            let (asks, race) = (a.asks.clone(), race.clone());
+            tokio::task::spawn_blocking(move || Asker::ask_racing(&*asks, &shell("x"), None, &race))
+        };
+        let q = next(&mut ui_rx).await;
+        // Not answered yet: nothing to take back.
+        let early = a
+            .bus
+            .send("", Kind::Answer, r#"{"revoked":"early"}"#, Some(&q.id), 0)
+            .await
+            .unwrap_err();
+        assert!(early.contains("no answer to take back"), "{early}");
+        asked.show(
+            ui.clone(),
+            q.clone(),
+            Arc::new(Tells(told_tx.clone())),
+            None,
+        );
+        assert_eq!(asking.await.unwrap(), Some(Reply::Once(None)));
+        assert_eq!(
+            race.won(),
+            Some((Reply::Once(None), Answerer::terminal())),
+            "the sender's answer settles the race"
+        );
+        assert!(race.revoke(Answerer::withdrawn("Claude Code")));
+        let back = next(&mut ui_rx).await;
+        assert_eq!(
+            (back.kind, back.reply_to.as_deref()),
+            (Kind::Answer, Some(q.id.as_str()))
+        );
+        assert_eq!(asked.withdraw(&back), None, "not a withdrawal");
+        assert_eq!(
+            asked.revoke(&back).as_deref(),
+            Some("Claude Code withdrew it")
+        );
+        assert_eq!(told.recv_timeout(T).unwrap(), back.from_name);
+        // Once.
+        let again = a
+            .bus
+            .send("", Kind::Answer, r#"{"revoked":"again"}"#, Some(&q.id), 0)
+            .await
+            .unwrap_err();
+        assert!(again.contains("no answer to take back"), "{again}");
+        // The sender can't take it back for the agent.
+        let theirs = ui
+            .send("", Kind::Answer, r#"{"revoked":"x"}"#, Some(&q.id), 0)
+            .await
+            .unwrap_err();
+        assert!(theirs.contains("already answered"), "{theirs}");
+
+        // Withdrawn while the sender's answer was on its way: either the
+        // withdrawal went first (the answer is refused, the prompt closes)
+        // or the answer did, and it's taken back. Never used, never
+        // silent.
+        let race: Race<Reply> = Race::new(false);
+        let asking = {
+            let (asks, race) = (a.asks.clone(), race.clone());
+            tokio::task::spawn_blocking(move || Asker::ask_racing(&*asks, &shell("y"), None, &race))
+        };
+        let q = next(&mut ui_rx).await;
+        assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+        let sent = answer(&ui, &q, &AnswerBody::of_reply(&Reply::Once(None))).await;
+        assert_eq!(asking.await.unwrap(), None);
+        let after = next(&mut ui_rx).await;
+        assert_eq!(after.reply_to.as_deref(), Some(q.id.as_str()));
+        let body: AnswerBody = serde_json::from_str(&after.body).unwrap();
+        match sent {
+            Ok(_) => assert_eq!(body.revoked.as_deref(), Some("Claude Code withdrew it")),
+            Err(e) => {
+                assert!(e.contains("already answered"), "{e}");
+                assert_eq!(body.withdrawn.as_deref(), Some("Claude Code withdrew it"));
+            }
+        }
+    }
+
     /// Two senders' requests, served one after the other: each one's asks
     /// go to its own sender only. Then a stress round: many senders, each
     /// asked several times, every answer back to the right ask.

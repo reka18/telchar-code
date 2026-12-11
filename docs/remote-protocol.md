@@ -1349,7 +1349,9 @@ withdrawn rather than answered. An answer to it after that is 404
 whoever asked, a withdrawal still wins, even over an answer accepted
 (200) a moment before: that answer isn't used, and a second
 `prompt_resolved` for the same `id`, by `withdrawn`, follows the one
-that named its answerer. Say then that the prompt was withdrawn. A client that doesn't know
+that named its answerer. Say then that the prompt was withdrawn. The same
+follows an answer that never reached Claude Code because it exited
+meanwhile ([#245](https://github.com/reka18/telchar-code/issues/245)). A client that doesn't know
 `withdrawn` still closes the prompt on `prompt_resolved`.
 
 ### Changing the agent, model and effort

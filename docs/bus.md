@@ -178,7 +178,16 @@ can't send them with `bus_send`, and `bus_wait` never returns them.
   Claude Code withdrew the prompt the ask relays: `Claude Code withdrew
   it`), which closes the prompt; a withdrawn ask the sender hasn't been given
   yet is dropped instead. Each ask takes one answer: the broker refuses a
-  second.
+  second. The one exception: after the session asked answered, the agent
+  may send `{"revoked": "why"}` once, when it didn't use that answer
+  (Claude Code withdrew the prompt the ask relays before the answer
+  reached it: `Claude Code withdrew it`). The session's prompt then says
+  the answer was withdrawn, as for any answer taken back
+  ([#245](https://github.com/reka18/telchar-code/issues/245)). The broker
+  refuses it before an answer, a second time, or from anyone but the
+  agent. `revoked` is a field of protocol version 1: an older broker
+  refuses it as a second answer, and an older session ignores it, so the
+  answer goes unmentioned there, as before.
 - **`cancel`**, with `reply_to` a request, from **that request's sender
   only** (the broker refuses anyone else's, and one for a request already
   answered). It answers the request, so the agent's own answer is

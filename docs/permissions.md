@@ -524,8 +524,15 @@ them, such as its MCP servers).
   phone, or a `telchar serve` client, gets `prompt_resolved` by
   `withdrawn` after the one for its answer
   ([#238](https://github.com/reka18/telchar-code/issues/238)). An
-  editor, and a headless agent's ask to its sender, aren't told yet when
-  that happens to an answer they gave. A prompt Claude Code asked closes
+  editor is told too: a `notice` if it supports them, else a message
+  ([Editors](editors-acp.md)); so is the session a headless agent's ask
+  went to, whose prompt says the agent withdrew it
+  ([#245](https://github.com/reka18/telchar-code/issues/245)). An answer
+  taken to be sent that can't be written to Claude Code, because it
+  exited meanwhile, is reported the same way, in its own words: `Claude
+  Code stopped before the answer reached it: nothing was answered.` (a
+  phone or `telchar serve` client gets `prompt_resolved` by `withdrawn`
+  for it too). A prompt Claude Code asked closes
   the same way when
   Claude Code exits while it waits. `telchar run`'s terminal prompt
   closes too, with the same notice; what you typed for it is held, not
