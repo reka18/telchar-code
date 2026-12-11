@@ -110,9 +110,9 @@ A command that needs a protected file fails, and the error says why.
   npm, PyPI, Go's proxy, GitHub, GitLab), your configured providers and MCP
   URLs, and `sandbox.network.allow`.
 - A connection to a host not on the list asks, like any permission, with
-  once, always (saved per project) or reject. A headless run refuses it,
-  or asks over the ask channel ([relay-asks.md](relay-asks.md)) when there
-  is one.
+  once, always (saved per project) or reject. A headless run refuses it.
+  (The planned ask channel, [relay-asks.md](relay-asks.md), would let it
+  ask instead; it isn't built.)
 
 ### When a command needs more
 

@@ -536,7 +536,13 @@ them, such as its MCP servers).
   `telchar run` print the same notice after the answer they showed; a
   phone, or a `telchar serve` client, gets `prompt_resolved` by
   `withdrawn` after the one for its answer
-  ([#238](https://github.com/reka18/telchar-code/issues/238)). An
+  ([#238](https://github.com/reka18/telchar-code/issues/238)). Stopping
+  the turn while the prompt shows, or the dialog closing without an
+  answer, counts as the terminal's *no* in that race: a withdrawal just
+  before it wins, and one just after keeps the *no* from reaching
+  Claude Code and prints the notice, so the turn never ends as declined
+  by you for a prompt Claude Code withdrew first
+  ([#251](https://github.com/reka18/telchar-code/issues/251)). An
   editor is told too: a `notice` if it supports them, else a message
   ([Editors](editors-acp.md)); so is the session a headless agent's ask
   went to, whose prompt says the agent withdrew it
@@ -562,7 +568,25 @@ them, such as its MCP servers).
   for that prompt and a row says why. Only what the prompt shows is sent:
   allow rules, and folders Claude Code may work in (`add folder /x`,
   shown as the real folder with any symlink resolved, and never `/`, your
-  home folder or above it, whatever link leads there). Anything else
+  home folder or above it, whatever link leads there). A `Read` or `Edit`
+  rule with a path keeps Claude Code's words, but Telchar checks its
+  folder first, the part before the first wildcard, read from Claude
+  Code's anchors (`//` from `/`, `~/` from home, `/` from the project
+  folder, or from `~/.claude` for a rule saved in every folder, and a
+  relative path from the folder the session runs in). A rule that names
+  an existing file is judged by the folder the file is in. The rule
+  isn't shown or sent when that folder is `/`, your home folder or above
+  it (`Read(//**)`, `Read(~/**)`, also through a firmlink, and in any
+  case or Unicode form, since Claude Code matches these rules without
+  case), when it is a symlink or reached through one (Claude Code's rule
+  would match nothing: on macOS that includes anything under `/tmp` or
+  `/etc`), when it can't be resolved, when it has a `..` step, an
+  invisible character, a step that starts or ends with a space, or ends
+  in whitespace, or when it is a relative rule to save in every folder,
+  since its folder would be wherever a later session runs
+  ([D116](decisions/d116.md)). A rule for another spelling of `Read` or
+  `Edit` (`read`, `EDIT`) is dropped too. Other tools' rules are sent as
+  Claude Code suggests them. Anything else
   Claude Code suggests, such as switching its permission mode or removing
   or replacing rules, is neither shown nor applied. **When it suggests
   nothing,** as for most MCP tools, only *Yes* and *No* are offered:

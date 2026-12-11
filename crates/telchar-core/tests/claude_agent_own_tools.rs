@@ -1564,3 +1564,60 @@ async fn unshown_suggestions_alone_save_nothing() {
     assert_eq!(answer["behavior"], "allow");
     assert!(answer.get("updatedPermissions").is_none(), "{answer}");
 }
+
+/// D116: Claude Code's suggested `Read` and `Edit` path rules are checked
+/// on disk, from the folder the session runs in, and sent word for word.
+/// Rules for `/` or home and a relative rule saved to user settings are
+/// neither shown nor sent; `/path` and relative rules start from the
+/// session's folder; another tool's rule is unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_rules_are_checked_from_the_sessions_folder() {
+    let _serial = serial();
+    let mut script = permission_script();
+    let mut ask = can_use_bash();
+    let rule = |tool: &str, content: &str| json!({"toolName": tool, "ruleContent": content});
+    ask["request"]["permission_suggestions"] = json!([
+        {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+         "rules": [rule("Read", "//**"), rule("Read", "~/**"), rule("Edit", "/src/**"),
+                   rule("Read", "src/**"), rule("Read", "//**/.env"), rule("Read", "../**")]},
+        {"type": "addRules", "behavior": "allow", "destination": "userSettings",
+         "rules": [rule("Read", "src/**"), rule("Edit", "./**"), rule("Bash", "npm test:*")]},
+    ]);
+    script[1].replies[2] = ask;
+    let e = start(script);
+    let l = loaded(e.dir.path());
+    let asker = Arc::new(Recording {
+        reply: Reply::Always(None),
+        asked: Mutex::default(),
+    });
+    let mut s = Session::new(
+        &l,
+        e.dir.path().to_path_buf(),
+        options(),
+        asker.clone(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(prompt(&mut s, "Run the tests.").await.text, "DONE");
+    let answer = answer_to(&e.fake.run(0), "perm-1");
+    close().await;
+    check(&e.fake);
+    let asked = asker.asked.lock().unwrap().clone();
+    assert_eq!(
+        asked[0].save,
+        [
+            "in this project: allow Edit(/src/**), everything in the folder /src",
+            "in this project: allow Read(src/**), everything in the folder src",
+            "in every folder: allow Bash(npm test:*)",
+        ]
+    );
+    assert_eq!(
+        answer["updatedPermissions"],
+        json!([
+            {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+             "rules": [rule("Edit", "/src/**"), rule("Read", "src/**")]},
+            {"type": "addRules", "behavior": "allow", "destination": "userSettings",
+             "rules": [rule("Bash", "npm test:*")]},
+        ])
+    );
+}

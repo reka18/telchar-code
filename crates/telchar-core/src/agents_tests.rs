@@ -3032,49 +3032,203 @@ fn the_key_a_users_config_gives_is_found_and_read() {
     assert!(config_key("gw", &json!("lit-key"), &base, &w.home, &env).is_none());
 }
 
-/// D113: on Claude Code's own tools Claude Code's own auto mode decides:
-/// the agent gets only the user's `disable`, and no classifier provider.
-/// On Telchar's tools it gets the whole copy.
-#[test]
-fn on_claude_codes_own_tools_only_disable_is_copied() {
-    let w = world();
-    let text = USER_AUTO_MODE.replace("\"disable\": false", "\"disable\": true");
-    let u = auto_user(&w, &text);
+/// An agent `cc` on Claude Code's own tools in auto mode.
+fn claude_route_agent() -> Answers {
     let mut a = Answers::new("cc");
     a.provider = Some(telchar_ai::claude_agent::ID.into());
     a.model = Some("some-model".into());
     a.asks = Asks::AutoMode;
+    a
+}
+
+/// #285: on Claude Code's own tools Claude Code's own auto mode decides
+/// on Claude Code's tools, and the agent's Telchar tools are judged by
+/// Telchar's auto mode (#270): the agent gets the whole copy of the
+/// user's `autoMode` (the model, the lists as written, `disable`) and the
+/// classifier's provider entry without anything that may hold its key,
+/// as on Telchar's tools.
+#[test]
+fn on_claude_codes_own_tools_the_users_auto_mode_is_copied() {
+    let w = world();
+    let u = auto_user(&w, USER_AUTO_MODE);
+    let mut a = claude_route_agent();
     let l = Layout::new(&w.root, "cc").unwrap();
     for tools in [None, Some(ClaudeTools::Claude)] {
         a.claude_tools = tools;
         assert!(claude_code_decides(&a, &u));
         let c = config_json(&a, &l, &u);
-        assert_eq!(c["autoMode"], json!({"disable": true}), "{tools:?}");
-        assert!(c["providers"].get("judge").is_none(), "{tools:?}");
+        let m = &c["autoMode"];
+        assert_eq!(m["model"], "judge/small", "{tools:?}");
         assert_eq!(
-            classifier_of(&a, &l, &u),
+            m["environment"],
+            json!(["$defaults", "Trusted: the example remote"])
+        );
+        assert_eq!(
+            m["allow"],
+            json!(["Mine: deploying to staging is fine", "$defaults"])
+        );
+        assert_eq!(m["soft_deny"], json!(["$defaults"]));
+        assert_eq!(
+            m["hard_deny"],
+            json!(["Never: touch the vault", "$defaults"])
+        );
+        assert_eq!(m["disable"], json!(false));
+        assert!(m.get("unknown").is_none(), "{m}");
+        // The classifier's provider, through the allowlist: no key.
+        let j = &c["providers"]["judge"];
+        assert_eq!(j["protocol"], "openai-chat");
+        assert_eq!(j["settings"], json!({"baseURL": "http://127.0.0.1:2/v1"}));
+        assert!(j.get("headers").is_none(), "{j}");
+        let text = serde_json::to_string(&c).unwrap();
+        for key in ["judge-literal-key", "q-key", "h-key", "j-key", "X-Judge"] {
+            assert!(!text.contains(key), "{tools:?}: {key} copied: {text}");
+        }
+        // Claude Code's tools stay Claude Code's.
+        assert_ne!(
+            c["providers"]["claude-agent"]["settings"]["tools"],
+            json!(telchar_ai::claude_agent::TELCHAR_TOOLS)
+        );
+        // It loads, the copy as the Telchar tools' classifier settings.
+        let cfg: crate::config::Config = serde_json::from_value(c.clone()).unwrap();
+        let am = cfg.auto_mode.clone().unwrap();
+        assert_eq!(am.model.as_deref(), Some("judge/small"));
+        let lists = crate::auto_mode::Lists::of(Some(&am));
+        assert_eq!(lists.allow[0], "Mine: deploying to staging is fine");
+        assert_eq!(lists.hard_deny[0], "Never: touch the vault");
+        match classifier_of(&a, &l, &u) {
+            Classifier::ClaudeCode(c) => assert_eq!(
+                *c,
+                Classifier::Copied {
+                    spec: "judge/small".into(),
+                    provider: "judge".into(),
+                    own_provider: false,
+                    entry_copied: true,
+                    // Its URL is a loopback one.
+                    local: true,
+                },
+                "{tools:?}"
+            ),
+            other => panic!("{tools:?}: {other:?}"),
+        }
+        assert_eq!(classifier_provider(&a, &u).as_deref(), Some("judge"));
+    }
+}
+
+/// #285: on Claude Code's own tools, without a global `autoMode` nothing
+/// is copied and the agent's own model judges its Telchar tools; with
+/// `disable` only, only that is copied and auto mode is off.
+#[test]
+fn on_claude_codes_own_tools_no_auto_mode_or_disable_only() {
+    let w = world();
+    let mut a = claude_route_agent();
+    let l = Layout::new(&w.root, "cc").unwrap();
+    let none = auto_user(
+        &w,
+        r#"{"providers": {"judge": {"settings": {"apiKey": "judge-literal-key"}}}}"#,
+    );
+    let c = config_json(&a, &l, &none);
+    assert!(c.get("autoMode").is_none(), "{c}");
+    assert!(c["providers"].get("judge").is_none(), "{c}");
+    assert!(!c.to_string().contains("judge-literal-key"));
+    match classifier_of(&a, &l, &none) {
+        Classifier::ClaudeCode(c) => assert!(!matches!(*c, Classifier::Copied { .. }), "{c:?}"),
+        other => panic!("{other:?}"),
+    }
+    let off = auto_user(&w, r#"{"autoMode": {"disable": true}}"#);
+    for tools in [None, Some(ClaudeTools::Claude)] {
+        a.claude_tools = tools;
+        let c = config_json(&a, &l, &off);
+        assert_eq!(c["autoMode"], json!({"disable": true}), "{tools:?}");
+        assert_eq!(
+            classifier_of(&a, &l, &off),
             Classifier::Unavailable(crate::auto_mode::DISABLED.into())
         );
     }
-    let u2 = auto_user(&w, USER_AUTO_MODE);
-    a.claude_tools = None;
-    assert_eq!(classifier_of(&a, &l, &u2), Classifier::ClaudeCode);
-    assert_eq!(
-        config_json(&a, &l, &u2)["autoMode"],
-        json!({"disable": false})
-    );
-    a.claude_tools = Some(ClaudeTools::Telchar);
-    assert!(!claude_code_decides(&a, &u));
+    // `disable` among the rest is copied with them, and still turns it off.
+    let text = USER_AUTO_MODE.replace("\"disable\": false", "\"disable\": true");
+    let u = auto_user(&w, &text);
     let c = config_json(&a, &l, &u);
+    assert_eq!(c["autoMode"]["disable"], json!(true));
     assert_eq!(c["autoMode"]["model"], "judge/small");
-    assert!(c["providers"].get("judge").is_some());
-    // Claude Code's tools turned to Telchar's in the user's own entry.
+    assert_eq!(
+        classifier_of(&a, &l, &u),
+        Classifier::Unavailable(crate::auto_mode::DISABLED.into())
+    );
+    // Claude Code's tools turned to Telchar's in the user's own entry:
+    // not Claude Code's route.
     a.claude_tools = None;
     let mine = USER_AUTO_MODE.replace(
         "\"providers\": {",
         "\"providers\": {\"claude-agent\": {\"settings\": {\"tools\": \"telchar\"}},",
     );
     assert!(!claude_code_decides(&a, &auto_user(&w, &mine)));
+}
+
+/// #285 (review): on Claude Code's own tools an `autoMode.model` that
+/// doesn't resolve is still copied as written; Claude Code's own auto
+/// mode is still there, and its Telchar tools have no classifier, so they
+/// ask the sender.
+#[test]
+fn on_claude_codes_own_tools_an_unresolvable_model_leaves_the_telchar_tools_without_a_classifier() {
+    let w = world();
+    let a = claude_route_agent();
+    let l = Layout::new(&w.root, "cc").unwrap();
+    let u = auto_user(&w, r#"{"autoMode": {"model": "nowhere/none"}}"#);
+    let c = config_json(&a, &l, &u);
+    assert_eq!(c["autoMode"], json!({"model": "nowhere/none"}));
+    match classifier_of(&a, &l, &u) {
+        Classifier::ClaudeCode(c) => match *c {
+            Classifier::Unavailable(why) => {
+                assert!(
+                    why.contains("autoMode.model \"nowhere/none\" doesn't resolve"),
+                    "{why}"
+                )
+            }
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(classifier_provider(&a, &u), None);
+}
+
+/// #285: re-saving an agent on Claude Code's own tools refreshes the copy
+/// and the classifier's provider entry; the global `autoMode` gone, the
+/// copy goes; switching asks away from auto mode removes it.
+#[test]
+fn on_claude_codes_own_tools_saving_again_refreshes_or_removes_the_copy() {
+    let w = world();
+    let mut a = claude_route_agent();
+    a.add_repository(Repository::named_from(w.repo.clone()));
+    let l = save(&w.root, &a, Mode::New, &auto_user(&w, USER_AUTO_MODE)).unwrap();
+    let c = agent_config(&l);
+    assert_eq!(c["autoMode"]["model"], "judge/small");
+    assert!(c["providers"].get("judge").is_some());
+    let changed = USER_AUTO_MODE
+        .replace("judge/small", "gateway/vendor-model")
+        .replace("Never: touch the vault", "Never: touch the cellar");
+    save(&w.root, &a, Mode::Update, &auto_user(&w, &changed)).unwrap();
+    let c = agent_config(&l);
+    assert_eq!(c["autoMode"]["model"], "gateway/vendor-model");
+    assert_eq!(c["autoMode"]["hard_deny"][0], "Never: touch the cellar");
+    assert!(c["providers"].get("judge").is_none(), "{c}");
+    assert!(c["providers"].get("gateway").is_some(), "{c}");
+    // No global autoMode any more: the copy goes.
+    save(
+        &w.root,
+        &a,
+        Mode::Update,
+        &auto_user(&w, r#"{"providers": {}}"#),
+    )
+    .unwrap();
+    assert!(agent_config(&l).get("autoMode").is_none());
+    // Back, then away from auto mode.
+    save(&w.root, &a, Mode::Update, &auto_user(&w, USER_AUTO_MODE)).unwrap();
+    assert!(agent_config(&l).get("autoMode").is_some());
+    a.asks = Asks::Sender;
+    save(&w.root, &a, Mode::Update, &auto_user(&w, USER_AUTO_MODE)).unwrap();
+    let c = agent_config(&l);
+    assert!(c.get("autoMode").is_none(), "{c}");
+    assert!(c["providers"].get("judge").is_none(), "{c}");
 }
 
 /// D113: a `{file:…}` in the user's rules lists is read from their side
