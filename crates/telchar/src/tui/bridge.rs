@@ -115,6 +115,12 @@ pub enum Ev {
     /// retry, or a request sent again (#293). What streams after it is a
     /// new attempt, so it ends the reply that was streaming.
     StreamNotice(String),
+    /// What the provider is busy with apart from the answer (D119), or
+    /// `None` once it's over.
+    Status(Option<String>),
+    /// The context's size after Claude Code compacted it (D119): the
+    /// gauge only, as the history didn't change.
+    ContextSize(u64),
     Compacted(u64, u64),
     StepEnd(Usage),
     Permission(Request, oneshot::Sender<Reply>),
@@ -361,6 +367,12 @@ impl Sink for ChanSink {
     fn notice(&mut self, message: &str) {
         let _ = self.tx.send(Ev::StreamNotice(message.to_string()));
     }
+    fn status(&mut self, status: Option<&str>) {
+        let _ = self.tx.send(Ev::Status(status.map(str::to_string)));
+    }
+    fn context(&mut self, tokens: u64) {
+        let _ = self.tx.send(Ev::ContextSize(tokens));
+    }
     fn artifact(&mut self, change: &telchar_core::artifact::Change) {
         let _ = self.tx.send(Ev::Artifact(Box::new(change.clone())));
     }
@@ -425,32 +437,28 @@ impl ChanPrompter {
     /// The answer on `rx`, or `None` once the turn is being stopped (or
     /// the UI dropped the prompt).
     fn wait<T>(&self, rx: oneshot::Receiver<T>) -> Option<T> {
-        match self.wait_racing::<T, ()>(rx, None) {
+        match self.wait_racing::<T, ()>(rx, None, ()) {
             Waited::Answer(v) => Some(v),
             _ => None,
         }
     }
 
     /// [`ChanPrompter::wait`], or until `race` is won elsewhere (a phone).
+    /// A stop (or the UI dropping the prompt) is this UI's answer `stop`,
+    /// settled in `race` like any other ([`stopped`]).
     fn wait_racing<T, R: Clone>(
         &self,
         mut rx: oneshot::Receiver<T>,
         race: Option<&Race<R>>,
+        stop: R,
     ) -> Waited<T> {
-        // A stop (or the UI dropping the prompt) noticed after the race
-        // was already won still ends the way the race did: a withdrawal
-        // always wins, and says so (#238, #249).
-        let stopped = || match race.and_then(Race::won) {
-            Some((_, by)) => Waited::ended_by(by),
-            None => Waited::Stopped,
-        };
         loop {
             if self.stopping.load(Ordering::SeqCst) {
-                return stopped();
+                return stopped(race, stop);
             }
             match rx.try_recv() {
                 Ok(v) => return Waited::Answer(v),
-                Err(oneshot::error::TryRecvError::Closed) => return stopped(),
+                Err(oneshot::error::TryRecvError::Closed) => return stopped(race, stop),
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
             match race {
@@ -530,6 +538,25 @@ impl ChanPrompter {
     }
 }
 
+/// How a wait on `race` ends when the turn stops or the UI drops the
+/// prompt: the stop settles the race as this UI's answer `stop` (a
+/// decline), under the race's lock, as any answer given here would. So a
+/// withdrawal that came first wins and says so (#238, #249), and one that
+/// comes after takes the decline back (`AnswerWithdrawn`) rather than
+/// winning a race the asker already left with a decline (#251).
+fn stopped<T, R: Clone>(race: Option<&Race<R>>, stop: R) -> Waited<T> {
+    let Some(r) = race else {
+        return Waited::Stopped;
+    };
+    if r.settle(stop, telchar_core::race::Answerer::terminal()) {
+        return Waited::Stopped;
+    }
+    match r.won() {
+        Some((_, by)) => Waited::ended_by(by),
+        None => Waited::Stopped,
+    }
+}
+
 /// How a prompt's wait ended.
 enum Waited<T> {
     Answer(T),
@@ -602,9 +629,15 @@ impl Asker for ChanPrompter {
         let id = self.tag();
         let ev = Ev::Tagged(id, Box::new(permission_ev(req, by, tx)));
         if self.stopping.load(Ordering::SeqCst) || self.tx.send(ev).is_err() {
-            return Some(Reply::Reject(None));
+            // Refused unshown: a decline, unless the race was won first.
+            return race
+                .settle(
+                    Reply::Reject(None),
+                    telchar_core::race::Answerer::terminal(),
+                )
+                .then_some(Reply::Reject(None));
         }
-        let r = match self.wait_racing(rx, Some(race)) {
+        let r = match self.wait_racing(rx, Some(race), Reply::Reject(None)) {
             Waited::Answer(r) => {
                 let won = self.claim(race, r);
                 self.stood(won)
@@ -641,9 +674,12 @@ impl Questioner for ChanPrompter {
         let id = self.tag();
         let ev = Ev::Tagged(id, Box::new(Ev::Question(prompts.to_vec(), tx)));
         if self.stopping.load(Ordering::SeqCst) || self.tx.send(ev).is_err() {
-            return Some(None);
+            // Refused unshown: dismissed, unless the race was won first.
+            return race
+                .settle(None, telchar_core::race::Answerer::terminal())
+                .then_some(None);
         }
-        let a = match self.wait_racing(rx, Some(race)) {
+        let a = match self.wait_racing(rx, Some(race), None) {
             Waited::Answer(a) => self.claim(race, a),
             Waited::Stopped => Some(None),
             Waited::Elsewhere(by) => {
@@ -978,7 +1014,7 @@ mod tests {
         let (reply, waiting) = oneshot::channel::<Reply>();
         drop(reply);
         assert!(matches!(
-            p.wait_racing(waiting, Some(&race)),
+            p.wait_racing(waiting, Some(&race), Reply::Reject(None)),
             Waited::Withdrawn(by) if by == "Claude Code"
         ));
 
@@ -986,7 +1022,7 @@ mod tests {
         let (_reply, waiting) = oneshot::channel::<Reply>();
         p.set_stopping(true);
         assert!(matches!(
-            p.wait_racing(waiting, Some(&race)),
+            p.wait_racing(waiting, Some(&race), Reply::Reject(None)),
             Waited::Withdrawn(by) if by == "Claude Code"
         ));
         p.set_stopping(false);
@@ -997,23 +1033,28 @@ mod tests {
         let (reply, waiting) = oneshot::channel::<Reply>();
         drop(reply);
         assert!(matches!(
-            p.wait_racing(waiting, Some(&race)),
+            p.wait_racing(waiting, Some(&race), Reply::Reject(None)),
             Waited::Elsewhere(by) if by == "Phone"
         ));
 
-        // Not won: closing the prompt is still a stop.
+        // Not won: closing the prompt is still a stop, this UI's decline,
+        // which wins the race (#251).
         let race: Race<Reply> = Race::new(false);
         let (reply, waiting) = oneshot::channel::<Reply>();
         drop(reply);
         assert!(matches!(
-            p.wait_racing(waiting, Some(&race)),
+            p.wait_racing(waiting, Some(&race), Reply::Reject(None)),
             Waited::Stopped
         ));
-        assert!(!race.is_won());
+        assert_eq!(
+            race.won(),
+            Some((Reply::Reject(None), Answerer::terminal()))
+        );
     }
 
     // #249, for a question: withdrawn before the asker waits is `None`,
-    // said once; not won, a closed question is still a stop (`Some(None)`).
+    // said once; not won first, closing it is this UI's dismissal, which wins
+    // the race (`Some(None)`).
     #[test]
     fn a_question_withdrawn_before_the_asker_waits_always_wins() {
         use telchar_core::race::Answerer;
@@ -1030,8 +1071,8 @@ mod tests {
         assert_eq!(by, "Claude Code");
         assert!(rx.try_recv().is_err(), "said once");
 
-        // The race is never won, so however the asker's polling falls,
-        // it sees the question closed: a stop.
+        // Not won first: closing the question is this UI's dismissal,
+        // which wins the race, however the asker's polling falls.
         let race: Race<Answers> = Race::new(false);
         let asking = {
             let (p, race) = (p.clone(), race.clone());
@@ -1042,7 +1083,94 @@ mod tests {
         };
         drop(reply);
         assert_eq!(asking.join().unwrap(), Some(None));
-        assert!(!race.is_won());
+        assert_eq!(race.won(), Some((None, Answerer::terminal())));
         assert!(rx.try_recv().is_err(), "nothing said");
+    }
+
+    /// Claude Code withdrawing a prompt, as its relay does: the withdrawal
+    /// wins an open race, and takes back an answer that won it (#238).
+    fn withdraw<T: Clone>(race: &Race<T>, value: T) -> bool {
+        use telchar_core::race::Answerer;
+        let by = Answerer::withdrawn("Claude Code");
+        if race.settle(value, by.clone()) {
+            return true;
+        }
+        race.revoke(by);
+        false
+    }
+
+    // #251: a withdrawal that lands just after the asker saw its prompt
+    // closed (or the turn stopping) and left with a decline. Joining the
+    // asker first puts the withdrawal after everything the asker did, the
+    // far end of that window. The decline it left with is the race's
+    // winner, so the withdrawal takes it back and the UI says so; it never
+    // wins a race the asker already answered.
+    #[test]
+    fn a_withdrawal_just_after_a_stop_takes_the_decline_back() {
+        use telchar_core::race::Answerer;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let p = Arc::new(ChanPrompter::new(tx));
+        for stop in [false, true] {
+            let race: Race<Reply> = Race::new(false);
+            let asking = {
+                let (p, race) = (p.clone(), race.clone());
+                std::thread::spawn(move || Asker::ask_racing(&*p, &req(), None, &race))
+            };
+            let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
+                panic!("no permission prompt");
+            };
+            if stop {
+                p.set_stopping(true);
+            } else {
+                drop(reply);
+            }
+            assert_eq!(asking.join().unwrap(), Some(Reply::Reject(None)));
+            p.set_stopping(false);
+            assert_eq!(
+                race.won(),
+                Some((Reply::Reject(None), Answerer::terminal())),
+                "stop {stop}: the decline won"
+            );
+            assert!(
+                !withdraw(&race, Reply::Reject(None)),
+                "stop {stop}: a withdrawal after the decline can't win"
+            );
+            let Ok(Ev::AnswerWithdrawn { by }) = rx.try_recv() else {
+                panic!("stop {stop}: not told it was withdrawn");
+            };
+            assert_eq!(by, "Claude Code");
+            assert!(rx.try_recv().is_err(), "stop {stop}: said once");
+        }
+
+        // A question closed, then withdrawn.
+        let race: Race<Answers> = Race::new(false);
+        let asking = {
+            let (p, race) = (p.clone(), race.clone());
+            std::thread::spawn(move || Questioner::ask_racing(&*p, &[], &race))
+        };
+        let Some(Ev::Question(_, reply)) = recv(&mut rx) else {
+            panic!("no question");
+        };
+        drop(reply);
+        assert_eq!(asking.join().unwrap(), Some(None));
+        assert!(!withdraw(&race, None), "a withdrawal after can't win");
+        assert!(matches!(rx.try_recv(), Ok(Ev::AnswerWithdrawn { .. })));
+
+        // Refused unshown while stopping: the decline wins the same way,
+        // and a withdrawal that came first wins instead (no decline).
+        p.set_stopping(true);
+        let race: Race<Reply> = Race::new(false);
+        assert_eq!(
+            Asker::ask_racing(&*p, &req(), None, &race),
+            Some(Reply::Reject(None))
+        );
+        assert!(!withdraw(&race, Reply::Reject(None)));
+        let race: Race<Reply> = Race::new(false);
+        assert!(withdraw(&race, Reply::Reject(None)));
+        assert_eq!(Asker::ask_racing(&*p, &req(), None, &race), None);
+        let race: Race<Answers> = Race::new(false);
+        assert!(withdraw(&race, None));
+        assert_eq!(Questioner::ask_racing(&*p, &[], &race), None);
+        p.set_stopping(false);
     }
 }

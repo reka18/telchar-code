@@ -536,7 +536,13 @@ them, such as its MCP servers).
   `telchar run` print the same notice after the answer they showed; a
   phone, or a `telchar serve` client, gets `prompt_resolved` by
   `withdrawn` after the one for its answer
-  ([#238](https://github.com/reka18/telchar-code/issues/238)). An
+  ([#238](https://github.com/reka18/telchar-code/issues/238)). Stopping
+  the turn while the prompt shows, or the dialog closing without an
+  answer, counts as the terminal's *no* in that race: a withdrawal just
+  before it wins, and one just after keeps the *no* from reaching
+  Claude Code and prints the notice, so the turn never ends as declined
+  by you for a prompt Claude Code withdrew first
+  ([#251](https://github.com/reka18/telchar-code/issues/251)). An
   editor is told too: a `notice` if it supports them, else a message
   ([Editors](editors-acp.md)); so is the session a headless agent's ask
   went to, whose prompt says the agent withdrew it

@@ -547,6 +547,10 @@ pub struct App {
     /// `None` when idle, so a test that sets `busy` directly renders the
     /// first frame.
     pub busy_since: Option<Instant>,
+    /// What the provider is busy with apart from the answer while the turn
+    /// runs (Claude Code compacting its context, D119): the busy title says
+    /// it instead of a forge verb. Cleared when the turn ends.
+    pub provider_status: Option<String>,
     pub header: Header,
     /// The tab's permission mode (D113).
     pub modes: super::mode::Modes,
@@ -1848,6 +1852,7 @@ impl App {
     /// The turn ended: its footer (when a model step ran).
     pub fn end_turn(&mut self, interrupted: bool) {
         self.streaming = false;
+        self.provider_status = None;
         let Some(r) = self.recorder.take() else {
             return;
         };
@@ -2143,6 +2148,8 @@ impl App {
                 self.streaming = false;
                 self.notice(n)
             }
+            Ev::Status(s) => self.provider_status = s,
+            Ev::ContextSize(tokens) => self.context = tokens,
             Ev::Compacted(b, a) => {
                 self.streaming = false;
                 self.usage_log.compacted();

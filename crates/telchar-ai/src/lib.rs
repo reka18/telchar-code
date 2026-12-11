@@ -1128,6 +1128,27 @@ pub enum Event {
     /// Who served the response, from its headers, when a gateway says
     /// (Bifrost): the first event of such a stream.
     Served(Served),
+    /// The provider compacts its own context, apart from the response
+    /// (Claude Code on its own tools, D119): shown, never kept in the
+    /// message.
+    ContextCompaction(ContextCompaction),
+}
+
+/// Where a provider's own compaction of its context is (D119).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextCompaction {
+    /// It started.
+    Started,
+    /// It compacted: what started it (`auto`, `manual`) and the context's
+    /// size before and after, in tokens, when the provider says.
+    Done {
+        trigger: Option<String>,
+        before: Option<u64>,
+        after: Option<u64>,
+    },
+    /// It failed, or a requested compaction didn't run: why, as the
+    /// provider says.
+    Failed(String),
 }
 
 /// What a gateway's response headers say about the request it served.

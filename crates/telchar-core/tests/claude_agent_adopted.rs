@@ -1569,19 +1569,6 @@ async fn stopping_the_turn_calls_the_wait_off() {
     check(&e.fake);
 }
 
-/// The recorded turn `name`, saying `text` instead of its marker.
-fn saying(name: &str, text: &str) -> Step {
-    let mut s = turn_part(REC, name);
-    let said = serde_json::to_string(text).unwrap();
-    let said = &said[1..said.len() - 1];
-    s.replies = s
-        .replies
-        .iter()
-        .map(|m| serde_json::from_str(&m.to_string().replace("COPPER-OTTER", said)).unwrap())
-        .collect();
-    s
-}
-
 /// Claude Code's turn that fails as too long for the context window.
 fn too_long() -> Step {
     let mut s = turn_part(REC, "next");
@@ -1609,53 +1596,38 @@ fn too_long() -> Step {
     s
 }
 
-// A history change that can't wait (#212): the prompt is too long, so the
-// turn compacts to go on. The background agent is stopped, noted "Claude
-// Code restarted for a change", the session is told, and the turn goes on
-// with a new process.
+// D119 (amending #212's rule): on Claude Code's own tools, a prompt
+// Claude Code rejects as too long is its error to report. Telchar doesn't
+// compact, so nothing needs a new process: the background agent isn't
+// stopped, the process goes on, and the turn fails with Claude Code's
+// error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_automatic_compaction_stops_the_agents_with_the_reason() {
+async fn a_prompt_too_long_stops_no_agents_and_reports_the_error() {
     let _serial = serial();
     let e = start(vec![
         guarded_startup(),
         turn_part(REC, "launch"),
         too_long(),
-        // The summary, in a process of its own.
-        expect_startup(),
-        saying("next", "## Objective\n- Review the parser."),
-        expect_interrupt(),
-        // The agent stopped, then the process.
-        exchange_part(REC, "stop"),
-        expect_interrupt(),
-        guarded_startup(),
-        turn_part(REC, "next"),
         expect_interrupt(),
     ]);
     let mut s = session(&e, Asked::new(Reply::Once(None)));
     let run = launch_in(&mut s, &e.fake).await;
     let id = s.id.clone();
     let mut shown = Shown::default();
-    within("the turn", s.prompt(FOLLOWUP, &mut shown))
-        .await
-        .unwrap();
-    assert_eq!(shown.text(), "COPPER-OTTER");
+    let r = within("the turn", s.prompt(FOLLOWUP, &mut shown)).await;
+    let err = format!("{:#}", r.unwrap_err());
+    assert!(err.contains("Prompt is too long"), "{err}");
     assert!(
-        shown
-            .notices()
-            .contains(&registry::history_stopped_notice(1)),
-        "{:?}",
+        !shown.all().iter().any(|l| l.starts_with("compaction")),
+        "Telchar compacted: {:?}",
         shown.all()
     );
-    assert_eq!(run.requests("stop_task").len(), 1);
-    within("the old process stopped", run.closed.wait()).await;
-    assert!(agent::global().agents(&id).is_empty());
-    assert!(
-        shown.all().iter().any(|l| l.starts_with("compaction:Ok")),
-        "it compacted: {:?}",
-        shown.all()
-    );
-    drop(s);
+    assert!(run.requests("stop_task").is_empty(), "an agent was stopped");
+    assert!(!run.closed.is_open(), "Claude Code was stopped");
+    assert_eq!(agent::global().agents(&id).len(), 1, "the agent goes on");
+    assert_eq!(chats(&e.fake), 1);
     close_global().await;
+    drop(s);
     check(&e.fake);
 }
 
@@ -1739,53 +1711,41 @@ fn tight_session(e: &Env) -> Session {
     s
 }
 
-// The maintainer, 2026-12-07: a prompt that passes the ceiling compacts at the turn's
-// start, before anything is sent. Outside the terminal (which asks first,
-// see `compacts_before`) it waits for the agents like `/compact`, saying
-// so, and stops nothing; once they end it goes on with a new process.
+// D119 (amending the maintainer's rule of 2026-12-07): on Claude Code's
+// own tools a prompt past Telchar's ceiling doesn't compact (Claude Code
+// compacts itself), so the terminal has nothing to ask, and the prompt
+// goes at once to the same process, waiting for no agent and stopping
+// none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_compaction_at_the_turns_start_waits_for_the_agents() {
+async fn a_prompt_past_the_ceiling_neither_compacts_nor_waits_for_the_agents() {
     let _serial = serial();
     let e = start(vec![
         guarded_startup(),
         turn_part(REC, "launch"),
-        // The summary, in a process of its own.
-        expect_startup(),
-        saying("next", "## Objective\n- Review the parser."),
-        expect_interrupt(),
-        // After the agent's end: the old process stops, a new one answers.
-        expect_interrupt(),
-        guarded_startup(),
         turn_part(REC, "next"),
         expect_interrupt(),
     ]);
     let mut s = tight_session(&e);
     let run = launch_in(&mut s, &e.fake).await;
     let id = s.id.clone();
-    assert!(s.compacts_before(FOLLOWUP), "the terminal would ask");
-    let shown = Shown::default();
-    let mut sink = shown.clone();
-    let turn = tokio::spawn(async move {
-        let r = s.prompt(FOLLOWUP, &mut sink).await;
-        (s, r)
-    });
-    until("told it waits", || !shown.notices().is_empty()).await;
+    assert!(!s.compacts_before(FOLLOWUP), "the terminal would ask");
+    let mut shown = Shown::default();
+    within("the turn", s.prompt(FOLLOWUP, &mut shown))
+        .await
+        .unwrap();
+    assert_eq!(shown.text(), "COPPER-OTTER");
+    assert!(shown.notices().is_empty(), "{:?}", shown.all());
     assert!(
-        shown.all().iter().any(|l| l.starts_with("compaction:Ok")),
-        "compacted first: {:?}",
+        !shown.all().iter().any(|l| l.starts_with("compaction")),
+        "Telchar compacted: {:?}",
         shown.all()
     );
-    assert!(shown.notices()[0].starts_with("waiting for 1 background agent: "));
     assert!(!run.closed.is_open());
     assert!(run.requests("stop_task").is_empty());
     assert_eq!(agent::global().agents(&id).len(), 1);
-    agent_ends_and_claude_answers(&run).await;
-    let (s, r) = within("the turn went on", turn).await.unwrap();
-    r.unwrap();
-    assert_eq!(shown.text(), "COPPER-OTTER");
-    assert!(run.requests("stop_task").is_empty(), "nothing was stopped");
-    drop(s);
+    assert_eq!(chats(&e.fake), 1);
     close_global().await;
+    drop(s);
     check(&e.fake);
 }
 
