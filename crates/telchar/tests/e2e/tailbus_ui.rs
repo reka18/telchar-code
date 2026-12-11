@@ -190,3 +190,44 @@ async fn a_request_carrying_the_removed_options_is_served_and_they_are_ignored()
     assert_eq!(asked.len(), 1, "{:?}", m.unmatched());
     assert_eq!(asked[0]["model"], "m", "{}", asked[0]);
 }
+
+/// Regression (#144): a turn a tailbus request started shows `⇄ Request
+/// from …` and the body live, and the same once the session is opened
+/// again, not the frame and the instructions the model was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_turn_opened_again_shows_as_it_did_live() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("T").always(
+        "answer",
+        M::prompt("What's the status?"),
+        Reply::text("All green."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([{"id": "01REQ", "kind": "request", "from": "helper@m", "to": "me@m",
+                "body": "What's the status?", "expects_reply": true, "created_at": 1,
+                "owner": null}])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = start(&e, &b) else { return };
+    ui.wait_for("⇄ Request from helper@m").await;
+    until(&b, "msg_send").await;
+    ui.wait_for("All green.").await;
+    ui.quit().await;
+    // Opened again, off tailbus: the transcript is rebuilt from the store.
+    let Some(mut ui) = Ui::start(&e, "-c") else {
+        return;
+    };
+    ui.wait_on_screen("All green.").await;
+    let shown = ui.term.screen().contents();
+    assert!(shown.contains("⇄ Request from helper@m"), "{shown}");
+    assert!(shown.contains("What's the status?"), "{shown}");
+    assert!(!shown.contains("tailbus-message"), "{shown}");
+    assert!(!shown.contains("not from your user"), "{shown}");
+    ui.quit().await;
+}

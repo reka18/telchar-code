@@ -12,6 +12,16 @@ use telchar_core::permission::Reply;
 use telchar_core::tailbus_asks as asks;
 use telchar_core::tailbus_peer::{self as peer, Incoming, Kind};
 
+/// How the transcript shows a message that starts a turn: live, and when
+/// the session is opened again ([`peer::unframe`], #144).
+pub(super) fn shown(m: &Incoming) -> String {
+    match m.kind {
+        Kind::Request => format!("⇄ Request from {}\n{}", m.from, m.body),
+        Kind::Response => format!("⇄ Response from {}\n{}", m.from, m.body),
+        _ => format!("⇄ {} from {}\n{}", m.kind.as_str(), m.from, m.body),
+    }
+}
+
 impl Runner {
     /// Join tailbus under `TAILBUS_AGENT`, unless it's unset or turned
     /// off: start tailbus's MCP server (unless the user's config already
@@ -225,12 +235,7 @@ impl Runner {
                 return;
             }
         }
-        let shown = match m.kind {
-            Kind::Request => format!("⇄ Request from {}\n{}", m.from, m.body),
-            Kind::Response => format!("⇄ Response from {}\n{}", m.from, m.body),
-            _ => format!("⇄ {} from {}\n{}", m.kind.as_str(), m.from, m.body),
-        };
-        self.app.entries.push(Entry::User(shown));
+        self.app.entries.push(Entry::User(shown(&m)));
         self.app.start_turn();
         self.app.bus_origin = Some(m.from.clone());
         self.tailbus_running = Some(m.clone());

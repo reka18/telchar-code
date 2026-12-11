@@ -87,7 +87,7 @@ them.
 A request starts a turn in the receiving session when it's idle, and waits
 its turn when it's busy, like a queued prompt. The transcript shows it as
 **⇄ Request from `name`**, so it can't be mistaken for something you
-typed, and the model is told it's a request from another session, to weigh
+typed (and still does when you open the session again), and the model is told it's a request from another session, to weigh
 as data: it never overrides your instructions.
 
 The model answers with `bus_send`. If it doesn't, its final text is sent as

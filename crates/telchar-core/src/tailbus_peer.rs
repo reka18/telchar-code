@@ -348,6 +348,58 @@ fn parse_message(m: &Value) -> Option<Incoming> {
     })
 }
 
+/// The message a stored prompt framed by [`framed`] carried, for a
+/// transcript rebuilt from history, which shows it as the turn showed it
+/// live (#144); only what the frame holds is filled in. Only text that
+/// [`framed`] builds again byte for byte counts: a user's own words that
+/// look like a frame, or a cut or altered frame, are `None`.
+pub fn unframe(text: &str) -> Option<Incoming> {
+    let (head, rest) = text.split_once('\n')?;
+    let attrs =
+        crate::bus::frame_attrs(head.strip_prefix("<tailbus-message ")?.strip_suffix('>')?)?;
+    let inner = &rest[..rest.find("\n</tailbus-message>\n\n")?];
+    let mut m = Incoming {
+        id: String::new(),
+        kind: Kind::Request,
+        from: String::new(),
+        to: String::new(),
+        owner: None,
+        body: String::new(),
+        reply_to: None,
+        expects_reply: false,
+        attachments: vec![],
+        ask: None,
+        answer: None,
+    };
+    for (key, value) in attrs {
+        match key {
+            "id" => m.id = value,
+            "kind" => m.kind = Kind::parse(&value),
+            "from" => m.from = value,
+            "owner" => m.owner = Some(value),
+            "reply-to" => m.reply_to = Some(value),
+            _ => return None,
+        }
+    }
+    // The files it came with follow the body; a body can hold the same
+    // words, so the frame decides where it ends.
+    let files = inner
+        .rfind(FILES)
+        .map(|i| (&inner[..i], inner[i + FILES.len()..].split("\n- ")));
+    let with = files.map(|(body, paths)| (body, paths.map(str::to_string).collect()));
+    for (body, attachments) in with.into_iter().chain([(inner, vec![])]) {
+        m.body = body.replace("&lt;/tailbus-message", "</tailbus-message");
+        m.attachments = attachments;
+        if framed(&m) == text {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// What comes between a framed message's body and the files it came with.
+const FILES: &str = "\n\nIt came with these files:\n- ";
+
 fn attr(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('"', "&quot;")
@@ -379,10 +431,7 @@ pub fn framed(m: &Incoming) -> String {
     let files = if m.attachments.is_empty() {
         String::new()
     } else {
-        format!(
-            "\n\nIt came with these files:\n- {}",
-            m.attachments.join("\n- ")
-        )
+        format!("{FILES}{}", m.attachments.join("\n- "))
     };
     let how = match m.kind {
         Kind::Request => format!(
