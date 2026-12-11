@@ -532,24 +532,41 @@ impl Auto {
     }
 }
 
+/// Whether only a person may answer `req`: one only a person may approve
+/// ([`person_only`]), or the step limit ask (D120), which `--auto` never
+/// answers: going on is a choice to spend more, not a tool call. With
+/// nobody to ask, the step limit ask's answer is No.
+fn for_a_person(req: &Request) -> bool {
+    person_only(&req.action, &req.resources) || step_limit_asked()
+}
+
+/// What `--auto` with nobody to ask answers a request only a person may.
+fn nobody_for() -> Reply {
+    if step_limit_asked() {
+        Reply::Reject(None)
+    } else {
+        Reply::Reject(Some(PERSON_ONLY_REFUSAL.into()))
+    }
+}
+
 impl Asker for Auto {
     fn ask(&self, req: &Request) -> Reply {
-        if !person_only(&req.action, &req.resources) {
+        if !for_a_person(req) {
             return Reply::Once(None);
         }
         match &self.person {
             Some(p) => p.ask(req),
-            None => Reply::Reject(Some(PERSON_ONLY_REFUSAL.into())),
+            None => nobody_for(),
         }
     }
 
     fn ask_for(&self, req: &Request, by: &str) -> Reply {
-        if !person_only(&req.action, &req.resources) {
+        if !for_a_person(req) {
             return Reply::Once(None);
         }
         match &self.person {
             Some(p) => p.ask_for(req, by),
-            None => Reply::Reject(Some(PERSON_ONLY_REFUSAL.into())),
+            None => nobody_for(),
         }
     }
 
@@ -559,12 +576,12 @@ impl Asker for Auto {
         by: Option<&str>,
         race: &crate::race::Race<Reply>,
     ) -> Option<Reply> {
-        if !person_only(&req.action, &req.resources) {
+        if !for_a_person(req) {
             return Some(Reply::Once(None));
         }
         match &self.person {
             Some(p) => p.ask_racing(req, by, race),
-            None => Some(Reply::Reject(Some(PERSON_ONLY_REFUSAL.into()))),
+            None => Some(nobody_for()),
         }
     }
 }
@@ -1452,7 +1469,7 @@ impl Gate {
     /// elsewhere (Claude Code withdrew the prompt, #203): `None` then.
     pub fn ask_user_racing(&self, req: &Request, race: &crate::race::Race<Reply>) -> Option<Reply> {
         let by = self.origin();
-        let plugin = if person_only(&req.action, &req.resources) {
+        let plugin = if person_only(&req.action, &req.resources) || step_limit_asked() {
             None
         } else {
             crate::plugin::active().permission(req)
@@ -1474,7 +1491,7 @@ impl Gate {
     fn ask(&self, req: &Request) -> Reply {
         let by = self.origin();
         // A plugin never answers for a person.
-        let plugin = if person_only(&req.action, &req.resources) {
+        let plugin = if person_only(&req.action, &req.resources) || step_limit_asked() {
             None
         } else {
             crate::plugin::active().permission(req)
@@ -1774,6 +1791,101 @@ pub const PLAN_YES: &str = "Yes, and manually approve edits";
 /// A plan approval's No: Claude keeps planning, told what to change by a
 /// comment.
 pub const PLAN_NO: &str = "No, keep planning";
+
+/// The action of the ask at a step limit someone set, where a person
+/// watches (D120): "Keep going?". Only Telchar's own loop asks it, marked
+/// by [`asking_step_limit`]: a tool whose action has the same name is an
+/// ordinary ask.
+pub const STEP_LIMIT: &str = "step_limit";
+/// The step limit ask's No: the summary step runs with tools off (D120).
+pub const STEP_LIMIT_NO: &str = "No, stop and summarize";
+
+/// `n` steps, in words: `1 step`, `50 steps`.
+pub fn steps_word(n: u32) -> String {
+    format!("{n} step{}", if n == 1 { "" } else { "s" })
+}
+
+/// The step limit ask (D120) for limit `n`: its count is the title's, and
+/// its one resource, for the options to name.
+pub fn step_limit_request(n: u32) -> Request {
+    Request {
+        action: STEP_LIMIT.into(),
+        resources: vec![n.to_string()],
+        save: Vec::new(),
+        title: format!("Reached the step limit ({}). Keep going?", steps_word(n)),
+        access: None,
+    }
+}
+
+/// The step limit ask's Yes (D120): another full block of steps.
+pub fn step_limit_yes(req: &Request) -> String {
+    match req.resources.first().and_then(|n| n.parse::<u32>().ok()) {
+        Some(n) => format!("Yes, {n} more step{}", if n == 1 { "" } else { "s" }),
+        None => "Yes".into(),
+    }
+}
+
+/// The step limit ask's options (D120), first first, each with the reply
+/// that answers it: Yes (`once`) and No (`reject`). Nothing is
+/// remembered, and no comment has anywhere to go.
+pub fn step_limit_options(req: &Request) -> Vec<(String, &'static str)> {
+    vec![
+        (step_limit_yes(req), "once"),
+        (STEP_LIMIT_NO.into(), "reject"),
+    ]
+}
+
+thread_local! {
+    static STEP_LIMIT_ASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STEP_LIMIT_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the prompt asked on this thread is the step limit ask
+/// (D120). Only the session's own loop makes one, never a tool.
+pub struct AskingStepLimit {
+    asking: bool,
+    stop: bool,
+}
+
+/// Mark the prompt asked on this thread, until the result is dropped, as
+/// the step limit ask (D120).
+pub fn asking_step_limit() -> AskingStepLimit {
+    AskingStepLimit {
+        asking: STEP_LIMIT_ASK.with(|r| r.replace(true)),
+        stop: STEP_LIMIT_STOP.with(|r| r.replace(false)),
+    }
+}
+
+impl AskingStepLimit {
+    /// Whether the front end stopped the turn while the step limit ask was
+    /// open ([`stop_at_step_limit`]): the turn ends with no summary step.
+    pub fn stopped(&self) -> bool {
+        STEP_LIMIT_STOP.with(|r| r.get())
+    }
+}
+
+impl Drop for AskingStepLimit {
+    fn drop(&mut self) {
+        STEP_LIMIT_ASK.with(|r| r.set(self.asking));
+        STEP_LIMIT_STOP.with(|r| r.set(self.stop));
+    }
+}
+
+/// Said by a front end whose turn is being stopped (Esc, an abort) while
+/// it asks the step limit ask on this thread (D120): its refusal is a
+/// stop, not No, so no summary step is sent before the abort lands.
+/// Nothing outside a step limit ask.
+pub fn stop_at_step_limit() {
+    if step_limit_asked() {
+        STEP_LIMIT_STOP.with(|r| r.set(true));
+    }
+}
+
+/// Whether the prompt being asked on this thread is the step limit ask
+/// (D120): only a person answers it, never `--auto`, a plugin or a rule.
+pub fn step_limit_asked() -> bool {
+    STEP_LIMIT_ASK.with(|r| r.get())
+}
 
 /// Option 2 of a permission ask (D112), "don't ask again", when anything
 /// would be remembered: its label and the rows under it (what a Claude
@@ -4252,6 +4364,37 @@ mod person_only_tests {
             Err(Denied::Blocked { .. })
         ));
         assert!(person.asked.lock().unwrap().is_empty());
+    }
+
+    /// D120: the step limit ask is a person's alone: `--auto` passes it to
+    /// the person, and with nobody to ask its answer is No (the summary
+    /// step), never `--auto`'s yes. A plain ask named `step_limit` that the
+    /// loop didn't mark is `--auto`'s like any other.
+    #[test]
+    fn only_a_person_answers_the_step_limit_ask() {
+        let req = step_limit_request(50);
+        assert_eq!(req.title, "Reached the step limit (50 steps). Keep going?");
+        assert_eq!(
+            step_limit_options(&req),
+            [
+                ("Yes, 50 more steps".to_string(), "once"),
+                (STEP_LIMIT_NO.to_string(), "reject")
+            ]
+        );
+        assert_eq!(step_limit_yes(&step_limit_request(1)), "Yes, 1 more step");
+        let person = Arc::new(Person::default());
+        let auto = Auto::asking(person.clone());
+        assert_eq!(auto.ask(&req), Reply::Once(None), "not marked: --auto's");
+        assert!(person.asked.lock().unwrap().is_empty());
+        {
+            let _marked = asking_step_limit();
+            assert!(step_limit_asked());
+            assert_eq!(auto.ask(&req), Reply::Reject(None), "the person's");
+            assert_eq!(Auto::alone().ask(&req), Reply::Reject(None));
+            assert_eq!(Auto::alone().ask_for(&req, "peer"), Reply::Reject(None));
+        }
+        assert!(!step_limit_asked(), "the mark ends with its guard");
+        assert_eq!(person.asked.lock().unwrap().len(), 1);
     }
 }
 

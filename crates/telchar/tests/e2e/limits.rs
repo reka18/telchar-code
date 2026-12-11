@@ -128,10 +128,23 @@ async fn the_step_limit_forces_a_text_summary() {
             ),
     )
     .await;
+    // A `steps` already in someone's config is still their limit (D120).
     e.config(&m.url, json!({"agents": {"build": {"steps": 2}}}));
 
     let out = e.run(&["run", "--format", "json", "keep working"]).await;
-    out.ok();
+    // Stopped at the limit (D120): exit 3, the done event says so, and
+    // stderr says how to carry on, outside the model's words.
+    assert_eq!(out.code, Some(3), "{}", out.both());
+    assert_eq!(out.done()["stopped"], "step_limit");
+    assert_eq!(out.done()["error"], Value::Null);
+    let sid = out.done()["session"].as_str().unwrap().to_string();
+    assert!(
+        out.stderr.contains(&format!(
+            "Stopped at the step limit (2 steps). To carry on: telchar run -s {sid} \"continue\""
+        )),
+        "{}",
+        out.both()
+    );
     assert_eq!(out.text(), "Maximum steps reached. Ran echo one.");
     let sent = &m.by("summary")[0];
     // Tools stay defined (for the cached prefix) but are switched off.
@@ -145,7 +158,7 @@ async fn the_step_limit_forces_a_text_summary() {
 
     // A tool called on the final step anyway is not run.
     let out = e.run(&["run", "--format", "json", "defy"]).await;
-    out.ok();
+    assert_eq!(out.code, Some(3), "{}", out.both());
     let ev = out.events();
     let r = events_of(&ev, "tool_result");
     assert_eq!(r[1]["output"], runner::TOOLS_DISABLED);
@@ -266,5 +279,105 @@ async fn a_content_filter_stops_the_turn_and_keeps_what_was_shown() {
     assert_eq!(last["role"], "assistant");
     assert_eq!(parts(last, "text"), [&json!("I started to")]);
     assert!(parts(last, "tool_call").is_empty());
+    m.assert_done();
+}
+
+/// D120: with no limit set, a turn runs past the old default of 200
+/// steps: no summary step, no `stopped`, exit 0. The model is never told
+/// about a limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_step_limit_by_default() {
+    let e = Env::new();
+    let work = M::tools().and(M::prompt("long job"));
+    let fin = M::last(runner::MAX_STEPS_PROMPT);
+    // 205 tool rounds, then the answer.
+    let mut script = Script::new().titled("Long");
+    for i in 0..205 {
+        script = script.then(
+            &format!("round-{i}"),
+            work.clone().and(M::step(i)).and(fin.clone().not()),
+            Reply::call("glob", json!({"pattern": format!("none-{i}.zz")})),
+        );
+    }
+    let m = Model::start(script.then(
+        "answer",
+        work.and(M::step(205)).and(fin.not()),
+        Reply::text("All done."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let out = e.run(&["run", "--format", "json", "long job"]).await;
+    out.ok();
+    assert_eq!(out.text(), "All done.");
+    assert_eq!(out.done()["stopped"], Value::Null);
+    assert!(!out.stderr.contains("step limit"), "{}", out.both());
+    assert_eq!(m.by("answer").len(), 1);
+    m.assert_done();
+}
+
+/// D120: `telchar run --max-steps N` sets a limit over the agent's (none
+/// here); `0` is none, even over an agent's `steps`.
+#[tokio::test(flavor = "multi_thread")]
+async fn max_steps_sets_a_limit_and_zero_lifts_one() {
+    let e = Env::new();
+    let fin = M::last(runner::MAX_STEPS_PROMPT);
+    let capped = M::tools().and(M::prompt("capped"));
+    let free = M::tools().and(M::prompt("free"));
+    let m = Model::start(
+        Script::new()
+            .titled("Steps")
+            .then(
+                "capped-0",
+                capped.clone().and(M::step(0)).and(fin.clone().not()),
+                Reply::call("glob", json!({"pattern": "none-1.zz"})),
+            )
+            .then(
+                "capped-1",
+                capped.clone().and(M::step(1)).and(fin.clone().not()),
+                Reply::call("glob", json!({"pattern": "none-2.zz"})),
+            )
+            .then(
+                "capped-summary",
+                capped.and(M::step(2)).and(fin.clone()),
+                Reply::text("Stopped after two rounds."),
+            )
+            .then(
+                "free-0",
+                free.clone().and(M::step(0)).and(fin.clone().not()),
+                Reply::call("glob", json!({"pattern": "none-3.zz"})),
+            )
+            .then(
+                "free-1",
+                free.clone().and(M::step(1)).and(fin.clone().not()),
+                Reply::call("glob", json!({"pattern": "none-4.zz"})),
+            )
+            .then(
+                "free-answer",
+                free.and(M::step(2)).and(fin.not()),
+                Reply::text("Done freely."),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let out = e
+        .run(&["run", "--format", "json", "--max-steps", "3", "capped"])
+        .await;
+    assert_eq!(out.code, Some(3), "{}", out.both());
+    assert_eq!(out.done()["stopped"], "step_limit");
+    assert!(
+        out.stderr.contains("Stopped at the step limit (3 steps)."),
+        "{}",
+        out.both()
+    );
+    assert_eq!(out.text(), "Stopped after two rounds.");
+
+    // `0` lifts the agent's own limit for this run.
+    e.config(&m.url, json!({"agents": {"build": {"steps": 2}}}));
+    let out = e
+        .run(&["run", "--format", "json", "--max-steps", "0", "free"])
+        .await;
+    out.ok();
+    assert_eq!(out.text(), "Done freely.");
+    assert_eq!(out.done()["stopped"], Value::Null);
     m.assert_done();
 }

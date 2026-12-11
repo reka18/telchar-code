@@ -862,6 +862,73 @@ async fn a_phone_answers_with_a_comment() {
     w.stop().await;
 }
 
+/// D120: the step limit ask reaches the phone as a `permission` event
+/// with `action: "step_limit"`, the count in its title, and Yes (`once`)
+/// and No (`reject`) as its options, nothing to save. `always`,
+/// `session`, and a comment or message with either answer are 400 and
+/// leave it open; a plain `once` or `reject` answers it. A tool whose
+/// action is merely named `step_limit` is an ordinary ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_answers_the_step_limit_ask() {
+    let w = W::start(instant()).await;
+    w.stored("ses_a");
+    let tap = w.tap("ses_a").await;
+    let (_p, c) = w.phone(&["ses_a"]).await;
+    let mut e = subscribe(&c, "ses_a").await;
+    let (a, mut terminal) = asker(&tap);
+    tap.turn_start(&Origin::terminal(), Some("x"));
+    let options = json!([{"label": "Yes, 50 more steps", "reply": "once"},
+                         {"label": crate::permission::STEP_LIMIT_NO, "reply": "reject"}]);
+    for (answer, want) in [("once", Reply::Once(None)), ("reject", Reply::Reject(None))] {
+        let a2 = a.clone();
+        let asking = std::thread::spawn(move || {
+            let _marked = crate::permission::asking_step_limit();
+            a2.ask(&crate::permission::step_limit_request(50))
+        });
+        let _shown = terminal.recv().await.unwrap();
+        let p = until(&mut e, "permission").await;
+        assert_eq!(p["action"], "step_limit", "{p}");
+        assert_eq!(
+            p["title"], "Reached the step limit (50 steps). Keep going?",
+            "{p}"
+        );
+        assert_eq!(p["options"], options, "{p}");
+        assert_eq!(p["save"], json!([]), "{p}");
+        assert!(p.get("always").is_none(), "{p}");
+        let path = format!(
+            "/v1/sessions/ses_a/permissions/{}",
+            p["id"].as_str().unwrap()
+        );
+        for refused in [
+            json!({"reply": "always"}),
+            json!({"reply": "session"}),
+            json!({"reply": "once", "comment": "and test it"}),
+            json!({"reply": "reject", "comment": "enough"}),
+            json!({"reply": "reject", "message": "enough"}),
+        ] {
+            let r = post(&c, &path, refused.clone()).await;
+            assert_eq!(code(&r), (400, Some("bad_request")), "{refused}");
+        }
+        let r = post(&c, &path, json!({"reply": answer})).await;
+        assert_eq!((r.status, r.body), (200, json!({"ok": true})), "{answer}");
+        assert_eq!(asking.join().unwrap(), want);
+        until(&mut e, "prompt_resolved").await;
+    }
+    // Not the loop's ask: a tool named so gets the plain options.
+    let a2 = a.clone();
+    let asking = std::thread::spawn(move || a2.ask(&crate::permission::step_limit_request(50)));
+    let shown = terminal.recv().await.unwrap();
+    let p = until(&mut e, "permission").await;
+    assert_eq!(
+        p["options"],
+        json!([{"label": "Yes", "reply": "once"}, {"label": "No", "reply": "reject"}]),
+        "{p}"
+    );
+    shown.send(Reply::Once(None)).unwrap();
+    assert_eq!(asking.join().unwrap(), Reply::Once(None));
+    w.stop().await;
+}
+
 /// The terminal answering first resolves it everywhere as the terminal's,
 /// and the phone's late answer is 404.
 #[tokio::test(flavor = "multi_thread")]

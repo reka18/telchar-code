@@ -1214,6 +1214,19 @@ fn commit_run(
     Ok(n > 0)
 }
 
+/// The outcome of a run whose turn stopped at a step limit someone set
+/// (D120), as `automation log` shows it.
+pub const STEP_LIMIT_OUTCOME: &str = "step_limit";
+
+/// The first line of the detail of a run stopped at step limit `n`
+/// (D120), outside the model's words.
+pub fn step_limit_line(n: u32) -> String {
+    format!(
+        "Stopped at the step limit ({}).",
+        crate::permission::steps_word(n)
+    )
+}
+
 /// Settle admitted run `run` with its outcome and the reply.
 fn settle(
     db: &Store,
@@ -2793,6 +2806,14 @@ impl Runner {
             Err(e) => Err(e),
         };
         match r {
+            // Stopped at a step limit someone set (D120): never asked to go
+            // on, the summary step ran, and the log says so.
+            Ok(()) if s.stopped_at_step_limit().is_some() => {
+                let n = s.stopped_at_step_limit().unwrap_or_default();
+                let reply = format!("{}\n\n{}", step_limit_line(n), out.0);
+                let detail = self.detail(p, to, &sid, &reply);
+                settle(db, &a.id, p.run, STEP_LIMIT_OUTCOME, &sid, &detail)
+            }
             Ok(()) => {
                 let detail = self.detail(p, to, &sid, &out.0);
                 settle(db, &a.id, p.run, &p.label, &sid, &detail)

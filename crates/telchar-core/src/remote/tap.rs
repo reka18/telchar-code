@@ -396,6 +396,9 @@ enum Open {
         always: bool,
         /// A plan to approve (D112): only once or reject.
         plan: bool,
+        /// The step limit ask (D120): only once or reject, and no comment
+        /// with either.
+        step_limit: bool,
     },
     Question {
         session: String,
@@ -847,6 +850,7 @@ impl HubInner {
                     race,
                     always,
                     plan,
+                    step_limit,
                 }),
                 Answer::Permission(r),
             ) if s == session => {
@@ -861,6 +865,21 @@ impl HubInner {
                     return Err(Refusal::bad(
                         "a plan is answered once or reject, as its options say",
                     ));
+                }
+                // The step limit ask (D120) goes on or stops: nothing is
+                // remembered, and a comment has nowhere to go (Yes adds
+                // nothing to the history, No runs the fixed summary step).
+                if *step_limit {
+                    if matches!(r, Reply::Always(_) | Reply::Session(_)) {
+                        return Err(Refusal::bad(
+                            "the step limit ask is answered once or reject, as its options say",
+                        ));
+                    }
+                    if matches!(&r, Reply::Once(Some(_)) | Reply::Reject(Some(_))) {
+                        return Err(Refusal::bad(
+                            "the step limit ask takes no comment or message",
+                        ));
+                    }
                 }
                 // An approval's comment (D112, `ask_comment`) is said as the
                 // device's user's, as another session's is on the bus.
@@ -1846,6 +1865,8 @@ impl SlotAsker {
         let relayed = crate::permission::relayed();
         // A plan to approve offers nothing to remember (D112).
         let plan = crate::permission::plan_of(req, relayed).is_some();
+        // Nor does the step limit ask (D120).
+        let step_limit = crate::permission::step_limit_asked();
         let always = relayed && by.is_none() && !req.save.is_empty() && !plan;
         // When the phone can only answer "for this session", a Claude Code
         // prompt's lines say each rule is for this session.
@@ -1863,6 +1884,7 @@ impl SlotAsker {
                 race: race.clone(),
                 always,
                 plan,
+                step_limit,
             },
         );
         let mut ev = json!({"type": "permission", "id": id, "action": req.action,
@@ -1872,11 +1894,15 @@ impl SlotAsker {
         }
         // The options a phone may answer, as the terminal words them, each
         // with its reply (D112): the app never has to guess.
-        let options: Vec<Value> =
+        let options = if step_limit {
+            crate::permission::step_limit_options(req)
+        } else {
             crate::permission::phone_options(req, relayed, by.is_some(), always)
-                .into_iter()
-                .map(|(label, reply)| json!({"label": label, "reply": reply}))
-                .collect();
+        };
+        let options: Vec<Value> = options
+            .into_iter()
+            .map(|(label, reply)| json!({"label": label, "reply": reply}))
+            .collect();
         ev["options"] = json!(options);
         if let Some((d, cut)) = tap.diff_for(req) {
             ev["diff"] = json!(d);

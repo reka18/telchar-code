@@ -399,6 +399,11 @@ struct RunArgs {
     /// Reasoning effort for the model (one of its levels, or `default`).
     #[arg(long, value_name = "LEVEL")]
     effort: Option<String>,
+    /// The most model calls the turn takes (0: no limit). Without it, the
+    /// agent's `steps`, else no limit. At the limit the model summarizes,
+    /// and the run stops and exits 3.
+    #[arg(long, value_name = "N")]
+    max_steps: Option<u32>,
     /// Offer only these built-in tools (comma-separated) and deny every
     /// other tool, MCP's included.
     #[arg(long, value_name = "LIST", conflicts_with = "no_tools")]
@@ -928,6 +933,7 @@ impl RunArgs {
             worktree: None,
             archived: false,
             effort: None,
+            max_steps: None,
             tools: None,
             no_tools: false,
             no_mcp: false,
@@ -1956,6 +1962,11 @@ pub async fn entry() -> i32 {
         Err(e) if e.is::<crate::headless_wizard::NoTerminal>() => {
             eprintln!("{e}");
             crate::headless_wizard::NO_TERMINAL_CODE
+        }
+        // Not a failure: Telchar's own line, outside the model's words.
+        Err(e) if e.is::<StoppedAtStepLimit>() => {
+            eprintln!("{e}");
+            STEP_LIMIT_CODE
         }
         Err(e) => {
             // The error can carry a provider's or MCP server's text.
@@ -5482,6 +5493,9 @@ async fn run_one(cwd: PathBuf, args: RunArgs) -> Result<()> {
     // A background agent's prompt between turns is asked as the turn's
     // are: refused unless --auto approves it (D109, Q2).
     session.answer_claude_between_turns();
+    // A step limit only when one is set (D120): this flag, else the
+    // agent's `steps`. A run never asks to go on at it: it stops.
+    session.set_max_steps(args.max_steps);
     // Auto mode (D113): a block isn't run and the run carries on; once it
     // pauses, what would ask is asked as without it. Not available (no
     // classifier model), the run goes on in Build, saying why.
@@ -5614,17 +5628,60 @@ async fn run_one(cwd: PathBuf, args: RunArgs) -> Result<()> {
     // Nobody can be asked here: a missing Claude Code says where to set
     // it up (D114).
     let result = result.map_err(crate::claude_setup::without_terminal);
+    // Stopped at a step limit someone set (D120), after its summary.
+    let stopped = result
+        .as_ref()
+        .ok()
+        .and_then(|_| session.stopped_at_step_limit());
     sink.done(
         &session.usage,
         result.as_ref().err().map(|e| e.to_string()),
         &session.id,
         session.title.as_deref(),
+        stopped.map(|_| STEP_LIMIT_STOP),
     );
     // Typed while the model worked and held: there's no next turn to
     // send it in.
     held_note();
-    result
+    result?;
+    match stopped {
+        Some(limit) => Err(StoppedAtStepLimit {
+            limit,
+            session: session.id.clone(),
+        }
+        .into()),
+        None => Ok(()),
+    }
 }
+
+/// How `--format json`'s `done` event names a stop at the step limit
+/// (D120): `"stopped": "step_limit"`.
+pub(crate) const STEP_LIMIT_STOP: &str = "step_limit";
+
+/// `telchar run` stopped at a step limit someone set (D120): it exits
+/// [`STEP_LIMIT_CODE`], saying how to carry on, as `claude -p` ends
+/// non-zero at `--max-turns`.
+#[derive(Debug)]
+pub(crate) struct StoppedAtStepLimit {
+    pub limit: u32,
+    pub session: String,
+}
+
+/// `telchar run`'s exit code at a step limit someone set (D120).
+pub(crate) const STEP_LIMIT_CODE: i32 = 3;
+
+impl std::fmt::Display for StoppedAtStepLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Stopped at the step limit ({}). To carry on: telchar run -s {} \"continue\"",
+            telchar_core::permission::steps_word(self.limit),
+            self.session
+        )
+    }
+}
+
+impl std::error::Error for StoppedAtStepLimit {}
 
 /// Wait for a session-start fetch of Bifrost's model list: what to tell
 /// the user about it, if anything.

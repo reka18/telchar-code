@@ -114,7 +114,7 @@ Each Server-Sent Event is a JSON object with a `type`:
 | `child_text` | `session`, `delta`: text the subagent wrote |
 | `child_reasoning` | `session`, `delta` |
 | `child_end` | `session`, `status` (`completed`, `interrupted` or `failed`), `error` |
-| `done` | `error` (set if the turn failed or was aborted), `usage`, `title`; `resumed: true` on a turn the server started for a finished background command |
+| `done` | `error` (set if the turn failed or was aborted), `usage`, `title`; `resumed: true` on a turn the server started for a finished background command; `stopped: "step_limit"` when the turn stopped at a step limit that was set (the agent's `steps`), after its summary step. A client is never asked to go on at a limit: one that always said yes would make the limit none ([D120](decisions/d120.md)). |
 
 An open permission request or question is shown again to every client that
 starts following the session (`GET /sessions/{id}/events`) while it is

@@ -2557,3 +2557,58 @@ async fn sessions_whose_artifacts_expire_soon_are_listed_once_a_day() {
         "shown once today"
     );
 }
+
+// D120: at a step limit the user set, the terminal asks "Keep going?":
+// Yes goes on in the same turn (the model is never told), No runs the
+// summary step, and Esc stops the turn with no summary step.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_the_step_limit_the_ui_asks_to_keep_going() {
+    let e = Env::new();
+    let fin = M::last(telchar::core::runner::MAX_STEPS_PROMPT);
+    let long = M::tools().and(M::prompt("long job")).and(fin.clone().not());
+    let again = M::tools().and(M::prompt("again")).and(fin.clone().not());
+    let glob = |p: &str| Reply::call("glob", json!({"pattern": p}));
+    let m = Model::start(
+        Script::new()
+            .titled("T")
+            .then("long-0", long.clone().and(M::step(0)), glob("a*"))
+            .then("long-1", long.and(M::step(1)), glob("b*"))
+            .then(
+                "summary",
+                M::prompt("long job").and(fin.clone()),
+                Reply::text("Summed up the long job."),
+            )
+            .then("again-0", again.and(M::step(0)), glob("d*"))
+            .always(
+                "no-summary",
+                M::prompt("again").and(fin),
+                Reply::text("Should not be asked."),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({"agents": {"build": {"steps": 2}}}));
+    let Some(mut ui) = Ui::start(&e, "--prompt 'long job'") else {
+        return;
+    };
+    ui.wait_for("Keep going?").await;
+    assert!(plain(&ui.screen).contains("Reached the step limit (2 steps)."));
+    assert!(plain(&ui.screen).contains("1. Yes, 2 more steps"));
+    ui.send(b"\r").await;
+    ui.wait_for("Kept going: 2 more steps").await;
+    // The next block's end asks again: No this time.
+    ui.wait_for("Keep going?").await;
+    ui.send(b"2").await;
+    ui.wait_for("Summed up the long job.").await;
+    ui.wait_for("Stopped at the step limit: summarizing").await;
+    // Yes added nothing to the history the model saw.
+    let sent = &m.by("long-1")[0];
+    assert!(!sent.to_string().contains("step limit"), "{sent:#}");
+    ui.wait_idle().await;
+    // Esc stops the turn there: no summary step is asked for.
+    ui.send(b"again\r").await;
+    ui.wait_for("Keep going?").await;
+    ui.send(b"\x1b").await;
+    ui.wait_idle().await;
+    assert!(m.by("no-summary").is_empty(), "a summary step was sent");
+    ui.quit().await;
+}

@@ -144,6 +144,7 @@ fn permission(
         fits: std::cell::Cell::new(true),
         tag: None,
         countdown: None,
+        step_limit: false,
     };
     (m, rx)
 }

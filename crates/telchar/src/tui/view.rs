@@ -4214,6 +4214,7 @@ mod tests {
             fits: std::cell::Cell::new(true),
             tag: None,
             countdown: None,
+            step_limit: false,
         }));
         let s = screen(&a, 80, 24).join("\n");
         assert!(s.contains("Edit file") && s.contains("Edit a.rs"), "{s}");
@@ -4242,6 +4243,7 @@ mod tests {
             fits: std::cell::Cell::new(true),
             tag: None,
             countdown: None,
+            step_limit: false,
         }
     }
 

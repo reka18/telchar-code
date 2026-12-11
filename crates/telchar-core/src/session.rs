@@ -288,9 +288,22 @@ impl Sink for ChildSink<'_> {
 pub const MAX_DEPTH: u32 = 1;
 
 pub const MAX_RETRIES: u32 = retry::MAX_RETRIES;
-/// Steps for an agent without a `steps` setting; the last one is forced to
-/// answer in text.
+/// Steps for a headless agent without a `steps` setting (D117); the last
+/// one is forced to answer in text. Every other session has no limit
+/// unless one is set (D120).
 pub const DEFAULT_MAX_STEPS: u32 = 200;
+
+/// The answer to the step limit ask (D120).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoOn {
+    /// Another block of steps.
+    Yes,
+    /// The summary step.
+    No,
+    /// The front end stopped the turn while asking (Esc, an abort): no
+    /// summary step.
+    Stop,
+}
 
 /// Variant names that are reasoning efforts (OpenCode's `ReasoningEfforts`).
 const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -608,6 +621,13 @@ pub struct Session {
     /// request held for them stops them instead (D109, Q6; #212). A
     /// compaction at the ceiling waits, as `/compact` does.
     claude_history_urgent: bool,
+    /// A person watches this session (the terminal UI, and a phone paired
+    /// with it): at a step limit someone set, the turn asks to go on
+    /// instead of stopping (D120).
+    step_limit_asks: bool,
+    /// The step limit `telchar run --max-steps` set (D120), over the
+    /// agent's `steps`; `Some(0)`: none.
+    max_steps: Option<u32>,
     /// The permission mode the front end chose (D113), when it chose one:
     /// on Claude Code's own tools it is passed to Claude Code, and accept
     /// edits is a check in the gate. `None`: Claude Code starts in the mode
@@ -784,8 +804,10 @@ struct Turn {
     /// parent's, so a fan-out can't search past the budget; a user's next
     /// message starts a fresh one.
     searches: Arc<AtomicU32>,
-    /// The step limit the latest turn stopped at, if it did (D117): its
-    /// forced last step, or Claude Code's `--max-turns`.
+    /// The step limit the latest turn stopped at, if it did (D117, D120):
+    /// its forced last step, or Claude Code's `--max-turns`. Cleared only
+    /// where a new turn starts, never between a turn and its background
+    /// commands' continuations.
     step_limit: Option<u32>,
 }
 
@@ -1327,6 +1349,8 @@ impl Session {
             claude_turn: Arc::default(),
             claude_adopt: false,
             claude_history_urgent: false,
+            step_limit_asks: false,
+            max_steps: None,
             permission_mode: None,
             auto_cell: Arc::default(),
             auto_ctx: Arc::new(Mutex::new(crate::auto_mode::Context {
@@ -1396,7 +1420,12 @@ impl Session {
         self.agent.steps.unwrap_or(DEFAULT_MAX_STEPS).max(1)
     }
 
-    /// The step limit the latest turn stopped at, if it did (D117).
+    /// The step limit the latest turn stopped at, if it did (D117, D120):
+    /// its summary step ran, or Claude Code stopped at its `--max-turns`.
+    /// The front end says so: a headless agent's answer, `telchar run`'s
+    /// exit code 3, ACP's `max_turn_requests`, a subagent's
+    /// `state="step_limit"`. A turn's background commands' continuations
+    /// keep it; only a new turn clears it.
     pub fn stopped_at_step_limit(&self) -> Option<u32> {
         self.turn.step_limit
     }
@@ -2568,10 +2597,13 @@ impl Session {
                 o.set(ca::PERMISSION_MODE_OPTION, m.claude().into());
             }
             // Claude Code runs its own loop, which Telchar's steps don't
-            // count: a headless agent's step limit is its `--max-turns`
-            // (D117). Elsewhere it has none, as in its own terminal.
-            if self.unattended {
-                o.set(ca::MAX_TURNS_OPTION, self.step_limit().into());
+            // count: a step limit is its `--max-turns`, a headless agent's
+            // (D117) or one that was set, `telchar run --max-steps` or the
+            // agent's `steps` (D120). Without one there is none, as in its
+            // own terminal. Constant for the session, so it never restarts
+            // Claude Code (#257).
+            if let Some(n) = self.opted_step_limit() {
+                o.set(ca::MAX_TURNS_OPTION, n.into());
             }
         }
     }
@@ -3690,6 +3722,7 @@ impl Session {
         }
         self.note_effort_switch()?;
         self.turn.stopped = None;
+        self.turn.step_limit = None;
         self.turn.refusals.clear();
         // A new turn searches afresh (D89); a subagent's turn is its
         // parent's.
@@ -3806,10 +3839,20 @@ impl Session {
         // alike, and between turns for its background agents (D109).
         self.hold_claude_relay();
         let _turn = TurnFlag::on(&self.claude_turn);
-        let max_steps = self.step_limit();
-        self.turn.step_limit = None;
         let mut overflow_compacted = false;
         let mut steps = 0;
+        // A step limit is opt-in, as in Claude Code (D120): without one the
+        // turn runs until the model stops calling tools, an error, or a stop.
+        // A stop at it is recorded for the whole turn, its background
+        // commands' continuations included, and cleared only when a new
+        // turn starts.
+        let limit = self.opted_step_limit();
+        let max_steps = limit.unwrap_or(u32::MAX);
+        // The previous step called tools, so the model wants another round:
+        // only then is the person asked (D120), and never again in a turn
+        // after they said No.
+        let mut tool_round = false;
+        let mut said_no = false;
         // At most one compaction between model steps, so a prompt that stays
         // over the limit after compacting cannot loop.
         let mut compacted_this_step = false;
@@ -3857,8 +3900,24 @@ impl Session {
             if !prompt_last {
                 self.reconcile_plan()?;
             }
-            // The last allowed step must answer in text (OpenCode's MAX_STEPS).
-            let final_step = steps + 1 >= max_steps;
+            // The last allowed step must answer in text (OpenCode's
+            // MAX_STEPS), at a limit someone set (D120).
+            let mut final_step = limit.is_some() && steps + 1 >= max_steps;
+            // Where a person watches, they're asked first, once the model
+            // wants another round (D120): Yes goes on in the same turn,
+            // with nothing added to the history and the count started over.
+            if final_step && tool_round && !said_no && self.step_limit_asks && !self.claude_adopt {
+                match self.ask_to_go_on(max_steps) {
+                    GoOn::Yes => {
+                        steps = 0;
+                        final_step = false;
+                    }
+                    GoOn::No => said_no = true,
+                    // Esc or an abort: the turn ends here, with no summary
+                    // step, whenever the abort lands.
+                    GoOn::Stop => return Ok(()),
+                }
+            }
             let before = self.messages.len();
             // A background summary never runs beside a local server's step.
             self.postpone_held();
@@ -4009,6 +4068,7 @@ impl Session {
                 }
                 return Err(anyhow!(runner::OUTPUT_LIMIT_EXHAUSTED));
             }
+            tool_round = !calls.is_empty();
             if calls.is_empty() {
                 // Claude Code stopped at its `--max-turns` (D117): the turn
                 // ends here, with what it said, and is never nudged on.
@@ -4468,6 +4528,52 @@ impl Session {
         drop(old);
     }
 
+    /// At a step limit someone set, ask whether to go on (D120): for a
+    /// front end a person watches, the terminal UI (and the phone paired
+    /// with it, which answers the same ask). Elsewhere (`telchar run`,
+    /// `serve`, ACP, automations, subagents) the turn stops and says so.
+    pub fn ask_at_step_limit(&mut self) {
+        self.step_limit_asks = true;
+    }
+
+    /// `telchar run --max-steps N` (D120): the turn's step limit, over the
+    /// agent's `steps`; `0`, no limit. A headless agent keeps its own
+    /// (D117).
+    pub fn set_max_steps(&mut self, n: Option<u32>) {
+        self.max_steps = n;
+    }
+
+    /// The step limit a turn of this session keeps to, if it has one
+    /// (D120): none unless someone set one (`telchar run --max-steps`, or
+    /// the agent's `steps`, `0` meaning none), as in Claude Code. A
+    /// headless agent always has one: its `steps`, else
+    /// [`DEFAULT_MAX_STEPS`] (D117).
+    pub fn opted_step_limit(&self) -> Option<u32> {
+        if self.unattended {
+            return Some(self.step_limit());
+        }
+        self.max_steps.or(self.agent.steps).filter(|n| *n > 0)
+    }
+
+    /// Ask the person watching whether to go on at step limit `n` (D120),
+    /// through the asker alone: no rule, plugin, `--auto` or auto mode
+    /// answers it. Yes: another block of `n` steps.
+    fn ask_to_go_on(&self, n: u32) -> GoOn {
+        let req = crate::permission::step_limit_request(n);
+        let gate = &self.gate;
+        tokio::task::block_in_place(|| {
+            let marked = crate::permission::asking_step_limit();
+            let reply = gate.ask_user(&req);
+            if marked.stopped() {
+                GoOn::Stop
+            } else if reply.allows() {
+                GoOn::Yes
+            } else {
+                GoOn::No
+            }
+        })
+    }
+
     /// Ask Claude Code's background agents' prompts between turns as the
     /// turn's are (D109, Q2): for a front end where someone answers then
     /// (the terminal UI, `serve`, an editor, `run`). Elsewhere they are
@@ -4557,6 +4663,10 @@ impl Session {
         &'a mut self,
         sink: &'a mut dyn Sink,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        // A turn of its own for the front end (D120): a stop at the limit
+        // before it was the earlier turn's. `settle_background`, which a
+        // one-shot caller's turn goes on with, keeps it.
+        self.turn.step_limit = None;
         Box::pin(self.resume_inner(sink))
     }
 
@@ -4798,6 +4908,7 @@ impl Session {
             }
             self.note_effort_switch()?;
             self.turn.stopped = None;
+            self.turn.step_limit = None;
             self.turn.refusals.clear();
             let result = self.run_steps(sink).await;
             if let (Some(st), true) = (&self.store, self.stored) {
@@ -6315,6 +6426,9 @@ impl Session {
         .map_err(|e| format!("{e:#}"))?;
         child.depth = self.depth + 1;
         child.lsp = self.lsp.clone();
+        // A headless agent's subagents are unattended too, and keep its
+        // step limit (D117, D120).
+        child.set_unattended(self.unattended);
         self.pass_mode_to(&mut child);
         child.turn.searches = self.turn.searches.clone();
         sink.child_start(&ChildSession {
@@ -6388,6 +6502,13 @@ impl Session {
                 } else {
                     &answer
                 }),
+            )),
+            // Stopped at its step limit (D120): partial, and resumable.
+            Ok(()) if child.stopped_at_step_limit().is_some() => Ok(report(
+                &child.id,
+                State::StepLimit,
+                &label,
+                &body(&format!("{}\n\n{answer}", tool::subagent::STEP_LIMIT_LINE)),
             )),
             Ok(()) => Ok(report(&child.id, State::Completed, &label, &body(&answer))),
             Err(e) => Err(report(

@@ -368,6 +368,9 @@ impl Runner {
         // The terminal waits for an answer to a background agent's prompt
         // between turns, as Claude Code's own does (D109, Q2).
         s.answer_claude_between_turns();
+        // A person watches here: at a step limit they set, the turn asks
+        // to go on (D120).
+        s.ask_at_step_limit();
         Ok(s)
     }
 

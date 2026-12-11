@@ -43,12 +43,25 @@ pub fn body(m: &Modal, width: usize) -> Vec<Line<'static>> {
         from,
         by,
         relayed,
+        step_limit,
         ..
     } = m
     else {
         return Vec::new();
     };
     let p = theme::current();
+    // The step limit ask (D120): the limit reached; "Keep going?" is the
+    // choice's question.
+    if *step_limit {
+        let what = req.title.strip_suffix(" Keep going?").unwrap_or(&req.title);
+        return vec![
+            Line::default(),
+            Line::from(Span::styled(
+                cut(&display_safe(what), width.max(8)),
+                Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+            )),
+        ];
+    }
     let shape = Shape {
         req,
         relayed: *relayed,
@@ -189,6 +202,7 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
         relayed,
         fits,
         countdown,
+        step_limit,
         ..
     } = m
     else {
@@ -214,7 +228,13 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
     let amend = comments.on(*cursor) && !held;
     let show = |opts: &[Opt], reason: bool, scrolled: bool, tip: bool| {
         let flags = Flags {
-            plan: shape.plan().is_some(),
+            question: if *step_limit {
+                "Keep going?"
+            } else if shape.plan().is_some() {
+                "Would you like to proceed?"
+            } else {
+                "Do you want to proceed?"
+            },
             held,
             amend,
             reason,
@@ -225,13 +245,17 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
     };
     // D108: a Claude Code prompt's rules fit, or option 2 goes.
     let offer = app.modes.offer();
-    let full = show(&shape.options_in(true, offer), false, false, false);
-    let room_for_rules = avail.saturating_sub(4);
-    let fit = !*relayed
-        || shape.remember().is_none()
-        || full.iter().filter(|(_, k, _)| *k >= Keep::Question).count() <= room_for_rules;
-    fits.set(fit);
-    let opts = shape.options_in(fit, offer);
+    let (opts, fit) = if *step_limit {
+        (super::ask::step_limit_opts(req), true)
+    } else {
+        let full = show(&shape.options_in(true, offer), false, false, false);
+        let room_for_rules = avail.saturating_sub(4);
+        let fit = !*relayed
+            || shape.remember().is_none()
+            || full.iter().filter(|(_, k, _)| *k >= Keep::Question).count() <= room_for_rules;
+        fits.set(fit);
+        (shape.options_in(fit, offer), fit)
+    };
     let reason = *relayed && !fit;
     let mut rows = show(&opts, reason, scrolled, app.tip_showing);
     // A paused auto mode's countdown (D113), above the footer: `blocked
@@ -300,8 +324,9 @@ fn squeezed(text: &str, w: usize, rows: usize) -> Vec<String> {
 /// What the choice's rows show besides the options.
 #[derive(Clone, Copy)]
 struct Flags {
-    /// A plan approval: "Would you like to proceed?".
-    plan: bool,
+    /// The question above the options: "Would you like to proceed?" for
+    /// a plan approval, "Keep going?" at the step limit (D120).
+    question: &'static str,
     /// Held back while you type.
     held: bool,
     /// Tab opens a comment on the highlighted option.
@@ -324,7 +349,7 @@ fn rows_for(
     f: Flags,
 ) -> Vec<(Line<'static>, Keep, Option<Pick>)> {
     let Flags {
-        plan,
+        question,
         held,
         amend,
         reason,
@@ -356,11 +381,7 @@ fn rows_for(
             ))
         } else {
             Line::from(Span::styled(
-                if plan {
-                    "Would you like to proceed?"
-                } else {
-                    "Do you want to proceed?"
-                },
+                question,
                 Style::default().add_modifier(Modifier::BOLD),
             ))
         },

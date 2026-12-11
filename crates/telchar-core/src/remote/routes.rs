@@ -40,8 +40,8 @@ use tokio::sync::mpsc;
 /// (`agents`, D109), the permission mode on `session_status`
 /// (`permission_mode`, D113), changing it with the selection
 /// (`permission_mode_change`, D113) and auto mode's blocks as
-/// `auto_blocked` notices (`auto_blocked`, D113); no `terminal` or `push`
-/// yet.
+/// `auto_blocked` notices (`auto_blocked`, D113) and the step limit ask
+/// (`step_limit_ask`, D120); no `terminal` or `push` yet.
 pub const FEATURES: &[&str] = &[
     "watch",
     "control",
@@ -65,6 +65,7 @@ pub const FEATURES: &[&str] = &[
     "permission_mode",
     "permission_mode_change",
     "auto_blocked",
+    "step_limit_ask",
 ];
 
 /// The most photos one message may carry.

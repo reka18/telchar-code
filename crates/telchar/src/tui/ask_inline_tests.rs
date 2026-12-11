@@ -760,3 +760,99 @@ fn a_paused_asks_countdown_shows_and_an_arrow_stops_it() {
     a.on_event(Ev::Permission(shell_ask("git push"), tx));
     assert!(a.countdown_left().is_none());
 }
+
+/// D120: the step limit ask, drawn inline as every ask is: the limit
+/// reached, "Keep going?", Yes (another block, on Enter) and No (stop and
+/// summarize), nothing to remember and no comment. Each answer leaves a
+/// one-line record.
+#[test]
+fn the_step_limit_ask_keeps_going_or_stops() {
+    let req = telchar_core::permission::step_limit_request(50);
+    let mut a = App::new();
+    let (tx, _rx) = oneshot::channel();
+    a.on_event(Ev::StepLimit(req.clone(), tx));
+    let s = screen(&a, 100, 30).join("\n");
+    assert!(s.contains("Reached the step limit (50 steps)."), "{s}");
+    assert!(s.contains("Keep going?"), "{s}");
+    assert!(s.contains("❯ 1. Yes, 50 more steps"), "{s}");
+    assert!(s.contains("2. No, stop and summarize"), "{s}");
+    assert!(!s.contains("Do you want to proceed?"), "{s}");
+    assert!(
+        !s.contains("don't ask again") && !s.contains("Tab to amend"),
+        "{s}"
+    );
+
+    // Enter: Yes, once; Tab opens no comment first.
+    let mut a = App::new();
+    let (tx, mut rx) = oneshot::channel();
+    a.on_event(Ev::StepLimit(req.clone(), tx));
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Tab));
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), Reply::Once(None));
+    assert!(
+        notices(&a).contains(&"✓ Kept going: 50 more steps".to_string()),
+        "{:?}",
+        notices(&a)
+    );
+    assert!(a.modal().is_none());
+
+    // 2: No, the summary step.
+    let mut a = App::new();
+    let (tx, mut rx) = oneshot::channel();
+    a.on_event(Ev::StepLimit(req.clone(), tx));
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Char('2')));
+    assert_eq!(rx.try_recv().unwrap(), Reply::Reject(None));
+    assert!(
+        notices(&a).contains(&"✗ Stopped at the step limit: summarizing".to_string()),
+        "{:?}",
+        notices(&a)
+    );
+}
+
+/// D120: Esc at the step limit ask stops the turn, as an abort does: it
+/// interrupts rather than answering No, so no summary step is asked for.
+/// Esc at any other ask is still No.
+#[test]
+fn esc_at_the_step_limit_stops_the_turn() {
+    let mut a = App::new();
+    a.busy = true;
+    let (tx, mut rx) = oneshot::channel();
+    a.on_event(Ev::StepLimit(
+        telchar_core::permission::step_limit_request(3),
+        tx,
+    ));
+    a.guard_until = None;
+    assert_eq!(a.on_key(key(KeyCode::Esc)), Some(Action::Interrupt));
+    assert!(rx.try_recv().is_err(), "not answered No");
+    // An ordinary ask with the same action, not the loop's: Esc is No.
+    let mut a = App::new();
+    let (tx, mut rx) = oneshot::channel();
+    a.on_event(Ev::Permission(
+        telchar_core::permission::step_limit_request(3),
+        tx,
+    ));
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Esc));
+    assert_eq!(rx.try_recv().unwrap(), Reply::Reject(None));
+}
+
+/// D120: answered on the phone first, the record says what happened.
+#[test]
+fn a_phone_answer_to_the_step_limit_is_recorded() {
+    let mut a = App::new();
+    let (tx, rx) = oneshot::channel();
+    a.on_event(Ev::StepLimit(
+        telchar_core::permission::step_limit_request(3),
+        tx,
+    ));
+    // The asker stopped waiting once the phone won.
+    drop(rx);
+    a.prompt_closed("Phone", Some("allowed once"));
+    assert!(
+        notices(&a).contains(&"📱 Answered on Phone: kept going".to_string()),
+        "{:?}",
+        notices(&a)
+    );
+}
