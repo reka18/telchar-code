@@ -1718,7 +1718,7 @@
               }
             },
             "options": {
-              "description": "The options a device may answer, as the terminal words them, first first, each with the reply that answers it (D112, feature ask_comment). An option the hub would refuse is left out: Telchar's own prompt's \"don't ask again\" (only the terminal saves a rule, D42), and always unless the event says \"always\": true. A plan Claude Code asks to approve (action ExitPlanMode; its title has the plan as markdown after its first line) has two, once (approve; the session goes on in Build) and reject (keep planning), and no save or always: always and session are 400 for it.",
+              "description": "The options a device may answer, as the terminal words them, first first, each with the reply that answers it (D112, feature ask_comment). An option the hub would refuse is left out: Telchar's own prompt's \"don't ask again\" (only the terminal saves a rule, D42), and always unless the event says \"always\": true. A plan Claude Code asks to approve (action ExitPlanMode; its title has the plan as markdown after its first line) has two, once (approve; the session goes on in Build) and reject (keep planning), and no save or always: always and session are 400 for it. The step limit ask (action step_limit, D120, feature step_limit_ask) has two, once (Yes: another block of steps) and reject (No: stop and summarize), and no save or always: always and session are 400 for it, and so is a comment or message with either answer.",
               "type": "array",
               "items": {
                 "type": "object",

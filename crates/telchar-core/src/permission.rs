@@ -1837,21 +1837,47 @@ pub fn step_limit_options(req: &Request) -> Vec<(String, &'static str)> {
 
 thread_local! {
     static STEP_LIMIT_ASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STEP_LIMIT_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// While it lives, the prompt asked on this thread is the step limit ask
 /// (D120). Only the session's own loop makes one, never a tool.
-pub struct AskingStepLimit(bool);
+pub struct AskingStepLimit {
+    asking: bool,
+    stop: bool,
+}
 
 /// Mark the prompt asked on this thread, until the result is dropped, as
 /// the step limit ask (D120).
 pub fn asking_step_limit() -> AskingStepLimit {
-    AskingStepLimit(STEP_LIMIT_ASK.with(|r| r.replace(true)))
+    AskingStepLimit {
+        asking: STEP_LIMIT_ASK.with(|r| r.replace(true)),
+        stop: STEP_LIMIT_STOP.with(|r| r.replace(false)),
+    }
+}
+
+impl AskingStepLimit {
+    /// Whether the front end stopped the turn while the step limit ask was
+    /// open ([`stop_at_step_limit`]): the turn ends with no summary step.
+    pub fn stopped(&self) -> bool {
+        STEP_LIMIT_STOP.with(|r| r.get())
+    }
 }
 
 impl Drop for AskingStepLimit {
     fn drop(&mut self) {
-        STEP_LIMIT_ASK.with(|r| r.set(self.0));
+        STEP_LIMIT_ASK.with(|r| r.set(self.asking));
+        STEP_LIMIT_STOP.with(|r| r.set(self.stop));
+    }
+}
+
+/// Said by a front end whose turn is being stopped (Esc, an abort) while
+/// it asks the step limit ask on this thread (D120): its refusal is a
+/// stop, not No, so no summary step is sent before the abort lands.
+/// Nothing outside a step limit ask.
+pub fn stop_at_step_limit() {
+    if step_limit_asked() {
+        STEP_LIMIT_STOP.with(|r| r.set(true));
     }
 }
 

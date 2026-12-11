@@ -174,7 +174,9 @@ agent, each screen shows its answers; its name can't change.
    - deny rules: `git push --force*`, `git push -f*`, `rm -rf *` and
      `sudo *` are offered (on for a new agent), and you can add your own
      as `ACTION PATTERN`, such as `shell git reset --hard*`;
-   - the step limit (empty: Telchar's, 200);
+   - the step limit (empty: Telchar's, 200). Its subagents keep it too:
+     each has its own agent's `steps`, else 200, where a subagent
+     elsewhere has no limit unless one is set ([D120](decisions/d120.md));
    - web search: Telchar's default, `off`, or a mode;
    - more folders its commands may write (absolute, or `~/`);
    - which of your MCP servers and skills it gets. For an MCP server whose

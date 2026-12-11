@@ -773,6 +773,111 @@ async fn only_a_set_limit_asks() {
     assert!(asks.asked.lock().unwrap().is_empty());
 }
 
+/// Asks the step limit ask as a terminal being stopped does (Esc, an
+/// abort): the stop is said before the refusal (D120).
+struct StopAsks(Mutex<usize>);
+
+impl telchar_core::permission::Asker for StopAsks {
+    fn ask(&self, _: &telchar_core::permission::Request) -> Reply {
+        *self.0.lock().unwrap() += 1;
+        telchar_core::permission::stop_at_step_limit();
+        Reply::Reject(None)
+    }
+}
+
+/// D120 (fixed): a stop while the step limit ask is open (Esc, an abort)
+/// ends the turn there: the summary step was sent before the abort
+/// landed, and the stop was taken for a No.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_at_the_limit_ask_sends_no_summary_step() {
+    let asks = Arc::new(StopAsks(Mutex::new(0)));
+    let mut t = start(Setup {
+        extra: json!({"agents": {"build": {"steps": 2}}}),
+        asker: Some(asks.clone()),
+        ..Default::default()
+    })
+    .await;
+    t.s.ask_at_step_limit();
+    t.push([
+        call("c1", "glob", json!({"pattern": "a*"})),
+        text("Summary"),
+    ]);
+    t.prompt("Go").await.unwrap();
+    assert_eq!(*asks.0.lock().unwrap(), 1);
+    assert_eq!(t.requests().len(), 1, "no summary step was sent");
+    assert!(texts(&t.s).is_empty());
+    assert_eq!(t.s.limit_stopped(), None);
+}
+
+/// D120 (fixed): the ask comes only when the model asked for another tool
+/// round, not after a continuation it didn't ask for (here an output
+/// token limit's); then the summary step runs unasked.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limit_asks_only_after_a_tool_round() {
+    let (mut t, asks) = watched(2, &[]).await;
+    t.push([finish("length", "Partial"), text("Summary")]);
+    t.prompt("Go").await.unwrap();
+    assert!(asks.asked.lock().unwrap().is_empty());
+    let reqs = t.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[1]["tool_choice"], "none");
+    assert_eq!(t.s.limit_stopped(), Some(2));
+}
+
+/// D120 (fixed): after a No, the turn never asks again, even when its
+/// summary step overflows the context and is compacted and sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_no_the_limit_never_asks_again_in_the_turn() {
+    let (mut t, asks) = watched(2, &[Reply::Reject(None), Reply::Once(None)]).await;
+    t.push([
+        call("c1", "glob", json!({"pattern": "a*"})),
+        status(
+            400,
+            json!({"error": {"code": "context_length_exceeded", "message": "This model's maximum context length is 32768 tokens"}}),
+        ),
+        text("## Objective\n- Find the files"),
+        text("Summary"),
+    ]);
+    t.prompt("Go").await.unwrap();
+    assert_eq!(asks.asked.lock().unwrap().len(), 1, "asked once");
+    let reqs = t.requests();
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(reqs[3]["tool_choice"], "none");
+    assert_eq!(texts(&t.s).last().unwrap(), "Summary");
+    assert_eq!(t.s.limit_stopped(), Some(2));
+}
+
+/// D120 (fixed): a stop at the limit stays the turn's while a one-shot
+/// caller (`telchar run`, an automation, a subagent) settles its
+/// background commands: their continuation cleared it, and the run
+/// exited 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_at_the_limit_outlasts_its_background_commands() {
+    let mut t = start(Setup {
+        extra: json!({"agents": {"build": {"steps": 2}}}),
+        ..Default::default()
+    })
+    .await;
+    t.push([
+        call(
+            "c1",
+            "shell",
+            json!({"command": "sleep 0.3; echo one", "description": "a", "background": true}),
+        ),
+        text("Summary."),
+        text("Done: one."),
+    ]);
+    t.prompt("start it").await.unwrap();
+    assert_eq!(t.s.limit_stopped(), Some(2));
+    let mut sink = Rec(t.seen.clone());
+    t.s.settle_background(&mut sink).await.unwrap();
+    assert_eq!(texts(&t.s), ["Summary.", "Done: one."]);
+    assert_eq!(t.s.limit_stopped(), Some(2));
+    // A front end's own resume is a turn of its own.
+    t.s.resume_background(&mut sink).await.unwrap();
+    assert_eq!(t.s.limit_stopped(), None);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_session_final_step_answer_ends_the_turn() {
     let mut t = start(Setup {
@@ -1817,6 +1922,34 @@ async fn a_subagent_at_its_limit_reports_step_limit() {
     assert!(!r.2, "{}", r.1);
     let re = regex::Regex::new(r#"^<subagent sessionID="ses_[0-9a-f]+" state="step_limit" description="review">\nStopped at the step limit\. Pass this sessionID to continue\.\n\nPartial review\.\n</subagent>$"#).unwrap();
     assert!(re.is_match(&r.1), "{}", r.1);
+}
+
+/// D117 regression under D120 (fixed): a headless agent's subagent is
+/// unattended too, so one with no `steps` keeps the 200-step limit and
+/// gets the summary step there; it ran without bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_headless_agents_subagent_keeps_the_limit() {
+    let mut t = start(reviewer(json!({}))).await;
+    t.s.set_unattended(true);
+    let n = session::DEFAULT_MAX_STEPS as usize;
+    t.push([subagent(
+        "call-subagent",
+        json!({"agent": "reviewer", "description": "review", "prompt": "review this"}),
+    )]);
+    t.push((1..n).map(|i| {
+        call(
+            &format!("child-{i}"),
+            "glob",
+            json!({"pattern": format!("{i}*")}),
+        )
+    }));
+    t.push([text("Partial review."), text("Parent done")]);
+    t.prompt("Delegate").await.unwrap();
+    let reqs = t.requests();
+    assert_eq!(reqs.len(), n + 2);
+    assert_eq!(reqs[n]["tool_choice"], "none");
+    let r = &results(&t.s)[0];
+    assert!(r.1.contains(r#"state="step_limit""#), "{}", r.1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

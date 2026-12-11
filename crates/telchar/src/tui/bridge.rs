@@ -604,28 +604,23 @@ fn plain_permission_ev(req: &Request, by: Option<&str>, tx: oneshot::Sender<Repl
     }
 }
 
-impl Asker for ChanPrompter {
-    fn ask(&self, req: &Request) -> Reply {
-        let (tx, rx) = oneshot::channel();
-        if self.stopping.load(Ordering::SeqCst)
-            || self.tx.send(permission_ev(req, None, tx)).is_err()
-        {
-            return Reply::Reject(None);
+impl ChanPrompter {
+    /// `r`, a permission ask's end; when the turn is being stopped (Esc
+    /// or an abort sets `stopping` before refusing what is open), the
+    /// step limit ask's refusal is a stop, not No (D120).
+    fn ended<T>(&self, r: T) -> T {
+        if self.stopping.load(Ordering::SeqCst) {
+            telchar_core::permission::stop_at_step_limit();
         }
-        self.stood(self.wait(rx)).unwrap_or(Reply::Reject(None))
+        r
     }
 
-    fn ask_for(&self, req: &Request, by: &str) -> Reply {
-        let (tx, rx) = oneshot::channel();
-        if self.stopping.load(Ordering::SeqCst)
-            || self.tx.send(permission_ev(req, Some(by), tx)).is_err()
-        {
-            return Reply::Reject(None);
-        }
-        self.stood(self.wait(rx)).unwrap_or(Reply::Reject(None))
-    }
-
-    fn ask_racing(&self, req: &Request, by: Option<&str>, race: &Race<Reply>) -> Option<Reply> {
+    fn ask_racing_inner(
+        &self,
+        req: &Request,
+        by: Option<&str>,
+        race: &Race<Reply>,
+    ) -> Option<Reply> {
         let (tx, rx) = oneshot::channel();
         let id = self.tag();
         let ev = Ev::Tagged(id, Box::new(permission_ev(req, by, tx)));
@@ -656,6 +651,32 @@ impl Asker for ChanPrompter {
         };
         self.tell_if_revoked(race);
         r
+    }
+}
+
+impl Asker for ChanPrompter {
+    fn ask(&self, req: &Request) -> Reply {
+        let (tx, rx) = oneshot::channel();
+        if self.stopping.load(Ordering::SeqCst)
+            || self.tx.send(permission_ev(req, None, tx)).is_err()
+        {
+            return self.ended(Reply::Reject(None));
+        }
+        self.ended(self.stood(self.wait(rx)).unwrap_or(Reply::Reject(None)))
+    }
+
+    fn ask_for(&self, req: &Request, by: &str) -> Reply {
+        let (tx, rx) = oneshot::channel();
+        if self.stopping.load(Ordering::SeqCst)
+            || self.tx.send(permission_ev(req, Some(by), tx)).is_err()
+        {
+            return self.ended(Reply::Reject(None));
+        }
+        self.ended(self.stood(self.wait(rx)).unwrap_or(Reply::Reject(None)))
+    }
+
+    fn ask_racing(&self, req: &Request, by: Option<&str>, race: &Race<Reply>) -> Option<Reply> {
+        self.ended(self.ask_racing_inner(req, by, race))
     }
 }
 
@@ -734,6 +755,51 @@ mod tests {
             title: String::new(),
             access: None,
         }
+    }
+
+    #[test]
+    fn a_stop_at_the_step_limit_ask_is_not_a_no() {
+        // D120: Esc (or an abort) sets `stopping`, then refuses the open
+        // ask. The step limit ask tells its session that was a stop, so no
+        // summary step is sent; a No it answered is a No.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let p = Arc::new(ChanPrompter::new(tx));
+        let ask = |p: Arc<ChanPrompter>| {
+            std::thread::spawn(move || {
+                let marked = telchar_core::permission::asking_step_limit();
+                let r = Asker::ask(&*p, &telchar_core::permission::step_limit_request(5));
+                (r, marked.stopped())
+            })
+        };
+        let asking = ask(p.clone());
+        let Some(Ev::StepLimit(_, reply)) = recv(&mut rx) else {
+            panic!("no step limit ask");
+        };
+        reply.send(Reply::Reject(None)).unwrap();
+        let (r, stopped) = asking.join().unwrap();
+        assert!(matches!(r, Reply::Reject(None)));
+        assert!(!stopped, "a No is no stop");
+
+        let asking = ask(p.clone());
+        let Some(Ev::StepLimit(_, reply)) = recv(&mut rx) else {
+            panic!("no step limit ask");
+        };
+        p.set_stopping(true);
+        let _ = reply.send(Reply::Reject(None));
+        let (r, stopped) = asking.join().unwrap();
+        assert!(matches!(r, Reply::Reject(None)));
+        assert!(stopped, "a stop while asking is a stop");
+        // Nothing outside the step limit ask is marked.
+        let marked = std::thread::spawn({
+            let p = p.clone();
+            move || {
+                let _ = Asker::ask(&*p, &req());
+                let m = telchar_core::permission::asking_step_limit();
+                m.stopped()
+            }
+        });
+        assert!(!marked.join().unwrap());
+        p.set_stopping(false);
     }
 
     #[test]

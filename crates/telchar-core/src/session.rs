@@ -293,6 +293,18 @@ pub const MAX_RETRIES: u32 = retry::MAX_RETRIES;
 /// unless one is set (D120).
 pub const DEFAULT_MAX_STEPS: u32 = 200;
 
+/// The answer to the step limit ask (D120).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoOn {
+    /// Another block of steps.
+    Yes,
+    /// The summary step.
+    No,
+    /// The front end stopped the turn while asking (Esc, an abort): no
+    /// summary step.
+    Stop,
+}
+
 /// Variant names that are reasoning efforts (OpenCode's `ReasoningEfforts`).
 const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -3649,6 +3661,7 @@ impl Session {
         }
         self.note_effort_switch()?;
         self.turn.stopped = None;
+        self.limit_stop = None;
         self.turn.refusals.clear();
         // A new turn searches afresh (D89); a subagent's turn is its
         // parent's.
@@ -3765,14 +3778,20 @@ impl Session {
         // alike, and between turns for its background agents (D109).
         self.hold_claude_relay();
         let _turn = TurnFlag::on(&self.claude_turn);
-        let max_steps = self.agent.steps.unwrap_or(DEFAULT_MAX_STEPS).max(1);
         let mut overflow_compacted = false;
         let mut steps = 0;
         // A step limit is opt-in, as in Claude Code (D120): without one the
         // turn runs until the model stops calling tools, an error, or a stop.
+        // A stop at it is recorded for the whole turn, its background
+        // commands' continuations included, and cleared only when a new
+        // turn starts.
         let limit = self.opted_step_limit();
-        let max_steps = limit.unwrap_or(max_steps);
-        self.limit_stop = None;
+        let max_steps = limit.unwrap_or(u32::MAX);
+        // The previous step called tools, so the model wants another round:
+        // only then is the person asked (D120), and never again in a turn
+        // after they said No.
+        let mut tool_round = false;
+        let mut said_no = false;
         // At most one compaction between model steps, so a prompt that stays
         // over the limit after compacting cannot loop.
         let mut compacted_this_step = false;
@@ -3826,15 +3845,16 @@ impl Session {
             // Where a person watches, they're asked first, once the model
             // wants another round (D120): Yes goes on in the same turn,
             // with nothing added to the history and the count started over.
-            if final_step && steps > 0 && self.step_limit_asks && !self.claude_adopt {
-                if self.ask_to_go_on(max_steps) {
-                    steps = 0;
-                    final_step = false;
-                } else {
-                    // Esc or an abort refuses the ask as it stops the
-                    // turn: a yield lets the abort land before the summary
-                    // step is sent.
-                    tokio::task::yield_now().await;
+            if final_step && tool_round && !said_no && self.step_limit_asks && !self.claude_adopt {
+                match self.ask_to_go_on(max_steps) {
+                    GoOn::Yes => {
+                        steps = 0;
+                        final_step = false;
+                    }
+                    GoOn::No => said_no = true,
+                    // Esc or an abort: the turn ends here, with no summary
+                    // step, whenever the abort lands.
+                    GoOn::Stop => return Ok(()),
                 }
             }
             // On Claude Code's own tools a step is a whole Claude Code run,
@@ -3992,6 +4012,7 @@ impl Session {
                 }
                 return Err(anyhow!(runner::OUTPUT_LIMIT_EXHAUSTED));
             }
+            tool_round = !calls.is_empty();
             if calls.is_empty() {
                 if final_step {
                     return Ok(());
@@ -4473,15 +4494,21 @@ impl Session {
 
     /// Ask the person watching whether to go on at step limit `n` (D120),
     /// through the asker alone: no rule, plugin, `--auto` or auto mode
-    /// answers it. `true` for Yes, another block of `n` steps.
-    fn ask_to_go_on(&self, n: u32) -> bool {
+    /// answers it. Yes: another block of `n` steps.
+    fn ask_to_go_on(&self, n: u32) -> GoOn {
         let req = crate::permission::step_limit_request(n);
         let gate = &self.gate;
         tokio::task::block_in_place(|| {
-            let _marked = crate::permission::asking_step_limit();
-            gate.ask_user(&req)
+            let marked = crate::permission::asking_step_limit();
+            let reply = gate.ask_user(&req);
+            if marked.stopped() {
+                GoOn::Stop
+            } else if reply.allows() {
+                GoOn::Yes
+            } else {
+                GoOn::No
+            }
         })
-        .allows()
     }
 
     /// Ask Claude Code's background agents' prompts between turns as the
@@ -4573,6 +4600,10 @@ impl Session {
         &'a mut self,
         sink: &'a mut dyn Sink,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        // A turn of its own for the front end (D120): a stop at the limit
+        // before it was the earlier turn's. `settle_background`, which a
+        // one-shot caller's turn goes on with, keeps it.
+        self.limit_stop = None;
         Box::pin(self.resume_inner(sink))
     }
 
@@ -4814,6 +4845,7 @@ impl Session {
             }
             self.note_effort_switch()?;
             self.turn.stopped = None;
+            self.limit_stop = None;
             self.turn.refusals.clear();
             let result = self.run_steps(sink).await;
             if let (Some(st), true) = (&self.store, self.stored) {
@@ -6331,6 +6363,9 @@ impl Session {
         .map_err(|e| format!("{e:#}"))?;
         child.depth = self.depth + 1;
         child.lsp = self.lsp.clone();
+        // A headless agent's subagents are unattended too, and keep its
+        // step limit (D117, D120).
+        child.set_unattended(self.unattended);
         self.pass_mode_to(&mut child);
         child.turn.searches = self.turn.searches.clone();
         sink.child_start(&ChildSession {

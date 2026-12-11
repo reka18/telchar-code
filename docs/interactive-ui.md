@@ -1281,8 +1281,10 @@ for another session's or a headless agent's ask.
 
 **At a step limit you set.** A turn has no step limit unless you set
 one with an agent's `steps`, as in Claude Code
-([D120](decisions/d120.md)). When a turn reaches one and the model wants
-another round, Telchar asks:
+([D120](decisions/d120.md)). When a turn reaches one and the model has
+just called tools, so it wants another round, Telchar asks (at the limit
+after anything else, such as a reply cut off at the output limit, the
+summary step runs unasked):
 
 ```
  Reached the step limit (50 steps).
