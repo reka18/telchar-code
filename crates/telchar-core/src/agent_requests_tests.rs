@@ -1006,3 +1006,26 @@ fn the_note_and_the_frame_say_where_the_request_runs() {
     assert!(peers[0].default && !peers[1].default);
     assert_eq!(peers[1].path, w.b.display().to_string());
 }
+
+/// D117: the stop line is fixed text: the limit, singular for one step,
+/// and the follow-up to send, naming the worktree when there is one.
+#[test]
+fn the_step_limit_line_says_how_to_carry_on() {
+    assert_eq!(
+        step_limit_line(200, Some("fix-login"), None),
+        "Stopped at the step limit (200 steps). Send a follow-up with task fix-login to carry on."
+    );
+    // Not the agent's default repository: the follow-up names it too.
+    assert_eq!(
+        step_limit_line(200, Some("fix-login"), Some("lib")),
+        "Stopped at the step limit (200 steps). Send a follow-up with task fix-login and repo lib to carry on."
+    );
+    assert_eq!(
+        step_limit_line(200, None, None),
+        "Stopped at the step limit (200 steps). Send a follow-up to carry on."
+    );
+    assert_eq!(
+        step_limit_line(1, None, None),
+        "Stopped at the step limit (1 step). Send a follow-up to carry on."
+    );
+}

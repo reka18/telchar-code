@@ -614,3 +614,183 @@ async fn headless_serves_only_foreground_sessions() {
     assert!(said.contains("refused a request from"), "{said}");
     assert_eq!(m.by("q").len(), 1);
 }
+
+/// What a headless agent's turn says when it stops at its step limit
+/// (D117), for an agent with no repositories.
+fn stopped(n: &str) -> String {
+    format!("Stopped at the step limit ({n}). Send a follow-up to carry on.")
+}
+
+/// The final step's request: the limit's instruction is its last message.
+fn last_step() -> M {
+    M::last("MAXIMUM STEPS REACHED")
+}
+
+/// D117: a turn that reaches its step limit ends as before, with the
+/// forced last step's summary, and the sender's answer says first that it
+/// stopped there and how to carry on. One answered under the limit (the
+/// step before the last) says nothing of it. A follow-up carries on in the
+/// same session, with its history and a fresh budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_at_the_step_limit_says_so_and_a_follow_up_carries_on() {
+    let e = Env::new();
+    let script = Script::new()
+        .titled("Headless")
+        .always(
+            "summary",
+            M::tools().and(M::prompt("Dig")).and(last_step()),
+            Reply::text("Dug one hole; the second is left."),
+        )
+        .always(
+            "dig",
+            M::tools().and(M::prompt("Dig")),
+            Reply::call(
+                "shell",
+                json!({"command": "echo dug >> dug.txt", "description": "dig"}),
+            ),
+        )
+        .always(
+            "carry-on",
+            M::tools().and(M::prompt("Carry on")).and(last_step().not()),
+            Reply::text("Dug the second."),
+        )
+        .always(
+            "quick",
+            M::tools().and(M::prompt("Quick")).and(last_step().not()),
+            Reply::text("Quick answer."),
+        );
+    let m = Model::start(script).await;
+    e.config(
+        &m.url,
+        json!({
+            "agents": {"build": {"steps": 2}},
+            "permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]
+        }),
+    );
+    let agent = start(&e, "api", &[]);
+    agent.wait_for("started as api").await;
+    let b = member(&e, "ses_ui1", Some(SessionKind::Interactive)).await;
+
+    let a = request(&b, "api", "Dig two holes").await;
+    assert_eq!(
+        a,
+        format!(
+            "{}\n\nDug one hole; the second is left.",
+            stopped("2 steps")
+        )
+    );
+    assert_eq!(m.by("dig").len(), 1, "one step ran its tool");
+    assert_eq!(m.by("summary").len(), 1);
+
+    // Answered on the first of two steps: under the limit.
+    assert_eq!(request(&b, "api", "Quick question").await, "Quick answer.");
+
+    // The follow-up: the same session, its history, a fresh budget.
+    assert_eq!(
+        request(&b, "api", "Carry on digging").await,
+        "Dug the second."
+    );
+    let follow = m.by("carry-on");
+    assert_eq!(follow.len(), 1);
+    let history = crate::model::messages(&follow[0]);
+    assert!(
+        history
+            .iter()
+            .any(|h| crate::model::content(h).contains("Dug one hole")),
+        "{history:?}"
+    );
+    agent.stop().await;
+    let dug = std::fs::read_to_string(e.project.join("dug.txt")).unwrap();
+    assert_eq!(dug.lines().count(), 1, "{dug}");
+}
+
+/// D117's edges: a limit of 1 stops every turn at its first step (its
+/// only one, with no tools), and says "1 step"; a limit of 0 is read as 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_of_one_or_zero_stops_at_the_first_step() {
+    let e = Env::new();
+    let script = Script::new().titled("Headless").always(
+        "only",
+        M::tools().and(M::prompt("Look")).and(last_step()),
+        Reply::text("Looked once."),
+    );
+    let m = Model::start(script).await;
+    for steps in [1, 0] {
+        e.config(&m.url, json!({"agents": {"build": {"steps": steps}}}));
+        let agent = start(&e, "api", &[]);
+        agent.wait_for(" as api").await;
+        let b = member(
+            &e,
+            &format!("ses_ui{steps}"),
+            Some(SessionKind::Interactive),
+        )
+        .await;
+        let a = request(&b, "api", "Look around").await;
+        assert_eq!(
+            a,
+            format!("{}\n\nLooked once.", stopped("1 step")),
+            "steps {steps}"
+        );
+        agent.stop().await;
+    }
+    assert_eq!(m.by("only").len(), 2, "{:?}", m.unmatched());
+}
+
+/// D117, hit mid-tool: tools the model calls on the forced last step
+/// anyway don't run; the turn ends there, and with no words from the
+/// model the answer is the stop line alone. The follow-up's history
+/// shows the call refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_called_on_the_last_step_doesnt_run_and_the_turn_stops() {
+    let e = Env::new();
+    let script = Script::new()
+        .titled("Headless")
+        .always(
+            "again",
+            M::tools().and(M::prompt("Build")).and(last_step()),
+            Reply::call(
+                "shell",
+                json!({"command": "echo late > late.txt", "description": "late"}),
+            ),
+        )
+        .always(
+            "first",
+            M::tools().and(M::prompt("Build")),
+            Reply::call(
+                "shell",
+                json!({"command": "echo early > early.txt", "description": "early"}),
+            ),
+        )
+        .always(
+            "next",
+            M::tools().and(M::prompt("Go on")),
+            Reply::text("Went on."),
+        );
+    let m = Model::start(script).await;
+    e.config(
+        &m.url,
+        json!({
+            "agents": {"build": {"steps": 2}},
+            "permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]
+        }),
+    );
+    let agent = start(&e, "api", &[]);
+    agent.wait_for("started as api").await;
+    let b = member(&e, "ses_ui1", Some(SessionKind::Interactive)).await;
+    assert_eq!(request(&b, "api", "Build it").await, stopped("2 steps"));
+    assert!(e.project.join("early.txt").exists());
+    assert!(!e.project.join("late.txt").exists(), "a disabled tool ran");
+    assert_eq!(request(&b, "api", "Go on").await, "Went on.");
+    let results = crate::model::results(&m.by("next")[0]).join("\n");
+    let all: Vec<String> = crate::model::messages(&m.by("next")[0])
+        .iter()
+        .map(crate::model::content)
+        .collect();
+    assert!(results.is_empty(), "{results}");
+    assert!(
+        all.iter()
+            .any(|c| c.contains(telchar::core::runner::TOOLS_DISABLED)),
+        "{all:?}"
+    );
+    agent.stop().await;
+}
