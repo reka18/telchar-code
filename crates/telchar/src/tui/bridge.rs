@@ -212,6 +212,12 @@ pub enum Ev {
     AnswerWithdrawn {
         by: String,
     },
+    /// A prompt answered here (or elsewhere) whose answer never reached
+    /// whoever asked (`by`): it had stopped, and writing the answer to it
+    /// failed (#245). The UI says so, as for [`Ev::AnswerWithdrawn`].
+    AnswerLost {
+        by: String,
+    },
     /// A prompt answered here had been answered elsewhere a moment
     /// before (`by`: the device; empty when nobody answered in time):
     /// that answer stands, and the UI says so.
@@ -484,12 +490,16 @@ impl ChanPrompter {
     /// Once the prompt ended, whichever answer stands (this UI's, a
     /// phone's, a timeout's): if whoever asked takes it back before it is
     /// sent (Claude Code withdrawing the prompt, #238), the UI says the
-    /// prompt was withdrawn. A prompt withdrawn outright never is.
+    /// prompt was withdrawn; if it never reached whoever asked (#245),
+    /// that it was lost. A prompt withdrawn outright never is.
     fn tell_if_revoked<T: Clone>(&self, race: &Race<T>) {
         let tx = self.tx.clone();
         race.on_revoked(move |by| {
-            let _ = tx.send(Ev::AnswerWithdrawn {
-                by: by.name.clone(),
+            let by_name = by.name.clone();
+            let _ = tx.send(if by.is_lost() {
+                Ev::AnswerLost { by: by_name }
+            } else {
+                Ev::AnswerWithdrawn { by: by_name }
             });
         });
     }
@@ -904,6 +914,34 @@ mod tests {
         assert!(race.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
         assert_eq!(asking.join().unwrap(), None);
         assert!(matches!(recv(&mut rx), Some(Ev::PromptWithdrawn { .. })));
+        assert!(!race.revoke(Answerer::withdrawn("Claude Code")));
+        assert!(rx.try_recv().is_err(), "said once");
+    }
+
+    // #245: an answer given here that never reached Claude Code (writing
+    // it failed as Claude Code exited) is taken back as lost: the UI says
+    // so, in its own words, once.
+    #[test]
+    fn an_answer_lost_on_its_way_says_so() {
+        use telchar_core::race::Answerer;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let p = Arc::new(ChanPrompter::new(tx));
+        let race: Race<Reply> = Race::new(false);
+        let asking = {
+            let (p, race) = (p.clone(), race.clone());
+            std::thread::spawn(move || Asker::ask_racing(&*p, &req(), None, &race))
+        };
+        let Some(Ev::Permission(_, reply)) = recv(&mut rx) else {
+            panic!("no permission prompt");
+        };
+        reply.send(Reply::Once(None)).unwrap();
+        assert_eq!(asking.join().unwrap(), Some(Reply::Once(None)));
+        assert!(matches!(rx.try_recv(), Ok(Ev::AnswerStood)));
+        assert!(race.revoke(Answerer::lost("Claude Code")));
+        let Ok(Ev::AnswerLost { by }) = rx.try_recv() else {
+            panic!("not told it was lost");
+        };
+        assert_eq!(by, "Claude Code");
         assert!(!race.revoke(Answerer::withdrawn("Claude Code")));
         assert!(rx.try_recv().is_err(), "said once");
     }

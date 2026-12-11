@@ -725,6 +725,17 @@ the request**, over the local bus, and its user answers it:
   passes (30 minutes unless set; `0` waits for ever). Anything but an
   answer refuses, and the agent's model is told why. A prompt still open
   then closes, saying the agent stopped waiting.
+- When the ask relays a Claude Code prompt and Claude Code withdraws it
+  after the sender answered but before the answer reached Claude Code,
+  the answer isn't used: the agent takes it back over the bus, and the
+  sender's prompt says `NAME withdrew the prompt: nothing was answered.`
+  (a phone gets `prompt_resolved` by `withdrawn`, named for the agent)
+  ([#245](https://github.com/reka18/telchar-code/issues/245)). One that
+  couldn't be written to the agent's Claude Code because it exited
+  meanwhile says `NAME's Claude Code stopped before the answer reached
+  it: nothing was answered.` (a phone gets `withdrawn` for it too). Either
+  way, a "for this session" answer taken back grants nothing: the same
+  request asks again.
 - With `"asks": "auto"` (or `telchar --headless --auto`), a permission no
   rule denies is approved without asking, with no checks; questions still
   go to the sender.

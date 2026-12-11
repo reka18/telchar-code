@@ -1277,11 +1277,13 @@ fn read_typed(tty: &mut std::fs::File, settled: Settled) -> Typed {
 /// as the TUI does: Claude Code withdrew it (#203), a phone answered it,
 /// or nobody did in time.
 fn settled_notice(by: &telchar_core::race::Answerer) -> String {
-    if by.is_withdrawn() {
-        format!(
-            "{} withdrew the prompt: nothing was answered.",
-            crate::tui::display_safe(&by.name)
-        )
+    if by.is_withdrawn() || by.is_lost() {
+        // Or the answer never reached it (#245).
+        telchar_core::race::Answerer {
+            kind: by.kind,
+            name: crate::tui::display_safe(&by.name),
+        }
+        .unsent_notice()
     } else if by.kind == "timeout" || by.name.is_empty() {
         "Nobody answered in time: refused.".to_string()
     } else {
@@ -1390,6 +1392,21 @@ mod revoked_tests {
         tell_if_revoked_on(&race, move || Some(Shared(o)));
         assert!(!race.revoke(Answerer::withdrawn("Claude Code")));
         assert!(out.lock().unwrap().is_empty());
+
+        // #245: one that never reached Claude Code says so in its words.
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let race: Race<Reply> = Race::new(false);
+        assert!(race.settle(Reply::Once(None), Answerer::terminal()));
+        let o = out.clone();
+        tell_if_revoked_on(&race, move || Some(Shared(o)));
+        assert!(race.revoke(Answerer::lost("Claude Code")));
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains(
+                "Claude Code stopped before the answer reached it: nothing was answered."
+            ),
+            "{text:?}"
+        );
     }
 }
 

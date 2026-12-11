@@ -1181,6 +1181,36 @@ async fn a_phone_answer_and_a_withdrawal_have_one_winner() {
     assert_eq!(asking.join().unwrap(), None);
     let done = until(&mut e, "prompt_resolved").await;
     assert_eq!(done["by"]["kind"], "withdrawn");
+
+    // #245: answered on the phone, but the answer never reached Claude
+    // Code (it had exited): the phones are told as for a withdrawal.
+    let outer: Race<Reply> = Race::new(false);
+    let asking = {
+        let (a, outer) = (a.clone(), outer.clone());
+        std::thread::spawn(move || a.ask_racing(&edit("c.rs"), None, &outer))
+    };
+    let _shown = terminal.recv().await.unwrap();
+    let p = until(&mut e, "permission").await;
+    let r = post(
+        &c,
+        &format!(
+            "/v1/sessions/ses_a/permissions/{}",
+            p["id"].as_str().unwrap()
+        ),
+        json!({"reply": "once"}),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(asking.join().unwrap(), Some(Reply::Once(None)));
+    assert_eq!(
+        until(&mut e, "prompt_resolved").await["by"]["kind"],
+        "device"
+    );
+    assert!(outer.revoke(Answerer::lost("Claude Code")));
+    let again = until(&mut e, "prompt_resolved").await;
+    assert_eq!(again["id"], p["id"]);
+    assert_eq!(again["by"]["kind"], "withdrawn");
+    assert_eq!(again["by"]["name"], "Claude Code");
     w.stop().await;
 }
 

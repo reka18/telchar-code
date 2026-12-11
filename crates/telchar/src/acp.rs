@@ -134,6 +134,47 @@ impl Conn {
             }
         }
     }
+    /// Tell the client about `session` in a line of its own: a `notice`
+    /// update when it advertised `session.notices`, else an agent
+    /// message of its own, as ACP suggests for clients without them.
+    fn say(&self, session: &str, notices: bool, text: &str) {
+        self.update(
+            session,
+            if notices {
+                json!({"sessionUpdate": "notice", "severity": "warning", "title": text})
+            } else {
+                chunk(
+                    "agent_message_chunk",
+                    &unique("notice"),
+                    // A paragraph of its own, so it never runs into the
+                    // reply's text around it.
+                    &format!("\n\n{text}\n\n"),
+                )
+            },
+        );
+    }
+    /// Settle `race` with the client's `answer` to `session`'s prompt.
+    /// One that came too late (Claude Code withdrew the prompt, a phone
+    /// answered it first, or nobody did in time) isn't the answer, and the
+    /// client is told why (`None`); one taken back after it won (#238), or
+    /// lost on its way to Claude Code, is told when that happens (#245).
+    fn claim<T: Clone>(
+        &self,
+        session: &str,
+        notices: bool,
+        race: &Race<T>,
+        answer: T,
+    ) -> Option<T> {
+        if !race.settle(answer.clone(), telchar_core::race::Answerer::terminal()) {
+            if let Some((_, by)) = race.won() {
+                self.say(session, notices, &beaten_notice(&by));
+            }
+            return None;
+        }
+        let (conn, session) = (self.clone(), session.to_string());
+        race.on_revoked(move |by| conn.say(&session, notices, &by.unsent_notice()));
+        Some(answer)
+    }
     /// Withdraw a session's open requests: the client is told with
     /// `$/cancel_request` and the waiters see a cancellation.
     fn drop_pending(&self, session: &str) {
@@ -152,6 +193,19 @@ impl Conn {
         for id in dropped {
             self.send(json!({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": id}}));
         }
+    }
+}
+
+/// What the editor is told when its answer came after the prompt was
+/// settled elsewhere: withdrawn, answered on a phone, or nobody answered
+/// in time.
+fn beaten_notice(by: &telchar_core::race::Answerer) -> String {
+    if by.is_withdrawn() || by.is_lost() {
+        by.unsent_notice()
+    } else if by.kind == "timeout" || by.name.is_empty() {
+        "Nobody answered in time: refused.".to_string()
+    } else {
+        format!("Answered on {} first: your answer wasn't used.", by.name)
     }
 }
 
@@ -1111,6 +1165,8 @@ struct AcpAsker {
     session: String,
     cwd: PathBuf,
     current: Current,
+    /// The client advertised `session.notices`.
+    notices: bool,
 }
 
 impl Asker for AcpAsker {
@@ -1198,7 +1254,7 @@ impl AcpAsker {
         let (id, rx) = self
             .conn
             .request_id(&self.session, "session/request_permission", params);
-        Some(match self.conn.wait_racing(id, rx, race)? {
+        let reply = match self.conn.wait_racing(id, rx, race)? {
             Ok(Ok(v)) => match (
                 v["outcome"]["outcome"].as_str(),
                 v["outcome"]["optionId"].as_str(),
@@ -1219,7 +1275,11 @@ impl AcpAsker {
                 Reply::Reject(Some(telchar_core::permission::NO_CLIENT.into()))
             }
             _ => Reply::Reject(None),
-        })
+        };
+        match race {
+            Some(r) => self.conn.claim(&self.session, self.notices, r, reply),
+            None => Some(reply),
+        }
     }
 }
 
@@ -1316,6 +1376,8 @@ struct AcpQuestioner {
     conn: Conn,
     session: String,
     current: Current,
+    /// The client advertised `session.notices`.
+    notices: bool,
 }
 
 impl Questioner for AcpQuestioner {
@@ -1354,10 +1416,14 @@ impl AcpQuestioner {
         let (id, rx) = self
             .conn
             .request_id(&self.session, "elicitation/create", params);
-        Some(match self.conn.wait_racing(id, rx, race)? {
+        let answers = match self.conn.wait_racing(id, rx, race)? {
             Ok(Ok(response)) => question_answers(questions, &response),
             _ => None,
-        })
+        };
+        match race {
+            Some(r) => self.conn.claim(&self.session, self.notices, r, answers),
+            None => Some(answers),
+        }
     }
 }
 
@@ -2259,11 +2325,13 @@ impl Agent {
             .store()
             .and_then(|db| db.get(&slot.id).ok().flatten())
             .is_some();
+        let notices = self.client_has("/session/notices");
         let asker = slot.tap_slot.asker(Arc::new(AcpAsker {
             conn: self.conn.clone(),
             session: slot.id.clone(),
             cwd: slot.cwd.clone(),
             current: slot.current.clone(),
+            notices,
         }));
         let questioner = slot
             .tap_slot
@@ -2272,6 +2340,7 @@ impl Agent {
                     conn: self.conn.clone(),
                     session: slot.id.clone(),
                     current: slot.current.clone(),
+                    notices,
                 }) as Arc<dyn Questioner>
             }));
         crate::serve_bifrost_fetch(&slot.loaded.config);
@@ -3546,6 +3615,109 @@ mod tests {
     use axum::{Json, Router};
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// A connection whose messages to the client come out on the receiver.
+    fn bare_conn() -> (Conn, mpsc::UnboundedReceiver<Value>) {
+        let (out, rx) = mpsc::unbounded_channel();
+        let conn = Conn {
+            out,
+            pending: Arc::default(),
+            next: Arc::default(),
+        };
+        (conn, rx)
+    }
+
+    /// The update a `session/update` carries, or panic.
+    fn update_of(m: Value) -> Value {
+        assert_eq!(m["method"], "session/update", "{m}");
+        m["params"]["update"].clone()
+    }
+
+    // #245: an editor's answer to a prompt Claude Code then withdraws
+    // before the answer went (#238), or that never reached it, is told so
+    // afterwards: a `notice` when it advertised `session.notices`, else an
+    // agent message of its own. An answer that came after the prompt was
+    // settled elsewhere isn't used, and the editor is told why at once.
+    #[test]
+    fn an_editors_answer_taken_back_or_beaten_says_so() {
+        use telchar_core::race::Answerer;
+        let (conn, mut rx) = bare_conn();
+        let asker = Arc::new(AcpAsker {
+            conn: conn.clone(),
+            session: "ses_e".into(),
+            cwd: PathBuf::from("/"),
+            current: Current::default(),
+            notices: true,
+        });
+        let race: Race<Reply> = Race::new(false);
+        let req = Request {
+            action: "shell".into(),
+            resources: vec!["ls".into()],
+            save: vec![],
+            title: "ls".into(),
+            access: None,
+        };
+        let asking = {
+            let (asker, race, req) = (asker.clone(), race.clone(), req.clone());
+            std::thread::spawn(move || Asker::ask_racing(&*asker, &req, None, &race))
+        };
+        let ask = rx.blocking_recv().unwrap();
+        assert_eq!(ask["method"], "session/request_permission");
+        let id = ask["id"].as_u64().unwrap();
+        let (_, waiter) = conn.pending.lock().unwrap().remove(&id).unwrap();
+        waiter
+            .send(Ok(
+                json!({"outcome": {"outcome": "selected", "optionId": "once"}}),
+            ))
+            .unwrap();
+        assert_eq!(asking.join().unwrap(), Some(Reply::Once(None)));
+        assert_eq!(
+            race.won(),
+            Some((Reply::Once(None), Answerer::terminal())),
+            "the editor's answer settles the race"
+        );
+        assert!(rx.try_recv().is_err(), "nothing to say yet");
+        assert!(race.revoke(Answerer::withdrawn("Claude Code")));
+        let n = update_of(rx.try_recv().unwrap());
+        assert_eq!(n["sessionUpdate"], "notice");
+        assert_eq!(n["severity"], "warning");
+        assert_eq!(
+            n["title"],
+            "Claude Code withdrew the prompt: nothing was answered."
+        );
+        assert!(rx.try_recv().is_err(), "said once");
+
+        // Lost on its way, to an editor without notices: a message.
+        let race: Race<Answers> = Race::new(false);
+        assert_eq!(conn.claim("ses_e", false, &race, None), Some(None));
+        assert!(race.revoke(Answerer::lost("Claude Code")));
+        let m = update_of(rx.try_recv().unwrap());
+        assert_eq!(m["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(
+            m["content"]["text"],
+            "\n\nClaude Code stopped before the answer reached it: nothing was answered.\n\n"
+        );
+
+        // Beaten: withdrawn first, or answered on a phone first.
+        for (by, said) in [
+            (
+                Answerer::withdrawn("Claude Code"),
+                "Claude Code withdrew the prompt: nothing was answered.",
+            ),
+            (
+                Answerer::device("Phone"),
+                "Answered on Phone first: your answer wasn't used.",
+            ),
+        ] {
+            let race: Race<Reply> = Race::new(true);
+            assert!(race.settle(Reply::Reject(None), by));
+            assert_eq!(conn.claim("ses_e", true, &race, Reply::Once(None)), None);
+            assert_eq!(update_of(rx.try_recv().unwrap())["title"], said);
+            // Not its answer: taking the winner back is no news to it.
+            race.revoke(Answerer::withdrawn("Claude Code"));
+            assert!(rx.try_recv().is_err(), "said once");
+        }
+    }
 
     fn sse(chunks: Vec<Value>) -> axum::response::Response {
         let mut body: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();

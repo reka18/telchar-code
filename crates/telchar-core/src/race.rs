@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 /// Who answered a prompt, as `prompt_resolved.by` names them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answerer {
-    /// `terminal`, `device`, `timeout` or `withdrawn`.
+    /// `terminal`, `device`, `timeout` or `withdrawn` (or [`LOST`], which
+    /// only takes an answer back).
     pub kind: &'static str,
     pub name: String,
 }
@@ -53,10 +54,42 @@ impl Answerer {
     pub fn is_withdrawn(&self) -> bool {
         self.kind == WITHDRAWN
     }
+    /// The answer never reached whoever asked (named): it stopped first,
+    /// and writing the answer to it failed (Claude Code's input closed as
+    /// it exited, #245). Only ever takes an answer back
+    /// ([`Race::revoke`]); it never wins a race.
+    pub fn lost(by: &str) -> Answerer {
+        Answerer {
+            kind: LOST,
+            name: by.to_string(),
+        }
+    }
+    /// Whether the answer never reached whoever asked.
+    pub fn is_lost(&self) -> bool {
+        self.kind == LOST
+    }
+    /// What a place that gave an answer says when this one took it back
+    /// ([`Race::on_revoked`]): withdrawn by whoever asked, or lost on the
+    /// way to it. Names are the caller's to make safe for display.
+    pub fn unsent_notice(&self) -> String {
+        if self.is_lost() {
+            format!(
+                "{} stopped before the answer reached it: nothing was answered.",
+                self.name
+            )
+        } else {
+            format!("{} withdrew the prompt: nothing was answered.", self.name)
+        }
+    }
 }
 
 /// `prompt_resolved.by.kind` for a prompt its asker withdrew.
 pub const WITHDRAWN: &str = "withdrawn";
+
+/// [`Answerer::kind`] for an answer that never reached whoever asked. Not
+/// a `prompt_resolved.by.kind`: a phone or `serve` client is told
+/// `withdrawn` for it, as for any answer that wasn't used.
+pub const LOST: &str = "lost";
 
 struct Inner<T> {
     won: Mutex<Option<(T, Answerer)>>,
