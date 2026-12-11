@@ -517,6 +517,22 @@ impl Sink for Printer {
         }
     }
 
+    /// Claude Code compacting its context (D119): a line on stderr as it
+    /// starts, as the other progress lines; nothing in JSON, where the
+    /// notice that follows is what's said.
+    fn status(&mut self, status: Option<&str>) {
+        if self.json {
+            return;
+        }
+        if status == Some(telchar_core::session::COMPACTING_STATUS) {
+            if !self.at_line_start {
+                println!();
+                self.at_line_start = true;
+            }
+            eprintln!("\x1b[2mClaude Code is compacting its context…\x1b[0m");
+        }
+    }
+
     fn compacted(&mut self, before: u64, after: u64) {
         if self.json {
             self.emit(json!({"type": "compacted", "before_tokens": before, "after_tokens": after}));

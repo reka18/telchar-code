@@ -13,8 +13,11 @@
 //!   stops each with the reason recorded.
 //! - **Asked about before a restart (Q6):** a change that needs a new
 //!   Claude Code process (switching agent, opening the session in another
-//!   folder, and an undo, redo or `/compact`, which change the history
-//!   Claude saw, #212) asks while agents run; going ahead stops them
+//!   folder, and an undo or redo, which change the history Claude saw,
+//!   #212; `/compact` and a prompt past the ceiling only where Telchar
+//!   compacts: on Claude Code's own tools Claude Code compacts in place,
+//!   unless it would start from Telchar's history, D119)
+//!   asks while agents run; going ahead stops them
 //!   first, and saying no cancels the change. Telchar restarting in
 //!   another folder asks about every tab's background commands too, and
 //!   stops them with it (#219). Other front ends (and
@@ -74,6 +77,28 @@ pub(crate) struct HeldPrompt {
 /// cut short; never when the change would do nothing (`possible`).
 pub(crate) fn history_asks(agents: usize, reporting: bool, possible: bool) -> bool {
     possible && (agents > 0 || reporting)
+}
+
+/// Whether `/compact` needs a new Claude Code process (#212): Telchar's
+/// compaction does, Claude Code's own (on its own tools, `claude`) compacts
+/// in place (D119).
+pub(crate) fn compact_restarts(claude: bool) -> bool {
+    !claude
+}
+
+/// Whether `/compact` on `session` may need to ask about background
+/// agents: where Telchar compacts ([`Session::claude_compacts`] false).
+pub(crate) fn compact_possible(session: Option<&telchar_core::session::Session>) -> bool {
+    compact_restarts(session.is_some_and(|s| s.claude_compacts()))
+}
+
+/// Whether a finished `/compact` changed the history phones show: not
+/// when it went to Claude Code (`in_claude`) and Claude Code still holds
+/// the session (`claude_compacts`, D119), as Claude Code compacted its own
+/// context then; Telchar's summary, the fallback when Claude Code hadn't
+/// seen the history, did.
+pub(crate) fn compact_rewrote(in_claude: bool, claude_compacts: bool) -> bool {
+    !(in_claude && claude_compacts)
 }
 
 /// Whether an agreed change still goes ahead when the answer comes: the
@@ -137,6 +162,9 @@ pub(crate) fn restart_question(n: usize, what: &Restart) -> String {
         } => "Compact anyway?",
         Restart::Prompt(_) => "Send anyway?",
     };
+    // A prompt asks only when Telchar would compact first: on Claude
+    // Code's own tools, only while Claude Code would start from Telchar's
+    // history (D119).
     let restarts = if matches!(what, Restart::Prompt(_)) {
         "This compacts and restarts Claude Code"
     } else {
@@ -505,12 +533,15 @@ impl Runner {
     /// `/undo`, `/redo` or `/compact` in the terminal: asked about first
     /// while background agents run or a report's turn is still to come
     /// (#212), never when an undo or redo would do nothing; otherwise made
-    /// at once.
+    /// at once. `/compact` on Claude Code's own tools is Claude Code's own,
+    /// which compacts in place without a restart (D119): it never asks,
+    /// unless Claude Code would start from Telchar's history, which
+    /// Telchar then compacts.
     pub(super) fn history_command(&mut self, change: History) -> anyhow::Result<()> {
         let possible = match change {
             History::Undo => self.history_possible(true),
             History::Redo => self.history_possible(false),
-            History::Compact => true,
+            History::Compact => compact_possible(self.session.as_ref()),
         };
         if possible && self.ask_history(change) {
             return Ok(());
@@ -700,6 +731,70 @@ mod tests {
     /// they ask with agents running or a report's turn to come, never for
     /// nothing; an answer applies only to the session still shown, with
     /// no turn begun meanwhile (else nothing stops and nothing changes).
+    /// D119: `/compact` on Claude Code's own tools is Claude Code's own,
+    /// which compacts in place: it needs no new process, so it never asks
+    /// about background agents; Telchar's compaction still does.
+    #[test]
+    fn compact_on_claude_codes_own_tools_never_asks() {
+        assert!(!compact_restarts(true));
+        assert!(compact_restarts(false));
+        assert!(!history_asks(2, true, compact_restarts(true)));
+        assert!(history_asks(2, false, compact_restarts(false)));
+        // As `history_command` asks it, of a session on each route (no
+        // history yet: nothing for Claude Code to start from).
+        let dir = tempfile::tempdir().unwrap();
+        let on = |tools: Option<&str>| {
+            let mut provider = serde_json::json!({"models": {"haiku": {}}});
+            if let Some(t) = tools {
+                provider["settings"] = serde_json::json!({"tools": t});
+            }
+            let config: telchar_core::config::Config = serde_json::from_value(serde_json::json!({
+                "model": "claude-agent/haiku", "snapshots": false,
+                "providers": {"claude-agent": provider},
+            }))
+            .unwrap();
+            let loaded = telchar_core::config::Loaded {
+                config,
+                files: vec![],
+                root: dir.path().to_path_buf(),
+                ..Default::default()
+            };
+            telchar_core::session::Session::new(
+                &loaded,
+                dir.path().to_path_buf(),
+                telchar_core::session::Options {
+                    agent: None,
+                    model: None,
+                    resume: None,
+                    title: Some("t".into()),
+                    parent: None,
+                    id: None,
+                    questioner: None,
+                    mcp: None,
+                },
+                std::sync::Arc::new(telchar_core::permission::Fixed(
+                    telchar_core::permission::Reply::Once(None),
+                )),
+                None,
+            )
+            .unwrap()
+        };
+        assert!(!compact_possible(Some(&on(None))), "Claude Code's tools");
+        assert!(compact_possible(Some(&on(Some("telchar")))), "Telchar's");
+        assert!(compact_possible(None));
+    }
+
+    /// D119: phones reload after `/compact` only when the history changed:
+    /// not after Claude Code compacted its own context, but after
+    /// Telchar's summary (its route, or the fallback when Claude Code
+    /// hadn't seen the history).
+    #[test]
+    fn phones_reload_only_when_compact_rewrote_the_history() {
+        assert!(!compact_rewrote(true, true));
+        assert!(compact_rewrote(true, false), "the fallback");
+        assert!(compact_rewrote(false, false));
+    }
+
     #[test]
     fn a_history_change_asks_only_when_it_would_stop_something() {
         assert_eq!(history_slash("undo"), Some(History::Undo));

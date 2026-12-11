@@ -419,6 +419,13 @@ Models whose provider compacts conversations itself (OpenAI Responses) can
 use that instead of a summary: see [native
 compaction](configuration.md#native-compaction).
 
+On Claude Code's own tools, Claude Code compacts its own context and
+Telchar doesn't: `/compact` is Claude Code's own `/compact`, Telchar's
+history is kept whole, and a notice says when Claude Code compacted
+(`Claude Code compacted its context (46.7k → 9.6k tokens)`). A history
+Claude Code hasn't seen (after a switch from another model) is still
+Telchar's to compact. See [D119](decisions/d119.md).
+
 When the turn in progress is summarized too, Telchar tells the model to
 carry on with a system update (see
 [provider options](configuration.md#provider-options-and-variants)); it is

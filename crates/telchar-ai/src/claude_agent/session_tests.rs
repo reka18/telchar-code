@@ -819,3 +819,19 @@ fn a_refused_mode_is_said_in_telchars_words() {
     assert!(long.chars().count() < 400, "{}", long.len());
     assert!(!long.contains('\u{7}'));
 }
+
+/// D119: a turn of Telchar's opened after a Claude-started turn nobody
+/// showed yet puts that turn behind it (it came first in Claude's
+/// transcript); `/compact` adds nothing to Telchar's history, so it
+/// doesn't.
+#[test]
+fn a_command_turn_puts_no_claude_started_turn_behind() {
+    for (command, behind) in [(false, true), (true, false)] {
+        let board = Board::default();
+        let mut s = State::default();
+        feed(&mut s, &board, own_turn());
+        assert_eq!(s.own.len(), 1);
+        s.open_turn(if command { "" } else { "u1" }, command);
+        assert_eq!(s.own[0].behind, behind, "command {command}");
+    }
+}

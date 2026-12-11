@@ -230,6 +230,13 @@ pub const KEEP_OPTION: &str = "claudeCodeKeep";
 /// records it as the reply to the history it carries (which ends with the
 /// reports the turn took, [`report::message`]).
 pub const ADOPT_OPTION: &str = "claudeCodeAdopt";
+/// With Claude Code's own tools: send this command of Claude Code's own
+/// (`/compact`, D119) as the user message, after the history Claude's
+/// session already saw, instead of new input. Its reply is shown, never
+/// recorded: Telchar's history doesn't change.
+pub const COMMAND_OPTION: &str = "claudeCodeCommand";
+/// The one command [`COMMAND_OPTION`] takes.
+pub const COMPACT_COMMAND: &str = "/compact";
 
 /// With Claude Code's own tools: the permission mode Telchar's session is
 /// in (D113), as Claude Code names it (`default`, `plan`, `auto` or
@@ -609,6 +616,11 @@ pub fn agent_request(p: &Provider, req: &Request) -> Result<registry::Request, E
         }
         None => (tools, Vec::new()),
     };
+    // Only Claude Code's own `/compact`, on its own tools (D119).
+    let command = o
+        .str(COMMAND_OPTION)
+        .filter(|c| *c == COMPACT_COMMAND && own.is_some() && !adopt)
+        .map(str::to_string);
     let effort = match o.get("effort") {
         None | Some(Value::Null) => None,
         Some(Value::String(e)) if EFFORTS.contains(&e.as_str()) => Some(e.clone()),
@@ -659,7 +671,21 @@ pub fn agent_request(p: &Provider, req: &Request) -> Result<registry::Request, E
         adopt,
         permission_mode,
         max_turns,
+        command,
     })
+}
+
+/// What of `messages` Claude Code would be given from Telchar's history
+/// on session `session_id` rather than hold in its own session (D119, see
+/// [`Registry::unseen`]).
+pub fn unseen(session_id: &str, messages: &[crate::Message]) -> registry::Unseen {
+    global().unseen(session_id, &history::from_messages(messages))
+}
+
+/// Whether `error` says `/compact` couldn't go to Claude Code as it hasn't
+/// seen the history (D119): Telchar's own compaction does instead.
+pub fn compact_unseen(error: &str) -> bool {
+    error.contains(registry::COMMAND_NO_SESSION) || error.contains(registry::COMMAND_BEHIND)
 }
 
 /// Stream a request through `registry`.
@@ -671,10 +697,12 @@ pub fn stream_with(registry: &Registry, request: registry::Request) -> EventStre
     let tools = request.known_tools().to_vec();
     let own = request.own.is_some();
     let max_turns = request.max_turns.is_some();
+    let command = request.command.is_some();
     tokio::spawn(async move {
         let mut converter = convert::Converter::new(&tools)
             .with_hosted(own)
-            .with_max_turns(max_turns);
+            .with_max_turns(max_turns)
+            .with_command(command);
         let events = tx.clone();
         let mut emit = move |m: &Value| {
             for e in converter.push(m) {
