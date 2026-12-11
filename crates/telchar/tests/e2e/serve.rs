@@ -1722,3 +1722,75 @@ async fn sessions_archive_over_http() {
         .unwrap();
     assert_eq!(r.status(), 404);
 }
+
+/// `processes.log` of Claude Code's processes in `e`'s data folder.
+fn claude_log(e: &Env) -> String {
+    std::fs::read_to_string(
+        e.data
+            .join("telchar")
+            .join("claude-agent")
+            .join("processes.log"),
+    )
+    .unwrap_or_default()
+}
+
+// #257: serve rebuilds a session after an abort or an undo (and a
+// device's model change), giving the rebuild the jobs it holds; the
+// rebuild's own jobs, let go, are not the session let go, so Claude Code's
+// process (on Telchar's tools here) is never stopped for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_codes_process_outlives_an_abort_and_an_undo() {
+    need_git!();
+    let e = Env::new();
+    e.write("a.txt", "a\n");
+    e.commit("files");
+    // The first turn waits for `go`.
+    let Some(fake) = crate::run_withdrawn::Fake::new(&e, json!([{"wait": "go"}])) else {
+        return;
+    };
+    std::fs::write(
+        e.config_dir.join("telchar.json"),
+        json!({"model": "claude-agent/haiku", "permissions": [], "title": false,
+            "providers": {"claude-agent": {"settings": {"tools": "telchar"}}}})
+        .to_string(),
+    )
+    .unwrap();
+    let s = Server::start_with(&e, &[], &fake.vars()).await;
+    let (code, created) = s.post("/sessions", json!({})).await;
+    assert_eq!(code, 200, "{created}");
+    let sid = created["id"].as_str().unwrap().to_string();
+    let settled = || async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        claude_log(&e)
+    };
+
+    // A turn, aborted while Claude Code works on it.
+    let mut ev = s.turn(&sid, "Remember the marker.").await;
+    until("Claude Code got the turn", || {
+        !crate::run_withdrawn::user_messages(&fake).is_empty()
+    })
+    .await;
+    let (code, r) = s.post(&format!("/sessions/{sid}/abort"), json!({})).await;
+    assert_eq!((code, &r["aborted"]), (200, &json!(true)), "{r}");
+    fake.go("go");
+    ev.until("done").await;
+    let log = settled().await;
+    assert_eq!(log.matches(" started: ").count(), 1, "{log}");
+    assert!(!log.contains(" stopped: "), "the abort kept it: {log}");
+
+    // A turn that ends, then undo.
+    let mut ev = s.turn(&sid, "Remember the marker.").await;
+    let done = ev.until("done").await;
+    assert_eq!(done.last().unwrap().1["error"], Value::Null, "{done:?}");
+    let before = claude_log(&e).matches(" started: ").count();
+    let (code, r) = s.post(&format!("/sessions/{sid}/undo"), json!({})).await;
+    assert_eq!(code, 200, "{r}");
+    let log = settled().await;
+    assert!(!log.contains("stopped: session closed"), "{log}");
+    assert_eq!(log.matches(" started: ").count(), before, "{log}");
+    assert_eq!(
+        log.lines().last().map(|l| l.contains(" stopped: ")),
+        Some(false),
+        "the undo kept it: {log}"
+    );
+}

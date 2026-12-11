@@ -96,6 +96,8 @@ pub fn main(plugins: Vec<Arc<dyn plugin::Plugin>>) -> ! {
         Some(l) => runtime.block_on(agent_main::run(l)),
         None => runtime.block_on(cli::entry()),
     };
+    // Claude Code's processes stop here, each logged with why (#257).
+    runtime.block_on(telchar_ai::claude_agent::close_on_quit());
     drop(runtime);
     std::process::exit(code)
 }

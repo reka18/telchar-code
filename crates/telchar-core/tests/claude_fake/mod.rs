@@ -782,7 +782,9 @@ impl Fake {
             }
             None => false,
         };
-        if !matches && run.is_probe() {
+        // With `probes`, a login check is answered outside the script
+        // whatever it sends: its `set_model` never takes a chat's step.
+        if (!matches || self.0.probes) && run.is_probe() {
             let model = run
                 .received()
                 .iter()

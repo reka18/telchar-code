@@ -134,7 +134,10 @@ much.
 
 `--print-logs` is accepted by every command for compatibility, but it
 currently prints nothing. Error messages go to stderr. MCP servers' output
-goes to `log/mcp-<name>.log` in the data folder.
+goes to `log/mcp-<name>.log` in the data folder. Each start and stop of a
+Claude Code process, and why it stopped, goes to
+`claude-agent/processes.log` there
+([Claude Code processes](configuration.md#claude-code-processes-claude_agent)).
 
 ## Starting fresh
 

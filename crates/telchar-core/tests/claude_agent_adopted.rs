@@ -414,8 +414,8 @@ async fn esc_during_the_shown_turn_spares_another_agent() {
     check(&t.fake);
 }
 
-// A turn nobody showed before its process stopped (no front end held the
-// session) is kept and shown by the next one, without a new process.
+// A turn nobody showed before its process stopped (its session closed) is
+// kept and shown by the next front end, without a new process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_nobody_showed_outlives_its_process() {
     let _serial = serial();
@@ -425,14 +425,12 @@ async fn a_turn_nobody_showed_outlives_its_process() {
             turn_part(REC, "launch"),
             expect_interrupt(),
         ],
-        Timing {
-            idle: Duration::from_millis(300),
-            ..Timing::default()
-        },
+        Timing::default(),
     );
     let run = t.launch("ad-4").await;
     agent_ends_and_claude_answers(&run).await;
-    within("the idle process stopped", run.closed.wait()).await;
+    within("the session closed", t.registry.session_closed("ad-4")).await;
+    within("its process stopped", run.closed.wait()).await;
     until("the turn waits", || t.registry.turn_waiting("ad-4")).await;
     let reports = t.registry.adoptable("ad-4").await.unwrap();
     assert_eq!(reports[0].claude_uuid.as_deref(), Some(REPORT_UUID));
