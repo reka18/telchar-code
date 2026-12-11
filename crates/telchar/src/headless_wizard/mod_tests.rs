@@ -97,5 +97,13 @@ fn the_classifiers_provider_signs_in_as_the_provider_step_offers_it() {
         }
         other => panic!("{other:?}"),
     }
+    // Not listed, and not local (Claude on Vertex): not offered here, so
+    // the review keeps its warning; a provider nobody configured too.
+    for id in [telchar_core::providers::vertex::ANTHROPIC_ID, "nobody"] {
+        match classifier_signin(&cfg, &none, id) {
+            ClassifierSignIn::NotOffered { ways, .. } => assert!(ways.is_empty(), "{id}"),
+            other => panic!("{id}: {other:?}"),
+        }
+    }
     assert!(!none.exists(), "nothing is written");
 }

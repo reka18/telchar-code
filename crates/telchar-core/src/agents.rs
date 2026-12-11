@@ -2246,6 +2246,14 @@ pub fn save(root: &Path, a: &Answers, mode: Mode, user: &UserSetup) -> Result<La
     Ok(layout)
 }
 
+/// Write agent `layout`'s answers `a` alone, as [`save`] writes them.
+pub fn save_answers(layout: &Layout, a: &Answers) -> Result<(), String> {
+    let mut current = a.clone();
+    current.version = VERSION;
+    let bytes = serde_json::to_vec_pretty(&current).map_err(|e| e.to_string())?;
+    write_file(&layout.answers(), &bytes)
+}
+
 /// Replace the agent's per-repo copies (its config folder's `projects/`)
 /// with `copies`: the old ones go, so a file left out or no longer
 /// matching is gone too. Never through a symlink.

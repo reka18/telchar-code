@@ -169,22 +169,41 @@ agent, each screen shows its answers; its name can't change.
    on Telchar's tools, when the classifier (your copied `autoMode.model`)
    is on a provider other than the agent's, not local, that needs a
    sign-in, the wizard asks one for it next, as step 7 of 9 (the steps
-   after it move up one; Esc goes back through it like any other). It
-   offers what step 4 offers for that provider: its ways in, when it has
-   more than one, then a key pasted or taken from a variable, or a
-   browser or device login run when you save. A provider that signs in
-   only with files in your own home (an AWS profile, Google's
-   Application Default Credentials, the Azure CLI) isn't offered there
-   either, and the step says so. The step can be skipped, from its
-   sign-in or its list of ways in; the review then warns that each check
-   fails and the action is blocked. The sign-in is saved in the agent's
-   own auth store under the classifier's provider, beside its own, never
-   in its config, and the agent's answers note which provider it is for.
-   Changing the agent, "keep its saved sign-in" is offered (straight to
-   the review, it's kept); choosing asks other than auto mode, a
-   classifier on the agent's own provider, or skipping the step removes
-   it from the agent's store when you save, unless it has become the
-   agent's own sign-in, and the review says so.
+   after it move up one; Esc goes back through it like any other). The
+   count follows the answers: changing the provider, model or Claude
+   Code's tools counts again at once. It offers what step 4 offers for
+   that provider: its ways in, when it has more than one, then a key
+   pasted or taken from a variable, or a browser or device login run when
+   you save. A provider that signs in only with files in your own home
+   (an AWS profile, Google's Application Default Credentials, the Azure
+   CLI), or that the sign-in picker doesn't list at all (Claude on
+   Vertex, say), isn't offered, and the step says so.
+   - With no sign-in for that provider in the agent's store, the choices
+     are its ways in and "skip: the agent gets no sign-in for it (each
+     check fails)". A new agent starts on the first way in; an agent that
+     was in auto mode already starts on skip, so pressing Enter through
+     doesn't start a browser login. Skipped, the review warns that each
+     check fails and the action is blocked.
+   - With one there (changing the agent, or one left from when that
+     provider was the agent's own), the way-in list and the sign-in screen
+     offer exactly: "keep its saved sign-in" (the default), the ways to
+     replace it, and "remove its saved sign-in for PROVIDER (each check
+     then fails)".
+
+   The sign-in is saved in the agent's own auth store under the
+   classifier's provider, beside its own, never in its config, and the
+   agent's answers record which provider it is for. Straight to the
+   review (`r` on the dashboard), a saved one is kept; with none, the
+   review says it wasn't asked and how to add it (change the agent and
+   sign it in at step 7). When you save, the review's `Removed` lines say
+   what leaves the agent's store, and why: "you chose to remove it",
+   "auto mode's classifier no longer uses it" (asks other than auto mode,
+   or a classifier on the agent's own provider or another one; never the
+   agent's own provider's sign-in), or, for one not recorded as the
+   classifier's, "you chose to remove it (it wasn't recorded as the
+   classifier's)". That removal happens before the new sign-ins are
+   saved; if it fails, saving stops and the answers still record it, so
+   saving again removes it.
 7. **Identity and signing:** its git name and email and whether it signs
    off (`-s`), defaulting to your global git config; then how its commits
    are signed:

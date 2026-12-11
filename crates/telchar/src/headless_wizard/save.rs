@@ -65,6 +65,70 @@ pub struct ClassifierLogin {
     pub cred: Cred,
 }
 
+/// Why a sign-in in the agent's auth store is removed when saving (D113).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// The user chose to remove the classifier's sign-in.
+    Chosen,
+    /// The same, for a sign-in the answers didn't record as the
+    /// classifier's (one left from an earlier provider, say).
+    ChosenUnrecorded,
+    /// The one recorded for the classifier, which no longer uses it.
+    Unused,
+}
+
+impl Removal {
+    /// Why, as the review and saving's notes say it.
+    pub fn why(self) -> &'static str {
+        match self {
+            Removal::Chosen => "you chose to remove it",
+            Removal::ChosenUnrecorded => {
+                "you chose to remove it (it wasn't recorded as the classifier's)"
+            }
+            Removal::Unused => "auto mode's classifier no longer uses it",
+        }
+    }
+
+    fn note(self, provider: &str) -> String {
+        format!("Removed its sign-in for {provider}: {}.", self.why())
+    }
+}
+
+/// The sign-ins saving removes from the agent's store (D113), for the
+/// final answers `a` (their `classifier_login` set) and the classifier's
+/// sign-in `classifier`: the classifier's provider's, when the user chose
+/// none for it and the store `has` one; and the one recorded before,
+/// `old`, once the classifier no longer uses it. Never the agent's own
+/// provider's.
+pub fn removals(
+    a: &Answers,
+    classifier: Option<&ClassifierLogin>,
+    old: Option<&str>,
+    has: &dyn Fn(&str) -> bool,
+) -> Vec<(String, Removal)> {
+    let main = a.provider.as_deref();
+    let mut out = Vec::new();
+    if let Some(c) = classifier
+        .filter(|c| c.cred == Cred::None && Some(c.provider.as_str()) != main && has(&c.provider))
+    {
+        let why = if old == Some(c.provider.as_str()) {
+            Removal::Chosen
+        } else {
+            Removal::ChosenUnrecorded
+        };
+        out.push((c.provider.clone(), why));
+    }
+    if let Some(q) = old.filter(|q| {
+        Some(*q) != a.classifier_login.as_deref()
+            && Some(*q) != main
+            && !out.iter().any(|(p, _)| p == q)
+            && has(q)
+    }) {
+        out.push((q.to_string(), Removal::Unused));
+    }
+    out
+}
+
 /// How the agent's signing is set up when saving.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignPlan {
@@ -92,6 +156,10 @@ pub struct Plan {
     /// Auto mode's classifier's sign-in, when the classifier needs one of
     /// its own (D113).
     pub classifier: Option<ClassifierLogin>,
+    /// The sign-ins saving removes from its store, as the wizard worked
+    /// them out ([`removals`]); saving works them out again from what's
+    /// there.
+    pub removes: Vec<(String, Removal)>,
 }
 
 /// Where and how saving works.
@@ -144,7 +212,10 @@ pub fn files(plan: &Plan, layout: &Layout, places: &Places) -> Vec<String> {
         layout.config_dir().join("AGENTS.md").display().to_string(),
         layout.gitconfig().display().to_string(),
     ];
-    if plan.cred.writes() || plan.classifier.as_ref().is_some_and(|c| c.cred.writes()) {
+    if plan.cred.writes()
+        || plan.classifier.as_ref().is_some_and(|c| c.cred.writes())
+        || !plan.removes.is_empty()
+    {
         out.push(
             telchar_core::home::auth_file(&layout.home())
                 .display()
@@ -527,6 +598,37 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
             quiet_io()
         }
     };
+    // A classifier sign-in nothing uses or wants now, removed before the
+    // sign-ins that can fail are saved, so a failure never leaves a key
+    // the answers don't record. One that can't be removed stays recorded
+    // (saving again retries), and saving stops.
+    // A store that can't be read may hold anything: removing is tried, and
+    // fails the save rather than leave a key nothing records.
+    let unreadable = std::fs::read_to_string(&auth).is_ok_and(|t| {
+        serde_json::from_str::<serde_json::Value>(&t).map_or(true, |v| !v.is_object())
+    });
+    let has = |p: &str| unreadable || telchar_core::auth::entry_in(&auth, p).is_some();
+    for (p, why) in removals(
+        &a,
+        plan.classifier.as_ref(),
+        old_classifier.as_deref(),
+        &has,
+    ) {
+        if let Err(e) = telchar_core::auth::remove_in(&auth, &p) {
+            let mut kept = a.clone();
+            kept.classifier_login = Some(p.clone());
+            let recorded = agents::save_answers(&layout, &kept);
+            return Err(format!(
+                "removing its sign-in for {p} from {}: {e:#}{}",
+                auth.display(),
+                match recorded {
+                    Ok(()) => " (it's still recorded as auto mode's classifier's, so saving again removes it)".to_string(),
+                    Err(r) => format!(" (and recording it failed too: {r})"),
+                }
+            ));
+        }
+        notes.push(why.note(&p));
+    }
     let main = a.provider.clone().unwrap_or_default();
     save_cred(ctx, &home, &auth, &main, &plan.cred, &login, &io)
         .await
@@ -537,20 +639,6 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
         save_cred(ctx, &home, &auth, &c.provider, &c.cred, &login, &io)
             .await
             .map_err(|e| e.classifier(&c.provider))?;
-    }
-    // One saved for the classifier that nothing uses now (auto mode
-    // switched off, or the classifier on the agent's own provider or
-    // another one): removed, unless it's the agent's own sign-in now.
-    if let Some(old) = old_classifier
-        .filter(|o| Some(o) != a.classifier_login.as_ref() && Some(o) != a.provider.as_ref())
-    {
-        match telchar_core::auth::remove_in(&auth, &old) {
-            Ok(true) => notes.push(format!(
-                "Removed its sign-in for {old}: auto mode's classifier no longer uses it."
-            )),
-            Ok(false) => {}
-            Err(e) => notes.push(format!("Couldn't remove its sign-in for {old}: {e:#}")),
-        }
     }
     for (file, value) in &secrets {
         let p = layout.secrets().join(file);

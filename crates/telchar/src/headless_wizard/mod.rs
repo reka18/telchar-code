@@ -405,8 +405,9 @@ impl Real {
 /// How an agent signs in to `provider` for auto mode's classifier (D113),
 /// in the user's providers `cfg`, as the provider step would offer it
 /// (`none`: an auth store with nothing in it): nothing needed when the
-/// sign-in picker doesn't list it (a local server), else only the ways in
-/// an agent can use on its own.
+/// sign-in picker doesn't list it and it's a local server; not offered
+/// when it isn't listed otherwise (Claude on Vertex, say); else only the
+/// ways in an agent can use on its own.
 fn classifier_signin(
     cfg: &config::Config,
     none: &Path,
@@ -417,7 +418,22 @@ fn classifier_signin(
         .into_iter()
         .find(|c| c.id == provider)
     else {
-        return wizard::ClassifierSignIn::NotNeeded;
+        // Not listed: nothing to sign in to for a local server; any other
+        // isn't offered here, and keeps the review's warning.
+        let p = cfg.provider(provider).unwrap_or_default();
+        let local = p
+            .settings
+            .base_url
+            .as_deref()
+            .is_some_and(|u| p.is_local(u));
+        return if local {
+            wizard::ClassifierSignIn::NotNeeded
+        } else {
+            wizard::ClassifierSignIn::NotOffered {
+                name: p.name.clone().unwrap_or_else(|| provider.to_string()),
+                ways: Vec::new(),
+            }
+        };
     };
     let name = choice.name.clone();
     let ways: Vec<String> = choice.methods.iter().map(|m| m.label.clone()).collect();
@@ -700,7 +716,11 @@ impl Backend for Real {
     fn classifier_signin(&self, provider: &str) -> wizard::ClassifierSignIn {
         match self.config_of(&serde_json::json!({"providers": self.user.providers})) {
             Some(cfg) => classifier_signin(&cfg, &self.scratch.join("auth.json"), provider),
-            None => wizard::ClassifierSignIn::NotNeeded,
+            // Not known to need nothing: the review keeps its warning.
+            None => wizard::ClassifierSignIn::NotOffered {
+                name: provider.to_string(),
+                ways: Vec::new(),
+            },
         }
     }
 
