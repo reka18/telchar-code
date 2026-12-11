@@ -363,6 +363,98 @@ async fn in_auto_an_allowed_call_runs() {
     check(&e.fake);
 }
 
+/// #285: an agent on Claude Code's own tools that `telchar headless`
+/// set up in auto mode gets the user's `autoMode` copied (the model, the
+/// rules, the classifier's provider entry without its key), and its
+/// Telchar tools are judged with that model and those rules: the check
+/// goes to the copied classifier, with the user's rule in it, signed in
+/// with the agent's own key, never the user's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wizards_copy_judges_the_telchar_tools_with_the_users_model_and_rules() {
+    let _serial = serial();
+    if python().is_none() {
+        return;
+    }
+    let e = start(echo_script("auto", Vec::new()));
+    let judge = plugin_support::serve(move |_| plugin_support::text(BLOCK)).await;
+    // The user's own global config: their classifier, its key, their rules.
+    let user_text = json!({
+        "providers": {"judge": {"protocol": "openai-chat", "local": false,
+            "env": ["JUDGE_AGENT_KEY_285"],
+            "settings": {"baseURL": judge.base, "apiKey": "user-SECRET-key"},
+            "headers": {"X-Secret": "user-SECRET-header"}}},
+        "autoMode": {"model": "judge/c",
+            "hard_deny": ["Zebra pen: never echo anything near the zebra pen", "$defaults"]},
+    })
+    .to_string();
+    let base = e.dir.path().join("user-config");
+    let user = telchar_core::agents::UserSetup::from_config_text(
+        &user_text,
+        &base,
+        vec![e.dir.path().join("user-home")],
+    );
+    let mut a = telchar_core::agents::Answers::new("cc");
+    a.provider = Some(telchar_ai::claude_agent::ID.into());
+    a.model = Some("haiku".into());
+    a.asks = telchar_core::agents::Asks::AutoMode;
+    let layout = telchar_core::agents::Layout::new(&e.dir.path().join("agents"), "cc").unwrap();
+    assert!(telchar_core::agents::claude_code_decides(&a, &user));
+    let cfg = telchar_core::agents::config_json(&a, &layout, &user);
+    let text = cfg.to_string();
+    assert!(!text.contains("user-SECRET"), "{text}");
+    // The agent's config as its Telchar reads it; its key from its own
+    // service environment.
+    std::env::set_var("JUDGE_AGENT_KEY_285", "agent-OWN-key");
+    let mut extra = json!({});
+    for k in ["autoMode", "providers"] {
+        if let Some(v) = cfg.get(k) {
+            extra[k] = v.clone();
+        }
+    }
+    let asker = Recorder::new(Reply::Once(None));
+    let mut s = session(&e, extra, asker.clone()).await;
+    s.set_permission_mode(Some(Mode::Auto)).unwrap();
+    let seen = prompt(&mut s, "Echo hi with the srv tool.").await;
+    std::env::remove_var("JUDGE_AGENT_KEY_285");
+    assert_eq!(seen.text, "DONE");
+    let reqs: Vec<_> = judge
+        .requests()
+        .into_iter()
+        .filter(|r| {
+            r.body
+                .to_string()
+                .contains("permission check of Telchar's auto mode")
+        })
+        .collect();
+    assert_eq!(reqs.len(), 1, "the copied classifier judged it");
+    let body = reqs[0].body.to_string();
+    assert_eq!(reqs[0].body["model"], "c", "{body}");
+    assert!(
+        body.contains("Zebra pen: never echo anything near the zebra pen"),
+        "{body}"
+    );
+    assert!(body.contains("srv_echo"), "{body}");
+    let headers = format!("{:?}", reqs[0].headers);
+    assert!(headers.contains("agent-OWN-key"), "{headers}");
+    assert!(!headers.contains("user-SECRET"), "{headers}");
+    assert!(
+        seen.notices
+            .iter()
+            .any(|n| n == "srv_echo blocked by auto mode · Exfiltration"),
+        "{:?}",
+        seen.notices
+    );
+    // Only the session's Claude Code: no side call on its own model.
+    assert_eq!(
+        e.fake.runs().into_iter().filter(|r| !r.is_probe()).count(),
+        1
+    );
+    assert_eq!(echo_result(&e)["isError"], true);
+    assert!(asker.asked().is_empty());
+    close().await;
+    check(&e.fake);
+}
+
 /// Without `autoMode.model`, the session's own model on claude-agent
 /// classifies, in a throwaway process of its own: the session's Claude
 /// Code, waiting on the held call, is never sent the check.
