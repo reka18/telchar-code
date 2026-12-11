@@ -763,6 +763,9 @@ async fn claude_codes_question_is_asked_inline() {
     };
     ui.wait_for("Review the lexer too?").await;
     ui.wait_for("Esc to cancel").await;
+    // The question is drawn over several frames: read it once the
+    // screen has settled, not at the first frame with its keys line.
+    ui.wait_still(crate::tui::SETTLE).await;
     let s = crate::tui::plain(&ui.screen);
     assert!(
         s.contains("❯ 1. Yes") && s.contains("3. Type something"),
