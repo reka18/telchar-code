@@ -272,7 +272,9 @@ of your `autoMode` in its own global config when you save it in
 read from your side) and `disable`. The classifier's provider entry is
 copied through an allowlist that leaves out every credential, header,
 query parameter, body and option, so the agent needs its own sign-in for
-that provider. On Claude Code's own tools only `disable` is copied. Run
+that provider. On Claude Code's own tools the same copy is made: there it
+judges the agent's Telchar tools (the bus, MCP servers), and Claude
+Code's own auto mode judges Claude Code's. Run
 `telchar headless` again after changing `autoMode` to refresh the copy.
 
 ## Providers and models

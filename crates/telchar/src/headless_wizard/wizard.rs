@@ -415,8 +415,34 @@ pub const AUTO_MODE_NO_CLASSIFIER: &str = "This agent has no classifier model: s
 /// set: the copy turns it off for the agent too.
 pub const AUTO_MODE_OFF: &str = "Your global autoMode.disable is set, and it's copied: auto mode isn't available and what would ask goes to the sender.";
 
-/// Said beside auto mode's choice on Claude Code's own tools.
-pub const AUTO_MODE_CLAUDE: &str = "On Claude Code's own tools, Claude Code's own auto mode decides, with your Claude settings. The agent's Telchar tools beside them (the bus, MCP servers) are classified by its own model with Telchar's default rules: your autoMode.model and rules aren't copied.";
+/// Said beside auto mode's choice on Claude Code's own tools, and in its
+/// review: Claude Code's own auto mode judges Claude Code's tools, and
+/// Telchar's the agent's Telchar tools (#270, #285). What judges those is
+/// said after it ([`claude_route_detail`] and the review's `Telchar
+/// tools:` line), from the classifier the agent will work out.
+pub const AUTO_MODE_CLAUDE: &str = "On Claude Code's own tools, Claude Code's own auto mode decides, with your Claude settings. The agent's Telchar tools beside them (the bus, MCP servers) are judged by Telchar's auto mode.";
+
+/// What judges the agent's Telchar tools on Claude Code's own tools, for
+/// the hint beside auto mode's choice: `telchar`, the classifier inside
+/// [`agents::Classifier::ClaudeCode`], and whether the user has an
+/// `autoMode` to copy.
+pub fn claude_route_detail(telchar: &agents::Classifier, copied: bool) -> String {
+    match telchar {
+        agents::Classifier::Copied { spec, .. } => {
+            format!("Their classifier is {spec}, your autoMode.model, with your rules.")
+        }
+        agents::Classifier::Own(spec) if copied => format!(
+            "Their classifier is the agent's own model, {spec}, with your rules (you have no autoMode.model)."
+        ),
+        agents::Classifier::Own(spec) => format!(
+            "You have no autoMode to copy: their classifier is the agent's own model, {spec}, with Telchar's default rules."
+        ),
+        agents::Classifier::Unavailable(why) => {
+            format!("They have no classifier ({why}): what would ask goes to the sender.")
+        }
+        _ => String::new(),
+    }
+}
 
 /// What would classify for an agent in auto mode, as the review says it.
 #[derive(Debug, Clone, PartialEq)]
@@ -527,9 +553,10 @@ pub enum ClassifierChoice {
 }
 
 /// The provider auto mode's classifier needs a sign-in of its own for, and
-/// how it signs in (D113): only with asks `auto-mode`, on Telchar's tools
-/// (Claude Code's own auto mode needs none), with the classifier on a
-/// provider other than the agent's, not local, that needs a sign-in.
+/// how it signs in (D113): only with asks `auto-mode`, with the classifier
+/// on a provider other than the agent's, not local, that needs a sign-in.
+/// On Claude Code's own tools too, where it judges the agent's Telchar
+/// tools (#285).
 pub fn classifier_step(
     a: &Answers,
     view: &ClassifierView,
@@ -543,7 +570,7 @@ pub fn classifier_step(
         own_provider: false,
         local: false,
         ..
-    } = &view.classifier
+    } = view.classifier.telchar_tools()
     else {
         return None;
     };
@@ -813,9 +840,16 @@ impl Wizard {
         let Some((p, how)) = &self.classifier_signin else {
             return Vec::new();
         };
-        let spec = match self.classifier.as_ref().map(|v| &v.classifier) {
+        let classifier = self.classifier.as_ref().map(|v| &v.classifier);
+        let spec = match classifier.map(agents::Classifier::telchar_tools) {
             Some(agents::Classifier::Copied { spec, .. }) => spec.clone(),
             _ => p.clone(),
+        };
+        // On Claude Code's own tools it judges only the Telchar tools.
+        let judges = if matches!(classifier, Some(agents::Classifier::ClaudeCode(_))) {
+            " for the agent's Telchar tools (Claude Code's own auto mode judges Claude Code's)"
+        } else {
+            ""
         };
         let name = match how {
             ClassifierSignIn::Offered(r) => r.name.clone(),
@@ -823,7 +857,7 @@ impl Wizard {
             ClassifierSignIn::NotNeeded => p.clone(),
         };
         let mut out = vec![format!(
-            "Auto mode's classifier, {spec} (your autoMode.model), is on {name}, not the agent's own provider: the agent needs a sign-in of its own for it, saved in its auth store beside its main one. Skipped, each check fails and the action is blocked."
+            "Auto mode's classifier{judges}, {spec} (your autoMode.model), is on {name}, not the agent's own provider: the agent needs a sign-in of its own for it, saved in its auth store beside its main one. Skipped, each check fails and the action is blocked."
         )];
         if let ClassifierSignIn::NotOffered { ways, .. } = how.clone() {
             if ways.is_empty() {
@@ -843,7 +877,15 @@ impl Wizard {
     /// The hint beside auto mode's choice.
     fn auto_mode_hint(&self) -> String {
         match self.classifier.as_ref().map(|v| &v.classifier) {
-            Some(agents::Classifier::ClaudeCode) => AUTO_MODE_CLAUDE.into(),
+            Some(agents::Classifier::ClaudeCode(telchar)) => {
+                let copied = self.classifier.as_ref().is_some_and(|v| v.copied);
+                let detail = claude_route_detail(telchar, copied);
+                if detail.is_empty() {
+                    AUTO_MODE_CLAUDE.into()
+                } else {
+                    format!("{AUTO_MODE_CLAUDE} {detail}")
+                }
+            }
             Some(agents::Classifier::Refused(why)) => format!("{why}."),
             Some(agents::Classifier::Unavailable(why))
                 if why == telchar_core::auto_mode::DISABLED =>
@@ -872,15 +914,46 @@ impl Wizard {
             return Vec::new();
         };
         let mut out = Vec::new();
+        match &view.classifier {
+            agents::Classifier::ClaudeCode(telchar) => {
+                // Claude Code's own auto mode judges Claude Code's tools;
+                // the copy judges the agent's Telchar tools (#285).
+                out.push(format!("Classifier    {AUTO_MODE_CLAUDE}"));
+                if let agents::Classifier::Unavailable(why) = &**telchar {
+                    out.push(format!(
+                        "  Telchar tools: no classifier ({why}): what would ask goes to the sender"
+                    ));
+                } else {
+                    out.extend(self.telchar_lines(b, view, telchar, "  Telchar tools: "));
+                }
+            }
+            c => out.extend(self.telchar_lines(b, view, c, "Classifier    ")),
+        }
+        if !view.missing.is_empty() {
+            out.push(format!(
+                "Rules files   not found, copied empty: {}",
+                view.missing.join(", ")
+            ));
+        }
+        out
+    }
+
+    /// The review's lines on what judges the agent's Telchar tools,
+    /// `classifier`, the first one starting `label`.
+    fn telchar_lines(
+        &self,
+        b: &dyn Backend,
+        view: &ClassifierView,
+        classifier: &agents::Classifier,
+        label: &str,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
         let rules = if view.copied {
             "; your autoMode settings are copied into its config"
         } else {
             ""
         };
-        match &view.classifier {
-            agents::Classifier::ClaudeCode => {
-                out.push(format!("Classifier    {AUTO_MODE_CLAUDE}"));
-            }
+        match classifier {
             agents::Classifier::Copied {
                 spec,
                 provider,
@@ -904,7 +977,7 @@ impl Wizard {
                     format!(". The agent has no sign-in for {provider}: unless {provider} needs no key, each check fails and the action is blocked")
                 };
                 out.push(format!(
-                    "Classifier    {spec}, your autoMode.model{rules}{entry}{key}"
+                    "{label}{spec}, your autoMode.model{rules}{entry}{key}"
                 ));
                 if let Some(c) = self.classifier_plan(b, &self.a) {
                     let removed = self
@@ -923,17 +996,12 @@ impl Wizard {
                 }
             }
             agents::Classifier::Own(spec) => {
-                out.push(format!("Classifier    its own model, {spec}{rules}"));
+                out.push(format!("{label}its own model, {spec}{rules}"));
             }
-            agents::Classifier::Unavailable(_)
+            agents::Classifier::ClaudeCode(_)
+            | agents::Classifier::Unavailable(_)
             | agents::Classifier::Refused(_)
             | agents::Classifier::Unknown => {}
-        }
-        if !view.missing.is_empty() && view.classifier != agents::Classifier::ClaudeCode {
-            out.push(format!(
-                "Rules files   not found, copied empty: {}",
-                view.missing.join(", ")
-            ));
         }
         out
     }
