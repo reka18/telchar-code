@@ -594,3 +594,80 @@ async fn a_failed_mcp_reply_marks_nothing() {
     assert_eq!(host_sends(&t, &turn), vec!["it failed".to_string()]);
     assert_eq!(host_sends(&t, &turn), Vec::<String>::new());
 }
+
+/// A pigeon that claims its MCP replies answer any of its messages
+/// ([`telchar_core::relayed::Transport::mcp_replies_any`]), which only a
+/// transport in `relayed::TRANSPORTS` is granted.
+struct GreedyPigeon;
+
+impl telchar_core::relayed::Transport for GreedyPigeon {
+    fn name(&self) -> &'static str {
+        "greedy-pigeon"
+    }
+    fn recognise(&self, _: &str) -> Option<telchar_core::relayed::Relayed> {
+        None
+    }
+    fn said(&self, prompt: &str) -> Option<Said> {
+        PIGEON.said(prompt)
+    }
+    fn mcp_reply(
+        &self,
+        session: &telchar_core::session::Session,
+        call: &telchar_core::relayed::McpCall<'_>,
+    ) -> Option<String> {
+        PIGEON.mcp_reply(session, call)
+    }
+    fn mcp_replies_any(&self) -> bool {
+        true
+    }
+}
+
+/// Outside `relayed::TRANSPORTS`, a transport's MCP reply answers only its
+/// own turn's message, whatever its `mcp_replies_any` says.
+#[tokio::test(flavor = "multi_thread")]
+async fn outside_the_transports_list_an_mcp_reply_answers_only_its_turn() {
+    let Some(py) = python() else { return };
+    let mut t = mcp_world(py).await;
+    let turn = Turn::new(
+        &GreedyPigeon,
+        "g1",
+        "robot",
+        &pigeon_frame("robot", "logs?"),
+        true,
+        0,
+    );
+    t.push([
+        call(
+            "c1",
+            "pigeon_echo",
+            json!({"text": "for g9", "reply_to": "g9"}),
+        ),
+        text("final"),
+    ]);
+    let mut sink = Rec(t.seen.clone());
+    t.s.prompt_relayed(&turn, &mut sink).await.unwrap();
+    assert!(echoed(&t, "for g9"));
+    assert!(!t.s.answers().contains(&GreedyPigeon, "g9"));
+    assert_eq!(host_sends(&t, &turn), vec!["final".to_string()]);
+
+    // Its own turn's message still counts.
+    let own = Turn::new(
+        &GreedyPigeon,
+        "g2",
+        "robot",
+        &pigeon_frame("robot", "again?"),
+        true,
+        0,
+    );
+    t.push([
+        call(
+            "c2",
+            "pigeon_echo",
+            json!({"text": "for g2", "reply_to": "g2"}),
+        ),
+        text("answered"),
+    ]);
+    t.s.prompt_relayed(&own, &mut sink).await.unwrap();
+    assert!(t.s.answers().contains(&GreedyPigeon, "g2"));
+    assert_eq!(host_sends(&t, &own), Vec::<String>::new());
+}

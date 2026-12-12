@@ -169,8 +169,40 @@ names the bus's and tailbus's function that does it.
    can read a request with `msg_recv` and answer it in any turn, before
    the request's own turn runs, so tailbus is asked after every MCP call
    and any of its messages can be answered that way. That is honoured only
-   for a transport in `TRANSPORTS`; leave it `false` unless your
-   transport works the same way.
+   for a transport in `TRANSPORTS`: outside it, a reply counts only for
+   the running turn's own message, whatever `mcp_replies_any` says. Leave
+   it `false` unless your transport works the same way.
+
+   Two things this needs of your server, both required:
+
+   - **Code Mode off for its server.** An MCP server's tools are called
+     through Code Mode's `execute` unless its config says otherwise
+     (`ServerConfig::codemode()` is `true` by default), and a call made
+     inside `execute` is never noted as a reply
+     ([#351](https://github.com/reka18/telchar-code/issues/351)): the
+     sender would get the model's reply and the turn's final text too.
+     Configure your server with `codemode: false`, so its tools are
+     offered to the model directly, as tailbus does in
+     `tailbus_peer::server_config` (`codemode: Some(false)`). The tests
+     do the same (`"codemode": false` in `mcp_world`).
+   - **Knowing which server is yours.** `mcp_reply` gets the server's
+     name as the session's config names it, and must check it: another
+     server may offer a tool of the same name. Finding that name is your
+     transport's job. What a transport can see through the session today
+     is `session.mcp()`: each connected server's name
+     (`Mcp::statuses()`, `Mcp::client(name)`) and the tools each offers
+     (`Mcp::tools()`, each `McpTool` with its `server` and `remote`
+     name). Neither a server's config (its command) nor its
+     `initialize` result is public there. So a transport can know its
+     server by a name it fixes (the test's `Pigeon` takes the server
+     named `pigeon`, and a user who names it otherwise gets replies that
+     aren't noted), or by the tools a server offers, if they are
+     distinctive enough. Finding it from the config, as tailbus does
+     (`tailbus_peer::server_name`: a server named `tailbus`, else one
+     whose command is `tailbus mcp`), is done when the session is made,
+     from `config.mcp.servers`, and kept in a session field
+     (`Session::tailbus_server`, read by tailbus's `mcp_reply`): that is
+     a `session.rs` edit (see "State only your transport has" below).
 
    The local bus's `bus_send` is neither: it is one of the session's own
    tools (`Session::run_bus`), records its answers with
@@ -178,7 +210,10 @@ names the bus's and tailbus's function that does it.
    `Session::bus_turn`, so a request a tailbus turn sends on over the bus
    starts a chain of its own, at hop 0, since tailbus counts no hops.
 
-   Nothing in `session.rs` changes for any of this.
+   Nothing in `session.rs` changes for any of this, with one exception:
+   a transport that replies through an MCP server and finds its server
+   from the session's config needs a session field holding that server's
+   name, as tailbus has (see the previous paragraph).
    `crates/telchar-core/tests/relayed_transport.rs` runs a transport
    written outside Telchar's crate (`Pigeon`) this way: its turn is
    classified by auto mode, and its sender gets exactly one answer,
@@ -459,7 +494,14 @@ use.
   (`tailbus_server`) and the requests their senders cancelled
   (`tailbus_cancelled`, shared with the TUI so a cancel arriving mid-turn
   stops the answer). They are not in the marker because no other
-  transport has them.
+  transport has them. Which MCP server carries your transport's replies
+  is such state when it comes from the user's config: tailbus finds its
+  server when the session is made (`tailbus_peer::server_name`) and keeps
+  it in `tailbus_server`, which its `mcp_reply` reads through
+  `Session::tailbus_server`. Finding your server is your transport's job:
+  from what `session.mcp()` shows (server names and their tools), with
+  no `session.rs` change, or from the config, which needs a field like
+  `tailbus_server`, a `session.rs` change (step 2).
 
 ## What not to do
 
