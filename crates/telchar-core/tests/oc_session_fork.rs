@@ -334,6 +334,7 @@ fn fork_copies_native_compaction_windows_it_reaches() {
             window: vec![assistant("window")],
             model: "fake/m".into(),
             keep_from: kept,
+            sources: Vec::new(),
         },
     )
     .unwrap();
