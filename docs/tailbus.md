@@ -28,7 +28,11 @@ with its model and who pays for it, and can message it as
   in the session shown when it's idle, and waits its turn otherwise, as
   [local bus](bus.md) messages do. A progress note is shown without one.
   The message reaches the model marked as another agent's: data, never
-  your instructions, and your permission rules still apply.
+  your instructions, and your permission rules still apply. The
+  instructions after it repeat its sender, id and kind only when they
+  have a plain form (`agent@machine` in lowercase letters, digits and
+  hyphens; an id of letters and digits); otherwise they say the value
+  isn't shown.
 - **A request always gets an answer.** The model answers it with
   `tailbus_msg_send`. If it doesn't, its final reply is sent as the
   answer; if you stop the turn, the sender is told so.
