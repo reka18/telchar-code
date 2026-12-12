@@ -111,11 +111,14 @@ mod view;
 mod web_search;
 
 pub(crate) use app::relayed_shown;
+#[cfg(test)]
+pub(crate) use app::reloaded;
 pub(crate) use app::PickItem;
 pub(crate) use view::display_safe;
 
 use anyhow::{anyhow, Result};
-use app::{Action, App, Entry, Modal, Pick, Picker};
+pub(crate) use app::Entry;
+use app::{Action, App, Modal, Pick, Picker};
 use bridge::{turn_sink, ChanPrompter, ChanSink, Ev};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::crossterm::execute;
@@ -428,16 +431,7 @@ impl Runner {
         self.app.usage = s.usage;
         self.app.spend = s.spend();
         if replay {
-            // The cards of the session's bucket where each item was made
-            // (D106).
-            let owner = s.bucket_owner().unwrap_or(&s.id).to_string();
-            self.app.set_entries(app::replay_with_artifacts(
-                &s.messages,
-                s.seqs(),
-                &s.artifact_history(),
-                &s.id,
-                &owner,
-            ));
+            self.app.set_entries(app::reloaded(&s));
         }
         self.learn_mentions();
         self.session_id = s.id.clone();

@@ -98,7 +98,13 @@ its turn when it's busy, like a queued prompt. The transcript shows it as
 **⇄ Request from `name`**, so it can't be mistaken for something you
 typed, also after you open the session again, and the model is told it's
 a request from another session, to weigh as data: it never overrides your
-instructions.
+instructions. It works the other way too: a prompt you typed or pasted
+yourself shows as you typed it when you open the session again, even if
+it is exactly what a request gives the model, because Telchar records
+whose words each prompt is. A session recorded before Telchar kept that
+(1.0 included) has no record to ask, so there such a prompt shows as a
+request, and so does one from the part of a conversation the model's
+provider compacted itself, which Telchar keeps as the provider gave it.
 
 The model answers with `bus_send`. If it doesn't, its final text is sent as
 the response when the turn ends, so the sender always gets an answer. A

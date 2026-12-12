@@ -301,6 +301,7 @@ fn a_transcript_rebuilt_from_history_has_its_cards() {
     let e = super::super::app::replay_with_artifacts(
         &msgs,
         &[Some(1), Some(2), Some(3), Some(4)],
+        &Default::default(),
         &[r, gone],
         "ses_root",
         "ses_root",
@@ -314,7 +315,14 @@ fn a_transcript_rebuilt_from_history_has_its_cards() {
     assert!(matches!(e.last(), Some(Entry::Artifact(r)) if r.gone));
     // Without records, it's the plain replay.
     assert_eq!(
-        super::super::app::replay_with_artifacts(&msgs, &[], &[], "ses_root", "ses_root"),
+        super::super::app::replay_with_artifacts(
+            &msgs,
+            &[],
+            &Default::default(),
+            &[],
+            "ses_root",
+            "ses_root"
+        ),
         super::super::app::replay(&msgs)
     );
 }

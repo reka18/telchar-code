@@ -780,3 +780,41 @@ async fn a_reload_doesnt_count_the_plan_plugins_text() {
         [Said::User("plan the parser fix".into())].as_slice()
     );
 }
+
+/// #335: the marks a reload reads (`Session::said_marks`) are kept with
+/// the live session: a new prompt's mark is there as soon as it is
+/// recorded, without reading the store again (a mark written to the
+/// store behind the session's back doesn't show), and a session opened
+/// again reads the same marks from the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_prompts_mark_is_kept_without_reading_the_store() {
+    use telchar_core::auto_mode::MARK_USER;
+    use telchar_core::store::Record;
+    let mut t = start(Setup {
+        store: true,
+        title: Some("t".into()),
+        ..Default::default()
+    })
+    .await;
+    assert!(t.s.said_marks().is_empty());
+    t.push([text("done")]);
+    t.prompt("my own words").await.unwrap();
+    let seq = t.s.seqs().iter().flatten().copied().next().unwrap();
+    let want = std::collections::HashMap::from([(seq, MARK_USER.to_string())]);
+    assert_eq!(t.s.said_marks(), &want);
+    assert_eq!(t.reopen().said_marks(), &want);
+    // A later mark for the same message, written by another handle: the
+    // live session doesn't read it, a session opened again does.
+    t.store()
+        .append(
+            &t.s.id,
+            &Record::Said {
+                seq,
+                mark: "bus".into(),
+                text: "my own words".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(t.s.said_marks(), &want);
+    assert_eq!(t.reopen().said_marks()[&seq], "bus");
+}

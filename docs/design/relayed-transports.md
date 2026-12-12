@@ -50,8 +50,20 @@ pub static TRANSPORTS: &[&dyn Transport] = &[&bus::Transport, &tailbus_peer::Tra
 pub fn recognise(stored: &str) -> Option<Relayed>;   // asks each, in order
 pub fn said(prompt: &str) -> Option<Said>;           // for auto mode (D113)
 pub fn origin_of(m: &Message) -> Option<Origin>;     // a user message's frame
-pub fn stored_origin(m: &Message, mark: Option<&str>) -> Option<Origin>;
+pub fn stored(text: &str, mark: Option<&str>) -> Option<Relayed>;      // a stored prompt
+pub fn stored_origin(m: &Message, mark: Option<&str>) -> Option<Origin>; // its origin
 ```
+
+A stored prompt is read with the mark Telchar recorded with it
+(`Record::Said`, [D113](../decisions/d113.md); `auto_mode::marks` gives
+them by the message's store number). `stored` is the one rule every
+reader of stored turns follows, the phone's history (`stored_origin`),
+the TUI's reload and ACP's replay alike: a prompt marked as the user's
+own is never a relayed turn, even when it is exactly a frame (typed or
+pasted); one marked as a transport's, or with no mark (stored before
+marks existed, 1.0 included), goes by its frame (`recognise`). Your
+transport gets this for free: its turns are recorded with the `bus` mark
+when `said` recognises its frame.
 
 `kind` is always `"bus"`: on the wire it means "a message from another
 agent, over whatever transport". `name` is the sender as your transport
@@ -211,7 +223,10 @@ the local bus and tailbus use.
 
 - Don't call `bus::unframe` or `tailbus_peer::unframe` from the phone
   protocol, the TUI, ACP or auto mode: ask `relayed::recognise`,
-  `relayed::stored_origin` or `relayed::said`.
+  `relayed::stored`, `relayed::stored_origin` or `relayed::said`. A
+  reader of a stored session asks `stored` or `stored_origin` with the
+  prompt's mark, not `recognise` alone, so a frame the user typed stays
+  theirs.
 - Don't put the "Request from" heading into a message's `text`: `text` is
   the prompt exactly as typed or sent.
 - Don't add a field naming the transport to the wire. The app labels a
