@@ -816,7 +816,9 @@ pub fn progress_note(a: &Answers, t: &Target, wt: &Worktree, home: Option<&Path>
 }
 
 /// The line Telchar writes first in the framed request: where it runs. It
-/// starts with [`crate::bus::PLACE_MARK`], which no body line can (#311).
+/// starts with [`crate::bus::PLACE_MARK`]; the frame's instructions name
+/// the first line as Telchar's, and body lines like it are escaped as a
+/// precaution (#311).
 pub fn place_line(t: &Target, wt: &Worktree) -> String {
     format!(
         "{} this request works in the repository {} ({}), in the worktree {} on the branch {}, starting in {}. Work and commit only there, and don't push.]",

@@ -38,6 +38,8 @@ rusqlite.workspace = true
 serde.workspace = true
 # Only legacy.rs (the summary of the upgrade from 0.8) uses it
 unicode-width.workspace = true
+# The bus frame compares lines after NFKC (#311)
+unicode-normalization.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 telchar-ai.workspace = true
 tokio.workspace = true
