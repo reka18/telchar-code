@@ -147,10 +147,28 @@ pub fn origin_of(m: &Message) -> Option<Origin> {
 /// mark (stored before marks existed, Telchar 1.0 included), has the
 /// origin its frame gives.
 pub fn stored_origin(m: &Message, mark: Option<&str>) -> Option<Origin> {
+    if m.role != Role::User {
+        return None;
+    }
+    m.parts.iter().find_map(|p| match p {
+        Part::Text(t) if !crate::runner::is_engine_text(t) => stored(t, mark).map(|r| r.origin()),
+        _ => None,
+    })
+}
+
+/// The message a stored prompt carried, given the mark Telchar recorded
+/// with it ([`crate::auto_mode::marks`], D113): what [`recognise`] gives,
+/// except for a prompt marked as the user's own, which is the user's even
+/// when it is exactly a frame (typed or pasted). One marked as a
+/// transport's, or with no mark (stored before marks existed, Telchar 1.0
+/// included), goes by its frame. The one rule for every reader of stored
+/// turns: the phone's history ([`stored_origin`]), the TUI's reload and
+/// ACP's replay.
+pub fn stored(text: &str, mark: Option<&str>) -> Option<Relayed> {
     if mark == Some(crate::auto_mode::MARK_USER) {
         return None;
     }
-    origin_of(m)
+    recognise(text)
 }
 
 #[cfg(test)]
@@ -309,10 +327,15 @@ mod tests {
         assert_eq!(stored_origin(&user, None), Some(Origin::bus("worker")));
         let assistant = Message {
             role: Role::Assistant,
-            parts: vec![Part::text(framed)],
+            parts: vec![Part::text(framed.clone())],
         };
         assert_eq!(origin_of(&assistant), None);
         assert_eq!(stored_origin(&assistant, None), None);
+        assert_eq!(stored(&framed, Some(MARK_USER)), None);
+        assert_eq!(stored(&framed, Some(MARK_BUS)), recognise(&framed));
+        assert_eq!(stored(&framed, None), recognise(&framed));
+        assert!(stored(&framed, None).is_some());
+        assert_eq!(stored("hello", Some(MARK_BUS)), None);
         assert_eq!(origin_of(&Message::user("hello")), None);
         assert_eq!(stored_origin(&Message::user("hello"), Some(MARK_BUS)), None);
     }

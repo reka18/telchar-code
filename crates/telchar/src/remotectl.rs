@@ -436,13 +436,13 @@ fn paired_devices() -> Result<Vec<store::Device>> {
     if !p.exists() {
         return Ok(vec![]);
     }
-    store::Store::open(&p)?.devices(false)
+    store::Store::open_unpruned(&p)?.devices(false)
 }
 
 fn devices(all: bool, json: bool) -> Result<()> {
     let p = remote::db_path();
     let list = if p.exists() {
-        store::Store::open(&p)?.devices(all)?
+        store::Store::open_unpruned(&p)?.devices(all)?
     } else {
         vec![]
     };
