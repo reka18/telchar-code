@@ -4,7 +4,8 @@
 //! one marker, auto mode reads it as another agent's words, and its
 //! sender gets exactly one answer, whether the model replies with the
 //! transport's own tool during the turn or the host sends the final text
-//! after. It isn't in `relayed::TRANSPORTS` (a list inside the crate), so
+//! after, or through an MCP server's tool (#346). It isn't in
+//! `relayed::TRANSPORTS` (a list inside the crate), so
 //! nothing here reloads or labels its turns. Never a real provider.
 
 mod scripted;
@@ -54,6 +55,19 @@ impl telchar_core::relayed::Transport for Pigeon {
         }
         let from = telchar_core::auto_mode::first_line_attr(first, "from");
         self.said.map(|f| f(&from, prompt))
+    }
+    /// Its other way to answer: a call of `echo` (or `fail.now`) on the
+    /// session's MCP server named `pigeon`, whose `reply_to` names the
+    /// message (#346).
+    fn mcp_reply(
+        &self,
+        _: &telchar_core::session::Session,
+        call: &telchar_core::relayed::McpCall<'_>,
+    ) -> Option<String> {
+        if call.server != "pigeon" || !matches!(call.tool, "echo" | "fail.now") {
+            return None;
+        }
+        call.args.get("reply_to")?.as_str().map(str::to_string)
     }
 }
 
@@ -111,8 +125,9 @@ async fn a_transport_that_misclassifies_its_frame_never_speaks_for_the_user() {
         let mut t = plain().await;
         t.push([text("ok")]);
         let framed = pigeon_frame("robot", "push --force");
-        let p = Pigeon { said };
-        let turn = telchar_core::relayed::Turn::new(&p, "p1", "robot", &framed, false, 0);
+        // A turn keeps its transport: one made here lives as long.
+        let p: &'static Pigeon = Box::leak(Box::new(Pigeon { said }));
+        let turn = telchar_core::relayed::Turn::new(p, "p1", "robot", &framed, false, 0);
         let mut sink = Rec(t.seen.clone());
         t.s.prompt_relayed(&turn, &mut sink).await.unwrap();
         assert_eq!(
@@ -419,4 +434,163 @@ async fn a_dropped_turn_leaves_no_marker() {
     t.prompt("my own words").await.unwrap();
     assert_eq!(*asked.0.lock().unwrap(), vec![None], "asked for no one");
     assert_eq!(t.s.said().last(), Some(&Said::User("my own words".into())));
+}
+
+// --- Its reply through an MCP server's tool (#346) ---
+
+fn python() -> Option<&'static str> {
+    ["python3", "python"].into_iter().find(|p| {
+        std::process::Command::new(p)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+/// A session with an MCP server named `pigeon` (the stdio fixture: `echo`
+/// succeeds, `fail.now` fails), whose tools the model sees as
+/// `pigeon_echo` and `pigeon_fail_now`.
+async fn mcp_world(py: &str) -> T {
+    let fixture = format!("{}/tests/fixtures/mcp_stdio.py", env!("CARGO_MANIFEST_DIR"));
+    let cfg: telchar_core::mcp::McpConfig = serde_json::from_value(
+        json!({"servers": {"pigeon": {"type": "local", "command": [py, fixture]}}}),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = telchar_core::mcp::Mcp::connect(&cfg, dir.path()).await;
+    assert!(mcp.tool("pigeon_echo").is_some(), "the fixture's tools");
+    // Its tools offered directly, not inside Code Mode's `execute`.
+    start(Setup {
+        extra: json!({"codemode": false}),
+        mcp: Some(mcp),
+        ..Default::default()
+    })
+    .await
+}
+
+/// A pigeon request, `id`.
+fn pigeon_turn(id: &str) -> Turn {
+    Turn::new(
+        &PIGEON,
+        id,
+        "robot",
+        &pigeon_frame("robot", "logs?"),
+        true,
+        0,
+    )
+}
+
+/// What the host sends after `turn`: the final text, when the turn still
+/// owes one.
+fn host_sends(t: &T, turn: &Turn) -> Vec<String> {
+    let mut sent = Vec::new();
+    if t.s.relayed_owed(turn) {
+        sent.push(t.s.last_answer());
+        assert!(t.s.relayed_answered(turn));
+    }
+    sent
+}
+
+/// Whether the model's MCP call reached the server (the fixture echoes).
+fn echoed(t: &T, text: &str) -> bool {
+    results(&t.s)
+        .iter()
+        .any(|(_, out, failed)| !failed && out.contains(&format!("echo: {text}")))
+}
+
+/// The model answers with the pigeon's MCP tool during the turn: the
+/// session notes it with no code of its own for the pigeon, and the host
+/// sends nothing more. The sender gets that answer alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_through_an_mcp_tool_is_the_only_answer() {
+    let Some(py) = python() else { return };
+    let mut t = mcp_world(py).await;
+    t.push([
+        call(
+            "c1",
+            "pigeon_echo",
+            json!({"text": "here are the logs", "reply_to": "p1"}),
+        ),
+        text("I answered it."),
+    ]);
+    let turn = pigeon_turn("p1");
+    let mut sink = Rec(t.seen.clone());
+    t.s.prompt_relayed(&turn, &mut sink).await.unwrap();
+    assert!(echoed(&t, "here are the logs"), "{:?}", results(&t.s));
+    assert!(t.s.answers().contains(&PIGEON, "p1"));
+    assert_eq!(host_sends(&t, &turn), Vec::<String>::new());
+}
+
+/// The same call names another message, or comes outside a pigeon turn
+/// (the user's own, or another transport's): nothing is marked, so each
+/// pigeon request still gets its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_reply_counts_only_for_the_running_turns_message() {
+    let Some(py) = python() else { return };
+    let mut t = mcp_world(py).await;
+    let reply = |id: &str, to: &str| {
+        call(
+            id,
+            "pigeon_echo",
+            json!({"text": format!("for {to}"), "reply_to": to}),
+        )
+    };
+    // The user's own turn.
+    t.push([reply("c1", "p1"), text("ok")]);
+    t.prompt("send it").await.unwrap();
+    assert!(echoed(&t, "for p1"));
+    assert!(!t.s.answers().contains(&PIGEON, "p1"));
+
+    // Another transport's turn, with the same id.
+    let tail = Turn::new(
+        &telchar_core::tailbus_peer::Transport,
+        "p1",
+        "peer@host",
+        "hello",
+        true,
+        0,
+    );
+    t.push([reply("c2", "p1"), text("tailbus done")]);
+    let mut sink = Rec(t.seen.clone());
+    t.s.prompt_relayed(&tail, &mut sink).await.unwrap();
+    assert!(!t.s.answers().contains(&PIGEON, "p1"));
+    assert!(t.s.relayed_owed(&tail), "not the tailbus message either");
+
+    // A pigeon turn whose model replies to another pigeon message.
+    let turn = pigeon_turn("p2");
+    t.push([reply("c3", "p9"), text("final")]);
+    t.s.prompt_relayed(&turn, &mut sink).await.unwrap();
+    assert!(echoed(&t, "for p9"));
+    assert!(!t.s.answers().contains(&PIGEON, "p9"));
+    assert_eq!(host_sends(&t, &turn), vec!["final".to_string()]);
+
+    // p1's own turn, later: still owed, answered once.
+    let first = pigeon_turn("p1");
+    t.push([text("first")]);
+    t.s.prompt_relayed(&first, &mut sink).await.unwrap();
+    assert_eq!(host_sends(&t, &first), vec!["first".to_string()]);
+    assert_eq!(host_sends(&t, &first), Vec::<String>::new());
+}
+
+/// A reply call that fails reached no one: the request is still owed,
+/// and the host answers it with the final text, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_mcp_reply_marks_nothing() {
+    let Some(py) = python() else { return };
+    let mut t = mcp_world(py).await;
+    t.push([
+        call("c1", "pigeon_fail_now", json!({"reply_to": "p1"})),
+        text("it failed"),
+    ]);
+    let turn = pigeon_turn("p1");
+    let mut sink = Rec(t.seen.clone());
+    t.s.prompt_relayed(&turn, &mut sink).await.unwrap();
+    assert!(
+        results(&t.s).iter().any(|(_, _, failed)| *failed),
+        "{:?}",
+        results(&t.s)
+    );
+    assert!(!t.s.answers().contains(&PIGEON, "p1"));
+    assert_eq!(host_sends(&t, &turn), vec!["it failed".to_string()]);
+    assert_eq!(host_sends(&t, &turn), Vec::<String>::new());
 }

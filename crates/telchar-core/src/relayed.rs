@@ -94,6 +94,88 @@ pub trait Transport: Sync {
     /// only of the prompt of a turn a transport started, or one recorded
     /// with the `bus` mark, so it goes by the frame's opening line alone.
     fn said(&self, prompt: &str) -> Option<Said>;
+
+    /// The message a model's successful call of an MCP server's tool
+    /// answers, when the call is this transport's reply to one of its
+    /// messages (#346); `None` (the default) for any other call. A
+    /// transport whose replies go out through an MCP server's tool
+    /// implements it, so the session notes the answer from the call's
+    /// result and the turn's final text isn't sent as a second one. A
+    /// transport whose reply tool is its own (a plugin tool) records its
+    /// answer through [`Answered::insert`] instead and needs nothing here.
+    ///
+    /// `session` is the session the call ran in, for which of its servers
+    /// is this transport's (tailbus: [`crate::session::Session::tailbus_server`]).
+    /// Check the server as well as the tool: another server may have a
+    /// tool of the same name. A progress note, or anything else that
+    /// doesn't answer, is `None`.
+    ///
+    /// The session asks it only after a call that succeeded, and only of
+    /// the running turn's transport ([`Turn`]), whose answer counts only
+    /// when it names that turn's message; and, whatever runs, of a
+    /// transport in [`TRANSPORTS`] whose [`Transport::mcp_replies_any`] is
+    /// true ([`mcp_answers`]).
+    fn mcp_reply(&self, session: &crate::session::Session, call: &McpCall<'_>) -> Option<String> {
+        let _ = (session, call);
+        None
+    }
+
+    /// Whether a reply [`Transport::mcp_reply`] recognises may answer any
+    /// of this transport's messages, in any turn, not only the running
+    /// turn's message: `false` by default. Only tailbus says yes: its
+    /// model can read a request with `msg_recv` and answer it in another
+    /// turn, before the request's own turn runs, which must then not
+    /// answer it again. Honoured for a transport in [`TRANSPORTS`]; one
+    /// outside them is asked only during its own turns.
+    fn mcp_replies_any(&self) -> bool {
+        false
+    }
+}
+
+/// A model's call of an MCP server's tool, that succeeded, as
+/// [`Transport::mcp_reply`] is shown it.
+#[derive(Debug, Clone, Copy)]
+pub struct McpCall<'a> {
+    /// The server's name, as the session's config names it.
+    pub server: &'a str,
+    /// The tool's own name on its server (`msg_send`), not the name the
+    /// model sees (`tailbus_msg_send`).
+    pub tool: &'a str,
+    /// The arguments the model called it with.
+    pub args: &'a serde_json::Value,
+}
+
+/// The messages a successful MCP call `call` answers, each with the
+/// transport it is on (#346): what the running turn's transport says,
+/// when it names that turn's message (any of its messages, when its
+/// [`Transport::mcp_replies_any`] is true), and what each other transport
+/// in [`TRANSPORTS`] whose `mcp_replies_any` is true says. No other
+/// transport is asked, so a call is never taken as a reply on a transport
+/// that didn't carry the running turn unless that transport answers any
+/// of its messages that way, and every answer is recorded on the
+/// transport that recognised it.
+pub fn mcp_answers(
+    turn: Option<&Turn>,
+    session: &crate::session::Session,
+    call: &McpCall<'_>,
+) -> Vec<(&'static dyn Transport, String)> {
+    let mut out = Vec::new();
+    let running = turn.map(Turn::carrier);
+    if let (Some(turn), Some(t)) = (turn, running) {
+        if let Some(id) = t.mcp_reply(session, call) {
+            if id == turn.id() || t.mcp_replies_any() {
+                out.push((t, id));
+            }
+        }
+    }
+    for t in all() {
+        if t.mcp_replies_any() && running.is_none_or(|r| r.name() != t.name()) {
+            if let Some(id) = t.mcp_reply(session, call) {
+                out.push((t, id));
+            }
+        }
+    }
+    out
 }
 
 /// Every transport, in the order they're asked. Add a new one here.

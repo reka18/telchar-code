@@ -362,6 +362,8 @@ pub struct Setup {
     pub questioner: Option<Arc<dyn telchar_core::question::Questioner>>,
     /// The session's title (`None`: one is generated).
     pub title: Option<String>,
+    /// The session's MCP servers (`None`: none).
+    pub mcp: Option<Arc<telchar_core::mcp::Mcp>>,
 }
 
 impl Default for Setup {
@@ -375,6 +377,7 @@ impl Default for Setup {
             agent: None,
             questioner: None,
             title: Some("Test".into()),
+            mcp: None,
         }
     }
 }
@@ -408,7 +411,7 @@ pub async fn start(setup: Setup) -> T {
         parent: None,
         id: None,
         questioner: setup.questioner,
-        mcp: None,
+        mcp: setup.mcp,
     };
     let mut s = Session::new(&loaded, root, opts, Arc::new(Fixed(setup.reply)), store).unwrap();
     s.set_retry_scale(0.0001);
