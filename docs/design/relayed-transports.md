@@ -44,7 +44,11 @@ pub trait Transport: Sync {
     fn name(&self) -> &'static str;
     fn recognise(&self, stored: &str) -> Option<Relayed>;
     fn said(&self, prompt: &str) -> Option<Said>;
+    // A reply sent through an MCP server's tool (#346); both default to "no".
+    fn mcp_reply(&self, session: &Session, call: &McpCall) -> Option<String> { None }
+    fn mcp_replies_any(&self) -> bool { false }
 }
+pub struct McpCall<'a> { pub server: &'a str, pub tool: &'a str, pub args: &'a Value }
 
 pub static TRANSPORTS: &[&dyn Transport] = &[&bus::Transport, &tailbus_peer::Transport];
 pub fn recognise(stored: &str) -> Option<Relayed>;   // asks each, in order
@@ -56,9 +60,10 @@ pub fn stored_origin(m: &Message, mark: Option<&str>) -> Option<Origin>; // its 
 // crates/telchar-core/src/relayed/turn.rs: the running turn's marker (#336)
 pub struct Turn { /* private: made only by Turn::new */ }
 impl Turn {
-    pub fn new(transport: &dyn Transport, id, from, prompt: &str,
+    pub fn new(transport: &'static dyn Transport, id, from, prompt: &str,
                reply_owed: bool, hop: u32) -> Turn; // classifies `prompt` now
     pub fn by(&self, t: &dyn Transport) -> bool;     // which transport carried it
+    pub fn carrier(&self) -> &'static dyn Transport; // that transport
     pub fn id(&self) -> &str;  pub fn from(&self) -> &str;  pub fn prompt(&self) -> &str;
     pub fn said(&self) -> &Said;                      // for auto mode (D113)
     pub fn reply_owed(&self) -> bool;  pub fn hop(&self) -> u32;
@@ -162,14 +167,79 @@ names the bus's and tailbus's function that does it.
    and the final text too. The tool can't reach the session itself while
    the turn runs: the turn holds it. The `Turn` it was given says where a
    reply goes (`reply_target`) and how far along its chain a request it
-   sends on is (`hop_of`).
+   sends on is (`hop_of`). The tool uses the marker only for its own
+   turns (`Turn::by`).
 
-   Nothing in `session.rs` changes for any of this.
+   If your model answers with an MCP server's tool instead (your
+   transport's server, connected as one of the session's MCP servers),
+   implement `Transport::mcp_reply`: given the session, the server's name,
+   the tool's own name on it and the call's arguments, return the id of
+   the message the call answers, or `None` for any other call (one on
+   another server, another tool, a progress note). After each MCP call
+   that succeeds, the session asks the running turn's transport, through
+   the turn's marker (`Turn::carrier`, which is why `Turn::new` takes a
+   `'static` transport), and records the answer with
+   `note_relayed_answer` only when the id is that turn's message. A
+   failed call, a call in the user's own turn and a call during another
+   transport's turn mark nothing. `relayed::mcp_answers` is that rule,
+   and tailbus's `msg_send` is the worked example
+   (`impl relayed::Transport for tailbus_peer::Transport`: tailbus's
+   server, `msg_send`, `reply_to` names the message, a progress note
+   doesn't answer). Tailbus alone also says `mcp_replies_any`: its model
+   can read a request with `msg_recv` and answer it in any turn, before
+   the request's own turn runs, so tailbus is asked after every MCP call
+   and any of its messages can be answered that way. That is honoured only
+   for a transport in `TRANSPORTS`: outside it, a reply counts only for
+   the running turn's own message, whatever `mcp_replies_any` says. Leave
+   it `false` unless your transport works the same way.
+
+   Two things this needs of your server, both required:
+
+   - **Code Mode off for its server.** An MCP server's tools are called
+     through Code Mode's `execute` unless its config says otherwise
+     (`ServerConfig::codemode()` is `true` by default), and a call made
+     inside `execute` is never noted as a reply
+     ([#351](https://github.com/reka18/telchar-code/issues/351)): the
+     sender would get the model's reply and the turn's final text too.
+     Configure your server with `codemode: false`, so its tools are
+     offered to the model directly, as tailbus does in
+     `tailbus_peer::server_config` (`codemode: Some(false)`). The tests
+     do the same (`"codemode": false` in `mcp_world`).
+   - **Knowing which server is yours.** `mcp_reply` gets the server's
+     name as the session's config names it, and must check it: another
+     server may offer a tool of the same name. Finding that name is your
+     transport's job. What a transport can see through the session today
+     is `session.mcp()`: each connected server's name
+     (`Mcp::statuses()`, `Mcp::client(name)`) and the tools each offers
+     (`Mcp::tools()`, each `McpTool` with its `server` and `remote`
+     name). Neither a server's config (its command) nor its
+     `initialize` result is public there. So a transport can know its
+     server by a name it fixes (the test's `Pigeon` takes the server
+     named `pigeon`, and a user who names it otherwise gets replies that
+     aren't noted), or by the tools a server offers, if they are
+     distinctive enough. Finding it from the config, as tailbus does
+     (`tailbus_peer::server_name`: a server named `tailbus`, else one
+     whose command is `tailbus mcp`), is done when the session is made,
+     from `config.mcp.servers`, and kept in a session field
+     (`Session::tailbus_server`, read by tailbus's `mcp_reply`): that is
+     a `session.rs` edit (see "State only your transport has" below).
+
+   The local bus's `bus_send` is neither: it is one of the session's own
+   tools (`Session::run_bus`), records its answers with
+   `note_relayed_answer` itself, and asks the marker through
+   `Session::bus_turn`, so a request a tailbus turn sends on over the bus
+   starts a chain of its own, at hop 0, since tailbus counts no hops.
+
+   Nothing in `session.rs` changes for any of this, with one exception:
+   a transport that replies through an MCP server and finds its server
+   from the session's config needs a session field holding that server's
+   name, as tailbus has (see the previous paragraph).
    `crates/telchar-core/tests/relayed_transport.rs` runs a transport
    written outside Telchar's crate (`Pigeon`) this way: its turn is
    classified by auto mode, and its sender gets exactly one answer,
-   whether the model replies with the transport's own tool or the host
-   sends the final text. A turn dropped partway (a request called off)
+   whether the model replies with the transport's own tool, through an
+   MCP server's tool (`a_reply_through_an_mcp_tool_is_the_only_answer`),
+   or the host sends the final text. A turn dropped partway (a request called off)
    clears the marker too, so no later turn inherits the sender.
 
    `Turn::new` classifies the prompt with your `Transport::said` there
@@ -260,7 +330,10 @@ names the bus's and tailbus's function that does it.
      (`another_transports_turn_runs_and_is_answered_through_the_marker`,
      `a_reply_the_model_sends_during_the_turn_is_the_only_answer`,
      `auto_mode_reads_another_transports_request_as_external`,
-     `a_dropped_turn_leaves_no_marker`).
+     `a_dropped_turn_leaves_no_marker`), and, if it replies through an MCP
+     server's tool, `a_reply_through_an_mcp_tool_is_the_only_answer`,
+     `an_mcp_reply_counts_only_for_the_running_turns_message` and
+     `a_failed_mcp_reply_marks_nothing` there.
    - The phone, live, stored and in `turn.partial`: `remote/origin_tests.rs`, which runs a
      test-only third transport (`relayed::fake`) through the same mirror
      and routes with no change to them. Add your transport's frame to
@@ -386,7 +459,8 @@ transport built from the helpers alone.
 ## Also touch
 
 The steps above cover the turn itself: who started it, whose words it is
-and answering it. A transport also needs these, outside its own module.
+and answering it, a reply the model sends mid-turn included. A transport
+also needs these, outside its own module.
 Each says why it isn't shared, and names what the local bus and tailbus
 use.
 
@@ -434,33 +508,20 @@ use.
   repository) and `serve_bus` runs it with `prompt_from_bus`; both read
   the bus's own message (its repository and worktree, D110). A transport
   headless agents should serve needs the same pair.
-- **A reply the model sends mid-turn.** The marker says where a reply
-  goes (`Turn::reply_target`: the sender, when the reply names the turn's
-  message) and how far along its chain a request sent on is
-  (`Turn::hop_of`: one hop further, so a loop between agents ends), and
-  the session's one `relayed::Answered` remembers what was answered on
-  every transport, keyed by transport and id, so the turn's final text
-  isn't sent again. What stays with your transport is its send tool, and
-  it uses the marker only for its own turns (`Turn::by`). A tool your
-  transport supplies records its answer through the handle step 2
-  describes, with no change to `session.rs`. The two built-in transports'
-  send tools are the exceptions, and the reason `session.rs` names them:
-  the local bus's `bus_send` is one of the session's own tools
-  (`Session::run_bus`), and asks the marker through `Session::bus_turn`,
-  so a request a tailbus turn sends on over the bus starts a chain of its
-  own, at hop 0, since tailbus counts no hops; tailbus's `msg_send` is an
-  MCP server's tool, whose answer is noted where the session sees MCP
-  results (`Session::note_tailbus_answer`). Both record their answers with
-  `Session::note_relayed_answer`. A new transport whose send tool is an
-  MCP server's would need the same: noting a reply from an MCP result is
-  not generic yet.
 - **State only your transport has** stays in its own fields, on
   `Session` where a turn needs it: the bus's handle (`bus`) and a headless
   agent's place line (`bus_place`); tailbus's MCP server
   (`tailbus_server`) and the requests their senders cancelled
   (`tailbus_cancelled`, shared with the TUI so a cancel arriving mid-turn
   stops the answer). They are not in the marker because no other
-  transport has them.
+  transport has them. Which MCP server carries your transport's replies
+  is such state when it comes from the user's config: tailbus finds its
+  server when the session is made (`tailbus_peer::server_name`) and keeps
+  it in `tailbus_server`, which its `mcp_reply` reads through
+  `Session::tailbus_server`. Finding your server is your transport's job:
+  from what `session.mcp()` shows (server names and their tools), with
+  no `session.rs` change, or from the config, which needs a field like
+  `tailbus_server`, a `session.rs` change (step 2).
 
 ## What not to do
 

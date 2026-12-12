@@ -484,6 +484,29 @@ impl crate::relayed::Transport for Transport {
                 text: prompt.to_string(),
             })
     }
+
+    /// A call of `msg_send` on the session's tailbus server
+    /// ([`crate::session::Session::tailbus_server`]) that replies to a
+    /// message and isn't a progress note ([`answers`]): it answers the
+    /// message its `reply_to` names.
+    fn mcp_reply(
+        &self,
+        session: &crate::session::Session,
+        call: &crate::relayed::McpCall<'_>,
+    ) -> Option<String> {
+        if session.tailbus_server() != Some(call.server) || call.tool != "msg_send" {
+            return None;
+        }
+        let r = call.args.get("reply_to").and_then(Value::as_str)?;
+        answers(call.args, r).then(|| r.to_string())
+    }
+
+    /// Yes: a model may answer, in any turn, a request it read with
+    /// `msg_recv` before that request's own turn runs, which must then not
+    /// answer it again.
+    fn mcp_replies_any(&self) -> bool {
+        true
+    }
 }
 
 /// What [`crate::relayed`] says of a message that starts a turn: its

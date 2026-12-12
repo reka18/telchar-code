@@ -1508,17 +1508,21 @@ impl Session {
         crate::tailbus_peer::billing(&self.model.provider_id, local, kind)
     }
 
-    /// A model's successful MCP call `name`: when it's tailbus's `msg_send`
-    /// answering the request this turn serves, that request is answered.
-    fn note_tailbus_answer(&mut self, name: &str, input: &serde_json::Value) {
+    /// A model's successful MCP call `name`: each message a transport takes
+    /// it as a reply to ([`crate::relayed::mcp_answers`]: the running
+    /// turn's transport, for its message, and a built-in transport whose
+    /// replies may answer any of its messages) is answered, on that
+    /// transport (#346).
+    fn note_mcp_reply(&self, name: &str, input: &serde_json::Value) {
         let Some(t) = self.mcp.tool(name) else { return };
-        if self.tailbus_server.as_deref() != Some(t.server.as_str()) || t.remote != "msg_send" {
-            return;
-        }
-        if let Some(r) = input.get("reply_to").and_then(serde_json::Value::as_str) {
-            if crate::tailbus_peer::answers(input, r) {
-                self.note_relayed_answer(&crate::tailbus_peer::Transport, r);
-            }
+        let call = crate::relayed::McpCall {
+            server: &t.server,
+            tool: &t.remote,
+            args: input,
+        };
+        for (transport, id) in crate::relayed::mcp_answers(self.relayed_turn.as_ref(), self, &call)
+        {
+            self.note_relayed_answer(transport, &id);
         }
     }
 
@@ -4412,7 +4416,7 @@ impl Session {
                         let (content, is_error, m) = self.run_mcp(&name, &input).await;
                         media = m;
                         if !is_error {
-                            self.note_tailbus_answer(&name, &input);
+                            self.note_mcp_reply(&name, &input);
                         }
                         (content, is_error)
                     }

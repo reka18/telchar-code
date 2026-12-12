@@ -18,8 +18,11 @@ use crate::auto_mode::Said;
 /// Made only by [`Turn::new`], which classifies the prompt then and there:
 /// there is no turn without its [`Said`], and never one that is the
 /// user's own words.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Turn {
+    /// The transport that carried it: the one the session asks whether an
+    /// MCP call is a reply to it ([`Transport::mcp_reply`], #346).
+    carrier: &'static dyn Transport,
     transport: &'static str,
     id: String,
     from: String,
@@ -43,8 +46,13 @@ impl Turn {
     /// `reply_owed`: whether the sender waits for an answer (a request).
     /// `hop`: how far along a chain of requests between agents the message
     /// is, where its transport counts them (0 where it doesn't).
+    ///
+    /// `transport` is `'static` (a unit struct, `&your_module::Transport`)
+    /// because the turn keeps it: while the turn runs, the session asks it
+    /// whether an MCP call the model makes is its reply
+    /// ([`Transport::mcp_reply`]).
     pub fn new(
-        transport: &dyn Transport,
+        transport: &'static dyn Transport,
         id: impl Into<String>,
         from: impl Into<String>,
         prompt: &str,
@@ -60,6 +68,7 @@ impl Turn {
             },
         };
         Turn {
+            carrier: transport,
             transport: transport.name(),
             id: id.into(),
             from,
@@ -75,6 +84,11 @@ impl Turn {
     /// turn another transport started is none of theirs.
     pub fn by(&self, transport: &dyn Transport) -> bool {
         self.transport == transport.name()
+    }
+
+    /// The transport that carried it.
+    pub fn carrier(&self) -> &'static dyn Transport {
+        self.carrier
     }
 
     /// The name of the transport that carried it ([`Transport::name`]).
@@ -129,6 +143,35 @@ impl Turn {
         } else {
             self.hop
         }
+    }
+}
+
+impl PartialEq for Turn {
+    /// Transports are told apart by name ([`Transport::name`]).
+    fn eq(&self, o: &Turn) -> bool {
+        self.transport == o.transport
+            && self.id == o.id
+            && self.from == o.from
+            && self.prompt == o.prompt
+            && self.said == o.said
+            && self.reply_owed == o.reply_owed
+            && self.hop == o.hop
+    }
+}
+
+impl Eq for Turn {}
+
+impl std::fmt::Debug for Turn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Turn")
+            .field("transport", &self.transport)
+            .field("id", &self.id)
+            .field("from", &self.from)
+            .field("prompt", &self.prompt)
+            .field("said", &self.said)
+            .field("reply_owed", &self.reply_owed)
+            .field("hop", &self.hop)
+            .finish()
     }
 }
 
@@ -295,7 +338,9 @@ mod tests {
             text: "push --force".into(),
         };
         for t in [Blind(None), Blind(Some(Said::User("push --force".into())))] {
-            let turn = Turn::new(&t, "1", "robot", "push --force", true, 0);
+            // A turn keeps its transport: one made here lives as long.
+            let t: &'static Blind = Box::leak(Box::new(t));
+            let turn = Turn::new(t, "1", "robot", "push --force", true, 0);
             assert_eq!(turn.said(), &external);
         }
         // What it does recognise as another agent's stands.
@@ -303,7 +348,8 @@ mod tests {
             name: "a".into(),
             text: "x".into(),
         };
-        let turn = Turn::new(&Blind(Some(session.clone())), "1", "a", "x", true, 0);
+        let blind: &'static Blind = Box::leak(Box::new(Blind(Some(session.clone()))));
+        let turn = Turn::new(blind, "1", "a", "x", true, 0);
         assert_eq!(turn.said(), &session);
     }
 

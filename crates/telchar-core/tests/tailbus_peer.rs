@@ -376,6 +376,45 @@ async fn a_request_the_model_answers_isnt_answered_twice() {
     assert_eq!(r.calls("msg_send").len(), 3);
 }
 
+/// A reply the model sends to a tailbus request in another turn (the
+/// user's own, or another request's), before the request's own turn runs,
+/// answers it too (#346 keeps this): that turn sends nothing more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_sent_in_another_turn_answers_the_request() {
+    let Some(py) = python() else { return };
+    let r = rig(py, false).await;
+    let mut s = r.session(Reply::Once(None));
+    s.prompt(
+        "call tailbus_msg_send {\"to\": \"helper@m\", \"body\": \"early\", \"reply_to\": \"01C\"}",
+        &mut Collect(String::new()),
+    )
+    .await
+    .unwrap();
+    let m = request(
+        "01D",
+        "call tailbus_msg_send {\"to\": \"helper@m\", \"body\": \"for 01E\", \"reply_to\": \"01E\"}",
+    );
+    s.prompt_from_tailbus(&m, &mut Collect(String::new()))
+        .await
+        .unwrap();
+    let bodies = || -> Vec<Value> {
+        r.calls("msg_send")
+            .into_iter()
+            .map(|a| a["body"].clone())
+            .collect()
+    };
+    assert_eq!(
+        bodies(),
+        vec![json!("early"), json!("for 01E"), json!("done")]
+    );
+    for id in ["01C", "01E"] {
+        s.prompt_from_tailbus(&request(id, "status?"), &mut Collect(String::new()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(bodies().len(), 3, "{:?}", bodies());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn notices_and_responses_get_no_reply() {
     let Some(py) = python() else { return };

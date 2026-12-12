@@ -94,6 +94,90 @@ pub trait Transport: Sync {
     /// only of the prompt of a turn a transport started, or one recorded
     /// with the `bus` mark, so it goes by the frame's opening line alone.
     fn said(&self, prompt: &str) -> Option<Said>;
+
+    /// The message a model's successful call of an MCP server's tool
+    /// answers, when the call is this transport's reply to one of its
+    /// messages (#346); `None` (the default) for any other call. A
+    /// transport whose replies go out through an MCP server's tool
+    /// implements it, so the session notes the answer from the call's
+    /// result and the turn's final text isn't sent as a second one. A
+    /// transport whose reply tool is its own (a plugin tool) records its
+    /// answer through [`Answered::insert`] instead and needs nothing here.
+    ///
+    /// `session` is the session the call ran in, for which of its servers
+    /// is this transport's (tailbus: [`crate::session::Session::tailbus_server`]).
+    /// Check the server as well as the tool: another server may have a
+    /// tool of the same name. A progress note, or anything else that
+    /// doesn't answer, is `None`.
+    ///
+    /// The session asks it only after a call that succeeded, and only of
+    /// the running turn's transport ([`Turn`]), whose answer counts only
+    /// when it names that turn's message; and, whatever runs, of a
+    /// transport in [`TRANSPORTS`] whose [`Transport::mcp_replies_any`] is
+    /// true ([`mcp_answers`]).
+    fn mcp_reply(&self, session: &crate::session::Session, call: &McpCall<'_>) -> Option<String> {
+        let _ = (session, call);
+        None
+    }
+
+    /// Whether a reply [`Transport::mcp_reply`] recognises may answer any
+    /// of this transport's messages, in any turn, not only the running
+    /// turn's message: `false` by default. Only tailbus says yes: its
+    /// model can read a request with `msg_recv` and answer it in another
+    /// turn, before the request's own turn runs, which must then not
+    /// answer it again. Honoured for a transport in [`TRANSPORTS`]; one
+    /// outside them is asked only during its own turns.
+    fn mcp_replies_any(&self) -> bool {
+        false
+    }
+}
+
+/// A model's call of an MCP server's tool, that succeeded, as
+/// [`Transport::mcp_reply`] is shown it.
+#[derive(Debug, Clone, Copy)]
+pub struct McpCall<'a> {
+    /// The server's name, as the session's config names it.
+    pub server: &'a str,
+    /// The tool's own name on its server (`msg_send`), not the name the
+    /// model sees (`tailbus_msg_send`).
+    pub tool: &'a str,
+    /// The arguments the model called it with.
+    pub args: &'a serde_json::Value,
+}
+
+/// The messages a successful MCP call `call` answers, each with the
+/// transport it is on (#346): what the running turn's transport says,
+/// when it names that turn's message (any of its messages, when it is in
+/// [`TRANSPORTS`] and its [`Transport::mcp_replies_any`] is true), and
+/// what each other transport in [`TRANSPORTS`] whose `mcp_replies_any`
+/// is true says. A transport outside [`TRANSPORTS`] answers only its own
+/// turn's message, whatever its `mcp_replies_any` says. No other
+/// transport is asked, so a call is never taken as a reply on a transport
+/// that didn't carry the running turn unless that transport answers any
+/// of its messages that way, and every answer is recorded on the
+/// transport that recognised it.
+pub fn mcp_answers(
+    turn: Option<&Turn>,
+    session: &crate::session::Session,
+    call: &McpCall<'_>,
+) -> Vec<(&'static dyn Transport, String)> {
+    let mut out = Vec::new();
+    let running = turn.map(Turn::carrier);
+    if let (Some(turn), Some(t)) = (turn, running) {
+        if let Some(id) = t.mcp_reply(session, call) {
+            if id == turn.id() || (t.mcp_replies_any() && registered(t)) {
+                out.push((t, id));
+            }
+        }
+    }
+    for t in all() {
+        if t.mcp_replies_any() && running.is_none_or(|r| r.name() != t.name()) {
+            if let Some(id) = t.mcp_reply(session, call) {
+                out.push((t, id));
+            }
+        }
+    }
+    out
 }
 
 /// Every transport, in the order they're asked. Add a new one here.
@@ -122,6 +206,11 @@ fn all() -> Vec<&'static dyn Transport> {
     #[cfg(test)]
     all.extend(EXTRA.lock().unwrap().iter().copied());
     all
+}
+
+/// Whether `t` is one of [`all`], by name.
+fn registered(t: &dyn Transport) -> bool {
+    all().iter().any(|r| r.name() == t.name())
 }
 
 /// The message a stored prompt carried, when a transport recognises it as
@@ -207,6 +296,17 @@ pub(crate) mod fake {
     impl Transport for Fake {
         fn name(&self) -> &'static str {
             "fake-relay"
+        }
+        /// A call of `send` on the server named `fake-relay`: it answers
+        /// the message its `reply_to` names.
+        fn mcp_reply(
+            &self,
+            _: &crate::session::Session,
+            call: &super::McpCall<'_>,
+        ) -> Option<String> {
+            (call.server == "fake-relay" && call.tool == "send")
+                .then(|| call.args.get("reply_to")?.as_str().map(str::to_string))
+                .flatten()
         }
         fn recognise(&self, stored: &str) -> Option<Relayed> {
             let rest = stored.strip_prefix("<fake-relay from=\"")?;
@@ -391,6 +491,78 @@ mod tests {
         let long = "x".repeat(1 << 20);
         assert!(crate::bus::Transport.recognise(&long).is_none());
         assert!(recognise(&long).is_none());
+    }
+
+    /// A session for asking `mcp_answers`: no MCP servers, no tailbus.
+    fn bare_session() -> (crate::session::Session, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "model": "fake/m", "snapshots": false, "tailbus": false,
+            "providers": {"fake": {"protocol": "openai-chat",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "x"}}}
+        }))
+        .unwrap();
+        let loaded = crate::config::Loaded {
+            config,
+            files: vec![],
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let s = crate::session::Session::new(
+            &loaded,
+            dir.path().to_path_buf(),
+            crate::session::Options {
+                agent: None,
+                model: None,
+                resume: None,
+                title: Some("t".into()),
+                parent: None,
+                id: None,
+                questioner: None,
+                mcp: None,
+            },
+            std::sync::Arc::new(crate::permission::Fixed(crate::permission::Reply::Once(
+                None,
+            ))),
+            None,
+        )
+        .unwrap();
+        (s, dir)
+    }
+
+    /// A registered transport whose replies don't answer any of its
+    /// messages (#346): its MCP reply counts only during its own turn, and
+    /// only for that turn's message; with no turn, during another
+    /// transport's, or naming another message, nothing.
+    #[test]
+    fn a_registered_transports_mcp_reply_counts_only_for_its_own_turn() {
+        fake::register();
+        let (session, _dir) = bare_session();
+        let args = serde_json::json!({"reply_to": "f1", "body": "done"});
+        let call = McpCall {
+            server: "fake-relay",
+            tool: "send",
+            args: &args,
+        };
+        let names = |turn: Option<&Turn>| -> Vec<(&'static str, String)> {
+            mcp_answers(turn, &session, &call)
+                .into_iter()
+                .map(|(t, id)| (t.name(), id))
+                .collect()
+        };
+        assert_eq!(names(None), vec![]);
+        let bus = Turn::new(&crate::bus::Transport, "f1", "w", "x", true, 0);
+        assert_eq!(names(Some(&bus)), vec![]);
+        let other = Turn::new(&fake::Fake, "f2", "robot", "x", true, 0);
+        assert_eq!(names(Some(&other)), vec![]);
+        let own = Turn::new(&fake::Fake, "f1", "robot", "x", true, 0);
+        assert_eq!(names(Some(&own)), vec![("fake-relay", "f1".to_string())]);
+        // Another server's tool of the same name is none of its.
+        let elsewhere = McpCall {
+            server: "elsewhere",
+            ..call
+        };
+        assert!(mcp_answers(Some(&own), &session, &elsewhere).is_empty());
     }
 
     #[test]
