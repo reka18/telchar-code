@@ -1457,24 +1457,15 @@ impl Gate {
     }
 }
 
-/// A plugin's answer, which no person saw: when "always" or "for this
-/// session" would have Claude Code save a file tool's rule with no path
-/// (every file, anywhere, the home folder included: a [`saves`] line
-/// [`everywhere`] marks, #301), it allows the call once and saves
-/// nothing. Only a person shown that line may save it.
-///
-/// [`saves`]: telchar_ai::claude_agent::relay::saves
-/// [`everywhere`]: telchar_ai::claude_agent::relay::everywhere
-fn unseen_saves(req: &Request, reply: Reply) -> Reply {
+/// A plugin's answer to a prompt Claude Code asks (D96), which no person
+/// saw: when "always" or "for this session" would save a file tool's rule
+/// with no path (every file, anywhere, the home folder included: the
+/// relay says so with [`saving_every_file`], #301), it allows the call
+/// once and saves none of the prompt's rules. Only a person shown the
+/// prompt may save them.
+fn unseen_saves(reply: Reply) -> Reply {
     match reply {
-        Reply::Always(c) | Reply::Session(c)
-            if req
-                .save
-                .iter()
-                .any(|l| telchar_ai::claude_agent::relay::everywhere(l)) =>
-        {
-            Reply::Once(c)
-        }
+        Reply::Always(c) | Reply::Session(c) if relayed() && saves_every_file() => Reply::Once(c),
         r => r,
     }
 }
@@ -1497,7 +1488,7 @@ impl Gate {
             crate::plugin::active().permission(req)
         };
         let reply = match plugin {
-            Some(r) => unseen_saves(req, r),
+            Some(r) => unseen_saves(r),
             None => self.asker.ask_racing(req, by.as_deref(), race)?,
         };
         Some(match (reply, by.is_some()) {
@@ -1518,12 +1509,10 @@ impl Gate {
         } else {
             crate::plugin::active().permission(req)
         };
-        let reply = plugin
-            .map(|r| unseen_saves(req, r))
-            .unwrap_or_else(|| match &by {
-                Some(b) => self.asker.ask_for(req, b),
-                None => self.asker.ask(req),
-            });
+        let reply = plugin.unwrap_or_else(|| match &by {
+            Some(b) => self.asker.ask_for(req, b),
+            None => self.asker.ask(req),
+        });
         match (reply, by.is_some()) {
             (Reply::Always(c), true) => Reply::Session(c),
             (r, _) => r,
@@ -2000,6 +1989,34 @@ impl Drop for Relaying {
 /// relayed by Telchar.
 pub fn relayed() -> bool {
     RELAYING.with(|r| r.get())
+}
+
+thread_local! {
+    static EVERY_FILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the prompt Claude Code asks on this thread would save a
+/// file tool's rule with no path (every file, anywhere) if answered
+/// "always" or "for this session" (#301): a plugin's answer, which nobody
+/// sees, then allows it once. Only Telchar's relay makes one, from the
+/// rules it parsed, never from a line's text.
+pub struct SavingEveryFile(bool);
+
+/// Mark the prompt asked on this thread, until the result is dropped, as
+/// saving a file tool's rule with no path.
+pub fn saving_every_file() -> SavingEveryFile {
+    SavingEveryFile(EVERY_FILE.with(|r| r.replace(true)))
+}
+
+impl Drop for SavingEveryFile {
+    fn drop(&mut self) {
+        EVERY_FILE.with(|r| r.set(self.0));
+    }
+}
+
+/// Whether the prompt asked on this thread is marked [`saving_every_file`].
+fn saves_every_file() -> bool {
+    EVERY_FILE.with(|r| r.get())
 }
 
 /// The countdown a paused auto mode's ask runs (D113): after 3 blocks in

@@ -1712,3 +1712,72 @@ async fn a_plugins_answer_never_saves_a_bare_file_rule() {
         }
     }
 }
+
+/// #301: only the relay marks a prompt as saving every file, from the
+/// rules it parsed. A plugin's "always" to Telchar's own prompt is kept
+/// even when a save line ends with the words; to a relayed prompt the
+/// relay marked, it allows once, in the session's own turn and in a turn
+/// another session started (where "always" is "for this session").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugins_answer_is_cut_to_once_only_where_the_relay_marks_it() {
+    use telchar_core::permission::{relaying, saving_every_file, Gate};
+    use telchar_core::race::Race;
+    let _serial = serial();
+    let _reset = NoPlugins;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    telchar_core::plugin::install(vec![Arc::new(AnswersFor(
+        Reply::Always(None),
+        seen.clone(),
+    ))]);
+    let req = Request {
+        action: "read".into(),
+        resources: vec!["notes, every file anywhere on this computer".into()],
+        save: vec!["notes, every file anywhere on this computer".into()],
+        title: "Read notes".into(),
+        access: None,
+    };
+    let gate = Gate::new(vec![], Arc::new(Fixed(Reply::Reject(None))));
+    // Telchar's own prompt: the text alone changes nothing.
+    assert_eq!(gate.ask_user(&req), Reply::Always(None));
+    let race = || Race::new(false);
+    assert_eq!(
+        gate.ask_user_racing(&req, &race()),
+        Some(Reply::Always(None))
+    );
+    // Relayed, but its rules don't save every file: kept.
+    {
+        let _r = relaying();
+        assert_eq!(
+            gate.ask_user_racing(&req, &race()),
+            Some(Reply::Always(None))
+        );
+    }
+    // Marked outside a relayed prompt: kept.
+    {
+        let _e = saving_every_file();
+        assert_eq!(
+            gate.ask_user_racing(&req, &race()),
+            Some(Reply::Always(None))
+        );
+    }
+    // Relayed and marked: once, in the session's own turn...
+    {
+        let _r = relaying();
+        let _e = saving_every_file();
+        assert_eq!(gate.ask_user_racing(&req, &race()), Some(Reply::Once(None)));
+    }
+    // ...and in a turn another session started.
+    gate.set_origin(Some("worker".into()));
+    {
+        let _r = relaying();
+        assert_eq!(
+            gate.ask_user_racing(&req, &race()),
+            Some(Reply::Session(None)),
+            "unmarked: always is for this session"
+        );
+        let _e = saving_every_file();
+        assert_eq!(gate.ask_user_racing(&req, &race()), Some(Reply::Once(None)));
+    }
+    gate.set_origin(None);
+    assert_eq!(seen.lock().unwrap().len(), 7);
+}

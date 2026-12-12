@@ -423,24 +423,47 @@ pub const SESSION: &str = "for this session";
 pub const EVERYWHERE: &str = "every file anywhere on this computer";
 
 /// Claude Code's tools that work on files by path: `Read` and `Edit`
-/// ([`PATH_TOOLS`]) and the tools that use their rules. A rule for one of
-/// them with no path covers every file ([`EVERYWHERE`], #301).
+/// ([`PATH_TOOLS`]) and the tools that use their rules, `NotebookRead`
+/// (older Claude Code's) included. A rule for one of them with no path
+/// covers every file ([`EVERYWHERE`], #301).
 const FILE_TOOLS: &[&str] = &[
     "Read",
     "Edit",
     "Write",
     "MultiEdit",
     "NotebookEdit",
+    "NotebookRead",
     "Glob",
     "Grep",
     "LS",
 ];
 
-/// Whether a [`saves`] line allows a file tool with no path: every file,
-/// anywhere ([`EVERYWHERE`], #301). Only a person who saw the line may
-/// answer a prompt that saves it.
-pub fn everywhere(line: &str) -> bool {
-    line.ends_with(&format!(", {EVERYWHERE}"))
+/// Whether a suggested rule is a file tool's ([`FILE_TOOLS`]) with no
+/// path: every file, anywhere ([`EVERYWHERE`], #301).
+fn every_file(rule: &Value) -> bool {
+    let tool = rule["toolName"].as_str().unwrap_or_default();
+    FILE_TOOLS.contains(&tool) && rule["ruleContent"].as_str().is_none_or(str::is_empty)
+}
+
+/// Whether `updates` (as [`shown_suggestions`] gives them) allow a file
+/// tool with no path ([`every_file`], #301): only a person shown the
+/// prompt may save them.
+pub fn saves_every_file(updates: &[Value]) -> bool {
+    updates.iter().any(|u| {
+        u["type"] == "addRules"
+            && u["behavior"] == "allow"
+            && u["rules"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(every_file))
+    })
+}
+
+impl Ask {
+    /// Whether answering "always" or "for this session" saves a file
+    /// tool's rule with no path ([`saves_every_file`], #301).
+    pub fn saves_every_file(&self) -> bool {
+        saves_every_file(&self.updates)
+    }
 }
 
 /// A rule in words: its text; for a folder rule (`…/**`), that it's
@@ -448,8 +471,7 @@ pub fn everywhere(line: &str) -> bool {
 /// that it's every file, anywhere ([`EVERYWHERE`], #301).
 fn rule_words(rule: &Value) -> Option<String> {
     let text = rule_text(rule)?;
-    let bare = rule["ruleContent"].as_str().is_none_or(str::is_empty);
-    if bare && FILE_TOOLS.contains(&text.as_str()) {
+    if every_file(rule) {
         return Some(format!("{text}, {EVERYWHERE}"));
     }
     Some(match rule["ruleContent"].as_str() {

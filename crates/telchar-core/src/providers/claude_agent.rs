@@ -444,10 +444,15 @@ impl SessionRelay {
         };
         // A phone may answer this one "always" (D108).
         let relaying = crate::permission::relaying();
+        // Saving a file tool's rule with no path: only a person may (#301).
+        let every_file = ask
+            .saves_every_file()
+            .then(crate::permission::saving_every_file);
         let marked = between.then(crate::permission::between_turns);
         let race = withdrawn_race(cancel, Reply::Reject(None));
         let reply = self.gate.ask_user_racing(&req, &race);
         drop(marked);
+        drop(every_file);
         drop(relaying);
         // Withdrawn: whatever came back answers nothing.
         if withdrawn(&race) {

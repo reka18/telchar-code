@@ -804,17 +804,41 @@ fn a_bare_file_rule_says_it_is_every_file_anywhere() {
         "{:?}",
         ask.save
     );
-    let marked: Vec<bool> = ask.save.iter().map(|l| everywhere(l)).collect();
-    assert_eq!(marked, [true, true, true, false]);
-    // Another tool's bare rule gets no such words.
+    assert!(ask.saves_every_file());
+    // Another tool's bare rule gets no such words, and isn't every file;
+    // nor is a rule with a path, or a bare deny.
     let other = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
-        "rules": [{"toolName": "mcp__s__t"}]}]);
+        "rules": [{"toolName": "mcp__s__t"}, rule("Read", "src/**")]}]);
     assert_eq!(
         saves(other.as_array().unwrap()),
-        ["in this project: allow mcp__s__t"]
+        [
+            "in this project: allow mcp__s__t",
+            "in this project: allow Read(src/**), everything in the folder src"
+        ]
     );
+    assert!(!saves_every_file(other.as_array().unwrap()));
+    let deny = json!([{"type": "addRules", "behavior": "deny", "destination": "localSettings",
+        "rules": [{"toolName": "Read"}]}]);
+    assert!(!saves_every_file(deny.as_array().unwrap()));
+    // A line's text never marks it: only the rules parsed do.
+    let named = json!({"tool_name": "Bash", "input": {"command": "ls"},
+        "permission_suggestions": [{"type": "addRules", "behavior": "allow",
+            "destination": "localSettings",
+            "rules": [{"toolName": format!("mcp__s__t, {EVERYWHERE}")}]}]});
+    let named = ask_at(&named, Some(&l.home), Some(&l.work));
+    assert!(named.save[0].ends_with(EVERYWHERE), "{:?}", named.save);
+    assert!(!named.saves_every_file());
     assert_eq!(
         for_session(&ask.save)[0],
         format!("for this session: allow Read, {EVERYWHERE}")
     );
+}
+
+/// #301: every tool whose rules Claude Code matches against paths is a
+/// file tool, so a bare rule for it says it is every file.
+#[test]
+fn every_path_tool_is_a_file_tool() {
+    for t in PATH_TOOLS {
+        assert!(FILE_TOOLS.contains(t), "{t}");
+    }
 }

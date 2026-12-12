@@ -282,6 +282,9 @@ const RULE_ROWS: usize = 2;
 /// always shown.
 pub(super) fn fitted_rule(line: &str, width: usize) -> Vec<String> {
     let inner = width.saturating_sub(2).max(8);
+    if let Some(rows) = every_file_rule(line, inner) {
+        return rows;
+    }
     let chars: Vec<char> = line.chars().collect();
     let cap = inner * RULE_ROWS;
     let text: String = if chars.len() <= cap {
@@ -298,6 +301,41 @@ pub(super) fn fitted_rule(line: &str, width: usize) -> Vec<String> {
         .into_iter()
         .map(|r| format!("  {r}"))
         .collect()
+}
+
+/// The most rows a file tool's rule with no path takes (#301), unless
+/// its rule and words alone need more.
+const EVERY_FILE_ROWS: usize = 3;
+
+/// A [`fitted_rule`] line that allows a file tool with no path (`… allow
+/// Read, every file anywhere on this computer`, #301), in rows of `inner`
+/// columns: `allow`, the tool and the words are always shown whole; only
+/// where it applies (the part before `: `) loses its end to "…" when the
+/// line needs more than [`EVERY_FILE_ROWS`] rows. None for any other line.
+fn every_file_rule(line: &str, inner: usize) -> Option<Vec<String>> {
+    use telchar_ai::claude_agent::relay::EVERYWHERE;
+    let suffix = format!(", {EVERYWHERE}");
+    let (at, rule) = line.split_once(": allow ")?;
+    if !rule.ends_with(&suffix) {
+        return None;
+    }
+    let rule = format!("allow {rule}");
+    let at: Vec<char> = at.chars().collect();
+    let cap = inner * EVERY_FILE_ROWS;
+    let room = cap.saturating_sub(rule.chars().count() + 2);
+    let at: String = if at.len() <= room {
+        at.iter().collect()
+    } else {
+        let mut a: String = at[..room.saturating_sub(1)].iter().collect();
+        a.push('…');
+        a
+    };
+    Some(
+        hard_wrap(&format!("{at}: {rule}"), inner)
+            .into_iter()
+            .map(|r| format!("  {r}"))
+            .collect(),
+    )
 }
 
 /// `(ctrl+o to expand)`, with the binding in effect; nothing when unbound.
@@ -3665,6 +3703,42 @@ mod tests {
             "{s}"
         );
         assert!(!text.contains("allowEdit"), "{s}");
+    }
+
+    /// #301: on a narrow screen a file tool's rule with no path still
+    /// shows `allow`, the tool and "every file anywhere on this computer"
+    /// whole; only where it applies loses its end to "…".
+    #[test]
+    fn a_bare_file_rule_keeps_its_tool_and_words_on_a_narrow_screen() {
+        let request = serde_json::json!({"tool_name": "MultiEdit",
+            "input": {"file_path": "/w/a.rs"},
+            "permission_suggestions": [
+                {"type": "addRules", "behavior": "allow", "destination": "projectSettings",
+                 "rules": [{"toolName": "MultiEdit"}]}]});
+        let rule = "allow MultiEdit, every file anywhere on this computer";
+        for w in [30u16, 40, 50] {
+            let mut a = App::new();
+            relayed(&mut a, request.clone(), None);
+            let rows = screen(&a, w, 40);
+            let s = rows.join("\n");
+            let text = dialog_text(&rows);
+            assert!(has(&text, "2. Yes, and don't ask again for:"), "{w}: {s}");
+            assert!(has(&text, rule), "{w}: {s}");
+            assert!(text.contains("inthis"), "{w}: {s}");
+        }
+        // The rows themselves: the rule whole, the start of where it
+        // applies kept, at most three rows when they can hold the rule.
+        let line = format!("in this project, for everyone who shares it: {rule}");
+        for inner in [24usize, 34, 44] {
+            let rows = super::fitted_rule(&line, inner + 2);
+            let joined: String = rows.iter().map(|r| &r[2..]).collect();
+            assert!(joined.contains(rule), "{inner}: {rows:?}");
+            assert!(joined.starts_with("in this"), "{inner}: {rows:?}");
+            assert!(rows.len() <= 3, "{inner}: {rows:?}");
+        }
+        // A line that fits is whole.
+        let rows = super::fitted_rule(&line, 200);
+        assert_eq!(rows, [format!("  {line}")]);
     }
 
     /// D108: when only "for this session" can be answered, option 2 says

@@ -587,13 +587,14 @@ them, such as its MCP servers).
   ([D116](decisions/d116.md)). A rule for another spelling of `Read` or
   `Edit` (`read`, `EDIT`) is dropped too. Other tools' rules are sent as
   Claude Code suggests them. A file tool's rule with no path (`Read`,
-  `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep` or `LS`
-  alone) covers every file, your home folder included. Claude Code
+  `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `NotebookRead`, `Glob`,
+  `Grep` or `LS` alone) covers every file, your home folder included. Claude Code
   offers it, so Telchar does too, but its line says so: `in this
   project: allow Read, every file anywhere on this computer`. The phone
-  and a bus ask show the same line. A [plugin](plugins.md)'s answer,
-  which nobody sees, never saves such a rule: its *always* or *for this
-  session* allows that call once
+  and a bus ask show the same line. When a prompt suggests such a rule,
+  a [plugin](plugins.md)'s answer, which nobody sees, saves none of that
+  prompt's rules: its *always* or *for this session* allows that call
+  once
   ([#301](https://github.com/reka18/telchar-code/issues/301)). Anything else
   Claude Code suggests, such as switching its permission mode or removing
   or replacing rules, is neither shown nor applied. **When it suggests
