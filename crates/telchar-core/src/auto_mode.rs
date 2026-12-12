@@ -571,42 +571,26 @@ impl Said {
         }
     }
 
-    /// What a prompt's text counts as: a tailbus frame is external, a
-    /// local bus frame is the session's request when it is one (and came
-    /// from this machine), anything else the user's own.
+    /// What a prompt's text counts as: a transport's frame as that
+    /// transport says ([`crate::relayed::Transport::said`]: a tailbus
+    /// frame is external, a local bus frame the session's request when it
+    /// is one and came from this machine), anything else the user's own.
     pub fn of_prompt(text: &str) -> Said {
-        let first = text.lines().next().unwrap_or("");
-        let attr = |name: &str| -> String {
-            let key = format!(" {name}=\"");
-            first
-                .find(&key)
-                .map(|i| &first[i + key.len()..])
-                .and_then(|r| r.split('"').next())
-                .unwrap_or("")
-                .to_string()
-        };
-        if first.starts_with("<tailbus-message ") {
-            return Said::External {
-                from: attr("from"),
-                text: text.to_string(),
-            };
-        }
-        if first.starts_with("<bus-message ") {
-            let local_request = first.contains(" kind=\"request\"") && !first.contains(" via=\"");
-            return if local_request {
-                Said::Session {
-                    name: attr("from"),
-                    text: text.to_string(),
-                }
-            } else {
-                Said::External {
-                    from: attr("from"),
-                    text: text.to_string(),
-                }
-            };
-        }
-        Said::User(text.to_string())
+        crate::relayed::said(text).unwrap_or_else(|| Said::User(text.to_string()))
     }
+}
+
+/// The value of attribute `name` on a frame's opening line, as written
+/// (`from="docs"` gives `docs`); empty when it has none. For
+/// [`crate::relayed::Transport::said`].
+pub fn first_line_attr(first: &str, name: &str) -> String {
+    let key = format!(" {name}=\"");
+    first
+        .find(&key)
+        .map(|i| &first[i + key.len()..])
+        .and_then(|r| r.split('"').next())
+        .unwrap_or("")
+        .to_string()
 }
 
 /// The marks a session's log holds ([`crate::store::Record::Said`]), by

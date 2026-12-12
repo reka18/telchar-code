@@ -587,6 +587,10 @@ impl crate::relayed::Transport for Transport {
     /// sender's line that only looks like a place line or a frame stored
     /// by Telchar 1.0 included, is the body whole (#323).
     fn recognise(&self, stored: &str) -> Option<crate::relayed::Relayed> {
+        // Every format's frame opens so: anything else costs nothing more.
+        if !stored.starts_with("<bus-message ") {
+            return None;
+        }
         let mut m = unframe(stored)?;
         if let Some((first, rest)) = m.body.split_once('\n') {
             let mut sent = m.clone();
@@ -598,6 +602,24 @@ impl crate::relayed::Transport for Transport {
             }
         }
         Some(relayed(&m))
+    }
+
+    /// A local request (kind `request`, no `via`) is the sending session's,
+    /// as the user's own; anything else is external.
+    fn said(&self, prompt: &str) -> Option<crate::auto_mode::Said> {
+        use crate::auto_mode::{first_line_attr, Said};
+        let first = prompt.lines().next().unwrap_or("");
+        if !first.starts_with("<bus-message ") {
+            return None;
+        }
+        let local_request = first.contains(" kind=\"request\"") && !first.contains(" via=\"");
+        let name = first_line_attr(first, "from");
+        let text = prompt.to_string();
+        Some(if local_request {
+            Said::Session { name, text }
+        } else {
+            Said::External { from: name, text }
+        })
     }
 }
 

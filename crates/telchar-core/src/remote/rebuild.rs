@@ -32,11 +32,25 @@ pub fn messages_json(messages: &[Message]) -> Value {
 #[derive(Debug, Default, Clone)]
 pub struct Rebuild {
     messages: Vec<Message>,
+    /// The `origin` a `user_message` carried (D123), by the index of the
+    /// message it rebuilt.
+    origins: Vec<(usize, Value)>,
 }
 
 impl Rebuild {
     pub fn messages(&self) -> &[Message] {
         &self.messages
+    }
+
+    /// The messages as `turn.partial` gives them: [`messages_json`], and
+    /// on a prompt whose `user_message` had an `origin` (a turn a message
+    /// from another agent started, D123), that `origin`.
+    pub fn json(&self) -> Value {
+        let mut v = messages_json(&self.messages);
+        for (i, o) in &self.origins {
+            v[*i]["origin"] = o.clone();
+        }
+        v
     }
 
     /// The assistant message the next part goes in.
@@ -62,13 +76,19 @@ impl Rebuild {
         match ev["type"].as_str().unwrap_or("") {
             // Photos sent without text: a message with no parts, never
             // an empty text one.
-            "user_message" => self.messages.push(match s("text") {
-                t if t.is_empty() => Message {
-                    role: Role::User,
-                    parts: vec![],
-                },
-                t => Message::user(t),
-            }),
+            "user_message" => {
+                if ev["origin"].is_object() {
+                    self.origins
+                        .push((self.messages.len(), ev["origin"].clone()));
+                }
+                self.messages.push(match s("text") {
+                    t if t.is_empty() => Message {
+                        role: Role::User,
+                        parts: vec![],
+                    },
+                    t => Message::user(t),
+                });
+            }
             "text" => {
                 let m = self.assistant();
                 match m.parts.last_mut() {

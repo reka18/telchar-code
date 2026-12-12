@@ -1012,6 +1012,202 @@ async fn a_phone_drives_the_terminal_app() {
     let _ = run(&e, &["remote", "stop"]).await;
 }
 
+/// A terminal app with `env`, held and watched by a paired phone, against
+/// a model whose script answers `prompt`: the app, the phone's connection,
+/// the session's id, its event stream from now on, and what must outlive
+/// them (the model and the phone's endpoint).
+async fn watched_app(
+    e: &Env,
+    prompt: &str,
+    env: &[(&str, &str)],
+) -> (
+    Pairing,
+    phone::Connection,
+    String,
+    phone::Events,
+    (Model, phone::Phone),
+) {
+    let m = Model::start(Script::new().titled("Relayed").then(
+        "answer",
+        M::prompt(prompt),
+        Reply::text("Done."),
+    ))
+    .await;
+    e.config(
+        &m.url,
+        json!({"remote": {"enabled": true, "relay": "none"}}),
+    );
+    let phone = phone::Phone::new().await.unwrap();
+    let mut p = Pairing::start(
+        e,
+        &["remote", "mobile", "--session", "ses_x", "--title", "x"],
+        &[],
+    );
+    let (l, at) = p.link(0).await;
+    let (status, body, _) = claim_and_answer(&mut p, &phone, &l, at, &["y\r"]).await;
+    assert_eq!(status, 200, "{body}");
+    tokio::time::timeout(WAIT, p.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let c = phone
+        .connect(
+            &l.node_id,
+            &addrs(&e.root.join("rm")).await,
+            telchar::core::remote::REMOTE_ALPN,
+        )
+        .await
+        .unwrap();
+    let mut env = env.to_vec();
+    env.push(("TERM", "xterm-256color"));
+    let mut ui = Pairing::start_on(e, &[], &env, true);
+    mobile(&mut ui, e).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let sid = loop {
+        let list = phone_get(&c, "/v1/sessions").await;
+        if let Some(s) = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["owner"] == "tui")
+        {
+            break s["id"].as_str().unwrap().to_string();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "not held: {list}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let snap = phone_get(&c, &format!("/v1/sessions/{sid}")).await;
+    let cursor = format!(
+        "{}:{}",
+        snap["epoch"].as_str().unwrap(),
+        snap["events_seq"].as_u64().unwrap()
+    );
+    let ev = tokio::time::timeout(
+        WAIT,
+        phone::events(&c, &format!("/v1/sessions/{sid}/events"), Some(&cursor)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // The phone's endpoint and the model live as long as the test.
+    (ui, c, sid, ev, (m, phone))
+}
+
+/// The next event of type `t` on `ev`.
+async fn next_of(ev: &mut phone::Events, t: &str) -> Value {
+    loop {
+        let (_, v) = tokio::time::timeout(WAIT, ev.event())
+            .await
+            .unwrap_or_else(|_| panic!("no {t}"))
+            .expect("the stream is open");
+        if v["type"] == t {
+            return v;
+        }
+    }
+}
+
+/// D123, through a real host: the turn a relayed message started sends a
+/// `user_message` with the same `origin` as its `turn_start` and the body
+/// as its text, and stored history then has that `origin` beside the body.
+async fn relayed_turn_tells_the_phone(
+    c: &phone::Connection,
+    sid: &str,
+    ev: &mut phone::Events,
+    name: &str,
+    body: &str,
+) {
+    let start = next_of(ev, "turn_start").await;
+    assert_eq!(
+        start["origin"],
+        json!({"kind": "bus", "name": name}),
+        "{start}"
+    );
+    let said = next_of(ev, "user_message").await;
+    assert_eq!(said["origin"], start["origin"], "{said}");
+    assert_eq!(said["text"], body);
+    assert!(next_of(ev, "done").await["error"].is_null());
+    let snap = phone_get(c, &format!("/v1/sessions/{sid}")).await;
+    let users: Vec<&Value> = snap["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user" && m.get("text").is_some())
+        .collect();
+    assert_eq!(users.len(), 1, "{snap}");
+    assert_eq!(users[0]["text"], body);
+    assert_eq!(users[0]["origin"], start["origin"], "{snap}");
+}
+
+/// A local bus request to a terminal app the phone watches
+/// (`Runner::bus_next`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bus_turn_on_the_terminal_app_tells_the_phone_who_sent_it() {
+    if !have_pty() {
+        eprintln!("skipped: no pseudo-terminals");
+        return;
+    }
+    let e = Env::new();
+    let body = "please summarize the plan";
+    let (ui, c, sid, mut ev, _m) = watched_app(&e, body, &[]).await;
+    // Another of the user's sessions on this machine sends it a request.
+    let sender = crate::headless::member(
+        &e,
+        "ses_planner",
+        Some(telchar::core::bus::SessionKind::Interactive),
+    )
+    .await;
+    // The terminal app is on the bus once the broker knows its session.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !sender
+        .peers()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p.session == sid)
+    {
+        assert!(tokio::time::Instant::now() < deadline, "not on the bus");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    crate::headless::send(&sender, &sid, body).await;
+    relayed_turn_tells_the_phone(&c, &sid, &mut ev, "ses-planner", body).await;
+    drop(ui);
+    let _ = run(&e, &["remote", "stop"]).await;
+}
+
+/// A tailbus request to a terminal app the phone watches
+/// (`Runner::tailbus_next`), from a fake `tailbus mcp`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tailbus_turn_on_the_terminal_app_tells_the_phone_who_sent_it() {
+    if !have_pty() {
+        eprintln!("skipped: no pseudo-terminals");
+        return;
+    }
+    let Some(py) = crate::harness::python() else {
+        return;
+    };
+    let e = Env::new();
+    let b = crate::headless::fake_tailbus(&e, py);
+    let body = "what is the status of the build";
+    let bin = b.bin.to_str().unwrap().to_string();
+    let (ui, c, sid, mut ev, _m) =
+        watched_app(&e, body, &[("TAILBUS_AGENT", "me"), ("TAILBUS_BIN", &bin)]).await;
+    // The request arrives once the phone watches: written whole, so the
+    // fake never reads half of it.
+    let tmp = e.root.join("inbox.tmp");
+    std::fs::write(
+        &tmp,
+        json!([{"id": "01REQ", "kind": "request", "from": "helper@m", "to": "me@m",
+                "body": body, "reply_to": null, "expects_reply": true,
+                "created_at": 1, "owner": null}])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::rename(&tmp, &b.inbox).unwrap();
+    relayed_turn_tells_the_phone(&c, &sid, &mut ev, "helper@m", body).await;
+    drop(ui);
+    let _ = run(&e, &["remote", "stop"]).await;
+}
+
 /// D113 end to end: a phone changes the terminal app's permission mode
 /// with the selection change. Into auto mode at once while idle (the
 /// header and `session_status` follow); a block comes as an

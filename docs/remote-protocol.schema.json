@@ -261,7 +261,7 @@
           "type": "string"
         },
         "origin": {
-          "description": "On a user's message whose turn a message from another agent started (over the local bus, tailbus or any other transport): who sent it, as that turn's turn_start.origin had it, kind \"bus\" (D123, feature history_origin). Absent on every other message.",
+          "description": "On a user's message whose turn a message from another agent started (over the local bus, tailbus or any other transport): who sent it, as that turn's turn_start.origin had it, kind \"bus\" (D123, feature history_origin); in turn.partial too. Absent on every other message, a prompt the user typed that is exactly a frame included, except in a session stored before Telchar recorded whose words each prompt is (D113; Telchar 1.0 included), where such a prompt reads as the frame it is.",
           "$ref": "#/$defs/origin"
         }
       }

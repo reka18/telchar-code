@@ -406,6 +406,17 @@ impl crate::relayed::Transport for Transport {
     fn recognise(&self, stored: &str) -> Option<crate::relayed::Relayed> {
         unframe(stored).map(|m| relayed(&m))
     }
+
+    /// Always external: another machine's agent, never the user's intent.
+    fn said(&self, prompt: &str) -> Option<crate::auto_mode::Said> {
+        let first = prompt.lines().next().unwrap_or("");
+        first
+            .starts_with("<tailbus-message ")
+            .then(|| crate::auto_mode::Said::External {
+                from: crate::auto_mode::first_line_attr(first, "from"),
+                text: prompt.to_string(),
+            })
+    }
 }
 
 /// What [`crate::relayed`] says of a message that starts a turn: its

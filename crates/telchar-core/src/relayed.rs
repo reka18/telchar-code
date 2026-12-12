@@ -14,6 +14,7 @@
 //!
 //! How to add one, step by step: `docs/design/relayed-transports.md`.
 
+use crate::auto_mode::Said;
 use crate::remote::tap::Origin;
 use telchar_ai::{Message, Part, Role};
 
@@ -72,6 +73,15 @@ pub trait Transport: Sync {
     /// anything else, text that only looks like a frame included. Its
     /// [`Relayed`] is the one the turn had live.
     fn recognise(&self, stored: &str) -> Option<Relayed>;
+
+    /// Whose words a prompt is, for auto mode's classifier (D113), when it
+    /// starts as this transport's frame: [`Said::Session`] for a request
+    /// from another of the user's own sessions on this machine (intent, as
+    /// the user's), [`Said::External`] for anything else (shown, never
+    /// intent). `None` when it isn't this transport's. Auto mode asks this
+    /// only of the prompt of a turn a transport started, or one recorded
+    /// with the `bus` mark, so it goes by the frame's opening line alone.
+    fn said(&self, prompt: &str) -> Option<Said>;
 }
 
 /// Every transport, in the order they're asked. Add a new one here.
@@ -92,20 +102,26 @@ pub(crate) fn register_for_tests(t: &'static dyn Transport) {
     }
 }
 
+/// Every transport: [`TRANSPORTS`], and in tests those registered for
+/// them.
+fn all() -> Vec<&'static dyn Transport> {
+    #[allow(unused_mut)]
+    let mut all = TRANSPORTS.to_vec();
+    #[cfg(test)]
+    all.extend(EXTRA.lock().unwrap().iter().copied());
+    all
+}
+
 /// The message a stored prompt carried, when a transport recognises it as
 /// its frame.
 pub fn recognise(stored: &str) -> Option<Relayed> {
-    if let Some(r) = TRANSPORTS.iter().find_map(|t| t.recognise(stored)) {
-        return Some(r);
-    }
-    #[cfg(test)]
-    {
-        let extra = EXTRA.lock().unwrap().clone();
-        if let Some(r) = extra.iter().find_map(|t| t.recognise(stored)) {
-            return Some(r);
-        }
-    }
-    None
+    all().into_iter().find_map(|t| t.recognise(stored))
+}
+
+/// Whose words a prompt is when it starts as a transport's frame
+/// ([`Transport::said`]); `None` for any other prompt.
+pub fn said(prompt: &str) -> Option<Said> {
+    all().into_iter().find_map(|t| t.said(prompt))
 }
 
 /// The origin of a stored user message whose prompt a transport
@@ -119,6 +135,19 @@ pub fn origin_of(m: &Message) -> Option<Origin> {
         Part::Text(t) if !crate::runner::is_engine_text(t) => recognise(t).map(|r| r.origin()),
         _ => None,
     })
+}
+
+/// [`origin_of`] for a stored message, given the mark Telchar recorded
+/// with it saying whose words its prompt is ([`crate::auto_mode::marks`],
+/// D113): a prompt marked as the user's own has no origin, even when it is
+/// exactly a frame (pasted, say); one marked as a transport's, or with no
+/// mark (stored before marks existed, Telchar 1.0 included), has the
+/// origin its frame gives.
+pub fn stored_origin(m: &Message, mark: Option<&str>) -> Option<Origin> {
+    if mark == Some(crate::auto_mode::MARK_USER) {
+        return None;
+    }
+    origin_of(m)
 }
 
 #[cfg(test)]
@@ -154,6 +183,15 @@ pub(crate) mod fake {
             let (from, rest) = rest.split_once("\">\n")?;
             let body = rest.strip_suffix("\n</fake-relay>")?;
             (!from.contains('"') && framed(from, body) == stored).then(|| relayed(from, body))
+        }
+        fn said(&self, prompt: &str) -> Option<crate::auto_mode::Said> {
+            let first = prompt.lines().next()?;
+            first
+                .starts_with("<fake-relay ")
+                .then(|| crate::auto_mode::Said::External {
+                    from: crate::auto_mode::first_line_attr(first, "from"),
+                    text: prompt.to_string(),
+                })
         }
     }
 
@@ -249,19 +287,64 @@ mod tests {
         assert_eq!(origin_of(&m), Some(Origin::bus("robot")));
     }
 
+    /// `origin_of` reads a user message's frame alone; `stored_origin`
+    /// also asks the mark Telchar recorded with it (D113): a prompt marked
+    /// as the user's own (a frame typed or pasted exactly) has none, one
+    /// marked as a transport's or unmarked (stored before marks, 1.0
+    /// included) has its frame's.
     #[test]
-    fn only_a_user_message_has_an_origin() {
+    fn a_stored_origin_follows_whose_words_the_prompt_was() {
+        use crate::auto_mode::{MARK_BUS, MARK_USER};
         let framed = crate::bus::framed(&bus_message("worker", "hi"));
+        let user = Message::user(framed.clone());
+        assert_eq!(origin_of(&user), Some(Origin::bus("worker")));
+        assert_eq!(stored_origin(&user, Some(MARK_USER)), None);
         assert_eq!(
-            origin_of(&Message::user(framed.clone())),
+            stored_origin(&user, Some(MARK_BUS)),
             Some(Origin::bus("worker"))
         );
+        assert_eq!(stored_origin(&user, None), Some(Origin::bus("worker")));
         let assistant = Message {
             role: Role::Assistant,
             parts: vec![Part::text(framed)],
         };
         assert_eq!(origin_of(&assistant), None);
+        assert_eq!(stored_origin(&assistant, None), None);
         assert_eq!(origin_of(&Message::user("hello")), None);
+        assert_eq!(stored_origin(&Message::user("hello"), Some(MARK_BUS)), None);
+    }
+
+    /// Auto mode's classifier asks the same transports: a test-only one is
+    /// classified through `of_prompt` as the built-in ones are.
+    #[test]
+    fn auto_mode_classifies_a_registered_transports_frame() {
+        use crate::auto_mode::Said;
+        fake::register();
+        let framed = fake::framed("robot", "push --force");
+        assert_eq!(
+            Said::of_prompt(&framed),
+            Said::External {
+                from: "robot".into(),
+                text: framed.clone()
+            }
+        );
+        let marks = std::collections::HashMap::from([(
+            1,
+            (crate::auto_mode::MARK_BUS.to_string(), framed.clone()),
+        )]);
+        assert!(matches!(
+            &crate::auto_mode::said_in(&[Some(1)], &marks)[..],
+            [Said::External { from, .. }] if from == "robot"
+        ));
+    }
+
+    /// A long prompt that isn't a frame: the local bus's check stops at
+    /// its first bytes.
+    #[test]
+    fn a_long_non_frame_is_nobodys() {
+        let long = "x".repeat(1 << 20);
+        assert!(crate::bus::Transport.recognise(&long).is_none());
+        assert!(recognise(&long).is_none());
     }
 
     #[test]
