@@ -1510,7 +1510,7 @@ impl Session {
         }
         if let Some(r) = input.get("reply_to").and_then(serde_json::Value::as_str) {
             if crate::tailbus_peer::answers(input, r) {
-                self.answered.insert(&crate::tailbus_peer::Transport, r);
+                self.note_relayed_answer(&crate::tailbus_peer::Transport, r);
             }
         }
     }
@@ -1526,24 +1526,34 @@ impl Session {
         turn: &crate::relayed::Turn,
         sink: &mut dyn Sink,
     ) -> Result<()> {
-        self.begin_relayed(turn);
-        let r = self
-            .prompt_from(Origin::Engine, turn.prompt(), vec![], sink)
-            .await;
-        self.end_relayed();
-        r
+        let g = self.relayed(turn);
+        g.0.prompt_from(Origin::Engine, turn.prompt(), vec![], sink)
+            .await
     }
 
-    /// Mark the turn about to run as `turn`'s.
-    fn begin_relayed(&mut self, turn: &crate::relayed::Turn) {
+    /// Mark the turn about to run as `turn`'s, until the guard returned
+    /// drops: when the turn ends, or when it is dropped partway (a
+    /// headless agent's request called off), so no later turn inherits
+    /// the marker or the sender on its permission prompts.
+    fn relayed(&mut self, turn: &crate::relayed::Turn) -> RelayedTurn<'_> {
         self.gate.set_origin(Some(turn.from().to_string()));
         self.relayed_turn = Some(turn.clone());
+        RelayedTurn(self)
     }
 
-    /// The relayed turn ended.
-    fn end_relayed(&mut self) {
-        self.gate.set_origin(None);
-        self.relayed_turn = None;
+    /// The messages from other agents this session answered, on every
+    /// transport: a handle sharing the session's set. A transport's own
+    /// reply tool takes one before the turn and records the answer its
+    /// model sends with [`crate::relayed::Answered::insert`], so the turn's
+    /// final text isn't sent as a second answer.
+    pub fn answers(&self) -> crate::relayed::Answered {
+        self.answered.clone()
+    }
+
+    /// Take message `id` on `transport` as answered (its model replied to
+    /// it, or its sender cancelled it): `false` when it was already.
+    pub fn note_relayed_answer(&self, transport: &dyn crate::relayed::Transport, id: &str) -> bool {
+        self.answered.insert(transport, id)
     }
 
     /// The running turn, when a local bus message started it.
@@ -1560,7 +1570,7 @@ impl Session {
     }
 
     /// Take `turn`'s message as answered: `false` when it was already.
-    pub fn relayed_answered(&mut self, turn: &crate::relayed::Turn) -> bool {
+    pub fn relayed_answered(&self, turn: &crate::relayed::Turn) -> bool {
         self.answered.answer(turn)
     }
 
@@ -1606,7 +1616,7 @@ impl Session {
     /// Take tailbus request `id` as answered, so nothing more is sent for
     /// it (its sender cancelled it).
     pub fn mark_tailbus_answered(&mut self, id: &str) {
-        self.answered.insert(&crate::tailbus_peer::Transport, id);
+        self.note_relayed_answer(&crate::tailbus_peer::Transport, id);
     }
 
     /// The set of cancelled tailbus requests, for a front end to add to
@@ -1618,7 +1628,7 @@ impl Session {
     /// Answer tailbus request `m` with `body`, once.
     pub async fn answer_tailbus(&mut self, m: &crate::tailbus_peer::Incoming, body: &str) {
         if self.tailbus_cancelled.lock().unwrap().contains(&m.id)
-            || !self.answered.insert(&crate::tailbus_peer::Transport, &m.id)
+            || !self.note_relayed_answer(&crate::tailbus_peer::Transport, &m.id)
         {
             return;
         }
@@ -1652,16 +1662,16 @@ impl Session {
             m.kind == crate::bus::Kind::Request,
             m.hop,
         );
-        self.begin_relayed(&turn);
-        let mut r = self
-            .prompt_from(Origin::Engine, turn.prompt(), vec![], sink)
-            .await;
+        let g = self.relayed(&turn);
+        let mut r =
+            g.0.prompt_from(Origin::Engine, turn.prompt(), vec![], sink)
+                .await;
         // Claude Code's background agents the turn started keep the request
         // open until they end, so their asks still reach its sender and the
         // answer is what the turn their reports start says (D109, Q2). The
         // sender is told why it waits.
         if r.is_ok() && m.kind == crate::bus::Kind::Request {
-            let (bus, id, hop) = (self.bus.clone(), m.id.clone(), m.hop);
+            let (bus, id, hop) = (g.0.bus.clone(), m.id.clone(), m.hop);
             let mut waiting = move |n: usize| {
                 let Some(bus) = bus.clone() else {
                     return;
@@ -1673,9 +1683,9 @@ impl Session {
                         .await;
                 });
             };
-            r = self.settle_claude(sink, &mut waiting).await;
+            r = g.0.settle_claude(sink, &mut waiting).await;
         }
-        self.end_relayed();
+        drop(g);
         if self.answered.owed(&turn) {
             let body = match &r {
                 Ok(()) => {
@@ -1856,7 +1866,7 @@ impl Session {
                     Ok(sent) => {
                         if s.kind == Kind::Response {
                             if let Some(r) = &s.reply_to {
-                                self.answered.insert(&crate::bus::Transport, r);
+                                self.note_relayed_answer(&crate::bus::Transport, r);
                             }
                         }
                         let lines: Vec<String> = sent
@@ -7551,6 +7561,18 @@ pub async fn complete(
         retry::Policy::default(),
     )
     .await
+}
+
+/// Holds a session while a turn another agent's message started runs
+/// ([`Session::relayed`]); dropped, it clears the turn's marker and the
+/// sender named on permission prompts, however the turn ended.
+struct RelayedTurn<'a>(&'a mut Session);
+
+impl Drop for RelayedTurn<'_> {
+    fn drop(&mut self) {
+        self.0.gate.set_origin(None);
+        self.0.relayed_turn = None;
+    }
 }
 
 /// Tells plugins about a turn dropped before it finished.

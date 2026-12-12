@@ -137,30 +137,41 @@ impl Turn {
 /// taken as answered (its sender cancelled it). Kept for the session's
 /// life: a model may answer a request it was told of before that request's
 /// own turn runs.
-#[derive(Debug, Default)]
-pub struct Answered(std::collections::HashSet<(&'static str, String)>);
+///
+/// A handle: clones share one set. A transport's own reply tool, which
+/// runs while the turn holds the session, records its answer through a
+/// clone it took before the turn ([`crate::session::Session::answers`]),
+/// as tailbus's front end holds the set of cancelled requests.
+#[derive(Debug, Default, Clone)]
+pub struct Answered(
+    std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(&'static str, String)>>>,
+);
 
 impl Answered {
+    fn set(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<(&'static str, String)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Take message `id` on `transport` as answered: `false` when it was
     /// already.
-    pub fn insert(&mut self, transport: &dyn Transport, id: &str) -> bool {
-        self.0.insert((transport.name(), id.to_string()))
+    pub fn insert(&self, transport: &dyn Transport, id: &str) -> bool {
+        self.set().insert((transport.name(), id.to_string()))
     }
 
     /// Whether message `id` on `transport` was answered.
     pub fn contains(&self, transport: &dyn Transport, id: &str) -> bool {
-        self.0.contains(&(transport.name(), id.to_string()))
+        self.set().contains(&(transport.name(), id.to_string()))
     }
 
     /// Whether `turn` still owes its sender an answer: it was a request,
     /// and nothing answered it yet.
     pub fn owed(&self, turn: &Turn) -> bool {
-        turn.reply_owed && !self.0.contains(&(turn.transport, turn.id.clone()))
+        turn.reply_owed && !self.set().contains(&(turn.transport, turn.id.clone()))
     }
 
     /// Take `turn`'s message as answered: `false` when it was already.
-    pub fn answer(&mut self, turn: &Turn) -> bool {
-        self.0.insert((turn.transport, turn.id.clone()))
+    pub fn answer(&self, turn: &Turn) -> bool {
+        self.set().insert((turn.transport, turn.id.clone()))
     }
 }
 
@@ -207,13 +218,20 @@ mod tests {
 
     /// The marker classifies each built-in transport's frame exactly as
     /// auto mode's classifier did before it (`Said::of_prompt`), for every
-    /// kind of message that starts a turn, with and without a place line:
+    /// kind of message either transport has, with and without a place line:
     /// no turn's classification changed.
     #[test]
     fn each_transports_turn_is_classified_as_of_prompt_classifies_its_frame() {
         use crate::bus::Kind as B;
         use crate::tailbus_peer::Kind as P;
-        for kind in [B::Request, B::Response, B::Progress] {
+        for kind in [
+            B::Request,
+            B::Progress,
+            B::Response,
+            B::Ask,
+            B::Answer,
+            B::Cancel,
+        ] {
             for via in [None, Some("tailbus: far@x")] {
                 let m = bus_message(kind, via);
                 for place in [None, Some("[Telchar: repo x]")] {
@@ -231,7 +249,16 @@ mod tests {
                 }
             }
         }
-        for kind in [P::Request, P::Response, P::Notice] {
+        for kind in [
+            P::Request,
+            P::Response,
+            P::Notice,
+            P::Progress,
+            P::Ask,
+            P::Answer,
+            P::Cancel,
+            P::Other("later".into()),
+        ] {
             let m = tailbus_message(kind.clone());
             let framed = crate::tailbus_peer::framed(&m);
             let t = Turn::new(
@@ -305,7 +332,7 @@ mod tests {
         assert_eq!(t.reply_target(None), None);
         assert_eq!((t.hop_of(true), t.hop_of(false)), (3, 2));
 
-        let mut a = Answered::default();
+        let a = Answered::default();
         assert!(a.owed(&t));
         assert!(a.answer(&t));
         assert!(!a.owed(&t));
@@ -317,7 +344,7 @@ mod tests {
     /// The same id on two transports is two messages.
     #[test]
     fn answered_ids_are_kept_per_transport() {
-        let mut a = Answered::default();
+        let a = Answered::default();
         assert!(a.insert(&crate::bus::Transport, "1"));
         assert!(a.contains(&crate::bus::Transport, "1"));
         assert!(!a.contains(&crate::tailbus_peer::Transport, "1"));

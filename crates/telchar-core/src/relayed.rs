@@ -71,7 +71,9 @@ impl Relayed {
 /// A transport that carries messages from other agents into a session.
 pub trait Transport: Sync {
     /// Its name, for logs and tests (`bus`, `tailbus`). Never sent to a
-    /// phone.
+    /// phone. Unique among transports: a running turn's marker
+    /// ([`Turn::by`]) and the answered messages ([`Answered`]) tell
+    /// transports apart by it.
     fn name(&self) -> &'static str;
 
     /// The message a stored prompt carried, when the prompt is exactly
@@ -281,6 +283,17 @@ mod tests {
         let stored = recognise(&crate::tailbus_peer::framed(&t)).unwrap();
         assert_eq!(stored.origin(), live.origin());
         assert_eq!(stored, live);
+    }
+
+    /// Transports are told apart by name (a turn's marker, the answered
+    /// messages): no two share one.
+    #[test]
+    fn transport_names_are_distinct() {
+        fake::register();
+        let names: Vec<&str> = all().iter().map(|t| t.name()).collect();
+        let distinct: std::collections::HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(distinct.len(), names.len(), "{names:?}");
+        assert!(names.len() > TRANSPORTS.len());
     }
 
     #[test]
