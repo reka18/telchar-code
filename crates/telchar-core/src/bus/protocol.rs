@@ -404,6 +404,26 @@ pub fn valid_name(name: &str) -> bool {
         && !name.contains("--")
 }
 
+/// The longest message id [`valid_id`] takes.
+pub const MAX_ID: usize = 64;
+
+/// Whether `id` has the form of a message id: ASCII letters and digits
+/// only, at most [`MAX_ID`]. Every id the broker makes ([`new_id`]) has it.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_ID && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Whether a message's sender and recipient names, id and `reply_to`
+/// have their plain forms ([`valid_name`], [`valid_id`]), the only forms
+/// the broker delivers (#327): the instructions a session's model gets
+/// with a message repeat some of them as they are.
+pub fn sound(m: &Message) -> bool {
+    valid_name(&m.from_name)
+        && valid_name(&m.to_name)
+        && valid_id(&m.id)
+        && m.reply_to.as_deref().is_none_or(valid_id)
+}
+
 /// Whether a request's `repo` and `task` (D110) can go on the bus: only on
 /// a request, each non-empty, at most [`MAX_TARGET`] bytes, with no control
 /// characters. What they name is the receiving agent's to check.
@@ -507,6 +527,30 @@ mod tests {
             &"a".repeat(MAX_NAME + 1),
         ] {
             assert!(!valid_name(bad), "{bad:?}");
+        }
+    }
+
+    /// #327: every id the broker makes is a [`valid_id`], and nothing but
+    /// letters and digits is.
+    #[test]
+    fn ids_are_plain() {
+        for _ in 0..200 {
+            let id = new_id();
+            assert!(valid_id(&id), "{id}");
+        }
+        assert!(valid_id("01ABC") && valid_id(&"A".repeat(MAX_ID)));
+        for bad in [
+            "",
+            "01A B",
+            "01A\n",
+            "01A\"",
+            "01A)",
+            "01A-B",
+            "０１",
+            "01É",
+            &"A".repeat(MAX_ID + 1),
+        ] {
+            assert!(!valid_id(bad), "{bad:?}");
         }
     }
 

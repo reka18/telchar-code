@@ -493,10 +493,26 @@ fn leave(state: &Shared, id: u64) {
     }
 }
 
+/// The messages waiting for `session` that the broker may deliver: a
+/// kept message whose names, id or `reply_to` aren't in their plain form
+/// ([`protocol::sound`], #327), such as a request an older Telchar's
+/// tailbus relay left (D101), is handled (acknowledged) unread instead.
+fn pending(st: &State, session: &str, requests: bool) -> anyhow::Result<Vec<Message>> {
+    let (keep, drop): (Vec<_>, Vec<_>) = st
+        .mailbox
+        .pending(session, requests)?
+        .into_iter()
+        .partition(protocol::sound);
+    for m in drop {
+        let _ = st.mailbox.set_state(&m.id, MsgState::Acked);
+    }
+    Ok(keep)
+}
+
 /// Send `id` (a member of `session`) every message waiting for it.
 fn flush(st: &State, id: u64, session: &str, requests: bool) {
     let Some(c) = st.conns.get(&id) else { return };
-    let Ok(pending) = st.mailbox.pending(session, requests) else {
+    let Ok(pending) = pending(st, session, requests) else {
         return;
     };
     for m in pending {
@@ -547,8 +563,11 @@ fn assign_name(
             return Err(format!("another running session is called {w}"));
         }
     }
+    // A kept name only in its plain form (#327).
     if let Some(n) = st.mailbox.name_of(session).ok().flatten() {
-        return Ok(n);
+        if valid_name(&n) {
+            return Ok(n);
+        }
     }
     Ok(derived_name(st, session, title))
 }
@@ -628,8 +647,7 @@ fn handle(state: &Shared, id: u64, rid: u64, req: Request) -> Reply {
                 (Role::Observer, Some(s)) => s,
                 (_, _) => member.session.clone(),
             };
-            st.mailbox
-                .pending(&s, true)
+            pending(&st, &s, true)
                 .map(|p| json!(p))
                 .map_err(|e| format!("{e:#}"))
         }
@@ -868,6 +886,10 @@ fn send(
 ) -> Result<Value, String> {
     if member.role == Role::Observer {
         return Err("an observer can't send".into());
+    }
+    // Only an id the broker made can be answered (#327).
+    if let Some(r) = reply_to.as_deref().filter(|r| !protocol::valid_id(r)) {
+        return Err(format!("{r:?} isn't a message id"));
     }
     // Only a request names a repository or worktree; the agent checks
     // what they name.
@@ -1165,6 +1187,11 @@ fn resolve(st: &State, to: &str) -> Result<(String, String), String> {
 
 /// Keep `m`, and send it at once if its recipient is running and takes it.
 fn store_and_deliver(st: &State, m: &Message) -> Result<bool, String> {
+    // Names and ids only in their plain forms (#327): checked before, so
+    // this is the last line.
+    if !protocol::sound(m) {
+        return Err("the message's names or ids aren't in their plain form".into());
+    }
     st.mailbox
         .insert(m, MsgState::Queued)
         .map_err(|e| format!("{e:#}"))?;
