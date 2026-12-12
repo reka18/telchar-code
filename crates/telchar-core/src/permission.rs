@@ -1457,6 +1457,28 @@ impl Gate {
     }
 }
 
+/// A plugin's answer, which no person saw: when "always" or "for this
+/// session" would have Claude Code save a file tool's rule with no path
+/// (every file, anywhere, the home folder included: a [`saves`] line
+/// [`everywhere`] marks, #301), it allows the call once and saves
+/// nothing. Only a person shown that line may save it.
+///
+/// [`saves`]: telchar_ai::claude_agent::relay::saves
+/// [`everywhere`]: telchar_ai::claude_agent::relay::everywhere
+fn unseen_saves(req: &Request, reply: Reply) -> Reply {
+    match reply {
+        Reply::Always(c) | Reply::Session(c)
+            if req
+                .save
+                .iter()
+                .any(|l| telchar_ai::claude_agent::relay::everywhere(l)) =>
+        {
+            Reply::Once(c)
+        }
+        r => r,
+    }
+}
+
 impl Gate {
     /// Ask the user about `req` as [`Gate::assert`] would once its rules
     /// leave it to the user, without judging it by any rule: for prompts
@@ -1475,7 +1497,7 @@ impl Gate {
             crate::plugin::active().permission(req)
         };
         let reply = match plugin {
-            Some(r) => r,
+            Some(r) => unseen_saves(req, r),
             None => self.asker.ask_racing(req, by.as_deref(), race)?,
         };
         Some(match (reply, by.is_some()) {
@@ -1496,10 +1518,12 @@ impl Gate {
         } else {
             crate::plugin::active().permission(req)
         };
-        let reply = plugin.unwrap_or_else(|| match &by {
-            Some(b) => self.asker.ask_for(req, b),
-            None => self.asker.ask(req),
-        });
+        let reply = plugin
+            .map(|r| unseen_saves(req, r))
+            .unwrap_or_else(|| match &by {
+                Some(b) => self.asker.ask_for(req, b),
+                None => self.asker.ask(req),
+            });
         match (reply, by.is_some()) {
             (Reply::Always(c), true) => Reply::Session(c),
             (r, _) => r,

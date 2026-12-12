@@ -417,10 +417,41 @@ fn applies(destination: &Value) -> &'static str {
 /// so.
 pub const SESSION: &str = "for this session";
 
-/// A rule in words: its text, and for a folder rule (`…/**`) that it's
-/// everything in that folder.
+/// What a bare allow rule for a file tool ([`FILE_TOOLS`]) covers, as its
+/// line says it (#301): with no path, `Read` or `Edit` is every file,
+/// the home folder included.
+pub const EVERYWHERE: &str = "every file anywhere on this computer";
+
+/// Claude Code's tools that work on files by path: `Read` and `Edit`
+/// ([`PATH_TOOLS`]) and the tools that use their rules. A rule for one of
+/// them with no path covers every file ([`EVERYWHERE`], #301).
+const FILE_TOOLS: &[&str] = &[
+    "Read",
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "Glob",
+    "Grep",
+    "LS",
+];
+
+/// Whether a [`saves`] line allows a file tool with no path: every file,
+/// anywhere ([`EVERYWHERE`], #301). Only a person who saw the line may
+/// answer a prompt that saves it.
+pub fn everywhere(line: &str) -> bool {
+    line.ends_with(&format!(", {EVERYWHERE}"))
+}
+
+/// A rule in words: its text; for a folder rule (`…/**`), that it's
+/// everything in that folder; and for a file tool's rule with no path,
+/// that it's every file, anywhere ([`EVERYWHERE`], #301).
 fn rule_words(rule: &Value) -> Option<String> {
     let text = rule_text(rule)?;
+    let bare = rule["ruleContent"].as_str().is_none_or(str::is_empty);
+    if bare && FILE_TOOLS.contains(&text.as_str()) {
+        return Some(format!("{text}, {EVERYWHERE}"));
+    }
     Some(match rule["ruleContent"].as_str() {
         Some(c) if c.ends_with("/**") => {
             let dir = c.trim_end_matches("/**");

@@ -761,3 +761,60 @@ fn property_no_shown_path_rule_reaches_root_or_home() {
     assert!(shown_count > 50, "{shown_count}");
     assert!(shown_count < 3000, "{shown_count}");
 }
+
+/// #301: a file tool's allow rule with no path is every file, anywhere,
+/// home included. It is still shown and sent, as Claude Code offers it,
+/// and its line says so in every place the save lines go (the terminal's
+/// option, a phone's `save`, a bus ask); "for this session" keeps it. A
+/// rule with a path reads as before, another tool's bare rule gets no
+/// such words, and a bare deny is still neither shown nor sent.
+#[test]
+fn a_bare_file_rule_says_it_is_every_file_anywhere() {
+    let l = layout();
+    let request = json!({"tool_name": "Read", "input": {"file_path": "/x/a.rs"},
+    "permission_suggestions": [
+        {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+         "rules": [{"toolName": "Read"}, rule("Edit", ""), {"toolName": "Grep"},
+                   rule("Read", "src/**")]},
+        {"type": "addRules", "behavior": "deny", "destination": "localSettings",
+         "rules": [{"toolName": "Write"}]},
+    ]});
+    let ask = ask_at(&request, Some(&l.home), Some(&l.work));
+    assert_eq!(
+        ask.save,
+        [
+            format!("in this project: allow Read, {EVERYWHERE}"),
+            format!("in this project: allow Edit, {EVERYWHERE}"),
+            format!("in this project: allow Grep, {EVERYWHERE}"),
+            "in this project: allow Read(src/**), everything in the folder src".to_string(),
+        ]
+    );
+    // Sent as Claude Code suggested it, never rewritten or dropped; the
+    // deny isn't sent.
+    assert_eq!(
+        ask.updates,
+        [
+            json!({"type": "addRules", "behavior": "allow", "destination": "localSettings",
+            "rules": [{"toolName": "Read"}, {"toolName": "Edit"}, {"toolName": "Grep"},
+                      rule("Read", "src/**")]})
+        ]
+    );
+    assert!(
+        !ask.save.iter().any(|l| l.contains("Write")),
+        "{:?}",
+        ask.save
+    );
+    let marked: Vec<bool> = ask.save.iter().map(|l| everywhere(l)).collect();
+    assert_eq!(marked, [true, true, true, false]);
+    // Another tool's bare rule gets no such words.
+    let other = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+        "rules": [{"toolName": "mcp__s__t"}]}]);
+    assert_eq!(
+        saves(other.as_array().unwrap()),
+        ["in this project: allow mcp__s__t"]
+    );
+    assert_eq!(
+        for_session(&ask.save)[0],
+        format!("for this session: allow Read, {EVERYWHERE}")
+    );
+}

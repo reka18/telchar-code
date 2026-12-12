@@ -1621,3 +1621,94 @@ async fn path_rules_are_checked_from_the_sessions_folder() {
         ])
     );
 }
+
+/// Answers every prompt with one reply, as a plugin may (no person sees
+/// it), and keeps what it was asked.
+struct AnswersFor(Reply, Arc<Mutex<Vec<Request>>>);
+
+impl telchar_core::plugin::Plugin for AnswersFor {
+    fn id(&self) -> &str {
+        "answers-for"
+    }
+    fn permission(&self, req: &Request) -> Option<Reply> {
+        self.1.lock().unwrap().push(req.clone());
+        Some(self.0.clone())
+    }
+}
+
+/// Takes the plugins away again, even when the test fails.
+struct NoPlugins;
+
+impl Drop for NoPlugins {
+    fn drop(&mut self) {
+        telchar_core::plugin::install(Vec::new());
+    }
+}
+
+/// #301: a plugin answers prompts with no person there. Its "always" or
+/// "for this session" to a prompt whose save lines hold a file tool's
+/// rule with no path (every file, anywhere) allows the call once and
+/// saves nothing; with no such rule, it saves Claude Code's rules as
+/// before. The person's prompt is never shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugins_answer_never_saves_a_bare_file_rule() {
+    let _serial = serial();
+    let _reset = NoPlugins;
+    let bare = json!([
+        {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+         "rules": [{"toolName": "Read"}, {"toolName": "Bash", "ruleContent": "npm test:*"}]},
+    ]);
+    let scoped = json!([
+        {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+         "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}]},
+    ]);
+    for (reply, suggestions, saved) in [
+        (Reply::Always(None), bare.clone(), false),
+        (Reply::Session(None), bare, false),
+        (Reply::Always(None), scoped, true),
+    ] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        telchar_core::plugin::install(vec![Arc::new(AnswersFor(reply.clone(), seen.clone()))]);
+        let mut script = permission_script();
+        let mut ask = can_use_bash();
+        ask["request"]["permission_suggestions"] = suggestions;
+        script[1].replies[2] = ask;
+        let e = start(script);
+        let l = loaded(e.dir.path());
+        let asker = Arc::new(Recording {
+            reply: Reply::Reject(None),
+            asked: Mutex::default(),
+        });
+        let mut s = Session::new(
+            &l,
+            e.dir.path().to_path_buf(),
+            options(),
+            asker.clone(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(prompt(&mut s, "Run the tests.").await.text, "DONE");
+        let answer = answer_to(&e.fake.run(0), "perm-1");
+        close().await;
+        check(&e.fake);
+        assert!(asker.asked.lock().unwrap().is_empty(), "{reply:?}");
+        let asked = seen.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{reply:?}");
+        assert_eq!(answer["behavior"], "allow", "{reply:?}: {answer}");
+        assert_eq!(
+            answer.get("updatedPermissions").is_some(),
+            saved,
+            "{reply:?}: {answer}"
+        );
+        if !saved {
+            assert!(
+                asked[0]
+                    .save
+                    .iter()
+                    .any(|l| l.ends_with("allow Read, every file anywhere on this computer")),
+                "{:?}",
+                asked[0].save
+            );
+        }
+    }
+}

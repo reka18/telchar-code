@@ -3633,6 +3633,40 @@ mod tests {
         );
     }
 
+    /// #301: Claude Code's `Read` allow with no path is offered as Claude
+    /// Code offers it, and option 2 says it is every file, anywhere; a
+    /// rule with a path reads as before, and a bare deny isn't shown.
+    #[test]
+    fn a_bare_read_rule_says_it_is_every_file_anywhere() {
+        let request = serde_json::json!({"tool_name": "Read", "input": {"file_path": "/w/a.rs"},
+        "permission_suggestions": [
+            {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+             "rules": [{"toolName": "Read"}]},
+            {"type": "addRules", "behavior": "allow", "destination": "session",
+             "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}]},
+            {"type": "addRules", "behavior": "deny", "destination": "localSettings",
+             "rules": [{"toolName": "Edit"}]},
+        ]});
+        let mut a = App::new();
+        relayed(&mut a, request, None);
+        let rows = screen(&a, 100, 30);
+        let s = rows.join("\n");
+        let text = dialog_text(&rows);
+        assert!(s.contains("2. Yes, and don't ask again for:"), "{s}");
+        assert!(
+            has(
+                &text,
+                "in this project: allow Read, every file anywhere on this computer"
+            ),
+            "{s}"
+        );
+        assert!(
+            has(&text, "for this session: allow Bash(npm test:*)"),
+            "{s}"
+        );
+        assert!(!text.contains("allowEdit"), "{s}");
+    }
+
     /// D108: when only "for this session" can be answered, option 2 says
     /// each of Claude Code's rules is for this session, never "in this
     /// project" or "always", and answers "for this session".
