@@ -714,7 +714,7 @@ async fn a_cancel_withdraws_an_open_ask_and_drops_a_waiting_request() {
         );
     let m = Model::start(script).await;
     e.config(&m.url, json!({"remote": {"prompt_timeout": 0}}));
-    let agent = start(&e, "api", &[]);
+    let mut agent = start(&e, "api", &[]);
     agent.wait_for("started as api").await;
     let ui = member(&e, "ses_ui", Some(SessionKind::Interactive)).await;
     let mut rx = ui.incoming().unwrap();
@@ -724,7 +724,25 @@ async fn a_cancel_withdraws_an_open_ask_and_drops_a_waiting_request() {
     let w = next(&mut rx, Kind::Answer).await;
     assert_eq!(w.reply_to.as_deref(), Some(ask.id.as_str()));
     assert!(w.body.contains("called off"), "{}", w.body);
-    agent.wait_for(&format!("stopped request {id}")).await;
+    // A failure says what else reached the UI and how far the turn got
+    // with the model (#330): whether it went on past the refused read.
+    agent
+        .wait_for_or(&format!("stopped request {id}"), || {
+            let mut later = Vec::new();
+            while let Ok(x) = rx.try_recv() {
+                later.push(format!("{:?} {} to {:?}: {}", x.kind, x.id, x.reply_to, x.body));
+            }
+            format!(
+                "The UI got ask {} and its withdrawal {}, then: {later:#?}\nThe model's requests, by rule: {:?}",
+                ask.id,
+                w.id,
+                m.seen()
+                    .iter()
+                    .map(|s| s.rule.clone().unwrap_or_else(|| "(none)".into()))
+                    .collect::<Vec<_>>()
+            )
+        })
+        .await;
     assert!(ui.wait(Duration::from_secs(1), Some(&id)).await.is_none());
     assert!(!results(&m, "r").contains("alpha-secret"));
 
