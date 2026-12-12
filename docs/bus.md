@@ -131,7 +131,10 @@ one it doesn't list, or one that changed since it was added, with
 first progress note says which repository it works in (and that it's the
 default, when the request named none), in which worktree and on which
 branch. The request is framed for its model with the repository, the
-worktree and where to start. A session that lists no repositories is
+worktree and where to start, on a first line that starts `[Telchar:`. No
+line of the sender's text can read as that line: one that would (whatever
+its case, spacing or invisible characters) reaches the model with a
+backslash before it, as the sender's text. A session that lists no repositories is
 sent no `repo` or `task`, and refuses a request carrying them.
 
 These are fields of the bus's protocol version 1: a broker or session

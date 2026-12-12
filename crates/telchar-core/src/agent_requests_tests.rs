@@ -1001,6 +1001,7 @@ fn the_note_and_the_frame_say_where_the_request_runs() {
         "{place}"
     );
     assert!(place.contains(&wt.start.display().to_string()), "{place}");
+    assert!(place.starts_with(crate::bus::PLACE_MARK), "{place}");
     // A transcript rebuilt from the stored frame shows the place line at
     // the top of the body, never hidden (#144).
     let msg = crate::bus::Message {
