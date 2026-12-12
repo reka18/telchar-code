@@ -147,6 +147,8 @@ pub enum Status {
     NeedsKey,
     /// Another kind of server answers at a local provider's address.
     NotThisServer,
+    /// An oMLX cluster's head can't be used yet, and why (D122).
+    Blocked(String),
     /// Needs a sign-in or key first.
     SignIn,
 }
@@ -173,12 +175,38 @@ fn how(state: &State) -> String {
 /// Every provider: the ones the sign-in picker knows (with their state)
 /// and the local servers, never a disabled one.
 pub fn providers(cfg: &Config, choices: &[Choice]) -> Vec<Provider> {
+    let role = telchar_core::providers::omlx_cluster::detect(cfg);
+    providers_as(cfg, choices, &role)
+}
+
+/// [`providers`], on a Mac that is `role` in an oMLX cluster (D122): on a
+/// worker, `oMLX cluster (<head>)` takes the place of `oMLX (local)`; on
+/// the head, the `omlx` row reads `oMLX cluster (this Mac)`.
+pub fn providers_as(
+    cfg: &Config,
+    choices: &[Choice],
+    role: &telchar_core::providers::omlx_cluster::Role,
+) -> Vec<Provider> {
     use telchar_core::providers::local::{self, Probe};
-    let locals = local::providers(cfg);
+    use telchar_core::providers::omlx_cluster::{self as cluster, Role};
+    let mut locals = local::providers(cfg);
+    let cluster_listed = cluster::listed(cfg, role);
+    locals.retain(|p| p != cluster::ID || cluster_listed);
+    if cluster_listed && !locals.iter().any(|p| p == cluster::ID) {
+        locals.push(cluster::ID.to_string());
+    }
+    // A worker's own server can't serve the cluster's models (507).
+    if role.worker() {
+        locals.retain(|p| p != "omlx");
+    }
     let mut out: Vec<Provider> = Vec::new();
     for c in choices {
         // A local server's row says how it answered (below).
-        if cfg.provider_disabled(&c.id) || locals.contains(&c.id) {
+        if cfg.provider_disabled(&c.id)
+            || locals.contains(&c.id)
+            || (c.id == cluster::ID && !cluster_listed)
+            || (c.id == "omlx" && role.worker())
+        {
             continue;
         }
         let ready = c.state.signed_in();
@@ -202,7 +230,9 @@ pub fn providers(cfg: &Config, choices: &[Choice]) -> Vec<Provider> {
     for pid in cfg.providers.keys() {
         if cfg.provider_disabled(pid)
             || out.iter().any(|p| &p.id == pid)
-            || telchar_core::providers::local::providers(cfg).contains(pid)
+            || locals.contains(pid)
+            || (pid == "omlx" && role.worker())
+            || pid == cluster::ID
         {
             continue;
         }
@@ -225,10 +255,14 @@ pub fn providers(cfg: &Config, choices: &[Choice]) -> Vec<Provider> {
             .iter()
             .find(|c| c.id == pid && c.state.signed_in())
             .map(|c| how(&c.state));
-        let name = cfg
-            .provider(&pid)
-            .and_then(|p| p.name)
-            .unwrap_or_else(|| pid.clone());
+        let name = match (pid.as_str(), role) {
+            ("omlx", Role::Head) => cluster::HEAD_ROW.to_string(),
+            (cluster::ID, r) if r.row_name().is_some() => r.row_name().unwrap_or_default(),
+            _ => cfg
+                .provider(&pid)
+                .and_then(|p| p.name)
+                .unwrap_or_else(|| pid.clone()),
+        };
         // A local server lists models only when it answers.
         let n = cfg
             .live_account(&pid)
@@ -242,6 +276,13 @@ pub fn providers(cfg: &Config, choices: &[Choice]) -> Vec<Provider> {
         let status = match local::probe(&pid) {
             Some(Probe::NeedsKey) => Status::NeedsKey,
             Some(Probe::NotThisServer) => Status::NotThisServer,
+            // What keeps an oMLX cluster's head from being used, in plain
+            // words (D122).
+            Some(Probe::Failed(why)) if pid == cluster::ID && n == 0 => Status::Blocked(
+                why.strip_prefix(&format!("{}: ", cluster::NAME))
+                    .unwrap_or(&why)
+                    .to_string(),
+            ),
             // With a key, a server that listed models is ready.
             _ => match key {
                 Some(how) if n > 0 => Status::Ready(how),
@@ -265,7 +306,7 @@ pub fn provider_items(list: &[Provider], current: &str) -> Vec<PickItem> {
         Status::Ready(_) => 0,
         Status::Local(n) if *n > 0 => 1,
         Status::NeedsKey => 1,
-        Status::Local(_) | Status::NotThisServer => 2,
+        Status::Local(_) | Status::NotThisServer | Status::Blocked(_) => 2,
         Status::SignIn => 3,
     };
     let mut sorted: Vec<&Provider> = list.iter().collect();
@@ -285,6 +326,7 @@ pub fn provider_items(list: &[Provider], current: &str) -> Vec<PickItem> {
                 Status::Local(n) => format!("local{}", count(*n)),
                 Status::NeedsKey => "local · needs a key".into(),
                 Status::NotThisServer => "local · not this server".into(),
+                Status::Blocked(why) => format!("local · {why}"),
                 Status::SignIn => "sign in".into(),
             };
             let detail = if telchar_core::providers::verified::verified(&p.id) {

@@ -1639,6 +1639,11 @@ pub const SETTINGS_DROPPED: &[&str] = &[
     "quota",
     "cache",
     "plugin",
+    // An oMLX cluster's head, confirmed addresses and tunnel yes (D122):
+    // only the user's own runs find and use the head.
+    "head",
+    "vouched",
+    "tunnel",
 ];
 
 /// Settings that hold a URL.
@@ -1798,6 +1803,11 @@ pub const OWN_SETTINGS_DROPPED: &[&str] = &[
     "service_key",
     "query_params",
     "plugin",
+    // An oMLX cluster's head, confirmed addresses and tunnel yes (D122):
+    // an agent can't use the cluster yet, so they stay out of its copy.
+    "head",
+    "vouched",
+    "tunnel",
 ];
 
 /// The parts of the agent's own provider entry kept besides

@@ -351,6 +351,8 @@ fn methods_known(id: &str) -> Option<()> {
         "anthropic",
         // A local server, but its key is entered here: always offered.
         "omlx",
+        // An oMLX cluster's head (D122): offered on a cluster's worker.
+        super::omlx_cluster::ID,
         claude_agent::ID,
         chatgpt::ID,
         xai::ID,
@@ -384,8 +386,13 @@ pub fn choices(config: &Config, file: &Path, env: &Env) -> Vec<Choice> {
     ids.extend(crate::auth::providers_in(file));
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(id.clone()));
+    // An oMLX cluster is offered where it's listed, or its key was saved.
+    let cluster = super::omlx_cluster::detect(config);
+    let cluster_listed = super::omlx_cluster::listed(config, &cluster)
+        || crate::auth::entry_in(file, super::omlx_cluster::ID).is_some();
     ids.into_iter()
         .filter(|id| id != vertex::ANTHROPIC_ID)
+        .filter(|id| cluster_listed || id != super::omlx_cluster::ID)
         .filter_map(|id| {
             let p = config.provider(&id).unwrap_or_default();
             let st = state(&id, &p, file, env);
@@ -399,10 +406,18 @@ pub fn choices(config: &Config, file: &Path, env: &Env) -> Vec<Choice> {
                 claude_agent::ID => "Claude Pro/Max (Claude Code)".to_string(),
                 _ => p.name.clone().unwrap_or_else(|| id.clone()),
             };
+            let note = match id.as_str() {
+                // The key is the head's, named (D122).
+                super::omlx_cluster::ID => Some(format!(
+                    "Paste the API key from the oMLX settings on the cluster's head, {} (oMLX app → Settings there, or ~/.omlx/settings.json auth.api_key); a worker's key won't work.",
+                    cluster.head().map(|h| h.name.as_str()).unwrap_or("the head")
+                )),
+                _ => note(&id, env),
+            };
             Some(Choice {
                 methods: methods(&id, &p, env),
                 key_page: key_page(&id),
-                note: note(&id, env),
+                note,
                 state: st,
                 name,
                 id,

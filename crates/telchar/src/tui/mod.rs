@@ -25,6 +25,7 @@ mod bridge;
 mod browse_host;
 mod browser;
 mod bus_host;
+mod cluster_host;
 mod complete;
 mod context_host;
 mod diff;
@@ -212,6 +213,9 @@ struct Runner {
     /// used in this run, and saved only once a key works there (see
     /// `local_host`).
     pending_base: std::collections::HashMap<String, String>,
+    /// An oMLX cluster question waiting for its answer (see
+    /// `cluster_host`).
+    cluster_ask: Option<cluster_host::Ask>,
     /// Local servers being asked because the user chose one: what's
     /// pasted meanwhile, with no dialog open, waits for the dialog that
     /// answer may open (its key entry), not the prompt (see `local_host`).
@@ -1406,6 +1410,17 @@ impl Runner {
         else {
             return Err(anyhow!("unknown provider {pid:?}; /provider lists them"));
         };
+        // An oMLX cluster's head is looked for (D122) until a route to it
+        // is in use and it listed its models.
+        if p.id == telchar_core::providers::omlx_cluster::ID
+            && telchar_core::providers::omlx_cluster::configured_base(&self.loaded.config).is_none()
+            && (telchar_core::providers::omlx_cluster::current_base().is_none()
+                || !matches!(p.status, provider_pick::Status::Ready(_))
+                || p.models == 0)
+        {
+            self.connect_cluster();
+            return Ok(());
+        }
         // A local server is asked now, with its key: it may have just
         // started, or want a key, or be on another port.
         if self.is_local_provider(&p.id) {
@@ -1723,6 +1738,8 @@ impl Runner {
             Pick::SharedOverwrite => self.shared_overwrite_picked(&id),
             Pick::Artifact => self.artifact_open(&id),
             Pick::ArtifactOverwrite => self.artifact_overwrite_picked(&id),
+            Pick::ClusterHead if self.idle_or_say() => self.cluster_head_picked(&id),
+            Pick::ClusterConfirm => self.cluster_confirm_picked(&id),
             // A provider without listed models: let the user type the model.
             Pick::Model if id.ends_with('/') => self.app.input.set(format!("/model {id}")),
             // A Claude Code model with no Claude Code here: the API or a
@@ -1765,7 +1782,8 @@ impl Runner {
             | Pick::ContextStore
             | Pick::ContextSession
             | Pick::ContextMode
-            | Pick::ContextConfirm => {}
+            | Pick::ContextConfirm
+            | Pick::ClusterHead => {}
         }
         Ok(())
     }
@@ -2884,6 +2902,7 @@ impl Runner {
                 }
             }
             Ev::Connected(c) => self.connected(c),
+            Ev::ClusterRoute(r) => self.cluster_routed(*r),
             Ev::LocalModels => {
                 let kind = match self.app.modal() {
                     Some(Modal::Picker(p)) => Some(p.kind),
@@ -3544,6 +3563,7 @@ async fn run_in(
         after_claude_setup: false,
         handoff: None,
         pending_base: Default::default(),
+        cluster_ask: None,
         connecting: 0,
         held_pastes: Vec::new(),
         diffs: settings::Diffs::default(),

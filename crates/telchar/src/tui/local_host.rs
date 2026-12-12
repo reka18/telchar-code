@@ -129,6 +129,11 @@ impl Runner {
         }
     }
 
+    /// Ask `pid`'s server at `base`, as chosen in `/provider`.
+    pub(super) fn connect_local_at(&mut self, pid: &str, base: &str) {
+        self.connect_at(pid, base, Why::Choose);
+    }
+
     fn connect_at(&mut self, pid: &str, base: &str, why: Why) {
         if why == Why::Choose {
             self.app
@@ -275,8 +280,9 @@ impl Runner {
             )),
             Probe::Listed(_) => {
                 // A key that worked vouches for the address: later
-                // listings send it there.
-                if c.keyed {
+                // listings send it there. An oMLX cluster saves its head's
+                // id instead, never an address (D122).
+                if c.keyed && pid != telchar_core::providers::omlx_cluster::ID {
                     self.save_base(&pid, &c.base);
                 }
                 if let Err(e) = self.choose_provider(&pid) {

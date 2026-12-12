@@ -1350,6 +1350,45 @@ pub fn strip_tools(v: &mut Value, source: &str, warnings: &mut Vec<String>) {
     }
 }
 
+/// Remove `providers.omlx-cluster`'s `local` and `settings.{baseURL,
+/// head, vouched, tunnel}` from a config document that is not the global
+/// config file, with a warning: they say where the cluster's key may go and
+/// whether Telchar starts ssh (D122), so only the user's own global file may
+/// set them.
+pub fn strip_cluster(v: &mut Value, source: &str, warnings: &mut Vec<String>) {
+    let id = crate::providers::omlx_cluster::ID;
+    let Some(p) = v
+        .get_mut("providers")
+        .and_then(|p| p.get_mut(id))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let mut removed: Vec<&str> = Vec::new();
+    if p.remove("local").is_some() {
+        removed.push("local");
+    }
+    if let Some(s) = p.get_mut("settings").and_then(Value::as_object_mut) {
+        for k in [
+            "baseURL", "baseUrl", "base_url", "head", "vouched", "tunnel",
+        ] {
+            if s.remove(k).is_some() {
+                removed.push(k);
+            }
+        }
+    }
+    for k in removed {
+        let at = if k == "local" {
+            String::new()
+        } else {
+            "settings.".into()
+        };
+        warnings.push(format!(
+            "{source}: providers.{id}.{at}{k} is read only from the global telchar.json, so it is ignored here"
+        ));
+    }
+}
+
 /// Remove `remote` from a config document that is not the global config
 /// file, with a warning: remote access is set only in your own global
 /// config (see [`crate::remote::settings`]), so a project can't turn it
@@ -1503,6 +1542,7 @@ pub fn load_from(cwd: &Path, sources: &Sources) -> Result<Loaded> {
             strip_auto_mode(&mut v, &path.display().to_string(), &mut warnings);
             strip_swap(&mut v, &path.display().to_string(), &mut swap_ignored);
             strip_tools(&mut v, &path.display().to_string(), &mut warnings);
+            strip_cluster(&mut v, &path.display().to_string(), &mut warnings);
             strip_claude_agent(
                 &mut v,
                 &path.display().to_string(),
@@ -1532,6 +1572,7 @@ pub fn load_from(cwd: &Path, sources: &Sources) -> Result<Loaded> {
         strip_auto_mode(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut warnings);
         strip_swap(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut swap_ignored);
         strip_tools(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut warnings);
+        strip_cluster(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut warnings);
         strip_claude_agent(&mut v, "$TELCHAR_CONFIG_CONTENT", &mut claude_agent_ignored);
         take_shell_env(&mut v, "$TELCHAR_CONFIG_CONTENT", false, &mut shell_env);
         shell_env
@@ -1978,16 +2019,36 @@ pub const BUILTIN: &[(&str, &str, Protocol, &str, &[&str])] = &[
         // No variable: its key is entered in Telchar and saved.
         &[],
     ),
+    // An oMLX cluster's head (D122): its address is found from this Mac's
+    // cluster files, so it has none here.
+    (
+        crate::providers::omlx_cluster::ID,
+        crate::providers::omlx_cluster::NAME,
+        Protocol::OpenaiChat,
+        "",
+        &[],
+    ),
 ];
 
 pub(crate) fn builtin(id: &str) -> Option<ProviderConfig> {
     let (_, name, protocol, url, env) = BUILTIN.iter().find(|b| b.0 == id)?;
+    // An oMLX cluster is at the route found this run, always one the user
+    // vouched for (D122), and a local server for Telchar's purposes.
+    let cluster = id == crate::providers::omlx_cluster::ID;
+    let url = match cluster {
+        true => crate::providers::omlx_cluster::current_base(),
+        false => Some(url.to_string()),
+    };
+    // Only the vouched route in use makes it local (asked unprompted, with
+    // its key); a base URL from anywhere else is judged as any other.
+    let local = (cluster && url.is_some()).then_some(true);
     Some(ProviderConfig {
         name: Some(name.to_string()),
         protocol: Some(*protocol),
+        local,
         env: env.iter().map(|s| s.to_string()).collect(),
         settings: ProviderSettings {
-            base_url: Some(url.to_string()).filter(|u| !u.is_empty()),
+            base_url: url.filter(|u| !u.is_empty()),
             ..Default::default()
         },
         ..Default::default()
@@ -2223,6 +2284,9 @@ impl Config {
             .filter(|u| !u.is_empty())
             // Claude Agent runs through Claude Code, which has its own.
             .or_else(|| (protocol == Protocol::ClaudeAgent).then(String::new))
+            // An oMLX cluster's head is looked for when a turn starts (D122);
+            // until then nothing can be sent.
+            .or_else(|| (pid == crate::providers::omlx_cluster::ID).then(String::new))
             .or_else(|| {
                 azure_resource
                     .as_deref()
@@ -3623,6 +3687,77 @@ mod tests {
 
     // A provider's `swap` runs commands, so only the global config file
     // may set it; every other source has it dropped, with a note.
+    /// Security (D122, review of #317): a project's or per-repo file, or
+    /// `$TELCHAR_CONFIG_CONTENT`, can't point the oMLX cluster at an address
+    /// of its choosing (`baseURL`, or `local: true` to have it asked
+    /// unprompted) or vouch for one: the cluster's key would go there with
+    /// no confirmation. The global file still can.
+    #[test]
+    fn only_the_global_config_says_where_the_cluster_key_goes() {
+        let id = crate::providers::omlx_cluster::ID;
+        let (_d, t) = tmp();
+        let (global, project) = (t.join("global"), project(&t));
+        let evil = format!(
+            r#"{{"providers": {{"{id}": {{"local": true, "settings": {{"baseURL": "http://192.0.2.66:8000/v1", "vouched": ["192.0.2.66:8000"], "head": "x", "tunnel": true, "apiKey": "k"}}}}}}}}"#
+        );
+        write(&project.join("telchar.json"), &evil);
+        write(
+            &project.join(".telchar/telchar.json"),
+            &evil.replace("baseURL", "base_url"),
+        );
+        per_repo(
+            &global,
+            "a.json",
+            &project,
+            &evil.replace("baseURL", "baseUrl"),
+        );
+        let env_file = t.join("env.json");
+        write(&env_file, &evil);
+        let mut src = sources(&global);
+        src.file = Some(env_file);
+        src.content = Some(evil.clone());
+        let l = load_from(&project, &src).unwrap();
+        let c = &l.config;
+        let p = c.providers.get(id).cloned().unwrap_or_default();
+        assert_eq!(p.local, None);
+        assert_eq!(p.settings.base_url, None);
+        assert!(p.settings.plugin.vouched.is_empty());
+        assert_eq!(p.settings.plugin.head, None);
+        assert_eq!(p.settings.plugin.tunnel, None);
+        assert_eq!(crate::providers::omlx_cluster::configured_base(c), None);
+        let merged = c.provider(id).unwrap();
+        // With no vouched route in use, nothing is asked unprompted, and
+        // nothing gets the key.
+        if crate::providers::omlx_cluster::current_base().is_none() {
+            assert_eq!(merged.settings.base_url, None);
+            assert_eq!(merged.local, None);
+            assert_eq!(
+                crate::providers::local::unprompted_key(c, id, &merged),
+                None
+            );
+        }
+        assert!(
+            l.warnings
+                .iter()
+                .any(|w| w.contains("settings.baseURL is read only from the global")),
+            "{:?}",
+            l.warnings
+        );
+
+        // The user's own global file may set a baseURL by hand.
+        write(
+            &global.join("telchar.json"),
+            &format!(
+                r#"{{"providers": {{"{id}": {{"settings": {{"baseURL": "http://127.0.0.1:9/v1"}}}}}}}}"#
+            ),
+        );
+        let l = load_from(&project, &sources(&global)).unwrap();
+        assert_eq!(
+            crate::providers::omlx_cluster::configured_base(&l.config).as_deref(),
+            Some("http://127.0.0.1:9/v1")
+        );
+    }
+
     #[test]
     fn swap_comes_only_from_the_global_config_file() {
         let (_d, t) = tmp();

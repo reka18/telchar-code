@@ -5,6 +5,8 @@
 # session buckets beside it (D105), are in those folders too.
 # TELCHAR_NO_NOTIFY keeps a test that starts a real host from posting to
 # the developer's Notification Center.
+# OMLX_BASE_PATH (oMLX's own variable) keeps the oMLX cluster files Telchar
+# reads (D122) under target/ too, never the developer's ~/.omlx.
 [env]
 TELCHAR_NO_NOTIFY = { value = "1", force = true }
 TELCHAR_DB = { value = "", force = true }
@@ -12,3 +14,4 @@ XDG_CONFIG_HOME = { value = "target/test-xdg/config", relative = true, force = t
 XDG_DATA_HOME = { value = "target/test-xdg/data", relative = true, force = true }
 XDG_STATE_HOME = { value = "target/test-xdg/state", relative = true, force = true }
 XDG_CACHE_HOME = { value = "target/test-xdg/cache", relative = true, force = true }
+OMLX_BASE_PATH = { value = "target/test-xdg/omlx", relative = true, force = true }

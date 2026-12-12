@@ -6967,6 +6967,12 @@ impl Session {
         // Pick up tool and prompt lists a server announced as changed.
         self.mcp.refresh().await;
         self.auto_route = self.route_auto().await;
+        // An oMLX cluster's head is reached at the route found this run,
+        // looked for now when there is none yet (D122).
+        self.cluster_route().await?;
+        // At most once per step: the route to an oMLX cluster's head found
+        // again after a request couldn't reach it.
+        let mut rerouted = false;
         // At most once per step: the request without the refused search.
         let mut search_retried = false;
         'build: loop {
@@ -7052,16 +7058,43 @@ impl Session {
                         let guidance = chatgpt
                             .then(|| crate::providers::chatgpt::guidance(&text))
                             .flatten();
-                        let e = match guidance {
-                            Some(g) => anyhow!("{g}\n{text}"),
-                            None => anyhow!(
-                                "{}",
-                                retry::explain(
-                                    &e,
-                                    &retry::Target::of(&self.model, Some(&self.loaded.config))
+                        let cluster = self.model.provider_id == crate::providers::omlx_cluster::ID
+                            && crate::providers::omlx_cluster::configured_base(&self.loaded.config)
+                                .is_none();
+                        let unreachable = matches!(e, telchar_ai::Error::Transport(_));
+                        // A 507 from a head no deployment file named: it may
+                        // not be the head (D122).
+                        let cluster_note = match &e {
+                            telchar_ai::Error::Status { status: 507, .. } if cluster => {
+                                crate::providers::omlx_cluster::on_insufficient_storage(
+                                    &self.loaded.config,
                                 )
-                            ),
+                            }
+                            _ => None,
                         };
+                        let explained = retry::explain(
+                            &e,
+                            &retry::Target::of(&self.model, Some(&self.loaded.config)),
+                        );
+                        let e = match (cluster_note, guidance) {
+                            (Some(n), _) => anyhow!("{n}\n{explained}"),
+                            (None, Some(g)) => anyhow!("{g}\n{text}"),
+                            (None, None) => anyhow!("{explained}"),
+                        };
+                        // The head couldn't be reached after the retries: its
+                        // route is found again, once, and the request sent
+                        // there with the retries anew; never to this Mac's
+                        // own server (D122).
+                        if wait.is_none() && cluster && unreachable && !rerouted {
+                            rerouted = true;
+                            let base = crate::providers::omlx_cluster::reroute(&self.loaded.config)
+                                .await
+                                .map_err(|why| anyhow!("{why}\n{e}"))?;
+                            self.model.provider.base_url = base;
+                            policy =
+                                retry::Policy::default().for_protocol(self.model.provider.protocol);
+                            continue;
+                        }
                         let Some(wait) = wait else {
                             let kept = failed_partial(partial.map(|p| p.parts).unwrap_or_default());
                             if !kept.is_empty() {
@@ -7080,6 +7113,32 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// On an oMLX cluster (D122): the route to its head this run found, or
+    /// one found now without asking (a confirmed address, or Telchar's own
+    /// tunnel after an earlier yes); else why there is none. A `baseURL`
+    /// set by hand is used as it is.
+    async fn cluster_route(&mut self) -> Result<()> {
+        use crate::providers::omlx_cluster as cluster;
+        if self.model.provider_id != cluster::ID
+            || cluster::configured_base(&self.loaded.config).is_some()
+        {
+            return Ok(());
+        }
+        // A route through Telchar's own tunnel is used only while the
+        // tunnel is still its ssh's.
+        let base = match cluster::current_base().filter(|_| cluster::check_current()) {
+            Some(b) => b,
+            None => cluster::prepare(&self.loaded.config, &cluster::Places::real())
+                .await
+                .map_err(|n| anyhow!(n.message()))?
+                .map(|r| r.base())
+                .or_else(cluster::current_base)
+                .ok_or_else(|| anyhow!("{} has no address", cluster::NAME))?,
+        };
+        self.model.provider.base_url = base;
+        Ok(())
     }
 
     async fn attempt(
