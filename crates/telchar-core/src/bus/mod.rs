@@ -37,6 +37,8 @@ use std::io;
 use std::path::{Component, PathBuf};
 use std::sync::RwLock;
 
+use crate::relayed::frame::{self, breaks, reads_as, Tag};
+
 pub use client::{Bus, Joined};
 pub use protocol::{Kind, Member, Message, Peer, PeerRepo, Role, SessionKind};
 
@@ -327,139 +329,27 @@ fn frame(m: &Message, place: Option<&str>, format: Format) -> String {
     format!("{open}\n</bus-message>\n\n{how}")
 }
 
-/// Unicode's mandatory line breaks: each starts a line for a reader.
-fn breaks(c: char) -> bool {
-    matches!(
-        c,
-        '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'
-    )
-}
-
-/// Characters a reader doesn't see, or sees only as space: whitespace,
-/// control and format (Cf) characters, fillers, variation selectors and
-/// the blank braille pattern. Skipped when deciding whether a line reads
-/// as [`PLACE_MARK`].
-fn unseen(c: char) -> bool {
-    c.is_whitespace()
-        || c.is_control()
-        || matches!(
-            c,
-            // Format (Cf) characters, Unicode 16.
-            '\u{00AD}'
-                | '\u{0600}'..='\u{0605}'
-                | '\u{061C}'
-                | '\u{06DD}'
-                | '\u{070F}'
-                | '\u{0890}'..='\u{0891}'
-                | '\u{08E2}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{110BD}'
-                | '\u{110CD}'
-                | '\u{13430}'..='\u{1343F}'
-                | '\u{1BCA0}'..='\u{1BCA3}'
-                | '\u{1D173}'..='\u{1D17A}'
-                | '\u{E0000}'..='\u{E007F}'
-                // Others shown as nothing or blank.
-                | '\u{034F}'
-                | '\u{115F}'
-                | '\u{1160}'
-                | '\u{17B4}'
-                | '\u{17B5}'
-                | '\u{180B}'..='\u{180F}'
-                | '\u{2800}'
-                | '\u{3164}'
-                | '\u{FE00}'..='\u{FE0F}'
-                | '\u{FFA0}'
-                | '\u{E0100}'..='\u{E01EF}'
-        )
-}
-
 /// For a line that reads as [`PLACE_MARK`] once unseen characters, case,
 /// compatibility forms (NFKC: `［Telchar：`) and any backslashes before it
 /// are left aside: where its backslashes start, and how many there are.
 /// `None` for any other line.
 fn posing(line: &str) -> Option<(usize, usize)> {
-    use unicode_normalization::UnicodeNormalization;
-    let start = line
-        .char_indices()
-        .find(|(_, c)| !unseen(*c))
-        .map_or(line.len(), |(i, _)| i);
-    let rest = &line[start..];
-    let slashes = rest.len() - rest.trim_start_matches('\\').len();
-    let mut seen = rest[slashes..]
-        .nfkc()
-        .filter(|c| !unseen(*c))
-        .flat_map(char::to_lowercase);
-    PLACE_MARK
-        .chars()
-        .flat_map(char::to_lowercase)
-        .all(|m| seen.next() == Some(m))
-        .then_some((start, slashes))
+    reads_as(line, PLACE_MARK)
 }
 
-/// How the frame's closing tag starts.
-const CLOSE: &str = "</bus-message";
-
-/// For each `<` in `text` (or a compatibility form of it, `＜`) that,
-/// once unseen characters, case, compatibility forms and any backslashes
-/// right after it (and its unseen characters) are left aside, reads as the
-/// start of [`CLOSE`]: where those backslashes start, and how many there
-/// are. Each `<` is looked at on its own, so a backslash put in or taken
-/// out at one of them changes no other.
-fn closings(text: &str) -> Vec<(usize, usize)> {
-    use unicode_normalization::UnicodeNormalization;
-    let lt = |c: char| c == '<' || (!c.is_ascii() && c.to_string().nfkc().eq("<".chars()));
-    text.char_indices()
-        .filter(|(_, c)| lt(*c))
-        .filter_map(|(i, c)| {
-            let after = i + c.len_utf8();
-            let start = text[after..]
-                .char_indices()
-                .find(|(_, c)| !unseen(*c))
-                .map_or(text.len(), |(j, _)| after + j);
-            let rest = &text[start..];
-            let slashes = rest.len() - rest.trim_start_matches('\\').len();
-            let mut seen = rest[slashes..]
-                .nfkc()
-                .filter(|c| !unseen(*c))
-                .flat_map(char::to_lowercase);
-            CLOSE[1..]
-                .chars()
-                .all(|m| seen.next() == Some(m))
-                .then_some((start, slashes))
-        })
-        .collect()
-}
+/// The frame's tag, for the shared closing-tag guard ([`Tag::guard`],
+/// #322, #332).
+const TAG: Tag = Tag::new("bus-message");
 
 /// Text as it goes inside the frame: each `<` that starts something
-/// reading as [`CLOSE`] gets one more backslash after it (#322).
+/// reading as `</bus-message` gets one more backslash after it (#322).
 fn close_guard(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut from = 0;
-    for (at, _) in closings(text) {
-        out.push_str(&text[from..at]);
-        out.push('\\');
-        from = at;
-    }
-    out + &text[from..]
+    TAG.guard(text)
 }
 
 /// [`close_guard`] undone: each such `<` loses one backslash.
 fn close_unguard(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut from = 0;
-    for (at, n) in closings(text) {
-        if n > 0 {
-            out.push_str(&text[from..at]);
-            from = at + 1;
-        }
-    }
-    out + &text[from..]
+    TAG.unguard(text)
 }
 
 /// `body` with `f` applied to each line, its line breaks kept as they are.
@@ -520,7 +410,7 @@ fn unframe_as(text: &str, format: Format) -> Option<Message> {
         open.replace("</bus-message\u{200b}>", "</bus-message>")
     };
     let (head, inner) = open.split_once('\n')?;
-    let attrs = frame_attrs(head.strip_prefix("<bus-message ")?.strip_suffix('>')?)?;
+    let attrs = frame::attrs(head.strip_prefix("<bus-message ")?.strip_suffix('>')?)?;
     let mut m = Message {
         id: String::new(),
         kind: Kind::Request,
@@ -645,89 +535,20 @@ pub fn relayed_at(m: &Message, place: Option<&str>) -> crate::relayed::Relayed {
     }
 }
 
-/// The attributes of a frame's opening tag (`id="1" kind="request"`), in
-/// order, their values unescaped; `None` unless that's all it holds. For
-/// [`unframe`] and [`crate::tailbus_peer::unframe`], which check the result
-/// by framing it again.
-pub(crate) fn frame_attrs(s: &str) -> Option<Vec<(&str, String)>> {
-    let mut out = Vec::new();
-    let mut rest = s;
-    loop {
-        let (key, r) = rest.split_once("=\"")?;
-        let (value, r) = r.split_once('"')?;
-        if key.is_empty() || key.contains([' ', '"']) {
-            return None;
-        }
-        out.push((key, unentity(value)));
-        if r.is_empty() {
-            return Some(out);
-        }
-        rest = r.strip_prefix(' ')?;
-    }
-}
-
-/// An attribute value with its entities (`&lt;`, `&gt;`, `&quot;`,
-/// `&amp;` and `&#xFF02;`) turned back into characters, in one pass. An
-/// `&` that starts none of them stays as it is.
-fn unentity(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut rest = value;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let named = [
-            ("&lt;", '<'),
-            ("&gt;", '>'),
-            ("&quot;", '"'),
-            ("&amp;", '&'),
-        ]
-        .into_iter()
-        .find(|(e, _)| rest.starts_with(e));
-        let numeric = || {
-            let (hex, _) = rest.strip_prefix("&#x")?.split_once(';')?;
-            let ok = (1..=6).contains(&hex.len())
-                && hex
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase());
-            let c = char::from_u32(u32::from_str_radix(hex, 16).ok().filter(|_| ok)?)?;
-            Some((hex.len() + 4, c))
-        };
-        match named.map(|(e, c)| (e.len(), c)).or_else(numeric) {
-            Some((len, c)) => {
-                out.push(c);
-                rest = &rest[len..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out + rest
-}
-
-/// An attribute value as the opening tag has it: no control characters,
-/// and `&`, `"` and `<` as entities. With `current` (#322; before it,
-/// these were left as they are), `>` too, and any other character a
-/// compatibility form of one of the four (`＂`, `＞`) as a numeric entity
-/// (`&#xFF02;`), so the value can't seem to end the tag or its value.
+/// An attribute value as the opening tag has it. Today's frames (from
+/// #322): the shared writer ([`frame::attr`]). Before #322: no control
+/// characters, and `&`, `"` and `<` as entities, any other character as
+/// it is.
 fn attr(s: &str, current: bool) -> String {
-    use unicode_normalization::UnicodeNormalization;
+    if current {
+        return frame::attr(s);
+    }
     let mut out = String::with_capacity(s.len());
     for c in s.chars().filter(|c| !c.is_control()) {
         match c {
             '&' => out.push_str("&amp;"),
             '"' => out.push_str("&quot;"),
             '<' => out.push_str("&lt;"),
-            '>' if current => out.push_str("&gt;"),
-            c if current
-                && !c.is_ascii()
-                && c.to_string()
-                    .nfkc()
-                    .any(|n| matches!(n, '"' | '<' | '>' | '&')) =>
-            {
-                out.push_str(&format!("&#x{:X};", c as u32))
-            }
             c => out.push(c),
         }
     }

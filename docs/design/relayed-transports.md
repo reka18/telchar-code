@@ -68,11 +68,12 @@ names the bus's and tailbus's function that does it.
 
 1. **Frame the message for the model.** Write a `framed(m) -> String` that
    wraps the message as another agent's data, never the user's
-   instructions: who sent it, what kind it is, how to answer. Escape
-   anything in the body or the attributes that could end the frame early,
-   so a sender can't pass text off as Telchar's own. Examples:
-   `bus::framed_at` (with a place line Telchar writes first, D110) and
-   `tailbus_peer::framed`.
+   instructions: who sent it, what kind it is, how to answer. Build it
+   with the shared helpers, so nothing in the body or the attributes can
+   end the frame early and a sender can't pass text off as Telchar's own:
+   see [Framing a message for the model](#framing-a-message-for-the-model).
+   Examples: `bus::framed_at` (with a place line Telchar writes first,
+   D110) and `tailbus_peer::framed`.
 
 2. **Start the turn from the session.** Add a `Session::prompt_from_X(m,
    sink)` in `crates/telchar-core/src/session.rs` that frames the message,
@@ -139,6 +140,97 @@ names the bus's and tailbus's function that does it.
    - If you change a frame's format: a test that a frame stored by the
      previous version still reads, like
      `bus::tests::unframe_reads_a_frame_stored_by_1_0`.
+
+## Framing a message for the model
+
+Every transport frames its messages with the same helpers, in
+`crates/telchar-core/src/relayed/frame.rs` (`relayed::frame`, #332).
+Don't write your own escaping: use these, and your frame gets the same
+guarantees as the local bus's and tailbus's.
+
+```rust
+// crates/telchar-core/src/relayed/frame.rs
+pub struct Tag { pub name: &'static str, pub old_escapes: &'static [&'static str] }
+impl Tag {
+    pub const fn new(name: &'static str) -> Tag;
+    pub fn guard(&self, text: &str) -> String;    // before the closing tag goes on
+    pub fn unguard(&self, text: &str) -> String;  // in unframe, before reading
+    pub fn closings(&self, text: &str) -> Vec<(usize, usize)>;
+}
+pub fn attr(value: &str) -> String;                       // one attribute value
+pub fn attrs(s: &str) -> Option<Vec<(&str, String)>>;     // the opening tag's, read back
+pub fn reads_as(text: &str, word: &str) -> Option<(usize, usize)>;
+pub fn unseen(c: char) -> bool;
+pub fn breaks(c: char) -> bool;
+```
+
+A frame is `<NAME key="value" …>`, a line break, the message, a line
+break, `</NAME>`, a blank line, then the instructions. To build one:
+
+1. Give your transport a tag: `const TAG: Tag = Tag::new("queue-message");`.
+2. Write each attribute value with `attr`: ` from="{attr(from)}"`.
+3. Put the opening tag and everything inside the frame together in one
+   string, and pass it all to `TAG.guard` at once, so a closing tag can't
+   start in one part (the body) and end in the next (a list of files).
+4. Add `\n</NAME>\n\n` and the instructions after it. The instructions
+   repeat a sender, an id or a kind only in a plain form you check (letters,
+   digits, hyphens); otherwise they say the value isn't shown.
+
+To read one back, in `unframe`: cut at the first `\n</NAME>\n\n`, pass
+what's before it to `TAG.unguard`, split off the first line and read its
+attributes with `attrs`, then build the frame again from what you read
+and accept it only if that gives the stored text byte for byte.
+
+What the helpers guarantee:
+
+- **The body can't close the frame.** `guard` puts a backslash after
+  every `<` (or a compatibility form of it, such as `＜`) that starts
+  something reading as `</NAME` once case, spacing, invisible characters
+  (`unseen`: whitespace, control and format characters, fillers,
+  variation selectors), compatibility forms (NFKC) and any backslashes
+  already after it are left aside; one more if it has some already.
+  Only the closing tag you add afterwards reads as one.
+- **An attribute value can't end the opening tag or its value, or put a
+  line break in it.** `attr` drops control characters (line feed,
+  carriage return, NEL and the rest), writes `&`, `"`, `<` and `>` as
+  `&amp;`, `&quot;`, `&lt;` and `&gt;`, and any other character whose
+  compatibility form holds one of those four as a numeric entity
+  (`&#xFF02;`). It keeps the line and paragraph separators (U+2028,
+  U+2029), which aren't control characters: refuse them where your
+  transport reads a message in if it can be sent them, as tailbus does.
+- **Both are exactly reversible.** `unguard` takes off exactly the one
+  backslash `guard` added at each such `<`, and `attrs` decodes exactly
+  what `attr` wrote, but for the control characters it drops. So
+  `unframe` gives back what was sent, and a frame rebuilt from it is
+  the stored text byte for byte.
+- **Another tag's text is left alone.** `guard` touches only what reads
+  as your own closing tag; ordinary text, and frames built from ordinary
+  values, come out as written.
+
+If your transport escaped its closing tag some other way before, list
+that escape in `old_escapes` (tailbus lists `&lt;`, what it wrote for `<`
+before #332): `guard` then treats it as a `<`, so a frame built today never
+holds it unguarded, and one stored before doesn't rebuild under today's
+rules, so `unframe` can read it by the old ones (see `tailbus_peer::Format`).
+
+`reads_as` is the same matching `guard` uses, for a line Telchar writes
+itself and a sender mustn't imitate: the local bus guards its place line
+(`[Telchar:`, D110) with it.
+
+Check what you parse, too. Decide per field what a malformed value does
+when a message arrives: tailbus sets aside a message whose id, sender,
+kind, owner or `reply_to` holds a control character or line break, and
+says so in a notice (`tailbus_peer::refusal`); a value that is one line
+but not in its plain form is carried, shown as a placeholder in the
+instructions, with replies still sent to the real sender.
+
+Tests to copy: `bus::tests::a_body_cant_close_the_frame_with_a_variant`,
+`an_attribute_value_cant_end_the_opening_tag`,
+`property_no_body_closes_the_frame`, and tailbus's
+`property_no_message_closes_the_frame_or_splits_its_tag`, each with its
+own independent check of what reads as a closing tag; and
+`relayed::frame::tests::any_tag_name_gets_the_same_guarantees`, a minimal
+transport built from the helpers alone.
 
 ## Also touch
 

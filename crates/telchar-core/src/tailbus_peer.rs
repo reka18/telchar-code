@@ -22,6 +22,7 @@
 //! [D91]: https://github.com/reka18/telchar-code/blob/main/DECISIONLOG.md#d91
 
 use crate::mcp::ServerConfig;
+use crate::relayed::frame::{self, Tag};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -279,30 +280,42 @@ pub struct Batch {
     pub messages: Vec<Incoming>,
     /// Why delivery is paused, when it is.
     pub paused: Option<String>,
+    /// A line for each message set aside unread ([`refusal`]), saying why.
+    pub refused: Vec<String>,
 }
 
 /// The messages in a `msg_wait` or `msg_recv` result: its
 /// `structuredContent` (`{"messages": [...], "paused": ...}`). `None` when
-/// the result has none: a tailbus too old to send it.
+/// the result has none: a tailbus too old to send it. A message that
+/// can't be read, or whose fields [`refusal`] refuses, is set aside, with
+/// a line saying why in [`Batch::refused`].
 pub fn parse(result: &Value) -> Option<Batch> {
     let s = result.get("structuredContent")?;
-    let messages = s
-        .get("messages")?
-        .as_array()?
-        .iter()
-        .filter_map(parse_message)
-        .collect();
+    let mut messages = Vec::new();
+    let mut refused = Vec::new();
+    for m in s.get("messages")?.as_array()? {
+        match parse_message(m) {
+            Ok(m) => messages.push(m),
+            Err(why) => refused.push(why),
+        }
+    }
     let paused = s
         .get("paused")
         .and_then(Value::as_str)
         .filter(|p| !p.is_empty())
         .map(str::to_string);
-    Some(Batch { messages, paused })
+    Some(Batch {
+        messages,
+        paused,
+        refused,
+    })
 }
 
-fn parse_message(m: &Value) -> Option<Incoming> {
+fn parse_message(m: &Value) -> Result<Incoming, String> {
     let text = |k: &str| m.get(k).and_then(Value::as_str).map(str::to_string);
-    let id = text("id").filter(|s| !s.is_empty())?;
+    let Some(id) = text("id").filter(|s| !s.is_empty()) else {
+        return Err("tailbus: set aside a message without an id".into());
+    };
     let ext = m.get("ext").filter(|e| e.is_object());
     let pick = |k: &str| {
         m.get(k)
@@ -330,7 +343,7 @@ fn parse_message(m: &Value) -> Option<Incoming> {
         None if cancel => Kind::Cancel,
         None => Kind::Notice,
     };
-    Some(Incoming {
+    let m = Incoming {
         id,
         kind,
         from: text("from").unwrap_or_default(),
@@ -345,20 +358,73 @@ fn parse_message(m: &Value) -> Option<Incoming> {
         attachments,
         ask,
         answer,
-    })
+    };
+    match refusal(&m) {
+        Some(why) => Err(why),
+        None => Ok(m),
+    }
+}
+
+/// Why a message tailbus delivered is set aside unread, when it is: its
+/// id, sender, kind, owner or `reply_to` holds a control character or a
+/// line break (U+2028 and U+2029 included). tailbus never sends one (its
+/// names are lowercase letters, digits and hyphens, its ids ULIDs), and
+/// the frame's opening tag can't show such a value as it is (#332). The
+/// line names the field, and the sender and id only in their plain forms.
+/// A request set aside gets no answer.
+///
+/// A value that is one line but not in its plain form (an address with
+/// capitals, say) is carried: the frame's attributes keep it, escaped
+/// ([`frame::attr`]), the instructions after the frame show a placeholder
+/// in its place ([`NOT_PLAIN_NAME`], [`NOT_PLAIN_ID`], [`NOT_PLAIN_KIND`]),
+/// and the answer Telchar sends for a request ([`answer_args`]) still goes
+/// to the real sender and id.
+pub fn refusal(m: &Incoming) -> Option<String> {
+    let broken = |s: &str| s.chars().any(|c| c.is_control() || frame::breaks(c));
+    let field = [
+        ("id", Some(m.id.as_str())),
+        ("from", Some(m.from.as_str())),
+        ("kind", Some(m.kind.as_str())),
+        ("owner", m.owner.as_deref()),
+        ("reply_to", m.reply_to.as_deref()),
+    ]
+    .into_iter()
+    .find_map(|(k, v)| v.filter(|v| broken(v)).map(|_| k))?;
+    let from = match plain_from(&m.from) {
+        NOT_PLAIN_NAME => String::new(),
+        f => format!(" from {f}"),
+    };
+    let id = match plain_id(&m.id) {
+        NOT_PLAIN_ID => String::new(),
+        i => format!(" {i}"),
+    };
+    Some(format!(
+        "tailbus: set aside message{id}{from}: its {field} holds a control character or line break"
+    ))
 }
 
 /// The message a stored prompt framed by [`framed`] carried, for a
 /// transcript rebuilt from history, which shows it as the turn showed it
 /// live (#144); only what the frame holds is filled in, the list of files
-/// it came with left in the body. Only text that
-/// [`framed`] builds again byte for byte counts: a user's own words that
-/// look like a frame, or a cut or altered frame, are `None`.
+/// it came with left in the body. Only text that [`framed`] (or an
+/// earlier version, `Format`) builds again byte for byte counts: a
+/// user's own words that look like a frame, or a cut or altered frame, are
+/// `None`.
 pub fn unframe(text: &str) -> Option<Incoming> {
-    let (head, rest) = text.split_once('\n')?;
-    let attrs =
-        crate::bus::frame_attrs(head.strip_prefix("<tailbus-message ")?.strip_suffix('>')?)?;
-    let inner = &rest[..rest.find("\n</tailbus-message>\n\n")?];
+    [Format::Current, Format::Plain, Format::Before327]
+        .into_iter()
+        .find_map(|format| unframe_as(text, format))
+}
+
+/// [`unframe`], for a frame built by the rules of `format`.
+fn unframe_as(text: &str, format: Format) -> Option<Incoming> {
+    let open = &text[..text.find("\n</tailbus-message>\n\n")?];
+    let open = match format {
+        Format::Current => TAG.unguard(open),
+        _ => open.to_string(),
+    };
+    let (head, inner) = open.split_once('\n')?;
+    let attrs = frame::attrs(head.strip_prefix("<tailbus-message ")?.strip_suffix('>')?)?;
     let mut m = Incoming {
         id: String::new(),
         kind: Kind::Request,
@@ -385,12 +451,11 @@ pub fn unframe(text: &str) -> Option<Incoming> {
     // The list of files it came with stays at the end of the body
     // ([`files_text`]): a body can end with the same words, and no text is
     // hidden.
-    m.body = inner.replace("&lt;/tailbus-message", "</tailbus-message");
-    // Today's frame, or one stored before #327.
-    [true, false]
-        .into_iter()
-        .any(|plain| frame(&m, plain) == text)
-        .then_some(m)
+    m.body = match format {
+        Format::Current => inner.to_string(),
+        _ => inner.replace("&lt;/tailbus-message", "</tailbus-message"),
+    };
+    (frame(&m, format) == text).then_some(m)
 }
 
 /// This transport for [`crate::relayed`] (D123): its turns' origin and
@@ -449,18 +514,45 @@ pub fn files_text(m: &Incoming) -> String {
     }
 }
 
-fn attr(s: &str) -> String {
+/// The frame's tag, for the shared closing-tag guard ([`Tag::guard`],
+/// #332). Before #332, a body's `</tailbus-message` was written
+/// `&lt;/tailbus-message`: today's frames guard that too, so a frame
+/// stored then is read by its own rules ([`Format::Plain`]).
+const TAG: Tag = Tag {
+    name: "tailbus-message",
+    old_escapes: &["&lt;"],
+};
+
+/// An attribute value as frames stored before #332 have it: `&`, `"`, `<`
+/// and `>` as entities, all else as it was.
+fn attr_before_332(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-/// A message body as it goes inside the frame: a closing tag in it is
-/// neutralised, so the body can't end the frame early and pass text off
-/// as Telchar's own.
-fn body_text(body: &str) -> String {
+/// A body as frames stored before #332 have it: an exact
+/// `</tailbus-message` written `&lt;/tailbus-message`.
+fn body_before_332(body: &str) -> String {
     body.replace("</tailbus-message", "&lt;/tailbus-message")
+}
+
+/// The rules a frame was built by, so [`unframe`] still reads transcripts
+/// stored by earlier versions. Each takes on the ones before it.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Format {
+    /// Before #327: the instructions after the frame repeat the sender, id,
+    /// `reply_to` and kind as they are; attribute values as
+    /// [`attr_before_332`] writes them, the body as [`body_before_332`].
+    Before327,
+    /// From #327 to #332: those repeated only in their plain forms
+    /// ([`plain_from`], [`plain_id`], [`plain_kind`]).
+    Plain,
+    /// Today's: attribute values by the shared writer ([`frame::attr`]),
+    /// and the opening tag, body and list of files guarded at once
+    /// ([`Tag::guard`]).
+    Current,
 }
 
 /// What the instructions after a frame say for a sender, id or kind that
@@ -514,13 +606,26 @@ fn plain_kind(kind: &str) -> &str {
 /// sender, id, `reply_to` and kind only in their plain forms
 /// ([`plain_from`], [`plain_id`], [`plain_kind`]); the frame's attributes
 /// keep any other (#327).
+///
+/// The frame is built with the helpers every transport shares
+/// ([`crate::relayed::frame`], #332): an attribute value is one line and
+/// can't end the opening tag or its value ([`frame::attr`]), and no `<` in
+/// the body or the list of files can start something reading as the
+/// closing tag `</tailbus-message` (case, spacing, invisible characters
+/// and compatibility forms aside) without a backslash after it, one more
+/// if it has some already, so [`unframe`] gives each back.
 pub fn framed(m: &Incoming) -> String {
-    frame(m, true)
+    frame(m, Format::Current)
 }
 
-/// [`framed`]; with `plain` false, as before #327, names and ids as they
-/// were.
-fn frame(m: &Incoming, plain: bool) -> String {
+/// [`framed`], by the rules of `format`.
+fn frame(m: &Incoming, format: Format) -> String {
+    let plain = format >= Format::Plain;
+    let current = format == Format::Current;
+    let attr = |s: &str| match current {
+        true => frame::attr(s),
+        false => attr_before_332(s),
+    };
     let (from, id, kind) = if plain {
         (
             plain_from(&m.from),
@@ -556,13 +661,23 @@ fn frame(m: &Incoming, plain: bool) -> String {
             "This is a {kind} from {from} over tailbus, for your information. It needs nothing back."
         ),
     };
-    format!(
-        "<tailbus-message id=\"{}\" kind=\"{}\" from=\"{}\"{owner}{reply}>\n{}{files}\n</tailbus-message>\n\n{how}",
+    let body = match current {
+        true => m.body.clone(),
+        false => body_before_332(&m.body),
+    };
+    let open = format!(
+        "<tailbus-message id=\"{}\" kind=\"{}\" from=\"{}\"{owner}{reply}>\n{body}{files}",
         attr(&m.id),
         attr(m.kind.as_str()),
         attr(&m.from),
-        body_text(&m.body)
-    )
+    );
+    // The opening tag and all inside the frame at once, so no closing tag
+    // starts in the body and ends in the list of files.
+    let open = match current {
+        true => TAG.guard(&open),
+        false => open,
+    };
+    format!("{open}\n</tailbus-message>\n\n{how}")
 }
 
 /// Whether a message starts a turn: requests, answers to this session's
@@ -601,6 +716,8 @@ pub enum Event {
     Message(Box<Incoming>),
     /// tailbus paused delivery, and why.
     Paused(String),
+    /// A message was set aside unread ([`refusal`]): a line saying why.
+    Refused(String),
     /// This tailbus sends no structured messages: the loop has stopped.
     TooOld,
 }
@@ -655,6 +772,11 @@ pub async fn wait_loop(
         match wait(&c).await {
             Ok(Some(batch)) => {
                 backoff = Duration::from_secs(1);
+                for why in batch.refused {
+                    if tx.send(Event::Refused(why)).is_err() {
+                        return;
+                    }
+                }
                 for m in batch.messages {
                     if tx.send(Event::Message(Box::new(m))).is_err() {
                         return;
