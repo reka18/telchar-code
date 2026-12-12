@@ -65,6 +65,7 @@ impl Runner {
                 let ev = match e {
                     peer::Event::Message(m) => Ev::Tailbus(m),
                     peer::Event::Paused(why) => Ev::Notice(format!("tailbus: {why}")),
+                    peer::Event::Refused(why) => Ev::Notice(why),
                     peer::Event::TooOld => Ev::Notice(peer::TOO_OLD.into()),
                 };
                 if tx.send(ev).is_err() {
