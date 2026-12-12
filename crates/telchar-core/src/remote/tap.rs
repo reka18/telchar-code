@@ -2311,7 +2311,7 @@ mod link {
         if !p.exists() {
             return 0;
         }
-        super::super::store::Store::open(&p)
+        super::super::store::Store::open_unpruned(&p)
             .and_then(|s| s.devices(false))
             .map(|d| d.iter().filter(|d| d.revoked.is_none()).count())
             .unwrap_or(0)
