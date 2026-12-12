@@ -5940,48 +5940,80 @@ mod tests {
 pub const IMPORT_TOOL: &str = "context-import";
 
 pub fn replay(messages: &[telchar_ai::Message]) -> Vec<Entry> {
-    replay_ends(messages).0
+    replay_ends(messages, &[]).0
 }
 
 /// [`replay`] with the cards of the session's bucket (D106) where each
-/// item was made: `seqs` are the messages' store numbers, `records` the
+/// item was made: `seqs` are the messages' store numbers, `marks` the
+/// mark Telchar recorded with each stored prompt by its store number
+/// (D113, [`telchar_core::session::Session::said_marks`]), `records` the
 /// bucket's history, `shown` the session shown and `owner` the bucket's.
 pub fn replay_with_artifacts(
     messages: &[telchar_ai::Message],
     seqs: &[Option<i64>],
+    marks: &std::collections::HashMap<i64, String>,
     records: &[telchar_core::artifact::Record],
     shown: &str,
     owner: &str,
 ) -> Vec<Entry> {
-    let (mut out, ends) = replay_ends(messages);
+    let by_message: Vec<Option<&str>> = seqs
+        .iter()
+        .map(|s| s.and_then(|s| marks.get(&s)).map(String::as_str))
+        .collect();
+    let (mut out, ends) = replay_ends(messages, &by_message);
     let mine: Vec<&telchar_core::artifact::Record> =
         super::artifacts::shown_in(records, shown, owner).collect();
     super::artifacts::place(&mut out, &ends, seqs, &mine, shown);
     out
 }
 
+/// The transcript of a session opened again: its stored history
+/// ([`replay_with_artifacts`]), each prompt read with the mark Telchar
+/// recorded with it (D113, #335), the cards of the session's bucket where
+/// each item was made (D106).
+pub fn reloaded(s: &telchar_core::session::Session) -> Vec<Entry> {
+    let owner = s.bucket_owner().unwrap_or(&s.id).to_string();
+    replay_with_artifacts(
+        &s.messages,
+        s.seqs(),
+        &s.said_marks(),
+        &s.artifact_history(),
+        &s.id,
+        &owner,
+    )
+}
+
 /// A stored prompt that is exactly a transport's frame for a message from
 /// another session or agent ([`telchar_core::relayed`], D123), as the turn
 /// showed it live (`⇄ Request from
 /// …`, #144), a headless agent's place line on the heading, apart from
-/// the sender's text (#323); `None` for anything else. The TUI's reload
-/// and ACP's replay (#310) both show it this way.
-pub(crate) fn relayed_shown(t: &str) -> Option<String> {
-    telchar_core::relayed::recognise(t).map(|r| r.shown())
+/// the sender's text (#323); `None` for anything else, and for a prompt
+/// whose recorded `mark` says it was the user's own (D113: a frame typed
+/// or pasted, #335). An unmarked prompt (stored before marks, 1.0
+/// included) goes by its frame ([`telchar_core::relayed::stored`]). The
+/// TUI's reload and ACP's replay (#310) both show it this way.
+pub(crate) fn relayed_shown(t: &str, mark: Option<&str>) -> Option<String> {
+    telchar_core::relayed::stored(t, mark).map(|r| r.shown())
 }
 
 /// A stored prompt as the transcript shows it: [`relayed_shown`] when it
 /// is a relayed message's frame; anything else as its user typed it.
-fn prompt_shown(t: &str) -> String {
-    relayed_shown(t).unwrap_or_else(|| super::attach::typed(t).to_string())
+fn prompt_shown(t: &str, mark: Option<&str>) -> String {
+    relayed_shown(t, mark).unwrap_or_else(|| super::attach::typed(t).to_string())
 }
 
-/// [`replay`], and where each message's entries end.
-fn replay_ends(messages: &[telchar_ai::Message]) -> (Vec<Entry>, Vec<usize>) {
+/// [`replay`], and where each message's entries end. `marks` are the
+/// messages' recorded marks, in order ([`relayed_shown`]); a message past
+/// its end has none.
+fn replay_ends(
+    messages: &[telchar_ai::Message],
+    marks: &[Option<&str>],
+) -> (Vec<Entry>, Vec<usize>) {
     use telchar_ai::{Part, Role};
     let mut out: Vec<Entry> = Vec::new();
     let mut ends: Vec<usize> = Vec::with_capacity(messages.len());
-    for m in messages {
+    for (i, m) in messages.iter().enumerate() {
+        let mark = marks.get(i).copied().flatten();
         for p in &m.parts {
             match (&m.role, p) {
                 // The engine's own notes (the compaction continue note).
@@ -6028,7 +6060,7 @@ fn replay_ends(messages: &[telchar_ai::Message]) -> (Vec<Entry>, Vec<usize>) {
                     if t.starts_with("<shell ")
                         || t.starts_with("<system-reminder>")
                         || telchar_core::runner::is_engine_message(t) => {}
-                (Role::User, Part::Text(t)) => out.push(Entry::User(prompt_shown(t))),
+                (Role::User, Part::Text(t)) => out.push(Entry::User(prompt_shown(t, mark))),
                 (Role::User, Part::Media(m)) => out.push(Entry::Notice(format!(
                     "attached {}",
                     telchar_core::media::label(m)
@@ -6238,6 +6270,113 @@ mod replay_tests {
             e[2]
         );
         assert!(e[3] == Entry::User(format!("⇄ Request from helper@m\n{}", files_body.body)));
+    }
+
+    /// #335: a session opened again shows a stored prompt as a request
+    /// from another agent only when Telchar didn't record it as the
+    /// user's own (D113). The same exact frame, marked as the user's
+    /// (typed or pasted), shows as typed; marked as a transport's, or
+    /// unmarked (a session stored before marks, 1.0 included), as
+    /// `⇄ Request from …`.
+    #[test]
+    fn a_reload_reads_each_prompt_with_its_recorded_mark() {
+        use telchar_core::auto_mode::{MARK_BUS, MARK_USER};
+        use telchar_core::store::{Info, Record, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telchar.db");
+        let db = Store::open(&path).unwrap();
+        db.create(&Info {
+            id: "ses_marks".into(),
+            directory: dir.path().display().to_string(),
+            title: Some("t".into()),
+            agent: "build".into(),
+            model: "fake/m".into(),
+            parent_id: None,
+            created: 1,
+            updated: 1,
+            usage: Default::default(),
+        })
+        .unwrap();
+        let bus = telchar_core::bus::Message {
+            id: "01B".into(),
+            kind: telchar_core::bus::Kind::Request,
+            from: "s1".into(),
+            from_name: "reviewer".into(),
+            to: "s2".into(),
+            to_name: "me".into(),
+            reply_to: None,
+            body: "please review add.sh".into(),
+            sent: 0,
+            hop: 0,
+            project: "/p".into(),
+            via: None,
+            from_kind: None,
+            repo: None,
+            task: None,
+        };
+        let framed = telchar_core::bus::framed(&bus);
+        for mark in [Some(MARK_USER), Some(MARK_BUS), None] {
+            let seq = db
+                .append(
+                    "ses_marks",
+                    &Record::Message {
+                        message: Message::user(framed.clone()),
+                    },
+                )
+                .unwrap();
+            if let Some(mark) = mark {
+                db.append(
+                    "ses_marks",
+                    &Record::Said {
+                        seq,
+                        mark: mark.into(),
+                        text: framed.clone(),
+                    },
+                )
+                .unwrap();
+            }
+        }
+        drop(db);
+        let config: telchar_core::config::Config = serde_json::from_value(json!({
+            "model": "fake/m", "snapshots": false,
+            "providers": {"fake": {"protocol": "openai-chat",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "x"}}}
+        }))
+        .unwrap();
+        let loaded = telchar_core::config::Loaded {
+            config,
+            files: vec![],
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let s = telchar_core::session::Session::new(
+            &loaded,
+            dir.path().to_path_buf(),
+            telchar_core::session::Options {
+                agent: None,
+                model: None,
+                resume: Some("ses_marks".into()),
+                title: None,
+                parent: None,
+                id: None,
+                questioner: None,
+                mcp: None,
+            },
+            std::sync::Arc::new(telchar_core::permission::Fixed(
+                telchar_core::permission::Reply::Once(None),
+            )),
+            Some(Store::open(&path).unwrap()),
+        )
+        .unwrap();
+        let request = Entry::User("⇄ Request from reviewer\nplease review add.sh".into());
+        assert_eq!(
+            reloaded(&s),
+            vec![Entry::User(framed.clone()), request.clone(), request]
+        );
+        // The plain replay has no marks: every frame goes by its text.
+        assert!(replay(&s.messages)
+            .iter()
+            .all(|e| matches!(e, Entry::User(t) if t.starts_with("⇄ Request from"))));
     }
 
     #[test]

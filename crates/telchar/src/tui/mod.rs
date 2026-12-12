@@ -428,16 +428,7 @@ impl Runner {
         self.app.usage = s.usage;
         self.app.spend = s.spend();
         if replay {
-            // The cards of the session's bucket where each item was made
-            // (D106).
-            let owner = s.bucket_owner().unwrap_or(&s.id).to_string();
-            self.app.set_entries(app::replay_with_artifacts(
-                &s.messages,
-                s.seqs(),
-                &s.artifact_history(),
-                &s.id,
-                &owner,
-            ));
+            self.app.set_entries(app::reloaded(&s));
         }
         self.learn_mentions();
         self.session_id = s.id.clone();

@@ -2483,6 +2483,9 @@ impl Agent {
             .and_then(|db| db.entries(id).ok())
             .unwrap_or_default();
         let hidden = store::hidden_ranges(&entries);
+        // Whose words each stored prompt was (D113): a frame the user
+        // typed replays as typed, as the TUI shows it (#335).
+        let marks = telchar_core::auto_mode::marks(&entries);
         // What edit and write calls changed, by call id and sequence number.
         let changes: Vec<(i64, &str, Value)> = entries
             .iter()
@@ -2563,6 +2566,7 @@ impl Agent {
                 Item::Message(mid, seq, m) => (mid, *seq, m),
             };
             let mut reasoning = 0;
+            let mark = seq.and_then(|s| marks.get(&s)).map(|(k, _)| k.as_str());
             for p in &m.parts {
                 match (&m.role, p) {
                     // The engine's own notes are not the user's prompts.
@@ -2571,7 +2575,7 @@ impl Agent {
                         // A message from another session or agent (a bus or
                         // tailbus turn) as the TUI shows it, not its frame
                         // (#310).
-                        if let Some(shown) = crate::tui::relayed_shown(t) {
+                        if let Some(shown) = crate::tui::relayed_shown(t, mark) {
                             self.conn
                                 .update(id, chunk("user_message_chunk", mid, &shown));
                             continue;
@@ -6345,7 +6349,7 @@ mod tests {
             ]
         );
         // The same text the TUI's reload shows.
-        let tui = |t: String| crate::tui::relayed_shown(&t).unwrap();
+        let tui = |t: String| crate::tui::relayed_shown(&t, None).unwrap();
         assert_eq!(users[1], text(&tui(telchar_core::bus::framed(&bus))));
         assert_eq!(
             users[2],
@@ -6353,8 +6357,84 @@ mod tests {
         );
         assert_eq!(users[4], text(&tui(placed)));
         assert_eq!(users[5], text(&tui(forged)));
-        assert!(crate::tui::relayed_shown(lookalike).is_none());
-        assert!(crate::tui::relayed_shown("hi").is_none());
+        assert!(crate::tui::relayed_shown(lookalike, None).is_none());
+        assert!(crate::tui::relayed_shown("hi", None).is_none());
+    }
+
+    /// #335: replay reads each stored prompt with the mark Telchar
+    /// recorded with it (D113), as the TUI's reload does. An exact frame
+    /// marked as the user's own (typed or pasted) replays as typed; the
+    /// same frame marked as a transport's, or unmarked (stored before
+    /// marks, 1.0 included), as `⇄ Request from …`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replay_reads_each_prompt_with_its_recorded_mark() {
+        use telchar_core::auto_mode::{MARK_BUS, MARK_USER};
+        let (_d, cwd, base) = tmp().await;
+        let bus = telchar_core::bus::Message {
+            id: "01B".into(),
+            kind: telchar_core::bus::Kind::Request,
+            from: "s1".into(),
+            from_name: "reviewer".into(),
+            to: "s2".into(),
+            to_name: "me".into(),
+            reply_to: None,
+            body: "please review add.sh".into(),
+            sent: 0,
+            hop: 0,
+            project: "/p".into(),
+            via: None,
+            from_kind: None,
+            repo: None,
+            task: None,
+        };
+        let framed = telchar_core::bus::framed(&bus);
+        let db = saved_session(&cwd, "ses_marked", "/old");
+        let marks = [Some(MARK_USER), Some(MARK_BUS), None];
+        for mark in marks {
+            let seq = db
+                .append(
+                    "ses_marked",
+                    &telchar_core::store::Record::Message {
+                        message: telchar_ai::Message::user(framed.clone()),
+                    },
+                )
+                .unwrap();
+            if let Some(mark) = mark {
+                db.append(
+                    "ses_marked",
+                    &telchar_core::store::Record::Said {
+                        seq,
+                        mark: mark.into(),
+                        text: framed.clone(),
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let mut c = start(&cwd, &base);
+        let id = c
+            .call(
+                "session/load",
+                json!({"cwd": cwd, "sessionId": "ses_marked", "mcpServers": []}),
+            )
+            .await;
+        let (loaded, seen) = c.until(id, |_| None).await;
+        assert!(loaded.get("error").is_none(), "{loaded}");
+        let users: Vec<Value> = updates(&seen, "user_message_chunk")
+            .iter()
+            .map(|u| u["content"].clone())
+            .collect();
+        let text = |t: &str| json!({"type": "text", "text": t});
+        let request = text("⇄ Request from reviewer\nplease review add.sh");
+        assert_eq!(
+            users,
+            vec![text("hi"), text(&framed), request.clone(), request]
+        );
+        // The same text the TUI's reload shows for each mark.
+        for (u, mark) in users[1..].iter().zip(marks) {
+            let tui = crate::tui::relayed_shown(&framed, mark).unwrap_or_else(|| framed.clone());
+            assert_eq!(*u, text(&tui), "{mark:?}");
+        }
     }
 
     // additional-directories.test.ts: "load and resume replace ACP grants

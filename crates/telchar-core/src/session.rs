@@ -2261,6 +2261,27 @@ impl Session {
         &self.seqs
     }
 
+    /// The mark Telchar recorded with each stored prompt saying whose
+    /// words it is (D113: `user` or `bus`), by the store sequence number
+    /// of its message (as [`Session::seqs`] gives it), read from the store
+    /// now. Empty for a session not stored; a prompt stored before marks
+    /// existed has none. A reload reads each prompt with its mark
+    /// ([`crate::relayed::stored`]), so a frame the user typed shows as
+    /// typed.
+    pub fn said_marks(&self) -> std::collections::HashMap<i64, String> {
+        self.store
+            .as_ref()
+            .filter(|_| self.stored)
+            .and_then(|st| st.entries_light(&self.id).ok())
+            .map(|entries| {
+                crate::auto_mode::marks(&entries)
+                    .into_iter()
+                    .map(|(seq, (mark, _))| (seq, mark))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The newest record this session has in its store (0 with none):
     /// its stored history up to here is what a remote snapshot shows.
     pub fn stored_seq(&self) -> i64 {
