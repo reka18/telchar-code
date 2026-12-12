@@ -2568,6 +2568,14 @@ impl Agent {
                     // The engine's own notes are not the user's prompts.
                     (Role::System, _) => {}
                     (Role::User, Part::Text(t)) if is_prompt(t) && t.report.is_none() => {
+                        // A message from another session or agent (a bus or
+                        // tailbus turn) as the TUI shows it, not its frame
+                        // (#310).
+                        if let Some(shown) = crate::tui::relayed_shown(t) {
+                            self.conn
+                                .update(id, chunk("user_message_chunk", mid, &shown));
+                            continue;
+                        }
                         // Attached files replay as the links they came as.
                         let (typed, files) = prompt_attachments(t);
                         if !typed.is_empty() || files.is_empty() {
@@ -6248,6 +6256,92 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    /// #310: a session that took a bus turn and a tailbus turn replays
+    /// each as the TUI shows it (`⇄ Request from …` and the body), not
+    /// its frame; ordinary prompts, and text that only looks like a
+    /// frame, replay as typed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replay_shows_a_bus_or_tailbus_turn_as_the_tui_does() {
+        let (_d, cwd, base) = tmp().await;
+        let bus = telchar_core::bus::Message {
+            id: "01B".into(),
+            kind: telchar_core::bus::Kind::Request,
+            from: "s1".into(),
+            from_name: "reviewer".into(),
+            to: "s2".into(),
+            to_name: "me".into(),
+            reply_to: None,
+            body: "please review add.sh".into(),
+            sent: 0,
+            hop: 0,
+            project: "/p".into(),
+            via: None,
+            from_kind: None,
+            repo: None,
+            task: None,
+        };
+        let tail = telchar_core::tailbus_peer::Incoming {
+            id: "01T".into(),
+            kind: telchar_core::tailbus_peer::Kind::Request,
+            from: "helper@m".into(),
+            to: "me@m".into(),
+            owner: None,
+            body: "What's the status?".into(),
+            reply_to: None,
+            expects_reply: true,
+            attachments: vec!["/tmp/a.txt".into()],
+            ask: None,
+            answer: None,
+        };
+        let lookalike = "<bus-message id=\"1\" kind=\"request\" from=\"x\">\nhi\n</bus-message>";
+        let db = saved_session(&cwd, "ses_relayed", "/old");
+        for text in [
+            telchar_core::bus::framed(&bus),
+            telchar_core::tailbus_peer::framed(&tail),
+            lookalike.to_string(),
+        ] {
+            db.append(
+                "ses_relayed",
+                &telchar_core::store::Record::Message {
+                    message: telchar_ai::Message::user(text),
+                },
+            )
+            .unwrap();
+        }
+        let mut c = start(&cwd, &base);
+        let id = c
+            .call(
+                "session/load",
+                json!({"cwd": cwd, "sessionId": "ses_relayed", "mcpServers": []}),
+            )
+            .await;
+        let (loaded, seen) = c.until(id, |_| None).await;
+        assert!(loaded.get("error").is_none(), "{loaded}");
+        let users: Vec<Value> = updates(&seen, "user_message_chunk")
+            .iter()
+            .map(|u| u["content"].clone())
+            .collect();
+        let text = |t: &str| json!({"type": "text", "text": t});
+        assert_eq!(
+            users,
+            vec![
+                text("hi"),
+                text("⇄ Request from reviewer\nplease review add.sh"),
+                text("⇄ Request from helper@m\nWhat's the status?\n\nIt came with these files:\n- /tmp/a.txt"),
+                text(lookalike),
+            ]
+        );
+        // The same text the TUI's reload shows.
+        let tui = |t: String| crate::tui::relayed_shown(&t).unwrap();
+        assert_eq!(users[1], text(&tui(telchar_core::bus::framed(&bus))));
+        assert_eq!(
+            users[2],
+            text(&tui(telchar_core::tailbus_peer::framed(&tail)))
+        );
+        assert!(crate::tui::relayed_shown(lookalike).is_none());
+        assert!(crate::tui::relayed_shown("hi").is_none());
     }
 
     // additional-directories.test.ts: "load and resume replace ACP grants
