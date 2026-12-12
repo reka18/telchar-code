@@ -2486,6 +2486,10 @@ impl Agent {
         // Whose words each stored prompt was (D113): a frame the user
         // typed replays as typed, as the TUI shows it (#335).
         let marks = telchar_core::auto_mode::marks(&entries);
+        // A prompt the TUI's reload shows from a native window has no
+        // sequence number there, so it goes by its frame: read it so here
+        // too, and the two agree.
+        let window_end = store::native_window_end(&entries, Some(&s.model_spec));
         // What edit and write calls changed, by call id and sequence number.
         let changes: Vec<(i64, &str, Value)> = entries
             .iter()
@@ -2566,7 +2570,10 @@ impl Agent {
                 Item::Message(mid, seq, m) => (mid, *seq, m),
             };
             let mut reasoning = 0;
-            let mark = seq.and_then(|s| marks.get(&s)).map(|(k, _)| k.as_str());
+            let mark = seq
+                .filter(|s| window_end.is_none_or(|w| *s >= w))
+                .and_then(|s| marks.get(&s))
+                .map(|(k, _)| k.as_str());
             for p in &m.parts {
                 match (&m.role, p) {
                     // The engine's own notes are not the user's prompts.
@@ -6361,16 +6368,9 @@ mod tests {
         assert!(crate::tui::relayed_shown("hi", None).is_none());
     }
 
-    /// #335: replay reads each stored prompt with the mark Telchar
-    /// recorded with it (D113), as the TUI's reload does. An exact frame
-    /// marked as the user's own (typed or pasted) replays as typed; the
-    /// same frame marked as a transport's, or unmarked (stored before
-    /// marks, 1.0 included), as `⇄ Request from …`.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn replay_reads_each_prompt_with_its_recorded_mark() {
-        use telchar_core::auto_mode::{MARK_BUS, MARK_USER};
-        let (_d, cwd, base) = tmp().await;
-        let bus = telchar_core::bus::Message {
+    /// A bus request from `reviewer`, framed as the model is given it.
+    fn reviewer_frame() -> String {
+        telchar_core::bus::framed(&telchar_core::bus::Message {
             id: "01B".into(),
             kind: telchar_core::bus::Kind::Request,
             from: "s1".into(),
@@ -6386,55 +6386,137 @@ mod tests {
             from_kind: None,
             repo: None,
             task: None,
-        };
-        let framed = telchar_core::bus::framed(&bus);
-        let db = saved_session(&cwd, "ses_marked", "/old");
-        let marks = [Some(MARK_USER), Some(MARK_BUS), None];
-        for mark in marks {
-            let seq = db
-                .append(
-                    "ses_marked",
-                    &telchar_core::store::Record::Message {
-                        message: telchar_ai::Message::user(framed.clone()),
-                    },
-                )
-                .unwrap();
-            if let Some(mark) = mark {
-                db.append(
-                    "ses_marked",
-                    &telchar_core::store::Record::Said {
-                        seq,
-                        mark: mark.into(),
-                        text: framed.clone(),
-                    },
-                )
-                .unwrap();
-            }
+        })
+    }
+
+    const REVIEWER_REQUEST: &str = "⇄ Request from reviewer\nplease review add.sh";
+
+    /// Store `text` as a user message of session `id`, with `mark` when
+    /// there is one (D113).
+    fn store_prompt(db: &Store, id: &str, text: &str, mark: Option<&str>) {
+        let seq = db
+            .append(
+                id,
+                &Record::Message {
+                    message: Message::user(text),
+                },
+            )
+            .unwrap();
+        if let Some(mark) = mark {
+            db.append(
+                id,
+                &Record::Said {
+                    seq,
+                    mark: mark.into(),
+                    text: text.into(),
+                },
+            )
+            .unwrap();
         }
-        let mut c = start(&cwd, &base);
-        let id = c
+    }
+
+    /// The user messages ACP's replay sends of stored session `id`, and
+    /// those the TUI's reload shows of the same store
+    /// (`crate::tui::reloaded`, what opening it in the terminal runs).
+    async fn replayed_and_reloaded(cwd: &Path, base: &str, id: &str) -> (Vec<String>, Vec<String>) {
+        let mut c = start(cwd, base);
+        let call = c
             .call(
                 "session/load",
-                json!({"cwd": cwd, "sessionId": "ses_marked", "mcpServers": []}),
+                json!({"cwd": cwd, "sessionId": id, "mcpServers": []}),
             )
             .await;
-        let (loaded, seen) = c.until(id, |_| None).await;
+        let (loaded, seen) = c.until(call, |_| None).await;
         assert!(loaded.get("error").is_none(), "{loaded}");
-        let users: Vec<Value> = updates(&seen, "user_message_chunk")
+        let acp: Vec<String> = updates(&seen, "user_message_chunk")
             .iter()
-            .map(|u| u["content"].clone())
+            .map(|u| u["content"]["text"].as_str().unwrap().to_string())
             .collect();
-        let text = |t: &str| json!({"type": "text", "text": t});
-        let request = text("⇄ Request from reviewer\nplease review add.sh");
-        assert_eq!(
-            users,
-            vec![text("hi"), text(&framed), request.clone(), request]
-        );
-        // The same text the TUI's reload shows for each mark.
-        for (u, mark) in users[1..].iter().zip(marks) {
-            let tui = crate::tui::relayed_shown(&framed, mark).unwrap_or_else(|| framed.clone());
-            assert_eq!(*u, text(&tui), "{mark:?}");
+        let config: config::Config = serde_json::from_value(json!({
+            "model": "fake/m", "snapshots": false,
+            "providers": {"fake": {"protocol": "openai-chat",
+                "settings": {"baseURL": base, "apiKey": "x"}}}
+        }))
+        .unwrap();
+        let loaded = Loaded {
+            config,
+            files: vec![],
+            root: cwd.to_path_buf(),
+            ..Default::default()
+        };
+        let s = Session::new(
+            &loaded,
+            cwd.to_path_buf(),
+            telchar_core::session::Options {
+                agent: None,
+                model: None,
+                resume: Some(id.into()),
+                title: None,
+                parent: None,
+                id: None,
+                questioner: None,
+                mcp: None,
+            },
+            Arc::new(telchar_core::permission::Fixed(Reply::Once(None))),
+            Some(Store::open(&cwd.join("acp.db")).unwrap()),
+        )
+        .unwrap();
+        let tui = crate::tui::reloaded(&s)
+            .into_iter()
+            .filter_map(|e| match e {
+                crate::tui::Entry::User(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        (acp, tui)
+    }
+
+    /// #335: replay reads each stored prompt with the mark Telchar
+    /// recorded with it (D113), as the TUI's reload does. An exact frame
+    /// marked as the user's own (typed or pasted) replays as typed; the
+    /// same frame marked as a transport's, or unmarked (stored before
+    /// marks, 1.0 included), as `⇄ Request from …`. The text is the
+    /// TUI's reload's, message for message.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replay_reads_each_prompt_with_its_recorded_mark() {
+        use telchar_core::auto_mode::{MARK_BUS, MARK_USER};
+        let (_d, cwd, base) = tmp().await;
+        let framed = reviewer_frame();
+        let db = saved_session(&cwd, "ses_marked", "/old");
+        for mark in [Some(MARK_USER), Some(MARK_BUS), None] {
+            store_prompt(&db, "ses_marked", &framed, mark);
         }
+        let (acp, tui) = replayed_and_reloaded(&cwd, &base, "ses_marked").await;
+        assert_eq!(acp, ["hi", &framed, REVIEWER_REQUEST, REVIEWER_REQUEST]);
+        assert_eq!(acp, tui);
+    }
+
+    /// #335: a prompt inside a native compaction window. The TUI's reload
+    /// shows the window's copy, which has no sequence number and so no
+    /// mark: it goes by its frame. ACP's replay shows the stored message
+    /// the window stands for; it reads it without its mark too, so the two
+    /// agree. After the window, the mark counts again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replay_reads_a_prompt_in_a_native_window_as_the_reload_does() {
+        use telchar_core::auto_mode::MARK_USER;
+        let (_d, cwd, base) = tmp().await;
+        let framed = reviewer_frame();
+        let db = saved_session(&cwd, "ses_native", "/old");
+        store_prompt(&db, "ses_native", &framed, Some(MARK_USER));
+        let keep_from = db.last_seq("ses_native").unwrap() + 1;
+        db.append(
+            "ses_native",
+            &Record::Native {
+                window: vec![Message::user("hi"), Message::user(framed.clone())],
+                model: "fake/m".into(),
+                keep_from,
+            },
+        )
+        .unwrap();
+        store_prompt(&db, "ses_native", &framed, Some(MARK_USER));
+        let (acp, tui) = replayed_and_reloaded(&cwd, &base, "ses_native").await;
+        assert_eq!(acp, ["hi", REVIEWER_REQUEST, &framed]);
+        assert_eq!(acp, tui);
     }
 
     // additional-directories.test.ts: "load and resume replace ACP grants

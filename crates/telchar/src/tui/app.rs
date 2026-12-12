@@ -5976,7 +5976,7 @@ pub fn reloaded(s: &telchar_core::session::Session) -> Vec<Entry> {
     replay_with_artifacts(
         &s.messages,
         s.seqs(),
-        &s.said_marks(),
+        s.said_marks(),
         &s.artifact_history(),
         &s.id,
         &owner,
@@ -6272,32 +6272,9 @@ mod replay_tests {
         assert!(e[3] == Entry::User(format!("⇄ Request from helper@m\n{}", files_body.body)));
     }
 
-    /// #335: a session opened again shows a stored prompt as a request
-    /// from another agent only when Telchar didn't record it as the
-    /// user's own (D113). The same exact frame, marked as the user's
-    /// (typed or pasted), shows as typed; marked as a transport's, or
-    /// unmarked (a session stored before marks, 1.0 included), as
-    /// `⇄ Request from …`.
-    #[test]
-    fn a_reload_reads_each_prompt_with_its_recorded_mark() {
-        use telchar_core::auto_mode::{MARK_BUS, MARK_USER};
-        use telchar_core::store::{Info, Record, Store};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("telchar.db");
-        let db = Store::open(&path).unwrap();
-        db.create(&Info {
-            id: "ses_marks".into(),
-            directory: dir.path().display().to_string(),
-            title: Some("t".into()),
-            agent: "build".into(),
-            model: "fake/m".into(),
-            parent_id: None,
-            created: 1,
-            updated: 1,
-            usage: Default::default(),
-        })
-        .unwrap();
-        let bus = telchar_core::bus::Message {
+    /// A bus request from `reviewer`, framed as the model is given it.
+    fn reviewer_frame() -> String {
+        telchar_core::bus::framed(&telchar_core::bus::Message {
             id: "01B".into(),
             kind: telchar_core::bus::Kind::Request,
             from: "s1".into(),
@@ -6313,29 +6290,54 @@ mod replay_tests {
             from_kind: None,
             repo: None,
             task: None,
-        };
-        let framed = telchar_core::bus::framed(&bus);
-        for mark in [Some(MARK_USER), Some(MARK_BUS), None] {
-            let seq = db
-                .append(
-                    "ses_marks",
-                    &Record::Message {
-                        message: Message::user(framed.clone()),
-                    },
-                )
-                .unwrap();
-            if let Some(mark) = mark {
-                db.append(
-                    "ses_marks",
-                    &Record::Said {
-                        seq,
-                        mark: mark.into(),
-                        text: framed.clone(),
-                    },
-                )
-                .unwrap();
-            }
+        })
+    }
+
+    /// Store `text` as a user message, with `mark` when there is one
+    /// (D113).
+    fn store_prompt(db: &telchar_core::store::Store, text: &str, mark: Option<&str>) {
+        use telchar_core::store::Record;
+        let seq = db
+            .append(
+                "ses_marks",
+                &Record::Message {
+                    message: Message::user(text),
+                },
+            )
+            .unwrap();
+        if let Some(mark) = mark {
+            db.append(
+                "ses_marks",
+                &Record::Said {
+                    seq,
+                    mark: mark.into(),
+                    text: text.into(),
+                },
+            )
+            .unwrap();
         }
+    }
+
+    /// What opening session `ses_marks` again shows ([`reloaded`]), once
+    /// `fill` has stored its records.
+    fn reopened(fill: impl FnOnce(&telchar_core::store::Store)) -> Vec<Entry> {
+        use telchar_core::store::{Info, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telchar.db");
+        let db = Store::open(&path).unwrap();
+        db.create(&Info {
+            id: "ses_marks".into(),
+            directory: dir.path().display().to_string(),
+            title: Some("t".into()),
+            agent: "build".into(),
+            model: "fake/m".into(),
+            parent_id: None,
+            created: 1,
+            updated: 1,
+            usage: Default::default(),
+        })
+        .unwrap();
+        fill(&db);
         drop(db);
         let config: telchar_core::config::Config = serde_json::from_value(json!({
             "model": "fake/m", "snapshots": false,
@@ -6368,15 +6370,66 @@ mod replay_tests {
             Some(Store::open(&path).unwrap()),
         )
         .unwrap();
+        // The plain replay has no marks: every frame goes by its text.
+        assert!(replay(&s.messages).iter().all(|e| !matches!(
+            e,
+            Entry::User(t) if t.starts_with("<bus-message")
+        )));
+        reloaded(&s)
+    }
+
+    /// #335: a session opened again shows a stored prompt as a request
+    /// from another agent only when Telchar didn't record it as the
+    /// user's own (D113). The same exact frame, marked as the user's
+    /// (typed or pasted), shows as typed; marked as a transport's, or
+    /// unmarked (a session stored before marks, 1.0 included), as
+    /// `⇄ Request from …`.
+    #[test]
+    fn a_reload_reads_each_prompt_with_its_recorded_mark() {
+        use telchar_core::auto_mode::{MARK_BUS, MARK_USER};
+        let framed = reviewer_frame();
+        let e = reopened(|db| {
+            for mark in [Some(MARK_USER), Some(MARK_BUS), None] {
+                store_prompt(db, &framed, mark);
+            }
+        });
         let request = Entry::User("⇄ Request from reviewer\nplease review add.sh".into());
         assert_eq!(
-            reloaded(&s),
+            e,
             vec![Entry::User(framed.clone()), request.clone(), request]
         );
-        // The plain replay has no marks: every frame goes by its text.
-        assert!(replay(&s.messages)
-            .iter()
-            .all(|e| matches!(e, Entry::User(t) if t.starts_with("⇄ Request from"))));
+    }
+
+    /// #335: a message with no sequence number (a checkpoint's summary)
+    /// opening the history doesn't shift the marks: each prompt still
+    /// reads its own.
+    #[test]
+    fn a_reload_after_a_summary_reads_each_prompt_with_its_own_mark() {
+        use telchar_core::auto_mode::{MARK_BUS, MARK_USER};
+        use telchar_core::store::Record;
+        let framed = reviewer_frame();
+        let e = reopened(|db| {
+            store_prompt(db, "earlier", Some(MARK_USER));
+            let keep_from = db.last_seq("ses_marks").unwrap() + 2;
+            db.append(
+                "ses_marks",
+                &Record::Checkpoint {
+                    summary: "S".into(),
+                    keep_from,
+                },
+            )
+            .unwrap();
+            store_prompt(db, &framed, Some(MARK_BUS));
+            store_prompt(db, &framed, Some(MARK_USER));
+        });
+        assert_eq!(
+            e,
+            vec![
+                Entry::Notice("(earlier conversation summarized)".into()),
+                Entry::User("⇄ Request from reviewer\nplease review add.sh".into()),
+                Entry::User(framed),
+            ]
+        );
     }
 
     #[test]

@@ -111,11 +111,14 @@ mod view;
 mod web_search;
 
 pub(crate) use app::relayed_shown;
+#[cfg(test)]
+pub(crate) use app::reloaded;
 pub(crate) use app::PickItem;
 pub(crate) use view::display_safe;
 
 use anyhow::{anyhow, Result};
-use app::{Action, App, Entry, Modal, Pick, Picker};
+pub(crate) use app::Entry;
+use app::{Action, App, Modal, Pick, Picker};
 use bridge::{turn_sink, ChanPrompter, ChanSink, Ev};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::crossterm::execute;

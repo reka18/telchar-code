@@ -103,7 +103,8 @@ yourself shows as you typed it when you open the session again, even if
 it is exactly what a request gives the model, because Telchar records
 whose words each prompt is. A session recorded before Telchar kept that
 (1.0 included) has no record to ask, so there such a prompt shows as a
-request.
+request, and so does one from the part of a conversation the model's
+provider compacted itself, which Telchar keeps as the provider gave it.
 
 The model answers with `bus_send`. If it doesn't, its final text is sent as
 the response when the turn ends, so the sender always gets an answer. A

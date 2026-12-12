@@ -513,6 +513,13 @@ pub struct Session {
     /// Metadata plugins' prompt hooks kept with messages, by sequence
     /// number (see [`crate::plugin::Prompt`]).
     metadata: std::collections::HashMap<i64, serde_json::Value>,
+    /// The mark Telchar recorded with each stored prompt saying whose
+    /// words it is (D113: `user` or `bus`), by its message's sequence
+    /// number: read with the history when the session opens or another
+    /// process moved it on, and added to as each prompt is recorded (see
+    /// [`Session::said_marks`]). Sequence numbers are never reused, so
+    /// undo, compaction and imports leave it right.
+    said_marks: std::collections::HashMap<i64, String>,
     /// The next prompt as the user typed it, when its owner says (see
     /// [`Session::set_typed`]).
     typed: Option<String>,
@@ -1253,6 +1260,10 @@ impl Session {
             messages,
             seqs,
             metadata,
+            said_marks: said_marks
+                .into_iter()
+                .map(|(seq, (mark, _))| (seq, mark))
+                .collect(),
             typed: None,
             ran_with,
             usage,
@@ -1860,6 +1871,10 @@ impl Session {
                 // words are what auto mode's classifier reads (D113).
                 let marks = crate::auto_mode::marks(&entries);
                 self.auto_ctx.lock().unwrap().said = crate::auto_mode::said_in(&self.seqs, &marks);
+                self.said_marks = marks
+                    .into_iter()
+                    .map(|(seq, (mark, _))| (seq, mark))
+                    .collect();
                 self.ran_with = last_step_model(&entries);
                 self.instruction = crate::instruction_state::fold(&entries);
                 if let Some(info) = st.get(&self.id)? {
@@ -2263,23 +2278,14 @@ impl Session {
 
     /// The mark Telchar recorded with each stored prompt saying whose
     /// words it is (D113: `user` or `bus`), by the store sequence number
-    /// of its message (as [`Session::seqs`] gives it), read from the store
-    /// now. Empty for a session not stored; a prompt stored before marks
-    /// existed has none. A reload reads each prompt with its mark
+    /// of its message (as [`Session::seqs`] gives it). Kept with the
+    /// history, so asking reads nothing from the store. Empty for a
+    /// session not stored; a prompt stored before marks existed has none.
+    /// A reload reads each prompt with its mark
     /// ([`crate::relayed::stored`]), so a frame the user typed shows as
     /// typed.
-    pub fn said_marks(&self) -> std::collections::HashMap<i64, String> {
-        self.store
-            .as_ref()
-            .filter(|_| self.stored)
-            .and_then(|st| st.entries_light(&self.id).ok())
-            .map(|entries| {
-                crate::auto_mode::marks(&entries)
-                    .into_iter()
-                    .map(|(seq, (mark, _))| (seq, mark))
-                    .collect()
-            })
-            .unwrap_or_default()
+    pub fn said_marks(&self) -> &std::collections::HashMap<i64, String> {
+        &self.said_marks
     }
 
     /// The newest record this session has in its store (0 with none):
@@ -3785,6 +3791,7 @@ impl Session {
                     mark: s.mark().to_string(),
                     text: s.text().to_string(),
                 })?;
+                self.said_marks.insert(seq, s.mark().to_string());
             }
             self.auto_ctx.lock().unwrap().said.push(s);
         }

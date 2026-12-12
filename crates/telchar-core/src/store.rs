@@ -1856,16 +1856,7 @@ pub fn history_with_seqs(entries: &[Entry]) -> Vec<(Option<i64>, Message)> {
 pub fn history_for(entries: &[Entry], model: Option<&str>) -> Vec<(Option<i64>, Message)> {
     let hidden = hidden_ranges(entries);
     let visible = |seq: i64| !hidden.iter().any(|(from, to)| seq >= *from && seq < *to);
-    let base = model.map(|m| crate::config::split_variant(m).0);
-    let usable = |r: &Record| match r {
-        Record::Checkpoint { .. } => true,
-        Record::Native { model: made, .. } => base.is_none_or(|b| b == made),
-        _ => false,
-    };
-    let last_checkpoint = entries
-        .iter()
-        .rposition(|e| usable(&e.record) && visible(e.seq));
-    let (mut out, keep_from) = match last_checkpoint.map(|i| &entries[i].record) {
+    let (mut out, keep_from) = match opening(entries, model, &hidden) {
         Some(Record::Checkpoint { summary, keep_from }) => (
             vec![(None, Message::user(checkpoint_text(summary)))],
             *keep_from,
@@ -1896,6 +1887,42 @@ pub fn history_for(entries: &[Entry], model: Option<&str>) -> Vec<(Option<i64>, 
         }
     }
     out
+}
+
+/// The checkpoint [`history_for`] starts from for `model`: the latest
+/// visible summary, or native window that model can replay.
+fn opening<'a>(
+    entries: &'a [Entry],
+    model: Option<&str>,
+    hidden: &[(i64, i64)],
+) -> Option<&'a Record> {
+    let visible = |seq: i64| !hidden.iter().any(|(from, to)| seq >= *from && seq < *to);
+    let base = model.map(|m| crate::config::split_variant(m).0);
+    let usable = |r: &Record| match r {
+        Record::Checkpoint { .. } => true,
+        Record::Native { model: made, .. } => base.is_none_or(|b| b == made),
+        _ => false,
+    };
+    entries
+        .iter()
+        .rev()
+        .find(|e| usable(&e.record) && visible(e.seq))
+        .map(|e| &e.record)
+}
+
+/// Where [`history_for`] stops giving a native window's messages in
+/// place of the stored ones, for `model`: the window's `keep_from`, when
+/// history starts from a native window; `None` otherwise. The window's
+/// messages have no sequence number there, so nothing recorded about a
+/// stored message (whose words its prompt is, D113) reaches them; a
+/// reader of the stored messages before this point that wants to agree
+/// with one of the history (ACP's replay with the TUI's reload, #335)
+/// reads them without it too.
+pub fn native_window_end(entries: &[Entry], model: Option<&str>) -> Option<i64> {
+    match opening(entries, model, &hidden_ranges(entries)) {
+        Some(Record::Native { keep_from, .. }) => Some(*keep_from),
+        _ => None,
+    }
 }
 
 /// The user-role message an import record stands for in history: its text
