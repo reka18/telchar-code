@@ -162,6 +162,28 @@ impl Agent {
         }
     }
 
+    /// [`Agent::wait_for`], and when it never says `text`: whether the
+    /// agent still runs, and what `more` gives (what the test saw
+    /// meanwhile) after the agent's log, so a failure explains itself.
+    pub(crate) async fn wait_for_or(&mut self, text: &str, more: impl FnOnce() -> String) {
+        let start = Instant::now();
+        while !self.said().contains(text) {
+            if start.elapsed() >= Duration::from_secs(60) {
+                let state = match self.child.try_wait() {
+                    Ok(None) => "still running".to_string(),
+                    Ok(Some(s)) => format!("gone ({s})"),
+                    Err(e) => format!("unknown ({e})"),
+                };
+                panic!(
+                    "never said {text:?}; the agent is {state}. It said:\n{}\n{}",
+                    self.said(),
+                    more()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// SIGTERM, as a service manager stops it; its exit and its log.
     pub(crate) async fn stop(self) -> (Out, String) {
         let pid = self.child.id().unwrap() as i32;
