@@ -418,10 +418,23 @@ pub fn valid_id(id: &str) -> bool {
 /// the broker delivers (#327): the instructions a session's model gets
 /// with a message repeat some of them as they are.
 pub fn sound(m: &Message) -> bool {
-    valid_name(&m.from_name)
-        && valid_name(&m.to_name)
-        && valid_id(&m.id)
-        && m.reply_to.as_deref().is_none_or(valid_id)
+    not_plain(m).is_none()
+}
+
+/// Which of a message's names and ids isn't in its plain form, the first
+/// found ([`sound`]); `None` when all are.
+pub fn not_plain(m: &Message) -> Option<&'static str> {
+    if !valid_name(&m.from_name) {
+        Some("its sender's name isn't a session name")
+    } else if !valid_name(&m.to_name) {
+        Some("its recipient's name isn't a session name")
+    } else if !valid_id(&m.id) {
+        Some("its id isn't a message id")
+    } else if !m.reply_to.as_deref().is_none_or(valid_id) {
+        Some("its reply_to isn't a message id")
+    } else {
+        None
+    }
 }
 
 /// Whether a request's `repo` and `task` (D110) can go on the bus: only on

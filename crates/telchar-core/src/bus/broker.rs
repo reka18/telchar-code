@@ -493,26 +493,51 @@ fn leave(state: &Shared, id: u64) {
     }
 }
 
-/// The messages waiting for `session` that the broker may deliver: a
-/// kept message whose names, id or `reply_to` aren't in their plain form
+/// The messages waiting for `session` that the broker may deliver: none
+/// whose names, id or `reply_to` aren't in their plain form
 /// ([`protocol::sound`], #327), such as a request an older Telchar's
-/// tailbus relay left (D101), is handled (acknowledged) unread instead.
-fn pending(st: &State, session: &str, requests: bool) -> anyhow::Result<Vec<Message>> {
+/// tailbus relay left (D101). With `set_aside` (delivering, not listing),
+/// each of those is handled (acknowledged) unread, and the broker's log
+/// says so: its id and why, never its text.
+fn pending(
+    st: &State,
+    session: &str,
+    requests: bool,
+    set_aside: bool,
+) -> anyhow::Result<Vec<Message>> {
     let (keep, drop): (Vec<_>, Vec<_>) = st
         .mailbox
         .pending(session, requests)?
         .into_iter()
         .partition(protocol::sound);
-    for m in drop {
-        let _ = st.mailbox.set_state(&m.id, MsgState::Acked);
+    if set_aside {
+        for m in drop {
+            let why = protocol::not_plain(&m).unwrap_or_default();
+            let id: String = m.id.chars().take(protocol::MAX_ID).collect();
+            eprintln!("telchar __busd: set aside message {id:?} unread: {why}");
+            let _ = st.mailbox.set_state(&m.id, MsgState::Acked);
+        }
     }
     Ok(keep)
+}
+
+/// `Ok` when `m`, a message an answer, note, ask or cancel refers to, has
+/// its names and ids in their plain forms, so the one sent about it can
+/// have them too: checked before it's marked answered (#327).
+fn answerable(m: &Message) -> Result<(), String> {
+    match protocol::not_plain(m) {
+        None => Ok(()),
+        Some(why) => Err(format!(
+            "message {} can't be answered: {why} (such as a request an older Telchar's tailbus relay left)",
+            m.id.chars().take(protocol::MAX_ID).collect::<String>()
+        )),
+    }
 }
 
 /// Send `id` (a member of `session`) every message waiting for it.
 fn flush(st: &State, id: u64, session: &str, requests: bool) {
     let Some(c) = st.conns.get(&id) else { return };
-    let Ok(pending) = pending(st, session, requests) else {
+    let Ok(pending) = pending(st, session, requests, true) else {
         return;
     };
     for m in pending {
@@ -647,7 +672,8 @@ fn handle(state: &Shared, id: u64, rid: u64, req: Request) -> Reply {
                 (Role::Observer, Some(s)) => s,
                 (_, _) => member.session.clone(),
             };
-            pending(&st, &s, true)
+            // Listing only: nothing is set aside, nothing written.
+            pending(&st, &s, true, false)
                 .map(|p| json!(p))
                 .map_err(|e| format!("{e:#}"))
         }
@@ -887,8 +913,12 @@ fn send(
     if member.role == Role::Observer {
         return Err("an observer can't send".into());
     }
-    // Only an id the broker made can be answered (#327).
-    if let Some(r) = reply_to.as_deref().filter(|r| !protocol::valid_id(r)) {
+    // Only an id the broker made can be answered (#327). A request has
+    // no reply_to: one it's sent with is ignored, as before.
+    if let Some(r) = reply_to
+        .as_deref()
+        .filter(|r| kind != Kind::Request && !protocol::valid_id(r))
+    {
         return Err(format!("{r:?} isn't a message id"));
     }
     // Only a request names a repository or worktree; the agent checks
@@ -993,6 +1023,7 @@ fn send(
                 .map_err(|e| format!("{e:#}"))?
                 .filter(|r| r.kind == Kind::Request && r.to == member.session)
                 .ok_or_else(|| format!("no request {rid} was sent to this session"))?;
+            answerable(&req)?;
             if kind == Kind::Response {
                 if !st
                     .mailbox
@@ -1036,6 +1067,7 @@ fn send(
                 .map_err(|e| format!("{e:#}"))?
                 .filter(|r| r.kind == Kind::Request && r.to == member.session)
                 .ok_or_else(|| format!("no request {rid} was sent to this session"))?;
+            answerable(&req)?;
             if st.mailbox.answered(&rid).unwrap_or(false) {
                 return Err(format!("request {rid} is already answered"));
             }
@@ -1072,6 +1104,7 @@ fn send(
                 .map_err(|e| format!("{e:#}"))?
                 .filter(|r| r.kind == Kind::Request && r.from == member.session)
                 .ok_or_else(|| format!("no request {rid} was sent by this session"))?;
+            answerable(&req)?;
             if !st
                 .mailbox
                 .mark_answered(&rid)
@@ -1118,6 +1151,7 @@ fn send(
                 .map_err(|e| format!("{e:#}"))?
                 .filter(|a| a.kind == Kind::Ask)
                 .ok_or_else(|| format!("there's no ask {aid}"))?;
+            answerable(&ask)?;
             let (to, to_name) = if ask.to == member.session {
                 (ask.from.clone(), ask.from_name.clone())
             } else if ask.from == member.session {
@@ -1187,8 +1221,9 @@ fn resolve(st: &State, to: &str) -> Result<(String, String), String> {
 
 /// Keep `m`, and send it at once if its recipient is running and takes it.
 fn store_and_deliver(st: &State, m: &Message) -> Result<bool, String> {
-    // Names and ids only in their plain forms (#327): checked before, so
-    // this is the last line.
+    // Names and ids only in their plain forms (#327). `send` checks
+    // what each message takes from another before this (`answerable`),
+    // so this is the last line, not reached from there.
     if !protocol::sound(m) {
         return Err("the message's names or ids aren't in their plain form".into());
     }

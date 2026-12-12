@@ -66,10 +66,12 @@ same name, and messages sent to it while it was closed are waiting.
 A name another running session has can't be taken. A name held by a
 session that isn't running can be, with `/bus name`.
 
-A name is lowercase letters, digits and single dashes, starting with a
-letter, and a message id is letters and digits: the broker refuses any
-other, and delivers no kept message with one (such as a request an older
-Telchar's tailbus relay left, which it sets aside unread). The
+A name is at most 48 lowercase letters, digits and single dashes,
+starting with a letter and not ending with a dash, and a message id is
+letters and digits: the broker refuses any other, and delivers no kept
+message with one (such as a request an older Telchar's tailbus relay
+left). It sets such a message aside unread when it would deliver it,
+noting its id and why in its log, and an answer to one is refused. The
 instructions the model gets after a message repeat the sender's name and
 the ids only in these forms.
 
