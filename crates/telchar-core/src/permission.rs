@@ -1458,16 +1458,15 @@ impl Gate {
 }
 
 /// A plugin's answer to a prompt Claude Code asks (D96), which no person
-/// saw: when "always" or "for this session" would save a file tool's rule
-/// with no path (every file, anywhere, the home folder included: the
-/// relay says so with [`saving_every_file`], #301), it allows the call
-/// once and saves none of the prompt's rules. Only a person shown the
-/// prompt may save them.
-fn unseen_saves(reply: Reply) -> Reply {
-    match reply {
-        Reply::Always(c) | Reply::Session(c) if relayed() && saves_every_file() => Reply::Once(c),
-        r => r,
+/// saw: when the relay marked the prompt as saving a file tool's rule with
+/// no path ([`saving_every_file`], #301), say so ([`SavingEveryFile::unseen`]),
+/// so the answer saves the prompt's other rules but never that one. The
+/// reply itself is the plugin's.
+fn unseen(reply: Reply) -> Reply {
+    if relayed() && saves_every_file() {
+        UNSEEN.with(|u| u.set(true));
     }
+    reply
 }
 
 impl Gate {
@@ -1488,7 +1487,7 @@ impl Gate {
             crate::plugin::active().permission(req)
         };
         let reply = match plugin {
-            Some(r) => unseen_saves(r),
+            Some(r) => unseen(r),
             None => self.asker.ask_racing(req, by.as_deref(), race)?,
         };
         Some(match (reply, by.is_some()) {
@@ -1993,24 +1992,40 @@ pub fn relayed() -> bool {
 
 thread_local! {
     static EVERY_FILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static UNSEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// While it lives, the prompt Claude Code asks on this thread would save a
 /// file tool's rule with no path (every file, anywhere) if answered
-/// "always" or "for this session" (#301): a plugin's answer, which nobody
-/// sees, then allows it once. Only Telchar's relay makes one, from the
-/// rules it parsed, never from a line's text.
-pub struct SavingEveryFile(bool);
+/// "always" or "for this session" (#301). Only Telchar's relay makes one,
+/// from the rules it parsed, never from a line's text.
+pub struct SavingEveryFile {
+    every_file: bool,
+    unseen: bool,
+}
 
 /// Mark the prompt asked on this thread, until the result is dropped, as
 /// saving a file tool's rule with no path.
 pub fn saving_every_file() -> SavingEveryFile {
-    SavingEveryFile(EVERY_FILE.with(|r| r.replace(true)))
+    SavingEveryFile {
+        every_file: EVERY_FILE.with(|r| r.replace(true)),
+        unseen: UNSEEN.with(|r| r.replace(false)),
+    }
+}
+
+impl SavingEveryFile {
+    /// Whether a plugin answered the prompt, so no person saw it (#301):
+    /// its answer saves the prompt's other rules, never a file tool's rule
+    /// with no path.
+    pub fn unseen(&self) -> bool {
+        UNSEEN.with(|r| r.get())
+    }
 }
 
 impl Drop for SavingEveryFile {
     fn drop(&mut self) {
-        EVERY_FILE.with(|r| r.set(self.0));
+        EVERY_FILE.with(|r| r.set(self.every_file));
+        UNSEEN.with(|r| r.set(self.unseen));
     }
 }
 

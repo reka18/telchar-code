@@ -115,6 +115,10 @@ pub enum Answer {
     /// Nobody can answer it now (D109): refused with [`NOBODY_NOW`] and
     /// `interrupt: false`, so the asker goes on.
     Nobody,
+    /// An answer no person saw (a plugin's, #301): as the answer it holds,
+    /// but it never saves a file tool's rule with no path
+    /// ([`without_every_file`]).
+    Unseen(Box<Answer>),
 }
 
 impl Answer {
@@ -125,6 +129,7 @@ impl Answer {
             Answer::Once(c) | Answer::Session(c) | Answer::Always(c) => {
                 c.as_deref().map(str::trim).filter(|c| !c.is_empty())
             }
+            Answer::Unseen(a) => a.comment(),
             Answer::Deny(_) | Answer::Nobody => None,
         }
     }
@@ -456,6 +461,31 @@ pub fn saves_every_file(updates: &[Value]) -> bool {
                 .as_array()
                 .is_some_and(|r| r.iter().any(every_file))
     })
+}
+
+/// `updates` without a file tool's rule with no path ([`every_file`]):
+/// what an answer no person saw may save (#301). A suggestion left with no
+/// rules is dropped; every other rule and folder is kept as it was.
+pub fn without_every_file(updates: &[Value]) -> Vec<Value> {
+    updates
+        .iter()
+        .filter_map(|u| {
+            if u["type"] != "addRules" {
+                return Some(u.clone());
+            }
+            let rules: Vec<Value> = u["rules"]
+                .as_array()?
+                .iter()
+                .filter(|r| !every_file(r))
+                .cloned()
+                .collect();
+            (!rules.is_empty()).then(|| {
+                let mut u = u.clone();
+                u["rules"] = Value::Array(rules);
+                u
+            })
+        })
+        .collect()
 }
 
 impl Ask {
@@ -1305,6 +1335,8 @@ pub fn reply_with(request: &Value, answer: &Answer, updates: &[Value]) -> Value 
             r
         }
         Answer::Nobody => return refusal(request, NOBODY_NOW, false),
+        // No person saw it (#301): never a file tool's rule with no path.
+        Answer::Unseen(a) => return reply_with(request, a, &without_every_file(updates)),
         Answer::Deny(feedback) => {
             let said = feedback.as_deref().map(str::trim).filter(|f| !f.is_empty());
             json!({

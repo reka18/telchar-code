@@ -842,3 +842,46 @@ fn every_path_tool_is_a_file_tool() {
         assert!(FILE_TOOLS.contains(t), "{t}");
     }
 }
+
+/// #301: an answer no person saw sends Claude Code's suggestions without
+/// a file tool's rule with no path: the other rules and folders as they
+/// were, a suggestion left empty dropped, and nothing at all when that
+/// rule was all there was (a plain allow).
+#[test]
+fn an_unseen_answer_never_sends_a_bare_file_rule() {
+    let request = json!({"tool_name": "Read", "input": {"file_path": "/w/a.rs"}});
+    let updates = json!([
+        {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+         "rules": [{"toolName": "Read"}, rule("Bash", "npm test:*")]},
+        {"type": "addRules", "behavior": "allow", "destination": "userSettings",
+         "rules": [{"toolName": "Edit"}]},
+        {"type": "addDirectories", "directories": ["/w/lib"], "destination": "session"},
+    ]);
+    let updates = updates.as_array().unwrap();
+    let kept = json!([
+        {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+         "rules": [rule("Bash", "npm test:*")]},
+        {"type": "addDirectories", "directories": ["/w/lib"], "destination": "session"},
+    ]);
+    assert_eq!(Value::Array(without_every_file(updates)), kept);
+    let always = Answer::Unseen(Box::new(Answer::Always(Some("ok".into()))));
+    assert_eq!(always.comment(), Some("ok"));
+    let r = reply_with(&request, &always, updates);
+    assert_eq!(r["updatedPermissions"], kept);
+    // A person's answer sends them all.
+    let r = reply_with(&request, &Answer::Always(None), updates);
+    assert_eq!(r["updatedPermissions"], Value::Array(updates.to_vec()));
+    // Only the bare rule: nothing to save.
+    let only = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+        "rules": [{"toolName": "Read"}]}]);
+    assert!(without_every_file(only.as_array().unwrap()).is_empty());
+    for a in [Answer::Always(None), Answer::Session(None)] {
+        let r = reply_with(
+            &request,
+            &Answer::Unseen(Box::new(a)),
+            only.as_array().unwrap(),
+        );
+        assert_eq!(r["behavior"], "allow");
+        assert!(r.get("updatedPermissions").is_none(), "{r}");
+    }
+}
