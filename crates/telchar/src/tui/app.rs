@@ -6037,6 +6037,15 @@ fn replay_ends(
     let mut ends: Vec<usize> = Vec::with_capacity(messages.len());
     for (i, m) in messages.iter().enumerate() {
         let mark = marks.get(i).copied().flatten();
+        // A provider's own state in a user message (the user items of an
+        // endpoint compaction's window) is never shown as the user's words
+        // ([`telchar_core::runner::is_engine`]), as the phone's history
+        // leaves it out (#349). ACP's replay shows the stored prompts
+        // themselves instead.
+        if m.is_provider_state() {
+            ends.push(out.len());
+            continue;
+        }
         for p in &m.parts {
             match (&m.role, p) {
                 // The engine's own notes (the compaction continue note).
@@ -6534,6 +6543,64 @@ mod replay_tests {
                 "⇄ Request from reviewer\nplease review add.sh".into()
             )]
         );
+    }
+
+    /// `text` as a user item a provider's endpoint compaction returns: its
+    /// own state, not a prompt anyone wrote.
+    fn provider_item(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            parts: vec![Part::Text(telchar_ai::Text {
+                text: text.into(),
+                meta: Some(telchar_ai::ReasoningMeta::of(
+                    telchar_ai::Protocol::OpenaiResponses,
+                )),
+                report: None,
+            })],
+        }
+    }
+
+    /// #349: a session opened again after an endpoint compaction. The
+    /// window's user items are the provider's state (`runner::is_engine`),
+    /// not prompts the user typed: the reload shows none of them, as the
+    /// phone's history leaves them out, whether one echoes a typed prompt,
+    /// a relayed one, or none. The prompts after the window show as
+    /// always: a typed frame as typed, a relayed one as a request.
+    #[test]
+    fn a_reload_shows_no_endpoint_windows_provider_items() {
+        use telchar_core::auto_mode::{MARK_BUS, MARK_USER};
+        use telchar_core::store::Record;
+        let framed = reviewer_frame();
+        let request = Entry::User("⇄ Request from reviewer\nplease review add.sh".into());
+        let e = reopened(|db| {
+            let typed = stored_prompt(db, &framed, Some(MARK_USER));
+            let relayed = stored_prompt(db, &framed, Some(MARK_BUS));
+            let keep_from = db.last_seq("ses_marks").unwrap() + 1;
+            db.append(
+                "ses_marks",
+                &Record::Native {
+                    window: vec![
+                        provider_item(&framed),
+                        provider_item(&framed),
+                        provider_item("endpoint retained"),
+                        Message {
+                            role: Role::Assistant,
+                            parts: vec![Part::Compaction(telchar_ai::Compaction {
+                                id: Some("cmp_1".into()),
+                                encrypted: "e1".into(),
+                            })],
+                        },
+                    ],
+                    model: "fake/m".into(),
+                    keep_from,
+                    sources: vec![Some(typed), Some(relayed), None, None],
+                },
+            )
+            .unwrap();
+            store_prompt(db, &framed, Some(MARK_USER));
+            store_prompt(db, &framed, Some(MARK_BUS));
+        });
+        assert_eq!(e, vec![Entry::User(framed.clone()), request]);
     }
 
     #[test]

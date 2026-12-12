@@ -107,10 +107,12 @@ replay and the phone agree on this. A session recorded before Telchar
 kept that (1.0 included) has no record to ask, so there such a prompt
 shows as a request everywhere. One case still differs: a prompt the
 provider kept in a compaction made before Telchar recorded which prompt
-it stands for (or, from OpenAI's compaction endpoint, one whose text
-matches no prompt exactly) shows as a request in the terminal and on the
-phone, and as you typed it in an editor's replay, which shows the prompt
-as you sent it.
+it stands for shows as a request in the terminal and on the phone, and
+as you typed it in an editor's replay, which shows the prompt as you
+sent it. What OpenAI's compaction endpoint returns in place of your
+prompts is the provider's own state, not your words: the terminal and
+the phone don't show it, and an editor's replay shows your prompts
+themselves.
 
 The model answers with `bus_send`. If it doesn't, its final text is sent as
 the response when the turn ends, so the sender always gets an answer. A

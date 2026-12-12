@@ -110,16 +110,20 @@ replay shows the stored messages themselves, with their own marks. A
 trigger window's copies are the session's own messages, so each has its
 source. An endpoint window's user items are the provider's; each takes
 the source of the prompt compacted with exactly its text, paired in
-order, and none when the counts of that text differ.
+order, and none when the counts of that text differ. They are its state,
+not prompts anyone typed (`runner::is_engine`), so neither the TUI's
+reload nor the phone's history shows them (#349): both show the history
+the model has, which after an endpoint compaction starts with the
+prompts after the window. ACP's replay shows the whole stored log, the
+prompts compacted away included.
 
 So the three readers agree on every prompt outside a window, on an
 unmarked one (stored before marks, 1.0 included: all go by the frame),
-and on every copy with a source. They differ only on a copy without one:
-in a window recorded before Telchar kept sources, or an endpoint item
-with no exact match. There the TUI's reload goes by the frame, and so
-does the phone's history for a trigger window's copy (it leaves the
-provider's endpoint items out), while ACP's replay reads the stored
-prompt by its own mark, which is the right answer.
+and on every copy with a source. They differ only on a trigger window's
+copy without one, in a window recorded before Telchar kept sources:
+there the TUI's reload and the phone's history go by the frame, while
+ACP's replay reads the stored prompt by its own mark, which is the right
+answer.
 
 `kind` is always `"bus"`: on the wire it means "a message from another
 agent, over whatever transport". `name` is the sender as your transport
