@@ -5744,6 +5744,11 @@ impl Session {
                     }
                 },
             };
+            // A reply sent from inside `execute` answers its message, as a
+            // direct call's does (#351).
+            if !failed {
+                self.note_mcp_reply(&call.name, &call.input);
+            }
             (text, failed, Vec::new())
         };
         plugins.tool_after(&self.loaded.config, &call, &mut text, &mut is_error);

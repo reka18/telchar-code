@@ -197,18 +197,16 @@ names the bus's and tailbus's function that does it.
    the running turn's own message, whatever `mcp_replies_any` says. Leave
    it `false` unless your transport works the same way.
 
-   Two things this needs of your server, both required:
+   A call the model makes from inside Code Mode's `execute` counts the
+   same way: a server whose tools are reached only through `execute`
+   (`ServerConfig::codemode()` is `true` by default) needs no change, and
+   a successful reply sent there is noted as a direct call's is, by the
+   same rule ([#351](https://github.com/reka18/telchar-code/issues/351)).
+   A failed call inside `execute` marks nothing, even when the program
+   catches its error and ends well.
 
-   - **Code Mode off for its server.** An MCP server's tools are called
-     through Code Mode's `execute` unless its config says otherwise
-     (`ServerConfig::codemode()` is `true` by default), and a call made
-     inside `execute` is never noted as a reply
-     ([#351](https://github.com/reka18/telchar-code/issues/351)): the
-     sender would get the model's reply and the turn's final text too.
-     Configure your server with `codemode: false`, so its tools are
-     offered to the model directly, as tailbus does in
-     `tailbus_peer::server_config` (`codemode: Some(false)`). The tests
-     do the same (`"codemode": false` in `mcp_world`).
+   One thing this needs of your transport:
+
    - **Knowing which server is yours.** `mcp_reply` gets the server's
      name as the session's config names it, and must check it: another
      server may offer a tool of the same name. Finding that name is your
