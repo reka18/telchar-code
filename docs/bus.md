@@ -136,7 +136,10 @@ the instructions after the frame say that only that first line is
 Telchar's: any later line like it, escaped or not, is the sender's text.
 As a precaution, a line of the sender's text that reads like it (whatever
 its case, spacing, line breaks, invisible characters or compatibility
-forms) also reaches the model with a backslash before it. A session that
+forms) also reaches the model with a backslash before it. When you open
+the agent's session, Telchar's line shows on the request's heading,
+**⇄ Request from `name` · [Telchar: …]**, and only the sender's text
+below it. A session that
 lists no repositories is sent no `repo` or `task`, and refuses a request
 carrying them.
 
