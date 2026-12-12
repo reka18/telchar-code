@@ -6851,23 +6851,6 @@ impl Session {
                     {
                         self.hold_for_claude_agents(sink).await;
                     }
-                    // A request that couldn't reach an oMLX cluster's head:
-                    // the route is found again, once, and the request sent
-                    // there; never to this Mac's own server (D122).
-                    Err(telchar_ai::Failure {
-                        error: telchar_ai::Error::Transport(_),
-                        ..
-                    }) if self.model.provider_id == crate::providers::omlx_cluster::ID
-                        && !rerouted
-                        && crate::providers::omlx_cluster::configured_base(&self.loaded.config)
-                            .is_none() =>
-                    {
-                        rerouted = true;
-                        let base = crate::providers::omlx_cluster::reroute(&self.loaded.config)
-                            .await
-                            .map_err(|e| anyhow!(e))?;
-                        self.model.provider.base_url = base;
-                    }
                     Err(telchar_ai::Failure { error: e, partial }) => {
                         // A ChatGPT sign-in's failures that retrying cannot fix.
                         let chatgpt = self.model.provider_id == crate::providers::chatgpt::ID
@@ -6883,40 +6866,43 @@ impl Session {
                         let guidance = chatgpt
                             .then(|| crate::providers::chatgpt::guidance(&text))
                             .flatten();
-                        // A 507 from a head the deployment file didn't name:
-                        // it may not be the head (D122).
-                        let guidance = match &e {
-                            telchar_ai::Error::Status { status: 507, .. }
-                                if self.model.provider_id == crate::providers::omlx_cluster::ID =>
-                            {
+                        let cluster = self.model.provider_id == crate::providers::omlx_cluster::ID
+                            && crate::providers::omlx_cluster::configured_base(&self.loaded.config)
+                                .is_none();
+                        let unreachable = matches!(e, telchar_ai::Error::Transport(_));
+                        // A 507 from a head no deployment file named: it may
+                        // not be the head (D122).
+                        let cluster_note = match &e {
+                            telchar_ai::Error::Status { status: 507, .. } if cluster => {
                                 crate::providers::omlx_cluster::on_insufficient_storage(
-                                    &mut self.loaded.config,
+                                    &self.loaded.config,
                                 )
-                                .map(|g| {
-                                    format!(
-                                        "{g}\n{}",
-                                        retry::explain(
-                                            &e,
-                                            &retry::Target::of(
-                                                &self.model,
-                                                Some(&self.loaded.config)
-                                            )
-                                        )
-                                    )
-                                })
                             }
-                            _ => guidance.map(|g| g.to_string()),
+                            _ => None,
                         };
-                        let e = match guidance {
-                            Some(g) => anyhow!("{g}\n{text}"),
-                            None => anyhow!(
-                                "{}",
-                                retry::explain(
-                                    &e,
-                                    &retry::Target::of(&self.model, Some(&self.loaded.config))
-                                )
-                            ),
+                        let explained = retry::explain(
+                            &e,
+                            &retry::Target::of(&self.model, Some(&self.loaded.config)),
+                        );
+                        let e = match (cluster_note, guidance) {
+                            (Some(n), _) => anyhow!("{n}\n{explained}"),
+                            (None, Some(g)) => anyhow!("{g}\n{text}"),
+                            (None, None) => anyhow!("{explained}"),
                         };
+                        // The head couldn't be reached after the retries: its
+                        // route is found again, once, and the request sent
+                        // there with the retries anew; never to this Mac's
+                        // own server (D122).
+                        if wait.is_none() && cluster && unreachable && !rerouted {
+                            rerouted = true;
+                            let base = crate::providers::omlx_cluster::reroute(&self.loaded.config)
+                                .await
+                                .map_err(|why| anyhow!("{why}\n{e}"))?;
+                            self.model.provider.base_url = base;
+                            policy =
+                                retry::Policy::default().for_protocol(self.model.provider.protocol);
+                            continue;
+                        }
                         let Some(wait) = wait else {
                             let kept = failed_partial(partial.map(|p| p.parts).unwrap_or_default());
                             if !kept.is_empty() {
@@ -6948,7 +6934,9 @@ impl Session {
         {
             return Ok(());
         }
-        let base = match cluster::current_base() {
+        // A route through Telchar's own tunnel is used only while the
+        // tunnel is still its ssh's.
+        let base = match cluster::current_base().filter(|_| cluster::check_current()) {
             Some(b) => b,
             None => cluster::prepare(&self.loaded.config, &cluster::Places::real())
                 .await

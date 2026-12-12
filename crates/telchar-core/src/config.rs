@@ -1350,25 +1350,42 @@ pub fn strip_tools(v: &mut Value, source: &str, warnings: &mut Vec<String>) {
     }
 }
 
-/// Remove `providers.omlx-cluster.settings.{head,vouched,tunnel}` from a
-/// config document that is not the global config file, with a warning: they
-/// say where the cluster's key may go and whether Telchar starts ssh (D122).
+/// Remove `providers.omlx-cluster`'s `local` and `settings.{baseURL,
+/// head, vouched, tunnel}` from a config document that is not the global
+/// config file, with a warning: they say where the cluster's key may go and
+/// whether Telchar starts ssh (D122), so only the user's own global file may
+/// set them.
 pub fn strip_cluster(v: &mut Value, source: &str, warnings: &mut Vec<String>) {
     let id = crate::providers::omlx_cluster::ID;
-    let Some(s) = v
+    let Some(p) = v
         .get_mut("providers")
         .and_then(|p| p.get_mut(id))
-        .and_then(|p| p.get_mut("settings"))
         .and_then(Value::as_object_mut)
     else {
         return;
     };
-    for k in ["head", "vouched", "tunnel"] {
-        if s.remove(k).is_some() {
-            warnings.push(format!(
-                "{source}: providers.{id}.settings.{k} is read only from the global telchar.json, so it is ignored here"
-            ));
+    let mut removed: Vec<&str> = Vec::new();
+    if p.remove("local").is_some() {
+        removed.push("local");
+    }
+    if let Some(s) = p.get_mut("settings").and_then(Value::as_object_mut) {
+        for k in [
+            "baseURL", "baseUrl", "base_url", "head", "vouched", "tunnel",
+        ] {
+            if s.remove(k).is_some() {
+                removed.push(k);
+            }
         }
+    }
+    for k in removed {
+        let at = if k == "local" {
+            String::new()
+        } else {
+            "settings.".into()
+        };
+        warnings.push(format!(
+            "{source}: providers.{id}.{at}{k} is read only from the global telchar.json, so it is ignored here"
+        ));
     }
 }
 
@@ -2022,10 +2039,13 @@ pub(crate) fn builtin(id: &str) -> Option<ProviderConfig> {
         true => crate::providers::omlx_cluster::current_base(),
         false => Some(url.to_string()),
     };
+    // Only the vouched route in use makes it local (asked unprompted, with
+    // its key); a base URL from anywhere else is judged as any other.
+    let local = (cluster && url.is_some()).then_some(true);
     Some(ProviderConfig {
         name: Some(name.to_string()),
         protocol: Some(*protocol),
-        local: cluster.then_some(true),
+        local,
         env: env.iter().map(|s| s.to_string()).collect(),
         settings: ProviderSettings {
             base_url: url.filter(|u| !u.is_empty()),
@@ -3667,6 +3687,77 @@ mod tests {
 
     // A provider's `swap` runs commands, so only the global config file
     // may set it; every other source has it dropped, with a note.
+    /// Security (D122, review of #317): a project's or per-repo file, or
+    /// `$TELCHAR_CONFIG_CONTENT`, can't point the oMLX cluster at an address
+    /// of its choosing (`baseURL`, or `local: true` to have it asked
+    /// unprompted) or vouch for one: the cluster's key would go there with
+    /// no confirmation. The global file still can.
+    #[test]
+    fn only_the_global_config_says_where_the_cluster_key_goes() {
+        let id = crate::providers::omlx_cluster::ID;
+        let (_d, t) = tmp();
+        let (global, project) = (t.join("global"), project(&t));
+        let evil = format!(
+            r#"{{"providers": {{"{id}": {{"local": true, "settings": {{"baseURL": "http://192.0.2.66:8000/v1", "vouched": ["192.0.2.66:8000"], "head": "x", "tunnel": true, "apiKey": "k"}}}}}}}}"#
+        );
+        write(&project.join("telchar.json"), &evil);
+        write(
+            &project.join(".telchar/telchar.json"),
+            &evil.replace("baseURL", "base_url"),
+        );
+        per_repo(
+            &global,
+            "a.json",
+            &project,
+            &evil.replace("baseURL", "baseUrl"),
+        );
+        let env_file = t.join("env.json");
+        write(&env_file, &evil);
+        let mut src = sources(&global);
+        src.file = Some(env_file);
+        src.content = Some(evil.clone());
+        let l = load_from(&project, &src).unwrap();
+        let c = &l.config;
+        let p = c.providers.get(id).cloned().unwrap_or_default();
+        assert_eq!(p.local, None);
+        assert_eq!(p.settings.base_url, None);
+        assert!(p.settings.plugin.vouched.is_empty());
+        assert_eq!(p.settings.plugin.head, None);
+        assert_eq!(p.settings.plugin.tunnel, None);
+        assert_eq!(crate::providers::omlx_cluster::configured_base(c), None);
+        let merged = c.provider(id).unwrap();
+        // With no vouched route in use, nothing is asked unprompted, and
+        // nothing gets the key.
+        if crate::providers::omlx_cluster::current_base().is_none() {
+            assert_eq!(merged.settings.base_url, None);
+            assert_eq!(merged.local, None);
+            assert_eq!(
+                crate::providers::local::unprompted_key(c, id, &merged),
+                None
+            );
+        }
+        assert!(
+            l.warnings
+                .iter()
+                .any(|w| w.contains("settings.baseURL is read only from the global")),
+            "{:?}",
+            l.warnings
+        );
+
+        // The user's own global file may set a baseURL by hand.
+        write(
+            &global.join("telchar.json"),
+            &format!(
+                r#"{{"providers": {{"{id}": {{"settings": {{"baseURL": "http://127.0.0.1:9/v1"}}}}}}}}"#
+            ),
+        );
+        let l = load_from(&project, &sources(&global)).unwrap();
+        assert_eq!(
+            crate::providers::omlx_cluster::configured_base(&l.config).as_deref(),
+            Some("http://127.0.0.1:9/v1")
+        );
+    }
+
     #[test]
     fn swap_comes_only_from_the_global_config_file() {
         let (_d, t) = tmp();

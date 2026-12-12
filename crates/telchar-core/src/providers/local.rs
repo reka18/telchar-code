@@ -785,9 +785,7 @@ pub async fn discover_local(config: &crate::config::Config, path: &Path) -> Vec<
     let ids = providers(config);
     // An oMLX cluster's head is looked for first, and used when the key may
     // go there without asking (D122); else its row says why.
-    if ids.iter().any(|i| i == super::omlx_cluster::ID)
-        && super::omlx_cluster::current_base().is_none()
-    {
+    if ids.iter().any(|i| i == super::omlx_cluster::ID) && !super::omlx_cluster::check_current() {
         let places = super::omlx_cluster::Places::real();
         if let Err(n) = super::omlx_cluster::prepare(config, &places).await {
             if !matches!(n, super::omlx_cluster::Needs::NoCluster(_)) {

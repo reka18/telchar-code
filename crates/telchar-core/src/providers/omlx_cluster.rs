@@ -209,10 +209,52 @@ fn schema_ok(v: &Value, file: &str) -> Result<(), String> {
     }
 }
 
+static LOOPBACK_HEADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test seam: take loopback head addresses (`127.0.0.1`), which the files
+/// of a real cluster never name for another Mac, so tests can stand a fake
+/// head up on this machine. Off unless a test turns it on.
+#[doc(hidden)]
+pub fn accept_loopback_heads_for_tests() {
+    LOOPBACK_HEADS.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Why `ip` can't be a head's address: loopback (this Mac, not the head),
+/// unspecified, multicast or broadcast, also as an IPv4-mapped IPv6
+/// address. `None` when it can.
+pub fn unusable(ip: IpAddr, loopback_ok: bool) -> Option<&'static str> {
+    let v4 = match ip {
+        IpAddr::V4(v) => Some(v),
+        IpAddr::V6(v) => v.to_ipv4_mapped(),
+    };
+    let loopback = ip.is_loopback() || v4.is_some_and(|v| v.is_loopback());
+    if loopback && !loopback_ok {
+        return Some("a loopback address, this Mac's own");
+    }
+    if ip.is_unspecified() || v4.is_some_and(|v| v.is_unspecified()) {
+        return Some("an unspecified address");
+    }
+    if ip.is_multicast() || v4.is_some_and(|v| v.is_multicast() || v.is_broadcast()) {
+        return Some("a multicast or broadcast address");
+    }
+    None
+}
+
 /// `devices.json`: `{"schema_version": 1, "devices": [{"node_id",
 /// "friendly_name", "http_port", "last_addrs"}, …]}`. The peers, and what
 /// was skipped; an error says why the file isn't one.
 pub fn parse_devices(bytes: &[u8]) -> Result<(Vec<Peer>, Vec<String>), String> {
+    parse_devices_with(
+        bytes,
+        LOOPBACK_HEADS.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+/// [`parse_devices`], taking loopback addresses when `loopback_ok`.
+pub fn parse_devices_with(
+    bytes: &[u8],
+    loopback_ok: bool,
+) -> Result<(Vec<Peer>, Vec<String>), String> {
     let v: Value =
         serde_json::from_slice(bytes).map_err(|_| "devices.json is not JSON".to_string())?;
     if !v.is_object() {
@@ -264,8 +306,13 @@ pub fn parse_devices(bytes: &[u8]) -> Result<(Vec<Peer>, Vec<String>), String> {
             .take(MAX_ADDRS)
         {
             match a.as_str().and_then(parse_addr) {
-                Some(ip) if !addrs.contains(&ip) => addrs.push(ip),
-                Some(_) => {}
+                Some(ip) if addrs.contains(&ip) => {}
+                Some(ip) => match unusable(ip, loopback_ok) {
+                    None => addrs.push(ip),
+                    Some(why) => {
+                        notes.push(format!("{name}: {ip} in last_addrs is skipped ({why})"))
+                    }
+                },
                 None => skipped.push(clean(a.as_str().unwrap_or("(not text)"), 64)),
             }
         }
@@ -356,18 +403,33 @@ pub fn read_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    // Opening never blocks (a FIFO) and never follows a symlink; what was
+    // opened is then checked, so nothing can be swapped in between.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let f = match o.open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(format!("{name} is a symlink, which isn't read"))
+        }
         Err(e) => return Err(format!("{name} can't be read: {e}")),
     };
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("{name} can't be read: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{name} is not a regular file"));
     }
     if meta.len() > MAX_FILE {
         return Err(format!("{name} is larger than {} KiB", MAX_FILE / 1024));
     }
-    let f = std::fs::File::open(path).map_err(|e| format!("{name} can't be read: {e}"))?;
     let mut buf = Vec::new();
     f.take(MAX_FILE + 1)
         .read_to_end(&mut buf)
@@ -521,6 +583,8 @@ pub struct Route {
     /// `ip:port` (`[v6]:port`), as confirmed and saved in `vouched`.
     pub at: String,
     pub via: Via,
+    /// Telchar's own tunnel, when `via` is [`Via::OwnTunnel`].
+    pub tunnel: Option<super::omlx_tunnel::Registration>,
 }
 
 impl Route {
@@ -562,6 +626,16 @@ impl Blocked {
             Blocked::LocalNetwork => "macOS is blocking Telchar from your local network: System Settings → Privacy & Security → Local Network, turn on your terminal app".into(),
         }
     }
+}
+
+/// The one address Apple's `curl` tries to tell whether macOS blocks
+/// Telchar from the local network: the first private one that was refused
+/// as unreachable.
+fn curl_candidate(answers: &[(IpAddr, Answer)]) -> Option<IpAddr> {
+    answers
+        .iter()
+        .find(|(ip, a)| *a == Answer::Unreachable && private(*ip))
+        .map(|(ip, _)| *ip)
 }
 
 /// How one address answered.
@@ -823,6 +897,7 @@ pub async fn find(head: &Peer, places: &Places) -> Result<Route, Blocked> {
                 head: head.clone(),
                 at,
                 via: Via::Direct,
+                tunnel: None,
             });
         }
         answers.push((ip, a));
@@ -840,6 +915,7 @@ pub async fn find(head: &Peer, places: &Places) -> Result<Route, Blocked> {
                     head: head.clone(),
                     at,
                     via: Via::UserTunnel,
+                    tunnel: None,
                 });
             }
         }
@@ -847,13 +923,13 @@ pub async fn find(head: &Peer, places: &Places) -> Result<Route, Blocked> {
     if head.addrs.is_empty() {
         return Err(Blocked::NoAddresses);
     }
+    // Only the first private address macOS refused is tried with curl
+    // (bounded by its own time cap): one is enough to tell.
     if let Some(curl) = &places.curl {
-        for (ip, a) in &answers {
-            if *a == Answer::Unreachable && private(*ip) {
-                let url = format!("http://{}/health", at(*ip, head.http_port));
-                if curl_reaches(curl, &url).await {
-                    return Err(Blocked::LocalNetwork);
-                }
+        if let Some(ip) = curl_candidate(&answers) {
+            let url = format!("http://{}/health", at(ip, head.http_port));
+            if curl_reaches(curl, &url).await {
+                return Err(Blocked::LocalNetwork);
             }
         }
     }
@@ -875,7 +951,10 @@ pub fn vouched_list(config: &crate::config::Config) -> Vec<String> {
 /// Whether the key may go to `route` without asking: Telchar's own tunnel,
 /// or an address the user confirmed.
 pub fn vouched(config: &crate::config::Config, route: &Route) -> bool {
-    route.via == Via::OwnTunnel || vouched_list(config).iter().any(|v| v == &route.at)
+    match route.via {
+        Via::OwnTunnel => route.tunnel.is_some(),
+        _ => vouched_list(config).iter().any(|v| v == &route.at),
+    }
 }
 
 /// What the confirmation asks.
@@ -912,6 +991,8 @@ pub fn tunnel_text(head: &Peer) -> String {
 #[derive(Debug, Clone)]
 struct Current {
     base: String,
+    /// Telchar's own tunnel it goes through, checked before each use.
+    tunnel: Option<super::omlx_tunnel::Registration>,
 }
 
 static CURRENT: std::sync::Mutex<Option<Current>> = std::sync::Mutex::new(None);
@@ -937,8 +1018,32 @@ pub fn use_route(config: &crate::config::Config, route: &Route) -> Result<String
         return Err(NotVouched(Box::new(route.clone())));
     }
     let base = route.base();
-    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Current { base: base.clone() });
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Current {
+        base: base.clone(),
+        tunnel: route.tunnel.clone(),
+    });
     Ok(base)
+}
+
+/// Whether the route in use may still carry the key: through Telchar's own
+/// tunnel, only while its ssh runs as started and alone listens on its
+/// port. One that may not is forgotten (the next use finds a route again).
+pub fn check_current() -> bool {
+    let tunnel = {
+        let c = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        match c.as_ref() {
+            None => return false,
+            Some(c) => c.tunnel.clone(),
+        }
+    };
+    match tunnel {
+        None => true,
+        Some(reg) if super::omlx_tunnel::still_good(&reg) => true,
+        Some(_) => {
+            forget_route();
+            false
+        }
+    }
 }
 
 /// Forget the route in use (it failed, or the head changed).
@@ -963,33 +1068,55 @@ pub fn vouch_in_memory(config: &mut crate::config::Config, address: &str) {
     v.drain(..excess);
 }
 
-/// Save `address` as vouched in the global config file in `dir`, keeping
-/// the ones there: the list written.
-pub fn save_vouched(
-    dir: &Path,
-    config: &crate::config::Config,
-    address: &str,
-) -> anyhow::Result<PathBuf> {
-    let mut c = config.clone();
+/// Save `address` as vouched in the global config file in `dir`: under a
+/// lock, the list in the file now (another Telchar may have added to it)
+/// with `address` added. The file written.
+pub fn save_vouched(dir: &Path, address: &str) -> anyhow::Result<PathBuf> {
+    crate::paths::owned_private_dir(dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".omlx-cluster.lock"))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock on a descriptor this function owns; released
+        // when it is closed.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            anyhow::bail!("can't lock {}", dir.display());
+        }
+    }
+    let file = crate::remote::settings::global_files(dir)
+        .into_iter()
+        .next();
+    let now: Vec<String> = file
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&crate::config::strip_jsonc(&t)).ok())
+        .and_then(|v| {
+            v["providers"][ID]["settings"]["vouched"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+        })
+        .unwrap_or_default();
+    let mut c = crate::config::Config::default();
+    for a in &now {
+        vouch_in_memory(&mut c, a);
+    }
     vouch_in_memory(&mut c, address);
-    let list = vouched_list(&c);
-    super::local::save_setting(dir, ID, &["vouched"], serde_json::json!(list))
+    let r = super::local::save_setting(dir, ID, &["vouched"], serde_json::json!(vouched_list(&c)));
+    drop(lock);
+    r
 }
 
 /// Save the head's node id (`settings.head`) in the global config in `dir`.
 pub fn save_head(dir: &Path, id: &str) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(valid_node_id(id), "{id:?} is not a node id");
     super::local::save_setting(dir, ID, &["head"], serde_json::json!(id))
-}
-
-/// Remove the saved head, in memory and in the global config in `dir`.
-pub fn forget_head(dir: &Path, config: &mut crate::config::Config) -> anyhow::Result<()> {
-    if let Some(p) = config.providers.get_mut(ID) {
-        if p.settings.plugin.head.take().is_some() {
-            super::local::save_setting(dir, ID, &["head"], Value::Null)?;
-        }
-    }
-    Ok(())
 }
 
 /// Save the yes to Telchar's own tunnel (`settings.tunnel: true`).
@@ -1101,11 +1228,12 @@ pub async fn own_tunnel(
         .addrs
         .first()
         .ok_or_else(|| format!("the head ({}) has no address to tunnel to", head.name))?;
-    let port = super::omlx_tunnel::ensure(&ssh, &places.state, head, ip).await?;
+    let reg = super::omlx_tunnel::ensure(&ssh, &places.state, head, ip).await?;
     let r = Route {
         head: head.clone(),
-        at: at(IpAddr::from([127, 0, 0, 1]), port),
+        at: at(IpAddr::from([127, 0, 0, 1]), reg.local_port),
         via: Via::OwnTunnel,
+        tunnel: Some(reg),
     };
     use_route(config, &r).map_err(|_| "the tunnel can't be used".to_string())?;
     Ok(r)
@@ -1116,6 +1244,7 @@ pub async fn own_tunnel(
 /// It never falls back to this Mac's own server.
 pub async fn reroute(config: &crate::config::Config) -> Result<String, String> {
     forget_route();
+    super::omlx_tunnel::prune();
     match prepare(config, &Places::real()).await {
         Ok(Some(r)) => Ok(r.base()),
         Ok(None) => configured_base(config).ok_or_else(|| format!("{NAME} has no address")),
@@ -1123,21 +1252,52 @@ pub async fn reroute(config: &crate::config::Config) -> Result<String, String> {
     }
 }
 
-/// A 507 from the head: when the head wasn't named by a deployment file,
-/// it may not be the head; the saved choice is forgotten so the user
-/// chooses again. The sentence to add, if any.
-pub fn on_insufficient_storage(config: &mut crate::config::Config) -> Option<String> {
-    let role = detect(config);
-    let Role::Worker(p, source) = role else {
+static DOUBTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a 507 cast doubt on a head no deployment file named: choosing
+/// the cluster in `/provider` then lists the peers again.
+pub fn head_doubted() -> bool {
+    DOUBTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The peers to offer again after a 507 cast doubt on the head, when no
+/// deployment file named it and there is another to choose; `None` to go
+/// on with the head as found.
+pub fn rechoose(config: &crate::config::Config) -> Option<Vec<Peer>> {
+    rechoose_in(config, &dir())
+}
+
+/// [`rechoose`], from the cluster files in `dir`.
+pub fn rechoose_in(config: &crate::config::Config, dir: &Path) -> Option<Vec<Peer>> {
+    if !head_doubted() {
+        return None;
+    }
+    let f = read_files(dir).ok()?;
+    match role(&f, saved_head(config).as_deref()) {
+        Role::Worker(_, s) if s != Source::Deployment && f.peers.len() > 1 => Some(f.peers),
+        _ => None,
+    }
+}
+
+/// The head was chosen again.
+pub fn clear_doubt() {
+    DOUBTED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A 507 from the head: when no deployment file named it, it may not be
+/// the head. The sentence to add, if any. Nothing saved is erased (a head
+/// the user chose stays chosen); choosing the cluster in `/provider` next
+/// offers the peers again.
+pub fn on_insufficient_storage(config: &crate::config::Config) -> Option<String> {
+    let Role::Worker(p, source) = detect(config) else {
         return None;
     };
     if source == Source::Deployment {
         return None;
     }
-    let _ = forget_head(&crate::paths::config_dir(), config);
-    forget_route();
+    DOUBTED.store(true, std::sync::atomic::Ordering::SeqCst);
     Some(format!(
-        "{} may not be the head: choose {NAME} in /provider again",
+        "{} may not be the head: choose again (choose {NAME} in /provider)",
         p.name
     ))
 }
@@ -1175,4 +1335,4 @@ pub fn describe(config: &crate::config::Config, dir: &Path) -> Vec<String> {
 
 #[cfg(test)]
 #[path = "omlx_cluster_tests.rs"]
-mod tests;
+pub(crate) mod tests;

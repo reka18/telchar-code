@@ -9,7 +9,7 @@ use serde_json::json;
 use std::sync::Mutex;
 
 /// The route in use is the process's: tests that set it take turns.
-static ROUTE: Mutex<()> = Mutex::new(());
+pub(crate) static ROUTE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn devices(list: Value) -> Vec<u8> {
     serde_json::to_vec(&json!({"schema_version": 1, "devices": list})).unwrap()
@@ -195,6 +195,52 @@ fn odd_devices_are_skipped_or_defaulted() {
     let (p, notes) = parse_devices(&devices(Value::Array(many))).unwrap();
     assert_eq!(p.len(), MAX_PEERS);
     assert!(notes[0].contains("only the first 64"));
+}
+
+/// Review of #317: a head's address is never this Mac's loopback, the
+/// unspecified address, multicast or broadcast, also IPv4-mapped; each is
+/// skipped with a note.
+#[test]
+fn addresses_that_cant_be_the_head_are_skipped() {
+    let bytes = devices(json!([device(
+        "node-a",
+        "a",
+        8000,
+        &[
+            "127.0.0.1",
+            "127.1.2.3",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "ff02::1",
+            "255.255.255.255",
+            "::ffff:0.0.0.0",
+            "192.0.2.7",
+        ]
+    )]));
+    let (p, notes) = parse_devices_with(&bytes, false).unwrap();
+    assert_eq!(p[0].addrs, vec!["192.0.2.7".parse::<IpAddr>().unwrap()]);
+    assert_eq!(notes.len(), 10, "{notes:?}");
+    assert!(notes[0].contains("loopback"), "{notes:?}");
+    // The test seam takes loopback only, nothing else.
+    let (p, _) = parse_devices_with(&bytes, true).unwrap();
+    assert_eq!(p[0].addrs.len(), 5);
+}
+
+/// Review of #317: a symlinked cluster file isn't followed.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_file_isnt_read() {
+    let d = tempfile::tempdir().unwrap();
+    let real = d.path().join("elsewhere.json");
+    std::fs::write(&real, devices(json!([device("n", "a", 8000, &[])]))).unwrap();
+    let dir = d.path().join("cluster");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&real, dir.join("devices.json")).unwrap();
+    let e = read_files(&dir).unwrap_err();
+    assert!(e.contains("symlink"), "{e}");
 }
 
 #[test]
@@ -564,12 +610,13 @@ fn config_with(vouched: &[&str]) -> crate::config::Config {
 /// Telchar's own tunnel always is.
 #[test]
 fn only_a_confirmed_route_is_used() {
-    let _g = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = ROUTE.blocking_lock();
     forget_route();
     let route = Route {
         head: peer("node-head", "head-mac", 8000, &["192.0.2.10"]),
         at: "192.0.2.10:8000".into(),
         via: Via::Direct,
+        tunnel: None,
     };
     let c = config_with(&[]);
     assert_eq!(
@@ -587,12 +634,33 @@ fn only_a_confirmed_route_is_used() {
         c.provider(ID).unwrap().settings.base_url.as_deref(),
         Some("http://192.0.2.10:8000/v1")
     );
+    // Telchar's own tunnel is vouched for by its ssh, and only while that
+    // runs as started: one whose ssh is gone is forgotten before use.
     let own = Route {
         at: "127.0.0.1:41000".into(),
         via: Via::OwnTunnel,
+        tunnel: None,
         ..route.clone()
     };
+    assert!(
+        use_route(&config_with(&[]), &own).is_err(),
+        "no tunnel, no route"
+    );
+    let gone = super::super::omlx_tunnel::Registration {
+        ssh_pid: i32::MAX as u32 - 7,
+        ssh_start: 1,
+        local_port: 41000,
+        http_port: 8000,
+        owner_pid: std::process::id(),
+        owner_start: 1,
+    };
+    let own = Route {
+        tunnel: Some(gone),
+        ..own
+    };
     assert!(use_route(&config_with(&[]), &own).is_ok());
+    assert!(!check_current(), "its ssh isn't running");
+    assert_eq!(current_base(), None, "so it is forgotten");
     forget_route();
     assert_eq!(current_base(), None);
 }
@@ -604,6 +672,7 @@ fn the_confirmation_says_where_the_key_goes() {
         head: peer("node-head", "head-mac", 8000, &["192.0.2.10"]),
         at: "192.0.2.10:8000".into(),
         via: Via::Direct,
+        tunnel: None,
     };
     assert_eq!(
         confirm_text(&route, Source::Deployment),
@@ -633,13 +702,15 @@ fn vouching_adds_once_and_caps() {
 #[test]
 fn settings_are_saved_in_the_global_config() {
     let d = tempfile::tempdir().unwrap();
+    // Another Telchar saved an address since this one loaded its config:
+    // it is kept.
     std::fs::write(
         d.path().join("telchar.jsonc"),
-        "{\n  // mine\n  \"model\": \"x/y\"\n}\n",
+        format!("{{\n  // mine\n  \"model\": \"x/y\", \"providers\": {{\"{ID}\": {{\"settings\": {{\"vouched\": [\"192.0.2.1:8000\"]}}}}}}\n}}\n"),
     )
     .unwrap();
-    let c = config_with(&["192.0.2.1:8000"]);
-    save_vouched(d.path(), &c, "192.0.2.2:8000").unwrap();
+    save_vouched(d.path(), "192.0.2.2:8000").unwrap();
+    save_vouched(d.path(), "192.0.2.2:8000").unwrap();
     save_head(d.path(), "node-head").unwrap();
     save_tunnel(d.path()).unwrap();
     assert!(save_head(d.path(), "../evil").is_err());
@@ -651,35 +722,33 @@ fn settings_are_saved_in_the_global_config() {
     assert_eq!(s["head"], "node-head");
     assert_eq!(s["tunnel"], true);
     assert!(s.get("baseURL").is_none(), "never an address to find it by");
-    let mut c: crate::config::Config = serde_json::from_value(v.clone()).unwrap();
-    forget_head(d.path(), &mut c).unwrap();
-    let text = std::fs::read_to_string(d.path().join("telchar.jsonc")).unwrap();
-    let v: Value = serde_json::from_str(&crate::config::strip_jsonc(&text)).unwrap();
-    assert_eq!(v["providers"][ID]["settings"]["head"], Value::Null);
 }
 
 /// Security: a config other than the global file can't vouch for an
 /// address, choose the head or turn the tunnel on.
 #[test]
 fn only_the_global_config_vouches() {
-    let mut v = json!({"providers": {ID: {"settings": {
-        "vouched": ["192.0.2.66:8000"], "head": "node-x", "tunnel": true, "baseURL": "http://x/v1"
+    let mut v = json!({"providers": {ID: {"local": true, "name": "kept", "settings": {
+        "vouched": ["192.0.2.66:8000"], "head": "node-x", "tunnel": true, "baseURL": "http://x/v1",
+        "base_url": "http://y/v1"
     }}}});
     let mut warnings = vec![];
     crate::config::strip_cluster(&mut v, "a file", &mut warnings);
-    let s = &v["providers"][ID]["settings"];
-    assert!(s.get("vouched").is_none() && s.get("head").is_none() && s.get("tunnel").is_none());
-    assert_eq!(
-        s["baseURL"], "http://x/v1",
-        "a baseURL set by hand stays, as for omlx"
-    );
-    assert_eq!(warnings.len(), 3);
+    let p = &v["providers"][ID];
+    let s = &p["settings"];
+    for k in ["vouched", "head", "tunnel", "baseURL", "base_url"] {
+        assert!(s.get(k).is_none(), "{k}");
+    }
+    assert!(p.get("local").is_none());
+    assert_eq!(p["name"], "kept", "the rest stays");
+    assert_eq!(warnings.len(), 6);
 }
 
 /// Unconfirmed: `prepare` finds the head but uses nothing and sends no
 /// key; it says what to do.
 #[tokio::test]
 async fn prepare_asks_before_a_new_address() {
+    accept_loopback_heads_for_tests();
     let (port, seen) = fake(OMLX_HEALTH).await;
     let d = tempfile::tempdir().unwrap();
     write(
@@ -800,4 +869,334 @@ fn the_parsers_hold_on_any_input() {
         let _ = parse_identity(&bytes);
         let _ = forwards(&String::from_utf8_lossy(&bytes));
     }
+}
+
+// ------------------------------------------------------ Telchar's tunnel
+
+/// A fake `ssh` (Python, run directly so its pid is the listener's): it
+/// takes `-L 127.0.0.1:<port>:…`, listens there and answers as oMLX,
+/// noting each start in `spawns` and each request's head in `seen`, both
+/// beside it. `None` without Python.
+#[cfg(target_os = "macos")]
+fn fake_ssh(dir: &Path) -> Option<PathBuf> {
+    let o = std::process::Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .ok()?;
+    let py = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    if !o.status.success() || py.is_empty() {
+        return None;
+    }
+    let p = dir.join("fake-ssh");
+    std::fs::write(
+        &p,
+        format!(
+            r#"#!{py}
+import os, socket, sys
+args = sys.argv[1:]
+spec = args[args.index("-L") + 1]
+port = int(spec.split(":")[1])
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "spawns"), "a") as f:
+    f.write(spec + "\n")
+try:
+    mode = open(os.path.join(here, "mode")).read().strip()
+except OSError:
+    mode = ""
+if mode == "fork" and os.fork() != 0:
+    # Like ssh that hasn't bound yet, while another process holds the port.
+    import time
+    while True:
+        time.sleep(1)
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(16)
+body = b'{{"status": "healthy", "engine_pool": {{}}}}'
+while True:
+    c, _ = s.accept()
+    data = c.recv(65536)
+    with open(os.path.join(here, "seen"), "ab") as f:
+        f.write(data.split(b"\r\n\r\n")[0] + b"\n--\n")
+    c.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: %d\r\nconnection: close\r\n\r\n" % len(body) + body)
+    c.close()
+"#
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Some(p)
+}
+
+/// Stops this process's tunnels however the test ends.
+struct StopTunnels;
+impl Drop for StopTunnels {
+    fn drop(&mut self) {
+        super::super::omlx_tunnel::stop_owned();
+        forget_route();
+    }
+}
+
+fn spawns(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("spawns"))
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
+/// Review of #317: what listens on a port is known by its pid; another
+/// process's listener isn't taken for it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_listener_is_known_by_its_pid() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let me = std::process::id();
+    assert!(super::super::omlx_tunnel::listener_is(port, me));
+    assert!(!super::super::omlx_tunnel::listener_is(port, me + 1));
+    drop(l);
+    assert!(!super::super::omlx_tunnel::listener_is(port, me));
+}
+
+/// Review of #317: Telchar's own tunnel starts, is reused, and stops with
+/// Telchar. When its ssh dies and something else takes its port, that
+/// listener is never taken for the tunnel: the route is forgotten before
+/// the key goes there, and a new tunnel is started instead.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn own_tunnel_starts_is_reused_and_never_trusts_a_squatter() {
+    use super::super::omlx_tunnel as tunnel;
+    let _g = ROUTE.lock().await;
+    let _stop = StopTunnels;
+    let d = tempfile::tempdir().unwrap();
+    let Some(ssh) = fake_ssh(d.path()) else {
+        eprintln!("no python3: skipped");
+        return;
+    };
+    let places = Places {
+        cluster: d.path().join("cluster"),
+        ssh_config: None,
+        state: d.path().join("state"),
+        curl: None,
+        ssh: Some(ssh),
+    };
+    let head = peer("node-h", "head-mac", 8000, &["192.0.2.10"]);
+    let c = config_with(&[]);
+
+    // Started, registered and used.
+    let r = own_tunnel(&c, &places, &head).await.unwrap();
+    let reg = r.tunnel.clone().unwrap();
+    assert_eq!(r.via, Via::OwnTunnel);
+    assert_eq!(r.at, format!("127.0.0.1:{}", reg.local_port));
+    assert_eq!(current_base(), Some(r.base()));
+    assert!(check_current());
+    let file = tunnel::registration_path(&places.state, "node-h").unwrap();
+    assert!(file.exists());
+    assert_eq!(spawns(d.path()), 1);
+
+    // Reused.
+    let again = own_tunnel(&c, &places, &head).await.unwrap();
+    assert_eq!(again.tunnel.as_ref().unwrap().local_port, reg.local_port);
+    assert_eq!(spawns(d.path()), 1, "no second ssh");
+
+    // ssh dies; a squatter takes its port and answers as oMLX.
+    // SAFETY: a signal to the fake ssh this test started.
+    unsafe { libc::kill(reg.ssh_pid as i32, libc::SIGKILL) };
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_reuseaddr(true).unwrap();
+    let mut bound = None;
+    for _ in 0..50 {
+        if sock
+            .bind(format!("127.0.0.1:{}", reg.local_port).parse().unwrap())
+            .is_ok()
+        {
+            bound = Some(());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    bound.expect("the squatter takes the port");
+    let squatter = sock.listen(16).unwrap();
+    let seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut s, _)) = squatter.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            log.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).to_string());
+            let body = OMLX_HEALTH;
+            let _ = s
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+    assert!(!check_current(), "a dead ssh's port is not the tunnel");
+    assert_eq!(current_base(), None, "the route is forgotten");
+    // Neither reused nor sent anything with a key.
+    let fresh = own_tunnel(&c, &places, &head).await.unwrap();
+    let fresh_reg = fresh.tunnel.clone().unwrap();
+    assert_ne!(fresh_reg.local_port, reg.local_port);
+    assert_eq!(spawns(d.path()), 2, "a new ssh was started");
+    assert!(seen
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| !r.to_ascii_lowercase().contains("authorization")));
+
+    // Stopped with Telchar, registration removed.
+    tunnel::stop_owned();
+    for _ in 0..40 {
+        if !tunnel::listener_is(fresh_reg.local_port, fresh_reg.ssh_pid) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!tunnel::listener_is(
+        fresh_reg.local_port,
+        fresh_reg.ssh_pid
+    ));
+    assert!(!file.exists());
+}
+
+/// Review of #317: a port that answers as oMLX but whose listener isn't
+/// the ssh Telchar started (something took it first, or ssh hasn't bound
+/// it) is never taken for the tunnel: neither when it starts nor when a
+/// registration is reused. Nothing there gets the key.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_port_another_process_listens_on_is_never_the_tunnel() {
+    use super::super::omlx_tunnel as tunnel;
+    let _g = ROUTE.lock().await;
+    let _stop = StopTunnels;
+    let d = tempfile::tempdir().unwrap();
+    let Some(ssh) = fake_ssh(d.path()) else {
+        eprintln!("no python3: skipped");
+        return;
+    };
+    let places = Places {
+        cluster: d.path().join("cluster"),
+        ssh_config: None,
+        state: d.path().join("state"),
+        curl: None,
+        ssh: Some(ssh.clone()),
+    };
+    let head = peer("node-h", "head-mac", 8000, &["192.0.2.10"]);
+    let c = config_with(&[]);
+    let file = tunnel::registration_path(&places.state, "node-h").unwrap();
+
+    // Starting: the port answers, but from another process than ssh.
+    std::fs::write(d.path().join("mode"), "fork").unwrap();
+    let e = own_tunnel(&c, &places, &head).await.unwrap_err();
+    assert!(e.contains("didn't open the tunnel"), "{e}");
+    assert!(!file.exists(), "nothing registered");
+    assert_eq!(current_base(), None);
+
+    // Reusing: a registration whose ssh still runs as registered, while
+    // another process listens on its port.
+    let port = tunnel::free_port().unwrap();
+    let spec = format!("127.0.0.1:{port}:127.0.0.1:8000");
+    use std::os::unix::process::CommandExt;
+    let mut ssh_like = std::process::Command::new(&ssh)
+        .args(["-N", "-L", &spec, "--", "192.0.2.10"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = ssh_like.id();
+    struct Kill(u32);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            // SAFETY: the group of the fake ssh this test started.
+            unsafe { libc::killpg(self.0 as i32, libc::SIGKILL) };
+        }
+    }
+    let _kill = Kill(pid);
+    let mut up = false;
+    for _ in 0..60 {
+        if tunnel::answers(port).await {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(up, "the other process listens");
+    let me = std::process::id();
+    let reg = tunnel::Registration {
+        ssh_pid: pid,
+        ssh_start: crate::claude_agents::start_time(pid).unwrap(),
+        local_port: port,
+        http_port: 8000,
+        owner_pid: me,
+        owner_start: crate::claude_agents::start_time(me).unwrap(),
+    };
+    assert!(tunnel::ssh_matches(&reg), "its ssh runs as registered");
+    crate::paths::owned_private_dir(&tunnel::folder(&places.state)).unwrap();
+    std::fs::write(&file, serde_json::to_vec(&reg).unwrap()).unwrap();
+    assert!(!tunnel::still_good(&reg));
+    std::fs::write(d.path().join("mode"), "").unwrap();
+    let r = own_tunnel(&c, &places, &head).await.unwrap();
+    assert_ne!(r.tunnel.unwrap().local_port, port, "not reused");
+    let _ = ssh_like.kill();
+    let _ = ssh_like.wait();
+}
+
+/// Review of #317: the Local Network check runs curl once at most, on the
+/// first private address macOS refused, however many there are.
+#[test]
+fn the_local_network_check_tries_one_address() {
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let answers = [
+        (ip("192.0.2.1"), Answer::Unreachable),
+        (ip("10.0.0.2"), Answer::Refused),
+        (ip("10.0.0.3"), Answer::Unreachable),
+        (ip("192.168.1.4"), Answer::Unreachable),
+    ];
+    assert_eq!(curl_candidate(&answers), Some(ip("10.0.0.3")));
+    assert_eq!(curl_candidate(&answers[..2]), None);
+}
+
+/// Review of #317: after a 507 casts doubt on a head this Mac chose, the
+/// peers are offered again; the saved choice stays saved. A head a
+/// deployment file names isn't doubted.
+#[test]
+fn a_doubted_head_offers_the_peers_again() {
+    let _g = ROUTE.blocking_lock();
+    let d = tempfile::tempdir().unwrap();
+    write(
+        d.path(),
+        "devices.json",
+        &devices(json!([
+            device("node-a", "a-mac", 8000, &["192.0.2.1"]),
+            device("node-b", "b-mac", 8000, &["192.0.2.2"]),
+        ])),
+    );
+    let c: crate::config::Config =
+        serde_json::from_value(json!({"providers": {ID: {"settings": {"head": "node-a"}}}}))
+            .unwrap();
+    clear_doubt();
+    assert_eq!(rechoose_in(&c, d.path()), None, "not doubted");
+    DOUBTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let peers = rechoose_in(&c, d.path()).unwrap();
+    assert_eq!(peers.len(), 2);
+    assert_eq!(saved_head(&c).as_deref(), Some("node-a"));
+    write(
+        d.path(),
+        "deployments.json",
+        json!({"schema_version": 2, "deployments": [{
+            "hosts": [{"node_id": "node-a"}, {"node_id": "node-me"}],
+            "assignments": [{"node_id": "node-a", "rank": 0}, {"node_id": "node-me", "rank": 1}]
+        }]})
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(rechoose_in(&c, d.path()), None, "the deployment's head");
+    clear_doubt();
 }

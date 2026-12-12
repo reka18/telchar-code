@@ -3146,3 +3146,18 @@ fn rules_files_are_read_from_the_users_side() {
     let c = config_json(&a, &Layout::new(&w.root, &a.name).unwrap(), &u);
     assert!(!c["autoMode"].to_string().contains("{file:"), "{c}");
 }
+
+/// Review of #317: an agent can't use the oMLX cluster yet (D122), so its
+/// own copy leaves out the head, the confirmed addresses and the tunnel
+/// yes: nothing in it vouches for an address the key could go to.
+#[test]
+fn the_agents_own_copy_leaves_out_the_cluster_settings() {
+    let id = crate::providers::omlx_cluster::ID;
+    let def = serde_json::json!({"settings": {
+        "head": "node-h", "vouched": ["192.0.2.10:8000"], "tunnel": true
+    }});
+    let entry = own_provider_entry(id, &def);
+    for k in ["head", "vouched", "tunnel"] {
+        assert!(entry["settings"].get(k).is_none(), "{k}: {entry}");
+    }
+}

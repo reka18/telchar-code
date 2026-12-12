@@ -1188,6 +1188,7 @@ async fn daemon_handoff(State(st): State<St>) -> Result<Json<Value>, ApiError> {
             tokio::spawn(async {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 telchar_ai::claude_agent::close_on_quit().await;
+                telchar_core::providers::omlx_tunnel::stop_owned();
                 std::process::exit(0);
             });
             return Ok(Json(json!({"handoff": h})));

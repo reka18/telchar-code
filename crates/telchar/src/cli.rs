@@ -5739,6 +5739,8 @@ async fn run_turn(
         eprintln!("\x1b[2minterrupted again: exiting\x1b[0m");
         reaper.kill_all();
         checkpoint_db();
+        // Telchar's own oMLX cluster tunnel stops with it (D122).
+        telchar_core::providers::omlx_tunnel::stop_owned();
         std::process::exit(130);
     });
     let outcome = {

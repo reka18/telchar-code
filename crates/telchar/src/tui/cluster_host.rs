@@ -96,7 +96,16 @@ impl Runner {
             self.connect_local(cluster::ID);
             return;
         }
-        match cluster::detect(&self.loaded.config) {
+        // A 507 cast doubt on a head no deployment file named: the peers
+        // are offered again (D122).
+        if let Some(peers) = cluster::rechoose(&self.loaded.config) {
+            let saved = cluster::saved_head(&self.loaded.config);
+            self.app
+                .open(Modal::Picker(head_picker(&peers, saved.as_deref())));
+            return;
+        }
+        let role = cluster::detect(&self.loaded.config);
+        match role {
             Role::Choose(peers) => {
                 let saved = cluster::saved_head(&self.loaded.config);
                 self.app
@@ -179,6 +188,8 @@ impl Runner {
             return;
         }
         self.remember_cluster_head(id);
+        cluster::clear_doubt();
+        cluster::forget_route();
         self.connect_cluster();
     }
 
@@ -211,7 +222,7 @@ impl Runner {
         match ask {
             Ask::Send(route, source) => {
                 let dir = telchar_core::paths::config_dir();
-                if let Err(e) = cluster::save_vouched(&dir, &self.loaded.config, &route.at) {
+                if let Err(e) = cluster::save_vouched(&dir, &route.at) {
                     self.app.error(format!(
                         "{}: could not save {} as confirmed: {e:#}",
                         cluster::NAME,
@@ -277,6 +288,7 @@ mod tests {
             head: peer("node-a", "head-mac"),
             at: "192.0.2.10:8000".into(),
             via: cluster::Via::Direct,
+            tunnel: None,
         };
         let p = send_picker(&route, Source::Probable);
         assert_eq!(p.kind, Pick::ClusterConfirm);

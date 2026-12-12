@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use super::omlx_cluster::{self, Peer};
 
-/// How long ssh gets to open the tunnel.
-pub const START_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long ssh gets to open the tunnel (this crate's tests wait less).
+pub const START_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 20 });
 
 /// ssh's arguments (after the program): a forward of `127.0.0.1:<local>`
 /// to the head's `127.0.0.1:<http_port>`, the address after `--`.
@@ -90,9 +90,11 @@ fn exists(pid: u32) -> bool {
     }
 }
 
-/// Whether `pid` runs and started at `start` (when that was known).
+/// Whether `pid` runs and started at `start`. A start time that wasn't
+/// recorded or can't be read now doesn't match: a reused pid is never
+/// taken for the process registered.
 fn alive(pid: u32, start: i64) -> bool {
-    exists(pid) && (start == 0 || crate::claude_agents::start_time(pid).is_none_or(|s| s == start))
+    start != 0 && exists(pid) && crate::claude_agents::start_time(pid).is_some_and(|s| s == start)
 }
 
 /// Process `pid`'s command line, from `ps`.
@@ -111,7 +113,7 @@ fn command_line(pid: u32) -> Option<String> {
 /// Whether `reg`'s ssh still runs as the tunnel it registered: same pid,
 /// same start time, and a command line that is ssh forwarding its port.
 pub fn ssh_matches(reg: &Registration) -> bool {
-    if !alive(reg.ssh_pid, reg.ssh_start) || reg.ssh_start == 0 {
+    if !alive(reg.ssh_pid, reg.ssh_start) {
         return false;
     }
     command_line(reg.ssh_pid).is_some_and(|c| {
@@ -133,19 +135,99 @@ fn read_registration(path: &Path) -> Option<Registration> {
     serde_json::from_slice(&b).ok()
 }
 
-/// The tunnels this process started: their ssh pids and registrations.
-static OWNED: std::sync::Mutex<Vec<(u32, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+/// `lsof`, where the system keeps it.
+fn lsof() -> Option<&'static Path> {
+    ["/usr/sbin/lsof", "/usr/bin/lsof"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+}
+
+/// Whether what listens on `127.0.0.1:<port>` is process `pid` and
+/// nothing else (`lsof`). Unknown (no `lsof`, an error) is no: the key
+/// never goes to a port whose listener isn't known to be the tunnel.
+pub fn listener_is(port: u16, pid: u32) -> bool {
+    let Some(lsof) = lsof() else {
+        return false;
+    };
+    let Ok(o) = std::process::Command::new(lsof)
+        .args([
+            "-nP",
+            "-t",
+            &format!("-iTCP@127.0.0.1:{port}"),
+            "-sTCP:LISTEN",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let pids: Vec<u32> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    !pids.is_empty() && pids.iter().all(|p| *p == pid)
+}
+
+/// A tunnel this process started: ssh, kept unreaped so its pid can't be
+/// reused while it is here, and its registration.
+struct Owned {
+    child: tokio::process::Child,
+    reg: Registration,
+    path: PathBuf,
+}
+
+/// The tunnels this process started.
+static OWNED: std::sync::Mutex<Vec<Owned>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether ssh `o` still runs (it hasn't been reaped, so its pid is still
+/// its own).
+fn running(o: &mut Owned) -> bool {
+    matches!(o.child.try_wait(), Ok(None))
+}
+
+/// Forget the tunnels this process started whose ssh has exited, and
+/// remove their registrations.
+pub fn prune() {
+    let mut owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
+    owned.retain_mut(|o| {
+        let keep = running(o);
+        if !keep && read_registration(&o.path).is_some_and(|r| r == o.reg) {
+            let _ = std::fs::remove_file(&o.path);
+        }
+        keep
+    });
+}
 
 /// Stop the tunnels this process started and remove their registrations
-/// (Telchar is exiting).
+/// (Telchar is exiting). Only an ssh still running as started is stopped:
+/// one that exited may have had its pid reused.
 pub fn stop_owned() {
     let owned = std::mem::take(&mut *OWNED.lock().unwrap_or_else(|e| e.into_inner()));
-    for (pid, path) in owned {
-        stop_group(pid);
-        if read_registration(&path).is_some_and(|r| r.ssh_pid == pid) {
-            let _ = std::fs::remove_file(&path);
+    for mut o in owned {
+        if running(&mut o) || ssh_matches(&o.reg) {
+            stop_group(o.reg.ssh_pid);
+        }
+        if read_registration(&o.path).is_some_and(|r| r == o.reg) {
+            let _ = std::fs::remove_file(&o.path);
         }
     }
+}
+
+/// Whether the tunnel `reg` describes may still carry the key: its ssh
+/// runs as registered (this process's own, unreaped, or one that still
+/// matches), and it alone listens on its port.
+pub fn still_good(reg: &Registration) -> bool {
+    let mine = {
+        let mut owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
+        owned.iter_mut().find(|o| o.reg == *reg).map(running)
+    };
+    let alive = match mine {
+        Some(r) => r,
+        None => ssh_matches(reg),
+    };
+    alive && listener_is(reg.local_port, reg.ssh_pid)
 }
 
 /// Stop the tunnels whose owner is gone (it crashed) and remove their
@@ -196,7 +278,7 @@ fn lock(path: &Path) -> Result<Lock, String> {
 }
 
 /// A free port on `127.0.0.1`.
-fn free_port() -> Result<u16, String> {
+pub(crate) fn free_port() -> Result<u16, String> {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .map(|a| a.port())
@@ -204,7 +286,7 @@ fn free_port() -> Result<u16, String> {
 }
 
 /// Whether the tunnel at `port` answers `/health` as oMLX.
-async fn answers(port: u16) -> bool {
+pub(crate) async fn answers(port: u16) -> bool {
     let c = reqwest::Client::builder()
         .no_proxy()
         .timeout(omlx_cluster::PROBE_TIMEOUT)
@@ -294,10 +376,15 @@ pub fn ssh_failure(stderr: &str, head: &Peer, user: &str, port: u16) -> String {
 /// Reuse or start the tunnel to `head` at `ip`: the local port it listens
 /// on. ssh is `ssh` (Apple's, `/usr/bin/ssh`); registrations live in
 /// `state`.
-pub async fn ensure(ssh: &Path, state: &Path, head: &Peer, ip: IpAddr) -> Result<u16, String> {
+pub async fn ensure(
+    ssh: &Path,
+    state: &Path,
+    head: &Peer,
+    ip: IpAddr,
+) -> Result<Registration, String> {
     let path = registration_path(state, &head.id)
         .ok_or_else(|| format!("{:?} is not a node id", head.id))?;
-    crate::paths::private_dir(&folder(state))
+    crate::paths::owned_private_dir(&folder(state))
         .map_err(|e| format!("can't create {}: {e}", folder(state).display()))?;
     let lock_path = path.with_extension("lock");
     let _lock = tokio::task::spawn_blocking(move || lock(&lock_path))
@@ -306,8 +393,13 @@ pub async fn ensure(ssh: &Path, state: &Path, head: &Peer, ip: IpAddr) -> Result
     if let Some(reg) = read_registration(&path) {
         let owner = alive(reg.owner_pid, reg.owner_start);
         let ssh_ok = ssh_matches(&reg);
-        if owner && ssh_ok && reg.http_port == head.http_port && answers(reg.local_port).await {
-            return Ok(reg.local_port);
+        if owner
+            && ssh_ok
+            && reg.http_port == head.http_port
+            && listener_is(reg.local_port, reg.ssh_pid)
+            && answers(reg.local_port).await
+        {
+            return Ok(reg);
         }
         if !owner && ssh_ok {
             stop_group(reg.ssh_pid);
@@ -352,8 +444,14 @@ pub async fn ensure(ssh: &Path, state: &Path, head: &Peer, ip: IpAddr) -> Result
             let (user, port) = ssh_target(ssh, ip).await;
             return Err(ssh_failure(&text, head, &user, port));
         }
-        if answers(local_port).await {
-            break;
+        // Ready once it answers and the listener is this ssh: something
+        // else on the port (it took it before ssh bound, or ssh failed) is
+        // never taken for the tunnel.
+        if answers(local_port).await && listener_is(local_port, pid) {
+            if matches!(child.try_wait(), Ok(None)) {
+                break;
+            }
+            continue;
         }
         if tokio::time::Instant::now() >= deadline {
             stop_group(pid);
@@ -379,11 +477,12 @@ pub async fn ensure(ssh: &Path, state: &Path, head: &Peer, ip: IpAddr) -> Result
         stop_group(pid);
         return Err(format!("can't write {}: {e}", path.display()));
     }
-    OWNED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((pid, path));
-    Ok(local_port)
+    OWNED.lock().unwrap_or_else(|e| e.into_inner()).push(Owned {
+        child,
+        reg: reg.clone(),
+        path,
+    });
+    Ok(reg)
 }
 
 #[cfg(test)]
@@ -499,5 +598,73 @@ mod tests {
         );
         let _ = other.kill();
         let _ = other.wait();
+    }
+
+    /// Review of #317: a tunnel this Telchar started whose ssh exited is
+    /// never signalled at exit (its pid may be another process's now), and
+    /// a reroute drops it with its registration.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_exited_tunnel_is_dropped_and_never_signalled() {
+        use std::os::unix::process::CommandExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(folder(d.path())).unwrap();
+        // The tunnels are this process's: the cluster tests' take turns.
+        let _g = crate::providers::omlx_cluster::tests::ROUTE.lock().await;
+        // A process in its own group standing in for whoever has its pid now.
+        let mut other = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = other.id();
+        let me = std::process::id();
+        let reg = Registration {
+            ssh_pid: pid,
+            ssh_start: crate::claude_agents::start_time(pid).unwrap_or(1),
+            local_port: 41002,
+            http_port: 8000,
+            owner_pid: me,
+            owner_start: crate::claude_agents::start_time(me).unwrap_or(1),
+        };
+        let path = registration_path(d.path(), "node-exited").unwrap();
+        std::fs::write(&path, serde_json::to_vec(&reg).unwrap()).unwrap();
+        let entry = || Owned {
+            child: tokio::process::Command::new("/usr/bin/true")
+                .spawn()
+                .unwrap(),
+            reg: reg.clone(),
+            path: path.clone(),
+        };
+        // Exit: not signalled.
+        let mut e = entry();
+        e.child.wait().await.unwrap();
+        OWNED.lock().unwrap().push(e);
+        stop_owned();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(other.try_wait().unwrap().is_none(), "never signalled");
+        assert!(!path.exists(), "its registration is removed");
+        // Reroute: dropped, registration removed, not signalled.
+        std::fs::write(&path, serde_json::to_vec(&reg).unwrap()).unwrap();
+        let mut e = entry();
+        e.child.wait().await.unwrap();
+        OWNED.lock().unwrap().push(e);
+        prune();
+        assert!(!OWNED.lock().unwrap().iter().any(|o| o.path == path));
+        assert!(!path.exists());
+        assert!(other.try_wait().unwrap().is_none());
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+
+    /// Review of #317: a start time not recorded doesn't match, so a pid
+    /// is only ever taken for the process registered.
+    #[test]
+    fn an_unknown_start_time_never_matches() {
+        let me = std::process::id();
+        let start = crate::claude_agents::start_time(me).unwrap();
+        assert!(alive(me, start));
+        assert!(!alive(me, 0));
+        assert!(!alive(me, start + 1));
     }
 }

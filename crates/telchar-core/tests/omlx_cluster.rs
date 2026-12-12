@@ -22,6 +22,8 @@ static ROUTE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// A fake oMLX: `/health` open, `/v1/models` with the key only. Every
 /// request's path and authorization header, as seen.
 async fn head() -> (u16, Arc<Mutex<Vec<(String, Option<String>)>>>) {
+    // The fake head is on this machine (a real cluster's never is).
+    cluster::accept_loopback_heads_for_tests();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
