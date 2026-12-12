@@ -103,12 +103,23 @@ when `said` recognises its frame.
 
 A provider's native compaction window keeps copies of the newest prompts,
 which have no store number of their own in the history. Telchar records
-the stored message each copies (`Record::WindowSources`, #340), and a
+the stored message each copies (`Record::Native`'s `sources`, #340), and a
 reader looks up a copy's mark by that message: `Session::sources` for the
-TUI's reload, `store::window_sources` for the phone's history; ACP's
-replay shows the stored messages themselves. A window recorded before
-Telchar kept its sources has none, and its copies go by their frame, like
-an unmarked prompt.
+TUI's reload, `store::history_sourced` for the phone's history; ACP's
+replay shows the stored messages themselves, with their own marks. A
+trigger window's copies are the session's own messages, so each has its
+source. An endpoint window's user items are the provider's; each takes
+the source of the prompt compacted with exactly its text, paired in
+order, and none when the counts of that text differ.
+
+So the three readers agree on every prompt outside a window, on an
+unmarked one (stored before marks, 1.0 included: all go by the frame),
+and on every copy with a source. They differ only on a copy without one:
+in a window recorded before Telchar kept sources, or an endpoint item
+with no exact match. There the TUI's reload goes by the frame, and so
+does the phone's history for a trigger window's copy (it leaves the
+provider's endpoint items out), while ACP's replay reads the stored
+prompt by its own mark, which is the right answer.
 
 `kind` is always `"bus"`: on the wire it means "a message from another
 agent, over whatever transport". `name` is the sender as your transport

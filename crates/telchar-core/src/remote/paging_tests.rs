@@ -416,6 +416,7 @@ async fn a_providers_window_comes_whole() {
             ],
             model: "m".into(),
             keep_from: next,
+            sources: Vec::new(),
         },
     );
     let a = msg(&w, "ses_a", Message::user("after"));
@@ -590,6 +591,7 @@ async fn random_histories_page_to_their_snapshot() {
                             window,
                             model: "m".into(),
                             keep_from: keep,
+                            sources: Vec::new(),
                         },
                     );
                 }

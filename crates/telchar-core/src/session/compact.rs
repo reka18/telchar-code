@@ -742,12 +742,65 @@ impl Session {
                 window.extend(compacted.window);
                 Native::Window(window, sources)
             }
-            // The provider's items, user ones included, are its own state.
+            // The provider's items, user ones included, are its own state:
+            // a user item that is exactly a prompt compacted stands for it.
             Endpoint => {
-                let sources = vec![None; compacted.window.len()];
+                let sources = self.endpoint_sources(&compacted.window);
                 Native::Window(compacted.window, sources)
             }
         })
+    }
+
+    /// The stored message each item of an endpoint compaction's `window`
+    /// stands for (#340): a user item whose text is exactly that of a
+    /// prompt compacted (its own, or a copy an earlier window kept, so
+    /// sources chain) takes that prompt's source; anything else none.
+    ///
+    /// Strict, since a wrong source is worse than none: items and prompts
+    /// with the same text are paired in order only when there are as many
+    /// of each, and otherwise get none. That can't give a typed prompt a
+    /// relayed one's mark: a relayed frame carries its sender's message
+    /// id, so two different relayed messages never share their text, and
+    /// a typed prompt is exactly a relayed one only when the user pasted
+    /// that very frame. Then the window keeps both in the order they were
+    /// prompted, or the counts differ and neither gets a source.
+    fn endpoint_sources(&self, window: &[Message]) -> Vec<Option<i64>> {
+        use std::collections::HashMap;
+        fn texts(m: &Message) -> Option<Vec<&str>> {
+            let t: Vec<&str> = m
+                .parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Text(t) => Some(t.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            (m.role == Role::User && !t.is_empty()).then_some(t)
+        }
+        let mut prompts: HashMap<Vec<&str>, Vec<usize>> = HashMap::new();
+        for (i, m) in self.messages.iter().enumerate() {
+            if let Some(t) = texts(m) {
+                prompts.entry(t).or_default().push(i);
+            }
+        }
+        let mut items: HashMap<Vec<&str>, Vec<usize>> = HashMap::new();
+        for (i, m) in window.iter().enumerate() {
+            if let Some(t) = texts(m) {
+                items.entry(t).or_default().push(i);
+            }
+        }
+        let mut sources = vec![None; window.len()];
+        for (t, at) in &items {
+            match prompts.get(t) {
+                Some(of) if of.len() == at.len() => {
+                    for (item, prompt) in at.iter().zip(of) {
+                        sources[*item] = self.source(*prompt);
+                    }
+                }
+                _ => {}
+            }
+        }
+        sources
     }
 
     /// Replace the whole history with a native `window`, whose messages
@@ -767,17 +820,13 @@ impl Session {
                     window: window.clone(),
                     model: crate::config::split_variant(&self.model_spec).0.to_string(),
                     keep_from,
+                    sources: if sources.iter().any(Option::is_some) {
+                        sources.clone()
+                    } else {
+                        Vec::new()
+                    },
                 },
             )?;
-            if sources.iter().any(Option::is_some) {
-                s.append(
-                    &self.id,
-                    &Record::WindowSources {
-                        native: at,
-                        seqs: sources.clone(),
-                    },
-                )?;
-            }
         }
         if let Some(state) = &mut self.instruction {
             state.advance(at);

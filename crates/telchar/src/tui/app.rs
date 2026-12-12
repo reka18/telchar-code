@@ -6484,21 +6484,13 @@ mod replay_tests {
             let typed = stored_prompt(db, &framed, Some(MARK_USER));
             let relayed = stored_prompt(db, &framed, Some(MARK_BUS));
             let keep_from = db.last_seq("ses_marks").unwrap() + 1;
-            let native = db
-                .append(
-                    "ses_marks",
-                    &Record::Native {
-                        window: vec![Message::user(framed.clone()), Message::user(framed.clone())],
-                        model: "fake/m".into(),
-                        keep_from,
-                    },
-                )
-                .unwrap();
             db.append(
                 "ses_marks",
-                &Record::WindowSources {
-                    native,
-                    seqs: vec![Some(typed), Some(relayed)],
+                &Record::Native {
+                    window: vec![Message::user(framed.clone()), Message::user(framed.clone())],
+                    model: "fake/m".into(),
+                    keep_from,
+                    sources: vec![Some(typed), Some(relayed)],
                 },
             )
             .unwrap();
@@ -6531,6 +6523,7 @@ mod replay_tests {
                     window: vec![Message::user(framed.clone())],
                     model: "fake/m".into(),
                     keep_from,
+                    sources: Vec::new(),
                 },
             )
             .unwrap();

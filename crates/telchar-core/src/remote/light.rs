@@ -149,8 +149,8 @@ pub fn stored(
     // Whose words each prompt is, as Telchar marked it (D113), read for a
     // native window's copy through the stored message it copies (#340).
     let marks = crate::auto_mode::marks(&entries);
-    let window = crate::store::window_sources(&entries, None);
-    crate::store::history_with_seqs(&entries)
+    let (history, window) = crate::store::history_sourced(&entries, None);
+    history
         .into_iter()
         .enumerate()
         .filter(|(_, (_, m))| !crate::runner::is_engine(m))

@@ -102,9 +102,15 @@ instructions. It works the other way too: a prompt you typed or pasted
 yourself shows as you typed it when you open the session again, even if
 it is exactly what a request gives the model, because Telchar records
 whose words each prompt is, also for the prompts a model's provider kept
-when it compacted the conversation itself. A session recorded before
-Telchar kept that (1.0 included) has no record to ask, so there such a
-prompt shows as a request.
+when it compacted the conversation itself. The terminal, an editor's
+replay and the phone agree on this. A session recorded before Telchar
+kept that (1.0 included) has no record to ask, so there such a prompt
+shows as a request everywhere. One case still differs: a prompt the
+provider kept in a compaction made before Telchar recorded which prompt
+it stands for (or, from OpenAI's compaction endpoint, one whose text
+matches no prompt exactly) shows as a request in the terminal and on the
+phone, and as you typed it in an editor's replay, which shows the prompt
+as you sent it.
 
 The model answers with `bus_send`. If it doesn't, its final text is sent as
 the response when the turn ends, so the sender always gets an answer. A

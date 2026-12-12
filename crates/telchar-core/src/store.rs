@@ -39,10 +39,19 @@ pub enum Record {
     /// The provider's own compaction (see [`telchar_ai::Part::Compaction`]):
     /// `window` replaces everything before `keep_from`, and replays only on
     /// `model` (its spec without the variant), the model that made it.
+    /// `sources` (#340) gives, for each message of `window` in order, the
+    /// sequence number of the stored message it is a copy of (`None` for
+    /// the provider's own items; empty for a window recorded before
+    /// Telchar kept them): the copy has no sequence number in the history,
+    /// and what was recorded about the stored message (whose words its
+    /// prompt is, D113) is read for it through this. Older Telchar ignores
+    /// the field.
     Native {
         window: Vec<Message>,
         model: String,
         keep_from: i64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sources: Vec<Option<i64>>,
     },
     /// The start of a turn's file checkpoint ([`crate::snapshot`], D111):
     /// `tree` is its start point. An older Telchar recorded a git tree
@@ -130,18 +139,6 @@ pub enum Record {
         seq: i64,
         mark: String,
         text: String,
-    },
-    /// The stored messages the [`Record::Native`] at `native` copied
-    /// (#340): for each message of its window, in order, the sequence
-    /// number of the stored message it is a copy of, `None` for the
-    /// provider's own items. Written just after the window. What was
-    /// recorded about a stored message (whose words its prompt is, D113)
-    /// is read for its copy through it; the copy itself keeps no sequence
-    /// number in the history. Never sent to the model. Older Telchar reads
-    /// it as [`Record::Unknown`] and leaves it out.
-    WindowSources {
-        native: i64,
-        seqs: Vec<Option<i64>>,
     },
     /// Context imported from another session (see
     /// `docs/design/context-import.md` and [`crate::context`]): `text` is
@@ -1866,20 +1863,40 @@ pub fn history_with_seqs(entries: &[Entry]) -> Vec<(Option<i64>, Message)> {
 /// latest checkpoint that can (an earlier native window of this model, or a
 /// summary), with the original messages the skipped window stood for.
 pub fn history_for(entries: &[Entry], model: Option<&str>) -> Vec<(Option<i64>, Message)> {
+    history_sourced(entries, model).0
+}
+
+/// A history: each message with its sequence number ([`history_for`]).
+pub type History = Vec<(Option<i64>, Message)>;
+
+/// [`history_for`], and when it starts with a native window, the stored
+/// message each of the window's messages is a copy of, in order
+/// ([`Record::Native`]'s `sources`, #340): the window's messages have no
+/// sequence number in the history, and this is how what was recorded
+/// about the stored message (whose words its prompt is, D113) reaches its
+/// copy. `None` for the provider's own items; empty when the history
+/// doesn't start with a native window, or with one recorded before
+/// Telchar kept its sources.
+pub fn history_sourced(entries: &[Entry], model: Option<&str>) -> (History, Vec<Option<i64>>) {
     let hidden = hidden_ranges(entries);
     let visible = |seq: i64| !hidden.iter().any(|(from, to)| seq >= *from && seq < *to);
-    let (mut out, keep_from) = match opening(entries, model, &hidden).map(|e| &e.record) {
+    let (mut out, keep_from, sources) = match opening(entries, model, &hidden) {
         Some(Record::Checkpoint { summary, keep_from }) => (
             vec![(None, Message::user(checkpoint_text(summary)))],
             *keep_from,
+            Vec::new(),
         ),
         Some(Record::Native {
-            window, keep_from, ..
+            window,
+            keep_from,
+            sources,
+            ..
         }) => (
             window.iter().map(|m| (None, m.clone())).collect(),
             *keep_from,
+            sources.iter().take(window.len()).copied().collect(),
         ),
-        _ => (Vec::new(), 0),
+        _ => (Vec::new(), 0, Vec::new()),
     };
     // Instruction updates before the baseline's epoch are part of it.
     let epoch = crate::instruction_state::fold(entries).map_or(i64::MAX, |s| s.epoch);
@@ -1898,7 +1915,7 @@ pub fn history_for(entries: &[Entry], model: Option<&str>) -> Vec<(Option<i64>, 
             _ => {}
         }
     }
-    out
+    (out, sources)
 }
 
 /// The checkpoint [`history_for`] starts from for `model`: the latest
@@ -1907,7 +1924,7 @@ fn opening<'a>(
     entries: &'a [Entry],
     model: Option<&str>,
     hidden: &[(i64, i64)],
-) -> Option<&'a Entry> {
+) -> Option<&'a Record> {
     let visible = |seq: i64| !hidden.iter().any(|(from, to)| seq >= *from && seq < *to);
     let base = model.map(|m| crate::config::split_variant(m).0);
     let usable = |r: &Record| match r {
@@ -1919,31 +1936,7 @@ fn opening<'a>(
         .iter()
         .rev()
         .find(|e| usable(&e.record) && visible(e.seq))
-}
-
-/// The stored message each message of the native window [`history_for`]
-/// starts with for `model` is a copy of, in the window's order (#340), as
-/// [`Record::WindowSources`] recorded it: the window's messages have no
-/// sequence number in the history, and this is how what was recorded
-/// about the stored message (whose words its prompt is, D113) reaches its
-/// copy. `None` for the provider's own items; empty when the history
-/// doesn't start with a native window, or with one recorded before
-/// Telchar kept its sources.
-pub fn window_sources(entries: &[Entry], model: Option<&str>) -> Vec<Option<i64>> {
-    let Some(open) = opening(entries, model, &hidden_ranges(entries)) else {
-        return Vec::new();
-    };
-    let Record::Native { window, .. } = &open.record else {
-        return Vec::new();
-    };
-    entries
-        .iter()
-        .find_map(|e| match &e.record {
-            Record::WindowSources { native, seqs } if *native == open.seq => Some(seqs),
-            _ => None,
-        })
-        .map(|seqs| seqs.iter().take(window.len()).copied().collect())
-        .unwrap_or_default()
+        .map(|e| &e.record)
 }
 
 /// The user-role message an import record stands for in history: its text
@@ -2393,6 +2386,7 @@ mod tests {
                     window: vec![],
                     model: "p/m".into(),
                     keep_from: cp,
+                    sources: Vec::new(),
                 },
             )
             .unwrap();

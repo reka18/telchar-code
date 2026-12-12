@@ -1048,8 +1048,8 @@ impl Session {
                 said_marks = crate::auto_mode::marks(&entries);
                 // A native window replays only on the model that made it.
                 let model = opts.model.as_deref().unwrap_or(&info.model);
-                let history = store::history_for(&entries, Some(model));
-                window_sources = store::window_sources(&entries, Some(model));
+                let history;
+                (history, window_sources) = store::history_sourced(&entries, Some(model));
                 Some((info, history))
             }
             (Some(_), None) => {
@@ -1938,12 +1938,12 @@ impl Session {
             let last = st.last_seq(&self.id)?;
             if self.shared.stale || last > self.shared.seen {
                 let entries = st.entries(&self.id)?;
-                let (seqs, messages) = store::history_for(&entries, Some(&self.model_spec))
-                    .into_iter()
-                    .unzip();
+                let (history, window_sources) =
+                    store::history_sourced(&entries, Some(&self.model_spec));
+                let (seqs, messages) = history.into_iter().unzip();
                 self.messages = messages;
                 self.seqs = seqs;
-                self.window_sources = store::window_sources(&entries, Some(&self.model_spec));
+                self.window_sources = window_sources;
                 // Another process moved the conversation on: its marked
                 // words are what auto mode's classifier reads (D113).
                 let marks = crate::auto_mode::marks(&entries);
