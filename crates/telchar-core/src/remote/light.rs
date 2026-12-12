@@ -119,7 +119,9 @@ pub fn wants_meta(req: &Request) -> Result<bool, Response> {
 
 /// A stored session's messages up to record `upto`, as a snapshot gives
 /// them, with their record seqs; a user's message also has `text` (see
-/// [`super::rebuild::message_json`]). With `meta`, each media item is
+/// [`super::rebuild::message_json`]), and `origin` when a message from
+/// another agent started its turn ([`crate::relayed::stored_origin`],
+/// D123). With `meta`, each media item is
 /// described ([`describe`]) instead of carried.
 pub fn stored(
     db: &crate::store::Store,
@@ -144,12 +146,20 @@ pub fn stored(
             _ => None,
         })
         .collect();
+    // Whose words each prompt is, as Telchar marked it (D113).
+    let marks = crate::auto_mode::marks(&entries);
     crate::store::history_with_seqs(&entries)
         .into_iter()
         .filter(|(_, m)| !crate::runner::is_engine(m))
         .map(|(s, m)| {
             let t = s.and_then(|s| typed.get(&s).copied());
             let mut v = super::rebuild::message_json(&m, t);
+            // A turn a message from another agent started says whose it
+            // was, as it did live (D123).
+            let mark = s.and_then(|s| marks.get(&s)).map(|(k, _)| k.as_str());
+            if let Some(o) = crate::relayed::stored_origin(&m, mark) {
+                v["origin"] = o.json();
+            }
             if meta {
                 describe_all(db, &m, s, &mut v);
             }

@@ -393,6 +393,49 @@ pub fn unframe(text: &str) -> Option<Incoming> {
         .then_some(m)
 }
 
+/// This transport for [`crate::relayed`] (D123): its turns' origin and
+/// transcript heading, live ([`relayed`]) and from a stored prompt
+/// ([`unframe`]).
+pub struct Transport;
+
+impl crate::relayed::Transport for Transport {
+    fn name(&self) -> &'static str {
+        "tailbus"
+    }
+
+    fn recognise(&self, stored: &str) -> Option<crate::relayed::Relayed> {
+        unframe(stored).map(|m| relayed(&m))
+    }
+
+    /// Always external: another machine's agent, never the user's intent.
+    fn said(&self, prompt: &str) -> Option<crate::auto_mode::Said> {
+        let first = prompt.lines().next().unwrap_or("");
+        first
+            .starts_with("<tailbus-message ")
+            .then(|| crate::auto_mode::Said::External {
+                from: crate::auto_mode::first_line_attr(first, "from"),
+                text: prompt.to_string(),
+            })
+    }
+}
+
+/// What [`crate::relayed`] says of a message that starts a turn: its
+/// sender, and its body with the files it came with listed after it, as
+/// the model sees them, so the entry rebuilt from a stored prompt
+/// ([`unframe`] keeps the list in the body) reads as the live one did.
+pub fn relayed(m: &Incoming) -> crate::relayed::Relayed {
+    crate::relayed::Relayed {
+        what: match m.kind {
+            Kind::Request => "Request".to_string(),
+            Kind::Response => "Response".to_string(),
+            _ => m.kind.as_str().to_string(),
+        },
+        from: m.from.clone(),
+        place: None,
+        body: format!("{}{}", m.body, files_text(m)),
+    }
+}
+
 /// The list of files a message came with, as its frame has it after the
 /// body (empty when none): `\n\nIt came with these files:\n- /a\n- /b`.
 pub fn files_text(m: &Incoming) -> String {

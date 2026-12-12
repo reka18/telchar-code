@@ -41,7 +41,9 @@ use tokio::sync::mpsc;
 /// (`permission_mode`, D113), changing it with the selection
 /// (`permission_mode_change`, D113) and auto mode's blocks as
 /// `auto_blocked` notices (`auto_blocked`, D113) and the step limit ask
-/// (`step_limit_ask`, D120); no `terminal` or `push` yet.
+/// (`step_limit_ask`, D120), and `origin` on a user message a message
+/// from another agent started, live and in history (`history_origin`,
+/// D123); no `terminal` or `push` yet.
 pub const FEATURES: &[&str] = &[
     "watch",
     "control",
@@ -66,6 +68,7 @@ pub const FEATURES: &[&str] = &[
     "permission_mode_change",
     "auto_blocked",
     "step_limit_ask",
+    "history_origin",
 ];
 
 /// The most photos one message may carry.

@@ -114,6 +114,8 @@ mod fixture_tests;
 #[cfg(all(test, unix, feature = "remote"))]
 mod lowdata_tests;
 #[cfg(all(test, unix, feature = "remote"))]
+mod origin_tests;
+#[cfg(all(test, unix, feature = "remote"))]
 mod paging_tests;
 #[cfg(all(test, unix, feature = "remote"))]
 mod photo_tests;

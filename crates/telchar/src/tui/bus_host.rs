@@ -16,43 +16,10 @@ pub const HELP: &str =
 /bus name NAME — what other sessions call this one
 /bus pause — take no new requests (they wait) · /bus resume";
 
-/// How the transcript shows a message that starts a turn: live, and when
-/// the session is opened again ([`bus::unframe`], #144).
+/// How the transcript shows a message that starts a turn, live; a
+/// reload shows the same ([`telchar_core::relayed`], #144, D123).
 pub(super) fn shown(m: &Message) -> String {
-    shown_at(m, None)
-}
-
-/// [`shown`], with the place line Telchar wrote first in a headless
-/// agent's frame (D110) on the heading line, after ` · `, where the
-/// sender's text can't be: a body line that only looks like it stays in
-/// the body below (#323).
-pub(super) fn shown_at(m: &Message, place: Option<&str>) -> String {
-    let what = match m.kind {
-        Kind::Request => "Request",
-        _ => "Response",
-    };
-    let place = place.map(|p| format!(" · {p}")).unwrap_or_default();
-    format!("⇄ {what} from {}{place}\n{}", m.from_name, m.body)
-}
-
-/// A stored prompt [`bus::unframe`] read as `m`, as the transcript shows
-/// it again: when its first line was the place line Telchar wrote (the
-/// frame built again with it as the place is the stored text byte for
-/// byte), that line goes on the heading, and the rest is the body as the
-/// sender wrote it. Anything else, a sender's line that only looks like a
-/// place line or a frame stored by Telchar 1.0 included, shows whole in
-/// the body.
-pub(super) fn reloaded(stored: &str, mut m: Message) -> String {
-    if let Some((first, rest)) = m.body.split_once('\n') {
-        let mut sent = m.clone();
-        sent.body = rest.to_string();
-        if bus::framed_at(&sent, Some(first)) == stored {
-            let place = first.to_string();
-            m.body = sent.body;
-            return shown_at(&m, Some(&place));
-        }
-    }
-    shown(&m)
+    bus::relayed(m).shown()
 }
 
 impl Runner {
@@ -310,10 +277,7 @@ impl Runner {
         self.app.bus_origin = Some(m.from_name.clone());
         self.bus_running = Some(m.clone());
         self.bus_busy(true);
-        let tap = self.remote_start(
-            telchar_core::remote::tap::Origin::bus(&m.from_name),
-            Some(&m.body),
-        );
+        let tap = self.remote_start(bus::relayed(&m).origin(), Some(&m.body));
         s.set_typed(&m.body);
         // A prompt from a person's foreground session is a use of this
         // one (D105, D106); an automation's or a background agent's isn't.

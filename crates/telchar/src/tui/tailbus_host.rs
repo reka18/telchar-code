@@ -12,18 +12,11 @@ use telchar_core::permission::Reply;
 use telchar_core::tailbus_asks as asks;
 use telchar_core::tailbus_peer::{self as peer, Incoming, Kind};
 
-/// How the transcript shows a message that starts a turn: live, and when
-/// the session is opened again ([`peer::unframe`], #144).
-/// The files it came with are listed after the body, as the model sees
-/// them, so a rebuilt entry ([`peer::unframe`] keeps the list in the body)
-/// reads as the live one did.
+/// How the transcript shows a message that starts a turn, live, with the
+/// files it came with listed after the body; a reload shows the same
+/// ([`telchar_core::relayed`], #144, D123).
 pub(super) fn shown(m: &Incoming) -> String {
-    let body = format!("{}{}", m.body, peer::files_text(m));
-    match m.kind {
-        Kind::Request => format!("⇄ Request from {}\n{body}", m.from),
-        Kind::Response => format!("⇄ Response from {}\n{body}", m.from),
-        _ => format!("⇄ {} from {}\n{body}", m.kind.as_str(), m.from),
-    }
+    peer::relayed(m).shown()
 }
 
 impl Runner {
@@ -244,10 +237,7 @@ impl Runner {
         self.app.bus_origin = Some(m.from.clone());
         self.tailbus_running = Some(m.clone());
         self.tailbus_cancels = Some(s.tailbus_cancelled());
-        let tap = self.remote_start(
-            telchar_core::remote::tap::Origin::bus(&m.from),
-            Some(&m.body),
-        );
+        let tap = self.remote_start(peer::relayed(&m).origin(), Some(&m.body));
         s.set_typed(&m.body);
         let tx = self.tx.clone();
         let cwd = s.cwd.clone();

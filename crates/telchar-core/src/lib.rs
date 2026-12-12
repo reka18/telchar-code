@@ -59,6 +59,7 @@ pub mod pty;
 pub mod question;
 pub mod race;
 pub mod reference;
+pub mod relayed;
 pub mod remote;
 pub mod repository;
 pub mod retry;
