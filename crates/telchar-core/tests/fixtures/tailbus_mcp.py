@@ -11,7 +11,10 @@ a JSON answer is delivered as an "answer" message on the next msg_wait;
 unset, nothing comes back.
 
 $FAKE_TAILBUS_LATER (a JSON list) is handed out once, on a wait at least
-two seconds after the inbox was."""
+two seconds after the inbox was.
+
+A tool named in $FAKE_TAILBUS_FAIL (comma-separated) fails: its call is
+logged, and answered with isError."""
 import json, os, sys, time
 
 LOG = os.environ.get("FAKE_TAILBUS_LOG")
@@ -21,6 +24,7 @@ ON_ASK = os.environ.get("FAKE_TAILBUS_ON_ASK")
 # Seconds an ask_send takes, to let a test cancel while one is going out.
 ASK_DELAY = float(os.environ.get("FAKE_TAILBUS_ASK_DELAY", "0"))
 LATER = os.environ.get("FAKE_TAILBUS_LATER")
+FAIL = set(filter(None, os.environ.get("FAKE_TAILBUS_FAIL", "").split(",")))
 taken_at = None
 later_taken = False
 queued = []
@@ -65,7 +69,9 @@ for line in sys.stdin:
     elif method == "tools/call":
         name, args = m["params"]["name"], m["params"].get("arguments", {})
         log({"call": name, "args": args})
-        if name in ("msg_wait", "msg_recv"):
+        if name in FAIL:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": "failed " + name}]}})
+        elif name in ("msg_wait", "msg_recv"):
             msgs = take()
             if not msgs and name == "msg_wait":
                 # The real one blocks; a short wait keeps the loop calm.
