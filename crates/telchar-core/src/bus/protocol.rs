@@ -405,12 +405,12 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 /// The longest message id [`valid_id`] takes.
-pub const MAX_ID: usize = 64;
+pub const MAX_ID: usize = crate::relayed::frame::MAX_ID;
 
 /// Whether `id` has the form of a message id: ASCII letters and digits
 /// only, at most [`MAX_ID`]. Every id the broker makes ([`new_id`]) has it.
 pub fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_ID && id.bytes().all(|b| b.is_ascii_alphanumeric())
+    crate::relayed::frame::is_plain_id(id)
 }
 
 /// Whether a message's sender and recipient names, id and `reply_to`

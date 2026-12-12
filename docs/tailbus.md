@@ -32,7 +32,17 @@ with its model and who pays for it, and can message it as
   instructions after it repeat its sender, id and kind only when they
   have a plain form (`agent@machine` in lowercase letters, digits and
   hyphens; an id of letters and digits); otherwise they say the value
-  isn't shown.
+  isn't shown. Nothing in the message can end its frame early: text that
+  reads like the start of the closing tag `</tailbus-message` (whatever
+  its case, spacing, invisible characters or compatibility forms), in
+  the body or a file's path, reaches the model with a backslash after its
+  `<` and any invisible characters that follow it, and a value in the frame's opening tag is kept to one line, with
+  `"`, `<`, `>`, `&` and their compatibility forms written as entities.
+  A message whose id, sender, kind, owner or `reply_to` holds a line
+  break or another control character is set aside unread, and the
+  session shows a notice saying which field. tailbus itself checks ids,
+  senders and kinds and never sends such a one; the owner is the sending
+  machine's login or a setting there, which tailbus doesn't check.
 - **A request always gets an answer.** The model answers it with
   `tailbus_msg_send`. If it doesn't, its final reply is sent as the
   answer; if you stop the turn, the sender is told so.

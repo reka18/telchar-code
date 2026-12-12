@@ -13,6 +13,9 @@
 //! added to [`TRANSPORTS`].
 //!
 //! How to add one, step by step: `docs/design/relayed-transports.md`.
+//! Every transport builds its frame with [`frame`]'s helpers (#332).
+
+pub mod frame;
 
 use crate::auto_mode::Said;
 use crate::remote::tap::Origin;
