@@ -674,13 +674,16 @@ the cluster files oMLX keeps on this Mac (`~/.omlx/cluster/`, or
 - **A Mac outside the cluster** has no cluster files and keeps [oMLX](#omlx)'s
   `host:port` setup.
 
-**Finding the head.** Each time the row is probed, and when a turn's
-request can't reach it, Telchar looks in this order and stops at the first
-that answers `/health` as oMLX (asked with no key and no proxy):
+**Finding the head.** When Telchar has no route to the head yet (at the
+first probe of the row or the first turn of a run), and when a turn's
+request still can't reach it after the usual retries, Telchar looks in this
+order and stops at the first that answers `/health` as oMLX (asked with no
+key and no proxy):
 
 1. the head's last addresses from `devices.json`, at its `http_port`, all
    at once, 2 seconds each (read again each time, so a new address is
-   picked up when oMLX records it);
+   picked up when oMLX records it; a loopback, unspecified, multicast or
+   broadcast address is skipped with a note: it can't be another Mac's);
 2. a tunnel you already have: a `LocalForward` in `~/.ssh/config` to one
    of the head's addresses (or its name) at its `http_port`, tried on
    `127.0.0.1`;
@@ -690,10 +693,15 @@ When nothing answers, the row says why: `the head (head-mac) isn't
 answering at its last known addresses; is oMLX running there?`, or, when
 macOS blocks Telchar from a private address that Apple's `curl` reaches,
 `macOS is blocking Telchar from your local network: System Settings →
-Privacy & Security → Local Network, turn on your terminal app`; and it
-offers the tunnel. A turn whose request can't reach the head looks again
-once (a new address still asks first), then fails with the same reason;
-it never falls back to this Mac's own server.
+Privacy & Security → Local Network, turn on your terminal app` (Apple's
+`curl` tries only the first private address macOS refused); and it
+offers the tunnel. A turn whose request can't reach the head after the
+usual retries looks again once (a new address still asks first), then
+fails with the same reason; it never falls back to this Mac's own server.
+A `507` from a head no deployment file named adds `head-mac may not be the
+head: choose again`; choosing the row then lists the peers again (when
+there is more than one). A head you chose stays saved until you choose
+another.
 
 **The key, and where it goes.** It's the key in the **head's** oMLX
 settings (a worker's won't work), entered once in the row's dialog or with
@@ -704,7 +712,10 @@ first time a route is used Telchar asks `Send the cluster's key to
 192.0.2.10:8000 (the head, head-mac)?`. A yes saves the address in
 `providers.omlx-cluster.settings.vouched`; a later route to an address not
 on the list asks again. Through Telchar's own tunnel the key goes without
-asking: ssh has checked the head's host key. A rejected key says so with
+asking: ssh has checked the head's host key. Before each use Telchar checks
+that the tunnel's ssh still runs as started and is the only listener on its
+port (with `lsof`); if not, the route is dropped and found again, so the key
+never goes to whatever took the port. A rejected key says so with
 the head's name and the key's last four characters.
 
 **The tunnel Telchar starts.** After a yes (saved as
@@ -728,13 +739,17 @@ head is shared by your Telchars (registered in Telchar's state folder,
 quits, and one left by a Telchar that crashed is stopped at the next
 start, after checking it is still that ssh.
 
-**Settings,** only in your global `telchar.json[c]` (another config file's
-are ignored, with a warning): `head`, `vouched` and `tunnel` under
-`providers.omlx-cluster.settings`. A `baseURL` you set there wins over all
-of it, for setups this doesn't fit. `telchar models omlx-cluster` says
-what the files say (which peer is the head and how it was found, addresses
-skipped because they aren't IP addresses), then lists the head's models
-when its address is confirmed.
+**Settings,** only in your global `telchar.json[c]`: `head`, `vouched`,
+`tunnel` and `baseURL` under `providers.omlx-cluster.settings`, and the
+entry's `local`. A project's or per-repo file, `$TELCHAR_CONFIG` or
+`$TELCHAR_CONFIG_CONTENT` can't set them (they are ignored, with a
+warning), so a repository can't send the cluster's key elsewhere. A
+`baseURL` in your global file wins over all of it, for setups this doesn't
+fit. Agents can't use `omlx-cluster` yet: their copy of the config leaves
+these settings out. `telchar models omlx-cluster` says what the files say
+(which peer is the head and how it was found, addresses skipped because
+they aren't IP addresses or can't be another Mac's), then lists the head's
+models when its address is confirmed.
 
 ### Using a local server (oMLX, LM Studio, llama.cpp, Ollama)
 
