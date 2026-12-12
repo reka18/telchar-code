@@ -5960,18 +5960,21 @@ pub fn replay_with_artifacts(
     out
 }
 
-/// A stored prompt as the transcript shows it: a message from another
-/// session or agent that started the turn as it showed live (`⇄ Request
-/// from …`, #144), when the stored text is exactly Telchar's frame for
-/// it; anything else as its user typed it.
-fn prompt_shown(t: &str) -> String {
+/// A stored prompt that is exactly Telchar's frame for a message from
+/// another session or agent, as the turn showed it live (`⇄ Request from
+/// …`, #144); `None` for anything else. The TUI's reload and ACP's replay
+/// (#310) both show it this way.
+pub(crate) fn relayed_shown(t: &str) -> Option<String> {
     if let Some(m) = telchar_core::bus::unframe(t) {
-        return super::bus_host::shown(&m);
+        return Some(super::bus_host::shown(&m));
     }
-    if let Some(m) = telchar_core::tailbus_peer::unframe(t) {
-        return super::tailbus_host::shown(&m);
-    }
-    super::attach::typed(t).to_string()
+    telchar_core::tailbus_peer::unframe(t).map(|m| super::tailbus_host::shown(&m))
+}
+
+/// A stored prompt as the transcript shows it: [`relayed_shown`] when it
+/// is a relayed message's frame; anything else as its user typed it.
+fn prompt_shown(t: &str) -> String {
+    relayed_shown(t).unwrap_or_else(|| super::attach::typed(t).to_string())
 }
 
 /// [`replay`], and where each message's entries end.

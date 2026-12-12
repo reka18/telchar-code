@@ -110,6 +110,7 @@ mod usage;
 mod view;
 mod web_search;
 
+pub(crate) use app::relayed_shown;
 pub(crate) use app::PickItem;
 pub(crate) use view::display_safe;
 
