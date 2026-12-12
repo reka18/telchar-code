@@ -43,11 +43,14 @@ impl Relayed {
 pub trait Transport: Sync {
     fn name(&self) -> &'static str;
     fn recognise(&self, stored: &str) -> Option<Relayed>;
+    fn said(&self, prompt: &str) -> Option<Said>;
 }
 
 pub static TRANSPORTS: &[&dyn Transport] = &[&bus::Transport, &tailbus_peer::Transport];
 pub fn recognise(stored: &str) -> Option<Relayed>;   // asks each, in order
-pub fn origin_of(m: &Message) -> Option<Origin>;     // a stored user message's
+pub fn said(prompt: &str) -> Option<Said>;           // for auto mode (D113)
+pub fn origin_of(m: &Message) -> Option<Origin>;     // a user message's frame
+pub fn stored_origin(m: &Message, mark: Option<&str>) -> Option<Origin>;
 ```
 
 `kind` is always `"bus"`: on the wire it means "a message from another
@@ -74,14 +77,13 @@ names the bus's and tailbus's function that does it.
 2. **Start the turn from the session.** Add a `Session::prompt_from_X(m,
    sink)` in `crates/telchar-core/src/session.rs` that frames the message,
    sets `self.gate.set_origin(Some(sender))` so permission prompts say who
-   asked, runs `self.prompt_from(Origin::Engine, &framed, …)`, and answers
-   a request when the model didn't. Examples: `prompt_from_bus`,
-   `prompt_from_tailbus`. Auto mode's classifier decides whose words a
-   framed prompt are in `auto_mode::Said::of_prompt`
-   (`crates/telchar-core/src/auto_mode.rs`, D113): a message from another
-   machine is `External`, never the user's intent. Add your frame there
-   (or it counts as the user's own words), and set the session's turn
-   marker (`bus_turn`, `tailbus_turn`) that `turn_inner` checks.
+   asked, sets the session's turn marker for your transport (see
+   [Also touch](#also-touch): the marker and auto mode), runs
+   `self.prompt_from(Origin::Engine, &framed, …)` and answers a request
+   when the model didn't. `Origin` here is `session::Origin` (`User` or
+   `Engine`: whose action started the prompt), not
+   `remote::tap::Origin`, the phone's `{kind, name}`, which step 3 gives.
+   Examples: `prompt_from_bus`, `prompt_from_tailbus`.
 
 3. **Say the turn's origin, live.** Give your transport a
    `relayed(m) -> relayed::Relayed` (examples: `bus::relayed`,
@@ -100,14 +102,16 @@ names the bus's and tailbus's function that does it.
    for byte: a user's words that merely contain a frame, or a cut or
    altered one, must be `None`. If your frame's format ever changes, keep
    reading the old one (see `bus::Format` and how `bus::unframe` tries
-   `Current`, `Guarded` and `V1`), or sessions stored by an earlier
+   `Current`, `Closed`, `Guarded` and `V1`), or sessions stored by an earlier
    version lose their origin. Examples: `bus::unframe`,
    `tailbus_peer::unframe`.
 
 5. **Implement `relayed::Transport` and register it.** A unit struct
    `Transport` in your module, whose `recognise` is
    `unframe(stored).map(|m| relayed(&m))`, giving the same `Relayed` the
-   turn had live; then add `&your_module::Transport` to `TRANSPORTS` in
+   turn had live (start it with a check of your frame's opening, so a
+   prompt that isn't one costs nothing), and whose `said` says whose words
+   your frame is for auto mode (see [Also touch](#also-touch)); then add `&your_module::Transport` to `TRANSPORTS` in
    `relayed.rs`. That one line is what makes phone history
    (`remote/light.rs`, `stored`), the TUI's reload (`relayed_shown` in
    `tui/app.rs`) and ACP's replay (`acp.rs`) show your turns. Examples:
@@ -121,7 +125,11 @@ names the bus's and tailbus's function that does it.
      transport there.
    - Lookalikes: `relayed::tests::text_that_only_looks_like_a_frame_is_nobodys`,
      and your module's own `unframe` tests (`bus::tests::unframe_*`).
-   - The phone, live and stored: `remote/origin_tests.rs`, which runs a
+   - Auto mode: `relayed::tests::auto_mode_classifies_a_registered_transports_frame`,
+     and `auto_mode_tests::prompts_are_labelled_by_whose_they_are` with a
+     case for your frame.
+   - The mark: `relayed::tests::a_stored_origin_follows_whose_words_the_prompt_was`.
+   - The phone, live, stored and in `turn.partial`: `remote/origin_tests.rs`, which runs a
      test-only third transport (`relayed::fake`) through the same mirror
      and routes with no change to them. Add your transport's frame to
      `store_turns` and its origin to the live test.
@@ -132,11 +140,78 @@ names the bus's and tailbus's function that does it.
      previous version still reads, like
      `bus::tests::unframe_reads_a_frame_stored_by_1_0`.
 
+## Also touch
+
+The steps above cover what shows who started a turn. A transport also
+needs these, outside its own module. Each one names the file and function
+the local bus and tailbus use.
+
+- **The turn marker, and auto mode's classifier** (D113). A session marks
+  a turn a transport started with a field of its own: `bus_turn` and
+  `tailbus_turn` on `Session` in `crates/telchar-core/src/session.rs`, set
+  in `prompt_from_bus` and `prompt_from_tailbus` and cleared after. Add a
+  field for yours, and extend the condition in `Session::turn_inner` that
+  reads `Origin::Engine if self.bus_turn.is_some() ||
+  self.tailbus_turn.is_some()` so it asks `auto_mode::Said::of_prompt`
+  for your turns too. `of_prompt` asks each transport's
+  `relayed::Transport::said`.
+
+  > **Warning.** Without the marker, your frame's words count as
+  > nobody's: auto mode's classifier never sees the request it is acting
+  > on. With the marker but a `said` that answers `None` for your frame,
+  > `of_prompt` records the frame as the **user's** words, and auto mode
+  > takes another agent's message as the user's intent. Get both right.
+
+  Choose what `said` answers: `Said::Session` only for a request from
+  another of the user's own sessions on this machine, whose words are the
+  user's as much as a typed prompt (the local bus's local requests);
+  `Said::External` for everything else: another machine, another person,
+  a service, a response or a notice. When in doubt, `External`.
+- **Screening before the turn.** A request is screened before any turn
+  starts, with `Gate::assert_receive` (`crates/telchar-core/src/permission.rs`)
+  on an intake action of the transport's own: `bus_receive` (in
+  `Runner::bus_next`, `tui/bus_host.rs`) and `tailbus_receive`
+  (`Session::tailbus_allows`). A new transport adds its action to
+  `INTAKE_ACTIONS` in `crates/telchar-core/src/tool/mod.rs` (so no tool
+  can take its name and the gate judges it as intake, by the user's rules
+  in Build mode), decides its default (both are allowed by default) and
+  whether a `--read-only` run takes it (`agent::read_only_rules` in
+  `crates/telchar-core/src/agent.rs` allows `tailbus_receive`), and
+  documents it in the actions table and "Taking in a request" in
+  `docs/permissions.md`, beside `bus_receive` and `tailbus_receive`, with
+  its transport's own page saying what a rule's resource is (the local
+  bus: the sender's name; tailbus: its address).
+- **The TUI's plumbing** (`crates/telchar/src/tui/mod.rs`, `app.rs`). The
+  `Runner` keeps the message a turn is running for (`bus_running`,
+  `tailbus_running`) and a queue of those waiting (`bus_queue`,
+  `tailbus_queue`); ends it in the
+  end-of-turn hook (`bus_turn_done`, `tailbus_turn_done`, called where
+  `Ev::Done` is handled in `tui/mod.rs`) and when the user stops it
+  (`bus_interrupted`, `tailbus_interrupted`); sets `app.bus_origin` to the
+  sender while it runs, so the permission prompt names who asked; and,
+  where the transport lets a sender cancel, stops the turn
+  (`tailbus_cancels`, `Runner::tailbus_cancelled`). A new event for the
+  incoming message goes in `Ev` and its dispatch in `tui/mod.rs`
+  (`Ev::Bus`, `Ev::Tailbus`).
+- **The headless path** (`crates/telchar/src/headless.rs`). A headless
+  agent takes requests without the TUI: `screen` decides whether a
+  request may run (who sent it, its repository) and `serve_bus` runs it
+  with `prompt_from_bus`. A transport headless agents should serve needs
+  the same pair.
+- **Replies and hop counts.** A session answers a message with its
+  transport's send tool: the local bus's `bus_send` in `Session::run_bus`
+  (`session.rs`) finds which request a reply belongs to from the running
+  turn (`bus_turn`) and counts hops (`hop`: one further for a request a
+  turn sends on, so a loop between agents ends), and `bus_answered` and
+  `tailbus_answered` remember what was answered so the turn's final text
+  isn't sent again. A new transport routes its replies and bounds its
+  chains the same way.
+
 ## What not to do
 
 - Don't call `bus::unframe` or `tailbus_peer::unframe` from the phone
-  protocol, the TUI or ACP: ask `relayed::recognise` or
-  `relayed::origin_of`.
+  protocol, the TUI, ACP or auto mode: ask `relayed::recognise`,
+  `relayed::stored_origin` or `relayed::said`.
 - Don't put the "Request from" heading into a message's `text`: `text` is
   the prompt exactly as typed or sent.
 - Don't add a field naming the transport to the wire. The app labels a
