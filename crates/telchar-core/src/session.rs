@@ -520,6 +520,10 @@ pub struct Session {
     /// [`Session::said_marks`]). Sequence numbers are never reused, so
     /// undo, compaction and imports leave it right.
     said_marks: std::collections::HashMap<i64, String>,
+    /// For the messages a native window put at the head of `messages`
+    /// (and that a summary kept since), the stored message each is a copy
+    /// of; none past its end. See [`Session::sources`] (#340).
+    window_sources: Vec<Option<i64>>,
     /// The next prompt as the user typed it, when its owner says (see
     /// [`Session::set_typed`]).
     typed: Option<String>,
@@ -1022,6 +1026,7 @@ impl Session {
         let mut instruction = None;
         let mut metadata = std::collections::HashMap::new();
         let mut said_marks = std::collections::HashMap::new();
+        let mut window_sources = Vec::new();
         // A fixed id that is already stored is continued, like `resume`.
         let adopt = match (&opts.resume, &opts.id, &store) {
             (Some(r), _, _) => Some(r.clone()),
@@ -1043,7 +1048,8 @@ impl Session {
                 said_marks = crate::auto_mode::marks(&entries);
                 // A native window replays only on the model that made it.
                 let model = opts.model.as_deref().unwrap_or(&info.model);
-                let history = store::history_for(&entries, Some(model));
+                let history;
+                (history, window_sources) = store::history_sourced(&entries, Some(model));
                 Some((info, history))
             }
             (Some(_), None) => {
@@ -1261,6 +1267,7 @@ impl Session {
                 .into_iter()
                 .map(|(seq, (mark, _))| (seq, mark))
                 .collect(),
+            window_sources,
             typed: None,
             ran_with,
             usage,
@@ -1935,11 +1942,12 @@ impl Session {
             let last = st.last_seq(&self.id)?;
             if self.shared.stale || last > self.shared.seen {
                 let entries = st.entries(&self.id)?;
-                let (seqs, messages) = store::history_for(&entries, Some(&self.model_spec))
-                    .into_iter()
-                    .unzip();
+                let (history, window_sources) =
+                    store::history_sourced(&entries, Some(&self.model_spec));
+                let (seqs, messages) = history.into_iter().unzip();
                 self.messages = messages;
                 self.seqs = seqs;
+                self.window_sources = window_sources;
                 // Another process moved the conversation on: its marked
                 // words are what auto mode's classifier reads (D113).
                 let marks = crate::auto_mode::marks(&entries);
@@ -2359,6 +2367,28 @@ impl Session {
     /// typed.
     pub fn said_marks(&self) -> &std::collections::HashMap<i64, String> {
         &self.said_marks
+    }
+
+    /// The stored message each of [`Session::messages`] stands for, for
+    /// reading what was recorded with it ([`Session::said_marks`]): its
+    /// own sequence number ([`Session::seqs`]), or for a copy a provider's
+    /// native compaction kept in its window, which has none there, the
+    /// stored message it copies (#340). `None` for a summary, the
+    /// provider's own items and a window recorded before Telchar kept its
+    /// sources. Only for reading such records: a message's id (a fork
+    /// boundary, an undo point, where an artifact was made) is its
+    /// [`Session::seqs`] entry.
+    pub fn sources(&self) -> Vec<Option<i64>> {
+        (0..self.messages.len()).map(|i| self.source(i)).collect()
+    }
+
+    /// [`Session::sources`] for message `i`.
+    pub(crate) fn source(&self, i: usize) -> Option<i64> {
+        self.seqs
+            .get(i)
+            .copied()
+            .flatten()
+            .or_else(|| self.window_sources.get(i).copied().flatten())
     }
 
     /// The newest record this session has in its store (0 with none):

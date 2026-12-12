@@ -61,10 +61,42 @@ pub struct Script {
     pub native_overflow: bool,
     /// Native compactions wait for a permit here, when set.
     pub native_hold: Option<Arc<tokio::sync::Semaphore>>,
+    /// `/compact` returns the request's user messages, in order, before
+    /// its checkpoint (as OpenAI's endpoint does), with these left out,
+    /// instead of its fixed "endpoint retained" item.
+    pub endpoint_echo: Option<Vec<String>>,
     pub log: Vec<(Kind, Value)>,
 }
 
 pub type Shared = Arc<Mutex<Script>>;
+
+/// The user messages of a Responses request's input, as `/compact`
+/// returns them, but the first with each text in `left_out`.
+fn echoed_users(body: &Value, left_out: &[String]) -> Vec<Value> {
+    let mut left_out = left_out.to_vec();
+    body["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["role"] == "user")
+        .filter_map(|i| {
+            let content: Vec<Value> = i["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["text"].as_str())
+                .map(|t| json!({"type": "input_text", "text": t}))
+                .collect();
+            let text: String = content.iter().filter_map(|c| c["text"].as_str()).collect();
+            if let Some(i) = left_out.iter().position(|t| *t == text) {
+                left_out.remove(i);
+                return None;
+            }
+            (!content.is_empty())
+                .then(|| json!({"type": "message", "role": "user", "content": content}))
+        })
+        .collect()
+}
 
 pub fn is_summary(body: &Value) -> bool {
     body.to_string()
@@ -221,10 +253,16 @@ pub async fn model(script: Shared) -> String {
                             error(400, "Your input exceeds the context window of this model")
                         }
                         Kind::Native if line.contains("/compact ") => {
-                            let b = json!({"id": "compact_endpoint", "object": "response.compaction", "output": [
-                                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "endpoint retained"}]},
-                                {"type": "compaction", "id": format!("cmp_{natives}"), "encrypted_content": format!("encrypted_{natives}")},
-                            ], "usage": {"input_tokens": 20, "output_tokens": 4, "total_tokens": 24}}).to_string();
+                            let users = match &sc.endpoint_echo {
+                                Some(left_out) => echoed_users(&body, left_out),
+                                None => vec![
+                                    json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "endpoint retained"}]}),
+                                ],
+                            };
+                            let mut output = users;
+                            output.push(json!({"type": "compaction", "id": format!("cmp_{natives}"), "encrypted_content": format!("encrypted_{natives}")}));
+                            let b = json!({"id": "compact_endpoint", "object": "response.compaction", "output": output,
+                                "usage": {"input_tokens": 20, "output_tokens": 4, "total_tokens": 24}}).to_string();
                             format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
                         }
                         Kind::Native => {

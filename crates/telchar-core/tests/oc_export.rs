@@ -124,6 +124,7 @@ fn rich() -> Export {
                     window: vec![Message::user("native secret window")],
                     model: "fake/m".into(),
                     keep_from: 3,
+                    sources: Vec::new(),
                 },
             ),
             entry(
