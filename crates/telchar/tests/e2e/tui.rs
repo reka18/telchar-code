@@ -2294,11 +2294,22 @@ async fn a_run_asks_a_ui_session_over_the_bus_and_waits_for_its_answer() {
         .await;
     o.ok();
     assert_eq!(o.text(), "The reviewer answered.");
-    ui.wait_for("LGTM, ship it.").await;
+    // What the run's tools said first: the scripted model answers the
+    // same whether or not the run was on the bus, so a run that never sent
+    // (#312: it gave up joining) shows here, not as a UI that drew nothing.
     let reported = m.by("report");
     let results = crate::model::results(&reported[0]);
-    assert!(results[0].contains("delivered"), "{results:?}");
-    assert!(results[1].contains("LGTM, ship it."), "{results:?}");
+    assert!(
+        results.first().is_some_and(|r| r.contains("delivered")),
+        "the run didn't deliver its request: {results:?}\n{}",
+        o.both()
+    );
+    assert!(
+        results.get(1).is_some_and(|r| r.contains("LGTM, ship it.")),
+        "the run got no answer: {results:?}\n{}",
+        o.both()
+    );
+    ui.wait_for("LGTM, ship it.").await;
     // The plan agent may look but not send.
     let plan = Model::start(
         Script::new()

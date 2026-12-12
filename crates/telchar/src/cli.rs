@@ -5542,8 +5542,12 @@ async fn run_one(cwd: PathBuf, args: RunArgs) -> Result<()> {
                 ..Default::default()
             },
         );
+        // No broker fails at once (the join doesn't reconnect); a running
+        // one gets time to welcome the run even on a busy machine. Half a
+        // second wasn't always enough on a loaded CI runner, and the run
+        // then went on without the bus tools, sending nothing (#312).
         if matches!(
-            bus.ready(std::time::Duration::from_millis(500)).await,
+            bus.ready(std::time::Duration::from_secs(10)).await,
             telchar_core::bus::Joined::On(_)
         ) {
             session.set_bus(Some(bus));
