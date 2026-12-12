@@ -12,11 +12,18 @@
 //! so a new one needs no change there: it implements [`Transport`] and is
 //! added to [`TRANSPORTS`].
 //!
+//! While such a turn runs, the session holds its [`Turn`]: one marker for
+//! every transport, made with the turn's classification for auto mode
+//! (D113), so the session's code names no transport either (#336).
+//!
 //! How to add one, step by step: `docs/design/relayed-transports.md`.
 
 use crate::auto_mode::Said;
 use crate::remote::tap::Origin;
 use telchar_ai::{Message, Part, Role};
+
+pub mod turn;
+pub use turn::{Answered, Turn};
 
 /// The `kind` of every relayed turn's origin, on every transport: "a
 /// message from another agent". `name` says who, as its transport names
