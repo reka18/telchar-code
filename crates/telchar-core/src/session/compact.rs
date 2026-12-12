@@ -161,7 +161,9 @@ pub(super) struct Plan {
 
 /// What a native compaction produced.
 enum Native {
-    Window(Vec<Message>),
+    /// The messages that replace the history, and the stored message each
+    /// is a copy of ([`Session::sources`]; `None` for the provider's own).
+    Window(Vec<Message>, Vec<Option<i64>>),
     /// A compaction hook supplied a summary instead.
     Summary(String),
 }
@@ -654,9 +656,9 @@ impl Session {
         let result = self.native_window(reason).await;
         self.warm_end();
         match result {
-            Ok(Native::Window(window)) => {
+            Ok(Native::Window(window, sources)) => {
                 sink.compaction_end(Ok(""));
-                self.keep_native(window, reason)?;
+                self.keep_native(window, sources, reason)?;
                 sink.compacted(before, self.estimate_prompt());
                 Ok(())
             }
@@ -727,19 +729,35 @@ impl Session {
             }
         };
         self.count_side_call(compacted.usage)?;
-        Ok(Native::Window(match mechanism {
+        Ok(match mechanism {
             Trigger => {
+                // The prompts kept are copies of the history's: each keeps
+                // the stored message it stands for (#340).
                 let keep = self.loaded.config.compaction.keep();
-                let mut window = compaction::recent_users(&self.messages, keep);
+                let kept = compaction::recent_user_indices(&self.messages, keep);
+                let mut sources: Vec<Option<i64>> = kept.iter().map(|i| self.source(*i)).collect();
+                let mut window: Vec<Message> =
+                    kept.iter().map(|i| self.messages[*i].clone()).collect();
+                sources.extend(compacted.window.iter().map(|_| None));
                 window.extend(compacted.window);
-                window
+                Native::Window(window, sources)
             }
-            Endpoint => compacted.window,
-        }))
+            // The provider's items, user ones included, are its own state.
+            Endpoint => {
+                let sources = vec![None; compacted.window.len()];
+                Native::Window(compacted.window, sources)
+            }
+        })
     }
 
-    /// Replace the whole history with a native `window`.
-    fn keep_native(&mut self, window: Vec<Message>, reason: Reason) -> Result<()> {
+    /// Replace the whole history with a native `window`, whose messages
+    /// are copies of the stored ones `sources` gives (#340).
+    fn keep_native(
+        &mut self,
+        window: Vec<Message>,
+        sources: Vec<Option<i64>>,
+        reason: Reason,
+    ) -> Result<()> {
         let keep_from = self.seqs.iter().flatten().max().copied().unwrap_or(0) + 1;
         let mut at = 0;
         if let (Some(s), true) = (&self.store, self.stored) {
@@ -751,11 +769,21 @@ impl Session {
                     keep_from,
                 },
             )?;
+            if sources.iter().any(Option::is_some) {
+                s.append(
+                    &self.id,
+                    &Record::WindowSources {
+                        native: at,
+                        seqs: sources.clone(),
+                    },
+                )?;
+            }
         }
         if let Some(state) = &mut self.instruction {
             state.advance(at);
         }
         self.seqs = vec![None; window.len()];
+        self.window_sources = sources;
         self.messages = window;
         self.reset_cycle();
         self.compact.native_len = self.messages.len();
@@ -908,14 +936,23 @@ impl Session {
         }
         let mut messages = vec![Message::user(store::checkpoint_text(&summary))];
         let mut seqs = vec![None];
+        // A native window's copies kept after the summary keep their
+        // sources (#340).
+        let mut sources = vec![None];
+        let from = self.window_sources.len().min(k);
+        let mut window = self.window_sources.drain(from..);
         for (m, seq) in self.messages.drain(k..).zip(self.seqs.drain(k..)) {
+            let source = window.next().flatten();
             if !updates.contains(&seq) {
                 messages.push(m);
                 seqs.push(seq);
+                sources.push(source);
             }
         }
+        drop(window);
         self.messages = messages;
         self.seqs = seqs;
+        self.window_sources = sources;
         if !kept_all_turn {
             // The current turn itself was summarized; tell the model to carry on.
             self.push(Message::system(compaction::CONTINUE))?;

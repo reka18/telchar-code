@@ -5944,11 +5944,9 @@ pub fn replay(messages: &[telchar_ai::Message]) -> Vec<Entry> {
     replay_ends(messages, &[]).0
 }
 
-/// [`replay`] with the cards of the session's bucket (D106) where each
-/// item was made: `seqs` are the messages' store numbers, `marks` the
-/// mark Telchar recorded with each stored prompt by its store number
-/// (D113, [`telchar_core::session::Session::said_marks`]), `records` the
-/// bucket's history, `shown` the session shown and `owner` the bucket's.
+/// [`replay_marked`] of messages that are all stored ones: each reads
+/// the mark of its own store number.
+#[cfg(test)]
 pub fn replay_with_artifacts(
     messages: &[telchar_ai::Message],
     seqs: &[Option<i64>],
@@ -5957,7 +5955,29 @@ pub fn replay_with_artifacts(
     shown: &str,
     owner: &str,
 ) -> Vec<Entry> {
-    let by_message: Vec<Option<&str>> = seqs
+    replay_marked(messages, seqs, seqs, marks, records, shown, owner)
+}
+
+/// [`replay`] with the cards of the session's bucket (D106) where each
+/// item was made: `seqs` are the messages' store numbers, `sources` the
+/// stored message each stands for
+/// ([`telchar_core::session::Session::sources`]: a native window's copy
+/// of a stored prompt has no store number, but stands for the prompt it
+/// copies, #340), `marks` the mark Telchar recorded with each stored
+/// prompt by its store number (D113,
+/// [`telchar_core::session::Session::said_marks`]), read for each message
+/// by its source, `records` the bucket's history, `shown` the session
+/// shown and `owner` the bucket's. Cards are placed by `seqs` alone.
+fn replay_marked(
+    messages: &[telchar_ai::Message],
+    seqs: &[Option<i64>],
+    sources: &[Option<i64>],
+    marks: &std::collections::HashMap<i64, String>,
+    records: &[telchar_core::artifact::Record],
+    shown: &str,
+    owner: &str,
+) -> Vec<Entry> {
+    let by_message: Vec<Option<&str>> = sources
         .iter()
         .map(|s| s.and_then(|s| marks.get(&s)).map(String::as_str))
         .collect();
@@ -5969,14 +5989,16 @@ pub fn replay_with_artifacts(
 }
 
 /// The transcript of a session opened again: its stored history
-/// ([`replay_with_artifacts`]), each prompt read with the mark Telchar
-/// recorded with it (D113, #335), the cards of the session's bucket where
-/// each item was made (D106).
+/// ([`replay_marked`]), each prompt read with the mark Telchar
+/// recorded with it (D113, #335), a native window's copy with that of the
+/// prompt it copies (#340), the cards of the session's bucket where each
+/// item was made (D106).
 pub fn reloaded(s: &telchar_core::session::Session) -> Vec<Entry> {
     let owner = s.bucket_owner().unwrap_or(&s.id).to_string();
-    replay_with_artifacts(
+    replay_marked(
         &s.messages,
         s.seqs(),
+        &s.sources(),
         s.said_marks(),
         &s.artifact_history(),
         &s.id,
@@ -6430,6 +6452,94 @@ mod replay_tests {
                 Entry::User("⇄ Request from reviewer\nplease review add.sh".into()),
                 Entry::User(framed),
             ]
+        );
+    }
+
+    /// Store `text` as a prompt with `mark` ([`store_prompt`]), and give
+    /// its message's sequence number.
+    fn stored_prompt(db: &telchar_core::store::Store, text: &str, mark: Option<&str>) -> i64 {
+        store_prompt(db, text, mark);
+        db.entries("ses_marks")
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| matches!(e.record, telchar_core::store::Record::Message { .. }))
+            .unwrap()
+            .seq
+    }
+
+    /// #340: a session opened again from a provider's native compaction
+    /// window shows the window's copies of the stored prompts, which have
+    /// no sequence number of their own; each reads the mark of the prompt
+    /// it copies, as Telchar recorded the window's sources. An exact frame
+    /// marked as the user's shows as typed, one marked as a transport's as
+    /// a request, as they do outside a window.
+    #[test]
+    fn a_reload_reads_a_native_windows_copies_with_their_prompts_marks() {
+        use telchar_core::auto_mode::{MARK_BUS, MARK_USER};
+        use telchar_core::store::Record;
+        let framed = reviewer_frame();
+        let request = Entry::User("⇄ Request from reviewer\nplease review add.sh".into());
+        let e = reopened(|db| {
+            let typed = stored_prompt(db, &framed, Some(MARK_USER));
+            let relayed = stored_prompt(db, &framed, Some(MARK_BUS));
+            let keep_from = db.last_seq("ses_marks").unwrap() + 1;
+            let native = db
+                .append(
+                    "ses_marks",
+                    &Record::Native {
+                        window: vec![Message::user(framed.clone()), Message::user(framed.clone())],
+                        model: "fake/m".into(),
+                        keep_from,
+                    },
+                )
+                .unwrap();
+            db.append(
+                "ses_marks",
+                &Record::WindowSources {
+                    native,
+                    seqs: vec![Some(typed), Some(relayed)],
+                },
+            )
+            .unwrap();
+            store_prompt(db, &framed, Some(MARK_USER));
+        });
+        assert_eq!(
+            e,
+            vec![
+                Entry::User(framed.clone()),
+                request,
+                Entry::User(framed.clone())
+            ]
+        );
+    }
+
+    /// #340: a native window recorded before Telchar kept its sources
+    /// names no stored prompt for its copies: they go by their frame, as
+    /// an unmarked prompt does (stored before marks existed).
+    #[test]
+    fn a_reload_reads_an_older_native_windows_copies_by_their_frame() {
+        use telchar_core::auto_mode::MARK_USER;
+        use telchar_core::store::Record;
+        let framed = reviewer_frame();
+        let e = reopened(|db| {
+            store_prompt(db, &framed, Some(MARK_USER));
+            let keep_from = db.last_seq("ses_marks").unwrap() + 1;
+            db.append(
+                "ses_marks",
+                &Record::Native {
+                    window: vec![Message::user(framed.clone())],
+                    model: "fake/m".into(),
+                    keep_from,
+                },
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            e,
+            vec![Entry::User(
+                "⇄ Request from reviewer\nplease review add.sh".into()
+            )]
         );
     }
 

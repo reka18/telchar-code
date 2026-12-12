@@ -101,6 +101,15 @@ marks existed, 1.0 included), goes by its frame (`recognise`). Your
 transport gets this for free: its turns are recorded with the `bus` mark
 when `said` recognises its frame.
 
+A provider's native compaction window keeps copies of the newest prompts,
+which have no store number of their own in the history. Telchar records
+the stored message each copies (`Record::WindowSources`, #340), and a
+reader looks up a copy's mark by that message: `Session::sources` for the
+TUI's reload, `store::window_sources` for the phone's history; ACP's
+replay shows the stored messages themselves. A window recorded before
+Telchar kept its sources has none, and its copies go by their frame, like
+an unmarked prompt.
+
 `kind` is always `"bus"`: on the wire it means "a message from another
 agent, over whatever transport". `name` is the sender as your transport
 names it (a session name, `agent@machine`, a queue's sender id). Don't add

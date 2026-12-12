@@ -131,6 +131,18 @@ pub enum Record {
         mark: String,
         text: String,
     },
+    /// The stored messages the [`Record::Native`] at `native` copied
+    /// (#340): for each message of its window, in order, the sequence
+    /// number of the stored message it is a copy of, `None` for the
+    /// provider's own items. Written just after the window. What was
+    /// recorded about a stored message (whose words its prompt is, D113)
+    /// is read for its copy through it; the copy itself keeps no sequence
+    /// number in the history. Never sent to the model. Older Telchar reads
+    /// it as [`Record::Unknown`] and leaves it out.
+    WindowSources {
+        native: i64,
+        seqs: Vec<Option<i64>>,
+    },
     /// Context imported from another session (see
     /// `docs/design/context-import.md` and [`crate::context`]): `text` is
     /// exactly what the model sees, as one user-role message at this place
@@ -1856,7 +1868,7 @@ pub fn history_with_seqs(entries: &[Entry]) -> Vec<(Option<i64>, Message)> {
 pub fn history_for(entries: &[Entry], model: Option<&str>) -> Vec<(Option<i64>, Message)> {
     let hidden = hidden_ranges(entries);
     let visible = |seq: i64| !hidden.iter().any(|(from, to)| seq >= *from && seq < *to);
-    let (mut out, keep_from) = match opening(entries, model, &hidden) {
+    let (mut out, keep_from) = match opening(entries, model, &hidden).map(|e| &e.record) {
         Some(Record::Checkpoint { summary, keep_from }) => (
             vec![(None, Message::user(checkpoint_text(summary)))],
             *keep_from,
@@ -1895,7 +1907,7 @@ fn opening<'a>(
     entries: &'a [Entry],
     model: Option<&str>,
     hidden: &[(i64, i64)],
-) -> Option<&'a Record> {
+) -> Option<&'a Entry> {
     let visible = |seq: i64| !hidden.iter().any(|(from, to)| seq >= *from && seq < *to);
     let base = model.map(|m| crate::config::split_variant(m).0);
     let usable = |r: &Record| match r {
@@ -1907,22 +1919,31 @@ fn opening<'a>(
         .iter()
         .rev()
         .find(|e| usable(&e.record) && visible(e.seq))
-        .map(|e| &e.record)
 }
 
-/// Where [`history_for`] stops giving a native window's messages in
-/// place of the stored ones, for `model`: the window's `keep_from`, when
-/// history starts from a native window; `None` otherwise. The window's
-/// messages have no sequence number there, so nothing recorded about a
-/// stored message (whose words its prompt is, D113) reaches them; a
-/// reader of the stored messages before this point that wants to agree
-/// with one of the history (ACP's replay with the TUI's reload, #335)
-/// reads them without it too.
-pub fn native_window_end(entries: &[Entry], model: Option<&str>) -> Option<i64> {
-    match opening(entries, model, &hidden_ranges(entries)) {
-        Some(Record::Native { keep_from, .. }) => Some(*keep_from),
-        _ => None,
-    }
+/// The stored message each message of the native window [`history_for`]
+/// starts with for `model` is a copy of, in the window's order (#340), as
+/// [`Record::WindowSources`] recorded it: the window's messages have no
+/// sequence number in the history, and this is how what was recorded
+/// about the stored message (whose words its prompt is, D113) reaches its
+/// copy. `None` for the provider's own items; empty when the history
+/// doesn't start with a native window, or with one recorded before
+/// Telchar kept its sources.
+pub fn window_sources(entries: &[Entry], model: Option<&str>) -> Vec<Option<i64>> {
+    let Some(open) = opening(entries, model, &hidden_ranges(entries)) else {
+        return Vec::new();
+    };
+    let Record::Native { window, .. } = &open.record else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .find_map(|e| match &e.record {
+            Record::WindowSources { native, seqs } if *native == open.seq => Some(seqs),
+            _ => None,
+        })
+        .map(|seqs| seqs.iter().take(window.len()).copied().collect())
+        .unwrap_or_default()
 }
 
 /// The user-role message an import record stands for in history: its text

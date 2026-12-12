@@ -712,21 +712,33 @@ pub fn flatten(req: &telchar_ai::Request, target: u64) -> Option<telchar_ai::Req
 /// compaction keeps before the provider's checkpoint. OpenCode's
 /// `recentUserMessages`.
 pub fn recent_users(messages: &[Message], keep: u64) -> Vec<Message> {
-    let users: Vec<&Message> = messages
+    recent_user_indices(messages, keep)
+        .into_iter()
+        .map(|i| messages[i].clone())
+        .collect()
+}
+
+/// Where in `messages` the messages [`recent_users`] keeps are, oldest
+/// first: a window keeps what was recorded about them through these
+/// (#340).
+pub fn recent_user_indices(messages: &[Message], keep: u64) -> Vec<usize> {
+    let users: Vec<usize> = messages
         .iter()
-        .filter(|m| starts_turn(m) && !is_checkpoint(m))
+        .enumerate()
+        .filter(|(_, m)| starts_turn(m) && !is_checkpoint(m))
+        .map(|(i, _)| i)
         .collect();
     let mut total = 0;
     let mut start = users.len();
     while start > 0 {
-        let next = total + estimate_one(users[start - 1]);
+        let next = total + estimate_one(&messages[users[start - 1]]);
         if next > keep {
             break;
         }
         total = next;
         start -= 1;
     }
-    users[start..].iter().map(|m| (*m).clone()).collect()
+    users[start..].to_vec()
 }
 
 #[cfg(test)]

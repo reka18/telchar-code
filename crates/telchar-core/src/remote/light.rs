@@ -146,17 +146,21 @@ pub fn stored(
             _ => None,
         })
         .collect();
-    // Whose words each prompt is, as Telchar marked it (D113).
+    // Whose words each prompt is, as Telchar marked it (D113), read for a
+    // native window's copy through the stored message it copies (#340).
     let marks = crate::auto_mode::marks(&entries);
+    let window = crate::store::window_sources(&entries, None);
     crate::store::history_with_seqs(&entries)
         .into_iter()
-        .filter(|(_, m)| !crate::runner::is_engine(m))
-        .map(|(s, m)| {
+        .enumerate()
+        .filter(|(_, (_, m))| !crate::runner::is_engine(m))
+        .map(|(i, (s, m))| {
             let t = s.and_then(|s| typed.get(&s).copied());
             let mut v = super::rebuild::message_json(&m, t);
             // A turn a message from another agent started says whose it
             // was, as it did live (D123).
-            let mark = s.and_then(|s| marks.get(&s)).map(|(k, _)| k.as_str());
+            let source = s.or_else(|| window.get(i).copied().flatten());
+            let mark = source.and_then(|s| marks.get(&s)).map(|(k, _)| k.as_str());
             if let Some(o) = crate::relayed::stored_origin(&m, mark) {
                 v["origin"] = o.json();
             }

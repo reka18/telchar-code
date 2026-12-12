@@ -2485,11 +2485,9 @@ impl Agent {
         let hidden = store::hidden_ranges(&entries);
         // Whose words each stored prompt was (D113): a frame the user
         // typed replays as typed, as the TUI shows it (#335).
+        // A stored message a native window copied reads its own, as the
+        // TUI's copy of it does (#340).
         let marks = telchar_core::auto_mode::marks(&entries);
-        // A prompt the TUI's reload shows from a native window has no
-        // sequence number there, so it goes by its frame: read it so here
-        // too, and the two agree.
-        let window_end = store::native_window_end(&entries, Some(&s.model_spec));
         // What edit and write calls changed, by call id and sequence number.
         let changes: Vec<(i64, &str, Value)> = entries
             .iter()
@@ -2570,10 +2568,7 @@ impl Agent {
                 Item::Message(mid, seq, m) => (mid, *seq, m),
             };
             let mut reasoning = 0;
-            let mark = seq
-                .filter(|s| window_end.is_none_or(|w| *s >= w))
-                .and_then(|s| marks.get(&s))
-                .map(|(k, _)| k.as_str());
+            let mark = seq.and_then(|s| marks.get(&s)).map(|(k, _)| k.as_str());
             for p in &m.parts {
                 match (&m.role, p) {
                     // The engine's own notes are not the user's prompts.
@@ -6491,11 +6486,42 @@ mod tests {
         assert_eq!(acp, tui);
     }
 
-    /// #335: a prompt inside a native compaction window. The TUI's reload
-    /// shows the window's copy, which has no sequence number and so no
-    /// mark: it goes by its frame. ACP's replay shows the stored message
-    /// the window stands for; it reads it without its mark too, so the two
-    /// agree. After the window, the mark counts again.
+    /// The sequence numbers of session `id`'s stored messages, in order.
+    fn message_seqs(db: &Store, id: &str) -> Vec<i64> {
+        db.entries(id)
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e.record, Record::Message { .. }))
+            .map(|e| e.seq)
+            .collect()
+    }
+
+    /// Store a native window of `window` for session `id`, replacing what
+    /// is stored so far, as Telchar records one: with the stored message
+    /// each of its messages copies (`sources`, #340) when it knows them.
+    fn store_window(db: &Store, id: &str, window: Vec<Message>, sources: Option<Vec<Option<i64>>>) {
+        let keep_from = db.last_seq(id).unwrap() + 1;
+        let native = db
+            .append(
+                id,
+                &Record::Native {
+                    window,
+                    model: "fake/m".into(),
+                    keep_from,
+                },
+            )
+            .unwrap();
+        if let Some(seqs) = sources {
+            db.append(id, &Record::WindowSources { native, seqs })
+                .unwrap();
+        }
+    }
+
+    /// #335, #340: a prompt inside a native compaction window. The TUI's
+    /// reload shows the window's copy, which reads the mark of the stored
+    /// prompt it copies; ACP's replay shows the stored prompt itself, with
+    /// its mark. Both show an exact frame the user typed as typed, inside
+    /// the window and after it.
     #[tokio::test(flavor = "multi_thread")]
     async fn replay_reads_a_prompt_in_a_native_window_as_the_reload_does() {
         use telchar_core::auto_mode::MARK_USER;
@@ -6503,20 +6529,73 @@ mod tests {
         let framed = reviewer_frame();
         let db = saved_session(&cwd, "ses_native", "/old");
         store_prompt(&db, "ses_native", &framed, Some(MARK_USER));
-        let keep_from = db.last_seq("ses_native").unwrap() + 1;
-        db.append(
+        let sources = message_seqs(&db, "ses_native")
+            .into_iter()
+            .map(Some)
+            .collect();
+        store_window(
+            &db,
             "ses_native",
-            &Record::Native {
-                window: vec![Message::user("hi"), Message::user(framed.clone())],
-                model: "fake/m".into(),
-                keep_from,
-            },
-        )
-        .unwrap();
+            vec![Message::user("hi"), Message::user(framed.clone())],
+            Some(sources),
+        );
         store_prompt(&db, "ses_native", &framed, Some(MARK_USER));
         let (acp, tui) = replayed_and_reloaded(&cwd, &base, "ses_native").await;
-        assert_eq!(acp, ["hi", REVIEWER_REQUEST, &framed]);
+        assert_eq!(acp, ["hi", &framed, &framed]);
         assert_eq!(acp, tui);
+    }
+
+    /// #340: inside a native window, the three readers of a stored session
+    /// agree on whose words each prompt was. An exact frame marked as the
+    /// user's shows as typed in the TUI's reload and ACP's replay, and the
+    /// phone's history gives it no `origin`; the same frame marked as a
+    /// transport's shows as a request in both, and the phone gives it the
+    /// sender's origin.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_native_windows_prompts_read_alike_in_reload_replay_and_the_phones_history() {
+        use telchar_core::auto_mode::{MARK_BUS, MARK_USER};
+        let (_d, cwd, base) = tmp().await;
+        let framed = reviewer_frame();
+        let db = saved_session(&cwd, "ses_window", "/old");
+        store_prompt(&db, "ses_window", &framed, Some(MARK_USER));
+        store_prompt(&db, "ses_window", &framed, Some(MARK_BUS));
+        let sources = message_seqs(&db, "ses_window")
+            .into_iter()
+            .map(Some)
+            .collect();
+        store_window(
+            &db,
+            "ses_window",
+            vec![
+                Message::user("hi"),
+                Message::user(framed.clone()),
+                Message::user(framed.clone()),
+            ],
+            Some(sources),
+        );
+        let (acp, tui) = replayed_and_reloaded(&cwd, &base, "ses_window").await;
+        assert_eq!(acp, ["hi", &framed, REVIEWER_REQUEST]);
+        assert_eq!(acp, tui);
+        // The phone's history, with remote access built in.
+        #[cfg(feature = "remote")]
+        {
+            let (phone, _) =
+                telchar_core::remote::light::stored(&db, "ses_window", i64::MAX, false);
+            let users: Vec<&Value> = phone.iter().filter(|m| m["role"] == "user").collect();
+            assert_eq!(users.len(), 3, "{phone:?}");
+            let origins: Vec<Option<&str>> = users
+                .iter()
+                .map(|m| m.get("origin").map(|o| o["name"].as_str().unwrap()))
+                .collect();
+            assert_eq!(origins, [None, None, Some("reviewer")]);
+            // A request in the TUI and ACP is exactly a prompt with an
+            // origin on the phone.
+            let requests: Vec<bool> = tui.iter().map(|t| t.starts_with("⇄ Request")).collect();
+            assert_eq!(
+                requests,
+                origins.iter().map(Option::is_some).collect::<Vec<_>>()
+            );
+        }
     }
 
     // additional-directories.test.ts: "load and resume replace ACP grants
