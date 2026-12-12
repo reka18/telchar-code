@@ -148,7 +148,8 @@ its case, spacing, line breaks, invisible characters or compatibility
 forms) also reaches the model with a backslash before it. Likewise, text
 in the frame that reads like the start of its closing tag `</bus-message`
 (whatever its case, spacing, invisible characters or compatibility forms)
-reaches the model with a backslash after its `<`. When you open the
+reaches the model with a backslash after its `<` and any invisible
+characters that follow it. When you open the
 agent's session, Telchar's line shows on the request's heading,
 **⇄ Request from `name` · [Telchar: …]**, and only the sender's text
 below it. A session that

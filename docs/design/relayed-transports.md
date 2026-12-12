@@ -159,6 +159,10 @@ impl Tag {
 }
 pub fn attr(value: &str) -> String;                       // one attribute value
 pub fn attrs(s: &str) -> Option<Vec<(&str, String)>>;     // the opening tag's, read back
+pub fn plain_name<'a>(name: &'a str, rule: impl FnOnce(&str) -> bool) -> &'a str;
+pub fn plain_id(id: &str) -> &str;                        // NOT_PLAIN_ID unless plain
+pub fn plain_kind(kind: &str) -> &str;                    // NOT_PLAIN_KIND unless plain
+pub fn plain<'a>(value: &'a str, rule: impl FnOnce(&str) -> bool, placeholder: &'a str) -> &'a str;
 pub fn reads_as(text: &str, word: &str) -> Option<(usize, usize)>;
 pub fn unseen(c: char) -> bool;
 pub fn breaks(c: char) -> bool;
@@ -173,8 +177,13 @@ break, `</NAME>`, a blank line, then the instructions. To build one:
    string, and pass it all to `TAG.guard` at once, so a closing tag can't
    start in one part (the body) and end in the next (a list of files).
 4. Add `\n</NAME>\n\n` and the instructions after it. The instructions
-   repeat a sender, an id or a kind only in a plain form you check (letters,
-   digits, hyphens); otherwise they say the value isn't shown.
+   are outside the frame, where the model reads Telchar's own words, so
+   they repeat a sender, an id or a kind only in its plain form, through
+   `plain_name(name, rule)` (with your transport's own rule for its
+   senders' names, such as `bus::protocol::valid_name`), `plain_id` and
+   `plain_kind`; anything else comes out as `NOT_PLAIN_NAME`,
+   `NOT_PLAIN_ID` or `NOT_PLAIN_KIND`. `plain(value, rule, placeholder)`
+   does the same for a value of another sort.
 
 To read one back, in `unframe`: cut at the first `\n</NAME>\n\n`, pass
 what's before it to `TAG.unguard`, split off the first line and read its
@@ -184,11 +193,12 @@ and accept it only if that gives the stored text byte for byte.
 What the helpers guarantee:
 
 - **The body can't close the frame.** `guard` puts a backslash after
-  every `<` (or a compatibility form of it, such as `＜`) that starts
+  every `<` (or a compatibility form of it, such as `＜`), and after any
+  invisible characters that follow it, when it starts
   something reading as `</NAME` once case, spacing, invisible characters
   (`unseen`: whitespace, control and format characters, fillers,
   variation selectors), compatibility forms (NFKC) and any backslashes
-  already after it are left aside; one more if it has some already.
+  already there are left aside; one more if it has some already.
   Only the closing tag you add afterwards reads as one.
 - **An attribute value can't end the opening tag or its value, or put a
   line break in it.** `attr` drops control characters (line feed,
@@ -203,6 +213,10 @@ What the helpers guarantee:
   what `attr` wrote, but for the control characters it drops. So
   `unframe` gives back what was sent, and a frame rebuilt from it is
   the stored text byte for byte.
+- **The instructions repeat only plain values.** `plain_name`,
+  `plain_id` and `plain_kind` give a value back only when its rule takes
+  it, else a placeholder, so a sender can't write the instructions'
+  words through its name, id or kind.
 - **Another tag's text is left alone.** `guard` touches only what reads
   as your own closing tag; ordinary text, and frames built from ordinary
   values, come out as written.

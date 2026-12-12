@@ -177,9 +177,10 @@ pub fn framed(m: &Message) -> String {
 /// Neither the body, the place line nor an attribute value can end the
 /// frame early: a `<` in them that starts something reading as the
 /// closing tag `</bus-message` (case, spacing, invisible characters and
-/// compatibility forms aside) gets a backslash after it, one more if it
-/// has some already, and an attribute value writes `>` and compatibility
-/// forms of `"`, `<`, `>` and `&` as entities (#322).
+/// compatibility forms aside) gets a backslash after it and any invisible
+/// characters that follow it, one more if it has some already, and an
+/// attribute value writes `>` and compatibility forms of `"`, `<`, `>`
+/// and `&` as entities (#322).
 ///
 /// The instructions after the frame repeat the sender's name, the
 /// message's id and its `reply_to` only in their plain forms
@@ -220,30 +221,22 @@ enum Format {
 }
 
 /// What the instructions after a frame say for a name or id that isn't in
-/// its plain form (#327).
-pub const NOT_PLAIN_NAME: &str = "[a name not shown]";
-pub const NOT_PLAIN_ID: &str = "[an id not shown]";
+/// its plain form (#327): the shared placeholders.
+pub use crate::relayed::frame::{NOT_PLAIN_ID, NOT_PLAIN_NAME};
 
 /// A sender's name as the instructions after the frame repeat it: as it is
 /// when it's a session name ([`protocol::valid_name`]), else
-/// [`NOT_PLAIN_NAME`]. The broker delivers no other (#327); this holds
-/// for a message from anywhere else.
+/// [`NOT_PLAIN_NAME`] ([`frame::plain_name`]). The broker delivers no other
+/// (#327); this holds for a message from anywhere else.
 fn plain_name(name: &str) -> &str {
-    if protocol::valid_name(name) {
-        name
-    } else {
-        NOT_PLAIN_NAME
-    }
+    frame::plain_name(name, protocol::valid_name)
 }
 
 /// A message id as the instructions after the frame repeat it: as it is
-/// when it's a [`protocol::valid_id`], else [`NOT_PLAIN_ID`].
+/// when it's a [`protocol::valid_id`], else [`NOT_PLAIN_ID`]
+/// ([`frame::plain_id`]).
 fn plain_id(id: &str) -> &str {
-    if protocol::valid_id(id) {
-        id
-    } else {
-        NOT_PLAIN_ID
-    }
+    frame::plain_id(id)
 }
 
 /// [`framed_at`], by the rules of `format`.
