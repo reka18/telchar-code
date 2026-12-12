@@ -19,10 +19,40 @@ pub const HELP: &str =
 /// How the transcript shows a message that starts a turn: live, and when
 /// the session is opened again ([`bus::unframe`], #144).
 pub(super) fn shown(m: &Message) -> String {
-    match m.kind {
-        Kind::Request => format!("⇄ Request from {}\n{}", m.from_name, m.body),
-        _ => format!("⇄ Response from {}\n{}", m.from_name, m.body),
+    shown_at(m, None)
+}
+
+/// [`shown`], with the place line Telchar wrote first in a headless
+/// agent's frame (D110) on the heading line, after ` · `, where the
+/// sender's text can't be: a body line that only looks like it stays in
+/// the body below (#323).
+pub(super) fn shown_at(m: &Message, place: Option<&str>) -> String {
+    let what = match m.kind {
+        Kind::Request => "Request",
+        _ => "Response",
+    };
+    let place = place.map(|p| format!(" · {p}")).unwrap_or_default();
+    format!("⇄ {what} from {}{place}\n{}", m.from_name, m.body)
+}
+
+/// A stored prompt [`bus::unframe`] read as `m`, as the transcript shows
+/// it again: when its first line was the place line Telchar wrote (the
+/// frame built again with it as the place is the stored text byte for
+/// byte), that line goes on the heading, and the rest is the body as the
+/// sender wrote it. Anything else, a sender's line that only looks like a
+/// place line or a frame stored by Telchar 1.0 included, shows whole in
+/// the body.
+pub(super) fn reloaded(stored: &str, mut m: Message) -> String {
+    if let Some((first, rest)) = m.body.split_once('\n') {
+        let mut sent = m.clone();
+        sent.body = rest.to_string();
+        if bus::framed_at(&sent, Some(first)) == stored {
+            let place = first.to_string();
+            m.body = sent.body;
+            return shown_at(&m, Some(&place));
+        }
     }
+    shown(&m)
 }
 
 impl Runner {
