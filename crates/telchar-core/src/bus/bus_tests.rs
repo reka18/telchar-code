@@ -64,12 +64,17 @@ impl World {
     }
 
     fn opts(&self) -> Options {
+        Self::opts_in(self.dir.clone())
+    }
+
+    /// Options for a bus in `dir`, whether a broker runs there or not.
+    fn opts_in(dir: PathBuf) -> Options {
         Options {
             start: false,
             reconnect: true,
             home: None,
             version: "1.0.0".into(),
-            dir: Some(self.dir.clone()),
+            dir: Some(dir),
             state_home: None,
         }
     }
@@ -377,6 +382,34 @@ async fn names_are_unique_and_can_be_chosen() {
         .unwrap(),
         "review"
     );
+}
+
+/// Regression (#312): `telchar run` gave the broker only half a second to
+/// welcome it, and on a busy machine went on without the bus. A member
+/// that doesn't reconnect now waits as long as it's given, but stops at
+/// once when its one try fails, so a long wait costs nothing without a
+/// broker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_try_member_stops_waiting_when_no_broker_answers() {
+    let tmp = short_tmp();
+    let mut o = World::opts_in(tmp.path().join("bus"));
+    o.reconnect = false;
+    let b = Bus::join(session_member("ses_r", None, "/p", "", "", false), o);
+    let began = std::time::Instant::now();
+    let st = b.ready(Duration::from_secs(30)).await;
+    assert!(matches!(st, Joined::Off(_)), "{st:?}");
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "waited {:?} for a bus that isn't there",
+        began.elapsed()
+    );
+    // With a broker, the same member joins.
+    let w = World::new().await;
+    let mut o = w.opts();
+    o.reconnect = false;
+    let b = Bus::join(session_member("ses_r", None, "/p", "", "", false), o);
+    let st = b.ready(T).await;
+    assert!(matches!(st, Joined::On(_)), "{st:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

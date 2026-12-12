@@ -139,13 +139,19 @@ impl Bus {
         self.inner.member.lock().unwrap().session.clone()
     }
 
-    /// Wait until on the bus (or `timeout`).
+    /// Wait until on the bus (or `timeout`). A member that doesn't
+    /// reconnect stops waiting as soon as its one try failed: it won't
+    /// join later, so a caller can give a slow broker plenty of time
+    /// without making the no-broker case wait for it (#312).
     pub async fn ready(&self, timeout: Duration) -> Joined {
         let mut rx = self.inner.status.subscribe();
+        let reconnect = self.inner.opts.reconnect;
         let _ = tokio::time::timeout(timeout, async {
             loop {
-                if matches!(*rx.borrow_and_update(), Joined::On(_)) {
-                    return;
+                match &*rx.borrow_and_update() {
+                    Joined::On(_) => return,
+                    Joined::Off(_) if !reconnect => return,
+                    _ => {}
                 }
                 if rx.changed().await.is_err() {
                     return;
