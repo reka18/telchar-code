@@ -490,8 +490,11 @@ async fn claude_code_gets_the_configured_output_limit_and_keeps_its_process() {
             .unwrap();
         assert_eq!(sink.0, "COPPER-OTTER");
     }
-    assert_eq!(e.fake.runs().len(), 1, "one process for both turns");
-    let run = e.fake.run(0);
+    // The first chat's report lists models without a known context
+    // window, so the registry (shared by this binary) may run a login check
+    // alongside: a second `claude`, but not the session's (#308).
+    assert_one_chat(&e.fake, "one process for both turns");
+    let run = chats(&e.fake).remove(0);
     assert_eq!(
         run.env
             .get("CLAUDE_CODE_MAX_OUTPUT_TOKENS")
@@ -600,10 +603,55 @@ const SECOND: &str = "What was the marker? Reply only with it.";
 
 /// The `claude` processes that ran chats (not login checks).
 fn chats(fake: &Fake) -> Vec<Arc<claude_fake::Run>> {
-    fake.runs()
-        .into_iter()
-        .filter(|r| r.args.iter().any(|a| a == "--include-partial-messages"))
-        .collect()
+    fake.runs().into_iter().filter(|r| !r.is_probe()).collect()
+}
+
+/// Asserts that one `claude` ran the session's chats. A failure lists
+/// every run (login checks too) and how each one's arguments,
+/// environment and settings differ from the first's: a second chat
+/// process means its launch differed or the first was taken for gone.
+fn assert_one_chat(fake: &Fake, what: &str) {
+    let chats = chats(fake);
+    if chats.len() == 1 {
+        return;
+    }
+    let runs = fake.runs();
+    let mut out = format!(
+        "{what}: {} chat processes, {} runs in all",
+        chats.len(),
+        runs.len()
+    );
+    for (i, r) in runs.iter().enumerate() {
+        let kind = if r.is_probe() { "login check" } else { "chat" };
+        out += &format!("\nrun {i} ({kind}, pid {}, cwd {})", r.pid, r.cwd);
+        let Some(first) = runs.first().filter(|_| i > 0) else {
+            out += &format!("\n  args {:?}", r.args);
+            continue;
+        };
+        let (a, b) = (&first.args, &r.args);
+        for x in a.iter().filter(|x| !b.contains(x)) {
+            out += &format!("\n  - arg {x}");
+        }
+        for x in b.iter().filter(|x| !a.contains(x)) {
+            out += &format!("\n  + arg {x}");
+        }
+        let mut keys: Vec<_> = first.env.keys().chain(r.env.keys()).collect();
+        keys.sort();
+        keys.dedup();
+        for k in keys {
+            let (was, is) = (first.env.get(k), r.env.get(k));
+            if was != is {
+                out += &format!("\n  env {k}: {was:?} -> {is:?}");
+            }
+        }
+        if first.settings_file != r.settings_file {
+            out += &format!(
+                "\n  settings file: {:?} -> {:?}",
+                first.settings_file, r.settings_file
+            );
+        }
+    }
+    panic!("{out}");
 }
 
 // #257, D109: with the remote hub on (as in the terminal app, serve and
@@ -678,7 +726,7 @@ async fn rebuilding_a_session_as_serve_does_keeps_its_process() {
     assert!(!run.closed.is_open(), "the rebuild kept the process");
     assert!(!logged(&id, "stopped:"));
     assert_eq!(prompt(&mut fresh, SECOND).await, "COPPER-OTTER");
-    assert_eq!(chats(&e.fake).len(), 1, "one process for both turns");
+    assert_one_chat(&e.fake, "one process for both turns");
     // Serve lets the session go: now it stops.
     drop(fresh);
     drop(held);
@@ -746,8 +794,8 @@ async fn a_model_switch_keeps_the_process_whatever_the_catalogs_output_limits() 
     fresh.adopt_jobs(held.clone());
     drop(s);
     assert_eq!(prompt(&mut fresh, SECOND).await, "COPPER-OTTER");
-    assert_eq!(chats(&e.fake).len(), 1, "one process for both models");
-    let run = e.fake.run(0);
+    assert_one_chat(&e.fake, "one process for both models");
+    let run = chats(&e.fake).remove(0);
     assert!(!run.env.contains_key("CLAUDE_CODE_MAX_OUTPUT_TOKENS"));
     assert_eq!(run.requests("set_model").len(), 1);
     assert!(!logged(&id, "stopped:"));
