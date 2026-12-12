@@ -115,10 +115,33 @@ pub struct Audit {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// The time in milliseconds: [`now_ms`], or a test's clock.
+    clock: Clock,
+    /// Opened read-only (`telchar remote log`): never pruned or written.
+    read_only: bool,
+    /// When the audit log was last pruned (or a prune last tried), by
+    /// `clock`; none yet.
+    pruned: Mutex<Option<i64>>,
 }
+
+type Clock = Box<dyn Fn() -> i64 + Send + Sync>;
 
 /// The most read marks one device keeps (the oldest go first).
 pub const MAX_READ_MARKS: usize = 5000;
+
+/// How long an audit entry is kept (#299).
+pub const AUDIT_KEEP_DAYS: i64 = 90;
+
+/// The most audit entries kept (#299): past it, the oldest go.
+pub const AUDIT_MAX_ROWS: i64 = 10_000;
+
+/// How often a write prunes the audit log, at most.
+const AUDIT_PRUNE_EVERY_MS: i64 = 60 * 60 * 1000;
+
+/// The most rows one prune deletes, per rule, so a prune's work stays
+/// bounded however big an older Telchar let the table grow; the next
+/// prune takes the rest.
+const AUDIT_PRUNE_BATCH: i64 = 50_000;
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -127,13 +150,17 @@ pub fn now_ms() -> i64 {
 impl Store {
     /// Open (creating, owner-only) the database at `path`.
     pub fn open(path: &Path) -> Result<Store> {
+        Store::open_with(path, Box::new(now_ms))
+    }
+
+    fn open_with(path: &Path, clock: Clock) -> Result<Store> {
         crate::paths::ensure_parent(path)
             .with_context(|| format!("creating {}", path.parent().unwrap_or(path).display()))?;
         if !path.exists() {
             let _ = crate::paths::create_private(path);
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        let store = Store::init(conn)?;
+        let store = Store::init_with(conn, clock)?;
         let name = path.as_os_str().to_owned();
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let mut p = name.clone();
@@ -144,15 +171,11 @@ impl Store {
     }
 
     /// Every device's id and name, revoked ones too, from the database at
-    /// `path`, opened read-only: nothing is created, migrated or written
-    /// (`telchar remote log`, D121).
+    /// `path`, opened read-only: nothing is created, migrated, pruned or
+    /// written (`telchar remote log`, D121).
     pub fn read_names(path: &Path) -> Result<Vec<(String, String)>> {
-        let conn = Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| format!("opening {}", path.display()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let s = Store::open_read_only(path, Box::new(now_ms))?;
+        let conn = s.conn.lock().unwrap();
         let mut st = conn.prepare("SELECT id, name FROM devices ORDER BY id")?;
         let rows = st
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -160,12 +183,36 @@ impl Store {
         Ok(rows)
     }
 
-    /// An in-memory store, for tests.
-    pub fn memory() -> Result<Store> {
-        Store::init(Connection::open_in_memory()?)
+    /// The database at `path`, opened read-only: nothing is created,
+    /// migrated, pruned or written.
+    fn open_read_only(path: &Path, clock: Clock) -> Result<Store> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Store::opened(conn, clock, true))
     }
 
-    fn init(conn: Connection) -> Result<Store> {
+    /// An in-memory store, for tests.
+    pub fn memory() -> Result<Store> {
+        Store::init_with(Connection::open_in_memory()?, Box::new(now_ms))
+    }
+
+    /// The store on `conn`, its audit log pruned unless it's read-only.
+    fn opened(conn: Connection, clock: Clock, read_only: bool) -> Store {
+        let s = Store {
+            conn: Mutex::new(conn),
+            clock,
+            read_only,
+            pruned: Mutex::new(None),
+        };
+        s.prune_audit();
+        s
+    }
+
+    fn init_with(conn: Connection, clock: Clock) -> Result<Store> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let _ = conn.execute_batch("PRAGMA journal_mode = WAL;");
         let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -219,10 +266,8 @@ impl Store {
              PRAGMA user_version = 1;
              COMMIT;",
         )?;
-        Store::drop_watch_grants(&conn)?;
-        Ok(Store {
-            conn: Mutex::new(conn),
-        })
+        Store::drop_watch_grants(&conn, clock())?;
+        Ok(Store::opened(conn, clock, false))
     }
 
     /// Delete every grant that isn't `control` (D62) or is on every
@@ -232,10 +277,9 @@ impl Store {
     /// all-sessions grant becomes nothing: the device stays paired with
     /// its grants on single sessions. The schema is unchanged, so an older
     /// Telchar still opens the file.
-    fn drop_watch_grants(conn: &Connection) -> Result<()> {
+    fn drop_watch_grants(conn: &Connection, now: i64) -> Result<()> {
         conn.execute_batch("BEGIN IMMEDIATE;")?;
         let r = (|| -> Result<()> {
-            let now = now_ms();
             conn.execute(
                 "INSERT INTO audit (ts, device, action, session, detail)
                  SELECT ?1, device, 'grant_removed', session,
@@ -536,7 +580,9 @@ impl Store {
         }
     }
 
-    /// Add an audit entry.
+    /// Add an audit entry. Past an hour since the last prune, the audit
+    /// log is pruned after it ([`Store::prune_audit`]); a failed prune
+    /// never fails the write.
     pub fn audit(
         &self,
         device: Option<&str>,
@@ -544,10 +590,51 @@ impl Store {
         session: Option<&str>,
         detail: Option<&str>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let now = (self.clock)();
+        self.conn.lock().unwrap().execute(
             "INSERT INTO audit (ts, device, action, session, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![now_ms(), device, action, session, detail],
+            params![now, device, action, session, detail],
+        )?;
+        let due = match *self.pruned.lock().unwrap() {
+            Some(last) => now < last || now - last >= AUDIT_PRUNE_EVERY_MS,
+            None => true,
+        };
+        if due {
+            self.prune_audit();
+        }
+        Ok(())
+    }
+
+    /// Keep the audit log to the entries of the last [`AUDIT_KEEP_DAYS`]
+    /// days and at most the newest [`AUDIT_MAX_ROWS`] (#299), deleting at
+    /// most [`AUDIT_PRUNE_BATCH`] rows per rule. Runs when the store is
+    /// opened and at most once an hour after a write; never on a
+    /// read-only store. A failure is ignored (the next prune tries again):
+    /// it never fails an open or a write.
+    fn prune_audit(&self) {
+        if self.read_only {
+            return;
+        }
+        let now = (self.clock)();
+        *self.pruned.lock().unwrap() = Some(now);
+        let _ = self.try_prune_audit(now);
+    }
+
+    fn try_prune_audit(&self, now: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        // The newest AUDIT_MAX_ROWS rows by id, which only grows.
+        conn.execute(
+            "DELETE FROM audit WHERE id IN (
+               SELECT id FROM audit
+               WHERE id <= (SELECT id FROM audit ORDER BY id DESC LIMIT 1 OFFSET ?1)
+               ORDER BY id LIMIT ?2)",
+            params![AUDIT_MAX_ROWS, AUDIT_PRUNE_BATCH],
+        )?;
+        let cutoff = now - AUDIT_KEEP_DAYS * 24 * 60 * 60 * 1000;
+        conn.execute(
+            "DELETE FROM audit WHERE id IN (
+               SELECT id FROM audit WHERE ts < ?1 ORDER BY id LIMIT ?2)",
+            params![cutoff, AUDIT_PRUNE_BATCH],
         )?;
         Ok(())
     }
@@ -755,6 +842,163 @@ mod tests {
         );
         assert_eq!(s.log(Some(&id('a')), 10).unwrap().len(), 1);
         assert_eq!(s.log(None, 2).unwrap()[0].action, "revoked");
+    }
+
+    // #299: the audit log is pruned to 90 days and 10,000 rows, on open
+    // and at most once an hour after a write, never on a read-only open,
+    // and a failed prune never fails the write. Times come from a test
+    // clock, never from sleeping.
+    const HOUR: i64 = 60 * 60 * 1000;
+    const DAY: i64 = 24 * HOUR;
+    /// A start far from 0, so "100 days before" is still positive.
+    const T0: i64 = 1_000 * DAY;
+
+    fn test_clock(at: i64) -> (std::sync::Arc<std::sync::atomic::AtomicI64>, Clock) {
+        let t = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(at));
+        let c = t.clone();
+        (
+            t,
+            Box::new(move || c.load(std::sync::atomic::Ordering::SeqCst)),
+        )
+    }
+
+    fn set(t: &std::sync::atomic::AtomicI64, at: i64) {
+        t.store(at, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Add an audit row as it was written at `ts`, bypassing [`Store::audit`].
+    fn raw_row(s: &Store, ts: i64, detail: &str) {
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO audit (ts, action, detail) VALUES (?1, 'x', ?2)",
+                params![ts, detail],
+            )
+            .unwrap();
+    }
+
+    fn details(s: &Store) -> Vec<String> {
+        s.log(None, 1_000_000)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.detail.unwrap_or_default())
+            .collect()
+    }
+
+    #[test]
+    fn audit_rows_older_than_90_days_go_and_newer_ones_stay() {
+        let (t, clock) = test_clock(T0);
+        let s = Store::init_with(Connection::open_in_memory().unwrap(), clock).unwrap();
+        set(&t, T0 + DAY);
+        s.audit(None, "x", None, Some("old")).unwrap();
+        set(&t, T0 + 50 * DAY);
+        s.audit(None, "x", None, Some("mid")).unwrap();
+        // 90 days to the millisecond after "mid": kept (only older goes).
+        set(&t, T0 + 140 * DAY);
+        s.audit(None, "x", None, Some("new")).unwrap();
+        assert_eq!(details(&s), ["mid", "new"]);
+        set(&t, T0 + 140 * DAY + HOUR);
+        s.audit(None, "x", None, Some("newer")).unwrap();
+        assert_eq!(details(&s), ["new", "newer"], "a row past 90 days goes");
+    }
+
+    #[test]
+    fn more_than_10000_audit_rows_are_cut_to_the_newest_10000() {
+        let (t, clock) = test_clock(T0);
+        let s = Store::init_with(Connection::open_in_memory().unwrap(), clock).unwrap();
+        {
+            let mut conn = s.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 0..AUDIT_MAX_ROWS + 5 {
+                tx.execute(
+                    "INSERT INTO audit (ts, action, detail) VALUES (?1, 'x', ?2)",
+                    params![T0, i.to_string()],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        set(&t, T0 + HOUR);
+        s.audit(None, "x", None, Some("last")).unwrap();
+        let d = details(&s);
+        assert_eq!(d.len() as i64, AUDIT_MAX_ROWS);
+        assert_eq!(d[0], "6", "the oldest six went");
+        assert_eq!(d.last().unwrap(), "last");
+    }
+
+    #[test]
+    fn a_prune_that_fails_never_fails_the_open_or_the_write() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE audit (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               ts INTEGER NOT NULL,
+               device TEXT,
+               action TEXT NOT NULL,
+               session TEXT,
+               detail TEXT
+             );
+             CREATE TRIGGER no_prune BEFORE DELETE ON audit
+             BEGIN SELECT RAISE(ABORT, 'prune refused'); END;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO audit (ts, action, detail) VALUES (?1, 'x', 'old')",
+            [T0 - 100 * DAY],
+        )
+        .unwrap();
+        let (t, clock) = test_clock(T0);
+        let s = Store::init_with(conn, clock).expect("the open's failed prune is ignored");
+        set(&t, T0 + HOUR);
+        s.audit(None, "x", None, Some("new"))
+            .expect("the write's failed prune is ignored");
+        assert_eq!(
+            details(&s),
+            ["old", "new"],
+            "the prune failed, the write didn't"
+        );
+    }
+
+    #[test]
+    fn a_write_prunes_at_most_once_an_hour() {
+        let (t, clock) = test_clock(T0);
+        let s = Store::init_with(Connection::open_in_memory().unwrap(), clock).unwrap();
+        raw_row(&s, T0 - 100 * DAY, "old");
+        set(&t, T0 + HOUR - 1);
+        s.audit(None, "x", None, Some("a")).unwrap();
+        assert_eq!(details(&s), ["old", "a"], "within the hour: no prune");
+        set(&t, T0 + HOUR);
+        s.audit(None, "x", None, Some("b")).unwrap();
+        assert_eq!(details(&s), ["a", "b"], "an hour on: pruned");
+        raw_row(&s, T0 - 100 * DAY, "old2");
+        set(&t, T0 + 2 * HOUR - 1);
+        s.audit(None, "x", None, Some("c")).unwrap();
+        assert_eq!(
+            details(&s),
+            ["a", "b", "old2", "c"],
+            "not again within the hour"
+        );
+    }
+
+    #[test]
+    fn a_read_only_open_never_prunes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("remote.db");
+        let (_, clock) = test_clock(T0);
+        let s = Store::open_with(&p, clock).unwrap();
+        s.pair(&id('a'), "Phone", "ios", None, None, None).unwrap();
+        raw_row(&s, T0 - 100 * DAY, "old");
+        drop(s);
+        let (_, clock) = test_clock(T0 + 200 * DAY);
+        let ro = Store::open_read_only(&p, clock).unwrap();
+        assert_eq!(*ro.pruned.lock().unwrap(), None, "no prune was tried");
+        assert_eq!(details(&ro), ["old"]);
+        drop(ro);
+        assert_eq!(Store::read_names(&p).unwrap(), [(id('a'), "Phone".into())]);
+        // The row was due: a read-write open prunes it.
+        let (_, clock) = test_clock(T0 + 200 * DAY);
+        assert!(details(&Store::open_with(&p, clock).unwrap()).is_empty());
     }
 
     /// A remote.db as a development build before D62 left it: the same
