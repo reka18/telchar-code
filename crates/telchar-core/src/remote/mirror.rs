@@ -100,6 +100,8 @@ impl Info {
 
 /// Who started a turn, as `turn_start.origin` carries it:
 /// `{kind, name}`, `kind` being `terminal`, `device`, `bus` or `resumed`.
+/// `bus` ([`crate::relayed::KIND`]) is a message from another agent over
+/// any transport, `name` its sender as the transport names it (D123).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
     pub kind: &'static str,
@@ -121,7 +123,7 @@ impl Origin {
     }
     pub fn bus(from: &str) -> Origin {
         Origin {
-            kind: "bus",
+            kind: crate::relayed::KIND,
             name: from.to_string(),
         }
     }
@@ -521,7 +523,8 @@ impl Mirror {
 
     /// A turn starts: `turn_start` with its origin (S7), then the
     /// prompt's text as `user_message` when it has one (prompts typed in
-    /// the terminal too). Its id.
+    /// the terminal too), with the same `origin` when a message from
+    /// another agent started it ([`crate::relayed`], D123). Its id.
     pub fn turn_start(&self, origin: &Origin, text: Option<&str>) -> String {
         self.turn_start_with(origin, text, None, vec![])
     }
@@ -578,6 +581,11 @@ impl Mirror {
             let mut ev = json!({"type": "user_message", "text": t, "attachments": attachments});
             if let Some(c) = client_id {
                 ev["client_id"] = json!(c);
+            }
+            // A message from another agent, over any transport, says whose
+            // it is, as its `turn_start` does (D123).
+            if origin.kind == crate::relayed::KIND {
+                ev["origin"] = origin.json();
             }
             self.push(ev);
         }

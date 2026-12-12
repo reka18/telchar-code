@@ -957,6 +957,8 @@ async fn a_phone_drives_the_terminal_app() {
     let said = until("user_message").await;
     assert_eq!(said["text"], "run the check");
     assert_eq!(said["client_id"], "c1");
+    // Only a message from another agent says whose it is (D123).
+    assert!(said.get("origin").is_none(), "{said}");
     // The emoji and the name are drawn apart: look for the name.
     let at = ui.until(0, "From Test Phone").await;
     let perm = until("permission").await;

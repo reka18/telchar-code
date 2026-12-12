@@ -526,6 +526,59 @@ fn unframe_as(text: &str, format: Format) -> Option<Message> {
     Some(m)
 }
 
+/// This transport for [`crate::relayed`] (D123): its turns' origin and
+/// transcript heading, live ([`relayed`]) and from a stored prompt
+/// ([`unframe`]).
+pub struct Transport;
+
+impl crate::relayed::Transport for Transport {
+    fn name(&self) -> &'static str {
+        "bus"
+    }
+
+    /// A stored prompt [`unframe`] reads: when its first line was the place
+    /// line Telchar wrote (the frame built again with it as the place is
+    /// the stored text byte for byte), that line goes on the heading, and
+    /// the rest is the body as the sender wrote it. Anything else, a
+    /// sender's line that only looks like a place line or a frame stored
+    /// by Telchar 1.0 included, is the body whole (#323).
+    fn recognise(&self, stored: &str) -> Option<crate::relayed::Relayed> {
+        let mut m = unframe(stored)?;
+        if let Some((first, rest)) = m.body.split_once('\n') {
+            let mut sent = m.clone();
+            sent.body = rest.to_string();
+            if framed_at(&sent, Some(first)) == stored {
+                let place = first.to_string();
+                m.body = sent.body;
+                return Some(relayed_at(&m, Some(&place)));
+            }
+        }
+        Some(relayed(&m))
+    }
+}
+
+/// What [`crate::relayed`] says of a message that starts a turn: its
+/// sender and its body.
+pub fn relayed(m: &Message) -> crate::relayed::Relayed {
+    relayed_at(m, None)
+}
+
+/// [`relayed`], with the place line Telchar wrote first in a headless
+/// agent's frame (D110), shown on the heading, where the sender's text
+/// can't be (#323).
+pub fn relayed_at(m: &Message, place: Option<&str>) -> crate::relayed::Relayed {
+    crate::relayed::Relayed {
+        what: match m.kind {
+            Kind::Request => "Request",
+            _ => "Response",
+        }
+        .to_string(),
+        from: m.from_name.clone(),
+        place: place.map(str::to_string),
+        body: m.body.clone(),
+    }
+}
+
 /// The attributes of a frame's opening tag (`id="1" kind="request"`), in
 /// order, their values unescaped; `None` unless that's all it holds. For
 /// [`unframe`] and [`crate::tailbus_peer::unframe`], which check the result

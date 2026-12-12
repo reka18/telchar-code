@@ -5960,16 +5960,14 @@ pub fn replay_with_artifacts(
     out
 }
 
-/// A stored prompt that is exactly Telchar's frame for a message from
-/// another session or agent, as the turn showed it live (`⇄ Request from
+/// A stored prompt that is exactly a transport's frame for a message from
+/// another session or agent ([`telchar_core::relayed`], D123), as the turn
+/// showed it live (`⇄ Request from
 /// …`, #144), a headless agent's place line on the heading, apart from
 /// the sender's text (#323); `None` for anything else. The TUI's reload
 /// and ACP's replay (#310) both show it this way.
 pub(crate) fn relayed_shown(t: &str) -> Option<String> {
-    if let Some(m) = telchar_core::bus::unframe(t) {
-        return Some(super::bus_host::reloaded(t, m));
-    }
-    telchar_core::tailbus_peer::unframe(t).map(|m| super::tailbus_host::shown(&m))
+    telchar_core::relayed::recognise(t).map(|r| r.shown())
 }
 
 /// A stored prompt as the transcript shows it: [`relayed_shown`] when it
