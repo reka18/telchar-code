@@ -65,13 +65,19 @@ impl Turn {
     pub fn reply_target(&self, reply_to: Option<&str>) -> Option<&str>; // the sender
     pub fn hop_of(&self, request: bool) -> u32;      // a request is one hop further
 }
-pub struct Answered; // answered messages, keyed by transport and id
+pub struct Answered; // answered messages, keyed by transport and id; a shared handle
+impl Answered {
+    pub fn insert(&self, t: &dyn Transport, id: &str) -> bool; // record an answer
+    pub fn owed(&self, turn: &Turn) -> bool;
+}
 
 // crates/telchar-core/src/session.rs
 impl Session {
     pub async fn prompt_relayed(&mut self, turn: &Turn, sink) -> Result<()>;
     pub fn relayed_owed(&self, turn: &Turn) -> bool;  // a request nothing answered
-    pub fn relayed_answered(&mut self, turn: &Turn) -> bool;
+    pub fn relayed_answered(&self, turn: &Turn) -> bool;
+    pub fn answers(&self) -> Answered;                // a handle for a reply tool
+    pub fn note_relayed_answer(&self, t: &dyn Transport, id: &str) -> bool;
     pub fn last_answer(&self) -> String;              // the turn's final text
 }
 ```
@@ -124,10 +130,26 @@ names the bus's and tailbus's function that does it.
    on every permission prompt in the turn, and clears the marker after.
    Then, when `s.relayed_owed(&turn)` (a request nothing answered yet),
    answer it over your transport with `s.last_answer()` (or say why the
-   turn failed) and call `s.relayed_answered(&turn)`. Nothing to add to
-   `session.rs`: `crates/telchar-core/tests/relayed_turns.rs` runs a
-   transport written outside Telchar's crate (`Pigeon`) this way,
-   classified by auto mode and answered, with no change to the session.
+   turn failed) and call `s.relayed_answered(&turn)`.
+
+   If your model can answer during the turn, with a tool of your
+   transport's (a plugin tool, say), take a handle on the session's
+   answered set before the turn, `s.answers()`, and give it to the tool
+   with the turn: when the tool sends an answer, it calls
+   `answers.insert(&your_module::Transport, reply_to)`, and
+   `relayed_owed` is then false, so the sender gets one answer, not that
+   and the final text too. The tool can't reach the session itself while
+   the turn runs: the turn holds it. The `Turn` it was given says where a
+   reply goes (`reply_target`) and how far along its chain a request it
+   sends on is (`hop_of`).
+
+   Nothing in `session.rs` changes for any of this.
+   `crates/telchar-core/tests/relayed_transport.rs` runs a transport
+   written outside Telchar's crate (`Pigeon`) this way: its turn is
+   classified by auto mode, and its sender gets exactly one answer,
+   whether the model replies with the transport's own tool or the host
+   sends the final text. A turn dropped partway (a request called off)
+   clears the marker too, so no later turn inherits the sender.
 
    `Turn::new` classifies the prompt with your `Transport::said` there
    and then, so there is no marker without a classification. If `said`
@@ -172,7 +194,16 @@ names the bus's and tailbus's function that does it.
    turn had live (start it with a check of your frame's opening, so a
    prompt that isn't one costs nothing), and whose `said` says whose words
    your frame is for auto mode; then add `&your_module::Transport` to `TRANSPORTS` in
-   `relayed.rs`. That one line is what makes phone history
+   `relayed.rs`. That line is the one change to Telchar's core a new
+   transport makes: the list is inside the crate, so a transport can't
+   register itself from outside it. Its `name` must be unique among
+   transports (`relayed::tests::transport_names_are_distinct`): the
+   marker and the answered set tell transports apart by it. An
+   unregistered transport's turns still run, classified and answered
+   (step 2), but nothing reads them back: no phone `origin` in history,
+   no `⇄ Request from` on a reload or in ACP's replay, and after a reload
+   its prompts count as nobody's for auto mode (see below). The line is
+   what makes phone history
    (`remote/light.rs`, `stored`), the TUI's reload (`relayed_shown` in
    `tui/app.rs`) and ACP's replay (`acp.rs`) show your turns. Examples:
    `impl relayed::Transport for bus::Transport` (which also puts a
@@ -204,9 +235,11 @@ names the bus's and tailbus's function that does it.
    - The mark: `relayed::tests::a_stored_origin_follows_whose_words_the_prompt_was`.
    - The marker: `relayed::turn::tests::each_transports_turn_is_classified_as_of_prompt_classifies_its_frame`
      (a case for your frame), and a turn of yours through a session as in
-     `crates/telchar-core/tests/relayed_turns.rs`
+     `crates/telchar-core/tests/relayed_transport.rs`
      (`another_transports_turn_runs_and_is_answered_through_the_marker`,
-     `auto_mode_reads_another_transports_request_as_external`).
+     `a_reply_the_model_sends_during_the_turn_is_the_only_answer`,
+     `auto_mode_reads_another_transports_request_as_external`,
+     `a_dropped_turn_leaves_no_marker`).
    - The phone, live, stored and in `turn.partial`: `remote/origin_tests.rs`, which runs a
      test-only third transport (`relayed::fake`) through the same mirror
      and routes with no change to them. Add your transport's frame to
@@ -276,14 +309,19 @@ use.
   the session's one `relayed::Answered` remembers what was answered on
   every transport, keyed by transport and id, so the turn's final text
   isn't sent again. What stays with your transport is its send tool, and
-  it asks the marker only for its own turns (`Turn::by`): the local bus's
-  `bus_send` in `Session::run_bus` asks `Session::bus_turn`, so a request
-  a tailbus turn sends on over the bus starts a chain of its own, at hop
-  0, since tailbus counts no hops. A send tool the session runs itself, as
-  `bus_send` is, lives in `session.rs` with the session's other tools and
-  marks its answer with `answered.insert(&your_module::Transport, id)`;
-  one an MCP server provides, as tailbus's `msg_send` is, is noted where
-  the session sees MCP results (`Session::note_tailbus_answer`).
+  it uses the marker only for its own turns (`Turn::by`). A tool your
+  transport supplies records its answer through the handle step 2
+  describes, with no change to `session.rs`. The two built-in transports'
+  send tools are the exceptions, and the reason `session.rs` names them:
+  the local bus's `bus_send` is one of the session's own tools
+  (`Session::run_bus`), and asks the marker through `Session::bus_turn`,
+  so a request a tailbus turn sends on over the bus starts a chain of its
+  own, at hop 0, since tailbus counts no hops; tailbus's `msg_send` is an
+  MCP server's tool, whose answer is noted where the session sees MCP
+  results (`Session::note_tailbus_answer`). Both record their answers with
+  `Session::note_relayed_answer`. A new transport whose send tool is an
+  MCP server's would need the same: noting a reply from an MCP result is
+  not generic yet.
 - **State only your transport has** stays in its own fields, on
   `Session` where a turn needs it: the bus's handle (`bus`) and a headless
   agent's place line (`bus_place`); tailbus's MCP server
