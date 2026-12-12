@@ -6610,13 +6610,16 @@ mod tests {
         }
     }
 
-    /// #340: an endpoint compaction's window holds the provider's own
-    /// items, user ones included, each standing for the stored prompt it
-    /// is exactly (as `native_window_marks.rs` shows Telchar records it).
-    /// The TUI's reload shows the items, each read with its prompt's mark;
-    /// ACP's replay the stored prompts with theirs: a typed frame as
-    /// typed, a relayed one as a request, in both. The phone's history
-    /// leaves the provider's items out, so it shows no request either.
+    /// #340, #349: an endpoint compaction's window holds the provider's
+    /// own items, user ones included: its state, not prompts the user
+    /// typed (`runner::is_engine`), even one that is exactly a stored
+    /// prompt (and stands for it, as `native_window_marks.rs` shows
+    /// Telchar records it). ACP's replay shows the stored prompts
+    /// themselves, each with its own mark: a typed frame as typed, a
+    /// relayed one as a request. The TUI's reload and the phone's history
+    /// show the history the model has, and leave the provider's items
+    /// out: both show only the prompts after the window, alike, and as
+    /// ACP shows them.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_endpoint_windows_prompts_read_alike_in_reload_replay_and_the_phones_history() {
         use telchar_core::auto_mode::{MARK_BUS, MARK_USER};
@@ -6625,10 +6628,12 @@ mod tests {
         let db = saved_session(&cwd, "ses_endpoint", "/old");
         store_prompt(&db, "ses_endpoint", &framed, Some(MARK_USER));
         store_prompt(&db, "ses_endpoint", &framed, Some(MARK_BUS));
-        let sources = message_seqs(&db, "ses_endpoint")
+        let mut sources: Vec<Option<i64>> = message_seqs(&db, "ses_endpoint")
             .into_iter()
             .map(Some)
             .collect();
+        // And an item of its own, which is no prompt.
+        sources.push(None);
         store_window(
             &db,
             "ses_endpoint",
@@ -6636,17 +6641,34 @@ mod tests {
                 provider_item("hi"),
                 provider_item(&framed),
                 provider_item(&framed),
+                provider_item("endpoint retained"),
             ],
             sources,
         );
+        store_prompt(&db, "ses_endpoint", &framed, Some(MARK_USER));
+        store_prompt(&db, "ses_endpoint", &framed, Some(MARK_BUS));
         let (acp, tui) = replayed_and_reloaded(&cwd, &base, "ses_endpoint").await;
-        assert_eq!(acp, ["hi", &framed, REVIEWER_REQUEST]);
-        assert_eq!(acp, tui);
+        assert_eq!(
+            acp,
+            ["hi", &framed, REVIEWER_REQUEST, &framed, REVIEWER_REQUEST]
+        );
+        assert_eq!(tui, [framed.as_str(), REVIEWER_REQUEST]);
+        assert_eq!(tui, acp[3..]);
         #[cfg(feature = "remote")]
         {
             let (phone, _) =
                 telchar_core::remote::light::stored(&db, "ses_endpoint", i64::MAX, false);
-            assert!(phone.iter().all(|m| m.get("origin").is_none()), "{phone:?}");
+            let users: Vec<&Value> = phone.iter().filter(|m| m["role"] == "user").collect();
+            let origins: Vec<Option<&str>> = users
+                .iter()
+                .map(|m| m.get("origin").map(|o| o["name"].as_str().unwrap()))
+                .collect();
+            assert_eq!(origins, [None, Some("reviewer")], "{phone:?}");
+            let requests: Vec<bool> = tui.iter().map(|t| t.starts_with("⇄ Request")).collect();
+            assert_eq!(
+                requests,
+                origins.iter().map(Option::is_some).collect::<Vec<_>>()
+            );
         }
     }
 
