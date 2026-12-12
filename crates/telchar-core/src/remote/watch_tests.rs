@@ -301,7 +301,8 @@ async fn the_machine_and_the_granted_sessions() {
             "permission_mode",
             "permission_mode_change",
             "auto_blocked",
-            "step_limit_ask"
+            "step_limit_ask",
+            "history_origin"
         ])
     );
     let l = get(&c, "/v1/sessions").await;
