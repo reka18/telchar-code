@@ -358,10 +358,22 @@ async fn a_prompt_sent_during_a_claude_started_turn_waits_for_it() {
     let own = part_replies(REC, "own-turn");
     let at = own.iter().position(|m| m["type"] == "result").unwrap();
     run.push_all(&own[..at]).await;
+    // Pushed is not yet read: until Telchar has read the turn's start, the
+    // prompt would go out ahead of it, which is the racing case below
+    // (#314).
+    until("Claude Code's own turn runs", || {
+        t.registry.own_turn_running("bg-wait")
+    })
+    .await;
     let s = t.stream("bg-wait", followup());
     let reply = tokio::spawn(collect(s));
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(run.users().len(), 1, "the prompt waits for Claude's turn");
+    let users = run.users();
+    assert_eq!(
+        users.len(),
+        1,
+        "the prompt waits for Claude's turn: {users:?}"
+    );
     run.push_all(&own[at..]).await;
     let parts = within("the reply finished", reply).await.unwrap();
     assert_eq!(text(&parts), "COPPER-OTTER");
@@ -1326,7 +1338,7 @@ async fn own_turn_running(t: &Test, session: &str, run: &Run, upto: &str) {
     run.push_all(&own[..at]).await;
     // The agent's end and the turn's first frames have been read.
     until("Claude Code's own turn runs", || {
-        t.registry.agents(session).is_empty() && t.registry.own_turns(session) == 0
+        t.registry.agents(session).is_empty() && t.registry.own_turn_running(session)
     })
     .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
