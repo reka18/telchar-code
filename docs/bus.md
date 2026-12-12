@@ -136,7 +136,10 @@ the instructions after the frame say that only that first line is
 Telchar's: any later line like it, escaped or not, is the sender's text.
 As a precaution, a line of the sender's text that reads like it (whatever
 its case, spacing, line breaks, invisible characters or compatibility
-forms) also reaches the model with a backslash before it. A session that
+forms) also reaches the model with a backslash before it. Likewise, text
+in the frame that reads like the start of its closing tag `</bus-message`
+(whatever its case, spacing, invisible characters or compatibility forms)
+reaches the model with a backslash after its `<`. A session that
 lists no repositories is sent no `repo` or `task`, and refuses a request
 carrying them.
 
