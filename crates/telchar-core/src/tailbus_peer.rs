@@ -553,7 +553,10 @@ enum Format {
     Plain,
     /// Today's: attribute values by the shared writer ([`frame::attr`]),
     /// and the opening tag, body and list of files guarded at once
-    /// ([`Tag::guard`]).
+    /// ([`Tag::guard`]). Since it came in, a message with a line break in
+    /// a value the tag holds has been set aside unframed ([`refusal`]), so
+    /// the writer dropping the line and paragraph separators too (#343)
+    /// changes no frame of a message delivered.
     Current,
 }
 

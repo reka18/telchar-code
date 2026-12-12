@@ -170,6 +170,7 @@ impl Tag {
     pub fn closings(&self, text: &str) -> Vec<(usize, usize)>;
 }
 pub fn attr(value: &str) -> String;                       // one attribute value
+pub fn attr_before_343(value: &str) -> String;            // as frames stored before #343 had it
 pub fn attrs(s: &str) -> Option<Vec<(&str, String)>>;     // the opening tag's, read back
 pub fn plain_name<'a>(name: &'a str, rule: impl FnOnce(&str) -> bool) -> &'a str;
 pub fn plain_id(id: &str) -> &str;                        // NOT_PLAIN_ID unless plain
@@ -214,15 +215,20 @@ What the helpers guarantee:
   Only the closing tag you add afterwards reads as one.
 - **An attribute value can't end the opening tag or its value, or put a
   line break in it.** `attr` drops control characters (line feed,
-  carriage return, NEL and the rest), writes `&`, `"`, `<` and `>` as
-  `&amp;`, `&quot;`, `&lt;` and `&gt;`, and any other character whose
-  compatibility form holds one of those four as a numeric entity
-  (`&#xFF02;`). It keeps the line and paragraph separators (U+2028,
-  U+2029), which aren't control characters: refuse them where your
-  transport reads a message in if it can be sent them, as tailbus does.
+  carriage return, NEL and the rest) and every other line break
+  (`breaks`: the line and paragraph separators, U+2028 and U+2029, since
+  #343), writes `&`, `"`, `<` and `>` as `&amp;`, `&quot;`, `&lt;` and
+  `&gt;`, and any other character whose compatibility form holds one of
+  those four as a numeric entity (`&#xFF02;`). Dropping a character
+  loses it, so still refuse line breaks where your transport reads a
+  free-text value in, as tailbus does and the local bus's broker does
+  for a request's `repo` and `task`. Frames stored before #343 kept the
+  separators: `attr_before_343` writes a value as they did, for an
+  `unframe` that reads them by their own rules (the local bus's
+  `Format::Plain`).
 - **Both are exactly reversible.** `unguard` takes off exactly the one
   backslash `guard` added at each such `<`, and `attrs` decodes exactly
-  what `attr` wrote, but for the control characters it drops. So
+  what `attr` wrote, but for the characters it drops. So
   `unframe` gives back what was sent, and a frame rebuilt from it is
   the stored text byte for byte.
 - **The instructions repeat only plain values.** `plain_name`,

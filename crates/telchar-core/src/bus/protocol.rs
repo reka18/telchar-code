@@ -439,7 +439,9 @@ pub fn not_plain(m: &Message) -> Option<&'static str> {
 
 /// Whether a request's `repo` and `task` (D110) can go on the bus: only on
 /// a request, each non-empty, at most [`MAX_TARGET`] bytes, with no control
-/// characters. What they name is the receiving agent's to check.
+/// character or other line break (the line and paragraph separators,
+/// [`crate::relayed::frame::breaks`], #343), so no member is ever sent one.
+/// What they name is the receiving agent's to check.
 pub fn check_target(kind: Kind, repo: Option<&str>, task: Option<&str>) -> Result<(), String> {
     for (what, v) in [("repo", repo), ("task", task)] {
         let Some(v) = v else { continue };
@@ -458,7 +460,9 @@ pub fn check_target(kind: Kind, repo: Option<&str>, task: Option<&str>) -> Resul
                 v.len()
             ));
         }
-        if v.chars().any(char::is_control) {
+        if v.chars()
+            .any(|c| c.is_control() || crate::relayed::frame::breaks(c))
+        {
             return Err(format!("the {what} has a line break or control character"));
         }
     }
@@ -697,6 +701,18 @@ mod tests {
         assert!(check_target(Kind::Request, Some("a\nb"), None).is_err());
         assert!(check_target(Kind::Request, Some("/a b/é"), None).is_ok());
         assert!(check_target(Kind::Request, None, Some("t\u{7}")).is_err());
+        // Every line break, the line and paragraph separators too (#343).
+        for b in [
+            '\n', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2028}', '\u{2029}',
+        ] {
+            for (repo, task) in [
+                (Some(format!("a{b}b")), None),
+                (None, Some(format!("t{b}"))),
+            ] {
+                let e = check_target(Kind::Request, repo.as_deref(), task.as_deref()).unwrap_err();
+                assert!(e.contains("has a line break or control character"), "{e}");
+            }
+        }
         let long = "a".repeat(MAX_TARGET + 1);
         assert!(check_target(Kind::Request, Some(&long), None).is_err());
         assert!(check_target(Kind::Request, Some(&long[1..]), None).is_ok());

@@ -643,9 +643,11 @@ fn property_the_instructions_repeat_only_plain_values() {
             _ => format!("This is a notice from {from} over tailbus,"),
         };
         assert!(how.starts_with(&wanted), "{m:?}\n{how}");
-        // The opening tag drops a control character in a value (#332), so
-        // only values without one round-trip as they were.
-        let one_line = |s: &str| !s.contains(|c: char| c.is_control());
+        // The opening tag drops a control character (#332) or a line or
+        // paragraph separator (#343) in a value, so only values without
+        // one round-trip as they were.
+        let one_line =
+            |s: &str| !s.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
         if one_line(&m.from) && one_line(&m.id) && m.reply_to.as_deref().is_none_or(one_line) {
             assert_eq!(unframe(&f), Some(kept(m.clone())), "{m:?}\n{f}");
         }
@@ -860,6 +862,8 @@ fn property_no_message_closes_the_frame_or_splits_its_tag() {
         "\r",
         "\u{85}",
         "\u{b}",
+        "\u{2028}",
+        "\u{2029}",
         "\u{200b}",
         "\u{feff}",
         "\u{2060}",
@@ -1071,4 +1075,91 @@ fn parse_carries_a_one_line_value_not_in_its_plain_form() {
         json!({"to": "Helper@Mac.local", "body": "ok", "reply_to": "01A-x"})
     );
     assert_eq!(unframe(&f), Some(kept(m.clone())));
+}
+
+/// Pieces of ordinary values: anything but the line and paragraph
+/// separators (U+2028, U+2029), control characters (line breaks among
+/// them), closing tags, old escapes, attribute syntax and compatibility
+/// forms included.
+const ORDINARY: [&str; 28] = [
+    "helper",
+    "@",
+    "m",
+    "01A",
+    "x",
+    "-",
+    " ",
+    "\t",
+    "\n",
+    "\r",
+    "\u{85}",
+    "\u{b}",
+    "\u{0}",
+    "\"",
+    "<",
+    ">",
+    "&",
+    "&lt;",
+    "&#xFF02;",
+    "\u{ff02}",
+    "\u{ff1c}",
+    "\u{200b}",
+    "\\",
+    "</tailbus-message>",
+    "<\\/TAILBUS-MESSAGE >",
+    "&lt;/tailbus-message",
+    "é",
+    "名",
+];
+
+/// #343: a frame built from ordinary values ([`ORDINARY`]) is byte for
+/// byte what Telchar built before #343, by every format's rules, its
+/// instructions included: the hash of many such frames is the one main
+/// gave at b0a00208.
+#[test]
+fn ordinary_frames_are_as_before_343() {
+    use sha2::{Digest, Sha256};
+    let mut seed = 0x510E_527F_ADE6_82D1u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut hash = Sha256::new();
+    for round in 0..3000 {
+        let mut text = || -> String {
+            let len = (next() % 6) as usize;
+            (0..len)
+                .map(|_| ORDINARY[(next() % ORDINARY.len() as u64) as usize])
+                .collect()
+        };
+        let kind = match round % 5 {
+            0 => Kind::Request,
+            1 => Kind::Response,
+            2 => Kind::Notice,
+            3 => Kind::Progress,
+            _ => Kind::Other(text()),
+        };
+        let mut m = incoming(kind);
+        m.body = text();
+        if round % 4 != 0 {
+            m.id = text();
+            m.from = text();
+        }
+        m.owner = (round % 3 != 0).then(&mut text);
+        m.reply_to = (round % 2 == 1).then(&mut text);
+        if round % 3 == 1 {
+            m.attachments = vec![text(), text()];
+        }
+        for format in [Format::Before327, Format::Plain, Format::Current] {
+            hash.update(frame(&m, format).as_bytes());
+            hash.update([0]);
+        }
+    }
+    let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        hex,
+        "9c4a600bd14f19cae827bb89a3911abe728893d0661998612e8d39bcbe10cc04"
+    );
 }

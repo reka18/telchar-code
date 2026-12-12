@@ -2255,6 +2255,21 @@ async fn repo_and_task_round_trip_and_peers_list_repositories() {
         .send_request("sk-work", "x", 0, Some("a\nb"), None)
         .await
         .is_err());
+    // Nor a line or paragraph separator, in either (#343): the sender is
+    // told why, and no member is sent it.
+    for (repo, task) in [
+        (Some("repo-a\u{2028}x"), None),
+        (None, Some("fix\u{2029}x")),
+        (Some("repo-a"), Some("fix\u{2028}")),
+    ] {
+        let e = ui
+            .send_request("sk-work", "separated", 0, repo, task)
+            .await
+            .unwrap_err();
+        assert!(e.contains("has a line break or control character"), "{e}");
+    }
+    let inbox = agent.inbox(None).await.unwrap();
+    assert!(!inbox.iter().any(|m| m.body == "separated"), "{inbox:?}");
     // Nor on a request to every session.
     let e = ui
         .send_request("*", "x", 0, Some("repo-a"), None)
