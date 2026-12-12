@@ -3901,8 +3901,13 @@ impl Session {
                 self.reconcile_plan()?;
             }
             // The last allowed step must answer in text (OpenCode's
-            // MAX_STEPS), at a limit someone set (D120).
-            let mut final_step = limit.is_some() && steps + 1 >= max_steps;
+            // MAX_STEPS), at a limit someone set (D120). Not on Claude
+            // Code's own tools (D96): Claude Code runs its own loop, and a
+            // limit there is its `--max-turns` alone (D117), so Telchar
+            // neither asks, nor says "text only", nor drops the tools it
+            // keeps beside Claude Code's (#306).
+            let mut final_step =
+                limit.is_some() && steps + 1 >= max_steps && !self.claude_own_tools();
             // Where a person watches, they're asked first, once the model
             // wants another round (D120): Yes goes on in the same turn,
             // with nothing added to the history and the count started over.
@@ -4077,10 +4082,9 @@ impl Session {
                     return Ok(());
                 }
                 if final_step {
-                    // On Claude Code's own tools a step is a whole Claude
-                    // Code run, so only its `--max-turns` is a stop at
-                    // the limit (above).
-                    if !adopted && !self.claude_own_tools() {
+                    // Never on Claude Code's own tools, where only its
+                    // `--max-turns` is a stop at the limit (above).
+                    if !adopted {
                         self.turn.step_limit = Some(max_steps);
                     }
                     return Ok(());

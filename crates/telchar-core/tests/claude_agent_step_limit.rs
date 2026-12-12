@@ -528,3 +528,88 @@ async fn a_finished_run_with_a_limit_of_one_has_no_stop_line() {
     close().await;
     check(&e.fake);
 }
+
+/// The tools Telchar offered Claude Code beside its own, in run `i`.
+fn offered(e: &Env, i: usize) -> Vec<String> {
+    e.fake.run(i).initialize()["sdkMcpServerManifests"]["telchar"]["toolsListResult"]["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| t["name"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// Whether any message sent to Claude Code carries Telchar's text-only
+/// last-step instruction.
+fn said_text_only(e: &Env) -> bool {
+    let marker = "MAXIMUM STEPS REACHED";
+    e.fake
+        .runs()
+        .iter()
+        .any(|r| r.users().iter().any(|u| u.to_string().contains(marker)))
+}
+
+/// #306: on Claude Code's own tools the limit is its `--max-turns` alone.
+/// With `steps: 1`, every turn was Telchar's last step: it told Claude
+/// Code to answer in text only and dropped the bus tools Telchar keeps
+/// beside Claude Code's. Neither happens: the turn is sent as any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_limit_of_one_keeps_the_bus_tools_and_says_nothing_of_text_only() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_with(vec![init(), text("All done."), success("All done.")]),
+        expect_interrupt(),
+    ]);
+    let w = World::new().await;
+    let sender = w.member("ses_sender", "Sender").await;
+    let agent = w.member("ses_agent", "Worker").await;
+    let mut incoming = agent.incoming().unwrap();
+    let mut s = session(&e, Some(1), true);
+    s.set_bus(Some(agent.clone()));
+    let id = ask(&sender, "Do it all").await;
+    serve(&mut s, &mut incoming).await;
+    assert_eq!(answer(&sender, &id).await, "All done.");
+    assert_eq!(max_turns_arg(&e).as_deref(), Some("--max-turns=1"));
+    let run = e
+        .fake
+        .runs()
+        .iter()
+        .position(|r| !r.is_probe())
+        .expect("a Claude Code run");
+    let tools = offered(&e, run);
+    assert!(
+        tools.iter().any(|t| t.starts_with("bus_")),
+        "the bus tools are kept: {tools:?}"
+    );
+    assert!(!said_text_only(&e), "no text-only last step");
+    drop(s);
+    close().await;
+    check(&e.fake);
+}
+
+/// #306, attended: a session the terminal watches with the agent's
+/// `steps: 1` sends Claude Code its turn as it is, with no text-only
+/// instruction and no ask to go on; `--max-turns=1` is the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attended_limit_of_one_sends_no_text_only_step() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_with(vec![init(), text("Done."), success("Done.")]),
+        expect_interrupt(),
+    ]);
+    let mut s = session(&e, Some(1), false);
+    s.ask_at_step_limit();
+    let mut seen = Seen::default();
+    tokio::time::timeout(T, s.prompt("Dig in.", &mut seen))
+        .await
+        .expect("the turn finished")
+        .unwrap();
+    assert_eq!(seen.text, "Done.");
+    assert_eq!(max_turns_arg(&e).as_deref(), Some("--max-turns=1"));
+    assert!(!said_text_only(&e), "no text-only last step");
+    assert_eq!(s.stopped_at_step_limit(), None);
+    close().await;
+    check(&e.fake);
+}
