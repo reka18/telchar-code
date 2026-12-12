@@ -416,6 +416,30 @@ never what it said. The gateway's own entries say where and why
 | `relay_changed` | The new home relay's URL, or `none` when it has none; once per change, not on every reconnect to the same relay. |
 | `gateway_stopped` | Why: `telchar remote stop`, `replaced by Telchar <version>`, `idle: …`, `remote.enabled was turned off`, `the settings couldn't be read: …`, or `the network endpoint closed`. |
 
+The audit log keeps every entry for at most 90 days, and by count
+([#299](https://github.com/reka18/telchar-code/issues/299)):
+
+- **Your own decisions** (`paired`, `grant_added`, `grant_removed`,
+  `revoked`, `pairing_refused`) are never removed by count, only after 90
+  days, so no amount of other entries can push them out.
+- **Failed pairing claims** (`claim_failed`, `claim_locked`) keep the
+  newest 10,000 of their own.
+- **Every other entry** keeps the newest 10,000.
+
+Older entries are deleted, a few thousand at a time, when the gateway or
+`telchar remote revoke` opens `remote.db`, and at most once an hour
+while entries are written. A prune that fails is tried again later, is
+reported once on the gateway's error output, and never stops the gateway
+or loses the entry being written.
+
+`telchar remote log` shows the gateway's connection log, not audit
+entries: it only reads device names from `remote.db`, read-only, and
+never changes it. Only the gateway and `telchar remote revoke` prune the
+audit log. Commands that only read the list of devices (`telchar remote
+devices`, `status` and `share`, and Telchar's check whether to start the
+gateway) open `remote.db` for writing only to create or update its
+tables, and never delete audit entries.
+
 **It can't yet:** open terminals or get push notifications. Those come
 next. A phone will never run shell commands outside a turn, fork, delete
 or archive sessions, see your environment, or edit your saved permission
