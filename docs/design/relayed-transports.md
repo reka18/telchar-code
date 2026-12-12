@@ -52,7 +52,37 @@ pub fn said(prompt: &str) -> Option<Said>;           // for auto mode (D113)
 pub fn origin_of(m: &Message) -> Option<Origin>;     // a user message's frame
 pub fn stored(text: &str, mark: Option<&str>) -> Option<Relayed>;      // a stored prompt
 pub fn stored_origin(m: &Message, mark: Option<&str>) -> Option<Origin>; // its origin
+
+// crates/telchar-core/src/relayed/turn.rs: the running turn's marker (#336)
+pub struct Turn { /* private: made only by Turn::new */ }
+impl Turn {
+    pub fn new(transport: &dyn Transport, id, from, prompt: &str,
+               reply_owed: bool, hop: u32) -> Turn; // classifies `prompt` now
+    pub fn by(&self, t: &dyn Transport) -> bool;     // which transport carried it
+    pub fn id(&self) -> &str;  pub fn from(&self) -> &str;  pub fn prompt(&self) -> &str;
+    pub fn said(&self) -> &Said;                      // for auto mode (D113)
+    pub fn reply_owed(&self) -> bool;  pub fn hop(&self) -> u32;
+    pub fn reply_target(&self, reply_to: Option<&str>) -> Option<&str>; // the sender
+    pub fn hop_of(&self, request: bool) -> u32;      // a request is one hop further
+}
+pub struct Answered; // answered messages, keyed by transport and id
+
+// crates/telchar-core/src/session.rs
+impl Session {
+    pub async fn prompt_relayed(&mut self, turn: &Turn, sink) -> Result<()>;
+    pub fn relayed_owed(&self, turn: &Turn) -> bool;  // a request nothing answered
+    pub fn relayed_answered(&mut self, turn: &Turn) -> bool;
+    pub fn last_answer(&self) -> String;              // the turn's final text
+}
 ```
+
+A session holds one `Turn` while a turn another agent's message started
+runs, whatever transport carried it. It is everything the session's own
+code needs of such a turn, so that code names no transport: whose words
+the prompt is for auto mode's classifier (`turn_inner` records
+`turn.said()`), who sent it (each permission prompt in the turn names
+them), whether the sender waits for an answer, where a reply goes and how
+far along a chain of requests it is.
 
 A stored prompt is read with the mark Telchar recorded with it
 (`Record::Said`, [D113](../decisions/d113.md); `auto_mode::marks` gives
@@ -86,16 +116,34 @@ names the bus's and tailbus's function that does it.
    `bus::framed_at` (with a place line Telchar writes first, D110) and
    `tailbus_peer::framed`.
 
-2. **Start the turn from the session.** Add a `Session::prompt_from_X(m,
-   sink)` in `crates/telchar-core/src/session.rs` that frames the message,
-   sets `self.gate.set_origin(Some(sender))` so permission prompts say who
-   asked, sets the session's turn marker for your transport (see
-   [Also touch](#also-touch): the marker and auto mode), runs
-   `self.prompt_from(Origin::Engine, &framed, …)` and answers a request
-   when the model didn't. `Origin` here is `session::Origin` (`User` or
-   `Engine`: whose action started the prompt), not
-   `remote::tap::Origin`, the phone's `{kind, name}`, which step 3 gives.
-   Examples: `prompt_from_bus`, `prompt_from_tailbus`.
+2. **Start the turn through the marker.** Make the turn's marker,
+   `relayed::Turn::new(&your_module::Transport, &m.id, &sender,
+   &framed(&m), is_request, hop)`, and run it with
+   `Session::prompt_relayed(&turn, sink)`: the session gives the model
+   `turn.prompt()`, records it as `turn.said()`'s words, names the sender
+   on every permission prompt in the turn, and clears the marker after.
+   Then, when `s.relayed_owed(&turn)` (a request nothing answered yet),
+   answer it over your transport with `s.last_answer()` (or say why the
+   turn failed) and call `s.relayed_answered(&turn)`. Nothing to add to
+   `session.rs`: `crates/telchar-core/tests/relayed_turns.rs` runs a
+   transport written outside Telchar's crate (`Pigeon`) this way,
+   classified by auto mode and answered, with no change to the session.
+
+   `Turn::new` classifies the prompt with your `Transport::said` there
+   and then, so there is no marker without a classification. If `said`
+   doesn't recognise your frame, or answers `Said::User`, the turn is the
+   sender's, `Said::External`: another agent's message is never recorded
+   as the user's words, nor as nobody's. `hop` is how far along a chain of
+   requests between agents the message is, where your transport counts
+   them (the local bus's `Message::hop`); `0` where it doesn't (tailbus).
+
+   The local bus and tailbus have their own wrappers in `session.rs`,
+   `prompt_from_bus` and `prompt_from_tailbus`, because what they answer
+   with needs the session's own state: the bus's handle, a headless
+   agent's place line and step-limit line (D110, D117) and the wait for
+   Claude Code's background agents (D109); tailbus's MCP client and the
+   requests their senders cancelled. Both make the same `Turn` and use the
+   same marker.
 
 3. **Say the turn's origin, live.** Give your transport a
    `relayed(m) -> relayed::Relayed` (examples: `bus::relayed`,
@@ -123,13 +171,26 @@ names the bus's and tailbus's function that does it.
    `unframe(stored).map(|m| relayed(&m))`, giving the same `Relayed` the
    turn had live (start it with a check of your frame's opening, so a
    prompt that isn't one costs nothing), and whose `said` says whose words
-   your frame is for auto mode (see [Also touch](#also-touch)); then add `&your_module::Transport` to `TRANSPORTS` in
+   your frame is for auto mode; then add `&your_module::Transport` to `TRANSPORTS` in
    `relayed.rs`. That one line is what makes phone history
    (`remote/light.rs`, `stored`), the TUI's reload (`relayed_shown` in
    `tui/app.rs`) and ACP's replay (`acp.rs`) show your turns. Examples:
    `impl relayed::Transport for bus::Transport` (which also puts a
    headless agent's place line on the heading) and
    `tailbus_peer::Transport`.
+
+   Choose what `said` answers: `Said::Session` only for a request from
+   another of the user's own sessions on this machine, whose words are the
+   user's as much as a typed prompt (the local bus's local requests);
+   `Said::External` for everything else: another machine, another person,
+   a service, a response or a notice. When in doubt, `External`. A `said`
+   that misses your frame can't make a live turn the user's words (the
+   marker makes it external), but a session opened again reads each
+   prompt recorded with the `bus` mark through `relayed::said`
+   (`auto_mode::said_in`), which asks only registered transports: a frame
+   none of them recognises then counts as nobody's, and auto mode's
+   classifier no longer sees it. Register your transport, and get `said`
+   right.
 
 6. **Tests to copy.**
    - Round trip: `relayed::tests::each_transport_gives_back_the_origin_it_had_live`
@@ -141,6 +202,11 @@ names the bus's and tailbus's function that does it.
      and `auto_mode_tests::prompts_are_labelled_by_whose_they_are` with a
      case for your frame.
    - The mark: `relayed::tests::a_stored_origin_follows_whose_words_the_prompt_was`.
+   - The marker: `relayed::turn::tests::each_transports_turn_is_classified_as_of_prompt_classifies_its_frame`
+     (a case for your frame), and a turn of yours through a session as in
+     `crates/telchar-core/tests/relayed_turns.rs`
+     (`another_transports_turn_runs_and_is_answered_through_the_marker`,
+     `auto_mode_reads_another_transports_request_as_external`).
    - The phone, live, stored and in `turn.partial`: `remote/origin_tests.rs`, which runs a
      test-only third transport (`relayed::fake`) through the same mirror
      and routes with no change to them. Add your transport's frame to
@@ -154,35 +220,17 @@ names the bus's and tailbus's function that does it.
 
 ## Also touch
 
-The steps above cover what shows who started a turn. A transport also
-needs these, outside its own module. Each one names the file and function
-the local bus and tailbus use.
+The steps above cover the turn itself: who started it, whose words it is
+and answering it. A transport also needs these, outside its own module.
+Each says why it isn't shared, and names what the local bus and tailbus
+use.
 
-- **The turn marker, and auto mode's classifier** (D113). A session marks
-  a turn a transport started with a field of its own: `bus_turn` and
-  `tailbus_turn` on `Session` in `crates/telchar-core/src/session.rs`, set
-  in `prompt_from_bus` and `prompt_from_tailbus` and cleared after. Add a
-  field for yours, and extend the condition in `Session::turn_inner` that
-  reads `Origin::Engine if self.bus_turn.is_some() ||
-  self.tailbus_turn.is_some()` so it asks `auto_mode::Said::of_prompt`
-  for your turns too. `of_prompt` asks each transport's
-  `relayed::Transport::said`.
-
-  > **Warning.** Without the marker, your frame's words count as
-  > nobody's: auto mode's classifier never sees the request it is acting
-  > on. With the marker but a `said` that answers `None` for your frame,
-  > `of_prompt` records the frame as the **user's** words, and auto mode
-  > takes another agent's message as the user's intent. Get both right.
-
-  Choose what `said` answers: `Said::Session` only for a request from
-  another of the user's own sessions on this machine, whose words are the
-  user's as much as a typed prompt (the local bus's local requests);
-  `Said::External` for everything else: another machine, another person,
-  a service, a response or a notice. When in doubt, `External`.
-- **Screening before the turn.** A request is screened before any turn
-  starts, with `Gate::assert_receive` (`crates/telchar-core/src/permission.rs`)
-  on an intake action of the transport's own: `bus_receive` (in
-  `Runner::bus_next`, `tui/bus_host.rs`) and `tailbus_receive`
+- **Screening before the turn,** because it is the user's permission
+  policy, not plumbing: each transport has an intake action of its own,
+  so a rule can take requests from one and not another. A request is
+  screened before any turn starts, with `Gate::assert_receive`
+  (`crates/telchar-core/src/permission.rs`) on that action: `bus_receive`
+  (in `Runner::bus_next`, `tui/bus_host.rs`) and `tailbus_receive`
   (`Session::tailbus_allows`). A new transport adds its action to
   `INTAKE_ACTIONS` in `crates/telchar-core/src/tool/mod.rs` (so no tool
   can take its name and the gate judges it as intake, by the user's rules
@@ -193,31 +241,56 @@ the local bus and tailbus use.
   `docs/permissions.md`, beside `bus_receive` and `tailbus_receive`, with
   its transport's own page saying what a rule's resource is (the local
   bus: the sender's name; tailbus: its address).
-- **The TUI's plumbing** (`crates/telchar/src/tui/mod.rs`, `app.rs`). The
-  `Runner` keeps the message a turn is running for (`bus_running`,
-  `tailbus_running`) and a queue of those waiting (`bus_queue`,
-  `tailbus_queue`); ends it in the
-  end-of-turn hook (`bus_turn_done`, `tailbus_turn_done`, called where
-  `Ev::Done` is handled in `tui/mod.rs`) and when the user stops it
-  (`bus_interrupted`, `tailbus_interrupted`); sets `app.bus_origin` to the
-  sender while it runs, so the permission prompt names who asked; and,
-  where the transport lets a sender cancel, stops the turn
-  (`tailbus_cancels`, `Runner::tailbus_cancelled`). A new event for the
-  incoming message goes in `Ev` and its dispatch in `tui/mod.rs`
-  (`Ev::Bus`, `Ev::Tailbus`).
-- **The headless path** (`crates/telchar/src/headless.rs`). A headless
-  agent takes requests without the TUI: `screen` decides whether a
-  request may run (who sent it, its repository) and `serve_bus` runs it
-  with `prompt_from_bus`. A transport headless agents should serve needs
-  the same pair.
-- **Replies and hop counts.** A session answers a message with its
-  transport's send tool: the local bus's `bus_send` in `Session::run_bus`
-  (`session.rs`) finds which request a reply belongs to from the running
-  turn (`bus_turn`) and counts hops (`hop`: one further for a request a
-  turn sends on, so a loop between agents ends), and `bus_answered` and
-  `tailbus_answered` remember what was answered so the turn's final text
-  isn't sent again. A new transport routes its replies and bounds its
-  chains the same way.
+- **The TUI's plumbing** (`crates/telchar/src/tui/mod.rs`, `app.rs`).
+  Shared already: `app.relayed_from`, the sender named on each permission
+  prompt while a relayed turn runs (set it when your turn starts, clear
+  it when it ends), and `Runner::relayed_running`, the one check that no
+  relayed turn runs before another starts (add your running field to it).
+  Still per transport, and why:
+  - the message a turn runs for and the queue of those waiting
+    (`bus_running` and `bus_queue`, `tailbus_running` and
+    `tailbus_queue`): each holds its transport's own message type, which
+    its end-of-turn work needs;
+  - the end-of-turn hook (`bus_turn_done`, `tailbus_turn_done`, called
+    where `Ev::Done` is handled in `tui/mod.rs`) and the one for a turn
+    the user stops (`bus_interrupted`, `tailbus_interrupted`): each does
+    its transport's own work (the bus acknowledges the message and tells
+    its peers the session is free; tailbus tells its server the
+    session's model, and the sender of a stopped request that it stopped), and the order they run in
+    decides whose queue is taken first after a turn, which one shared
+    queue would change;
+  - cancelling, where the transport lets a sender cancel
+    (`tailbus_cancels`, `Runner::tailbus_cancelled`): only tailbus does;
+  - the event for an incoming message in `Ev` and its dispatch in
+    `tui/mod.rs` (`Ev::Bus`, `Ev::Tailbus`).
+- **The headless path** (`crates/telchar/src/headless.rs`), only if
+  headless agents should serve your transport: today they serve the local
+  bus alone. `screen` decides whether a request may run (who sent it, its
+  repository) and `serve_bus` runs it with `prompt_from_bus`; both read
+  the bus's own message (its repository and worktree, D110). A transport
+  headless agents should serve needs the same pair.
+- **A reply the model sends mid-turn.** The marker says where a reply
+  goes (`Turn::reply_target`: the sender, when the reply names the turn's
+  message) and how far along its chain a request sent on is
+  (`Turn::hop_of`: one hop further, so a loop between agents ends), and
+  the session's one `relayed::Answered` remembers what was answered on
+  every transport, keyed by transport and id, so the turn's final text
+  isn't sent again. What stays with your transport is its send tool, and
+  it asks the marker only for its own turns (`Turn::by`): the local bus's
+  `bus_send` in `Session::run_bus` asks `Session::bus_turn`, so a request
+  a tailbus turn sends on over the bus starts a chain of its own, at hop
+  0, since tailbus counts no hops. A send tool the session runs itself, as
+  `bus_send` is, lives in `session.rs` with the session's other tools and
+  marks its answer with `answered.insert(&your_module::Transport, id)`;
+  one an MCP server provides, as tailbus's `msg_send` is, is noted where
+  the session sees MCP results (`Session::note_tailbus_answer`).
+- **State only your transport has** stays in its own fields, on
+  `Session` where a turn needs it: the bus's handle (`bus`) and a headless
+  agent's place line (`bus_place`); tailbus's MCP server
+  (`tailbus_server`) and the requests their senders cancelled
+  (`tailbus_cancelled`, shared with the TUI so a cancel arriving mid-turn
+  stops the answer). They are not in the marker because no other
+  transport has them.
 
 ## What not to do
 
