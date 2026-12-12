@@ -730,8 +730,9 @@ pub struct App {
     pub frecency: super::stash::Frecency,
     /// The session's goal (`/goal`), shown in the status line.
     pub goal: Option<telchar_core::plugin::goal::Status>,
-    /// The session whose bus request the running turn answers.
-    pub bus_origin: Option<String>,
+    /// Who sent the message the running turn answers, over any transport
+    /// (the local bus, tailbus): named on each permission prompt in it.
+    pub relayed_from: Option<String>,
     /// This session's name on the local bus, while it's on it.
     pub bus_name: Option<String>,
     /// Bus messages waiting for a turn.
@@ -2203,7 +2204,7 @@ impl App {
                 self.context = u.input + u.cache_read + u.cache_write + u.output;
             }
             Ev::Permission(req, reply) => {
-                let by = self.bus_origin.clone();
+                let by = self.relayed_from.clone();
                 self.permission(req, reply, by, false);
             }
             Ev::Uncommented(req, reply) => {
@@ -2212,7 +2213,7 @@ impl App {
             Ev::StepLimit(req, reply) => self.step_limit_ask(req, reply),
             Ev::PermissionBy(req, by, reply) => self.permission(req, reply, Some(by), false),
             Ev::Relayed(req, by, reply) => {
-                let by = by.or_else(|| self.bus_origin.clone());
+                let by = by.or_else(|| self.relayed_from.clone());
                 self.permission(req, reply, by, true);
             }
             Ev::PromptClosed { by, answer } => self.prompt_closed(&by, answer),

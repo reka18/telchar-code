@@ -12,6 +12,10 @@
 //! so a new one needs no change there: it implements [`Transport`] and is
 //! added to [`TRANSPORTS`].
 //!
+//! While such a turn runs, the session holds its [`Turn`]: one marker for
+//! every transport, made with the turn's classification for auto mode
+//! (D113), so the session's code names no transport either (#336).
+//!
 //! How to add one, step by step: `docs/design/relayed-transports.md`.
 //! Every transport builds its frame with [`frame`]'s helpers (#332).
 
@@ -20,6 +24,9 @@ pub mod frame;
 use crate::auto_mode::Said;
 use crate::remote::tap::Origin;
 use telchar_ai::{Message, Part, Role};
+
+pub mod turn;
+pub use turn::{Answered, Turn};
 
 /// The `kind` of every relayed turn's origin, on every transport: "a
 /// message from another agent". `name` says who, as its transport names
@@ -67,7 +74,9 @@ impl Relayed {
 /// A transport that carries messages from other agents into a session.
 pub trait Transport: Sync {
     /// Its name, for logs and tests (`bus`, `tailbus`). Never sent to a
-    /// phone.
+    /// phone. Unique among transports: a running turn's marker
+    /// ([`Turn::by`]) and the answered messages ([`Answered`]) tell
+    /// transports apart by it.
     fn name(&self) -> &'static str;
 
     /// The message a stored prompt carried, when the prompt is exactly
@@ -277,6 +286,17 @@ mod tests {
         let stored = recognise(&crate::tailbus_peer::framed(&t)).unwrap();
         assert_eq!(stored.origin(), live.origin());
         assert_eq!(stored, live);
+    }
+
+    /// Transports are told apart by name (a turn's marker, the answered
+    /// messages): no two share one.
+    #[test]
+    fn transport_names_are_distinct() {
+        fake::register();
+        let names: Vec<&str> = all().iter().map(|t| t.name()).collect();
+        let distinct: std::collections::HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(distinct.len(), names.len(), "{names:?}");
+        assert!(names.len() > TRANSPORTS.len());
     }
 
     #[test]

@@ -217,8 +217,7 @@ impl Runner {
             || self.task.is_some()
             || self.stopping
             || self.session.is_none()
-            || self.bus_running.is_some()
-            || self.tailbus_running.is_some()
+            || self.relayed_running()
             || self.bus_paused
         {
             return;
@@ -274,7 +273,7 @@ impl Runner {
         }
         self.app.entries.push(Entry::User(shown(&m)));
         self.app.start_turn();
-        self.app.bus_origin = Some(m.from_name.clone());
+        self.app.relayed_from = Some(m.from_name.clone());
         self.bus_running = Some(m.clone());
         self.bus_busy(true);
         let tap = self.remote_start(bus::relayed(&m).origin(), Some(&m.body));
@@ -301,7 +300,7 @@ impl Runner {
 
     /// A turn ended: the message it answered is handled; the next may go.
     pub(super) fn bus_turn_done(&mut self) {
-        self.app.bus_origin = None;
+        self.app.relayed_from = None;
         if let Some(m) = self.bus_running.take() {
             if let Some(b) = self.bus.clone() {
                 tokio::spawn(async move {
@@ -317,7 +316,7 @@ impl Runner {
     /// waiting messages hold until `/bus resume`, so the user has the
     /// session back.
     pub(super) fn bus_interrupted(&mut self) {
-        self.app.bus_origin = None;
+        self.app.relayed_from = None;
         if let Some(m) = self.bus_running.take() {
             if let Some(b) = self.bus.clone() {
                 tokio::spawn(async move {
