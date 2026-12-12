@@ -930,7 +930,9 @@ while True:
 }
 
 /// Stops this process's tunnels however the test ends.
+#[cfg(target_os = "macos")]
 struct StopTunnels;
+#[cfg(target_os = "macos")]
 impl Drop for StopTunnels {
     fn drop(&mut self) {
         super::super::omlx_tunnel::stop_owned();
@@ -938,6 +940,7 @@ impl Drop for StopTunnels {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn spawns(dir: &Path) -> usize {
     std::fs::read_to_string(dir.join("spawns"))
         .map(|s| s.lines().count())
