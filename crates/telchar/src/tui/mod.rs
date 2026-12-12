@@ -822,6 +822,12 @@ impl Runner {
         self.tailbus_interrupted();
     }
 
+    /// Whether a turn a message from another agent started runs, over any
+    /// transport: no other transport's message starts one meanwhile.
+    fn relayed_running(&self) -> bool {
+        self.bus_running.is_some() || self.tailbus_running.is_some()
+    }
+
     /// Keep the status line's background count current and, while idle,
     /// resume the session when one of its background commands has
     /// finished, or wait for one that still runs. Called before every

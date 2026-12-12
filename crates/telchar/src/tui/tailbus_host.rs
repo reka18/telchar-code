@@ -206,8 +206,7 @@ impl Runner {
             || self.task.is_some()
             || self.stopping
             || self.session.is_none()
-            || self.tailbus_running.is_some()
-            || self.bus_running.is_some()
+            || self.relayed_running()
             || self.bus_paused
         {
             return;
@@ -234,7 +233,7 @@ impl Runner {
         }
         self.app.entries.push(Entry::User(shown(&m)));
         self.app.start_turn();
-        self.app.bus_origin = Some(m.from.clone());
+        self.app.relayed_from = Some(m.from.clone());
         self.tailbus_running = Some(m.clone());
         self.tailbus_cancels = Some(s.tailbus_cancelled());
         let tap = self.remote_start(peer::relayed(&m).origin(), Some(&m.body));
@@ -264,7 +263,7 @@ impl Runner {
     /// A turn ended: the next tailbus message may go.
     pub(super) fn tailbus_turn_done(&mut self) {
         if self.tailbus_running.take().is_some() {
-            self.app.bus_origin = None;
+            self.app.relayed_from = None;
         }
         self.tailbus_follow();
         self.tailbus_next();
@@ -274,7 +273,7 @@ impl Runner {
     /// bus messages do, so the user has the session back.
     pub(super) fn tailbus_interrupted(&mut self) {
         if let Some(m) = self.tailbus_running.take() {
-            self.app.bus_origin = None;
+            self.app.relayed_from = None;
             // The turn was aborted, so it can't answer: the sender is told
             // here. (If the model had answered already, tailbus refuses
             // this second answer.)
