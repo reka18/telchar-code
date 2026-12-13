@@ -1071,6 +1071,11 @@ Consequences:
   the read-only agents' shell lists. A top-level `deny` or `ask` still
   reaches them: `{"action": "read", "resource": "secrets/*", "effect":
   "deny"}` applies to `explore` and `review` as well as `build`.
+- **Built-in rules never loosen each other.** The agent's own rules, the
+  [session's own rules](#session-rules), a [read-only](#read-only-runs) run's
+  rules and the built-in skills' asks each only restrict: one's `allow`
+  doesn't lift another's `deny` or `ask`. A session `allow` doesn't let
+  `plan` edit, and a read-only run doesn't let `review` leave the project.
 - **Rules for an agent override everything above them.** To let `plan` edit
   docs, add `{"action": "edit", "resource": "docs/*", "effect": "allow"}`
   under `agents.plan.permissions`, not at the top level.

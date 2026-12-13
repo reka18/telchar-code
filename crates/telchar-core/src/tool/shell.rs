@@ -1790,7 +1790,7 @@ fn line_access(analysis: &shell_scan::Analysis, unknown_write: bool) -> Access {
 /// How the rules settle `action` for a resource nothing is known about:
 /// the strictest effect any configured rule could have on it. A rule is a
 /// candidate unless a later rule for every resource (`*`) overrides it;
-/// built-in agent rules only restrict (see `permission`). Saved approvals
+/// built-in rules only restrict, each set on its own (see `permission`). Saved approvals
 /// can only turn an ask into an allow, never hide a configured deny.
 fn unknown_effect(configured: &[Rule], saved: &[Rule], action: &str) -> Effect {
     let candidates = |rules: &mut dyn Iterator<Item = &Rule>| {
@@ -1810,13 +1810,24 @@ fn unknown_effect(configured: &[Rule], saved: &[Rule], action: &str) -> Effect {
         }
         effect
     };
-    let all = candidates(&mut configured.iter());
-    let others = candidates(&mut configured.iter().filter(|r| !r.builtin));
-    let effect = match (all, others) {
-        (Effect::Deny, _) | (_, Effect::Deny) => Effect::Deny,
-        (Effect::Ask, _) | (_, Effect::Ask) => Effect::Ask,
-        _ => Effect::Allow,
-    };
+    // Built-in rules only restrict, each set on its own (see
+    // `permission::Builtin`): the strictest of the other rules' answer and
+    // each set's answer with them.
+    let mut effect = candidates(&mut configured.iter().filter(|r| !r.builtin));
+    let mut sets: Vec<crate::permission::Builtin> = Vec::new();
+    for r in configured.iter().filter(|r| r.builtin) {
+        if !sets.contains(&r.set) {
+            sets.push(r.set);
+        }
+    }
+    for set in sets {
+        let with = candidates(&mut configured.iter().filter(|r| !r.builtin || r.set == set));
+        effect = match (effect, with) {
+            (Effect::Deny, _) | (_, Effect::Deny) => Effect::Deny,
+            (Effect::Ask, _) | (_, Effect::Ask) => Effect::Ask,
+            _ => Effect::Allow,
+        };
+    }
     let approved = saved.iter().any(|r| {
         r.effect == Effect::Allow
             && r.resource == "*"
@@ -3564,6 +3575,22 @@ mod tests {
     use super::super::testing::Env;
     use super::*;
     use crate::permission::Reply;
+
+    /// #371: for a command the rules can't see into, a session's own
+    /// `shell * allow` doesn't lift a built-in agent's deny either.
+    #[test]
+    fn an_own_allow_doesnt_lift_an_agents_deny_for_an_unknown_command() {
+        let c = crate::config::Config::default();
+        for id in ["explore", "review"] {
+            let mut rules = crate::agent::resolve(&c, id).unwrap().permissions;
+            assert_eq!(unknown_effect(&rules, &[], "shell"), Effect::Deny, "{id}");
+            rules.push(Rule::new("shell", "*", Effect::Allow).into_builtin());
+            assert_eq!(unknown_effect(&rules, &[], "shell"), Effect::Deny, "{id}");
+        }
+        let mut rules = crate::agent::resolve(&c, "build").unwrap().permissions;
+        rules.push(Rule::new("shell", "*", Effect::Ask).into_builtin());
+        assert_eq!(unknown_effect(&rules, &[], "shell"), Effect::Ask);
+    }
 
     #[test]
     fn notices() {

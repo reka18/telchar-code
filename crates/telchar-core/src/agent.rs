@@ -9,7 +9,7 @@
 
 use crate::config::{AgentRequest, Config};
 use crate::markdown::Yaml;
-use crate::permission::{base_rules, evaluate, Effect, Rule};
+use crate::permission::{base_rules, evaluate, Builtin, Effect, Rule};
 use crate::tool::{Tool, ALL};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -375,7 +375,7 @@ pub fn resolve(config: &Config, id: &str) -> Option<Agent> {
         .extend(crate::providers::swap::shell_rules());
     agent
         .permissions
-        .extend(own.into_iter().map(Rule::into_builtin));
+        .extend(own.into_iter().map(|r| r.into_builtin_of(Builtin::Agent)));
     if let Some(c) = cfg {
         if let Some(d) = &c.description {
             agent.description = d.clone();
@@ -408,9 +408,11 @@ pub fn resolve(config: &Config, id: &str) -> Option<Agent> {
         .extend(config.policies.iter().filter_map(|p| p.rule()));
     // A read-only run (D97) hides what it refuses; the gate enforces it.
     if crate::permission::read_only() {
-        agent
-            .permissions
-            .extend(read_only_rules().into_iter().map(Rule::into_builtin));
+        agent.permissions.extend(
+            read_only_rules()
+                .into_iter()
+                .map(|r| r.into_builtin_of(Builtin::ReadOnly)),
+        );
     }
     Some(agent)
 }
@@ -752,6 +754,75 @@ mod tests {
 
     fn cfg(v: serde_json::Value) -> Config {
         serde_json::from_value(v).unwrap()
+    }
+
+    /// #371: each set of built-in rules only restricts on its own, so no
+    /// other set (a session's own rules, a read-only run's, the skills'
+    /// asks) lifts what a built-in agent denies itself, and the agent's
+    /// own allows still lift its own `* deny`.
+    #[test]
+    fn no_other_built_in_set_lifts_an_agents_own_deny() {
+        let c = cfg(json!({"permissions": [
+            {"action": "*", "resource": "*", "effect": "allow"}
+        ]}));
+        let with = |id: &str, more: Vec<Rule>| {
+            let mut a = resolve(&c, id).unwrap();
+            a.permissions.extend(more);
+            a.permissions
+        };
+        let read_only = || {
+            read_only_rules()
+                .into_iter()
+                .map(|r| r.into_builtin_of(Builtin::ReadOnly))
+                .collect::<Vec<_>>()
+        };
+        let own = |action: &str| vec![Rule::new(action, "*", Effect::Allow).into_builtin()];
+        // A read-only run allows questions, folders outside and reading:
+        // not for an agent that denies them itself.
+        let rules = with("general", read_only());
+        assert_eq!(evaluate("question", "*", &rules), Effect::Deny);
+        let rules = with("review", read_only());
+        assert_eq!(
+            evaluate("external_directory", "/elsewhere/x", &rules),
+            Effect::Deny
+        );
+        assert_eq!(evaluate("read", "/p/a.rs", &rules), Effect::Allow);
+        // The skills' ask doesn't turn explore's deny into an ask.
+        let rules = with("explore", crate::skill::builtin_rules());
+        assert_eq!(
+            evaluate("shell", "gh issue create --title t", &rules),
+            Effect::Deny
+        );
+        assert_eq!(evaluate("shell", "git status", &rules), Effect::Allow);
+        // A session's own allow, after the read-only run's rules too.
+        let mut more = read_only();
+        more.extend(own("*"));
+        let rules = with("plan", more);
+        assert_eq!(evaluate("edit", "/p/a.rs", &rules), Effect::Deny);
+        assert_eq!(evaluate("bus_send", "x", &rules), Effect::Deny);
+        for (id, action, resource) in [
+            ("plan", "edit", "/p/a.rs"),
+            ("explore", "edit", "/p/a.rs"),
+            ("explore", "shell", "touch x"),
+            ("review", "shell", "touch x"),
+            ("review", "read", "/p/.env"),
+            ("general", "subagent", "explore"),
+        ] {
+            let rules = with(id, own(action));
+            assert_eq!(
+                evaluate(action, resource, &rules),
+                Effect::Deny,
+                "{id} {action}"
+            );
+        }
+        // Rules configured for the agent still override its own.
+        let c = cfg(json!({"agents": {"plan": {"permissions": [
+            {"action": "edit", "resource": "/p/docs/*", "effect": "allow"}
+        ]}}}));
+        let mut rules = resolve(&c, "plan").unwrap().permissions;
+        rules.extend(own("edit"));
+        assert_eq!(evaluate("edit", "/p/docs/a.md", &rules), Effect::Allow);
+        assert_eq!(evaluate("edit", "/p/a.rs", &rules), Effect::Deny);
     }
 
     /// With the built-in skills on, filing or commenting on a GitHub issue

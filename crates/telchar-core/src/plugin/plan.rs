@@ -124,8 +124,10 @@ pub fn scope_to_root(agent: &str, rules: &mut Vec<Rule>, root: &Path, dir: &Path
             if let Ok(rel) = Path::new(&d).strip_prefix(r) {
                 let rel = rel.display().to_string();
                 if !rel.is_empty() {
-                    extra
-                        .push(Rule::new("edit", &format!("{rel}/*"), Effect::Allow).into_builtin());
+                    extra.push(
+                        Rule::new("edit", &format!("{rel}/*"), Effect::Allow)
+                            .into_builtin_of(crate::permission::Builtin::Agent),
+                    );
                 }
             }
         }

@@ -6,7 +6,11 @@
 //! explore/review allowlists) are marked [`Rule::builtin`] and can only
 //! restrict. The list is evaluated with and without them and the stricter
 //! effect wins, so a config-wide allow cannot widen a read-only agent and a
-//! config-wide deny or ask still reaches it.
+//! config-wide deny or ask still reaches it. Built-in rules come in sets
+//! ([`Builtin`]: the agent's, a session's own, the read-only run's, …),
+//! and each set only restricts on its own: one set's allow never lifts
+//! another's deny, so a session's own allow cannot widen plan, explore or
+//! review either (#371).
 
 use crate::wildcard;
 use serde::{Deserialize, Serialize};
@@ -30,6 +34,10 @@ pub struct Rule {
     /// or written to config.
     #[serde(skip)]
     pub builtin: bool,
+    /// Which set of built-in rules it belongs to (see [`Builtin`]); only
+    /// read when [`Rule::builtin`] is set.
+    #[serde(skip)]
+    pub set: Builtin,
     /// A built-in secret guard ([`secret_guards`]): a floor under every
     /// other rule and saved approval. Guards are judged among themselves
     /// (the last matching guard decides), and when that is stricter than
@@ -53,14 +61,22 @@ impl Rule {
             resource: resource.into(),
             effect,
             builtin: false,
+            set: Builtin::Own,
             guard: false,
             policy: None,
         }
     }
 
-    /// This rule marked as a built-in agent rule ([`Rule::builtin`]).
-    pub fn into_builtin(mut self) -> Self {
+    /// This rule marked as a built-in rule ([`Rule::builtin`]) of the
+    /// [`Builtin::Own`] set: a session's own rules.
+    pub fn into_builtin(self) -> Self {
+        self.into_builtin_of(Builtin::Own)
+    }
+
+    /// This rule marked as a built-in rule ([`Rule::builtin`]) of `set`.
+    pub fn into_builtin_of(mut self, set: Builtin) -> Self {
         self.builtin = true;
+        self.set = set;
         self
     }
 
@@ -69,6 +85,27 @@ impl Rule {
         self.guard = true;
         self
     }
+}
+
+/// The sets built-in rules ([`Rule::builtin`]) come in. Within a set the
+/// last matching rule decides, as anywhere, so an agent's `read * allow`
+/// lifts its own `* deny`; across sets each only restricts what the other
+/// rules give, so one set's allow never lifts another set's deny or ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Builtin {
+    /// A session's own rules (OpenCode's `Session.permissions`), and the
+    /// rules a run is held to for the session that made it.
+    #[default]
+    Own,
+    /// A built-in agent's own rules (plan's edit deny and Plan directory
+    /// allowance, the explore and review allowlists, …).
+    Agent,
+    /// A read-only run's rules (D97).
+    ReadOnly,
+    /// Starting a model swap from the shell asks.
+    Swap,
+    /// The built-in skills' rules.
+    Skills,
 }
 
 /// A policy statement from config (OpenCode's `ConfigPolicy`):
@@ -120,6 +157,7 @@ impl Policy {
                 PolicyEffect::Deny => Effect::Deny,
             },
             builtin: false,
+            set: Builtin::Own,
             guard: false,
             policy: Some(self.message.as_deref().unwrap_or(POLICY_MESSAGE).into()),
         })
@@ -200,8 +238,8 @@ fn ignores_case(action: &str) -> bool {
 }
 
 /// The effect of the last rule matching `action` and `resource`; `Ask` if
-/// none. When built-in agent rules are present, the stricter of that and
-/// the same evaluation without them. Secret guards ([`Rule::guard`]) are
+/// none. When built-in rules are present, the strictest of that without
+/// them and that with each set of them ([`Builtin`]). Secret guards ([`Rule::guard`]) are
 /// then a floor (see [`evaluate_layers`]). Policy statements are not rules:
 /// [`Gate`] checks them first.
 pub fn evaluate(action: &str, resource: &str, rules: &[Rule]) -> Effect {
@@ -244,20 +282,38 @@ fn rule_matcher<'a>(action: &'a str, resource: &'a str) -> impl Fn(&Rule) -> boo
 }
 
 /// Whether the ask the rules give `action` on any of `resources` comes from
-/// an ask rule a person answers, in auto mode (D113): the last matching
-/// rule (with the agent's own rules and without them) is an ask, and not
+/// an ask rule a person answers, in auto mode (D113): a rule that decides
+/// it (see [`deciding`]: the last matching rule that isn't built-in, or
+/// the last of a set of built-in rules after it) is an ask, and not
 /// one of the built-in asks auto mode's classifier takes
 /// ([`crate::auto_mode::default_ask`]). Nothing matching is no ask rule.
 fn explicit_ask(action: &str, resources: &[String], layers: &[&[Rule]]) -> bool {
     resources.iter().any(|resource| {
         let matches_rule = rule_matcher(action, resource);
-        let newest_first = || layers.iter().rev().flat_map(|l| l.iter().rev());
-        let asks = |r: Option<&Rule>| {
-            r.is_some_and(|r| r.effect == Effect::Ask && !crate::auto_mode::default_ask(r))
-        };
-        asks(newest_first().find(|r| !r.guard && matches_rule(r)))
-            || asks(newest_first().find(|r| !r.guard && !r.builtin && matches_rule(r)))
+        let hit = |r: &&Rule| !r.guard && matches_rule(r);
+        deciding(layers, &hit)
+            .iter()
+            .any(|r| r.effect == Effect::Ask && !crate::auto_mode::default_ask(r))
     })
+}
+
+/// The rules that decide a request, newest first: the last matching rule
+/// that isn't built-in, and the last matching rule of each set of built-in
+/// rules ([`Builtin`]) that comes after it (each set judged with the other
+/// rules, without the other sets). The answer is the strictest of their
+/// effects, and `Ask` when no rule but built-in ones matches.
+fn deciding<'a>(layers: &[&'a [Rule]], hit: &dyn Fn(&&Rule) -> bool) -> Vec<&'a Rule> {
+    let mut out: Vec<&Rule> = Vec::new();
+    for r in layers.iter().rev().flat_map(|l| l.iter().rev()).filter(hit) {
+        if !r.builtin {
+            out.push(r);
+            break;
+        }
+        if !out.iter().any(|o| o.set == r.set) {
+            out.push(r);
+        }
+    }
+    out
 }
 
 fn evaluate_layers(action: &str, resource: &str, layers: &[&[Rule]]) -> Effect {
@@ -265,26 +321,18 @@ fn evaluate_layers(action: &str, resource: &str, layers: &[&[Rule]]) -> Effect {
     let matches_rule = rule_matcher(action, resource);
     let hit = |r: &&Rule| !r.guard && matches_rule(r);
     let newest_first = || layers.iter().rev().flat_map(|l| l.iter().rev());
-    let all = newest_first()
-        .find(hit)
-        .map(|r| r.effect)
-        .unwrap_or(Effect::Ask);
-    // Built-in agent rules only restrict: take the stricter of the result
-    // with them and without them.
-    let judged = if !layers.iter().any(|l| l.iter().any(|r| r.builtin)) {
-        all
-    } else {
-        let others = newest_first()
-            .filter(|r| !r.builtin)
-            .find(hit)
-            .map(|r| r.effect)
-            .unwrap_or(Effect::Ask);
-        if strictness(others) > strictness(all) {
-            others
-        } else {
-            all
-        }
+    // Built-in rules only restrict, each set on its own: the strictest of
+    // the other rules' answer and each set's answer with them.
+    let deciding = deciding(layers, &hit);
+    let mut judged = match deciding.last() {
+        Some(r) if !r.builtin => r.effect,
+        _ => Effect::Ask,
     };
+    for r in &deciding {
+        if strictness(r.effect) > strictness(judged) {
+            judged = r.effect;
+        }
+    }
     // Secret guards: the last matching one is a floor.
     // Guards name their action literally, so most rules and every other
     // action are passed over without a pattern match.

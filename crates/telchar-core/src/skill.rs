@@ -150,7 +150,10 @@ pub fn builtin_rules() -> Vec<crate::permission::Rule> {
     ["issue create", "issue comment"]
         .iter()
         .flat_map(|cmd| [format!("gh {cmd}*"), format!("gh * {cmd}*")])
-        .map(|pattern| Rule::new("shell", &pattern, Effect::Ask).into_builtin())
+        .map(|pattern| {
+            Rule::new("shell", &pattern, Effect::Ask)
+                .into_builtin_of(crate::permission::Builtin::Skills)
+        })
         .collect()
 }
 
