@@ -1000,8 +1000,10 @@ fn a_listener_is_known_by_its_pid() {
 /// A fake `lsof` in `dir` that does what the file `lsof-mode` there says,
 /// then runs the real one, counting its calls in `calls`: `fail` (an
 /// error, always), `fail N` (an error for the first N calls), `slow`
-/// (never answers; its pid goes to `slow-pids`), `nonzero` (the real
-/// answer, exit 1), `extra` (the real answer and pid 1).
+/// (never answers, nor does the child it starts; both pids go to
+/// `slow-pids`), `nonzero` (the real answer, exit 1), `extra` (the real
+/// answer and pid 1), `extra N` (that for the first N calls), `flood`
+/// (the real answer, 20000 times).
 #[cfg(target_os = "macos")]
 fn fake_lsof(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
@@ -1016,9 +1018,11 @@ mode=$(cat "$here/lsof-mode" 2>/dev/null)
 case "$mode" in
   fail) echo "lsof: something failed" >&2; exit 2;;
   "fail "*) if [ "$n" -le "${mode#fail }" ]; then echo "lsof: something failed" >&2; exit 2; fi;;
-  slow) echo $$ >> "$here/slow-pids"; exec /bin/sleep 30;;
+  slow) echo $$ >> "$here/slow-pids"; /bin/sleep 30 & echo $! >> "$here/slow-pids"; wait; exit 0;;
   nonzero) /usr/sbin/lsof "$@"; echo "lsof: WARNING: something else" >&2; exit 1;;
   extra) /usr/sbin/lsof "$@"; echo 1; exit 0;;
+  "extra "*) if [ "$n" -le "${mode#extra }" ]; then /usr/sbin/lsof "$@"; echo 1; exit 0; fi;;
+  flood) out=$(/usr/sbin/lsof "$@"); awk -v o="$out" 'BEGIN { for (i = 0; i < 20000; i++) print o }'; exit 0;;
 esac
 exec /usr/sbin/lsof "$@"
 "#,
@@ -1074,8 +1078,9 @@ fn runs(pid: u32) -> bool {
 
 /// Issue #355: an lsof that fails once is asked once more, and its second
 /// answer counts; one that names another pid is never asked again; one
-/// that exits non-zero but names the listener is read; a missing one
-/// can't tell.
+/// that exits non-zero but names the listener is read; one that prints
+/// more than is read can't tell; one that can't be run, or has no time
+/// left, isn't run again.
 #[cfg(target_os = "macos")]
 #[test]
 fn lsof_failing_once_is_asked_again_and_another_pid_never() {
@@ -1121,12 +1126,36 @@ fn lsof_failing_once_is_asked_again_and_another_pid_never() {
     lsof_mode(d.path(), "nonzero");
     assert_eq!(listener(port, me), Listener::Is);
 
+    lsof_mode(d.path(), "flood");
+    let a = listener(port, me);
+    assert!(
+        matches!(&a, Listener::Unknown(w) if w.contains("bytes")),
+        "{a:?}"
+    );
+
+    // No time left: no lsof runs.
+    lsof_mode(d.path(), "");
+    let a = super::super::omlx_tunnel::listener_until(port, me, Some(std::time::Instant::now()));
+    assert!(matches!(a, Listener::Unknown(_)), "{a:?}");
+    assert_eq!(lsof_calls(d.path()), 0);
+
+    // An lsof that can't be run isn't tried again after the pause.
     let _f = FakeLsof::set(&d.path().join("nowhere"), std::time::Duration::from_secs(5));
-    assert!(matches!(listener(port, me), Listener::Unknown(_)));
+    let t = std::time::Instant::now();
+    let a = listener(port, me);
+    assert!(
+        matches!(&a, Listener::Unknown(w) if w.contains("can't run")),
+        "{a:?}"
+    );
+    assert!(
+        t.elapsed() < std::time::Duration::from_millis(200),
+        "no retry"
+    );
 }
 
 /// Issue #355: an lsof that doesn't answer is stopped at its timeout,
-/// asked once more, and then can't tell; nothing of it is left running.
+/// asked once more, and then can't tell; nothing of it is left running,
+/// not even a child it started (its whole process group is stopped).
 #[cfg(target_os = "macos")]
 #[test]
 fn a_slow_lsof_is_stopped_and_cant_tell() {
@@ -1157,19 +1186,31 @@ fn a_slow_lsof_is_stopped_and_cant_tell() {
         .lines()
         .filter_map(|l| l.trim().parse().ok())
         .collect();
-    assert_eq!(pids.len(), 2);
-    assert!(pids.iter().all(|p| !runs(*p)), "stopped: {pids:?}");
+    assert_eq!(pids.len(), 4, "two lsofs, each with a child");
+    let mut left = pids.clone();
+    for _ in 0..40 {
+        left.retain(|p| runs(*p));
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(left.is_empty(), "still running: {left:?} of {pids:?}");
     drop(l);
 }
 
 /// Issue #355: when lsof can't tell whether Telchar's own tunnel is still
-/// its ssh's, the key never goes there; a check that fails once is asked
-/// again and the tunnel kept; one that keeps failing replaces the tunnel
-/// with one new ssh, never a second beside it; and one that can't tell
-/// at all leaves no ssh running and no route.
+/// its ssh's, the key never goes there, and the tunnel, which may be
+/// carrying a turn, is neither stopped nor doubled: a check that fails
+/// once is asked again and the route kept; one that keeps failing gives no
+/// route and starts no ssh, and once lsof answers the same tunnel is used
+/// again. Another caller's check that can't tell doesn't stop a tunnel in
+/// use. Only a positive "another process listens" replaces it, with one
+/// new ssh.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_tunnel_lsof_cant_check_never_gets_the_key_or_a_second_ssh() {
+    use super::super::omlx_tunnel as tunnel;
     let _g = ROUTE.lock().await;
     let _stop = StopTunnels;
     let d = tempfile::tempdir().unwrap();
@@ -1191,19 +1232,19 @@ async fn a_tunnel_lsof_cant_check_never_gets_the_key_or_a_second_ssh() {
     let head = peer("node-h", "head-mac", 8000, &["192.0.2.10"]);
     let c = config_with(&[]);
     let pids = d.path().join("pids");
-    // How many fake ssh run, once a stopped one had a moment to go.
+    // The fake ssh that run, once a stopped one had a moment to go.
     let live = |want: usize| {
         let pids = pids.clone();
         async move {
-            let mut n = 0;
+            let mut n = vec![];
             for _ in 0..40 {
                 n = std::fs::read_to_string(&pids)
                     .unwrap_or_default()
                     .lines()
                     .filter_map(|l| l.trim().parse::<u32>().ok())
                     .filter(|p| runs(*p))
-                    .count();
-                if n <= want {
+                    .collect::<Vec<_>>();
+                if n.len() <= want {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1211,49 +1252,72 @@ async fn a_tunnel_lsof_cant_check_never_gets_the_key_or_a_second_ssh() {
             n
         }
     };
+    let no_key = || {
+        let seen = std::fs::read_to_string(d.path().join("seen")).unwrap_or_default();
+        assert!(
+            !seen.to_ascii_lowercase().contains("authorization"),
+            "{seen}"
+        );
+    };
 
     let first = own_tunnel(&c, &places, &head).await.unwrap();
+    let reg = first.tunnel.clone().unwrap();
     assert!(check_current());
     assert_eq!(spawns(d.path()), 1);
 
-    // Fails once: asked again, the tunnel is kept.
+    // Fails once: asked again, the route is kept.
     lsof_mode(&lsof_dir, "fail 1");
     assert!(check_current(), "a check that failed once is asked again");
     assert_eq!(current_base(), Some(first.base()));
-    assert_eq!(spawns(d.path()), 1, "no new ssh");
 
-    // Can't tell at use, nor when the tunnel would be reused: the route is
-    // forgotten, and one new ssh replaces the old one.
-    lsof_mode(&lsof_dir, "fail 4");
-    assert!(!check_current(), "not known to be the tunnel: not used");
-    assert_eq!(current_base(), None);
-    let second = own_tunnel(&c, &places, &head).await.unwrap();
-    assert_ne!(
-        second.tunnel.as_ref().unwrap().local_port,
-        first.tunnel.as_ref().unwrap().local_port
-    );
-    assert_eq!(spawns(d.path()), 2);
-    assert_eq!(live(1).await, 1, "the old ssh was stopped");
-
-    // Can't tell at all: no route, no ssh left, and it says why.
+    // Another caller can't tell while the tunnel is in use: it gets no
+    // tunnel, and the one in use isn't stopped.
     lsof_mode(&lsof_dir, "fail");
-    assert!(!check_current());
-    assert_eq!(current_base(), None);
     let e = own_tunnel(&c, &places, &head).await.unwrap_err();
     assert!(e.contains("couldn't check"), "{e}");
-    assert_eq!(current_base(), None, "nothing to send the key to");
-    assert_eq!(live(0).await, 0, "no ssh left running");
-    let seen = std::fs::read_to_string(d.path().join("seen")).unwrap_or_default();
+    assert_eq!(current_base(), Some(first.base()), "still in use");
     assert!(
-        !seen.to_ascii_lowercase().contains("authorization"),
-        "{seen}"
+        tunnel::answers(reg.local_port).await,
+        "still carrying turns"
     );
+    assert_eq!(live(1).await, vec![reg.ssh_pid]);
 
-    // Once lsof answers again, one tunnel.
+    // Can't tell at use, again and again: no route, nothing sent, no new
+    // ssh, the old one left running.
+    assert!(!check_current(), "not known to be the tunnel: not used");
+    assert_eq!(current_base(), None);
+    for _ in 0..3 {
+        let e = own_tunnel(&c, &places, &head).await.unwrap_err();
+        assert!(e.contains("couldn't check"), "{e}");
+        assert_eq!(current_base(), None, "nothing to send the key to");
+    }
+    assert_eq!(spawns(d.path()), 1, "no second ssh");
+    assert_eq!(live(1).await, vec![reg.ssh_pid]);
+    no_key();
+
+    // lsof answers again: the same tunnel.
     lsof_mode(&lsof_dir, "");
-    own_tunnel(&c, &places, &head).await.unwrap();
+    let again = own_tunnel(&c, &places, &head).await.unwrap();
+    assert_eq!(again.tunnel, Some(reg.clone()));
     assert!(check_current());
-    assert_eq!(live(1).await, 1);
+    assert_eq!(spawns(d.path()), 1);
+
+    // Another process listens too: the route is forgotten and the tunnel
+    // replaced by one new ssh.
+    lsof_mode(&lsof_dir, "extra 2");
+    assert!(!check_current());
+    assert_eq!(current_base(), None);
+    let fresh = own_tunnel(&c, &places, &head).await.unwrap();
+    let fresh_reg = fresh.tunnel.clone().unwrap();
+    assert_ne!(fresh_reg.local_port, reg.local_port);
+    assert_eq!(spawns(d.path()), 2);
+    assert_eq!(
+        live(1).await,
+        vec![fresh_reg.ssh_pid],
+        "the old ssh was stopped"
+    );
+    assert!(check_current());
+    no_key();
 }
 
 /// Review of #317: Telchar's own tunnel starts, is reused, and stops with
