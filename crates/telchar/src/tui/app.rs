@@ -5992,10 +5992,11 @@ fn replay_marked(
 /// ([`replay_marked`]), each prompt read with the mark Telchar
 /// recorded with it (D113, #335), a native window's copy with that of the
 /// prompt it copies (#340), the cards of the session's bucket where each
-/// item was made (D106).
+/// item was made (D106), and the session's todo list after the call that
+/// wrote it, as the turn showed it (#370).
 pub fn reloaded(s: &telchar_core::session::Session) -> Vec<Entry> {
     let owner = s.bucket_owner().unwrap_or(&s.id).to_string();
-    replay_marked(
+    let mut out = replay_marked(
         &s.messages,
         s.seqs(),
         &s.sources(),
@@ -6003,7 +6004,25 @@ pub fn reloaded(s: &telchar_core::session::Session) -> Vec<Entry> {
         &s.artifact_history(),
         &s.id,
         &owner,
-    )
+    );
+    with_todos(&mut out, &s.messages, &s.todos);
+    out
+}
+
+/// Put the todo list in a replayed transcript: after the `todowrite` call
+/// that wrote it ([`telchar_core::tool::todo::latest`]), else last. An
+/// empty list shows nothing.
+fn with_todos(out: &mut Vec<Entry>, messages: &[telchar_ai::Message], todos: &[Todo]) {
+    if todos.is_empty() {
+        return;
+    }
+    let at = telchar_core::tool::todo::latest(messages)
+        .and_then(|(id, _)| {
+            out.iter()
+                .rposition(|e| matches!(e, Entry::Tool(t) if t.id == id))
+        })
+        .map_or(out.len(), |i| i + 1);
+    out.insert(at, Entry::Todos(todos.to_vec()));
 }
 
 /// A stored prompt that is exactly a transport's frame for a message from
