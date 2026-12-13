@@ -3518,6 +3518,8 @@ async fn run_in(
             _ => None,
         })
         .collect();
+    // `-m` or `--agent`: the user's choice (#370).
+    let flags_chose = opts.agent.is_some() || opts.model.is_some();
     let mut r = Runner {
         app: App::new(),
         loaded,
@@ -3683,6 +3685,13 @@ async fn run_in(
         });
     }
     let first = r.make(opts.resume.clone())?;
+    // `-m` or `--agent` is the user's choice: a continued session records
+    // it, as the picker does; a plain `-s` records nothing (#370).
+    if opts.resume.is_some() && flags_chose {
+        if let Some(db) = open_store() {
+            let _ = db.set_selection(&first.id, &first.agent.id, &first.model_spec);
+        }
+    }
     r.install(first, opts.resume.is_some());
     r.join_bus();
     r.join_tailbus().await;

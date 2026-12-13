@@ -8733,6 +8733,19 @@ mod tests {
         let r = c.request("session/set_config_option", model).await;
         assert!(r.get("error").is_none(), "{r}");
         assert_eq!(stored(), ("build".into(), "fake/other".into()));
+        // A switch made during a turn that is then cancelled: the cancel's
+        // rebuild applies it, and records it.
+        let pid = c.call("session/prompt", prompt("run it")).await;
+        c.wait(|m| m["method"] == "session/request_permission")
+            .await;
+        let back = json!({"sessionId": sid, "configId": "model", "value": "fake/m"});
+        let r = c.request("session/set_config_option", back).await;
+        assert!(r.get("error").is_none(), "{r}");
+        assert_eq!(stored().1, "fake/other", "waits for the turn");
+        c.notify("session/cancel", json!({"sessionId": sid})).await;
+        let (done, _) = c.until(pid, |_| None).await;
+        assert_eq!(done["result"]["stopReason"], "cancelled");
+        assert_eq!(stored(), ("build".into(), "fake/m".into()));
     }
 
     /// #370: a loaded session's todo list is the history's latest (todos
@@ -8762,11 +8775,25 @@ mod tests {
                 }],
             },
         };
+        // Ids repeat across turns (`call_0`): the list goes after the call
+        // that wrote it, not after a later row with the same id.
+        let read = Record::Message {
+            message: Message {
+                role: telchar_ai::Role::Assistant,
+                parts: vec![telchar_ai::Part::tool_call(
+                    "call_0",
+                    "read",
+                    json!({"path": "notes.txt"}),
+                )],
+            },
+        };
         for r in [
-            call("call_1", "first"),
-            result("call_1"),
-            call("call_2", "second"),
-            result("call_2"),
+            call("call_0", "first"),
+            result("call_0"),
+            call("call_0", "second"),
+            result("call_0"),
+            read,
+            result("call_0"),
         ] {
             db.append("ses_todos", &r).unwrap();
         }
@@ -8829,11 +8856,23 @@ mod tests {
         );
         match (&entries[at - 1], &entries[at]) {
             (crate::tui::Entry::Tool(t), crate::tui::Entry::Todos(list)) => {
-                assert_eq!(t.id, "call_2");
+                assert_eq!((t.id.as_str(), t.name.as_str()), ("call_0", "todowrite"));
                 assert_eq!(list[0].content, "second");
             }
             other => panic!("{other:?}"),
         }
+        let tools: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| match e {
+                crate::tui::Entry::Tool(t) => Some(t.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools, ["todowrite", "todowrite", "read"]);
+        assert!(
+            matches!(&entries[at + 1], crate::tui::Entry::Tool(t) if t.name == "read"),
+            "{entries:?}"
+        );
     }
 
     /// The config a session of the fake model is opened with outside ACP.

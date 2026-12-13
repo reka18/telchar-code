@@ -1200,7 +1200,7 @@ impl Session {
         // The todo list the history last left, whichever process wrote it
         // (#370): todos aren't stored as such.
         let todos = tool::todo::latest(&messages)
-            .map(|(_, t)| t)
+            .map(|w| w.todos)
             .unwrap_or_default();
         let unbilled = match (&store, stored) {
             (Some(st), true) => stored_unbilled(st, &id, &usage),
@@ -1990,8 +1990,11 @@ impl Session {
                 self.instruction = crate::instruction_state::fold(&entries);
                 // The other process's todo calls are in the history now:
                 // its list is the session's, and the panels show it
-                // (#370). None in the history keeps the list there is.
-                if let Some((_, todos)) = tool::todo::latest(&self.messages) {
+                // (#370). None in the history (compacted away, or a native
+                // window) keeps the list there is, where a session opened
+                // on the same history starts with none: the two disagree
+                // until a call writes one.
+                if let Some(todos) = tool::todo::latest(&self.messages).map(|w| w.todos) {
                     if todos != self.todos {
                         self.todos = todos;
                         sink.todos(&self.todos);

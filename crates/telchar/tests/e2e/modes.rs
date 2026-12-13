@@ -196,3 +196,47 @@ async fn auto_mode_prints_the_defaults_and_the_global_lists() {
         out.stderr
     );
 }
+
+// #370: Shift+Tab into Plan mid-turn waits for the turn's end (D43), and
+// is the user's choice then: the session records the plan agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_chosen_mid_turn_is_recorded_at_its_end() {
+    use crate::model::{Reply, M};
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("T")
+            .then(
+                "wait",
+                M::tools().and(M::prompt("wait a bit")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "sleep 2", "description": "wait"}),
+                ),
+            )
+            .then(
+                "done",
+                M::tools().and(M::prompt("wait a bit")).and(M::step(1)),
+                Reply::text("Waited fine."),
+            ),
+    )
+    .await;
+    e.config(
+        &m.url,
+        json!({"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}),
+    );
+    let Some(mut ui) = Ui::start(&e, "--prompt 'wait a bit'") else {
+        return;
+    };
+    ui.wait_for("Running a command").await;
+    ui.send(SHIFT_TAB).await;
+    ui.wait_on_screen("plan").await;
+    ui.wait_for("Waited fine.").await;
+    ui.wait_idle().await;
+    // The plan agent is in the header once the turn is over.
+    ui.wait_on_screen("Plan · fake/m · ⏸ plan mode on").await;
+    ui.quit().await;
+    let list = e.store().list(None, false).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].agent, "plan");
+}

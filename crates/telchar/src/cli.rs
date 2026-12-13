@@ -5408,6 +5408,9 @@ async fn run_one(cwd: PathBuf, args: RunArgs) -> Result<()> {
         loaded.config.overrides.extend(n.rules.iter().cloned());
     }
     let media = media_files;
+    // An agent or model given on the command line is the user's choice:
+    // a continued session records it, as the picker does (#370).
+    let chosen = args.agent.is_some() || args.model.is_some() || args.effort.is_some();
     let (mut agent_arg, mut model_arg) = (args.agent, args.model);
     let mut native: Option<(String, String)> = None;
     let mut custom: Option<(command::Command, String)> = None;
@@ -5504,6 +5507,11 @@ async fn run_one(cwd: PathBuf, args: RunArgs) -> Result<()> {
             open(Some(spec), db)?
         }
     };
+    if chosen && resume.is_some() {
+        if let Ok(db) = open_store() {
+            let _ = db.set_selection(&session.id, &session.agent.id, &session.model_spec);
+        }
+    }
     // A background agent's prompt between turns is asked as the turn's
     // are: refused unless --auto approves it (D109, Q2).
     session.answer_claude_between_turns();
