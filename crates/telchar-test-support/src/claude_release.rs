@@ -141,7 +141,9 @@ for line in sys.stdin:
 /// The fake `claude` the installer puts in place. Its login is a file in
 /// `$HOME`: `auth login` makes it, `auth status` checks it (after making
 /// `$HOME/auth-status-started` and sleeping as many seconds as
-/// `$HOME/auth-status-waits` says, when that file is there). Started as
+/// `$HOME/auth-status-waits` says, when that file is there; `--version`
+/// does the same once with `$HOME/version-waits` and
+/// `$HOME/version-started`). Started as
 /// Telchar starts Claude Code (stream-json), it answers the login check
 /// with `python3`.
 pub fn fake_claude(version: &str) -> String {
@@ -152,7 +154,9 @@ for a in "$@"; do
   if [ "$a" = "stream-json" ]; then exec python3 -I -B -c '{stream}' "{version}"; fi
 done
 case "$1" in
---version) echo "{version} (Claude Code)" ;;
+--version)
+  if [ -f "$HOME/version-waits" ]; then w=$(cat "$HOME/version-waits"); rm -f "$HOME/version-waits"; : > "$HOME/version-started"; sleep "$w"; fi
+  echo "{version} (Claude Code)" ;;
 auth)
   case "$2" in
   status)

@@ -489,6 +489,50 @@ async fn ctrl_c_before_the_login_menu_is_drawn_stops_there() {
     assert!(s.installed(), "the install itself finished");
 }
 
+/// A Ctrl-C during the installed copy's version check (in `/login`)
+/// says the copy is installed and to try again, and "Press Enter to go
+/// back" still waits, so that message stays readable (#363).
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_at_the_final_version_check_still_waits_to_go_back() {
+    let Some(s) = Setup::new() else { return };
+    // The installed copy's first `--version` waits (until the Ctrl-C).
+    std::fs::write(s.e.home.join("version-waits"), "15").unwrap();
+    let Some(mut ui) = s.ui("") else { return };
+    ui.wait_for("fake/m").await;
+    ui.send(b"/login\r").await;
+    ui.wait_for("type to filter").await;
+    ui.send(b"claude").await;
+    ui.wait_for("Claude Pro/Max (Claude Code)").await;
+    ui.send(b"\r").await;
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"\r").await;
+    ui.wait_for("Install it? [y/N]").await;
+    ui.send(b"y\r").await;
+    let started = s.e.home.join("version-started");
+    let waited = std::time::Instant::now();
+    while !started.exists() {
+        assert!(
+            waited.elapsed() < std::time::Duration::from_secs(30),
+            "the installed copy's --version never ran"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    ui.send(b"\x03").await;
+    ui.wait_for("its version check").await;
+    ui.wait_for("was stopped. Run the same command again").await;
+    ui.wait_for("Press Enter to go back to Telchar").await;
+    ui.wait_still(std::time::Duration::from_millis(500)).await;
+    let shown = crate::tui::plain(&ui.screen);
+    assert!(!shown.contains("did not report its version"), "{shown}");
+    assert!(
+        !shown.contains("Claude wasn't set up"),
+        "went back without waiting"
+    );
+    ui.send(b"\r").await;
+    ui.wait_for("Claude wasn't set up").await;
+    assert!(s.installed(), "the install itself finished");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_at_the_uis_terminal_prompt_installs_nothing_and_waits_to_go_back() {
     let Some(s) = Setup::new() else { return };

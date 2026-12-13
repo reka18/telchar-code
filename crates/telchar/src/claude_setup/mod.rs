@@ -115,6 +115,9 @@ struct Hooks {
     key: Option<PathBuf>,
     codesign: Option<PathBuf>,
     root: bool,
+    /// A unit test's stand-in for Ctrl-C: pressed while this file exists.
+    /// Never read from the environment.
+    stop_file: Option<PathBuf>,
 }
 
 fn hooks() -> Hooks {
@@ -127,6 +130,7 @@ fn hooks() -> Hooks {
         key: var("TELCHAR_CLAUDE_TEST_KEY").map(PathBuf::from),
         codesign: var("TELCHAR_CLAUDE_TEST_CODESIGN").map(PathBuf::from),
         root: var("TELCHAR_CLAUDE_TEST_ROOT").is_some(),
+        stop_file: None,
     }
 }
 
@@ -339,6 +343,15 @@ impl Tty {
             _interrupts: Interrupts::catch(),
         })
     }
+
+    /// "Press Enter to go back": waits for a key even when a Ctrl-C was
+    /// pressed before it (that one was for the step it stopped, and the
+    /// message that step printed must stay readable). A Ctrl-C here goes
+    /// back too.
+    pub fn pause(&mut self, prompt: &str) {
+        clear_stop();
+        let _ = self.ask(prompt);
+    }
 }
 
 impl Term for Tty {
@@ -472,6 +485,24 @@ impl Setup {
     }
 
     /// The `claude` this setup finds.
+    /// Whether Ctrl-C was pressed and not yet acted on.
+    fn stopped(&self) -> bool {
+        match &self.hooks.stop_file {
+            Some(f) => f.exists(),
+            None => stopped(),
+        }
+    }
+
+    /// Forget a Ctrl-C that has been acted on.
+    fn clear_stop(&self) {
+        match &self.hooks.stop_file {
+            Some(f) => {
+                let _ = std::fs::remove_file(f);
+            }
+            None => clear_stop(),
+        }
+    }
+
     pub fn find(&self) -> Option<Found> {
         telchar_ai::claude_agent::locate(&self.env)
     }
@@ -480,6 +511,14 @@ impl Setup {
 /// The subscription path at the terminal: install Claude Code when it's
 /// missing (after the confirmation), then sign it in.
 pub async fn subscription(term: &mut dyn Term, setup: &Setup, picked: Picked) -> Outcome {
+    let o = subscription_steps(term, setup, picked).await;
+    // Every Ctrl-C has been acted on by now: none is left to skip what the
+    // caller asks next.
+    setup.clear_stop();
+    o
+}
+
+async fn subscription_steps(term: &mut dyn Term, setup: &Setup, picked: Picked) -> Outcome {
     let found = match setup.find() {
         Some(f) => f,
         None => match install_with_retry(term, setup, &picked).await {
@@ -488,7 +527,7 @@ pub async fn subscription(term: &mut dyn Term, setup: &Setup, picked: Picked) ->
             None => return Outcome::Stopped,
         },
     };
-    login(term, &found)
+    login(term, &found, &|| setup.stopped())
 }
 
 /// For a headless agent (the wizard): Claude Code installed when it's
@@ -501,6 +540,19 @@ pub async fn install_for_agent(
     setup: &Setup,
     picked: Picked,
 ) -> Result<Found, ForAgent> {
+    let r = install_for_agent_steps(term, setup, picked).await;
+    // The wizard's next step (the token) isn't a question that could act
+    // on a Ctrl-C, and its "Press Enter to go back" must wait: none is
+    // left pending.
+    setup.clear_stop();
+    r
+}
+
+async fn install_for_agent_steps(
+    term: &mut dyn Term,
+    setup: &Setup,
+    picked: Picked,
+) -> Result<Found, ForAgent> {
     let found = match setup.find() {
         Some(f) => f,
         None => match install_with_retry(term, setup, &picked).await {
@@ -509,11 +561,7 @@ pub async fn install_for_agent(
             _ => return Err(ForAgent::Stopped),
         },
     };
-    // The wizard's next step (the token) isn't a question that could act
-    // on a Ctrl-C pressed since: it's forgotten, as before #363, so its
-    // "Press Enter to go back" still waits.
-    clear_stop();
-    if let Some(why) = version_problem(&found) {
+    if let Some(why) = version_problem_in(&found, INSTALLED_CHECK_LIMIT, &|| setup.stopped()) {
         term.say(&why);
         return Err(ForAgent::TooOld(why));
     }
@@ -533,8 +581,49 @@ pub enum ForAgent {
 /// minimum (or unknown), with `brew upgrade claude-code` for a Homebrew
 /// cask and `claude update` otherwise.
 pub fn version_problem(found: &Found) -> Option<String> {
-    let version = reported_version(&found.path).ok();
+    version_problem_in(found, INSTALLED_CHECK_LIMIT, &stopped)
+}
+
+/// How long an installed copy's `claude --version` may take: its first
+/// run after an install can be slow, and giving up on a working copy
+/// would wrongly say Claude wasn't set up.
+const INSTALLED_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// [`version_problem`] with `--version` given `limit`. A check that
+/// didn't finish (it ran out of time, or a Ctrl-C ended it) says Claude
+/// Code is installed and to try again, not that it reported no version.
+fn version_problem_in(
+    found: &Found,
+    limit: std::time::Duration,
+    stop: &dyn Fn() -> bool,
+) -> Option<String> {
+    let version = match reported_version_within(&found.path, limit) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            let unfinished = if timed_out(&e) {
+                Some(format!("didn't finish within {} seconds", limit.as_secs()))
+            } else if stop() {
+                Some("was stopped".to_string())
+            } else {
+                None
+            };
+            if let Some(how) = unfinished {
+                return Some(format!(
+                    "Claude Code is installed at {}, but its version check ({} --version) {how}. Run the same command again to finish setting it up.",
+                    found.path.display(),
+                    found.path.display(),
+                ));
+            }
+            None
+        }
+    };
     telchar_ai::claude_agent::probe::version_error_at(version.as_deref(), &found.path)
+}
+
+/// Whether `e` is [`output_within`]'s time limit.
+fn timed_out(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
 }
 
 /// Install, offering after a failure to try again, the API, or the manual
@@ -557,7 +646,7 @@ async fn install_with_retry(
             // A Ctrl-C during the attempt ended it (or came as it failed):
             // the failure below is its answer, and the questions after it
             // wait for one of their own.
-            clear_stop();
+            setup.clear_stop();
         }
         match r {
             Ok(f) => return Some(Ok(f)),
@@ -882,9 +971,19 @@ pub async fn install(
         return Ok(f);
     }
     let failed = |step: &str, e: anyhow::Error| Failure::Failed(format!("{step}: {e:#}"));
+    let stop = || setup.stopped();
+    // A check that a Ctrl-C ended (it reaches the check too) is the
+    // Ctrl-C's doing: it stops, not a signature or version failure.
+    let failed_unless_stopped = |step: &str, e: anyhow::Error| {
+        if setup.stopped() {
+            Failure::Declined
+        } else {
+            failed(step, e)
+        }
+    };
     term.say("Looking up the newest Claude Code release…");
     let client = release::client(&setup.base).map_err(|e| failed("downloading", e))?;
-    let version = release::latest(&client, &setup.base, &stopped)
+    let version = release::latest(&client, &setup.base, &stop)
         .await
         .map_err(|e| failed("finding the newest release", e))?;
     if let Some(why) = telchar_ai::claude_agent::probe::version_error(Some(&version)) {
@@ -892,7 +991,7 @@ pub async fn install(
             "the newest release on downloads.claude.ai is {version}, which Telchar can't use: {why} Nothing was downloaded."
         )));
     }
-    let (manifest, signature) = release::manifest(&client, &setup.base, &version, &stopped)
+    let (manifest, signature) = release::manifest(&client, &setup.base, &version, &stop)
         .await
         .map_err(|e| failed("downloading the release manifest", e))?;
     let key = trusted_key(&setup.hooks).map_err(|e| failed("reading Anthropic's key", e))?;
@@ -930,16 +1029,14 @@ pub async fn install(
         build.version,
         megabytes(build.size)
     ));
-    release::download(
-        &client,
-        &url,
-        &binary,
-        build.size,
-        &build.checksum,
-        &stopped,
-    )
-    .await
-    .map_err(|e| failed("downloading Claude Code", e))?;
+    release::download(&client, &url, &binary, build.size, &build.checksum, &stop)
+        .await
+        .map_err(|e| failed("downloading Claude Code", e))?;
+    // A Ctrl-C as the download ended stops here: nothing is installed
+    // (the download folder and the lock go with this return).
+    if setup.stopped() {
+        return Err(Failure::Declined);
+    }
     term.say("Checked its SHA256 against the signed manifest.");
     #[cfg(unix)]
     {
@@ -949,10 +1046,14 @@ pub async fn install(
     }
     if cfg!(target_os = "macos") {
         codesign(&binary, setup.hooks.codesign.as_deref())
-            .map_err(|e| failed("checking its code signature", e))?;
+            .map_err(|e| failed_unless_stopped("checking its code signature", e))?;
         term.say("Checked its code signature (Anthropic PBC).");
     }
-    let reported = reported_version(&binary).map_err(|e| failed("running it", noexec(e, &dir)))?;
+    let reported = reported_version_within(&binary, CHECK_LIMIT)
+        .map_err(|e| failed_unless_stopped("running it", noexec(e, &dir)))?;
+    if setup.stopped() {
+        return Err(Failure::Declined);
+    }
     if reported != build.version {
         return Err(Failure::Failed(format!(
             "checking its version: it reports {reported:?}, not {}",
@@ -964,7 +1065,7 @@ pub async fn install(
     ));
     // A Ctrl-C since the download ended stops before anything is
     // installed (`claude install` itself ignores it in Telchar).
-    if stopped() {
+    if setup.stopped() {
         return Err(Failure::Declined);
     }
     let mut cmd = std::process::Command::new(&binary);
@@ -1028,7 +1129,10 @@ fn output_within(
         .stderr(Stdio::piped());
     let mut child = crate::upgrade::retry_while_busy(|| cmd.spawn())?;
     // Read both pipes on their own threads so a chatty child can't fill
-    // one and stall; a grandchild holding a pipe open can't hold this up.
+    // one and stall. The caller isn't held up past `limit` (and about a
+    // second after the child exits) by a grandchild that keeps a pipe
+    // open: that grandchild, and the thread reading its pipe, live on
+    // until it closes the pipe.
     let drain = |p: Option<Box<dyn Read + Send>>| {
         let (tx, rx) = std::sync::mpsc::channel();
         if let Some(mut p) = p {
@@ -1044,8 +1148,14 @@ fn output_within(
     let err = drain(child.stderr.take().map(|p| Box::new(p) as _));
     let started = std::time::Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
         }
         if started.elapsed() >= limit {
             let _ = child.kill();
@@ -1061,8 +1171,11 @@ fn output_within(
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
+    // What the pipes held, waiting at most a second in all for them to
+    // close.
+    let closed_by = std::time::Instant::now() + std::time::Duration::from_secs(1);
     let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
-        rx.recv_timeout(std::time::Duration::from_secs(1))
+        rx.recv_timeout(closed_by.saturating_duration_since(std::time::Instant::now()))
             .unwrap_or_default()
     };
     Ok(std::process::Output {
@@ -1095,12 +1208,10 @@ fn codesign(binary: &Path, program: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// The version `<binary> --version` reports (`2.1.341 (Claude Code)`).
-fn reported_version(binary: &Path) -> Result<String> {
-    let out = output_within(
-        std::process::Command::new(binary).arg("--version"),
-        CHECK_LIMIT,
-    )?;
+/// The version `<binary> --version` reports (`2.1.341 (Claude Code)`)
+/// within `limit`.
+fn reported_version_within(binary: &Path, limit: std::time::Duration) -> Result<String> {
+    let out = output_within(std::process::Command::new(binary).arg("--version"), limit)?;
     if !out.status.success() {
         return Err(anyhow!("{} --version failed", binary.display()));
     }
@@ -1145,9 +1256,10 @@ pub const LOGIN_ROWS: [(&str, &str); 2] = [
     ),
 ];
 
-/// Sign in a working `claude`: its version checked first.
-pub fn login(term: &mut dyn Term, found: &Found) -> Outcome {
-    if let Some(why) = version_problem(found) {
+/// Sign in a working `claude`: its version checked first (`stop`: whether
+/// a Ctrl-C ended that check).
+fn login(term: &mut dyn Term, found: &Found, stop: &dyn Fn() -> bool) -> Outcome {
+    if let Some(why) = version_problem_in(found, INSTALLED_CHECK_LIMIT, stop) {
         term.say(&why);
         return Outcome::Stopped;
     }

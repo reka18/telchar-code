@@ -233,6 +233,12 @@ impl Ui {
     }
 
     /// Read output until `text` is drawn (after what was read before).
+    ///
+    /// It also matches older text still on the terminal as drawn (an
+    /// earlier prompt with the same words, not yet scrolled away), so it
+    /// can return before the expected step has drawn anything: wait for
+    /// text only that step draws, such as its last row with its prompt
+    /// (#363). A traced UI's log says where each wait matched.
     pub(crate) async fn wait_for(&mut self, text: &str) {
         let began = std::time::Instant::now();
         let mut buf = [0u8; 8192];

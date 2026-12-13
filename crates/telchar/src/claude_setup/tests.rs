@@ -107,6 +107,7 @@ impl World {
                 key: Some(key_file),
                 codesign: Some(codesign),
                 root: false,
+                stop_file: Some(root.join("ctrl-c")),
             },
         };
         World {
@@ -737,11 +738,11 @@ fn a_logged_in_claude_goes_straight_through_and_an_old_one_is_told_to_update() {
         fallback: false,
     };
     let mut t = FakeTerm::new(&[]);
-    assert_eq!(login(&mut t, &f), Outcome::SignedIn(f.clone()));
+    assert_eq!(login(&mut t, &f, &|| false), Outcome::SignedIn(f.clone()));
     assert!(t.asked.is_empty());
     telchar_test_support::write_executable(&p, "#!/bin/sh\necho '2.0.1 (Claude Code)'\n");
     let mut t = FakeTerm::new(&[]);
-    assert_eq!(login(&mut t, &f), Outcome::Stopped);
+    assert_eq!(login(&mut t, &f, &|| false), Outcome::Stopped);
     assert!(t.said.contains("Run `claude update`"), "{}", t.said);
 }
 
@@ -759,6 +760,7 @@ fn the_manual_steps_name_anthropics_line_and_homebrew_only_with_brew() {
 fn with_no_hooks_set_the_real_server_and_key_are_used() {
     let h = Hooks::default();
     assert!(h.base.is_none() && h.key.is_none() && h.codesign.is_none() && !h.root);
+    assert!(h.stop_file.is_none());
     assert_eq!(trusted_key(&h).unwrap().fingerprint(), FINGERPRINT);
 }
 
@@ -962,6 +964,27 @@ fn a_hung_check_is_killed_at_its_limit() {
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
     assert!(e.to_string().contains("didn't finish within"), "{e}");
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    // A grandchild left holding the pipes doesn't hold the caller up past
+    // the limit (it ends on its own, 3 seconds in).
+    let parent = script("parent", "sleep 3 & exec sleep 30");
+    let started = std::time::Instant::now();
+    let e = output_within(
+        &mut std::process::Command::new(&parent),
+        std::time::Duration::from_millis(300),
+    )
+    .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    // Nor once the child itself has exited.
+    let leaves = script("leaves", "sleep 3 & exit 0");
+    let started = std::time::Instant::now();
+    let out = output_within(
+        &mut std::process::Command::new(&leaves),
+        std::time::Duration::from_secs(20),
+    )
+    .unwrap();
+    assert!(out.status.success());
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
     let quick = script(
         "quick",
         "echo \"2.1.300 (Claude Code)\"; echo warn >&2; exit 0",
@@ -977,7 +1000,10 @@ fn a_hung_check_is_killed_at_its_limit() {
         "2.1.300 (Claude Code)\n"
     );
     assert_eq!(String::from_utf8_lossy(&out.stderr), "warn\n");
-    assert!(reported_version(&quick).unwrap() == "2.1.300");
+    assert_eq!(
+        reported_version_within(&quick, CHECK_LIMIT).unwrap(),
+        "2.1.300"
+    );
     // Standard input is closed: a check that reads it ends.
     let reads = script("reads", "cat; echo done");
     let out = output_within(
@@ -986,6 +1012,120 @@ fn a_hung_check_is_killed_at_its_limit() {
     )
     .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+}
+
+/// The test's stand-in for a pending Ctrl-C.
+fn stop_file(w: &World) -> PathBuf {
+    w.setup.hooks.stop_file.clone().unwrap()
+}
+
+/// A Ctrl-C while the downloaded binary's `--version` runs (it ends that
+/// check too) stops the install: nothing is installed, and it isn't
+/// reported as a version failure (#363).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ctrl_c_during_the_version_check_stops_without_a_failure() {
+    let w = World::new();
+    let pressed = stop_file(&w);
+    let binary = format!(
+        "#!/bin/sh\n# {}\ncase \"$1\" in --version) : > '{}'; exit 130 ;; *) : > \"$HOME/installer-ran\" ;; esac\n",
+        w.marker,
+        pressed.display()
+    );
+    w.server.release(&w.key, VERSION, binary.as_bytes());
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup, &Picked(())).await;
+    assert_eq!(r, Err(Failure::Declined));
+    assert_eq!(w.installer_ran(), None, "the installer ran");
+    // With no Ctrl-C, the same failing check is a failure, as before.
+    std::fs::remove_file(&pressed).unwrap();
+    let binary = format!("#!/bin/sh\n# {}\nexit 1\n", w.marker);
+    w.server.release(&w.key, VERSION, binary.as_bytes());
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup, &Picked(())).await;
+    w.refused(r, "running it");
+}
+
+/// On a Mac, a Ctrl-C while `codesign` checks the download (it ends
+/// codesign, which then says nothing) stops: it's never reported as a
+/// bad signature. A real bad signature still is.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ctrl_c_during_codesign_is_no_signature_alarm() {
+    let mut w = World::new();
+    let pressed = stop_file(&w);
+    let interrupted = w.home.join("codesign-interrupted");
+    telchar_test_support::write_executable(
+        &interrupted,
+        format!("#!/bin/sh\n: > '{}'\nexit 1\n", pressed.display()),
+    );
+    w.setup.hooks.codesign = Some(interrupted);
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup, &Picked(())).await;
+    assert_eq!(r, Err(Failure::Declined));
+    assert_eq!(w.installer_ran(), None, "the installer ran");
+    std::fs::remove_file(&pressed).unwrap();
+    let bad = fake::fake_codesign(&w.home, &w.home.join("bad.log"), false);
+    w.setup.hooks.codesign = Some(bad);
+    let r = install(&mut FakeTerm::new(&[Some("y")]), &w.setup, &Picked(())).await;
+    w.refused(r, "isn't signed by Anthropic PBC");
+}
+
+/// A `claude` on PATH whose `--version` is ended by a Ctrl-C.
+fn claude_stopped_at_version(w: &World) {
+    telchar_test_support::write_executable(
+        w.setup.env["PATH"].clone() + "/claude",
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version) : > '{}'; exit 130 ;; esac\nexit 1\n",
+            stop_file(w).display()
+        ),
+    );
+}
+
+/// A Ctrl-C during the final version check stops with what is true (the
+/// copy is installed; run the command again) and leaves no Ctrl-C
+/// pending, so "Press Enter to go back" afterwards still waits (#363).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_subscription_and_the_agent_install_leave_no_ctrl_c_pending() {
+    let w = World::new();
+    claude_stopped_at_version(&w);
+    let mut t = FakeTerm::new(&[]);
+    assert_eq!(
+        subscription(&mut t, &w.setup, Picked(())).await,
+        Outcome::Stopped
+    );
+    assert!(t.said.contains("Claude Code is installed at"), "{}", t.said);
+    assert!(t.said.contains("was stopped"), "{}", t.said);
+    assert!(!t.said.contains("did not report"), "{}", t.said);
+    assert!(!stop_file(&w).exists(), "a Ctrl-C was left pending");
+    let mut t = FakeTerm::new(&[]);
+    let r = install_for_agent(&mut t, &w.setup, Picked(())).await;
+    assert!(
+        matches!(&r, Err(ForAgent::TooOld(why)) if why.contains("was stopped")),
+        "{r:?}"
+    );
+    assert!(!stop_file(&w).exists(), "a Ctrl-C was left pending");
+}
+
+/// An installed copy whose `--version` doesn't finish isn't said to have
+/// reported no version: it's installed, and the check is to be run again.
+#[cfg(unix)]
+#[test]
+fn an_unfinished_version_check_says_the_copy_is_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = dir.path().join("claude");
+    telchar_test_support::write_executable(&slow, "#!/bin/sh\nexec sleep 30\n");
+    let found = Found {
+        path: slow.clone(),
+        fallback: false,
+    };
+    let why = version_problem_in(&found, std::time::Duration::from_millis(300), &|| false).unwrap();
+    assert!(
+        why.contains(&format!("installed at {}", slow.display())),
+        "{why}"
+    );
+    assert!(why.contains("didn't finish within"), "{why}");
+    assert!(why.contains("Run the same command again"), "{why}");
+    // One that fails outright reported no version, as before.
+    telchar_test_support::write_executable(&slow, "#!/bin/sh\nexit 1\n");
+    let why = version_problem_in(&found, std::time::Duration::from_secs(20), &|| false).unwrap();
+    assert!(why.contains("did not report its version"), "{why}");
 }
 
 #[test]
@@ -1149,7 +1289,7 @@ async fn a_cask_below_the_minimum_is_told_to_brew_upgrade() {
         other => panic!("{other:?}"),
     };
     let mut t = FakeTerm::new(&[]);
-    assert_eq!(login(&mut t, &found), Outcome::Stopped);
+    assert_eq!(login(&mut t, &found, &|| false), Outcome::Stopped);
     assert!(t.said.contains("2.0.1 is too old"), "{}", t.said);
     assert!(
         t.said.contains("Run `brew upgrade claude-code`."),
