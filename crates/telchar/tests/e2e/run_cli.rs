@@ -485,7 +485,9 @@ async fn unknown_commands_and_missing_sessions_fail_cleanly() {
 /// (the UI and its automation scheduler on first run) failed with
 /// "database is locked", and the UI then ran without saving its session.
 /// `session import` creates the database (`session list` used to, but a
-/// command that only reads no longer does).
+/// command that only reads no longer does). #365: a process that found no
+/// database and created the file after another had saved its session in
+/// it truncated the file, losing the session while every process exited 0.
 #[tokio::test(flavor = "multi_thread")]
 async fn processes_opening_a_new_database_together_all_succeed() {
     for _ in 0..6 {
@@ -506,15 +508,33 @@ async fn processes_opening_a_new_database_together_all_succeed() {
             .iter()
             .map(|f| e.command(&["session", "import", f]).spawn().unwrap())
             .collect();
-        for r in runs {
+        // Every process's status and stderr, so a failure says what each
+        // one reported (#365: all six exited 0, yet two sessions were lost).
+        let mut report = String::new();
+        let mut failed = false;
+        for (n, r) in runs.into_iter().enumerate() {
             let out = r.wait_with_output().await.unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            failed |= !out.status.success();
+            report.push_str(&format!(
+                "process {n}: {}\n{}\n",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
         }
-        assert_eq!(e.store().list(None, false).unwrap().len(), 6);
+        assert!(!failed, "{report}");
+        let mut ids: Vec<String> = e
+            .store()
+            .list(None, false)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            (0..6).map(|n| format!("ses_{n}")).collect::<Vec<_>>(),
+            "{report}"
+        );
     }
 }
 
