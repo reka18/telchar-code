@@ -135,39 +135,229 @@ fn read_registration(path: &Path) -> Option<Registration> {
     serde_json::from_slice(&b).ok()
 }
 
-/// `lsof`, where the system keeps it.
-fn lsof() -> Option<&'static Path> {
+/// How long one `lsof` gets before it counts as "couldn't tell" (it is
+/// stopped then). Seconds even on a busy Mac; it never waits unbounded.
+pub const LSOF_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The pause before the one retry of an `lsof` that couldn't tell.
+const LSOF_RETRY_AFTER: Duration = Duration::from_millis(200);
+
+/// What listens on `127.0.0.1:<port>`, as `lsof` says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Listener {
+    /// The process asked about, and no other.
+    Is,
+    /// Nothing, or another process (also): these pids. Never retried
+    /// into a yes.
+    Other(Vec<u32>),
+    /// `lsof` couldn't tell (missing, failed, too slow, unreadable): why.
+    Unknown(String),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's `lsof` and its timeout, for this crate's tests.
+    static TEST_LSOF: std::cell::RefCell<Option<(PathBuf, Duration)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `lsof` as `path`, with `timeout`, on this thread until `None`
+/// (this crate's tests).
+#[cfg(test)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn test_lsof(fake: Option<(PathBuf, Duration)>) {
+    TEST_LSOF.with(|t| *t.borrow_mut() = fake);
+}
+
+/// `lsof`, where the system keeps it, and how long it gets.
+fn lsof() -> Option<(PathBuf, Duration)> {
+    #[cfg(test)]
+    if let Some(f) = TEST_LSOF.with(|t| t.borrow().clone()) {
+        return Some(f);
+    }
     ["/usr/sbin/lsof", "/usr/bin/lsof"]
         .into_iter()
-        .map(Path::new)
+        .map(PathBuf::from)
         .find(|p| p.is_file())
+        .map(|p| (p, LSOF_TIMEOUT))
 }
 
 /// Whether what listens on `127.0.0.1:<port>` is process `pid` and
-/// nothing else (`lsof`). Unknown (no `lsof`, an error) is no: the key
-/// never goes to a port whose listener isn't known to be the tunnel.
+/// nothing else. Only a [`Listener::Is`] is yes: the key never goes to a
+/// port whose listener isn't known to be the tunnel.
 pub fn listener_is(port: u16, pid: u32) -> bool {
-    let Some(lsof) = lsof() else {
-        return false;
+    listener(port, pid) == Listener::Is
+}
+
+/// What listens on `127.0.0.1:<port>`, asked of `lsof`; asked once more
+/// when it couldn't tell (a slow or failing `lsof` on a busy Mac), never
+/// when it named another process or can't be run at all.
+pub fn listener(port: u16, pid: u32) -> Listener {
+    listener_until(port, pid, None)
+}
+
+/// [`listener`], done by `deadline` if there is one: no `lsof` runs past
+/// it.
+pub(crate) fn listener_until(
+    port: u16,
+    pid: u32,
+    deadline: Option<std::time::Instant>,
+) -> Listener {
+    let left = || deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+    match ask_lsof(port, pid, left()) {
+        Asked::Again(_) if left().is_none_or(|l| l > LSOF_RETRY_AFTER) => {
+            std::thread::sleep(LSOF_RETRY_AFTER);
+            ask_lsof(port, pid, left()).into()
+        }
+        a => a.into(),
+    }
+}
+
+/// One `lsof`'s answer.
+enum Asked {
+    Known(Listener),
+    /// It couldn't tell, and another may (it was slow, or failed).
+    Again(String),
+    /// It couldn't tell, and another can't (it can't be run).
+    Never(String),
+}
+
+impl From<Asked> for Listener {
+    fn from(a: Asked) -> Listener {
+        match a {
+            Asked::Known(l) => l,
+            Asked::Again(w) | Asked::Never(w) => Listener::Unknown(w),
+        }
+    }
+}
+
+/// The most of `lsof`'s output read; more couldn't tell.
+const LSOF_OUTPUT_CAP: usize = 64 * 1024;
+
+/// One `lsof`, given its timeout or `left`, whichever is shorter, and
+/// stopped (its whole process group) when it outlives that.
+fn ask_lsof(port: u16, pid: u32, left: Option<Duration>) -> Asked {
+    let Some((lsof, timeout)) = lsof() else {
+        return Asked::Never("no lsof".into());
     };
-    let Ok(o) = std::process::Command::new(lsof)
-        .args([
-            "-nP",
-            "-t",
-            &format!("-iTCP@127.0.0.1:{port}"),
-            "-sTCP:LISTEN",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
-        return false;
+    let timeout = left.map_or(timeout, |l| l.min(timeout));
+    if timeout.is_zero() {
+        return Asked::Never("no time left to run lsof".into());
+    }
+    let mut cmd = std::process::Command::new(&lsof);
+    cmd.args([
+        "-nP",
+        "-t",
+        &format!("-iTCP@127.0.0.1:{port}"),
+        "-sTCP:LISTEN",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Asked::Never(format!("can't run lsof: {e}")),
     };
-    let pids: Vec<u32> = String::from_utf8_lossy(&o.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    !pids.is_empty() && pids.iter().all(|p| *p == pid)
+    // Read as it writes, so a long answer can't block it: up to the cap,
+    // and whether there was more (the rest is read and dropped).
+    let reader = |r: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let mut more = false;
+            if let Some(mut r) = r {
+                let _ = (&mut r)
+                    .take(LSOF_OUTPUT_CAP as u64 + 1)
+                    .read_to_end(&mut buf);
+                if buf.len() > LSOF_OUTPUT_CAP {
+                    more = true;
+                    buf.truncate(LSOF_OUTPUT_CAP);
+                    let _ = std::io::copy(&mut r, &mut std::io::sink());
+                }
+            }
+            (buf, more)
+        })
+    };
+    let out = reader(child.stdout.take().map(|s| Box::new(s) as _));
+    let err = reader(child.stderr.take().map(|s| Box::new(s) as _));
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                #[cfg(unix)]
+                // SAFETY: the process group of the lsof this function
+                // started, which still runs unreaped.
+                unsafe {
+                    libc::killpg(child.id() as i32, libc::SIGKILL)
+                };
+                let _ = child.kill();
+                let _ = child.wait();
+                return Asked::Again(format!("lsof took over {} ms", timeout.as_millis()));
+            }
+            // Its state can't be read: nothing is signalled.
+            Err(e) => return Asked::Again(format!("lsof's state can't be read: {e}")),
+        }
+    };
+    let (out, more) = out.join().unwrap_or_default();
+    let (err, _) = err.join().unwrap_or_default();
+    if more {
+        return Asked::Again(format!("lsof printed over {LSOF_OUTPUT_CAP} bytes"));
+    }
+    match read_lsof(status.code(), &out, &err, pid) {
+        Listener::Unknown(w) => Asked::Again(w),
+        l => Asked::Known(l),
+    }
+}
+
+/// What `lsof -t`'s exit code, output and error output say about `pid`.
+/// The pids it printed are its answer even when it exits non-zero over
+/// something else; with none, only a plain "no match" (exit 1, nothing on
+/// stderr) means nothing listens. A kill, an unreadable line or an error
+/// couldn't tell.
+fn read_lsof(code: Option<i32>, out: &[u8], err: &[u8], pid: u32) -> Listener {
+    let Some(code) = code else {
+        return Listener::Unknown("lsof was killed".into());
+    };
+    let mut pids = Vec::new();
+    for l in String::from_utf8_lossy(out).lines() {
+        let l = l.trim();
+        if l.is_empty() {
+            continue;
+        }
+        match l.parse::<u32>() {
+            Ok(p) => pids.push(p),
+            Err(_) => {
+                return Listener::Unknown(format!("lsof printed {:?}", omlx_cluster::clean(l, 80)))
+            }
+        }
+    }
+    if !pids.is_empty() {
+        return if pids.iter().all(|p| *p == pid) {
+            Listener::Is
+        } else {
+            pids.sort_unstable();
+            pids.dedup();
+            Listener::Other(pids)
+        };
+    }
+    let err = String::from_utf8_lossy(err);
+    let err = err.trim();
+    if code == 1 && err.is_empty() {
+        return Listener::Other(Vec::new());
+    }
+    Listener::Unknown(format!(
+        "lsof exited {code}: {}",
+        omlx_cluster::clean(err.lines().next().unwrap_or(""), 120)
+    ))
 }
 
 /// A tunnel this process started: ssh, kept unreaped so its pid can't be
@@ -198,6 +388,30 @@ pub fn prune() {
         }
         keep
     });
+}
+
+/// Stop the tunnel `bad` if this process started it, forget it, and
+/// remove its registration if it is still the one at its path. Only a
+/// tunnel known to be bad is retired (its listener is another process, it
+/// stopped answering, or it forwards to a port the head no longer uses):
+/// one that merely couldn't be checked may be carrying a turn.
+fn retire(bad: &Registration, path: &Path) {
+    let mut owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
+    owned.retain_mut(|o| {
+        if o.reg != *bad {
+            return true;
+        }
+        if running(o) {
+            stop_group(o.reg.ssh_pid);
+            // Dropped below: tokio's orphan reaper waits for it.
+            let _ = o.child.start_kill();
+        }
+        false
+    });
+    drop(owned);
+    if read_registration(path).is_some_and(|r| r == *bad) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Stop the tunnels this process started and remove their registrations
@@ -393,16 +607,27 @@ pub async fn ensure(
     if let Some(reg) = read_registration(&path) {
         let owner = alive(reg.owner_pid, reg.owner_start);
         let ssh_ok = ssh_matches(&reg);
-        if owner
-            && ssh_ok
-            && reg.http_port == head.http_port
-            && listener_is(reg.local_port, reg.ssh_pid)
-            && answers(reg.local_port).await
-        {
-            return Ok(reg);
-        }
-        if !owner && ssh_ok {
+        if owner && ssh_ok && reg.http_port == head.http_port {
+            match listener(reg.local_port, reg.ssh_pid) {
+                Listener::Is if answers(reg.local_port).await => return Ok(reg),
+                // Its ssh runs, as registered, and may be carrying a turn
+                // (this Telchar's or another's): it is neither used nor
+                // stopped, and no second ssh starts beside it. The next
+                // use asks again.
+                Listener::Unknown(why) => {
+                    return Err(format!(
+                        "Telchar couldn't check that its tunnel to {} is still its ssh's ({why}); it wasn't used, and is checked again on the next request",
+                        head.name
+                    ))
+                }
+                // Something else listens, or it doesn't answer: replaced.
+                _ => retire(&reg, &path),
+            }
+        } else if !owner && ssh_ok {
             stop_group(reg.ssh_pid);
+        } else {
+            // Its ssh is gone, or it forwards to another port of the head.
+            retire(&reg, &path);
         }
     }
     let local_port = free_port()?;
@@ -435,6 +660,8 @@ pub async fn ensure(
         });
     }
     let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+    // What lsof last said while the port answered.
+    let mut last = None;
     loop {
         if let Ok(Some(_)) = child.try_wait() {
             // Let the reader take what ssh said last.
@@ -447,19 +674,30 @@ pub async fn ensure(
         // Ready once it answers and the listener is this ssh: something
         // else on the port (it took it before ssh bound, or ssh failed) is
         // never taken for the tunnel.
-        if answers(local_port).await && listener_is(local_port, pid) {
-            if matches!(child.try_wait(), Ok(None)) {
-                break;
+        // No lsof runs past the deadline. Once another process was seen
+        // listening, that is what the failure says.
+        if tokio::time::Instant::now() < deadline && answers(local_port).await {
+            match listener_until(local_port, pid, Some(deadline.into_std())) {
+                Listener::Is if matches!(child.try_wait(), Ok(None)) => break,
+                Listener::Is => continue,
+                Listener::Unknown(_) if matches!(last, Some(Listener::Other(_))) => {}
+                l => last = Some(l),
             }
-            continue;
         }
         if tokio::time::Instant::now() >= deadline {
             stop_group(pid);
-            return Err(format!(
-                "ssh to {} didn't open the tunnel within {} seconds",
-                head.name,
-                START_TIMEOUT.as_secs()
-            ));
+            return Err(match last {
+                Some(Listener::Unknown(why)) => format!(
+                    "ssh to {} opened the tunnel, but Telchar couldn't check that ssh alone listens on it within {} seconds ({why})",
+                    head.name,
+                    START_TIMEOUT.as_secs()
+                ),
+                _ => format!(
+                    "ssh to {} didn't open the tunnel within {} seconds",
+                    head.name,
+                    START_TIMEOUT.as_secs()
+                ),
+            });
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -496,6 +734,58 @@ mod tests {
             http_port: 8000,
             addrs: vec!["192.0.2.10".parse().unwrap()],
             skipped: vec![],
+        }
+    }
+
+    /// Issue #355: what `lsof -t` says is read by what it means. Only
+    /// the pid asked about, alone, is a yes, even from an `lsof` that
+    /// exits non-zero over something else; another pid is "another
+    /// process", never "couldn't tell"; a plain "no match" is nothing
+    /// listening; a kill, an error or an unreadable line couldn't tell.
+    #[test]
+    fn lsof_answers_are_read_by_what_they_say() {
+        let me = 4242;
+        let read = |code, out: &str, err: &str| read_lsof(code, out.as_bytes(), err.as_bytes(), me);
+        assert_eq!(read(Some(0), "4242\n", ""), Listener::Is);
+        assert_eq!(
+            read(Some(0), "4242\n4242\n", ""),
+            Listener::Is,
+            "two sockets"
+        );
+        assert_eq!(
+            read(
+                Some(1),
+                "4242\n",
+                "lsof: WARNING: can't stat() nfs file system"
+            ),
+            Listener::Is,
+            "non-zero, but it named the listener"
+        );
+        assert_eq!(
+            read(Some(0), "4242\n77\n", ""),
+            Listener::Other(vec![77, 4242])
+        );
+        assert_eq!(
+            read(Some(1), "77\n", "lsof: warning"),
+            Listener::Other(vec![77])
+        );
+        assert_eq!(
+            read(Some(1), "", ""),
+            Listener::Other(vec![]),
+            "nothing listens"
+        );
+        for (code, out, err) in [
+            (None, "4242\n", ""),
+            (Some(1), "", "lsof: can't read kernel memory"),
+            (Some(2), "", ""),
+            (Some(0), "", ""),
+            (Some(0), "4242\nnot a pid\n", ""),
+            (Some(0), "-4242\n", ""),
+        ] {
+            assert!(
+                matches!(read(code, out, err), Listener::Unknown(_)),
+                "{code:?} {out:?} {err:?}"
+            );
         }
     }
 

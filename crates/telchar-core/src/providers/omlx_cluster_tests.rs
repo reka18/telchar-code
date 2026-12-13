@@ -899,6 +899,8 @@ port = int(spec.split(":")[1])
 here = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(here, "spawns"), "a") as f:
     f.write(spec + "\n")
+with open(os.path.join(here, "pids"), "a") as f:
+    f.write("%d\n" % os.getpid())
 try:
     mode = open(os.path.join(here, "mode")).read().strip()
 except OSError:
@@ -948,17 +950,374 @@ fn spawns(dir: &Path) -> usize {
 }
 
 /// Review of #317: what listens on a port is known by its pid; another
-/// process's listener isn't taken for it.
+/// process's listener isn't taken for it. Issue #355: a failure says what
+/// lsof answered. macOS sets close-on-exec on a new socket only after
+/// creating it, so a child another test spawns in between holds the
+/// listener too, and lsof rightly names both: that, and only that, is
+/// tried again with a fresh listener.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_listener_is_known_by_its_pid() {
+    use super::super::omlx_tunnel::{listener, Listener};
+    let me = std::process::id();
+    let mut answers = Vec::new();
+    for _ in 0..3 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let a = listener(port, me);
+        if a == Listener::Is {
+            assert!(
+                matches!(listener(port, me + 1), Listener::Other(p) if p.contains(&me)),
+                "another pid's question"
+            );
+            drop(l);
+            assert_eq!(listener(port, me), Listener::Other(vec![]), "closed");
+            return;
+        }
+        let shared = matches!(&a, Listener::Other(p) if p.contains(&me));
+        let others = match &a {
+            Listener::Other(pids) => pids
+                .iter()
+                .filter(|p| **p != me)
+                .filter_map(|p| {
+                    let o = std::process::Command::new("/bin/ps")
+                        .args(["-o", "pid=,ppid=,command=", "-p", &p.to_string()])
+                        .output()
+                        .ok()?;
+                    Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+                })
+                .collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        answers.push(format!("lsof: {a:?}, the others: {others:?}"));
+        if !shared {
+            break;
+        }
+    }
+    panic!("lsof didn't name this process (pid {me}) alone: {answers:#?}");
+}
+
+/// A fake `lsof` in `dir` that does what the file `lsof-mode` there says,
+/// then runs the real one, counting its calls in `calls`: `fail` (an
+/// error, always), `fail N` (an error for the first N calls), `slow`
+/// (never answers, nor does the child it starts; both pids go to
+/// `slow-pids`), `nonzero` (the real answer, exit 1), `extra` (the real
+/// answer and pid 1), `extra N` (that for the first N calls), `flood`
+/// (the real answer, 20000 times).
+#[cfg(target_os = "macos")]
+fn fake_lsof(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join("lsof");
+    std::fs::write(
+        &p,
+        r#"#!/bin/sh
+here=$(dirname "$0")
+echo x >> "$here/calls"
+n=$(wc -l < "$here/calls" | tr -d ' ')
+mode=$(cat "$here/lsof-mode" 2>/dev/null)
+case "$mode" in
+  fail) echo "lsof: something failed" >&2; exit 2;;
+  "fail "*) if [ "$n" -le "${mode#fail }" ]; then echo "lsof: something failed" >&2; exit 2; fi;;
+  slow) echo $$ >> "$here/slow-pids"; /bin/sleep 30 & echo $! >> "$here/slow-pids"; wait; exit 0;;
+  nonzero) /usr/sbin/lsof "$@"; echo "lsof: WARNING: something else" >&2; exit 1;;
+  extra) /usr/sbin/lsof "$@"; echo 1; exit 0;;
+  "extra "*) if [ "$n" -le "${mode#extra }" ]; then /usr/sbin/lsof "$@"; echo 1; exit 0; fi;;
+  flood) out=$(/usr/sbin/lsof "$@"); awk -v o="$out" 'BEGIN { for (i = 0; i < 20000; i++) print o }'; exit 0;;
+esac
+exec /usr/sbin/lsof "$@"
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+/// Sets the fake lsof's mode and its call count to 0.
+#[cfg(target_os = "macos")]
+fn lsof_mode(dir: &Path, mode: &str) {
+    std::fs::write(dir.join("lsof-mode"), mode).unwrap();
+    let _ = std::fs::remove_file(dir.join("calls"));
+}
+
+#[cfg(target_os = "macos")]
+fn lsof_calls(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("calls"))
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
+/// Runs this thread's lsof as `fake`, until dropped.
+#[cfg(target_os = "macos")]
+struct FakeLsof;
+#[cfg(target_os = "macos")]
+impl FakeLsof {
+    fn set(fake: &Path, timeout: std::time::Duration) -> FakeLsof {
+        super::super::omlx_tunnel::test_lsof(Some((fake.to_path_buf(), timeout)));
+        FakeLsof
+    }
+}
+#[cfg(target_os = "macos")]
+impl Drop for FakeLsof {
+    fn drop(&mut self) {
+        super::super::omlx_tunnel::test_lsof(None);
+    }
+}
+
+/// Whether `pid` runs (a zombie doesn't).
+#[cfg(target_os = "macos")]
+fn runs(pid: u32) -> bool {
+    std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            o.status.success() && !s.trim().is_empty() && !s.trim().starts_with('Z')
+        })
+}
+
+/// Issue #355: an lsof that fails once is asked once more, and its second
+/// answer counts; one that names another pid is never asked again; one
+/// that exits non-zero but names the listener is read; one that prints
+/// more than is read can't tell; one that can't be run, or has no time
+/// left, isn't run again.
+#[cfg(target_os = "macos")]
+#[test]
+fn lsof_failing_once_is_asked_again_and_another_pid_never() {
+    use super::super::omlx_tunnel::{listener, Listener};
+    let d = tempfile::tempdir().unwrap();
+    let fake = fake_lsof(d.path());
+    let _f = FakeLsof::set(&fake, std::time::Duration::from_secs(5));
+    let me = std::process::id();
+    // A listener lsof names alone (see the test above for why one may be
+    // shared), so the cases below are told apart from that race.
+    lsof_mode(d.path(), "");
+    let mut found = None;
+    for _ in 0..3 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        if listener(port, me) == Listener::Is {
+            found = Some((l, port));
+            break;
+        }
+    }
+    let (_l, port) = found.expect("a listener lsof names alone");
+
+    lsof_mode(d.path(), "fail 1");
+    assert_eq!(listener(port, me), Listener::Is, "asked again");
+    assert_eq!(lsof_calls(d.path()), 2);
+
+    lsof_mode(d.path(), "fail");
+    let a = listener(port, me);
+    assert!(
+        matches!(&a, Listener::Unknown(w) if w.contains("something failed")),
+        "{a:?}"
+    );
+    assert_eq!(lsof_calls(d.path()), 2, "once more, not more");
+
+    lsof_mode(d.path(), "extra");
+    assert_eq!(listener(port, me), Listener::Other(vec![1, me]));
+    assert_eq!(
+        lsof_calls(d.path()),
+        1,
+        "another process is never asked again"
+    );
+
+    lsof_mode(d.path(), "nonzero");
+    assert_eq!(listener(port, me), Listener::Is);
+
+    lsof_mode(d.path(), "flood");
+    let a = listener(port, me);
+    assert!(
+        matches!(&a, Listener::Unknown(w) if w.contains("bytes")),
+        "{a:?}"
+    );
+
+    // No time left: no lsof runs.
+    lsof_mode(d.path(), "");
+    let a = super::super::omlx_tunnel::listener_until(port, me, Some(std::time::Instant::now()));
+    assert!(matches!(a, Listener::Unknown(_)), "{a:?}");
+    assert_eq!(lsof_calls(d.path()), 0);
+
+    // An lsof that can't be run isn't tried again after the pause.
+    let _f = FakeLsof::set(&d.path().join("nowhere"), std::time::Duration::from_secs(5));
+    let t = std::time::Instant::now();
+    let a = listener(port, me);
+    assert!(
+        matches!(&a, Listener::Unknown(w) if w.contains("can't run")),
+        "{a:?}"
+    );
+    assert!(
+        t.elapsed() < std::time::Duration::from_millis(200),
+        "no retry"
+    );
+}
+
+/// Issue #355: an lsof that doesn't answer is stopped at its timeout,
+/// asked once more, and then can't tell; nothing of it is left running,
+/// not even a child it started (its whole process group is stopped).
+#[cfg(target_os = "macos")]
+#[test]
+fn a_slow_lsof_is_stopped_and_cant_tell() {
+    use super::super::omlx_tunnel::{listener, Listener};
+    let d = tempfile::tempdir().unwrap();
+    let fake = fake_lsof(d.path());
+    lsof_mode(d.path(), "slow");
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let me = std::process::id();
-    assert!(super::super::omlx_tunnel::listener_is(port, me));
-    assert!(!super::super::omlx_tunnel::listener_is(port, me + 1));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let _f = FakeLsof::set(&fake, std::time::Duration::from_millis(300));
+        let _ = tx.send(listener(port, me));
+    });
+    let answer = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("lsof's wait is bounded");
+    assert!(
+        matches!(&answer, Listener::Unknown(w) if w.contains("took over")),
+        "{answer:?}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(lsof_calls(d.path()), 2, "asked once more");
+    let pids: Vec<u32> = std::fs::read_to_string(d.path().join("slow-pids"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    assert_eq!(pids.len(), 4, "two lsofs, each with a child");
+    let mut left = pids.clone();
+    for _ in 0..40 {
+        left.retain(|p| runs(*p));
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(left.is_empty(), "still running: {left:?} of {pids:?}");
     drop(l);
-    assert!(!super::super::omlx_tunnel::listener_is(port, me));
+}
+
+/// Issue #355: when lsof can't tell whether Telchar's own tunnel is still
+/// its ssh's, the key never goes there, and the tunnel, which may be
+/// carrying a turn, is neither stopped nor doubled: a check that fails
+/// once is asked again and the route kept; one that keeps failing gives no
+/// route and starts no ssh, and once lsof answers the same tunnel is used
+/// again. Another caller's check that can't tell doesn't stop a tunnel in
+/// use. Only a positive "another process listens" replaces it, with one
+/// new ssh.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_tunnel_lsof_cant_check_never_gets_the_key_or_a_second_ssh() {
+    use super::super::omlx_tunnel as tunnel;
+    let _g = ROUTE.lock().await;
+    let _stop = StopTunnels;
+    let d = tempfile::tempdir().unwrap();
+    let Some(ssh) = fake_ssh(d.path()) else {
+        eprintln!("no python3: skipped");
+        return;
+    };
+    let lsof_dir = d.path().join("fake-lsof");
+    let fake = fake_lsof(&lsof_dir);
+    let _f = FakeLsof::set(&fake, std::time::Duration::from_secs(5));
+    lsof_mode(&lsof_dir, "");
+    let places = Places {
+        cluster: d.path().join("cluster"),
+        ssh_config: None,
+        state: d.path().join("state"),
+        curl: None,
+        ssh: Some(ssh),
+    };
+    let head = peer("node-h", "head-mac", 8000, &["192.0.2.10"]);
+    let c = config_with(&[]);
+    let pids = d.path().join("pids");
+    // The fake ssh that run, once a stopped one had a moment to go.
+    let live = |want: usize| {
+        let pids = pids.clone();
+        async move {
+            let mut n = vec![];
+            for _ in 0..40 {
+                n = std::fs::read_to_string(&pids)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|l| l.trim().parse::<u32>().ok())
+                    .filter(|p| runs(*p))
+                    .collect::<Vec<_>>();
+                if n.len() <= want {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            n
+        }
+    };
+    let no_key = || {
+        let seen = std::fs::read_to_string(d.path().join("seen")).unwrap_or_default();
+        assert!(
+            !seen.to_ascii_lowercase().contains("authorization"),
+            "{seen}"
+        );
+    };
+
+    let first = own_tunnel(&c, &places, &head).await.unwrap();
+    let reg = first.tunnel.clone().unwrap();
+    assert!(check_current());
+    assert_eq!(spawns(d.path()), 1);
+
+    // Fails once: asked again, the route is kept.
+    lsof_mode(&lsof_dir, "fail 1");
+    assert!(check_current(), "a check that failed once is asked again");
+    assert_eq!(current_base(), Some(first.base()));
+
+    // Another caller can't tell while the tunnel is in use: it gets no
+    // tunnel, and the one in use isn't stopped.
+    lsof_mode(&lsof_dir, "fail");
+    let e = own_tunnel(&c, &places, &head).await.unwrap_err();
+    assert!(e.contains("couldn't check"), "{e}");
+    assert_eq!(current_base(), Some(first.base()), "still in use");
+    assert!(
+        tunnel::answers(reg.local_port).await,
+        "still carrying turns"
+    );
+    assert_eq!(live(1).await, vec![reg.ssh_pid]);
+
+    // Can't tell at use, again and again: no route, nothing sent, no new
+    // ssh, the old one left running.
+    assert!(!check_current(), "not known to be the tunnel: not used");
+    assert_eq!(current_base(), None);
+    for _ in 0..3 {
+        let e = own_tunnel(&c, &places, &head).await.unwrap_err();
+        assert!(e.contains("couldn't check"), "{e}");
+        assert_eq!(current_base(), None, "nothing to send the key to");
+    }
+    assert_eq!(spawns(d.path()), 1, "no second ssh");
+    assert_eq!(live(1).await, vec![reg.ssh_pid]);
+    no_key();
+
+    // lsof answers again: the same tunnel.
+    lsof_mode(&lsof_dir, "");
+    let again = own_tunnel(&c, &places, &head).await.unwrap();
+    assert_eq!(again.tunnel, Some(reg.clone()));
+    assert!(check_current());
+    assert_eq!(spawns(d.path()), 1);
+
+    // Another process listens too: the route is forgotten and the tunnel
+    // replaced by one new ssh.
+    lsof_mode(&lsof_dir, "extra 2");
+    assert!(!check_current());
+    assert_eq!(current_base(), None);
+    let fresh = own_tunnel(&c, &places, &head).await.unwrap();
+    let fresh_reg = fresh.tunnel.clone().unwrap();
+    assert_ne!(fresh_reg.local_port, reg.local_port);
+    assert_eq!(spawns(d.path()), 2);
+    assert_eq!(
+        live(1).await,
+        vec![fresh_reg.ssh_pid],
+        "the old ssh was stopped"
+    );
+    assert!(check_current());
+    no_key();
 }
 
 /// Review of #317: Telchar's own tunnel starts, is reused, and stops with

@@ -1028,6 +1028,10 @@ pub fn use_route(config: &crate::config::Config, route: &Route) -> Result<String
 /// Whether the route in use may still carry the key: through Telchar's own
 /// tunnel, only while its ssh runs as started and alone listens on its
 /// port. One that may not is forgotten (the next use finds a route again).
+/// So is one whose check couldn't tell (lsof failed or was too slow): the
+/// route in use is also read unchecked (the provider's base URL, the key
+/// sent unprompted), so it can't stay while it isn't known good. Its ssh
+/// keeps running, and the next search reuses it once a check answers.
 pub fn check_current() -> bool {
     let tunnel = {
         let c = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
