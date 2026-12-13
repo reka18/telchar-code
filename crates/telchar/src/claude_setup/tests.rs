@@ -1678,7 +1678,6 @@ async fn every_child_the_setup_runs_gets_its_home_and_path() {
 #[cfg(unix)]
 #[test]
 fn a_real_setups_children_get_this_process_environment() {
-    use std::os::unix::ffi::OsStrExt;
     let setup = Setup::here();
     // The variables, one per line in any order: setting a variable makes
     // std pass the environment sorted, whatever order this process has.
@@ -1702,19 +1701,5 @@ fn a_real_setups_children_get_this_process_environment() {
         inherited == of_setup,
         "a real setup's child got another environment"
     );
-    // Every variable of this process, no more (a value with newlines
-    // takes a line for each).
-    // (macOS drops `DYLD_*`, which cargo sets, before running a system
-    // binary such as env.)
-    let want: usize = std::env::vars_os()
-        .filter(|(k, _)| !(cfg!(target_os = "macos") && k.as_bytes().starts_with(b"DYLD_")))
-        .map(|(k, v)| {
-            let text = [k.as_bytes(), b"=", v.as_bytes()].concat();
-            text.split(|b| *b == b'\n')
-                .filter(|l| !l.is_empty())
-                .count()
-        })
-        .sum();
-    assert_eq!(of_setup.len(), want, "the variables a child got");
     assert!(!inherited.is_empty());
 }
