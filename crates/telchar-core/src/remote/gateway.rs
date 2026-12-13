@@ -82,7 +82,7 @@ impl Default for Limits {
 
 /// See [`Options::disconnect_hold_for_tests`]: the sender gets the
 /// connection's protocol (`remote`, `pair`).
-pub type DisconnectHold = (
+pub type TestHold = (
     tokio::sync::mpsc::UnboundedSender<String>,
     watch::Receiver<bool>,
 );
@@ -142,7 +142,13 @@ pub struct Options {
     /// sender, then waits for `true` before it writes its `disconnect`
     /// line, so a test can stop the gateway in between (#357). `None`
     /// waits for nothing.
-    pub disconnect_hold_for_tests: Option<DisconnectHold>,
+    pub disconnect_hold_for_tests: Option<TestHold>,
+    /// Tests only: likewise, an accepted connection waits here before its
+    /// `connect` line, once its handshake is done.
+    pub accept_hold_for_tests: Option<TestHold>,
+    /// Tests only: a connection's task panics once it's past
+    /// [`Options::disconnect_hold_for_tests`].
+    pub panic_after_hold_for_tests: bool,
     /// Where the UDP ports are kept across restarts (D94); `None` takes
     /// fresh ones every start. Never used with `loopback`.
     pub ports: Option<PathBuf>,
@@ -209,6 +215,8 @@ impl Options {
             snapshots: None,
             home_relay_for_tests: None,
             disconnect_hold_for_tests: None,
+            accept_hold_for_tests: None,
+            panic_after_hold_for_tests: false,
             ports: Some(super::ports::default_path()),
             log: Some(super::gwlog::default_path()),
             guard: Default::default(),
@@ -300,6 +308,22 @@ pub struct Ready {
     pub stop: watch::Sender<bool>,
     /// Its places to send media from.
     pub places: super::light::Places,
+    /// Tests only: how many entries the gateway's per-connection maps
+    /// hold (`live`, `closed_why`).
+    #[cfg(test)]
+    pub entries_for_tests: EntriesForTests,
+}
+
+/// See [`Ready::entries_for_tests`].
+#[cfg(test)]
+#[derive(Clone)]
+pub struct EntriesForTests(pub Arc<dyn Fn() -> (usize, usize) + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for EntriesForTests {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EntriesForTests")
+    }
 }
 
 /// The relays `relay` names, as iroh takes them.
@@ -452,7 +476,10 @@ struct State {
     /// never replaces it (#357).
     closed_why: HashMap<usize, &'static str>,
     /// The connections that get a `disconnect` line, by stable id, until
-    /// they've had it: the ones a stop records `stopping` for.
+    /// they've had it: the ones a stop records `stopping` for. Its entry,
+    /// and its `closed_why` one, go when its task ends, even by a panic
+    /// ([`Entries`]); the entry's strong handle keeps its stable id from
+    /// being reused until then.
     live: HashMap<usize, Connection>,
     /// The revoked devices' ids, so a refused key is told apart from an
     /// unknown one without a database read (D121).
@@ -643,6 +670,14 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
             addrs: endpoint.bound_sockets(),
             stop: stop_tx.clone(),
             places,
+            #[cfg(test)]
+            entries_for_tests: {
+                let state = state.clone();
+                EntriesForTests(Arc::new(move || {
+                    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    (st.live.len(), st.closed_why.len())
+                }))
+            },
         });
     }
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -1343,7 +1378,18 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
     // that: a close, the endpoint's or the gateway's, replaces the
     // device's, and once the endpoint's driver is gone a connection still
     // closing is said to have failed with an internal error (#357).
+    let hold = state.lock().unwrap().opts.accept_hold_for_tests.clone();
+    if let Some((reached, mut go)) = hold {
+        let _ = reached.send(alpn_name(&alpn));
+        let _ = go.wait_for(|go| *go).await;
+    }
     let first_end = Box::pin(conn.weak_handle().closed());
+    // Declared after `conn`, so dropped before it: the stable id is still
+    // this connection's when its entries go.
+    let _entries = Entries {
+        state: state.clone(),
+        id: conn.stable_id(),
+    };
     // Subscribed before the path is read, so no change falls between the
     // two. The path carrying data now, which the handshake may have moved
     // from the first packet's (D121).
@@ -1398,6 +1444,13 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
             false
         };
         if logged {
+            // Accepted after the stop recorded its reasons: it ends for
+            // the stop too, with the code the endpoint's close would give
+            // it (#357).
+            if st.stopping {
+                st.closed_why.entry(conn.stable_id()).or_insert("stopping");
+                conn.close(close::STOPPING.into(), b"the gateway is stopping");
+            }
             st.live.insert(conn.stable_id(), conn.clone());
             st.log.line(
                 "connect",
@@ -1434,10 +1487,17 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
     if let Some(w) = watcher {
         w.abort();
     }
-    let hold = state.lock().unwrap().opts.disconnect_hold_for_tests.clone();
+    let (hold, panic) = {
+        let st = state.lock().unwrap();
+        (
+            st.opts.disconnect_hold_for_tests.clone(),
+            st.opts.panic_after_hold_for_tests,
+        )
+    };
     if let (true, Some((reached, mut go))) = (logged, hold) {
         let _ = reached.send(alpn_name(&alpn));
         let _ = go.wait_for(|go| *go).await;
+        assert!(!panic, "a connection's task panics, for a test");
     }
     // Closed by now: its first end is in.
     let end = {
@@ -1649,6 +1709,22 @@ fn connection_refusal(e: &iroh::endpoint::ConnectionError) -> Refusal {
         }
         C::TimedOut => Refusal::HandshakeTimeout,
         _ => Refusal::TlsFailed,
+    }
+}
+
+/// A connection's entries in [`State::live`] and `closed_why`, removed
+/// when its task ends, however it ends: a panic in its handler leaves
+/// neither an entry nor a connection kept alive.
+struct Entries {
+    state: Shared,
+    id: usize,
+}
+
+impl Drop for Entries {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.live.remove(&self.id);
+        st.closed_why.remove(&self.id);
     }
 }
 
@@ -2537,6 +2613,22 @@ mod tests {
         assert_eq!(
             disconnect_end(Some("revoked"), None, true, Some(&driver_gone())),
             ("revoked".to_string(), None)
+        );
+    }
+
+    // A pairing open when the gateway stops: the stop's reason, recorded
+    // first, over what its handler makes of the close.
+    #[test]
+    fn a_stop_s_reason_holds_over_a_handler_s_own() {
+        let closed = iroh::endpoint::ConnectionError::LocallyClosed;
+        assert_eq!(
+            disconnect_end(
+                Some("stopping"),
+                Some("pairing_failed"),
+                true,
+                Some(&closed)
+            ),
+            ("stopping".to_string(), None)
         );
     }
 

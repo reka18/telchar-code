@@ -1959,6 +1959,94 @@ async fn a_connection_the_stop_closed_says_stopping_whatever_the_transport_says_
     assert!(d.get("after").is_some(), "{}", whole_log(&path));
 }
 
+// #357: a pairing open when the gateway stops ends `stopping`, not with
+// what its handler makes of the close.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_open_when_the_gateway_stops_says_stopping() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let (gw, _reached, go) = held(&path).await;
+    let (_d, _code) = gw.dialog(Some("ses_1")).await;
+    let p = Phone::new().await.unwrap();
+    let _conn = gw.dial(&p, PAIR_ALPN).await;
+    line_where(&path, |e| {
+        e.event == "connect" && e.get("alpn") == Some("pair")
+    })
+    .await;
+    gw.stop().await;
+    go.send(true).unwrap();
+    let d = disconnect(&path, "pair").await;
+    assert_eq!(d.get("end"), Some("stopping"), "{}", whole_log(&path));
+}
+
+// #357: a connection whose handshake was done but whose `connect` line
+// wasn't when the gateway began stopping ends `stopping` too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_accepted_as_the_gateway_stops_says_stopping() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let (reached_tx, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+    // Nothing waits until the pairing is made.
+    let (go, go_rx) = tokio::sync::watch::channel(true);
+    let p2 = path.clone();
+    let gw = Gw::start(move |o| {
+        o.log = Some(p2);
+        o.accept_hold_for_tests = Some((reached_tx, go_rx));
+    })
+    .await;
+    let phone = Phone::new().await.unwrap();
+    paired(&gw, &phone, "ses_1").await;
+    go.send(false).unwrap();
+    let _c = gw.dial(&phone, REMOTE_ALPN).await;
+    reached(&mut accepted, "remote").await;
+    gw.stop().await;
+    go.send(true).unwrap();
+    let d = disconnect(&path, "remote").await;
+    assert_eq!(d.get("end"), Some("stopping"), "{}", whole_log(&path));
+    assert_eq!(d.get("code"), None, "{}", whole_log(&path));
+}
+
+// A connection's task that panics leaves nothing of it in the gateway's
+// maps: no connection kept alive, no reason left for another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_s_task_that_panics_leaves_no_entry_behind() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let (reached_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (go, go_rx) = tokio::sync::watch::channel(false);
+    let p2 = path.clone();
+    let gw = Gw::start(move |o| {
+        o.log = Some(p2);
+        o.disconnect_hold_for_tests = Some((reached_tx, go_rx));
+        o.panic_after_hold_for_tests = true;
+    })
+    .await;
+    let entries = gw.ready.entries_for_tests.clone();
+    let phone = Phone::new().await.unwrap();
+    paired(&gw, &phone, "ses_1").await;
+    let _c = gw.dial(&phone, REMOTE_ALPN).await;
+    line_where(&path, |e| {
+        e.event == "connect" && e.get("alpn") == Some("remote")
+    })
+    .await;
+    // Revoked: a reason recorded, and the connection held before its line.
+    revoke(&gw, &phone.id()).await;
+    reached(&mut held_rx, "remote").await;
+    let (live, why) = (entries.0)();
+    assert!(live >= 1 && why >= 1, "live={live} closed_why={why}");
+    gw.stop().await;
+    go.send(true).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    while (entries.0)() != (0, 0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "left behind (live, closed_why): {:?}",
+            (entries.0)()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 // #357: a device that closed first is the reason, though the gateway
 // stops before the line: neither the stop nor the endpoint's end under it
 // takes the device's close away, nor its code.
