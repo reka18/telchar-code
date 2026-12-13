@@ -59,6 +59,74 @@ pub fn parse(input: &Value) -> Result<Vec<Todo>, String> {
     serde_json::from_value(todos.clone()).map_err(|e| format!("Invalid todos: {e}"))
 }
 
+/// The todo list a `todowrite` call in a history wrote ([`latest`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    /// The index of the message with the call.
+    pub at: usize,
+    /// The call's id.
+    pub id: String,
+    pub todos: Vec<Todo>,
+}
+
+/// The list a session's history last left: the input of its latest
+/// `todowrite` call that succeeded (its result, before any later call with
+/// the same id, is not an error). Todos aren't stored as such, so a session
+/// opened again, or moved on by another process (#370), reads its list
+/// here; `None` when no call in the history set one (none made, or
+/// compacted away).
+///
+/// The input is repaired as the live call's was (against the tool's schema,
+/// then [`super::repair`]), so a list the model sent as a string, or one
+/// item where the list belongs, reads as it ran. What history can't show
+/// is not reproduced: a plugin's `tool_before` hook that rewrote the input,
+/// or a context hook that renamed the tool, ran on the live call only.
+pub fn latest(messages: &[telchar_ai::Message]) -> Option<Written> {
+    use telchar_ai::Part;
+    let schema = spec().1;
+    for (i, m) in messages.iter().enumerate().rev() {
+        for (pi, p) in m.parts.iter().enumerate().rev() {
+            let Part::ToolCall {
+                id, name, input, ..
+            } = p
+            else {
+                continue;
+            };
+            if name != "todowrite" || crate::runner::invalid_json(input).is_some() {
+                continue;
+            }
+            // The call's result is the first one with its id after it,
+            // before another call reuses the id (ids can repeat across
+            // turns).
+            let ok = messages[i..]
+                .iter()
+                .enumerate()
+                .flat_map(|(k, m)| m.parts.iter().enumerate().map(move |(j, p)| (k, j, p)))
+                .filter(|(k, j, _)| *k > 0 || *j > pi)
+                .find_map(|(_, _, p)| match p {
+                    Part::ToolResult {
+                        id: r, is_error, ..
+                    } if r == id => Some(!is_error),
+                    Part::ToolCall { id: c, .. } if c == id => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if !ok {
+                continue;
+            }
+            let repaired = super::repair(&super::input_repair::repair(input, &schema));
+            if let Ok(todos) = parse(&repaired) {
+                return Some(Written {
+                    at: i,
+                    id: id.clone(),
+                    todos,
+                });
+            }
+        }
+    }
+    None
+}
+
 /// The model-facing summary (OpenCode's `summarize`).
 pub fn summarize(todos: &[Todo]) -> String {
     if todos.is_empty() {
@@ -119,6 +187,118 @@ mod tests {
             summarize(&[t("x", Status::Cancelled)]),
             "Todos updated: 0/1 completed, 1 cancelled"
         );
+    }
+
+    fn call(id: &str, input: Value) -> telchar_ai::Message {
+        telchar_ai::Message {
+            role: telchar_ai::Role::Assistant,
+            parts: vec![telchar_ai::Part::tool_call(id, "todowrite", input)],
+        }
+    }
+
+    fn list(content: &str) -> Value {
+        json!({"todos": [{"content": content, "status": "pending"}]})
+    }
+
+    fn result(id: &str, is_error: bool) -> telchar_ai::Message {
+        telchar_ai::Message {
+            role: telchar_ai::Role::User,
+            parts: vec![telchar_ai::Part::ToolResult {
+                id: id.into(),
+                name: "todowrite".into(),
+                content: String::new(),
+                is_error,
+                media: vec![],
+            }],
+        }
+    }
+
+    fn contents(h: &[telchar_ai::Message]) -> Option<(usize, Vec<Todo>)> {
+        latest(h).map(|w| (w.at, w.todos))
+    }
+
+    /// #370: the list is the latest call's that took, whichever turn (or
+    /// process) made it; a refused or unanswered call changed nothing.
+    #[test]
+    fn the_latest_list_is_the_last_call_that_took() {
+        let first = vec![t("first", Status::Pending)];
+        assert_eq!(latest(&[telchar_ai::Message::user("hi")]), None);
+        let mut h = vec![call("a", list("first")), result("a", false)];
+        assert_eq!(
+            latest(&h),
+            Some(Written {
+                at: 0,
+                id: "a".into(),
+                todos: first.clone()
+            })
+        );
+        // Refused: the list stays.
+        h.extend([call("b", list("refused")), result("b", true)]);
+        assert_eq!(contents(&h), Some((0, first.clone())));
+        // No result (a stopped turn): it stays too.
+        h.push(call("c", list("unanswered")));
+        assert_eq!(contents(&h), Some((0, first.clone())));
+        // An id used again later: its own result counts, not an earlier one.
+        h.extend([call("a", list("again")), result("a", true)]);
+        assert_eq!(contents(&h), Some((0, first.clone())));
+        h.extend([call("d", list("latest")), result("d", false)]);
+        assert_eq!(contents(&h), Some((7, vec![t("latest", Status::Pending)])));
+    }
+
+    /// #370 review: a call with no result of its own never takes the
+    /// result of a later call that reused its id (`call_0` in two turns).
+    #[test]
+    fn a_reused_id_takes_no_later_calls_result() {
+        let other = telchar_ai::Message {
+            role: telchar_ai::Role::Assistant,
+            parts: vec![telchar_ai::Part::tool_call(
+                "call_0",
+                "read",
+                json!({"path": "x"}),
+            )],
+        };
+        let h = vec![
+            call("call_1", list("kept")),
+            result("call_1", false),
+            // Stopped before its result.
+            call("call_0", list("unanswered")),
+            other,
+            result("call_0", false),
+        ];
+        assert_eq!(contents(&h), Some((0, vec![t("kept", Status::Pending)])));
+        // Two todowrite calls with the same id: each its own result.
+        let h = vec![
+            call("call_0", list("one")),
+            result("call_0", false),
+            call("call_0", list("two")),
+            result("call_0", true),
+        ];
+        assert_eq!(contents(&h), Some((0, vec![t("one", Status::Pending)])));
+    }
+
+    /// #370 review: the input is repaired as the live call's was, so a list
+    /// sent as a string, or one item where the list belongs, is the list.
+    #[test]
+    fn the_list_is_read_as_the_live_call_repaired_it() {
+        let old = [call("a", list("old")), result("a", false)];
+        let stringified = json!({"todos": "[{\"content\":\"new\",\"status\":\"pending\"}]"});
+        let single = json!({"todos": {"content": "new", "status": "pending"}});
+        for input in [stringified, single] {
+            // As the live call ran it.
+            let live = super::super::repair(&super::super::input_repair::repair(&input, &spec().1));
+            assert_eq!(
+                parse(&live).unwrap(),
+                vec![t("new", Status::Pending)],
+                "{input}"
+            );
+            let mut h = old.to_vec();
+            h.extend([call("b", input.clone()), result("b", false)]);
+            assert_eq!(
+                contents(&h),
+                Some((2, vec![t("new", Status::Pending)])),
+                "{input}"
+            );
+        }
     }
 
     #[test]

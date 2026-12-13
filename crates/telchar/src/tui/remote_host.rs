@@ -487,7 +487,7 @@ impl Runner {
         };
         let before = self.current_agent();
         let (pa, pm) = (self.agent.replace(agent), self.model.replace(model));
-        if let Err(e) = self.reload() {
+        if let Err(e) = self.reload_chosen() {
             self.agent = pa;
             self.model = pm;
             self.app.error(format!("{e:#}"));

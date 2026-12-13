@@ -462,16 +462,29 @@ impl Runner {
     }
 
     /// Reload the current session from the store (or start fresh if it was
-    /// never saved), with the selected agent and model, which a stored
-    /// session keeps for `-s` and automations.
+    /// never saved), with this tab's agent and model. A rebuild for any
+    /// other reason than a choice (a stop, an undo) records nothing: the
+    /// stored selection stays what was last chosen, here or in another
+    /// process on the same session (#370).
     fn reload(&mut self) -> Result<()> {
+        self.rebuild(false)
+    }
+
+    /// [`Runner::reload`] for a choice the user made (the model picker,
+    /// `/model`, an agent or mode switch, a phone's change): a stored
+    /// session records it, so `-s` and automations keep it.
+    fn reload_chosen(&mut self) -> Result<()> {
+        self.rebuild(true)
+    }
+
+    fn rebuild(&mut self, chosen: bool) -> Result<()> {
         let db = open_store();
         let stored = db
             .as_ref()
             .and_then(|db| db.get(&self.session_id).ok().flatten())
             .is_some();
         let s = self.make(stored.then(|| self.session_id.clone()))?;
-        if let Some(db) = db.filter(|_| stored) {
+        if let Some(db) = db.filter(|_| stored && chosen) {
             let _ = db.set_selection(&s.id, &s.agent.id, &s.model_spec);
         }
         self.install(s, stored);
@@ -1161,7 +1174,7 @@ impl Runner {
             rebuild = true;
         }
         if rebuild {
-            self.reload()?;
+            self.reload_chosen()?;
         }
         let shown = if args.is_empty() {
             format!("/{other}")
@@ -1204,7 +1217,7 @@ impl Runner {
             Some(m) => self.model.replace(m),
             None => self.model.clone(),
         };
-        if let Err(e) = self.reload() {
+        if let Err(e) = self.reload_chosen() {
             self.agent = prev;
             self.model = prev_model;
             return Err(e);
@@ -1219,7 +1232,7 @@ impl Runner {
         let resolved = telchar_core::model_spec::resolve(&self.loaded.config, spec)?;
         let spec = resolved.spec.as_str();
         let prev = self.model.replace(spec.to_string());
-        if let Err(e) = self.reload() {
+        if let Err(e) = self.reload_chosen() {
             self.model = prev;
             return Err(e);
         }
@@ -2107,7 +2120,7 @@ impl Runner {
         // otherwise; it matches what the login saved, so it still counts as
         // the default for a later login.
         let prev = self.model.replace(a.spec.clone());
-        match self.reload() {
+        match self.reload_chosen() {
             Ok(()) => {
                 self.app.notice(format!("model: {} ({saved})", a.spec));
                 Some(format!("Now using {} ({saved}).", a.spec))
@@ -3505,6 +3518,8 @@ async fn run_in(
             _ => None,
         })
         .collect();
+    // `-m` or `--agent`: the user's choice (#370).
+    let flags_chose = opts.agent.is_some() || opts.model.is_some();
     let mut r = Runner {
         app: App::new(),
         loaded,
@@ -3670,6 +3685,13 @@ async fn run_in(
         });
     }
     let first = r.make(opts.resume.clone())?;
+    // `-m` or `--agent` is the user's choice: a continued session records
+    // it, as the picker does; a plain `-s` records nothing (#370).
+    if opts.resume.is_some() && flags_chose {
+        if let Some(db) = open_store() {
+            let _ = db.set_selection(&first.id, &first.agent.id, &first.model_spec);
+        }
+    }
     r.install(first, opts.resume.is_some());
     r.join_bus();
     r.join_tailbus().await;

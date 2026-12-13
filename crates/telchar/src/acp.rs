@@ -1823,7 +1823,7 @@ impl Agent {
             self.usage_update(&slot.id, &s, &slot, &stats);
             if slot.stale.swap(false, Ordering::SeqCst) {
                 drop(s);
-                match self.build(&slot) {
+                match self.build(&slot, true) {
                     Ok(fresh) => *g = Some(fresh),
                     Err(e) => eprintln!("acp: could not apply the new selection: {e:#}"),
                 }
@@ -2382,7 +2382,11 @@ impl Agent {
     }
 
     /// (Re)build a slot's session from the store and its selection.
-    fn build(&self, slot: &Slot) -> Result<Session> {
+    /// `chosen`: the rebuild applies a choice the client made (a model or
+    /// mode switch), which a stored session records; any other rebuild
+    /// (opening it, a cancel) records nothing, so another process's switch
+    /// on the same session stays the stored one (#370).
+    fn build(&self, slot: &Slot, chosen: bool) -> Result<Session> {
         let stored = self
             .store()
             .and_then(|db| db.get(&slot.id).ok().flatten())
@@ -2435,7 +2439,7 @@ impl Agent {
         hub.set_controller(Arc::new(AcpControl(self.me.clone())));
         slot.tap_slot.set(hub.tap(&s));
         *slot.shown.lock().unwrap() = (s.model_spec.clone(), s.agent.id.clone());
-        if stored {
+        if stored && chosen {
             if let Some(db) = self.store() {
                 let _ = db.set_selection(&s.id, &s.agent.id, &s.model_spec);
             }
@@ -2496,7 +2500,7 @@ impl Agent {
             tap_slot: TapSlot::default(),
             stop_reason: Mutex::new("cancelled"),
         });
-        let s = self.build(&slot)?;
+        let s = self.build(&slot, false)?;
         *slot.session.lock().await = Some(s);
         Ok(slot)
     }
@@ -2710,6 +2714,11 @@ impl Agent {
                     _ => {}
                 }
             }
+        }
+        // The session's todo list, the history's latest (#370), as the
+        // turn that wrote it sent it.
+        if !s.todos.is_empty() {
+            self.conn.update(id, plan(&s.todos));
         }
     }
 
@@ -2980,7 +2989,7 @@ impl Agent {
         match g.as_mut() {
             // A turn is running: it picks the change up when it ends.
             None => slot.stale.store(true, Ordering::SeqCst),
-            Some(current) => match self.build(&slot) {
+            Some(current) => match self.build(&slot, true) {
                 Ok(s) => *current = s,
                 Err(e) => {
                     *target.lock().unwrap() = previous;
@@ -3067,7 +3076,7 @@ impl Agent {
             me.usage_update(&sid, &s, &slot2, &stats);
             if slot2.stale.swap(false, Ordering::SeqCst) {
                 drop(s);
-                match me.build(&slot2) {
+                match me.build(&slot2, true) {
                     Ok(fresh) => *g = Some(fresh),
                     Err(e) => eprintln!("acp: could not apply the new selection: {e:#}"),
                 }
@@ -3274,7 +3283,7 @@ impl Agent {
             self.usage_update(&slot.id, &s, &slot, &stats);
             if slot.stale.swap(false, Ordering::SeqCst) {
                 drop(s);
-                match self.build(&slot) {
+                match self.build(&slot, true) {
                     Ok(fresh) => *g = Some(fresh),
                     Err(e) => eprintln!("acp: could not apply the new selection: {e:#}"),
                 }
@@ -3469,8 +3478,10 @@ impl Agent {
         let reason = std::mem::replace(&mut *slot.stop_reason.lock().unwrap(), "cancelled");
         slot.tap_slot.get().end_stopped(reason);
         if reload {
-            slot.stale.store(false, Ordering::SeqCst);
-            match self.build(slot) {
+            // A switch made while the turn ran applies now: it is the
+            // client's choice.
+            let chosen = slot.stale.swap(false, Ordering::SeqCst);
+            match self.build(slot, chosen) {
                 Ok(s) => *slot.session.lock().await = Some(s),
                 Err(e) => eprintln!("acp: could not reload session {sid}: {e:#}"),
             }
@@ -8678,5 +8689,205 @@ mod tests {
         let more = tokio::time::timeout(Duration::from_millis(1500), c.recv()).await;
         assert!(more.is_err(), "{more:?}");
         assert_eq!(woke("done-fast"), 1, "reported once");
+    }
+
+    /// #370: a rebuild for anything but a choice (here a cancel) records
+    /// nothing, so a model another process on the same session switched to
+    /// stays the stored one; the editor's own switch still records.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_switch_records_the_selection_never_a_rebuild() {
+        let (_d, cwd, base) = tmp().await;
+        let mut c = start(&cwd, &base);
+        let sid = c.new_session(&cwd).await;
+        let prompt =
+            |text: &str| json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]});
+        let id = c.call("session/prompt", prompt("run it")).await;
+        let (done, _) = c.until(id, allow_once).await;
+        assert_eq!(done["result"]["stopReason"], "end_turn");
+        let model = json!({"sessionId": sid, "configId": "model", "value": "fake/other"});
+        let r = c.request("session/set_config_option", model.clone()).await;
+        assert!(r.get("error").is_none(), "{r}");
+        let stored = || {
+            let info = Store::open(&cwd.join("acp.db"))
+                .unwrap()
+                .get(&sid)
+                .unwrap()
+                .unwrap();
+            (info.agent, info.model)
+        };
+        assert_eq!(stored(), ("build".into(), "fake/other".into()));
+        // Another process switches the session's model.
+        Store::open(&cwd.join("acp.db"))
+            .unwrap()
+            .set_selection(&sid, "build", "fake/m")
+            .unwrap();
+        // A cancelled turn rebuilds the session here.
+        let pid = c.call("session/prompt", prompt("run it")).await;
+        c.wait(|m| m["method"] == "session/request_permission")
+            .await;
+        c.notify("session/cancel", json!({"sessionId": sid})).await;
+        let (done, _) = c.until(pid, |_| None).await;
+        assert_eq!(done["result"]["stopReason"], "cancelled");
+        assert_eq!(stored(), ("build".into(), "fake/m".into()));
+        // The editor's own switch records it.
+        let r = c.request("session/set_config_option", model).await;
+        assert!(r.get("error").is_none(), "{r}");
+        assert_eq!(stored(), ("build".into(), "fake/other".into()));
+        // A switch made during a turn that is then cancelled: the cancel's
+        // rebuild applies it, and records it.
+        let pid = c.call("session/prompt", prompt("run it")).await;
+        c.wait(|m| m["method"] == "session/request_permission")
+            .await;
+        let back = json!({"sessionId": sid, "configId": "model", "value": "fake/m"});
+        let r = c.request("session/set_config_option", back).await;
+        assert!(r.get("error").is_none(), "{r}");
+        assert_eq!(stored().1, "fake/other", "waits for the turn");
+        c.notify("session/cancel", json!({"sessionId": sid})).await;
+        let (done, _) = c.until(pid, |_| None).await;
+        assert_eq!(done["result"]["stopReason"], "cancelled");
+        assert_eq!(stored(), ("build".into(), "fake/m".into()));
+    }
+
+    /// #370: a loaded session's todo list is the history's latest (todos
+    /// aren't stored as such, and another process may have written it):
+    /// the editor gets it as a plan after the replay, and the terminal's
+    /// reload shows it after the call that wrote it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_loaded_session_shows_its_latest_todo_list() {
+        let (_d, cwd, base) = tmp().await;
+        let db = saved_session(&cwd, "ses_todos", "/old");
+        let todos = |content: &str| json!({"todos": [{"content": content, "status": "in_progress"}, {"content": "later", "status": "pending"}]});
+        let call = |id: &str, content: &str| Record::Message {
+            message: Message {
+                role: telchar_ai::Role::Assistant,
+                parts: vec![telchar_ai::Part::tool_call(id, "todowrite", todos(content))],
+            },
+        };
+        let result = |id: &str| Record::Message {
+            message: Message {
+                role: telchar_ai::Role::User,
+                parts: vec![telchar_ai::Part::ToolResult {
+                    id: id.into(),
+                    name: "todowrite".into(),
+                    content: "Todos updated".into(),
+                    is_error: false,
+                    media: vec![],
+                }],
+            },
+        };
+        // Ids repeat across turns (`call_0`): the list goes after the call
+        // that wrote it, not after a later row with the same id.
+        let read = Record::Message {
+            message: Message {
+                role: telchar_ai::Role::Assistant,
+                parts: vec![telchar_ai::Part::tool_call(
+                    "call_0",
+                    "read",
+                    json!({"path": "notes.txt"}),
+                )],
+            },
+        };
+        for r in [
+            call("call_0", "first"),
+            result("call_0"),
+            call("call_0", "second"),
+            result("call_0"),
+            read,
+            result("call_0"),
+        ] {
+            db.append("ses_todos", &r).unwrap();
+        }
+        db.append(
+            "ses_todos",
+            &Record::Message {
+                message: Message {
+                    role: telchar_ai::Role::Assistant,
+                    parts: vec![telchar_ai::Part::text("Done.")],
+                },
+            },
+        )
+        .unwrap();
+        let mut c = start(&cwd, &base);
+        let call = c
+            .call(
+                "session/load",
+                json!({"cwd": cwd, "sessionId": "ses_todos", "mcpServers": []}),
+            )
+            .await;
+        let (loaded, seen) = c.until(call, |_| None).await;
+        assert!(loaded.get("error").is_none(), "{loaded}");
+        let plans = updates(&seen, "plan");
+        assert_eq!(plans.len(), 1, "{seen:#?}");
+        assert_eq!(
+            plans[0]["entries"],
+            json!([
+                {"content": "second", "priority": "medium", "status": "in_progress"},
+                {"content": "later", "priority": "medium", "status": "pending"}
+            ])
+        );
+        let s = Session::new(
+            &fake_loaded(&cwd, &base),
+            cwd.clone(),
+            telchar_core::session::Options {
+                agent: None,
+                model: None,
+                resume: Some("ses_todos".into()),
+                title: None,
+                parent: None,
+                id: None,
+                questioner: None,
+                mcp: None,
+            },
+            Arc::new(telchar_core::permission::Fixed(Reply::Once(None))),
+            Some(Store::open(&cwd.join("acp.db")).unwrap()),
+        )
+        .unwrap();
+        let entries = crate::tui::reloaded(&s);
+        let at = entries
+            .iter()
+            .position(|e| matches!(e, crate::tui::Entry::Todos(_)))
+            .expect("the list is shown");
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| matches!(e, crate::tui::Entry::Todos(_)))
+                .count(),
+            1
+        );
+        match (&entries[at - 1], &entries[at]) {
+            (crate::tui::Entry::Tool(t), crate::tui::Entry::Todos(list)) => {
+                assert_eq!((t.id.as_str(), t.name.as_str()), ("call_0", "todowrite"));
+                assert_eq!(list[0].content, "second");
+            }
+            other => panic!("{other:?}"),
+        }
+        let tools: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| match e {
+                crate::tui::Entry::Tool(t) => Some(t.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools, ["todowrite", "todowrite", "read"]);
+        assert!(
+            matches!(&entries[at + 1], crate::tui::Entry::Tool(t) if t.name == "read"),
+            "{entries:?}"
+        );
+    }
+
+    /// The config a session of the fake model is opened with outside ACP.
+    fn fake_loaded(cwd: &Path, base: &str) -> Loaded {
+        let config: config::Config = serde_json::from_value(json!({
+            "model": "fake/m", "snapshots": false,
+            "providers": {"fake": {"protocol": "openai-chat",
+                "settings": {"baseURL": base, "apiKey": "x"}}}
+        }))
+        .unwrap();
+        Loaded {
+            config,
+            files: vec![],
+            root: cwd.to_path_buf(),
+            ..Default::default()
+        }
     }
 }

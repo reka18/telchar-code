@@ -254,3 +254,62 @@ async fn a_childs_inherited_rules_missing_from_the_store_stay() {
     child.prompt("third", &mut Quiet).await.unwrap();
     assert!(child.permissions().is_empty());
 }
+
+/// The todo lists a turn sent its sink.
+#[derive(Default)]
+struct Todos(Vec<Vec<telchar_core::tool::todo::Todo>>);
+impl telchar_core::session::Sink for Todos {
+    fn text(&mut self, _: &str) {}
+    fn todos(&mut self, todos: &[telchar_core::tool::todo::Todo]) {
+        self.0.push(todos.to_vec());
+    }
+}
+
+fn todo_call(id: &str, content: &str) -> MainReply {
+    call_reply(
+        id,
+        "todowrite",
+        json!({"todos": [{"content": content, "status": "in_progress"}]}),
+        100,
+    )
+}
+
+fn contents(todos: &[telchar_core::tool::todo::Todo]) -> Vec<&str> {
+    todos.iter().map(|t| t.content.as_str()).collect()
+}
+
+/// #370: todos aren't stored as such. Another process wrote a todo list:
+/// this session takes it when it takes the turn back, and tells its sink
+/// (the terminal's panel, the editor's plan, the phones), and a session
+/// opened on it starts with it. A turn that wrote none here keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_todo_list_written_elsewhere_is_taken_with_the_turn() {
+    let mut t = Two::new().await;
+    push(
+        &t.script,
+        [todo_call("call_a", "A's step"), reply("one done", 100)],
+    );
+    t.a.prompt("one", &mut Quiet).await.unwrap();
+    assert_eq!(contents(&t.a.todos), ["A's step"]);
+    let mut b = t.other();
+    assert_eq!(contents(&b.todos), ["A's step"], "opened with the list");
+    push(
+        &t.script,
+        [todo_call("call_b", "B's step"), reply("two done", 100)],
+    );
+    b.prompt("two", &mut Quiet).await.unwrap();
+    drop(b);
+    push(&t.script, [reply("three done", 100)]);
+    let mut sink = Todos::default();
+    t.a.prompt("three", &mut sink).await.unwrap();
+    assert_eq!(contents(&t.a.todos), ["B's step"]);
+    assert_eq!(sink.0.len(), 1, "{:?}", sink.0);
+    assert_eq!(contents(&sink.0[0]), ["B's step"]);
+    // Nothing new elsewhere: the list stays, and isn't sent again.
+    push(&t.script, [reply("four done", 100)]);
+    let mut sink = Todos::default();
+    t.a.prompt("four", &mut sink).await.unwrap();
+    assert_eq!(contents(&t.a.todos), ["B's step"]);
+    assert!(sink.0.is_empty(), "{:?}", sink.0);
+    assert_eq!(contents(&t.other().todos), ["B's step"]);
+}

@@ -743,6 +743,108 @@ async fn a_switched_agent_is_kept_for_resuming() {
     assert_eq!(list[0].model, "fake/other");
 }
 
+// #370: an interrupt rebuilds the session, and records nothing: a model
+// another process on the same session switched to stays the stored one
+// (this one keeps running with its own). A switch made here records it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_keeps_the_model_switched_elsewhere() {
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("T")
+            .always(
+                "delete",
+                M::tools().and(M::prompt("delete the victim")),
+                Reply::call(
+                    "shell",
+                    json!({"command": "rm victim.txt", "description": "Delete"}),
+                ),
+            )
+            .always(
+                "next",
+                M::tools().and(M::prompt("carry on")),
+                Reply::text("Carried on fine."),
+            ),
+    )
+    .await;
+    e.write("victim.txt", "keep me\n");
+    e.config(
+        &m.url,
+        json!({"permissions": [{"action": "shell", "resource": "*", "effect": "ask"}]}),
+    );
+    let Some(mut ui) = Ui::start(&e, "-m fake/m --prompt 'delete the victim'") else {
+        return;
+    };
+    ui.wait_for("Do you want to proceed?").await;
+    let stored = || {
+        let list = e.store().list(None, false).unwrap();
+        assert_eq!(list.len(), 1);
+        (list[0].id.clone(), list[0].model.clone())
+    };
+    let (id, _) = stored();
+    // Another process switches the session's model.
+    e.store().set_selection(&id, "build", "fake/other").unwrap();
+    ui.send(b"\x03carry on\r").await;
+    ui.wait_for("Carried on fine.").await;
+    assert_eq!(stored().1, "fake/other");
+    // A reply on screen isn't the end of its turn: `/model` waits for
+    // the idle prompt, or it is refused.
+    ui.wait_idle().await;
+    // This one's own switch records it.
+    ui.send(b"/model fake/m\r").await;
+    ui.wait_for("model: fake/m").await;
+    ui.quit().await;
+    assert_eq!(stored().1, "fake/m");
+}
+
+// #370: `-m` on a continued session is the user's choice, recorded at
+// startup as the picker records it, so a plain `-s` comes back on it; a
+// plain `-s` records nothing. `telchar run -s -m` records it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_given_with_s_is_kept_for_resuming() {
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("Kept").always(
+        "hello",
+        M::tools(),
+        Reply::text("Hello there."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    e.run(&["run", "say hello"]).await.ok();
+    let stored = || {
+        let list = e.store().list(None, false).unwrap();
+        assert_eq!(list.len(), 1);
+        (list[0].id.clone(), list[0].model.clone())
+    };
+    let (id, model) = stored();
+    assert_eq!(model, "fake/m");
+    let Some(mut ui) = Ui::start(&e, &format!("-s {id} -m fake/other")) else {
+        return;
+    };
+    ui.wait_on_screen("fake/other").await;
+    ui.quit().await;
+    assert_eq!(stored().1, "fake/other");
+    // A plain `-s` comes back on it, and records nothing.
+    e.store().set_selection(&id, "build", "fake/other").unwrap();
+    let Some(mut ui) = Ui::start(&e, &format!("-s {id}")) else {
+        return;
+    };
+    ui.wait_on_screen("fake/other").await;
+    // Meanwhile another process switches: the plain `-s` doesn't put
+    // its own back.
+    e.store().set_selection(&id, "build", "fake/m").unwrap();
+    ui.quit().await;
+    assert_eq!(stored().1, "fake/m");
+    // `telchar run -s ID -m` records it, a plain `run -s` doesn't.
+    e.run(&["run", "-s", &id, "-m", "fake/other", "say hello"])
+        .await
+        .ok();
+    assert_eq!(stored().1, "fake/other");
+    e.store().set_selection(&id, "build", "fake/m").unwrap();
+    e.run(&["run", "-s", &id, "say hello"]).await.ok();
+    assert_eq!(stored().1, "fake/m");
+}
+
 // context/local-selection.test.tsx: "a manual agent switch supersedes the
 // CLI agent after its commit". (adapted) The session is opened again from
 // `/sessions` rather than through a home route; the agent a request ran

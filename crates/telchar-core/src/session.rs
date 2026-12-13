@@ -581,6 +581,9 @@ pub struct Session {
     loaded: Loaded,
     parent: Option<String>,
     depth: u32,
+    /// The todo list: the history's latest when the session opens or
+    /// another process moved it on ([`tool::todo::latest`], #370), then
+    /// each `todowrite` call's.
     pub todos: Vec<Todo>,
     skills: Vec<crate::skill::Skill>,
     jobs: tool::shell::Jobs,
@@ -1194,6 +1197,11 @@ impl Session {
         };
         // What auto mode's classifier reads of a conversation opened again.
         let said = crate::auto_mode::said_in(&seqs, &said_marks);
+        // The todo list the history last left, whichever process wrote it
+        // (#370): todos aren't stored as such.
+        let todos = tool::todo::latest(&messages)
+            .map(|w| w.todos)
+            .unwrap_or_default();
         let unbilled = match (&store, stored) {
             (Some(st), true) => stored_unbilled(st, &id, &usage),
             _ => Usage::default(),
@@ -1306,7 +1314,7 @@ impl Session {
             loaded: loaded.clone(),
             parent: opts.parent,
             depth: 0,
-            todos: Vec::new(),
+            todos,
             skills,
             jobs: {
                 // The session's own config decides what its commands may
@@ -1980,6 +1988,18 @@ impl Session {
                     .collect();
                 self.ran_with = last_step_model(&entries);
                 self.instruction = crate::instruction_state::fold(&entries);
+                // The other process's todo calls are in the history now:
+                // its list is the session's, and the panels show it
+                // (#370). None in the history (compacted away, or a native
+                // window) keeps the list there is, where a session opened
+                // on the same history starts with none: the two disagree
+                // until a call writes one.
+                if let Some(todos) = tool::todo::latest(&self.messages).map(|w| w.todos) {
+                    if todos != self.todos {
+                        self.todos = todos;
+                        sink.todos(&self.todos);
+                    }
+                }
                 if let Some(info) = &info {
                     self.unbilled = stored_unbilled(&st, &self.id, &info.usage);
                     self.usage = info.usage;
