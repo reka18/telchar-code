@@ -666,7 +666,10 @@ impl Store {
         crate::paths::ensure_parent(path)
             .with_context(|| format!("creating {}", path.parent().unwrap_or(path).display()))?;
         if !path.exists() {
-            let _ = crate::paths::create_private(path);
+            crate::paths::creating_database();
+            // Never truncating: another process may have created and
+            // written the database since `exists` said nothing was there.
+            let _ = crate::paths::create_private_new(path);
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         let store = Self::init(conn)?;
@@ -2298,6 +2301,66 @@ mod tests {
         let second = Store::open(&path).unwrap();
         second.create(&info("a", "/d", 1)).unwrap();
         assert_eq!(first.get("a").unwrap().unwrap().id, "a");
+    }
+
+    /// Regression (#365): an opener that found no database, and then
+    /// created its file after another opener had already created the
+    /// database and saved a session in it, truncated the file: the session
+    /// was gone, and every process still reported success.
+    #[test]
+    fn an_opener_that_comes_second_to_creating_the_file_keeps_what_the_first_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let p = path.clone();
+        crate::paths::before_creating_database(move || {
+            let other = Store::open(&p).unwrap();
+            other.create(&info("a", "/d", 1)).unwrap();
+        });
+        let late = Store::open(&path).unwrap();
+        late.create(&info("b", "/d", 2)).unwrap();
+        drop(late);
+        let ids: Vec<String> = Store::open(&path)
+            .unwrap()
+            .list(None, false)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, ["b", "a"]);
+    }
+
+    /// As above, with the first opener still open and writing after the
+    /// late one has opened: both see every session, and the database is
+    /// sound.
+    #[test]
+    fn an_opener_that_comes_second_to_creating_the_file_shares_it_with_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let p = path.clone();
+        let first: std::rc::Rc<std::cell::RefCell<Option<Store>>> = Default::default();
+        let keep = first.clone();
+        crate::paths::before_creating_database(move || {
+            let other = Store::open(&p).unwrap();
+            other.create(&info("a", "/d", 1)).unwrap();
+            *keep.borrow_mut() = Some(other);
+        });
+        let late = Store::open(&path).unwrap();
+        let first = first.borrow_mut().take().expect("the first opener ran");
+        late.create(&info("b", "/d", 2)).unwrap();
+        first.create(&info("c", "/d", 3)).unwrap();
+        for s in [&first, &late] {
+            let ids: Vec<String> = s
+                .list(None, false)
+                .unwrap()
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
+            assert_eq!(ids, ["c", "b", "a"]);
+        }
+        let ok: String = late
+            .with_conn(|c| Ok(c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(ok, "ok");
     }
 
     #[test]

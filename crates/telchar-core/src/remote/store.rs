@@ -246,7 +246,10 @@ impl Store {
         crate::paths::ensure_parent(path)
             .with_context(|| format!("creating {}", path.parent().unwrap_or(path).display()))?;
         if !path.exists() {
-            let _ = crate::paths::create_private(path);
+            crate::paths::creating_database();
+            // Never truncating: another process may have created and
+            // written the database since `exists` said nothing was there.
+            let _ = crate::paths::create_private_new(path);
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         let store = Store::init_with(conn, opening)?;
@@ -809,6 +812,29 @@ mod tests {
 
     fn id(c: char) -> String {
         c.to_string().repeat(64)
+    }
+
+    /// Regression (#365): an opener that found no remote.db, and then
+    /// created the file after another opener had created the database and
+    /// paired a device in it, truncated the file and lost the device.
+    #[test]
+    fn an_opener_that_comes_second_to_creating_the_file_keeps_what_the_first_saved() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("remote.db");
+        let p = path.clone();
+        crate::paths::before_creating_database(move || {
+            let other = Store::open(&p).unwrap();
+            other.pair(&id('a'), "A", "ios", None, None, None).unwrap();
+        });
+        let late = Store::open(&path).unwrap();
+        late.pair(&id('b'), "B", "ios", None, None, None).unwrap();
+        drop(late);
+        let s = Store::open(&path).unwrap();
+        assert!(
+            s.device(&id('a')).unwrap().is_some(),
+            "the first opener's device"
+        );
+        assert!(s.device(&id('b')).unwrap().is_some());
     }
 
     // Separate processes (the gateway, `telchar remote devices`, a pairing

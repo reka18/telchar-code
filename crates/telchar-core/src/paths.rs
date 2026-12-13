@@ -271,6 +271,46 @@ pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
+/// Tests only: run `f` (once, on this thread) where a database opener has
+/// found nothing at its path and is about to create the file, so another
+/// opener can be made to get there first.
+#[cfg(test)]
+pub(crate) fn before_creating_database(f: impl FnOnce() + 'static) {
+    CREATING.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(test)]
+thread_local! {
+    static CREATING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Where a database opener is about to create its file (see
+/// [`before_creating_database`]); nothing outside tests.
+pub(crate) fn creating_database() {
+    #[cfg(test)]
+    if let Some(f) = CREATING.with(|c| c.borrow_mut().take()) {
+        f();
+    }
+}
+
+/// Create an empty file at `path`, owner-only (0600), only if nothing is
+/// there: a file that is (another process may have just created it and
+/// be writing to it) is left exactly as it is. True when this call
+/// created it. For a database file that SQLite then opens, so it never
+/// comes into being readable by others; never truncating is what lets
+/// several processes open a new database at once (#365).
+pub fn create_private_new(path: &Path) -> std::io::Result<bool> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    private_mode(&mut o);
+    match o.open(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Create (or truncate) `path` owner-only (0600) for writing.
 pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
@@ -440,6 +480,12 @@ mod tests {
         let c = dir.join("c.log");
         drop(create_private(&c).unwrap());
         assert_eq!(mode(&c), 0o600);
+        let db = dir.join("new.db");
+        assert!(create_private_new(&db).unwrap(), "created");
+        assert_eq!(mode(&db), 0o600);
+        std::fs::write(&db, b"kept").unwrap();
+        assert!(!create_private_new(&db).unwrap(), "already there");
+        assert_eq!(std::fs::read(&db).unwrap(), b"kept", "never truncated");
     }
 
     /// A directory that is a symlink is refused, even one to a directory
