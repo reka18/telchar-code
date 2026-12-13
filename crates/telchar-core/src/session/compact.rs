@@ -846,7 +846,7 @@ impl Session {
     /// A compaction replaced the history: what was measured or held no
     /// longer applies. An encrypted native window estimates as nothing, so
     /// the next compaction waits for a response to measure it.
-    fn reset_cycle(&mut self) {
+    pub(super) fn reset_cycle(&mut self) {
         self.compact.native_len = 0;
         self.last_prompt_tokens = 0;
         self.compact.anchor = None;

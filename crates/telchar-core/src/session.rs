@@ -347,6 +347,18 @@ fn last_step_model(entries: &[store::Entry]) -> Option<String> {
     None
 }
 
+/// The metadata plugins' prompt hooks kept with the stored messages, by
+/// sequence number (see [`crate::plugin::Prompt`]).
+fn stored_metadata(entries: &[store::Entry]) -> std::collections::HashMap<i64, serde_json::Value> {
+    entries
+        .iter()
+        .filter_map(|e| match &e.record {
+            Record::Metadata { seq, metadata } => Some((*seq, metadata.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The [`Store::set_meta`] key of a session's unbilled usage (see
 /// [`Session::spend`]).
 const UNBILLED_META: &str = "unbilled_usage";
@@ -511,7 +523,8 @@ pub struct Session {
     /// Store sequence number of each message (`None` for a checkpoint).
     seqs: Vec<Option<i64>>,
     /// Metadata plugins' prompt hooks kept with messages, by sequence
-    /// number (see [`crate::plugin::Prompt`]).
+    /// number (see [`crate::plugin::Prompt`]): read with the history when
+    /// the session opens or another process moved it on (#341).
     metadata: std::collections::HashMap<i64, serde_json::Value>,
     /// The mark Telchar recorded with each stored prompt saying whose
     /// words it is (D113: `user` or `bus`), by its message's sequence
@@ -1040,11 +1053,7 @@ impl Session {
                 seen = entries.last().map_or(0, |e| e.seq);
                 ran_with = last_step_model(&entries);
                 instruction = crate::instruction_state::fold(&entries);
-                for e in &entries {
-                    if let Record::Metadata { seq, metadata: m } = &e.record {
-                        metadata.insert(*seq, m.clone());
-                    }
-                }
+                metadata = stored_metadata(&entries);
                 said_marks = crate::auto_mode::marks(&entries);
                 // A native window replays only on the model that made it.
                 let model = opts.model.as_deref().unwrap_or(&info.model);
@@ -1937,17 +1946,27 @@ impl Session {
             || sink.notice("Waiting for a turn running in this session elsewhere to finish"),
         )
         .await?;
-        let st = self.store.as_ref().expect("checked above");
+        let st = self.store.as_ref().expect("checked above").clone();
         if self.stored {
             let last = st.last_seq(&self.id)?;
-            if self.shared.stale || last > self.shared.seen {
+            let info = st.get(&self.id)?;
+            // The history this session had, unchanged at the head of the
+            // one read now (another process only added to it): what
+            // compaction measured and held for it still applies.
+            let mut kept_prefix = true;
+            let moved_on = self.shared.stale || last > self.shared.seen;
+            if moved_on {
                 let entries = st.entries(&self.id)?;
                 let (history, window_sources) =
                     store::history_sourced(&entries, Some(&self.model_spec));
-                let (seqs, messages) = history.into_iter().unzip();
+                let (seqs, messages): (Vec<_>, Vec<_>) = history.into_iter().unzip();
+                kept_prefix = messages.get(..self.messages.len()) == Some(&self.messages[..]);
                 self.messages = messages;
                 self.seqs = seqs;
                 self.window_sources = window_sources;
+                // The metadata plugins' prompt hooks kept with the other
+                // process's prompts, for the context hook (#341).
+                self.metadata = stored_metadata(&entries);
                 // Another process moved the conversation on: its marked
                 // words are what auto mode's classifier reads (D113).
                 let marks = crate::auto_mode::marks(&entries);
@@ -1958,12 +1977,31 @@ impl Session {
                     .collect();
                 self.ran_with = last_step_model(&entries);
                 self.instruction = crate::instruction_state::fold(&entries);
-                if let Some(info) = st.get(&self.id)? {
-                    self.unbilled = stored_unbilled(st, &self.id, &info.usage);
+                if let Some(info) = &info {
+                    self.unbilled = stored_unbilled(&st, &self.id, &info.usage);
                     self.usage = info.usage;
                 }
                 self.shared.seen = last;
                 self.shared.stale = false;
+            }
+            // What another process changes without a record (#341): a
+            // rename (a plugin's, another window's) and the session's own
+            // permission rules.
+            if let Some(t) = info.and_then(|i| i.title) {
+                self.title = Some(t);
+            }
+            if let Ok(own) = st.permissions(&self.id) {
+                let own = own.unwrap_or_default();
+                if own != self.permissions() {
+                    self.apply_own_rules(own);
+                }
+            }
+            // Another process compacted, undid or rewrote the history: a
+            // size measured, or a summary held, for the one this session
+            // had no longer applies, as in a session just opened. Last, so
+            // a held summary's cost counts on the usage just read.
+            if moved_on && !kept_prefix {
+                self.reset_cycle();
             }
         }
         Ok(Some(lease))
@@ -2049,6 +2087,12 @@ impl Session {
                 Some(&serde_json::to_string(&rules)?),
             )?;
         }
+        self.apply_own_rules(rules);
+        Ok(())
+    }
+
+    /// Make `rules` the session's own rules in force, after the agent's.
+    fn apply_own_rules(&mut self, rules: Vec<Rule>) {
         let keep = self.agent.permissions.len() - self.own_rules;
         self.agent.permissions.truncate(keep);
         self.own_rules = rules.len();
@@ -2064,7 +2108,6 @@ impl Session {
             &crate::plugin::plan::directory(),
         );
         self.gate.set_rules(gate_rules);
-        Ok(())
     }
 
     /// Store the effort update of a variant switch, if there was one.
@@ -2470,12 +2513,26 @@ impl Session {
             parts: vec![Part::text(assistant)],
         })?;
         self.count_usage(usage);
+        // A title the store has (another process's rename, a plugin's)
+        // wins, and is never written over with the one this session
+        // opened with (#341); else this session's, or one made here.
+        let stored_title = || {
+            let st = self.store.as_ref()?;
+            st.get(&self.id).ok().flatten()?.title
+        };
+        let untitled = match stored_title() {
+            Some(t) => {
+                self.title = Some(t);
+                false
+            }
+            None => true,
+        };
         if self.title.is_none() {
             self.title = Some(user.chars().take(60).collect());
         }
         if let Some(st) = &self.store {
             self.save_usage(st);
-            if let Some(t) = &self.title {
+            if let (true, Some(t)) = (untitled, &self.title) {
                 let _ = st.set_title(&self.id, t);
             }
         }
@@ -7081,11 +7138,16 @@ impl Session {
             let Some(t) = title else {
                 return;
             };
-            // A title set while this one was generating wins.
+            // A title set while this one was generating wins: here, or
+            // in the store (a plugin's rename, another process's, #341).
             if self.title.is_some() {
                 return;
             }
             if let (Some(s), true) = (&self.store, self.stored) {
+                if let Some(given) = s.get(&self.id).ok().flatten().and_then(|i| i.title) {
+                    self.title = Some(given);
+                    return;
+                }
                 let _ = s.set_title(&self.id, &t);
             }
             self.title = Some(t);

@@ -474,3 +474,58 @@ async fn prompt_metadata_survives_skill_mentions_user_shell_commands_and_forks()
         "the fork keeps it: {body}"
     );
 }
+
+/// #341: a prompt another process recorded, with the metadata a prompt
+/// hook kept with it there, reaches this session's context hook with that
+/// metadata once this session takes the turn, as it would in a session
+/// opened again.
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_another_process_kept_reaches_the_context_hook_after_it_moved_on() {
+    let (state, _lock) = state();
+    *state.prompt.lock().unwrap() = Some(Box::new(|p: &mut Prompt| {
+        if p.text.contains("CANARY") {
+            p.metadata = Some(json!({"tag": "canary"}));
+        }
+    }));
+    *state.context.lock().unwrap() = Some(Box::new(|c: &mut Context| {
+        for m in &mut c.messages {
+            if m.metadata.as_ref().is_some_and(|v| v["tag"] == "canary") {
+                m.message.parts.insert(0, Part::text("META-MARK"));
+            }
+        }
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let m = serve(|_| text("Done")).await;
+    let l = loaded(dir.path(), &m.base, json!({}));
+    let mut a = session(&l, dir.path(), Some(Store::open(&db).unwrap()));
+    a.prompt("first", &mut Collect::default()).await.unwrap();
+    // Another process continues the session with a prompt its hook tags.
+    let mut o = options();
+    o.resume = Some(a.id.clone());
+    let mut b = Session::new(
+        &l,
+        dir.path().to_path_buf(),
+        o,
+        Arc::new(Fixed(Reply::Once(None))),
+        Some(Store::open(&db).unwrap()),
+    )
+    .unwrap();
+    b.prompt("from elsewhere CANARY", &mut Collect::default())
+        .await
+        .unwrap();
+    drop(b);
+    a.prompt("back here", &mut Collect::default())
+        .await
+        .unwrap();
+    let body = m.requests().last().unwrap().body.clone();
+    let tagged: Vec<String> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["content"].to_string().contains("META-MARK"))
+        .map(|m| m["content"].to_string())
+        .collect();
+    assert_eq!(tagged.len(), 1, "{body}");
+    assert!(tagged[0].contains("from elsewhere CANARY"), "{body}");
+}
