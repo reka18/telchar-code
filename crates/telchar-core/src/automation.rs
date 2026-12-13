@@ -1441,11 +1441,7 @@ fn program_rules(
     let mut rules = crate::agent::resolve(&unattended(loaded).config, "build")
         .map(|b| b.permissions)
         .unwrap_or_default();
-    rules.extend(
-        session
-            .into_iter()
-            .map(crate::permission::Rule::into_builtin),
-    );
+    rules.extend(session.into_iter().map(crate::permission::Rule::into_own));
     rules
 }
 
@@ -2998,7 +2994,7 @@ fn check_send(db: &Store, a: &Automation, loaded: &Loaded, to: &Target) -> Resul
     rules.extend(
         run_session_rules(db, a)?
             .into_iter()
-            .map(crate::permission::Rule::into_builtin),
+            .map(crate::permission::Rule::into_own),
     );
     match crate::permission::evaluate("subagent", id, &rules) {
         crate::permission::Effect::Deny => {

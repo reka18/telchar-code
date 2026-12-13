@@ -157,9 +157,11 @@ fn read_only_shell(rules: &mut Vec<Rule>, allowed: &[&str]) {
 /// questions, todos, skills, taking a tailbus request, and in the shell
 /// only the `review` agent's read-only commands. Everything else, edits,
 /// writes, other shell commands, MCP and plugin tools, subagents, jobs and
-/// sending on the bus, is denied. An agent gets them as built-in rules, so
-/// nothing configured widens them; [`crate::permission::Gate`] also checks
-/// them first.
+/// sending on the bus, is denied. An agent gets them as built-in rules of
+/// their own set ([`Builtin::ReadOnly`]), so nothing configured widens
+/// them, and their allows never give an agent what it denies itself
+/// (review, explore and general keep their own limits);
+/// [`crate::permission::Gate`] also checks them first.
 pub fn read_only_rules() -> Vec<Rule> {
     let mut rules = vec![Rule::new("*", "*", Effect::Deny)];
     for action in [
@@ -331,8 +333,8 @@ pub fn default_id(config: &Config) -> String {
 /// Rules, in order (the last match decides): the base defaults, config-wide
 /// `permissions`, the built-in agent's own rules, the agent's configured
 /// `agents.<id>.permissions`, then [`Config::overrides`] (unattended
-/// automation runs). Built-in agent rules are marked [`Rule::builtin`], so
-/// they only restrict: a config-wide allow never widens plan, explore or
+/// automation runs). Built-in agent rules are marked [`Rule::builtin`]
+/// ([`Builtin::Agent`]), so they only restrict: a config-wide allow never widens plan, explore or
 /// review, while a config-wide deny or ask still applies to them. Rules
 /// configured for the agent itself override both.
 pub fn resolve(config: &Config, id: &str) -> Option<Agent> {
@@ -368,8 +370,9 @@ pub fn resolve(config: &Config, id: &str) -> Option<Agent> {
     }
     agent.permissions.extend(config.permissions.iter().cloned());
     // Starting a model swap from the shell asks (see `swap::shell_rules`):
-    // built-in, so the config's rules above cannot widen it, and before
-    // the agent's own rules, so a read-only agent's deny still wins.
+    // built-in rules of their own set, so neither the config's rules nor
+    // another set (a session's own allow) widens it, and a read-only
+    // agent's deny still wins, wherever it comes in the list.
     agent
         .permissions
         .extend(crate::providers::swap::shell_rules());
@@ -776,7 +779,7 @@ mod tests {
                 .map(|r| r.into_builtin_of(Builtin::ReadOnly))
                 .collect::<Vec<_>>()
         };
-        let own = |action: &str| vec![Rule::new(action, "*", Effect::Allow).into_builtin()];
+        let own = |action: &str| vec![Rule::new(action, "*", Effect::Allow).into_own()];
         // A read-only run allows questions, folders outside and reading:
         // not for an agent that denies them itself.
         let rules = with("general", read_only());

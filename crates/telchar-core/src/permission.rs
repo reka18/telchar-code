@@ -2,15 +2,16 @@
 //! rule matching both the action and the resource decides; with no match the
 //! user is asked. Ported from OpenCode's `Permission.evaluate`.
 //!
-//! One addition: a built-in agent's own rules (plan's edit deny, the
-//! explore/review allowlists) are marked [`Rule::builtin`] and can only
-//! restrict. The list is evaluated with and without them and the stricter
-//! effect wins, so a config-wide allow cannot widen a read-only agent and a
-//! config-wide deny or ask still reaches it. Built-in rules come in sets
-//! ([`Builtin`]: the agent's, a session's own, the read-only run's, …),
-//! and each set only restricts on its own: one set's allow never lifts
-//! another's deny, so a session's own allow cannot widen plan, explore or
-//! review either (#371).
+//! One addition: built-in rules are marked [`Rule::builtin`] and can only
+//! restrict. They come in sets ([`Builtin`]): a built-in agent's own rules
+//! (plan's edit deny, the explore/review allowlists), a session's own
+//! rules, a read-only run's, the model-swap ask and the built-in skills'
+//! asks. Within a set the last match decides; across sets each only
+//! restricts: the answer is the strictest of the other rules' answer and
+//! each set's answer with them (see [`evaluate`]). So a config-wide allow
+//! cannot widen a read-only agent, a config-wide deny or ask still reaches
+//! it, and one set's allow (a session's own, a read-only run's) never lifts
+//! another set's deny or ask (#371).
 
 use crate::wildcard;
 use serde::{Deserialize, Serialize};
@@ -29,9 +30,9 @@ pub struct Rule {
     pub action: String,
     pub resource: String,
     pub effect: Effect,
-    /// One of a built-in agent's own rules: it can tighten what the other
-    /// rules allow but never loosen it (see the module docs). Not read from
-    /// or written to config.
+    /// A built-in rule, of set [`Rule::set`]: it can tighten what the other
+    /// rules (and the other sets) allow but never loosen it (see the module
+    /// docs). Not read from or written to config.
     #[serde(skip)]
     pub builtin: bool,
     /// Which set of built-in rules it belongs to (see [`Builtin`]); only
@@ -67,9 +68,10 @@ impl Rule {
         }
     }
 
-    /// This rule marked as a built-in rule ([`Rule::builtin`]) of the
-    /// [`Builtin::Own`] set: a session's own rules.
-    pub fn into_builtin(self) -> Self {
+    /// This rule marked as one of a session's own rules: a built-in rule
+    /// ([`Rule::builtin`]) of the [`Builtin::Own`] set. Any other built-in
+    /// rule names its set with [`Rule::into_builtin_of`].
+    pub fn into_own(self) -> Self {
         self.into_builtin_of(Builtin::Own)
     }
 
@@ -2978,6 +2980,138 @@ mod tests {
         (d, Arc::new(b))
     }
 
+    /// Bounded property (#371): over seeded random rules, each either not
+    /// built-in or built-in in a random set, split over 1 to 4 layers,
+    /// [`evaluate_layers`] gives what a model written here gives: the
+    /// strictest of the last matching rule that isn't built-in (`Ask` if
+    /// none) and, for each set present, the last matching rule among the
+    /// non-built-in ones and that set's (`Ask` if none). And
+    /// [`explicit_ask`] holds exactly when one of those rules is an ask
+    /// that isn't a default ask.
+    #[test]
+    fn each_built_in_set_only_restricts_on_its_own() {
+        let mut seed: u64 = 0x0371_5e75_d00d_f00d;
+        let mut rnd = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let sets = [
+            Builtin::Own,
+            Builtin::Agent,
+            Builtin::ReadOnly,
+            Builtin::Swap,
+            Builtin::Skills,
+        ];
+        let actions = ["read", "edit", "shell", "external_directory", "*"];
+        let patterns = [
+            "*",
+            "src/*",
+            "src/**",
+            "*.env",
+            "git *",
+            "rm *",
+            "README.md",
+        ];
+        let resources = [
+            "src/a.rs",
+            "src/x/b.ts",
+            ".env",
+            "git status",
+            "rm -rf x",
+            "README.md",
+            "*",
+        ];
+        let effects = [Effect::Allow, Effect::Ask, Effect::Deny];
+        let strictest = |a: Effect, b: Effect| if strictness(b) > strictness(a) { b } else { a };
+        // The model: matching as the rules match, judged afresh.
+        let model = |rules: &[Rule], action: &str, resource: &str| {
+            let ic = ignores_case(action);
+            let hits = |r: &&Rule| {
+                wildcard::matches(action, &r.action, false)
+                    && wildcard::matches(resource, &r.resource, ic)
+            };
+            let mut deciding: Vec<Rule> = Vec::new();
+            let others = rules.iter().filter(|r| !r.builtin).rfind(hits);
+            deciding.extend(others.cloned());
+            let mut effect = others.map_or(Effect::Ask, |r| r.effect);
+            for set in sets {
+                if !rules.iter().any(|r| r.builtin && r.set == set) {
+                    continue;
+                }
+                let last = rules
+                    .iter()
+                    .filter(|r| !r.builtin || r.set == set)
+                    .rfind(hits);
+                effect = strictest(effect, last.map_or(Effect::Ask, |r| r.effect));
+                deciding.extend(last.cloned());
+            }
+            let asks = deciding
+                .iter()
+                .any(|r| r.effect == Effect::Ask && !crate::auto_mode::default_ask(r));
+            (effect, asks)
+        };
+        let mut seen = [0usize; 3];
+        let mut asks_seen = [0usize; 2];
+        // Requests where one set's answer is looser than the answer.
+        let mut overruled = 0;
+        for _ in 0..300 {
+            // Often from the defaults' `* * allow`, as every agent is.
+            let mut rules = Vec::new();
+            if rnd(3) > 0 {
+                rules.push(Rule::new("*", "*", Effect::Allow));
+            }
+            for _ in 0..1 + rnd(10) {
+                let r = Rule::new(
+                    actions[rnd(actions.len())],
+                    patterns[rnd(patterns.len())],
+                    effects[rnd(3)],
+                );
+                rules.push(match rnd(3) {
+                    0 => r,
+                    _ => r.into_builtin_of(sets[rnd(sets.len())]),
+                });
+            }
+            // Split into 1 to 4 layers, in order.
+            let n = 1 + rnd(4);
+            let mut cuts: Vec<usize> = (0..n - 1).map(|_| rnd(rules.len() + 1)).collect();
+            cuts.sort();
+            let mut layers: Vec<&[Rule]> = Vec::new();
+            let mut from = 0;
+            for c in cuts.into_iter().chain([rules.len()]) {
+                layers.push(&rules[from..c]);
+                from = c;
+            }
+            for _ in 0..10 {
+                let action = actions[rnd(actions.len() - 1)];
+                let resource = resources[rnd(resources.len())];
+                let (want, want_asks) = model(&rules, action, resource);
+                let got = evaluate_layers(action, resource, &layers);
+                assert_eq!(got, want, "{action} {resource} {rules:?}");
+                let got_asks = explicit_ask(action, &[resource.to_string()], &layers);
+                assert_eq!(got_asks, want_asks, "{action} {resource} {rules:?}");
+                seen[strictness(got) as usize] += 1;
+                asks_seen[got_asks as usize] += 1;
+                let looser = sets.iter().any(|set| {
+                    let mine: Vec<Rule> = rules
+                        .iter()
+                        .filter(|r| !r.builtin || r.set == *set)
+                        .cloned()
+                        .collect();
+                    rules.iter().any(|r| r.builtin && r.set == *set)
+                        && strictness(model(&mine, action, resource).0) < strictness(got)
+                });
+                overruled += looser as usize;
+            }
+        }
+        // Every answer came up often enough to mean something, and so did
+        // one set being overruled by another.
+        assert!(seen.iter().all(|&n| n > 300), "{seen:?}");
+        assert!(asks_seen.iter().all(|&n| n > 300), "{asks_seen:?}");
+        assert!(overruled > 100, "{overruled}");
+    }
+
     /// Saved approvals read once (`durable_now`) judge exactly as reading
     /// them for each check does, on seeded random rules, policies, saved
     /// approvals and requests.
@@ -3025,7 +3159,11 @@ mod tests {
                     patterns[rnd(patterns.len())],
                     effects[rnd(3)],
                 );
-                rules.push(if rnd(4) == 0 { r.into_builtin() } else { r });
+                rules.push(if rnd(4) == 0 {
+                    r.into_builtin_of(Builtin::Agent)
+                } else {
+                    r
+                });
             }
             if rnd(3) == 0 {
                 let e = [PolicyEffect::Allow, PolicyEffect::Deny][rnd(2)];

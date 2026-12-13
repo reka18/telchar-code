@@ -1274,7 +1274,7 @@ mod tests {
         let url = "https://good.test/";
         for rule in [
             Rule::new(ACTION, "*", Effect::Ask),
-            Rule::new(ACTION, "*", Effect::Ask).into_builtin(),
+            Rule::new(ACTION, "*", Effect::Ask).into_builtin_of(crate::permission::Builtin::Agent),
         ] {
             let (b, a, gate, rec, driver) = attached(&f, vec![rule.clone()]);
             open(&b, &gate, &f, url).unwrap();

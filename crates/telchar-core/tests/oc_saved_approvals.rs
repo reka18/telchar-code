@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use telchar_core::approvals::{Book, EditError};
-use telchar_core::permission::{Asker, Denied, Effect, Gate, Reply, Request, Rule};
+use telchar_core::permission::{Asker, Builtin, Denied, Effect, Gate, Reply, Request, Rule};
 
 struct Counting(Arc<AtomicUsize>, Reply);
 impl Asker for Counting {
@@ -140,7 +140,7 @@ fn saved_approvals_never_override_configured_or_built_in_denies() {
     b.add("p", "edit", &["*".into()]).unwrap();
     let (g, _) = gate(
         &b,
-        vec![Rule::new("edit", "*", Effect::Deny).into_builtin()],
+        vec![Rule::new("edit", "*", Effect::Deny).into_builtin_of(Builtin::Agent)],
         Reply::Once(None),
     );
     let edit = Request {
