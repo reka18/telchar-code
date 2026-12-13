@@ -591,8 +591,8 @@ them, such as its MCP servers).
   `Grep` or `LS` alone) covers every file, your home folder included.
   Claude Code offers it, so Telchar does too, but its line says so: `in
   this project: allow Read, every file anywhere on this computer`. The
-  phone and a bus ask show the same line, and your *always* saves it
-  with the rest. A [plugin](plugins.md)'s answer, which nobody sees,
+  phone, a bus ask and an [editor](editors-acp.md) show the same line,
+  and your *always* saves it with the rest. A [plugin](plugins.md)'s answer, which nobody sees,
   never saves it: its *always* or *for this session* saves the prompt's
   other rules, and when that rule was all there was, it allows the call
   once and saves nothing

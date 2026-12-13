@@ -9,9 +9,10 @@
 //!
 //! Claude Code is a fake `claude` (`TELCHAR_CLAUDE_PATH`): a script that
 //! answers Telchar's control requests, sends the permission requests the
-//! test plans, waits for the test's go-ahead files, then replays the text
-//! turn of the `text` recording. It logs everything Telchar sends it. No
-//! real `claude`, config or home.
+//! test plans (with the rules an `ask` step suggests saving), waits for
+//! the test's go-ahead files, then replays the text turn of the `text`
+//! recording. It logs everything Telchar sends it. No real `claude`,
+//! config or home.
 
 use crate::harness::{self, Env};
 use crate::tui::Ui;
@@ -70,10 +71,12 @@ def play(plan):
     for step in plan:
         if "ask" in step:
             i = step["ask"]
-            send({"type": "control_request", "request_id": i, "request": {
-                "subtype": "can_use_tool", "tool_name": "Bash", "display_name": "Bash",
-                "input": {"command": "touch " + i, "description": "mark"},
-                "tool_use_id": "toolu_" + i}})
+            r = {"subtype": "can_use_tool", "tool_name": "Bash", "display_name": "Bash",
+                 "input": {"command": "touch " + i, "description": "mark"},
+                 "tool_use_id": "toolu_" + i}
+            if "suggestions" in step:
+                r["permission_suggestions"] = step["suggestions"]
+            send({"type": "control_request", "request_id": i, "request": r})
         elif "question" in step:
             i = step["question"]
             send({"type": "control_request", "request_id": i, "request": {
@@ -206,7 +209,7 @@ impl Fake {
     }
 
     /// Wait (polling, at most 20 s) until `id` has an answer.
-    async fn answered(&self, id: &str) -> Vec<Value> {
+    pub(crate) async fn answered(&self, id: &str) -> Vec<Value> {
         for _ in 0..400 {
             let a = self.answers_to(id);
             if !a.is_empty() {

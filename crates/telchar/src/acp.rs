@@ -1186,16 +1186,43 @@ struct AcpAsker {
 
 impl Asker for AcpAsker {
     fn ask(&self, req: &Request) -> Reply {
-        self.asked(req, None).unwrap_or(Reply::Reject(None))
+        self.asked(req, false, None).unwrap_or(Reply::Reject(None))
     }
-    fn ask_racing(&self, req: &Request, _by: Option<&str>, race: &Race<Reply>) -> Option<Reply> {
-        self.asked(req, Some(race))
+    fn ask_for(&self, req: &Request, _by: &str) -> Reply {
+        self.asked(req, true, None).unwrap_or(Reply::Reject(None))
+    }
+    fn ask_racing(&self, req: &Request, by: Option<&str>, race: &Race<Reply>) -> Option<Reply> {
+        self.asked(req, by.is_some(), Some(race))
     }
 }
 
+/// What a prompt Claude Code asks (D96) would save if the editor answers
+/// "always" (#356): the terminal's option label and the lines under it,
+/// the same words the terminal and a phone show (D116's "every file
+/// anywhere on this computer" included). `peer`: another session's turn,
+/// where "always" is "for this session". `None` for Telchar's own prompts
+/// and for a prompt with nothing to save: those are sent as before.
+fn relayed_saves(req: &Request, peer: bool) -> Option<(String, Vec<String>)> {
+    if !telchar_core::permission::relayed() {
+        return None;
+    }
+    telchar_core::permission::remember_option(req, true, peer)
+}
+
+/// The content block that lists [`relayed_saves`]: the terminal's label,
+/// then one line per rule, as the terminal draws them under it.
+fn saves_content(label: &str, rows: &[String]) -> Value {
+    let lines: Vec<String> = rows.iter().map(|r| format!("- {r}")).collect();
+    text_content(&format!("{label}\n{}", lines.join("\n")))
+}
+
 impl AcpAsker {
-    /// Ask the client; `None` when `race` was won elsewhere first.
-    fn asked(&self, req: &Request, race: Option<&Race<Reply>>) -> Option<Reply> {
+    /// Ask the client; `None` when `race` was won elsewhere first. `peer`:
+    /// another session's turn started this one.
+    fn asked(&self, req: &Request, peer: bool, race: Option<&Race<Reply>>) -> Option<Reply> {
+        // A prompt Claude Code asks: what "always" saves is shown, in the
+        // request's content and in the option's name (#356).
+        let saves = relayed_saves(req, peer);
         let current = self.current.lock().unwrap().clone();
         let mut tc = match &current {
             Some(Call {
@@ -1237,6 +1264,9 @@ impl AcpAsker {
                     )));
                 } else {
                     content.extend(previews(&self.cwd, name, input));
+                    if let Some((label, rows)) = &saves {
+                        content.push(saves_content(label, rows));
+                    }
                 }
                 if !content.is_empty() {
                     tc["content"] = json!(content);
@@ -1248,21 +1278,33 @@ impl AcpAsker {
                 }
                 tc
             }
-            None => json!({
-                "toolCallId": format!("perm_{}", req.action),
-                "title": req.title,
-                "kind": tool_kind(&req.action),
-                "status": "pending",
-                "locations": request_locations(&self.cwd, req),
-            }),
+            None => {
+                let mut tc = json!({
+                    "toolCallId": format!("perm_{}", req.action),
+                    "title": req.title,
+                    "kind": tool_kind(&req.action),
+                    "status": "pending",
+                    "locations": request_locations(&self.cwd, req),
+                });
+                if let Some((label, rows)) = &saves {
+                    tc["content"] = json!([saves_content(label, rows)]);
+                }
+                tc
+            }
         };
         tc.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        // The option's own name says it too, worded as the terminal's
+        // option: a client may show the options and not the content.
+        let always = match &saves {
+            Some((label, rows)) => format!("{label} {}", rows.join("; ")),
+            None => "Always allow".to_string(),
+        };
         let params = json!({
             "sessionId": self.session,
             "toolCall": tc,
             "options": [
                 {"optionId": "once", "kind": "allow_once", "name": "Allow once"},
-                {"optionId": "always", "kind": "allow_always", "name": "Always allow"},
+                {"optionId": "always", "kind": "allow_always", "name": always},
                 {"optionId": "reject", "kind": "reject_once", "name": "Reject"},
             ],
         });
@@ -3662,6 +3704,208 @@ mod tests {
     fn update_of(m: Value) -> Value {
         assert_eq!(m["method"], "session/update", "{m}");
         m["params"]["update"].clone()
+    }
+
+    /// What `asker` sends the editor for `req`, as Claude Code's prompt
+    /// (`relayed`, D96) or Telchar's own, in this session's turn or another
+    /// session's (`peer`); the editor answers "once".
+    fn permission_params(
+        asker: &Arc<AcpAsker>,
+        rx: &mut mpsc::UnboundedReceiver<Value>,
+        req: &Request,
+        relayed: bool,
+        peer: bool,
+    ) -> Value {
+        let asking = {
+            let (asker, req, conn) = (asker.clone(), req.clone(), asker.conn.clone());
+            std::thread::spawn(move || {
+                let _relaying = relayed.then(telchar_core::permission::relaying);
+                let race: Race<Reply> = Race::new(false);
+                let by = peer.then_some("ses_other");
+                let r = Asker::ask_racing(&*asker, &req, by, &race);
+                drop(conn);
+                r
+            })
+        };
+        let ask = rx.blocking_recv().unwrap();
+        assert_eq!(ask["method"], "session/request_permission");
+        let id = ask["id"].as_u64().unwrap();
+        let (_, waiter) = asker.conn.pending.lock().unwrap().remove(&id).unwrap();
+        waiter
+            .send(Ok(
+                json!({"outcome": {"outcome": "selected", "optionId": "once"}}),
+            ))
+            .unwrap();
+        assert_eq!(asking.join().unwrap(), Some(Reply::Once(None)));
+        ask["params"].clone()
+    }
+
+    fn acp_asker(current: Option<Call>) -> (Arc<AcpAsker>, mpsc::UnboundedReceiver<Value>) {
+        let (conn, rx) = bare_conn();
+        let asker = Arc::new(AcpAsker {
+            conn,
+            session: "ses_e".into(),
+            cwd: PathBuf::from("/w"),
+            current: Arc::new(Mutex::new(current)),
+            notices: false,
+        });
+        (asker, rx)
+    }
+
+    fn running(name: &str, input: Value) -> Option<Call> {
+        Some(Call {
+            id: "c1".into(),
+            name: name.into(),
+            input,
+            child: None,
+        })
+    }
+
+    /// Claude Code's prompt (D96) suggesting `Bash(npm test:*)` and a bare
+    /// `Read` (every file, D116), as the relay makes it.
+    fn claude_asks_bash() -> Request {
+        let ask = telchar_ai::claude_agent::relay::ask_of(&json!({
+            "tool_name": "Bash", "input": {"command": "npm test"},
+            "permission_suggestions": [
+                {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+                 "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"},
+                           {"toolName": "Read"}]}]}));
+        Request {
+            action: ask.tool.clone(),
+            resources: vec![ask.title.clone()],
+            save: ask.save.clone(),
+            title: format!(
+                "{}{}",
+                telchar_core::permission::CLAUDE_CODE_ASKS,
+                ask.title
+            ),
+            access: None,
+        }
+    }
+
+    // #356: an editor is shown what "always" saves on a prompt Claude
+    // Code asks (D96): the terminal's label and lines, a bare file rule's
+    // "every file anywhere on this computer" (D116) included, in the
+    // request's content and in the "always" option's own name. In a turn
+    // another session started, the lines say "for this session", as the
+    // terminal's and a phone's do.
+    #[test]
+    fn an_editor_is_shown_what_claude_codes_always_saves() {
+        use telchar_ai::claude_agent::relay::EVERYWHERE;
+        let req = claude_asks_bash();
+        let lines = [
+            "in this project: allow Bash(npm test:*)".to_string(),
+            format!("in this project: allow Read, {EVERYWHERE}"),
+        ];
+        assert_eq!(req.save, lines);
+        let label = "Yes, and don't ask again for:";
+        let options = |name: String| {
+            json!([
+                {"optionId": "once", "kind": "allow_once", "name": "Allow once"},
+                {"optionId": "always", "kind": "allow_always", "name": name},
+                {"optionId": "reject", "kind": "reject_once", "name": "Reject"},
+            ])
+        };
+        let shown = |lines: &[String]| {
+            json!([{"type": "content", "content": {"type": "text",
+                "text": format!("{label}\n- {}", lines.join("\n- "))}}])
+        };
+        // No call running (how Claude Code's prompts come), and one running.
+        for current in [None, running("Bash", json!({"command": "npm test"}))] {
+            let (asker, mut rx) = acp_asker(current.clone());
+            let p = permission_params(&asker, &mut rx, &req, true, false);
+            assert_eq!(p["toolCall"]["content"], shown(&lines), "{current:?}: {p}");
+            assert_eq!(
+                p["options"],
+                options(format!("{label} {}", lines.join("; "))),
+                "{p}"
+            );
+            assert_eq!(
+                p["toolCall"]["title"], "Claude Code asks: Bash: npm test",
+                "{p}"
+            );
+        }
+        // Another session's turn: "always" is "for this session".
+        let session = [
+            "for this session: allow Bash(npm test:*)".to_string(),
+            format!("for this session: allow Read, {EVERYWHERE}"),
+        ];
+        let (asker, mut rx) = acp_asker(None);
+        let p = permission_params(&asker, &mut rx, &req, true, true);
+        assert_eq!(p["toolCall"]["content"], shown(&session), "{p}");
+        assert_eq!(
+            p["options"],
+            options(format!("{label} {}", session.join("; "))),
+            "{p}"
+        );
+    }
+
+    // #356: what changes is only Claude Code's prompts with something to
+    // save. One with nothing to save, and Telchar's own prompts (whose
+    // "always" saves its own rule), are sent as before, byte for byte.
+    #[test]
+    fn other_prompts_are_sent_to_an_editor_as_before() {
+        let mut nothing = claude_asks_bash();
+        nothing.save.clear();
+        let own = Request {
+            action: "shell".into(),
+            resources: vec!["npm test".into()],
+            save: vec!["npm test *".into()],
+            title: "npm test".into(),
+            access: None,
+        };
+        let outside = Request {
+            action: "external_directory".into(),
+            resources: vec!["/x/*".into()],
+            save: vec!["/x/*".into()],
+            title: "/x".into(),
+            access: Some(telchar_core::permission::Access::Read),
+        };
+        let shell = running(
+            "shell",
+            json!({"command": "npm test", "description": "Test"}),
+        );
+        let read = running("read", json!({"filePath": "/x/a.txt"}));
+        let options = r#""options":[{"kind":"allow_once","name":"Allow once","optionId":"once"},{"kind":"allow_always","name":"Always allow","optionId":"always"},{"kind":"reject_once","name":"Reject","optionId":"reject"}],"sessionId":"ses_e""#;
+        for (req, current, relayed, tool_call) in [
+            (
+                &nothing,
+                None,
+                true,
+                r#"{"kind":"other","locations":[],"status":"pending","title":"Claude Code asks: Bash: npm test","toolCallId":"perm_Bash"}"#,
+            ),
+            (
+                &nothing,
+                running("Bash", json!({"command": "npm test"})),
+                true,
+                r#"{"kind":"other","locations":[],"name":"Bash","rawInput":{"command":"npm test"},"status":"pending","title":"Claude Code asks: Bash: npm test","toolCallId":"c1"}"#,
+            ),
+            (
+                &own,
+                None,
+                false,
+                r#"{"kind":"execute","locations":[],"status":"pending","title":"npm test","toolCallId":"perm_shell"}"#,
+            ),
+            (
+                &own,
+                shell,
+                false,
+                r#"{"kind":"execute","locations":[{"path":"/w"}],"name":"shell","rawInput":{"command":"npm test","cwd":"/w","description":"Test"},"status":"pending","title":"npm test","toolCallId":"c1"}"#,
+            ),
+            (
+                &outside,
+                read,
+                false,
+                r#"{"content":[{"content":{"text":"/x/*\nalways saves external_directory: /x/*","type":"text"},"type":"content"}],"kind":"read","locations":[{"path":"/x"}],"name":"read","rawInput":{"filePath":"/x/a.txt"},"status":"pending","title":"/x","toolCallId":"c1"}"#,
+            ),
+        ] {
+            let (asker, mut rx) = acp_asker(current);
+            let p = permission_params(&asker, &mut rx, req, relayed, false);
+            assert_eq!(
+                p.to_string(),
+                format!("{{{options},\"toolCall\":{tool_call}}}")
+            );
+        }
     }
 
     // #245: an editor's answer to a prompt Claude Code then withdraws
