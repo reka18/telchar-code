@@ -99,7 +99,7 @@ mod stash;
 mod swap;
 mod tabs;
 mod tabs_host;
-mod term;
+pub(crate) mod term;
 pub(crate) mod theme;
 mod toast;
 mod tool_group;
@@ -2236,7 +2236,7 @@ impl Runner {
         if let Some(c) = cursor_style(cursor) {
             let _ = execute!(std::io::stdout(), c);
         }
-        let _ = terminal.clear();
+        let _ = term::clear_screen(terminal);
         pause_input(false);
         let file = telchar_core::paths::auth_file();
         match made.map(|t| t.map(|t| crate::claude_token::save(&file, &t))) {
@@ -2284,7 +2284,7 @@ impl Runner {
         if let Some(c) = cursor_style(cursor) {
             let _ = execute!(std::io::stdout(), c);
         }
-        let _ = terminal.clear();
+        let _ = term::clear_screen(terminal);
         pause_input(false);
         r
     }
@@ -2435,7 +2435,7 @@ impl Runner {
         if let Some(c) = cursor_style(cursor) {
             let _ = execute!(std::io::stdout(), c);
         }
-        let _ = terminal.clear();
+        let _ = term::clear_screen(terminal);
         pause_input(false);
         self.refresh_login();
         match ran {
@@ -2556,7 +2556,7 @@ impl Runner {
         if let Some(c) = cursor_style(cursor) {
             let _ = execute!(std::io::stdout(), c);
         }
-        let _ = terminal.clear();
+        let _ = term::clear_screen(terminal);
         pause_input(false);
         match result {
             Ok(Some(text)) => {
@@ -3405,7 +3405,7 @@ fn suspend(terminal: &mut ratatui::DefaultTerminal, cursor: settings::Cursor) {
     if let Some(c) = cursor_style(cursor) {
         let _ = execute!(std::io::stdout(), c);
     }
-    let _ = terminal.clear();
+    let _ = term::clear_screen(terminal);
 }
 
 #[cfg(not(unix))]

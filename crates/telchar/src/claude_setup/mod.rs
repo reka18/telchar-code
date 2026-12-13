@@ -453,6 +453,34 @@ fn on_path(env: &std::collections::BTreeMap<String, String>, name: &str) -> Opti
         .find(|p| telchar_core::format::is_executable(p))
 }
 
+/// What a child the setup runs (a check, the installer, `brew`, Claude
+/// Code's login) gets of the environment (#376).
+#[derive(Debug, Clone, Copy)]
+enum Vars<'a> {
+    /// This process's own, inherited as it is: for a check run with no
+    /// setup ([`version_problem`], [`logged_in`], [`auth_login_on_terminal`]).
+    Process,
+    /// A setup's `HOME` and `PATH` (each left out where the setup has
+    /// none), the rest inherited. [`Setup::here`]'s are this process's
+    /// own, so a real setup's children get exactly what they would
+    /// inherit; a test's setup gives them the test's home and `PATH`.
+    Of(&'a std::collections::BTreeMap<String, String>),
+}
+
+impl Vars<'_> {
+    fn apply(self, cmd: &mut std::process::Command) -> &mut std::process::Command {
+        if let Vars::Of(env) = self {
+            for k in ["HOME", "PATH"] {
+                match env.get(k) {
+                    Some(v) => cmd.env(k, v),
+                    None => cmd.env_remove(k),
+                };
+            }
+        }
+        cmd
+    }
+}
+
 impl Setup {
     /// This machine's.
     pub fn here() -> Setup {
@@ -503,6 +531,18 @@ impl Setup {
         }
     }
 
+    /// What its children get of the environment.
+    fn vars(&self) -> Vars<'_> {
+        Vars::Of(&self.env)
+    }
+
+    /// Give `cmd` what this setup's children get of the environment: its
+    /// HOME and PATH (#376), for a child run outside this module, such as
+    /// the wizard's `claude setup-token`.
+    pub fn child_env(&self, cmd: &mut std::process::Command) {
+        self.vars().apply(cmd);
+    }
+
     pub fn find(&self) -> Option<Found> {
         telchar_ai::claude_agent::locate(&self.env)
     }
@@ -527,7 +567,7 @@ async fn subscription_steps(term: &mut dyn Term, setup: &Setup, picked: Picked) 
             None => return Outcome::Stopped,
         },
     };
-    login(term, &found, &|| setup.stopped())
+    login(term, &found, &|| setup.stopped(), setup.vars())
 }
 
 /// For a headless agent (the wizard): Claude Code installed when it's
@@ -598,7 +638,12 @@ async fn install_for_agent_steps(
     // step: the copy is installed (its version is checked again at the
     // wizard's review), which "run the same command again" wouldn't say
     // in the wizard.
-    match version_check(&found, INSTALLED_CHECK_LIMIT, &|| setup.stopped()) {
+    match version_check(
+        &found,
+        INSTALLED_CHECK_LIMIT,
+        &|| setup.stopped(),
+        setup.vars(),
+    ) {
         Some(Unusable::Stopped(_)) => Err(ForAgent::TokenStopped(found)),
         Some(Unusable::Other(why)) => {
             term.say(&why);
@@ -628,7 +673,7 @@ pub enum ForAgent {
 /// minimum (or unknown), with `brew upgrade claude-code` for a Homebrew
 /// cask and `claude update` otherwise.
 pub fn version_problem(found: &Found) -> Option<String> {
-    version_problem_in(found, INSTALLED_CHECK_LIMIT, &stopped)
+    version_problem_in(found, INSTALLED_CHECK_LIMIT, &stopped, Vars::Process)
 }
 
 /// How long an installed copy's `claude --version` may take: its first
@@ -636,15 +681,17 @@ pub fn version_problem(found: &Found) -> Option<String> {
 /// would wrongly say Claude wasn't set up.
 const INSTALLED_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// [`version_problem`] with `--version` given `limit`. A check that
-/// didn't finish (it ran out of time, or a Ctrl-C ended it) says Claude
-/// Code is installed and to try again, not that it reported no version.
+/// [`version_problem`] with `--version` given `limit` and run with
+/// `vars`. A check that didn't finish (it ran out of time, or a Ctrl-C
+/// ended it) says Claude Code is installed and to try again, not that it
+/// reported no version.
 fn version_problem_in(
     found: &Found,
     limit: std::time::Duration,
     stop: &dyn Fn() -> bool,
+    vars: Vars,
 ) -> Option<String> {
-    version_check(found, limit, stop).map(|u| match u {
+    version_check(found, limit, stop, vars).map(|u| match u {
         Unusable::Stopped(why) | Unusable::Other(why) => why,
     })
 }
@@ -662,6 +709,7 @@ fn version_check(
     found: &Found,
     limit: std::time::Duration,
     stop: &dyn Fn() -> bool,
+    vars: Vars,
 ) -> Option<Unusable> {
     let installed = |how: &str| {
         format!(
@@ -670,7 +718,7 @@ fn version_check(
             found.path.display(),
         )
     };
-    let version = match reported_version_within(&found.path, limit) {
+    let version = match reported_version_within(&found.path, limit, vars) {
         Ok(v) => Some(v),
         Err(e) => {
             if timed_out(&e) {
@@ -824,7 +872,7 @@ pub async fn brew_install(
     }
     term.say("Running `brew install --cask claude-code`…\n");
     let mut cmd = std::process::Command::new(&brew);
-    cmd.args(BREW_ARGS);
+    setup.vars().apply(&mut cmd).args(BREW_ARGS);
     let status = crate::claude_token::run_interruptible(&mut cmd)
         .map_err(|e| Failure::Failed(format!("running brew: {e}")))?;
     if !status.success() {
@@ -1114,11 +1162,11 @@ pub async fn install(
             .map_err(|e| failed("making it runnable", e.into()))?;
     }
     if cfg!(target_os = "macos") {
-        codesign(&binary, setup.hooks.codesign.as_deref())
+        codesign(&binary, setup.hooks.codesign.as_deref(), setup.vars())
             .map_err(|e| failed_unless_stopped("checking its code signature", e))?;
         term.say("Checked its code signature (Anthropic PBC).");
     }
-    let reported = reported_version_within(&binary, CHECK_LIMIT)
+    let reported = reported_version_within(&binary, CHECK_LIMIT, setup.vars())
         .map_err(|e| failed_unless_stopped("running it", noexec(e, &dir)))?;
     if setup.stopped() {
         return Err(Failure::Declined);
@@ -1138,6 +1186,7 @@ pub async fn install(
         return Err(Failure::Declined);
     }
     let mut cmd = std::process::Command::new(&binary);
+    setup.vars().apply(&mut cmd);
     // Exactly the version the confirmation showed, not whatever `latest`
     // names by now.
     cmd.args(["install", build.version.as_str()])
@@ -1255,10 +1304,10 @@ fn output_within(
 }
 
 /// `codesign --verify --strict`, requiring Anthropic's Apple team.
-fn codesign(binary: &Path, program: Option<&Path>) -> Result<()> {
+fn codesign(binary: &Path, program: Option<&Path>, vars: Vars) -> Result<()> {
     let program = program.unwrap_or(Path::new("/usr/bin/codesign"));
     let out = output_within(
-        std::process::Command::new(program)
+        vars.apply(&mut std::process::Command::new(program))
             .arg("--verify")
             .arg("--strict")
             .arg(format!(
@@ -1278,9 +1327,17 @@ fn codesign(binary: &Path, program: Option<&Path>) -> Result<()> {
 }
 
 /// The version `<binary> --version` reports (`2.1.341 (Claude Code)`)
-/// within `limit`.
-fn reported_version_within(binary: &Path, limit: std::time::Duration) -> Result<String> {
-    let out = output_within(std::process::Command::new(binary).arg("--version"), limit)?;
+/// within `limit`, run with `vars`.
+fn reported_version_within(
+    binary: &Path,
+    limit: std::time::Duration,
+    vars: Vars,
+) -> Result<String> {
+    let out = output_within(
+        vars.apply(&mut std::process::Command::new(binary))
+            .arg("--version"),
+        limit,
+    )?;
     if !out.status.success() {
         return Err(anyhow!("{} --version failed", binary.display()));
     }
@@ -1296,8 +1353,14 @@ fn reported_version_within(binary: &Path, limit: std::time::Duration) -> Result<
 /// Whether Claude Code says it's logged in (`claude auth status` exits 0
 /// within [`CHECK_LIMIT`]).
 pub fn logged_in(claude: &Path) -> bool {
+    logged_in_with(claude, Vars::Process)
+}
+
+/// [`logged_in`], run with `vars`.
+fn logged_in_with(claude: &Path, vars: Vars) -> bool {
     output_within(
-        std::process::Command::new(claude).args(["auth", "status"]),
+        vars.apply(&mut std::process::Command::new(claude))
+            .args(["auth", "status"]),
         CHECK_LIMIT,
     )
     .is_ok_and(|o| o.status.success())
@@ -1306,11 +1369,16 @@ pub fn logged_in(claude: &Path) -> bool {
 /// Run `claude auth login` on this terminal (Claude Code's own browser
 /// flow, with the pasted code over SSH), then check `claude auth status`.
 pub fn auth_login_on_terminal(claude: &Path) -> Result<bool> {
+    auth_login_on_terminal_with(claude, Vars::Process)
+}
+
+/// [`auth_login_on_terminal`], both runs with `vars`.
+fn auth_login_on_terminal_with(claude: &Path, vars: Vars) -> Result<bool> {
     eprintln!("\nSigning in with Claude Code's own login (`claude auth login`)…\n");
     let mut cmd = std::process::Command::new(claude);
-    cmd.args(["auth", "login"]);
+    vars.apply(&mut cmd).args(["auth", "login"]);
     crate::claude_token::run_interruptible(&mut cmd)?;
-    Ok(logged_in(claude))
+    Ok(logged_in_with(claude, vars))
 }
 
 /// The login rows after the install: Claude Code's own first.
@@ -1326,20 +1394,20 @@ pub const LOGIN_ROWS: [(&str, &str); 2] = [
 ];
 
 /// Sign in a working `claude`: its version checked first (`stop`: whether
-/// a Ctrl-C ended that check).
-fn login(term: &mut dyn Term, found: &Found, stop: &dyn Fn() -> bool) -> Outcome {
-    if let Some(why) = version_problem_in(found, INSTALLED_CHECK_LIMIT, stop) {
+/// a Ctrl-C ended that check), each of its runs with `vars`.
+fn login(term: &mut dyn Term, found: &Found, stop: &dyn Fn() -> bool, vars: Vars) -> Outcome {
+    if let Some(why) = version_problem_in(found, INSTALLED_CHECK_LIMIT, stop, vars) {
         term.say(&why);
         return Outcome::Stopped;
     }
-    if logged_in(&found.path) {
+    if logged_in_with(&found.path, vars) {
         term.say("Claude Code is signed in.");
         return Outcome::SignedIn(found.clone());
     }
     term.say("\nSign in to your Claude subscription\n");
     match pick(term, &LOGIN_ROWS, "Which (number, Enter for 1): ", Some(0)) {
         None => Outcome::NotSignedIn(found.clone()),
-        Some(0) => match auth_login_on_terminal(&found.path) {
+        Some(0) => match auth_login_on_terminal_with(&found.path, vars) {
             Ok(true) => Outcome::SignedIn(found.clone()),
             Ok(false) => {
                 term.say(&telchar_ai::claude_agent::login_hint(
@@ -1355,7 +1423,9 @@ fn login(term: &mut dyn Term, found: &Found, stop: &dyn Fn() -> bool) -> Outcome
             }
         },
         Some(_) => {
-            match crate::claude_token::create_on_terminal() {
+            match crate::claude_token::create_on_terminal_at(&found.path, |c| {
+                vars.apply(c);
+            }) {
                 Ok(Some(t)) => Outcome::Token(crate::cli::Secret(t)),
                 Ok(None) => {
                     term.say("Telchar couldn't find the token in Claude Code's output; paste it instead.");

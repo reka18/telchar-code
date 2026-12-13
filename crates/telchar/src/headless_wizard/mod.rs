@@ -184,7 +184,7 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                             let r = crate::claude_token::create_on_terminal()
                                 .map_err(|e| format!("{e:#}"));
                             term = ratatui::init();
-                            term.clear()?;
+                            crate::tui::term::clear_screen(&mut term)?;
                             w.token_made(&real, r);
                         }
                         wizard::Action::InstallClaude => {
@@ -195,7 +195,7 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                             ratatui::restore();
                             let done = install_claude(picked).await;
                             term = ratatui::init();
-                            term.clear()?;
+                            crate::tui::term::clear_screen(&mut term)?;
                             done.apply(w, &real);
                         }
                         wizard::Action::Save(plan) => {
@@ -203,7 +203,7 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                             eprintln!();
                             let o = save_and_try(&real, &places, &runner, &plan).await;
                             term = ratatui::init();
-                            term.clear()?;
+                            crate::tui::term::clear_screen(&mut term)?;
                             w.finished(o);
                         }
                     },
@@ -266,14 +266,11 @@ async fn install_claude(picked: crate::claude_setup::Picked) -> Installed {
         return Installed::No;
     };
     eprintln!();
-    let r = claude_setup::install_for_agent(
-        &mut tty,
-        &claude_setup::Setup::here(),
-        picked,
-        &mut |claude| {
-            crate::claude_token::create_on_terminal_at(claude).map_err(|e| format!("{e:#}"))
-        },
-    )
+    let setup = claude_setup::Setup::here();
+    let r = claude_setup::install_for_agent(&mut tty, &setup, picked, &mut |claude| {
+        crate::claude_token::create_on_terminal_at(claude, |c| setup.child_env(c))
+            .map_err(|e| format!("{e:#}"))
+    })
     .await;
     tty.pause("\nPress Enter to go back to the wizard. ");
     Installed::from(r)
