@@ -1208,12 +1208,15 @@ impl Session {
             if own.is_none() && !stored {
                 if let Some(parent) = opts.parent.as_deref() {
                     own = st.permissions(parent).ok().flatten();
+                    // Recorded, or the child doesn't start: its turns
+                    // take the stored rules (#341), and without them it
+                    // would lose its parent's restrictions.
                     if let Some(rules) = &own {
-                        let _ = st.set_meta(
+                        st.set_meta(
                             &id,
                             crate::store::PERMISSIONS_META,
                             Some(&serde_json::to_string(rules)?),
-                        );
+                        )?;
                     }
                 }
             }
@@ -1990,8 +1993,9 @@ impl Session {
             if let Some(t) = info.and_then(|i| i.title) {
                 self.title = Some(t);
             }
-            if let Ok(own) = st.permissions(&self.id) {
-                let own = own.unwrap_or_default();
+            // None stored is nothing to take (a failed read too); a stored
+            // empty list is a clear made elsewhere.
+            if let Ok(Some(own)) = st.permissions(&self.id) {
                 if own != self.permissions() {
                     self.apply_own_rules(own);
                 }

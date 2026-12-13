@@ -1592,8 +1592,8 @@ impl Store {
     }
 
     /// Replace session `id`'s own permission rules (OpenCode's
-    /// `Session.setPermissions`); an open session takes them when it is
-    /// next opened. Fails with [`NotFound`].
+    /// `Session.setPermissions`); a session open elsewhere takes them
+    /// from its next turn. Fails with [`NotFound`].
     pub fn set_permissions(&self, id: &str, rules: &[crate::permission::Rule]) -> Result<()> {
         if self.get(id)?.is_none() {
             return Err(NotFound { session: id.into() }.into());

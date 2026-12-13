@@ -155,13 +155,39 @@ async fn a_compaction_elsewhere_drops_the_size_measured_before_it() {
 
 /// The other process only added to the history: what this session
 /// measured still applies, and its next turn compacts as it would have.
+/// The history it had went through the store and back (an image through
+/// the blob store, a tool call's input and its result) and still reads as
+/// the same, so nothing is reset by a false difference.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_history_only_added_to_elsewhere_keeps_the_size_measured() {
     let mut t = Two::new().await;
-    push(&t.script, [reply("one done", 99_000)]);
-    t.a.prompt("one", &mut Quiet).await.unwrap();
+    std::fs::write(t.dir.path().join("notes.txt"), "the notes\n").unwrap();
+    push(
+        &t.script,
+        [
+            call_reply("call_1", "read", json!({"path": "notes.txt"}), 500),
+            reply("one done", 99_000),
+        ],
+    );
+    let image = telchar_ai::Media::base64("image/png", PNG).named("shot.png");
+    t.a.prompt_with("one", vec![image], &mut Quiet)
+        .await
+        .unwrap();
+    assert!(
+        serde_json::to_string(&t.a.messages)
+            .unwrap()
+            .contains("the notes"),
+        "the tool ran: {:?}",
+        t.a.messages
+    );
     let mut b = t.other();
-    push(&t.script, [reply("two done", 0)]);
+    push(
+        &t.script,
+        [
+            call_reply("call_2", "read", json!({"path": "notes.txt"}), 0),
+            reply("two done", 0),
+        ],
+    );
     b.prompt("two", &mut Quiet).await.unwrap();
     drop(b);
     t.script
@@ -172,4 +198,59 @@ async fn a_history_only_added_to_elsewhere_keeps_the_size_measured() {
     push(&t.script, [reply("three done", 1_000)]);
     t.a.prompt("three", &mut Quiet).await.unwrap();
     assert_eq!(t.checkpoints(), 1);
+}
+
+/// A one-pixel PNG.
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+/// A subagent's session keeps the restrictions it inherited from its
+/// parent when they are missing from the store (no `permissions` stored is
+/// nothing to take, never a clear); a clear stored elsewhere still clears.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_childs_inherited_rules_missing_from_the_store_stay() {
+    use telchar_core::permission::{Fixed, Reply};
+    use telchar_core::session::{Options, Session};
+    let mut t = Two::new().await;
+    push(&t.script, [reply("one done", 100)]);
+    t.a.prompt("one", &mut Quiet).await.unwrap();
+    let rules = vec![Rule::new("read", "*", Effect::Deny)];
+    t.a.set_permissions(rules.clone()).unwrap();
+    let opts = Options {
+        agent: None,
+        model: None,
+        resume: None,
+        title: Some("child".into()),
+        parent: Some(t.a.id.clone()),
+        id: None,
+        questioner: None,
+        mcp: None,
+    };
+    let mut child = Session::new(
+        &t.l,
+        t.dir.path().to_path_buf(),
+        opts,
+        std::sync::Arc::new(Fixed(Reply::Reject(None))),
+        Some(t.db()),
+    )
+    .unwrap();
+    assert_eq!(child.permissions(), rules);
+    assert_eq!(t.db().permissions(&child.id).unwrap(), Some(rules.clone()));
+    push(
+        &t.script,
+        [reply("child one", 100), reply("child two", 100)],
+    );
+    child.prompt("first", &mut Quiet).await.unwrap();
+    // The inherited rules go missing from the store.
+    t.db()
+        .set_meta(&child.id, telchar_core::store::PERMISSIONS_META, None)
+        .unwrap();
+    child.prompt("second", &mut Quiet).await.unwrap();
+    assert_eq!(child.permissions(), rules);
+    assert!(!child.allows("read", "notes.txt"));
+    // A clear stored elsewhere is taken.
+    t.db().set_permissions(&child.id, &[]).unwrap();
+    push(&t.script, [reply("child three", 100)]);
+    child.prompt("third", &mut Quiet).await.unwrap();
+    assert!(child.permissions().is_empty());
 }
