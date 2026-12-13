@@ -124,8 +124,10 @@ pub fn scope_to_root(agent: &str, rules: &mut Vec<Rule>, root: &Path, dir: &Path
             if let Ok(rel) = Path::new(&d).strip_prefix(r) {
                 let rel = rel.display().to_string();
                 if !rel.is_empty() {
-                    extra
-                        .push(Rule::new("edit", &format!("{rel}/*"), Effect::Allow).into_builtin());
+                    extra.push(
+                        Rule::new("edit", &format!("{rel}/*"), Effect::Allow)
+                            .into_builtin_of(crate::permission::Builtin::Agent),
+                    );
                 }
             }
         }
@@ -243,7 +245,11 @@ mod tests {
         let r = rules(&dir());
         let mut all = crate::permission::base_rules();
         all.extend(r.base);
-        all.extend(r.own.into_iter().map(Rule::into_builtin));
+        all.extend(
+            r.own
+                .into_iter()
+                .map(|r| r.into_builtin_of(crate::permission::Builtin::Agent)),
+        );
         all
     }
 
@@ -400,7 +406,11 @@ mod tests {
             let r = super::rules(&dir());
             rules.extend(r.base);
             rules.push(Rule::new("external_directory", "/outside/*", effect));
-            rules.extend(r.own.into_iter().map(Rule::into_builtin));
+            rules.extend(
+                r.own
+                    .into_iter()
+                    .map(|r| r.into_builtin_of(crate::permission::Builtin::Agent)),
+            );
             assert_eq!(evaluate("external_directory", "/outside/*", &rules), want);
             assert_eq!(
                 evaluate("external_directory", "/elsewhere/*", &rules),
@@ -428,7 +438,11 @@ mod tests {
         rules.extend(r.base);
         rules.push(Rule::new("edit", "*", Effect::Deny));
         rules.push(Rule::new("external_directory", "*", Effect::Deny));
-        rules.extend(r.own.into_iter().map(Rule::into_builtin));
+        rules.extend(
+            r.own
+                .into_iter()
+                .map(|r| r.into_builtin_of(crate::permission::Builtin::Agent)),
+        );
         let inside = dir().join("work.md").display().to_string();
         assert_eq!(evaluate("edit", &inside, &rules), Effect::Deny);
         let glob = format!("{}/*", dir().display());

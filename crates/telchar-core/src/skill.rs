@@ -142,7 +142,8 @@ fn claude_compat() -> bool {
 /// The permission rules that come with the built-in skills: filing or
 /// commenting on a GitHub issue with `gh` always asks, so the `report`
 /// skill's "after the user confirms" does not rest on the model. They are
-/// built-in rules ([`Rule::into_builtin`](crate::permission::Rule::into_builtin)):
+/// built-in rules of their own set
+/// ([`Builtin::Skills`](crate::permission::Builtin::Skills)):
 /// they only restrict, so a configured allow cannot lift them, while a
 /// configured deny still wins.
 pub fn builtin_rules() -> Vec<crate::permission::Rule> {
@@ -150,7 +151,10 @@ pub fn builtin_rules() -> Vec<crate::permission::Rule> {
     ["issue create", "issue comment"]
         .iter()
         .flat_map(|cmd| [format!("gh {cmd}*"), format!("gh * {cmd}*")])
-        .map(|pattern| Rule::new("shell", &pattern, Effect::Ask).into_builtin())
+        .map(|pattern| {
+            Rule::new("shell", &pattern, Effect::Ask)
+                .into_builtin_of(crate::permission::Builtin::Skills)
+        })
         .collect()
 }
 

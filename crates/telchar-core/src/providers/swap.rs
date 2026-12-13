@@ -272,7 +272,9 @@ pub fn shell_rules() -> Vec<crate::permission::Rule> {
     use crate::permission::{Effect, Rule};
     ["telchar models swap*", "*/telchar models swap*"]
         .iter()
-        .map(|p| Rule::new("shell", p, Effect::Ask).into_builtin())
+        .map(|p| {
+            Rule::new("shell", p, Effect::Ask).into_builtin_of(crate::permission::Builtin::Swap)
+        })
         .collect()
 }
 

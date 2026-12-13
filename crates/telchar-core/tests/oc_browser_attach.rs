@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 use telchar_core::permission::{
-    Asker, Effect, Gate, Granted, Policy, PolicyEffect, Reply, Request, Rule,
+    Asker, Builtin, Effect, Gate, Granted, Policy, PolicyEffect, Reply, Request, Rule,
 };
 use telchar_core::plugin::browser::{
     self, BrowserError, Browsers, Driver, Ended, ManualClock, Options,
@@ -250,7 +250,7 @@ fn a_browser_grant_never_lifts_a_configured_deny() {
 #[test]
 fn a_browser_grant_never_lifts_a_built_in_or_policy_deny() {
     let f = fixture(None);
-    let builtin = vec![Rule::new("browser", "*", Effect::Deny).into_builtin()];
+    let builtin = vec![Rule::new("browser", "*", Effect::Deny).into_builtin_of(Builtin::Agent)];
     let policy = vec![Policy::tool(PolicyEffect::Deny, "browser:*")
         .rule()
         .unwrap()];
@@ -333,8 +333,8 @@ fn a_grant_source_cannot_grant_other_actions_lift_a_guard_or_smuggle_a_deny_mark
                 Rule::new("read", "*", Effect::Allow),
                 Rule::new("read", "*.env", Effect::Allow),
                 Rule::new("read", "*.env", Effect::Allow).into_guard(),
-                Rule::new("edit", "*", Effect::Allow).into_builtin(),
-                Rule::new("browser", "*", Effect::Allow).into_builtin(),
+                Rule::new("edit", "*", Effect::Allow).into_builtin_of(Builtin::Agent),
+                Rule::new("browser", "*", Effect::Allow).into_builtin_of(Builtin::Agent),
                 Rule::new("browser", "https://ok.test/*", Effect::Allow),
                 Rule::new("skill", "browser", Effect::Allow),
             ]

@@ -1790,7 +1790,7 @@ fn line_access(analysis: &shell_scan::Analysis, unknown_write: bool) -> Access {
 /// How the rules settle `action` for a resource nothing is known about:
 /// the strictest effect any configured rule could have on it. A rule is a
 /// candidate unless a later rule for every resource (`*`) overrides it;
-/// built-in agent rules only restrict (see `permission`). Saved approvals
+/// built-in rules only restrict, each set on its own (see `permission`). Saved approvals
 /// can only turn an ask into an allow, never hide a configured deny.
 fn unknown_effect(configured: &[Rule], saved: &[Rule], action: &str) -> Effect {
     let candidates = |rules: &mut dyn Iterator<Item = &Rule>| {
@@ -1810,13 +1810,24 @@ fn unknown_effect(configured: &[Rule], saved: &[Rule], action: &str) -> Effect {
         }
         effect
     };
-    let all = candidates(&mut configured.iter());
-    let others = candidates(&mut configured.iter().filter(|r| !r.builtin));
-    let effect = match (all, others) {
-        (Effect::Deny, _) | (_, Effect::Deny) => Effect::Deny,
-        (Effect::Ask, _) | (_, Effect::Ask) => Effect::Ask,
-        _ => Effect::Allow,
-    };
+    // Built-in rules only restrict, each set on its own (see
+    // `permission::Builtin`): the strictest of the other rules' answer and
+    // each set's answer with them.
+    let mut effect = candidates(&mut configured.iter().filter(|r| !r.builtin));
+    let mut sets: Vec<crate::permission::Builtin> = Vec::new();
+    for r in configured.iter().filter(|r| r.builtin) {
+        if !sets.contains(&r.set) {
+            sets.push(r.set);
+        }
+    }
+    for set in sets {
+        let with = candidates(&mut configured.iter().filter(|r| !r.builtin || r.set == set));
+        effect = match (effect, with) {
+            (Effect::Deny, _) | (_, Effect::Deny) => Effect::Deny,
+            (Effect::Ask, _) | (_, Effect::Ask) => Effect::Ask,
+            _ => Effect::Allow,
+        };
+    }
     let approved = saved.iter().any(|r| {
         r.effect == Effect::Allow
             && r.resource == "*"
@@ -3564,6 +3575,117 @@ mod tests {
     use super::super::testing::Env;
     use super::*;
     use crate::permission::Reply;
+
+    /// Bounded property (#371): over seeded random rules, each either not
+    /// built-in or built-in in a random set, `unknown_effect` gives what a
+    /// model written here gives: the strictest of the candidates' answer
+    /// among the rules that aren't built-in and, for each set present,
+    /// among those and that set's; then a saved `action *` approval turns
+    /// an ask into an allow.
+    #[test]
+    fn unknown_effect_judges_each_built_in_set_on_its_own() {
+        use crate::permission::Builtin;
+        let mut seed: u64 = 0x0371_0bad_cafe_f00d;
+        let mut rnd = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let sets = [
+            Builtin::Own,
+            Builtin::Agent,
+            Builtin::ReadOnly,
+            Builtin::Swap,
+            Builtin::Skills,
+        ];
+        let actions = ["shell", "edit", "*", "sh*"];
+        let patterns = ["*", "git *", "rm *", "ls"];
+        let effects = [Effect::Allow, Effect::Ask, Effect::Deny];
+        let rank = |e: Effect| match e {
+            Effect::Allow => 0,
+            Effect::Ask => 1,
+            Effect::Deny => 2,
+        };
+        let strictest = |a: Effect, b: Effect| if rank(b) > rank(a) { b } else { a };
+        // Every rule for the action from the last one for every resource
+        // (allowed before it), or all of them from an ask.
+        let candidates = |rules: &[&Rule], action: &str| {
+            let relevant: Vec<&&Rule> = rules
+                .iter()
+                .filter(|r| crate::wildcard::matches(action, &r.action, false))
+                .collect();
+            match relevant.iter().rposition(|r| r.resource == "*") {
+                Some(i) => relevant[i..]
+                    .iter()
+                    .fold(Effect::Allow, |e, r| strictest(e, r.effect)),
+                None => relevant
+                    .iter()
+                    .fold(Effect::Ask, |e, r| strictest(e, r.effect)),
+            }
+        };
+        let mut seen = [0usize; 3];
+        let mut overruled = 0;
+        for _ in 0..300 {
+            let mut rules = Vec::new();
+            if rnd(3) > 0 {
+                rules.push(Rule::new("*", "*", Effect::Allow));
+            }
+            for _ in 0..1 + rnd(8) {
+                let r = Rule::new(
+                    actions[rnd(actions.len())],
+                    patterns[rnd(patterns.len())],
+                    effects[rnd(3)],
+                );
+                rules.push(match rnd(3) {
+                    0 => r,
+                    _ => r.into_builtin_of(sets[rnd(sets.len())]),
+                });
+            }
+            let saved = match rnd(4) {
+                0 => vec![Rule::new("shell", "*", Effect::Allow)],
+                _ => vec![],
+            };
+            let others: Vec<&Rule> = rules.iter().filter(|r| !r.builtin).collect();
+            let mut want = candidates(&others, "shell");
+            for set in sets {
+                if !rules.iter().any(|r| r.builtin && r.set == set) {
+                    continue;
+                }
+                let mine: Vec<&Rule> = rules
+                    .iter()
+                    .filter(|r| !r.builtin || r.set == set)
+                    .collect();
+                let theirs = candidates(&mine, "shell");
+                want = strictest(want, theirs);
+                overruled += (rank(theirs) < rank(want)) as usize;
+            }
+            if want == Effect::Ask && !saved.is_empty() {
+                want = Effect::Allow;
+            }
+            let got = unknown_effect(&rules, &saved, "shell");
+            assert_eq!(got, want, "{rules:?} {saved:?}");
+            seen[rank(got)] += 1;
+        }
+        assert!(seen.iter().all(|&n| n > 30), "{seen:?}");
+        assert!(overruled > 30, "{overruled}");
+    }
+
+    /// #371: for a command the rules can't see into, a session's own
+    /// `shell * allow` doesn't lift a built-in agent's deny either.
+    #[test]
+    fn an_own_allow_doesnt_lift_an_agents_deny_for_an_unknown_command() {
+        let c = crate::config::Config::default();
+        for id in ["explore", "review"] {
+            let mut rules = crate::agent::resolve(&c, id).unwrap().permissions;
+            assert_eq!(unknown_effect(&rules, &[], "shell"), Effect::Deny, "{id}");
+            rules.push(Rule::new("shell", "*", Effect::Allow).into_own());
+            assert_eq!(unknown_effect(&rules, &[], "shell"), Effect::Deny, "{id}");
+        }
+        let mut rules = crate::agent::resolve(&c, "build").unwrap().permissions;
+        rules.push(Rule::new("shell", "*", Effect::Ask).into_own());
+        assert_eq!(unknown_effect(&rules, &[], "shell"), Effect::Ask);
+    }
 
     #[test]
     fn notices() {

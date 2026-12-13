@@ -120,7 +120,7 @@ fn new_rules_on_a_read_only_gate_dont_loosen_it() {
     let mut g = wide_open();
     // A session's own rules (as `/permissions` sets them), even built-in.
     g.set_rules(vec![
-        Rule::new("*", "*", Effect::Allow).into_builtin(),
+        Rule::new("*", "*", Effect::Allow).into_own(),
         Rule::new("edit", "*", Effect::Allow),
     ]);
     assert!(g.assert(&req("edit", "a.rs")).is_err());
@@ -148,8 +148,11 @@ fn a_gate_that_isnt_read_only_is_unchanged() {
 fn an_agent_with_the_rules_is_offered_only_reading_tools() {
     let c = crate::config::Config::default();
     let mut a = crate::agent::resolve(&c, "build").unwrap();
-    a.permissions
-        .extend(read_only_rules().into_iter().map(Rule::into_builtin));
+    a.permissions.extend(
+        read_only_rules()
+            .into_iter()
+            .map(|r| r.into_builtin_of(crate::permission::Builtin::ReadOnly)),
+    );
     let names: Vec<&str> = crate::agent::tools(&a).iter().map(|t| t.name()).collect();
     for t in ["read", "grep", "glob", "shell", "webfetch", "websearch"] {
         assert!(names.contains(&t), "{t} offered: {names:?}");
@@ -164,8 +167,11 @@ fn every_built_in_agent_is_read_only_under_the_rules() {
     let c = crate::config::Config::default();
     for id in crate::agent::list(&c) {
         let mut a = crate::agent::resolve(&c, &id).unwrap();
-        a.permissions
-            .extend(read_only_rules().into_iter().map(Rule::into_builtin));
+        a.permissions.extend(
+            read_only_rules()
+                .into_iter()
+                .map(|r| r.into_builtin_of(crate::permission::Builtin::ReadOnly)),
+        );
         for t in crate::agent::tools(&a) {
             assert!(
                 !matches!(

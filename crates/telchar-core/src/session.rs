@@ -1224,7 +1224,7 @@ impl Session {
             own_rules = own.len();
             agent
                 .permissions
-                .extend(own.into_iter().map(Rule::into_builtin));
+                .extend(own.into_iter().map(Rule::into_own));
         }
         let mut rules = agent.permissions.clone();
         crate::permission::scope_tool_output(&mut rules, &id);
@@ -2102,7 +2102,7 @@ impl Session {
         self.own_rules = rules.len();
         self.agent
             .permissions
-            .extend(rules.into_iter().map(Rule::into_builtin));
+            .extend(rules.into_iter().map(Rule::into_own));
         let mut gate_rules = self.agent.permissions.clone();
         crate::permission::scope_tool_output(&mut gate_rules, &self.id);
         crate::plugin::plan::scope_to_root(

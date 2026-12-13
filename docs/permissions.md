@@ -684,7 +684,10 @@ checked before every other rule and lasts as long as the process.
   gets "this is a read-only run".
 
 Normal rules still apply inside that: a read your config denies stays
-denied.
+denied. And a read-only run never gives an agent anything the agent
+denies itself: `review`, `explore` and `general` keep their own limits
+(`review` still stays inside the project, `general` still asks no
+questions).
 
 ## Accept edits
 
@@ -1065,12 +1068,21 @@ An agent's rules are assembled in this order, and the last match wins:
 Consequences:
 
 - **A built-in agent's own rules only restrict.** Telchar evaluates the
-  list with and without them and keeps the stricter answer. A top-level
+  list with and without them and keeps the stricter answer (the same goes
+  for each other set of built-in rules, below). A top-level
   `{"action": "edit", "resource": "*", "effect": "allow"}` doesn't let `plan`,
   `review` or `explore` edit, and a top-level allow doesn't add commands to
   the read-only agents' shell lists. A top-level `deny` or `ask` still
   reaches them: `{"action": "read", "resource": "secrets/*", "effect":
   "deny"}` applies to `explore` and `review` as well as `build`.
+- **Built-in rules never loosen each other.** The agent's own rules, the
+  [session's own rules](#session-rules), a [read-only](#read-only-runs) run's
+  rules, the [model-swap ask](#telchar-headless-sign-always-asks) and the
+  built-in skills' asks are separate sets, and each only restricts: one's
+  `allow` doesn't lift another's `deny` or `ask`. A session `allow`
+  doesn't let `plan` edit, a session `shell` allow doesn't lift the
+  `telchar models swap` ask, and a read-only run doesn't let `review`
+  leave the project.
 - **Rules for an agent override everything above them.** To let `plan` edit
   docs, add `{"action": "edit", "resource": "docs/*", "effect": "allow"}`
   under `agents.plan.permissions`, not at the top level.
