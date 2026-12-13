@@ -4315,6 +4315,15 @@ mod tests {
                 reply(&format!("effort: {}", b["reasoning_effort"]))
             } else if prompt.contains("describe") {
                 reply("described")
+            } else if prompt.contains("plan it") {
+                match done {
+                    0 => call(
+                        1,
+                        "todowrite",
+                        json!({"todos": [{"content": "plan step", "status": "in_progress"}]}),
+                    ),
+                    _ => reply("planned"),
+                }
             } else if prompt.contains("think") {
                 vec![
                     json!({"choices": [{"delta": {"reasoning_content": "think-1"}}]}),
@@ -8873,6 +8882,64 @@ mod tests {
             matches!(&entries[at + 1], crate::tui::Entry::Tool(t) if t.name == "read"),
             "{entries:?}"
         );
+    }
+
+    /// #379: a list a real step applied is stored with the call's result;
+    /// the terminal's reload shows it right after the todowrite row, before
+    /// the next message's rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reload_shows_a_stored_list_after_its_call() {
+        struct Quiet;
+        impl telchar_core::session::Sink for Quiet {
+            fn text(&mut self, _: &str) {}
+        }
+        let (_d, cwd, base) = tmp().await;
+        let open = |resume: Option<String>| {
+            Session::new(
+                &fake_loaded(&cwd, &base),
+                cwd.clone(),
+                telchar_core::session::Options {
+                    agent: None,
+                    model: None,
+                    resume,
+                    title: Some("t".into()),
+                    parent: None,
+                    id: None,
+                    questioner: None,
+                    mcp: None,
+                },
+                Arc::new(telchar_core::permission::Fixed(Reply::Once(None))),
+                Some(Store::open(&cwd.join("acp.db")).unwrap()),
+            )
+            .unwrap()
+        };
+        let mut s = open(None);
+        s.prompt("plan it", &mut Quiet).await.unwrap();
+        s.prompt("describe it", &mut Quiet).await.unwrap();
+        let stored = Store::open(&cwd.join("acp.db"))
+            .unwrap()
+            .entries(&s.id)
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e.record, Record::Todos { .. }));
+        assert!(stored, "the step stored its list");
+        let entries = crate::tui::reloaded(&open(Some(s.id.clone())));
+        let at = entries
+            .iter()
+            .position(|e| matches!(e, crate::tui::Entry::Todos(_)))
+            .expect("the list is shown");
+        match (&entries[at - 1], &entries[at], &entries[at + 1]) {
+            (
+                crate::tui::Entry::Tool(t),
+                crate::tui::Entry::Todos(list),
+                crate::tui::Entry::Assistant(next),
+            ) => {
+                assert_eq!(t.name, "todowrite");
+                assert_eq!(list[0].content, "plan step");
+                assert_eq!(next, "planned");
+            }
+            other => panic!("{other:?}\n{entries:#?}"),
+        }
     }
 
     /// The config a session of the fake model is opened with outside ACP.

@@ -2227,7 +2227,7 @@ impl Session {
             },
             |seq| Record::Todos {
                 seq,
-                todos: todos.clone(),
+                todos: tool::todo::to_stored(&todos),
             },
         )?;
         if seq != self.shared.seen + 1 {
@@ -2236,6 +2236,39 @@ impl Session {
         self.shared.seen = with;
         self.messages.push(message);
         self.seqs.push(Some(seq));
+        self.todos_seq = Some(seq);
+        Ok(())
+    }
+
+    /// Before a compaction replaces the history: a list read from the
+    /// history (a session stored before Telchar kept its list, #379) is
+    /// stored now, kept with the message of the call that wrote it, so a
+    /// session opened again, or one taking the turn back, still has it
+    /// once the call is gone.
+    pub(super) fn keep_todos_from_history(&mut self) -> Result<()> {
+        if self.todos_seq.is_some() || self.todos.is_empty() || !self.stored {
+            return Ok(());
+        }
+        let Some(st) = &self.store else {
+            return Ok(());
+        };
+        let Some(w) = tool::todo::latest(&self.messages).filter(|w| w.todos == self.todos) else {
+            return Ok(());
+        };
+        let Some(seq) = self.source(w.at) else {
+            return Ok(());
+        };
+        let at = st.append(
+            &self.id,
+            &Record::Todos {
+                seq,
+                todos: tool::todo::to_stored(&self.todos),
+            },
+        )?;
+        if at != self.shared.seen + 1 {
+            self.shared.stale = true;
+        }
+        self.shared.seen = at;
         self.todos_seq = Some(seq);
         Ok(())
     }
@@ -2471,7 +2504,9 @@ impl Session {
     /// applied it (#379); `None` when it isn't in the history.
     pub fn todos_after(&self) -> Option<usize> {
         match self.todos_seq {
-            Some(seq) => self.seqs.iter().rposition(|s| *s == Some(seq)),
+            // A native window's copy stands for the stored message it
+            // copies, when the window says which (#340).
+            Some(seq) => (0..self.messages.len()).rposition(|i| self.source(i) == Some(seq)),
             // Read from the history (a session stored before Telchar kept
             // the list): the call that wrote it.
             None => tool::todo::latest(&self.messages)

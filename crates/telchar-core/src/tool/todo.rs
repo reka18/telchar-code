@@ -139,7 +139,10 @@ pub struct Stored {
 }
 
 /// The latest visible [`Stored`] list of a log; `None` for a log with none
-/// (one stored before Telchar kept them, or by Telchar 1.0).
+/// (one stored before Telchar kept them, or by Telchar 1.0). A list whose
+/// items don't read as [`Todo`]s (a newer Telchar's status) is passed
+/// over, as if it weren't stored: an earlier one, or the history's
+/// ([`current`]), stands.
 pub fn stored(entries: &[crate::store::Entry]) -> Option<Stored> {
     let hidden = crate::store::hidden_ranges(entries);
     entries.iter().rev().find_map(|e| match &e.record {
@@ -149,23 +152,35 @@ pub fn stored(entries: &[crate::store::Entry]) -> Option<Stored> {
             Some(Stored {
                 at: e.seq,
                 seq: *seq,
-                todos: todos.clone(),
+                todos: from_stored(todos)?,
             })
         }
         _ => None,
     })
 }
 
-/// A session's todo list, and the message of its history it goes after
-/// in a replay.
+/// A list as a [`crate::store::Record::Todos`] keeps it.
+pub fn to_stored(todos: &[Todo]) -> Vec<Value> {
+    todos
+        .iter()
+        .map(|t| serde_json::to_value(t).unwrap_or_default())
+        .collect()
+}
+
+/// A stored list's items as [`Todo`]s; `None` when one doesn't read.
+pub fn from_stored(items: &[Value]) -> Option<Vec<Todo>> {
+    items
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()).ok())
+        .collect()
+}
+
+/// A session's todo list, and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Current {
     pub todos: Vec<Todo>,
-    /// The index of the message in the history; `None` when the list's
-    /// message isn't in it (compacted away).
-    pub after: Option<usize>,
     /// The stored list's message ([`Stored::seq`]), when the list is the
-    /// stored one.
+    /// stored one; `None` when it was read from the history.
     pub seq: Option<i64>,
 }
 
@@ -189,17 +204,14 @@ pub fn current(
     match (stored, written) {
         (Some(s), Some(w)) if later(&w, &s) => Some(Current {
             todos: w.todos,
-            after: Some(w.at),
             seq: None,
         }),
         (Some(s), _) => Some(Current {
-            after: seqs.iter().rposition(|q| *q == Some(s.seq)),
             todos: s.todos,
             seq: Some(s.seq),
         }),
         (None, Some(w)) => Some(Current {
             todos: w.todos,
-            after: Some(w.at),
             seq: None,
         }),
         (None, None) => None,

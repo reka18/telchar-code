@@ -273,10 +273,7 @@ mod tests {
         };
         let list = |seq| Record::Todos {
             seq,
-            todos: vec![crate::tool::todo::Todo {
-                content: "step".into(),
-                status: crate::tool::todo::Status::Pending,
-            }],
+            todos: vec![serde_json::json!({"content": "step", "status": "pending"})],
         };
         let entries = vec![e(1, user("results")), e(2, list(1)), e(3, user("next"))];
         let seqs = |b| {

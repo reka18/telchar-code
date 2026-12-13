@@ -31,6 +31,8 @@ pub struct MainReply {
     pub cache_read: u64,
     /// A tool call (id, name, input) instead of the text (Chat only).
     pub call: Option<(String, String, Value)>,
+    /// More calls in the same step, after `call`.
+    pub more: Vec<(String, String, Value)>,
 }
 
 /// A main reply calling tool `name` with `input`.
@@ -42,14 +44,30 @@ pub fn call_reply(id: &str, name: &str, input: Value, prompt_tokens: u64) -> Mai
     }
 }
 
-/// A Chat stream calling one tool.
-fn call_stream(id: &str, name: &str, input: &Value, prompt: u64) -> String {
-    let args = input.to_string();
-    let mut events = vec![
-        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": id, "type": "function",
-            "function": {"name": name, "arguments": args}}]}}]}),
-        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
-    ];
+/// A main reply calling each of `calls` (id, name, input) in one step.
+pub fn calls_reply(calls: &[(&str, &str, Value)], prompt_tokens: u64) -> MainReply {
+    let mut calls = calls
+        .iter()
+        .map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone()));
+    MainReply {
+        prompt_tokens,
+        call: calls.next(),
+        more: calls.collect(),
+        ..Default::default()
+    }
+}
+
+/// A Chat stream calling each of `calls` (id, name, input).
+fn call_stream(calls: &[&(String, String, Value)], prompt: u64) -> String {
+    let mut events: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (id, name, input))| {
+            json!({"choices": [{"delta": {"tool_calls": [{"index": i, "id": id, "type": "function",
+                "function": {"name": name, "arguments": input.to_string()}}]}}]})
+        })
+        .collect();
+    events.push(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}));
     if prompt > 0 {
         events.push(
             json!({"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": 1}}),
@@ -326,8 +344,10 @@ pub async fn model(script: Shared) -> String {
                         Kind::Main => {
                             let r = sc.main.pop_front().unwrap_or_else(|| reply("ok", 0));
                             match &r.call {
-                                Some((id, name, input)) if wire == Wire::Chat => {
-                                    call_stream(id, name, input, r.prompt_tokens)
+                                Some(first) if wire == Wire::Chat => {
+                                    let calls: Vec<_> =
+                                        std::iter::once(first).chain(&r.more).collect();
+                                    call_stream(&calls, r.prompt_tokens)
                                 }
                                 _ => stream(
                                     wire,

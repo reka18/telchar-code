@@ -178,10 +178,14 @@ pub enum Record {
     /// same transaction. The session's list is the latest visible one
     /// ([`crate::tool::todo::current`]): a compaction leaves it, an undo
     /// hides it with its turn, a fork copies it with its message. Telchar
-    /// 1.0 reads it as [`Record::Unknown`] and leaves it out.
+    /// 1.0 reads it as [`Record::Unknown`] and leaves it out. The items
+    /// are kept as JSON and read as [`crate::tool::todo::Todo`]s only when
+    /// the list is used, so one this Telchar can't read (a status or a
+    /// field from a newer one) never makes the log unreadable: that list
+    /// is passed over ([`crate::tool::todo::stored`]).
     Todos {
         seq: i64,
-        todos: Vec<crate::tool::todo::Todo>,
+        todos: Vec<serde_json::Value>,
     },
     /// A record kind from a newer Telchar; ignored.
     #[serde(other)]

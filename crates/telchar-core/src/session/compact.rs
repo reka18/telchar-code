@@ -811,6 +811,7 @@ impl Session {
         sources: Vec<Option<i64>>,
         reason: Reason,
     ) -> Result<()> {
+        self.keep_todos_from_history()?;
         let keep_from = self.seqs.iter().flatten().max().copied().unwrap_or(0) + 1;
         let mut at = 0;
         if let (Some(s), true) = (&self.store, self.stored) {
@@ -956,6 +957,7 @@ impl Session {
 
     /// Replace `self.messages[..k]` with the checkpoint of `summary`.
     pub(super) fn keep_summary(&mut self, summary: String, k: usize) -> Result<()> {
+        self.keep_todos_from_history()?;
         let kept_all_turn = k < self.messages.len();
         let keep_from = match self.seqs.get(k).copied().flatten() {
             Some(seq) => seq,
