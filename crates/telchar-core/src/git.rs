@@ -709,28 +709,69 @@ pub fn fixture() -> Command {
     c
 }
 
-/// The global config [`fixture`] commands read: written once per process
-/// to the temporary folder, by rename, so another test process reading it
-/// at that moment sees the whole file. If it can't be written, the null
-/// device: no settings at all, and the test names its own identity.
+/// What [`fixture`]'s global config holds: only the test identity.
+const FIXTURE_GLOBAL_CONFIG: &str =
+    "[user]\n\tname = Telchar Tests\n\temail = tests@telchar.invalid\n";
+
+/// The global config [`fixture`] commands read, in [`fixture_dir`]: written
+/// once per process, by rename, so another of this user's test processes
+/// reading it at that moment sees the whole file. Only tests get here, so
+/// a file that can't be written stops the test with the reason.
 fn fixture_global_config() -> &'static Path {
     static FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
     FILE.get_or_init(|| {
-        const TEXT: &str = "[user]\n\tname = Telchar Tests\n\temail = tests@telchar.invalid\n";
-        let dir = std::env::temp_dir();
-        let file = dir.join("telchar-test-gitconfig");
-        if std::fs::read_to_string(&file).is_ok_and(|t| t == TEXT) {
+        let dir = fixture_dir();
+        let file = dir.join("gitconfig");
+        if std::fs::read_to_string(&file).is_ok_and(|t| t == FIXTURE_GLOBAL_CONFIG) {
             return file;
         }
-        let part = dir.join(format!("telchar-test-gitconfig.{}", std::process::id()));
-        match std::fs::write(&part, TEXT).and_then(|()| std::fs::rename(&part, &file)) {
-            Ok(()) => file,
-            Err(_) => {
-                let _ = std::fs::remove_file(&part);
-                null_device().into()
-            }
+        let part = dir.join(format!("gitconfig.{}", std::process::id()));
+        if let Err(e) = std::fs::write(&part, FIXTURE_GLOBAL_CONFIG)
+            .and_then(|()| std::fs::rename(&part, &file))
+        {
+            let _ = std::fs::remove_file(&part);
+            panic!("can't write the tests' git config {}: {e}", file.display());
         }
+        file
     })
+}
+
+/// The folder for [`fixture_global_config`]: one per user in the temporary
+/// folder, which on Linux is `/tmp`, shared with other users. Git runs
+/// what a config names (`core.fsmonitor`, `core.hooksPath`), so the folder
+/// must be one only this user can write: made with mode 0700, and if it
+/// was already there, a real folder (not a link) this user owns that
+/// nobody else may write to. Anything else stops the test. A folder per
+/// user, not per process, so test runs leave nothing new behind.
+fn fixture_dir() -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let dir = std::env::temp_dir().join(format!("telchar-test-git-{uid}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("can't make the tests' git folder {}: {e}", dir.display()),
+        }
+        let meta = std::fs::symlink_metadata(&dir)
+            .unwrap_or_else(|e| panic!("can't read the tests' git folder {}: {e}", dir.display()));
+        assert!(
+            meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0,
+            "{} isn't a folder only you can write to; remove it and run the tests again",
+            dir.display()
+        );
+        dir
+    }
+    #[cfg(not(unix))]
+    {
+        // The temporary folder is the user's own here.
+        let dir = std::env::temp_dir().join("telchar-test-git");
+        std::fs::create_dir_all(&dir)
+            .unwrap_or_else(|e| panic!("can't make the tests' git folder {}: {e}", dir.display()));
+        dir
+    }
 }
 
 /// [`plan`]'s overrides for a modern git and a local command, as text.
@@ -998,5 +1039,49 @@ mod tests {
         git(&["config", "user.name", "Repo Owner"]);
         git(&["commit", "-q", "--allow-empty", "-m", "two"]);
         assert_eq!(git(&["log", "-1", "--format=%an"]), "Repo Owner");
+    }
+
+    /// A fixture never passes on the settings a parent process hands down
+    /// in `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` (how an agent's
+    /// shell signs commits); `tests/fixture_git_env.rs` runs one with them
+    /// set.
+    #[test]
+    fn fixtures_drop_the_config_passed_down_in_the_environment() {
+        let c = fixture();
+        let envs: Vec<_> = c.get_envs().collect();
+        for v in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
+            assert!(envs.contains(&(OsStr::new(v), None)), "{v}: {envs:?}");
+        }
+    }
+
+    /// The fixtures' global config sits in a folder only this user can
+    /// write (on Linux, the temporary folder is shared), and holds only
+    /// the test identity.
+    #[test]
+    fn the_fixture_config_is_private_and_holds_only_the_identity() {
+        let file = fixture_global_config();
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "[user]\n\tname = Telchar Tests\n\temail = tests@telchar.invalid\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            for p in [file, file.parent().unwrap()] {
+                let m = std::fs::symlink_metadata(p).unwrap();
+                assert!(!m.file_type().is_symlink(), "{}", p.display());
+                assert_eq!(m.uid(), uid, "{}", p.display());
+            }
+            let dir = std::fs::metadata(file.parent().unwrap()).unwrap();
+            assert_eq!(dir.mode() & 0o022, 0, "{:o}", dir.mode());
+        }
+        let c = fixture();
+        let global = c
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_CONFIG_GLOBAL")
+            .and_then(|(_, v)| v);
+        assert_eq!(global, Some(file.as_os_str()));
     }
 }
