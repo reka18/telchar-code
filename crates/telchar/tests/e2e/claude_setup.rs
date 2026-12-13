@@ -748,3 +748,54 @@ async fn on_a_mac_with_brew_the_homebrew_row_runs_brew_install_cask() {
     );
     assert!(!s.installed(), "the native installer ran too");
 }
+
+/// The headless wizard's install (#368): a Ctrl-C after Claude Code is
+/// installed (here during the installed copy's version check, which it
+/// ends) stops before `claude setup-token`: the token step never runs,
+/// the terminal says Claude Code is installed and how to make the token,
+/// "Press Enter to go back to the wizard" still waits, and the wizard is
+/// then at the token's step with that note.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wizards_install_stops_before_the_token_on_a_ctrl_c() {
+    let Some(s) = Setup::new() else { return };
+    std::fs::write(s.e.home.join("version-waits"), "15").unwrap();
+    let Some(mut ui) = s.ui("headless worker") else {
+        return;
+    };
+    for step in ["Step 1 of 8", "Step 2 of 8", "Step 3 of 8"] {
+        ui.wait_for(step).await;
+        ui.send(b"\r").await;
+    }
+    ui.wait_for("Step 4 of 8").await;
+    ui.send(b"anthropic").await;
+    ui.wait_still(std::time::Duration::from_millis(300)).await;
+    ui.send(b"\r").await;
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"\r").await;
+    ui.wait_for("Install it? [y/N]").await;
+    ui.send(b"y\r").await;
+    let started = s.e.home.join("version-started");
+    let waited = std::time::Instant::now();
+    while !started.exists() {
+        assert!(
+            waited.elapsed() < std::time::Duration::from_secs(30),
+            "the installed copy's --version never ran"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    ui.send(b"\x03").await;
+    ui.wait_for("The token step was stopped").await;
+    ui.wait_for("Press Enter to go back to the wizard").await;
+    ui.wait_still(std::time::Duration::from_millis(500)).await;
+    let calls = std::fs::read_to_string(s.e.home.join("claude-calls")).unwrap_or_default();
+    assert!(!calls.contains("setup-token"), "{calls}");
+    let shown = crate::tui::plain(&ui.screen);
+    assert!(!shown.contains("wasn't installed"), "{shown}");
+    assert!(!shown.contains("Create a Claude Code token"), "{shown}");
+    ui.send(b"\r").await;
+    ui.wait_for("run claude setup-token now").await;
+    ui.wait_for("The token step was stopped").await;
+    assert!(s.installed(), "the install itself finished");
+    let calls = std::fs::read_to_string(s.e.home.join("claude-calls")).unwrap_or_default();
+    assert!(!calls.contains("setup-token"), "{calls}");
+}
