@@ -86,13 +86,14 @@ impl World {
         std::fs::create_dir_all(&bin).unwrap();
         #[cfg(unix)]
         for tool in ["cat", "chmod", "cp", "grep", "ln", "mkdir", "rm", "sleep"] {
-            if let Some(at) = ["/bin", "/usr/bin"]
+            let at = ["/bin", "/usr/bin"]
                 .iter()
                 .map(|d| Path::new(d).join(tool))
-                .find(|p| p.exists())
-            {
-                std::os::unix::fs::symlink(at, bin.join(tool)).unwrap();
-            }
+                .find(|p| p.exists());
+            let Some(at) = at else {
+                panic!("{tool} isn't in /bin or /usr/bin: the fakes need it");
+            };
+            std::os::unix::fs::symlink(at, bin.join(tool)).unwrap();
         }
         let key = TestKey::new("Test Release Signing");
         let key_file = root.join("key.asc");
@@ -1497,13 +1498,23 @@ async fn every_child_the_setup_runs_gets_its_home_and_path() {
 #[cfg(unix)]
 #[test]
 fn a_real_setups_children_get_this_process_environment() {
+    use std::os::unix::ffi::OsStrExt;
     let setup = Setup::here();
+    // The variables, one per line in any order: setting a variable makes
+    // std pass the environment sorted, whatever order this process has.
     let env = |vars: Vars| {
         let mut cmd = std::process::Command::new("/usr/bin/env");
         vars.apply(&mut cmd);
         let out = cmd.output().unwrap();
         assert!(out.status.success());
-        out.stdout
+        let mut lines: Vec<Vec<u8>> = out
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect();
+        lines.sort();
+        lines
     };
     let inherited = env(Vars::Process);
     let of_setup = env(setup.vars());
@@ -1511,5 +1522,19 @@ fn a_real_setups_children_get_this_process_environment() {
         inherited == of_setup,
         "a real setup's child got another environment"
     );
+    // Every variable of this process, no more (a value with newlines
+    // takes a line for each).
+    // (macOS drops `DYLD_*`, which cargo sets, before running a system
+    // binary such as env.)
+    let want: usize = std::env::vars_os()
+        .filter(|(k, _)| !(cfg!(target_os = "macos") && k.as_bytes().starts_with(b"DYLD_")))
+        .map(|(k, v)| {
+            let text = [k.as_bytes(), b"=", v.as_bytes()].concat();
+            text.split(|b| *b == b'\n')
+                .filter(|l| !l.is_empty())
+                .count()
+        })
+        .sum();
+    assert_eq!(of_setup.len(), want, "the variables a child got");
     assert!(!inherited.is_empty());
 }
