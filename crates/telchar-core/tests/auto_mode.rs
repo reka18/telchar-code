@@ -188,7 +188,7 @@ async fn a_mid_turn_switch_into_auto_judges_with_the_conversation_so_far() {
 async fn the_classifier_reads_the_repository_at_its_first_check() {
     let mut t = auto_world().await;
     let git = |args: &[&str]| {
-        let ok = std::process::Command::new("git")
+        let ok = telchar_core::git::fixture()
             .args(args)
             .current_dir(t.dir.path())
             .env("GIT_CONFIG_GLOBAL", "/dev/null")

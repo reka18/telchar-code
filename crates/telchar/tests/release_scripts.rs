@@ -536,7 +536,7 @@ fn a_jpeg_is_checked_by_its_metadata_not_its_image_data() {
 /// other than `.github` (an editor's or a tool's local state).
 fn files_to_check(root: &Path) -> Vec<String> {
     if root.join(".git").exists() {
-        let out = Command::new("git")
+        let out = telchar_core::git::fixture()
             .arg("-C")
             .arg(root)
             .args(["ls-files", "-z"])
@@ -1652,10 +1652,9 @@ printf '%s\n' aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-mus
 "#;
 
     fn git(w: &World, args: &[&str]) {
-        let ok = Command::new("git")
+        let ok = telchar_core::git::fixture()
             .current_dir(w.repo())
             .env("HOME", w.path("home"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args([
                 "-c",
                 "user.name=t",
@@ -1926,13 +1925,11 @@ done
     const TAG_TIME: &str = "1767323045";
 
     fn git(dir: &Path, args: &[&str]) {
-        let ok = Command::new("git")
+        let ok = telchar_core::git::fixture()
             .current_dir(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
             .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_COMMITTER_DATE", format!("{TAG_TIME} +0000"))
             .env("GIT_AUTHOR_DATE", format!("{TAG_TIME} +0000"))
             .output()

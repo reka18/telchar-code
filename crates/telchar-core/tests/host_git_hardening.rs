@@ -29,10 +29,7 @@ struct World {
 
 /// Raw git for building fixtures, never affected by the decoy variables.
 fn fixture_git(dir: &Path, args: &[&str]) -> String {
-    let mut c = Command::new("git"); // git-guard: test fixture
-    for v in telchar_core::git::LOCAL_ENV_VARS {
-        c.env_remove(v);
-    }
+    let mut c = telchar_core::git::fixture();
     let out = c
         .current_dir(dir)
         .args([

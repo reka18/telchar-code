@@ -98,10 +98,9 @@ fn make_tree(root: &Path, n: usize) {
         std::fs::write(b.join(format!("o{i}.o")), "x\n").unwrap();
     }
     let git = |args: &[&str]| {
-        let ok = std::process::Command::new("git")
+        let ok = telchar_core::git::fixture()
             .args(args)
             .current_dir(root)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdout(std::process::Stdio::null())
             .status()
             .unwrap()

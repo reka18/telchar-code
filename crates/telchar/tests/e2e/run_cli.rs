@@ -976,11 +976,9 @@ async fn undo_in_a_folder_of_checkouts_with_no_git_restores_only_the_tools_files
     let _ = std::fs::remove_dir_all(e.path(".git"));
     let _ = std::fs::remove_file(e.path("README.md"));
     let git = |dir: &std::path::Path, args: &[&str]| {
-        std::process::Command::new("git")
+        telchar_core::git::fixture()
             .arg("-C")
             .arg(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args([
                 "-c",
                 "user.name=t",

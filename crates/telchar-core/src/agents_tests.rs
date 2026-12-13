@@ -1845,12 +1845,9 @@ fn a_folder_holding_the_home_folder_under_another_spelling_is_above_it() {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    // git-guard: test fixture (a throwaway repository, no user config)
-    let o = std::process::Command::new("git")
+    let o = crate::git::fixture()
         .args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "T")
         .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
         .env("GIT_COMMITTER_NAME", "T")

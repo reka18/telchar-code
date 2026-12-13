@@ -105,10 +105,7 @@ fn the_worktree_start_command_sees_no_credentials() {
     let r = d.path().canonicalize().unwrap().join("repo");
     std::fs::create_dir_all(&r).unwrap();
     let git = |args: &[&str]| {
-        let mut c = std::process::Command::new("git"); // git-guard: test fixture
-        for v in telchar_core::git::LOCAL_ENV_VARS {
-            c.env_remove(v);
-        }
+        let mut c = telchar_core::git::fixture();
         assert!(c
             .current_dir(&r)
             .args([

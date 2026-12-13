@@ -9,7 +9,7 @@ use telchar_core::vcs::{self, Kind, Mode};
 fn git_repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     let run = |args: &[&str]| {
-        let ok = Command::new("git")
+        let ok = telchar_core::git::fixture()
             .args(args)
             .current_dir(dir)
             .env("GIT_AUTHOR_NAME", "t")

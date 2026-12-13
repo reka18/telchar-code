@@ -339,12 +339,9 @@ fn removing_never_follows_a_linked_folder() {
 
 /// Run git in `dir`, kept away from the user's git config.
 fn git(dir: &std::path::Path, args: &[&str]) -> String {
-    // git-guard: test fixture (a throwaway repository, no user config)
-    let o = std::process::Command::new("git")
+    let o = telchar_core::git::fixture()
         .args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "T")
         .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
         .env("GIT_COMMITTER_NAME", "T")

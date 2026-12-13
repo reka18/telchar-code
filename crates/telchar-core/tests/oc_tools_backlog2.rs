@@ -390,7 +390,7 @@ async fn oc_glob_honors_wildcard_directory_rules_from_gitignore() {
     std::fs::write(root.join(".gitignore"), "**/target/\n").unwrap();
     std::fs::write(root.join("rust/target/debug/deps/ignored.rs"), "ignored").unwrap();
     std::fs::write(root.join("rust/kept.rs"), "kept").unwrap();
-    let git = std::process::Command::new("git")
+    let git = telchar_core::git::fixture()
         .args(["init", "-q"])
         .current_dir(&root)
         .status();

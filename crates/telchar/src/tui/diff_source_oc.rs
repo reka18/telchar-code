@@ -6,32 +6,10 @@
 
 use super::*;
 use std::path::Path;
-use std::process::Command;
 
 fn git_in(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
-    let mut cmd = Command::new("git");
-    // A git hook (the pre-push hook runs CI) exports GIT_DIR and friends;
-    // inherited here they would point these commands at the real repository.
-    for v in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_PREFIX",
-        "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_IMPLICIT_WORK_TREE",
-        "GIT_NAMESPACE",
-    ] {
-        cmd.env_remove(v);
-    }
-    let out = cmd
+    let out = telchar_core::git::fixture()
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .envs(env.iter().copied())
         .args([
             "-c",
@@ -766,14 +744,8 @@ fn oc_vcs_does_not_infer_beyond_the_bounded_creation_reflog_window() {
             format!("start\nupdate refs/heads/feature {to}\nprepare\ncommit\n")
         })
         .collect();
-    let mut c = Command::new("git");
-    for v in telchar_core::git::LOCAL_ENV_VARS {
-        c.env_remove(v);
-    }
-    let mut child = c
+    let mut child = telchar_core::git::fixture()
         .current_dir(&p)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(["update-ref", "-m", "test", "--stdin"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())

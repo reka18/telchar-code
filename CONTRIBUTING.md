@@ -41,6 +41,14 @@ on your machine, but that's up to you.
   needs its own folders sets them itself. A check that would ask the
   system (the keychain's lock state, say) takes an override the tests
   set.
+- Tests pass the same with your git config as on CI, which has none:
+  build a test's repositories with `telchar_core::git::fixture()`, never
+  a bare `Command::new("git")`. It leaves out your global and system git
+  config (commit signing, hooks, a default branch) and commits as a fixed
+  test identity. `.cargo/config.toml` also empties `GIT_CONFIG_COUNT`
+  and `GIT_CONFIG_PARAMETERS` for everything cargo runs, so settings your
+  shell passes down that way never reach a test, and you don't need to
+  turn signing off to run the tests.
 - Update the docs in `docs/`, and for anything a user notices add a
   changelog entry as a file of its own in [`changes/`](changes/README.md),
   not in `CHANGELOG.md` ([D102](docs/decisions/d102.md)).

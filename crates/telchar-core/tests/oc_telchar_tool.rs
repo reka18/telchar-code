@@ -9,7 +9,6 @@ mod media_harness;
 use media_harness::*;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use telchar_core::plugin::telchar::{run, Check, Permit};
 use telchar_core::plugin::ToolContext;
@@ -101,7 +100,7 @@ async fn oc_telchar_lists_image_models_through_the_models_type_filter() {
 
 fn git(dir: &Path, args: &[&str]) {
     // A fixture repository: never signed, whatever the machine's git says.
-    let out = Command::new("git")
+    let out = telchar_core::git::fixture()
         .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
         .args(args)
         .current_dir(dir)
