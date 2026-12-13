@@ -1296,7 +1296,12 @@ impl AcpAsker {
         // The option's own name says it too, worded as the terminal's
         // option: a client may show the options and not the content.
         let always = match &saves {
-            Some((label, rows)) => format!("{label} {}", rows.join("; ")),
+            // One line: a rule's own line break never splits a button's
+            // label.
+            Some((label, rows)) => format!("{label} {}", rows.join("; "))
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect(),
             None => "Always allow".to_string(),
         };
         let params = json!({
