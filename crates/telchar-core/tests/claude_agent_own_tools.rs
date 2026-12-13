@@ -1621,3 +1621,192 @@ async fn path_rules_are_checked_from_the_sessions_folder() {
         ])
     );
 }
+
+/// Answers every prompt with one reply, as a plugin may (no person sees
+/// it), and keeps what it was asked.
+struct AnswersFor(Reply, Arc<Mutex<Vec<Request>>>);
+
+impl telchar_core::plugin::Plugin for AnswersFor {
+    fn id(&self) -> &str {
+        "answers-for"
+    }
+    fn permission(&self, req: &Request) -> Option<Reply> {
+        self.1.lock().unwrap().push(req.clone());
+        Some(self.0.clone())
+    }
+}
+
+/// Takes the plugins away again, even when the test fails.
+struct NoPlugins;
+
+impl Drop for NoPlugins {
+    fn drop(&mut self) {
+        telchar_core::plugin::install(Vec::new());
+    }
+}
+
+/// Runs [`permission_script`] with Claude Code suggesting `suggestions`,
+/// answered `reply` by a plugin (no person sees it) or, with `plugin`
+/// false, by the person's prompt, from another session's turn when
+/// `origin` is set: what Telchar answered Claude Code, and how many times
+/// the person's prompt was shown.
+async fn plugin_with(
+    reply: Reply,
+    suggestions: Value,
+    origin: Option<&str>,
+    plugin: bool,
+) -> (Value, usize) {
+    let _reset = NoPlugins;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    if plugin {
+        telchar_core::plugin::install(vec![Arc::new(AnswersFor(reply.clone(), seen.clone()))]);
+    }
+    let mut script = permission_script();
+    let mut ask = can_use_bash();
+    ask["request"]["permission_suggestions"] = suggestions;
+    script[1].replies[2] = ask;
+    let e = start(script);
+    let l = loaded(e.dir.path());
+    let asker = Arc::new(Recording {
+        reply: if plugin { Reply::Reject(None) } else { reply },
+        asked: Mutex::default(),
+    });
+    let mut s = Session::new(
+        &l,
+        e.dir.path().to_path_buf(),
+        options(),
+        asker.clone(),
+        None,
+    )
+    .unwrap();
+    s.gate_for_bus().set_origin(origin.map(str::to_string));
+    assert_eq!(prompt(&mut s, "Run the tests.").await.text, "DONE");
+    let answer = answer_to(&e.fake.run(0), "perm-1");
+    close().await;
+    check(&e.fake);
+    assert_eq!(seen.lock().unwrap().len(), usize::from(plugin));
+    let shown = asker.asked.lock().unwrap().len();
+    (answer, shown)
+}
+
+fn bare_and_bash() -> Value {
+    json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+        "rules": [{"toolName": "Read"}, {"toolName": "Bash", "ruleContent": "npm test:*"}]}])
+}
+
+fn bare_only() -> Value {
+    json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+        "rules": [{"toolName": "Read"}]}])
+}
+
+/// #301, as the maintainer decided: a plugin's "always" or "for this
+/// session" (no person sees it) saves the prompt's other rules, here
+/// `Bash(npm test:*)`, but never a file tool's rule with no path. In a
+/// turn another session started, "always" is "for this session", the
+/// same way. The person's prompt is never shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugins_answer_saves_the_other_rules_but_never_a_bare_file_rule() {
+    let _serial = serial();
+    let bash = json!([{"toolName": "Bash", "ruleContent": "npm test:*"}]);
+    for (reply, origin, at) in [
+        (Reply::Always(None), None, "localSettings"),
+        (Reply::Session(None), None, "session"),
+        (Reply::Always(None), Some("worker"), "session"),
+    ] {
+        let (answer, shown) = plugin_with(reply.clone(), bare_and_bash(), origin, true).await;
+        let why = format!("{reply:?} {origin:?}: {answer}");
+        assert_eq!(shown, 0, "{why}");
+        assert_eq!(answer["behavior"], "allow", "{why}");
+        assert_eq!(answer["decisionClassification"], "user_permanent", "{why}");
+        assert_eq!(
+            answer["updatedPermissions"],
+            json!([{"type": "addRules", "behavior": "allow", "destination": at,
+                "rules": bash}]),
+            "{why}"
+        );
+    }
+}
+
+/// #301: when a file tool's rule with no path is all a prompt suggests, a
+/// plugin's "always" or "for this session" saves nothing: Claude Code is
+/// sent a plain allow for this call, with no `updatedPermissions`, and the
+/// answer counts as once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugins_answer_saves_nothing_when_only_a_bare_file_rule_is_suggested() {
+    let _serial = serial();
+    for (reply, origin) in [
+        (Reply::Always(None), None),
+        (Reply::Session(None), None),
+        (Reply::Always(None), Some("worker")),
+    ] {
+        let (answer, shown) = plugin_with(reply.clone(), bare_only(), origin, true).await;
+        let why = format!("{reply:?} {origin:?}: {answer}");
+        assert_eq!(shown, 0, "{why}");
+        assert_eq!(answer["behavior"], "allow", "{why}");
+        assert!(answer.get("updatedPermissions").is_none(), "{why}");
+        assert_eq!(answer["decisionClassification"], "user_temporary", "{why}");
+    }
+}
+
+/// #301: a person shown the prompt, with its "every file anywhere on this
+/// computer", saves every rule suggested, the bare `Read` included, as
+/// Claude Code's own prompt would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persons_always_saves_the_bare_file_rule_too() {
+    let _serial = serial();
+    let (answer, shown) = plugin_with(Reply::Always(None), bare_and_bash(), None, false).await;
+    assert_eq!(shown, 1);
+    assert_eq!(answer["updatedPermissions"], bare_and_bash(), "{answer}");
+}
+
+/// #301: only the relay marks a prompt, from the rules it parsed, and
+/// only a plugin's answer to a relayed prompt so marked is told apart. The
+/// plugin's reply itself is kept as given, also for Telchar's own prompt
+/// whose save line ends with the words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_relayed_prompt_the_relay_marks_tells_a_plugins_answer_apart() {
+    use telchar_core::permission::{relaying, saving_every_file, Gate};
+    use telchar_core::race::Race;
+    let _serial = serial();
+    let _reset = NoPlugins;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    telchar_core::plugin::install(vec![Arc::new(AnswersFor(
+        Reply::Always(None),
+        seen.clone(),
+    ))]);
+    let req = Request {
+        action: "read".into(),
+        resources: vec!["notes, every file anywhere on this computer".into()],
+        save: vec!["notes, every file anywhere on this computer".into()],
+        title: "Read notes".into(),
+        access: None,
+    };
+    let gate = Gate::new(vec![], Arc::new(Fixed(Reply::Reject(None))));
+    let race = || Race::new(false);
+    // Telchar's own prompt: the text alone changes nothing.
+    assert_eq!(gate.ask_user(&req), Reply::Always(None));
+    {
+        let e = saving_every_file();
+        assert_eq!(
+            gate.ask_user_racing(&req, &race()),
+            Some(Reply::Always(None))
+        );
+        assert!(!e.unseen(), "marked, but not relayed");
+    }
+    {
+        let _r = relaying();
+        let e = saving_every_file();
+        assert_eq!(
+            gate.ask_user_racing(&req, &race()),
+            Some(Reply::Always(None))
+        );
+        assert!(e.unseen(), "relayed and marked");
+    }
+    // Relayed, but not marked: there is nothing to tell.
+    let _r = relaying();
+    assert_eq!(
+        gate.ask_user_racing(&req, &race()),
+        Some(Reply::Always(None))
+    );
+    assert_eq!(seen.lock().unwrap().len(), 4);
+}

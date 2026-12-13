@@ -28,7 +28,7 @@ A plugin can implement these hooks:
 | `shell_before` | Change a shell command, its folder or its environment. The permission checks run on the result. |
 | `request` | Change the system prompt, messages, tools or body just before a model request. It also runs for compaction summaries (`req.interaction` is `Compaction`), before the summary instructions are added, so a hook that shapes every request alike keeps the summary on the prompt cache. |
 | `compaction` | Before a compaction summarizes: change the summary request (the session's system prompt, tools and whole conversation, without the summary instructions), or supply the summary yourself in `result`, and no model request is made. Runs before `request`; a supplied summary skips both. |
-| `permission` | Answer a permission request instead of the user. It is consulted only for requests the rules would ask about, never for ones they deny. |
+| `permission` | Answer a permission request instead of the user. It is consulted only for requests the rules would ask about, never for ones they deny. On a prompt Claude Code asks, an `Always` or `Session` answer never saves a file tool's rule with no path (every file, anywhere): it saves the prompt's other rules, and when that rule was all there was, it allows the call once and saves nothing ([#301](https://github.com/reka18/telchar-code/issues/301)). |
 | `event` | Observe turns, steps and tool calls. |
 | `idle` | Continue a finished turn with another message (at most 5 times per turn). |
 | `prompt` | Change a user prompt as it joins the session, or keep metadata with it (stored with the message, never sent to the model). |

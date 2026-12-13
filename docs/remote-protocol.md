@@ -1248,7 +1248,10 @@ carries `"always": true` (on a machine with `claude_always` in
 `features`), and `always` has Claude Code save the rules its `save` lines
 name, each line saying where, then what, such as `in this project: allow
 Bash(npm test:*)`: Claude Code's own suggestions, nothing else
-([D112](decisions/d112.md)). Show every line, whole or
+([D112](decisions/d112.md)). A line for a file tool's rule with no path
+ends `, every file anywhere on this computer` (`in this project: allow
+Read, every file anywhere on this computer`): show it whole, as for any
+line ([#301](https://github.com/reka18/telchar-code/issues/301)). Show every line, whole or
 with only its middle cut, next to the `always` button; offer `always` only
 when the event says so, and not when the lines can't all be shown. In a
 turn another session started, the lines already read `for this session:

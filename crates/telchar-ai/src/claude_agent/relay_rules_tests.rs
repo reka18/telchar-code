@@ -761,3 +761,127 @@ fn property_no_shown_path_rule_reaches_root_or_home() {
     assert!(shown_count > 50, "{shown_count}");
     assert!(shown_count < 3000, "{shown_count}");
 }
+
+/// #301: a file tool's allow rule with no path is every file, anywhere,
+/// home included. It is still shown and sent, as Claude Code offers it,
+/// and its line says so in every place the save lines go (the terminal's
+/// option, a phone's `save`, a bus ask); "for this session" keeps it. A
+/// rule with a path reads as before, another tool's bare rule gets no
+/// such words, and a bare deny is still neither shown nor sent.
+#[test]
+fn a_bare_file_rule_says_it_is_every_file_anywhere() {
+    let l = layout();
+    let request = json!({"tool_name": "Read", "input": {"file_path": "/x/a.rs"},
+    "permission_suggestions": [
+        {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+         "rules": [{"toolName": "Read"}, rule("Edit", ""), {"toolName": "Grep"},
+                   rule("Read", "src/**")]},
+        {"type": "addRules", "behavior": "deny", "destination": "localSettings",
+         "rules": [{"toolName": "Write"}]},
+    ]});
+    let ask = ask_at(&request, Some(&l.home), Some(&l.work));
+    assert_eq!(
+        ask.save,
+        [
+            format!("in this project: allow Read, {EVERYWHERE}"),
+            format!("in this project: allow Edit, {EVERYWHERE}"),
+            format!("in this project: allow Grep, {EVERYWHERE}"),
+            "in this project: allow Read(src/**), everything in the folder src".to_string(),
+        ]
+    );
+    // Sent as Claude Code suggested it, never rewritten or dropped; the
+    // deny isn't sent.
+    assert_eq!(
+        ask.updates,
+        [
+            json!({"type": "addRules", "behavior": "allow", "destination": "localSettings",
+            "rules": [{"toolName": "Read"}, {"toolName": "Edit"}, {"toolName": "Grep"},
+                      rule("Read", "src/**")]})
+        ]
+    );
+    assert!(
+        !ask.save.iter().any(|l| l.contains("Write")),
+        "{:?}",
+        ask.save
+    );
+    assert!(ask.saves_every_file());
+    // Another tool's bare rule gets no such words, and isn't every file;
+    // nor is a rule with a path, or a bare deny.
+    let other = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+        "rules": [{"toolName": "mcp__s__t"}, rule("Read", "src/**")]}]);
+    assert_eq!(
+        saves(other.as_array().unwrap()),
+        [
+            "in this project: allow mcp__s__t",
+            "in this project: allow Read(src/**), everything in the folder src"
+        ]
+    );
+    assert!(!saves_every_file(other.as_array().unwrap()));
+    let deny = json!([{"type": "addRules", "behavior": "deny", "destination": "localSettings",
+        "rules": [{"toolName": "Read"}]}]);
+    assert!(!saves_every_file(deny.as_array().unwrap()));
+    // A line's text never marks it: only the rules parsed do.
+    let named = json!({"tool_name": "Bash", "input": {"command": "ls"},
+        "permission_suggestions": [{"type": "addRules", "behavior": "allow",
+            "destination": "localSettings",
+            "rules": [{"toolName": format!("mcp__s__t, {EVERYWHERE}")}]}]});
+    let named = ask_at(&named, Some(&l.home), Some(&l.work));
+    assert!(named.save[0].ends_with(EVERYWHERE), "{:?}", named.save);
+    assert!(!named.saves_every_file());
+    assert_eq!(
+        for_session(&ask.save)[0],
+        format!("for this session: allow Read, {EVERYWHERE}")
+    );
+}
+
+/// #301: every tool whose rules Claude Code matches against paths is a
+/// file tool, so a bare rule for it says it is every file.
+#[test]
+fn every_path_tool_is_a_file_tool() {
+    for t in PATH_TOOLS {
+        assert!(FILE_TOOLS.contains(t), "{t}");
+    }
+}
+
+/// #301: an answer no person saw sends Claude Code's suggestions without
+/// a file tool's rule with no path: the other rules and folders as they
+/// were, a suggestion left empty dropped, and nothing at all when that
+/// rule was all there was (a plain allow).
+#[test]
+fn an_unseen_answer_never_sends_a_bare_file_rule() {
+    let request = json!({"tool_name": "Read", "input": {"file_path": "/w/a.rs"}});
+    let updates = json!([
+        {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+         "rules": [{"toolName": "Read"}, rule("Bash", "npm test:*")]},
+        {"type": "addRules", "behavior": "allow", "destination": "userSettings",
+         "rules": [{"toolName": "Edit"}]},
+        {"type": "addDirectories", "directories": ["/w/lib"], "destination": "session"},
+    ]);
+    let updates = updates.as_array().unwrap();
+    let kept = json!([
+        {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+         "rules": [rule("Bash", "npm test:*")]},
+        {"type": "addDirectories", "directories": ["/w/lib"], "destination": "session"},
+    ]);
+    assert_eq!(Value::Array(without_every_file(updates)), kept);
+    let always = Answer::Unseen(Box::new(Answer::Always(Some("ok".into()))));
+    assert_eq!(always.comment(), Some("ok"));
+    let r = reply_with(&request, &always, updates);
+    assert_eq!(r["updatedPermissions"], kept);
+    // A person's answer sends them all.
+    let r = reply_with(&request, &Answer::Always(None), updates);
+    assert_eq!(r["updatedPermissions"], Value::Array(updates.to_vec()));
+    // Only the bare rule: nothing to save.
+    let only = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+        "rules": [{"toolName": "Read"}]}]);
+    assert!(without_every_file(only.as_array().unwrap()).is_empty());
+    for a in [Answer::Always(None), Answer::Session(None)] {
+        let r = reply_with(
+            &request,
+            &Answer::Unseen(Box::new(a)),
+            only.as_array().unwrap(),
+        );
+        assert_eq!(r["behavior"], "allow");
+        assert!(r.get("updatedPermissions").is_none(), "{r}");
+    }
+}

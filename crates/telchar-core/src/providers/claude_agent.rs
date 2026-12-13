@@ -444,23 +444,46 @@ impl SessionRelay {
         };
         // A phone may answer this one "always" (D108).
         let relaying = crate::permission::relaying();
+        // Saving a file tool's rule with no path: only a person may, so a
+        // plugin's answer saves the other rules only (#301).
+        let every_file = ask
+            .saves_every_file()
+            .then(crate::permission::saving_every_file);
         let marked = between.then(crate::permission::between_turns);
         let race = withdrawn_race(cancel, Reply::Reject(None));
         let reply = self.gate.ask_user_racing(&req, &race);
+        let unseen = every_file.as_ref().is_some_and(|e| e.unseen());
         drop(marked);
+        drop(every_file);
         drop(relaying);
         // Withdrawn: whatever came back answers nothing.
         if withdrawn(&race) {
             return None;
         }
-        let reply = reply?;
+        // A plugin's "always" or "for this session" (#301): Claude Code's
+        // other rules are saved, a file tool's rule with no path never.
+        // With nothing else to save, it is allowed once, and counts as
+        // that.
+        let keeps =
+            unseen && !telchar_ai::claude_agent::relay::without_every_file(&ask.updates).is_empty();
+        let reply = match reply? {
+            Reply::Always(c) | Reply::Session(c) if unseen && !keeps => Reply::Once(c),
+            r => r,
+        };
         if !claim(&race, &reply) {
             return None;
         }
+        let unseen = |a: Answer| {
+            if keeps {
+                Answer::Unseen(Box::new(a))
+            } else {
+                a
+            }
+        };
         Some(match reply {
             Reply::Once(c) => Answer::Once(c),
-            Reply::Session(c) => Answer::Session(c),
-            Reply::Always(c) => Answer::Always(c),
+            Reply::Session(c) => unseen(Answer::Session(c)),
+            Reply::Always(c) => unseen(Answer::Always(c)),
             // Shown to nobody, or nobody answered in time: not a person's
             // refusal, so the background agent goes on.
             Reply::Reject(Some(r))

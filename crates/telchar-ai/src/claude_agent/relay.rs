@@ -115,6 +115,10 @@ pub enum Answer {
     /// Nobody can answer it now (D109): refused with [`NOBODY_NOW`] and
     /// `interrupt: false`, so the asker goes on.
     Nobody,
+    /// An answer no person saw (a plugin's, #301): as the answer it holds,
+    /// but it never saves a file tool's rule with no path
+    /// ([`without_every_file`]).
+    Unseen(Box<Answer>),
 }
 
 impl Answer {
@@ -125,6 +129,7 @@ impl Answer {
             Answer::Once(c) | Answer::Session(c) | Answer::Always(c) => {
                 c.as_deref().map(str::trim).filter(|c| !c.is_empty())
             }
+            Answer::Unseen(a) => a.comment(),
             Answer::Deny(_) | Answer::Nobody => None,
         }
     }
@@ -417,10 +422,88 @@ fn applies(destination: &Value) -> &'static str {
 /// so.
 pub const SESSION: &str = "for this session";
 
-/// A rule in words: its text, and for a folder rule (`…/**`) that it's
-/// everything in that folder.
+/// What a bare allow rule for a file tool ([`FILE_TOOLS`]) covers, as its
+/// line says it (#301): with no path, `Read` or `Edit` is every file,
+/// the home folder included.
+pub const EVERYWHERE: &str = "every file anywhere on this computer";
+
+/// Claude Code's tools that work on files by path: `Read` and `Edit`
+/// ([`PATH_TOOLS`]) and the tools that use their rules, `NotebookRead`
+/// (older Claude Code's) included. A rule for one of them with no path
+/// covers every file ([`EVERYWHERE`], #301).
+const FILE_TOOLS: &[&str] = &[
+    "Read",
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "NotebookRead",
+    "Glob",
+    "Grep",
+    "LS",
+];
+
+/// Whether a suggested rule is a file tool's ([`FILE_TOOLS`]) with no
+/// path: every file, anywhere ([`EVERYWHERE`], #301).
+fn every_file(rule: &Value) -> bool {
+    let tool = rule["toolName"].as_str().unwrap_or_default();
+    FILE_TOOLS.contains(&tool) && rule["ruleContent"].as_str().is_none_or(str::is_empty)
+}
+
+/// Whether `updates` (as [`shown_suggestions`] gives them) allow a file
+/// tool with no path ([`every_file`], #301): only a person shown the
+/// prompt may save them.
+pub fn saves_every_file(updates: &[Value]) -> bool {
+    updates.iter().any(|u| {
+        u["type"] == "addRules"
+            && u["behavior"] == "allow"
+            && u["rules"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(every_file))
+    })
+}
+
+/// `updates` without a file tool's rule with no path ([`every_file`]):
+/// what an answer no person saw may save (#301). A suggestion left with no
+/// rules is dropped; every other rule and folder is kept as it was.
+pub fn without_every_file(updates: &[Value]) -> Vec<Value> {
+    updates
+        .iter()
+        .filter_map(|u| {
+            if u["type"] != "addRules" {
+                return Some(u.clone());
+            }
+            let rules: Vec<Value> = u["rules"]
+                .as_array()?
+                .iter()
+                .filter(|r| !every_file(r))
+                .cloned()
+                .collect();
+            (!rules.is_empty()).then(|| {
+                let mut u = u.clone();
+                u["rules"] = Value::Array(rules);
+                u
+            })
+        })
+        .collect()
+}
+
+impl Ask {
+    /// Whether answering "always" or "for this session" saves a file
+    /// tool's rule with no path ([`saves_every_file`], #301).
+    pub fn saves_every_file(&self) -> bool {
+        saves_every_file(&self.updates)
+    }
+}
+
+/// A rule in words: its text; for a folder rule (`…/**`), that it's
+/// everything in that folder; and for a file tool's rule with no path,
+/// that it's every file, anywhere ([`EVERYWHERE`], #301).
 fn rule_words(rule: &Value) -> Option<String> {
     let text = rule_text(rule)?;
+    if every_file(rule) {
+        return Some(format!("{text}, {EVERYWHERE}"));
+    }
     Some(match rule["ruleContent"].as_str() {
         Some(c) if c.ends_with("/**") => {
             let dir = c.trim_end_matches("/**");
@@ -1252,6 +1335,8 @@ pub fn reply_with(request: &Value, answer: &Answer, updates: &[Value]) -> Value 
             r
         }
         Answer::Nobody => return refusal(request, NOBODY_NOW, false),
+        // No person saw it (#301): never a file tool's rule with no path.
+        Answer::Unseen(a) => return reply_with(request, a, &without_every_file(updates)),
         Answer::Deny(feedback) => {
             let said = feedback.as_deref().map(str::trim).filter(|f| !f.is_empty());
             json!({
