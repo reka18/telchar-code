@@ -458,3 +458,118 @@ async fn stop_reasons_for_turns_cut_short() {
 fn nudged_last(b: &Value, nudged: &M) -> bool {
     (nudged.0)(b)
 }
+
+impl Acp {
+    /// [`Acp::start`] with `vars` added to the environment.
+    pub fn start_with(e: &Env, vars: &[(&str, &str)]) -> Acp {
+        let mut c = e.command(&["acp"]);
+        c.stdin(std::process::Stdio::piped());
+        c.envs(vars.iter().copied());
+        let mut child = c.spawn().unwrap();
+        let w = child.stdin.take().unwrap();
+        let r = BufReader::new(child.stdout.take().unwrap()).lines();
+        Acp {
+            child,
+            w,
+            r,
+            next: 0,
+        }
+    }
+}
+
+/// #356: an editor is shown what "always" saves on a prompt Claude Code
+/// asks (D96), with the words the terminal and a phone show, a file
+/// tool's rule with no path saying it is every file anywhere (D116): in
+/// the request's content and in the "always" option's own name. Choosing
+/// it saves every rule shown, as a person saw them. A prompt with nothing
+/// to save is sent as before, byte for byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editor_is_shown_what_always_saves_on_claude_codes_prompt() {
+    let e = Env::new();
+    let suggested = json!([{"type": "addRules", "behavior": "allow",
+        "destination": "localSettings",
+        "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}, {"toolName": "Read"}]}]);
+    let Some(fake) = crate::run_withdrawn::Fake::new(
+        &e,
+        json!([
+            {"ask": "p1", "suggestions": suggested},
+            {"answered": "p1"},
+            {"ask": "p2"},
+            {"answered": "p2"},
+        ]),
+    ) else {
+        return;
+    };
+    // No title: the fake plays its plan in the first process asked.
+    std::fs::write(
+        e.config_dir.join("telchar.json"),
+        json!({"model": "claude-agent/haiku", "permissions": [], "title": false}).to_string(),
+    )
+    .unwrap();
+    let mut c = Acp::start_with(&e, &fake.vars());
+    c.request(
+        "initialize",
+        json!({"protocolVersion": 1, "clientCapabilities": {}}),
+    )
+    .await;
+    let new = c
+        .request("session/new", json!({"cwd": e.project, "mcpServers": []}))
+        .await;
+    let sid = new["result"]["sessionId"].as_str().unwrap().to_string();
+    let id = c.prompt(&sid, "Remember the marker.").await;
+    let mut asked = Vec::new();
+    let (done, _) = c
+        .until(id, |m| {
+            assert_eq!(m["method"], "session/request_permission", "{m}");
+            asked.push(m["params"].clone());
+            let pick = if asked.len() == 1 { "always" } else { "once" };
+            Some(json!({"outcome": {"outcome": "selected", "optionId": pick}}))
+        })
+        .await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let lines = [
+        "in this project: allow Bash(npm test:*)",
+        "in this project: allow Read, every file anywhere on this computer",
+    ];
+    let label = "Yes, and don't ask again for:";
+    let options = |always: String| {
+        json!([
+            {"optionId": "once", "kind": "allow_once", "name": "Allow once"},
+            {"optionId": "always", "kind": "allow_always", "name": always},
+            {"optionId": "reject", "kind": "reject_once", "name": "Reject"},
+        ])
+    };
+    assert_eq!(
+        asked[0]["toolCall"]["content"],
+        json!([{"type": "content", "content": {"type": "text",
+            "text": format!("{label}\n- {}\n- {}", lines[0], lines[1])}}]),
+        "{}",
+        asked[0]
+    );
+    assert_eq!(
+        asked[0]["options"],
+        options(format!("{label} {}", lines.join("; "))),
+        "{}",
+        asked[0]
+    );
+    // A person shown both lines chose "always": both rules are saved,
+    // as Claude Code suggested them.
+    let a1 = fake.answered("p1").await;
+    let r = &a1[0]["response"]["response"];
+    assert_eq!(r["behavior"], "allow", "{r}");
+    assert_eq!(r["updatedPermissions"], suggested, "{r}");
+    // Nothing to save: as before, byte for byte.
+    let before = json!({"sessionId": sid, "options": options("Always allow".into()),
+        "toolCall": {"toolCallId": "perm_Bash", "title": "Claude Code asks: Bash: touch p2",
+            "kind": "other", "status": "pending", "locations": []}});
+    assert_eq!(asked[1].to_string(), before.to_string());
+    let a2 = fake.answered("p2").await;
+    assert!(
+        a2[0]["response"]["response"]
+            .get("updatedPermissions")
+            .is_none(),
+        "{a2:?}"
+    );
+    c.close().await;
+}
