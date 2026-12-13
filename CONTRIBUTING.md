@@ -45,7 +45,17 @@ on your machine, but that's up to you.
   build a test's repositories with `telchar_core::git::fixture()`, never
   a bare `Command::new("git")`. It leaves out your global and system git
   config (commit signing, hooks, a default branch) and commits as a fixed
-  test identity. `.cargo/config.toml` also empties `GIT_CONFIG_COUNT`
+  test identity. Building one also switches Telchar's own git in that
+  test process (worktrees, `/review`, project ids, anything from
+  `telchar_core::git::command`) to the same config, while Telchar for a
+  real user keeps reading yours; `telchar-core`'s own unit tests start
+  that way. A test that runs Telchar's git on a repository it didn't build
+  with `fixture()` calls `telchar_core::git::use_test_config()` first;
+  one about the user's own config (its credential helpers) calls
+  `telchar_core::git::keep_users_config()` before anything else and
+  points `GIT_CONFIG_GLOBAL` at a stand-in. `fixture()` and those two
+  calls belong in tests only, which a guard test checks.
+  `.cargo/config.toml` also empties `GIT_CONFIG_COUNT`
   and `GIT_CONFIG_PARAMETERS` for everything cargo runs, so settings your
   shell passes down that way never reach a test, and you don't need to
   turn signing off to run the tests. That holds for `cargo run` too: the

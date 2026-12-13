@@ -1266,6 +1266,10 @@ fn helpers(c: Command) -> Vec<String> {
 /// The user's own credential helpers, including the one Apple's git sets
 /// in its own config file (listed in scope `unknown`), stay in force for
 /// Telchar's git; a repository's own is replaced (issue #92).
+///
+/// This test is about the developer's real config, so Telchar's git here
+/// is [`hardened`], what [`command`] and [`remote_command`] build outside
+/// tests, not the tests' config every other test gets (#382).
 #[test]
 fn the_users_credential_helpers_stay_in_force() {
     let lab = Lab::new();
@@ -1283,7 +1287,8 @@ fn the_users_credential_helpers_stay_in_force() {
         };
     }
     let mine = helpers(plain);
-    for c in [remote_command(&r, false), command(&r)] {
+    let users = |remote| hardened(&r, None, None, false, remote, &[], &[]);
+    for c in [users(true), users(false)] {
         assert_eq!(helpers(c), mine);
     }
     // A user's own helper, in a stand-in global config, so this holds on
@@ -1298,7 +1303,7 @@ fn the_users_credential_helpers_stay_in_force() {
     plain.current_dir(&r).envs(env);
     assert_eq!(helpers(plain), ["my-helper"]);
     plant(&r, "credential.helper", &lab.evil);
-    for c in [remote_command(&r, false), command(&r)] {
+    for c in [users(true), users(false)] {
         assert_eq!(helpers(c), mine);
     }
     for remote in [true, false] {

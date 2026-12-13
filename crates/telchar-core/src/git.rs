@@ -73,6 +73,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 /// The program.
@@ -576,10 +577,31 @@ fn bare(
     c
 }
 
-/// The hardened command. `also` are other worktrees the subcommand makes
-/// git run git in; `env` is set on the listing and the command alike
-/// (tests use it to stand in for the user's own config).
+/// The hardened command: [`hardened`], with the tests' own git config
+/// ([`test_config`]) in a test process. `env` still wins over it.
 fn build(
+    dir: &Path,
+    git_dir: Option<&Path>,
+    work_tree: Option<&Path>,
+    allow_file: bool,
+    remote: bool,
+    also: &[&Path],
+    env: &[(&str, &OsStr)],
+) -> Command {
+    match test_config() {
+        Some(tests) => {
+            let env: Vec<_> = tests.iter().chain(env).copied().collect();
+            hardened(dir, git_dir, work_tree, allow_file, remote, also, &env)
+        }
+        None => hardened(dir, git_dir, work_tree, allow_file, remote, also, env),
+    }
+}
+
+/// The hardened command, reading the user's own config. `also` are other
+/// worktrees the subcommand makes git run git in; `env` is set on the
+/// listing and the command alike (tests use it to stand in for the user's
+/// own config).
+fn hardened(
     dir: &Path,
     git_dir: Option<&Path>,
     work_tree: Option<&Path>,
@@ -698,8 +720,13 @@ pub fn remote_command(dir: &Path, allow_file: bool) -> Command {
 /// wants a global config of its own sets `GIT_CONFIG_GLOBAL` on the
 /// command. Only tests call this: Telchar's own git ([`command`]) keeps
 /// the user's settings.
+///
+/// A process that builds a fixture is a test, so this also switches
+/// Telchar's own git in the process to the tests' config
+/// ([`use_test_config`]).
 #[doc(hidden)]
 pub fn fixture() -> Command {
+    use_test_config();
     let mut c = Command::new(GIT);
     for v in LOCAL_ENV_VARS {
         c.env_remove(v);
@@ -707,6 +734,61 @@ pub fn fixture() -> Command {
     c.env("GIT_CONFIG_GLOBAL", fixture_global_config())
         .env("GIT_CONFIG_NOSYSTEM", "1");
     c
+}
+
+/// Which git config Telchar's own git ([`command`] and the rest) reads in
+/// this process (#382). Telchar itself never changes it from
+/// [`USERS_CONFIG`]: a real user's git config (signing, credential
+/// helpers, hooks) stays in force. Tests switch to [`TESTS_CONFIG`], so a
+/// developer's `~/.gitconfig` or system config never changes what a test
+/// sees; this crate's own unit tests start there.
+static CONFIG: AtomicU8 = AtomicU8::new(if cfg!(test) {
+    TESTS_CONFIG
+} else {
+    USERS_CONFIG
+});
+/// The user's global and system config, as for a real user.
+const USERS_CONFIG: u8 = 0;
+/// The tests' own: [`fixture`]'s global config and no system config.
+const TESTS_CONFIG: u8 = 1;
+/// The user's, kept for good by a test about the user's config.
+const USERS_CONFIG_KEPT: u8 = 2;
+
+/// For tests only: Telchar's own git in this process reads the tests'
+/// global config (the one [`fixture`] uses: only the test identity) and
+/// no system config, so a test sees the same on every machine. Every
+/// [`fixture`] call makes it; a test that runs Telchar's git on a
+/// repository it didn't build with one calls it first. A process that has
+/// called [`keep_users_config`] keeps the user's config.
+#[doc(hidden)]
+pub fn use_test_config() {
+    let _ = CONFIG.compare_exchange(
+        USERS_CONFIG,
+        TESTS_CONFIG,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+}
+
+/// For tests only: Telchar's own git in this process keeps reading the
+/// user's own config (in a test, the stand-in the test points
+/// `GIT_CONFIG_GLOBAL` at), whatever [`use_test_config`] or [`fixture`]
+/// asks later. For a test binary about the user's config (its credential
+/// helpers), called before anything else.
+#[doc(hidden)]
+pub fn keep_users_config() {
+    CONFIG.store(USERS_CONFIG_KEPT, Ordering::Relaxed);
+}
+
+/// The variables Telchar's own git gets in a test process (see
+/// [`CONFIG`]), before a caller's own; `None` outside tests.
+fn test_config() -> Option<[(&'static str, &'static OsStr); 2]> {
+    (CONFIG.load(Ordering::Relaxed) == TESTS_CONFIG).then(|| {
+        [
+            ("GIT_CONFIG_GLOBAL", fixture_global_config().as_os_str()),
+            ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
+        ]
+    })
 }
 
 /// What [`fixture`]'s global config holds: only the test identity.
@@ -927,12 +1009,52 @@ mod tests {
                 }
                 let text = std::fs::read_to_string(&p).unwrap();
                 offenders.extend(raw_commands(rel, &text, GUARDED));
+                if !rel.ends_with("_tests.rs")
+                    && !rel.ends_with("/tests.rs")
+                    && !rel.ends_with("telchar-core/src/git.rs")
+                {
+                    offenders.extend(test_switches_outside_tests(rel, &text));
+                }
             }
         }
         assert!(
             offenders.is_empty(),
             "run host git through telchar_core::git::command and hg through \
-             telchar_core::hg::command: {offenders:#?}"
+             telchar_core::hg::command, and build fixtures only in tests: \
+             {offenders:#?}"
+        );
+    }
+
+    /// The calls in `text` (the file `rel`) that switch Telchar's git to
+    /// the tests' config ([`fixture`], [`use_test_config`],
+    /// [`keep_users_config`]) above the file's first `#[cfg(test)]`, as
+    /// `rel:line`: one in Telchar itself would take the user's git config
+    /// away from every git command it runs after (#382).
+    fn test_switches_outside_tests(rel: &str, text: &str) -> Vec<String> {
+        text.lines()
+            .enumerate()
+            .take_while(|(_, l)| !l.contains("#[cfg(test)]"))
+            .filter(|(_, l)| {
+                ["fixture(", "use_test_config(", "keep_users_config("]
+                    .iter()
+                    .any(|f| l.contains(&format!("git::{f}")))
+            })
+            .map(|(i, _)| format!("{rel}:{}", i + 1))
+            .collect()
+    }
+
+    #[test]
+    fn the_guard_catches_a_test_switch_outside_tests() {
+        let text = concat!(
+            "let a = crate::git::fixture();\n",
+            "telchar_core::git::use_test_config();\n",
+            "let b = git::command(d);\n",
+            "#[cfg(test)]\n",
+            "let c = crate::git::fixture();\n",
+        );
+        assert_eq!(
+            test_switches_outside_tests("x/src/a.rs", text),
+            ["x/src/a.rs:1", "x/src/a.rs:2"]
         );
     }
 
