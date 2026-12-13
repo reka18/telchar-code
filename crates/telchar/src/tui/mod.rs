@@ -2319,8 +2319,7 @@ impl Runner {
                     &claude_setup::Setup::here(),
                     picked,
                 ));
-                use claude_setup::Term;
-                let _ = tty.ask("\nPress Enter to go back to Telchar. ");
+                tty.pause("\nPress Enter to go back to Telchar. ");
                 o
             })
             .await

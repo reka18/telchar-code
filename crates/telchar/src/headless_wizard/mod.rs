@@ -252,7 +252,7 @@ async fn install_claude(picked: crate::claude_setup::Picked) -> Installed {
         Err(ForAgent::TooOld(why)) => Installed::TooOld(why),
         Err(ForAgent::Stopped) => Installed::No,
     };
-    let _ = tty.ask("\nPress Enter to go back to the wizard. ");
+    tty.pause("\nPress Enter to go back to the wizard. ");
     done
 }
 
