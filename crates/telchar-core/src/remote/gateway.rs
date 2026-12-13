@@ -80,6 +80,13 @@ impl Default for Limits {
     }
 }
 
+/// See [`Options::disconnect_hold_for_tests`]: the sender gets the
+/// connection's protocol (`remote`, `pair`).
+pub type DisconnectHold = (
+    tokio::sync::mpsc::UnboundedSender<String>,
+    watch::Receiver<bool>,
+);
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub dir: PathBuf,
@@ -131,6 +138,11 @@ pub struct Options {
     /// it has one), so a test needs no relay server. `None` reads the
     /// endpoint.
     pub home_relay_for_tests: Option<watch::Receiver<Option<String>>>,
+    /// Tests only: a logged connection that has ended says so on the
+    /// sender, then waits for `true` before it writes its `disconnect`
+    /// line, so a test can stop the gateway in between (#357). `None`
+    /// waits for nothing.
+    pub disconnect_hold_for_tests: Option<DisconnectHold>,
     /// Where the UDP ports are kept across restarts (D94); `None` takes
     /// fresh ones every start. Never used with `loopback`.
     pub ports: Option<PathBuf>,
@@ -196,6 +208,7 @@ impl Options {
             share_limits: Default::default(),
             snapshots: None,
             home_relay_for_tests: None,
+            disconnect_hold_for_tests: None,
             ports: Some(super::ports::default_path()),
             log: Some(super::gwlog::default_path()),
             guard: Default::default(),
@@ -434,8 +447,13 @@ struct State {
     /// The gateway is stopping: what it closes now ends `end=stopping`.
     stopping: bool,
     /// Why the gateway closed a connection, by its stable id, for its
-    /// `disconnect` line (D121).
+    /// `disconnect` line (D121). Recorded before the close, and only while
+    /// the connection is still open: what the transport says afterwards
+    /// never replaces it (#357).
     closed_why: HashMap<usize, &'static str>,
+    /// The connections that get a `disconnect` line, by stable id, until
+    /// they've had it: the ones a stop records `stopping` for.
+    live: HashMap<usize, Connection>,
     /// The revoked devices' ids, so a refused key is told apart from an
     /// unknown one without a database read (D121).
     revoked: HashSet<String>,
@@ -590,6 +608,7 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
         guard: super::guard::Guard::new(opts.guard.clone()),
         stopping: false,
         closed_why: HashMap::new(),
+        live: HashMap::new(),
         revoked,
         refused_at: HashMap::new(),
         minute_lines: 0,
@@ -721,6 +740,18 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
             });
         }
         st.stopping = true;
+        // Each connection still open ends because the gateway stops,
+        // whatever its transport says once the endpoint closes under it
+        // (#357): recorded before anything is closed.
+        let open: Vec<usize> = st
+            .live
+            .iter()
+            .filter(|(_, c)| c.close_reason().is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in open {
+            st.closed_why.entry(id).or_insert("stopping");
+        }
         for c in st.conns.values().flatten() {
             c.close(close::STOPPING.into(), b"the gateway is stopping");
         }
@@ -1095,7 +1126,10 @@ fn revoke(state: &Shared, query: &str) -> Result<(), String> {
     st.shares.drop_device(&d.id);
     st.revoked.insert(d.id.clone());
     for c in st.conns.remove(&d.id).unwrap_or_default() {
-        st.closed_why.insert(c.stable_id(), "revoked");
+        // One its device closed first keeps that as its end.
+        if c.close_reason().is_none() {
+            st.closed_why.entry(c.stable_id()).or_insert("revoked");
+        }
         c.close(close::UNPAIRED.into(), b"revoked");
     }
     control_grants(&mut st);
@@ -1305,6 +1339,11 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
     let alpn = conn.alpn().to_vec();
     let id = conn.remote_id().to_string();
     let short = super::gwlog::short(&id);
+    // How the connection first ended. Its `close_reason` can change after
+    // that: a close, the endpoint's or the gateway's, replaces the
+    // device's, and once the endpoint's driver is gone a connection still
+    // closing is said to have failed with an internal error (#357).
+    let first_end = Box::pin(conn.weak_handle().closed());
     // Subscribed before the path is read, so no change falls between the
     // two. The path carrying data now, which the handshake may have moved
     // from the first packet's (D121).
@@ -1359,6 +1398,7 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
             false
         };
         if logged {
+            st.live.insert(conn.stable_id(), conn.clone());
             st.log.line(
                 "connect",
                 &[
@@ -1394,20 +1434,22 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
     if let Some(w) = watcher {
         w.abort();
     }
+    let hold = state.lock().unwrap().opts.disconnect_hold_for_tests.clone();
+    if let (true, Some((reached, mut go))) = (logged, hold) {
+        let _ = reached.send(alpn_name(&alpn));
+        let _ = go.wait_for(|go| *go).await;
+    }
+    // Closed by now: its first end is in.
+    let end = {
+        use futures_util::FutureExt;
+        first_end.now_or_never().flatten().map(|c| c.reason)
+    }
+    .or_else(|| conn.close_reason());
     let mut st = state.lock().unwrap();
     let why = st.closed_why.remove(&conn.stable_id());
+    st.live.remove(&conn.stable_id());
     if logged {
-        let (end, code) = match conn.close_reason() {
-            Some(iroh::endpoint::ConnectionError::LocallyClosed) => (
-                why.or(st.stopping.then_some("stopping"))
-                    .or(closing)
-                    .unwrap_or("closed_by_gateway")
-                    .to_string(),
-                None,
-            ),
-            Some(e) => ended(&e),
-            None => ("open".into(), None),
-        };
+        let (end, code) = disconnect_end(why, closing, st.stopping, end.as_ref());
         let on = match &track {
             Some(t) => {
                 let mut t = t.lock().unwrap();
@@ -1607,6 +1649,36 @@ fn connection_refusal(e: &iroh::endpoint::ConnectionError) -> Refusal {
         }
         C::TimedOut => Refusal::HandshakeTimeout,
         _ => Refusal::TlsFailed,
+    }
+}
+
+/// A `disconnect` line's `end=` and `code=` (D121): `why`, the reason
+/// the gateway recorded before it closed the connection (a stop, a
+/// revoke); `closing`, the reason its protocol's handler closed it for;
+/// `stopping`, whether the gateway is stopping; `end`, how the connection
+/// first ended. The gateway's reason holds whatever the transport says
+/// after it (#357).
+fn disconnect_end(
+    why: Option<&'static str>,
+    closing: Option<&'static str>,
+    stopping: bool,
+    end: Option<&iroh::endpoint::ConnectionError>,
+) -> (String, Option<u64>) {
+    use iroh::endpoint::ConnectionError as C;
+    match (why.or(closing), end) {
+        (Some(why), _) => (why.to_string(), None),
+        // Closed by the endpoint, not by any reason of the gateway's own.
+        (None, Some(C::LocallyClosed)) => (
+            if stopping {
+                "stopping"
+            } else {
+                "closed_by_gateway"
+            }
+            .to_string(),
+            None,
+        ),
+        (None, Some(e)) => ended(e),
+        (None, None) => ("open".into(), None),
     }
 }
 
@@ -2440,6 +2512,68 @@ mod tests {
         assert_eq!(limits.bad_claims, 5);
         assert_eq!(limits.window, Duration::from_secs(60));
         assert_eq!(limits.lockout, Duration::from_secs(300));
+    }
+
+    /// What the transport says of a connection still closing once the
+    /// endpoint's driver is gone (#357).
+    fn driver_gone() -> iroh::endpoint::ConnectionError {
+        iroh::endpoint::ConnectionError::TransportError(iroh::endpoint::TransportError::new(
+            iroh::endpoint::TransportErrorCode::INTERNAL_ERROR,
+            "endpoint driver future was dropped".into(),
+        ))
+    }
+
+    // #357: stopped, then the endpoint's driver went under it.
+    #[test]
+    fn a_stop_s_reason_holds_whatever_the_transport_says_after() {
+        assert_eq!(
+            disconnect_end(Some("stopping"), None, true, Some(&driver_gone())),
+            ("stopping".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn a_revoke_s_reason_holds_whatever_the_transport_says_after() {
+        assert_eq!(
+            disconnect_end(Some("revoked"), None, true, Some(&driver_gone())),
+            ("revoked".to_string(), None)
+        );
+    }
+
+    // A pairing that ended before the stop keeps its own end.
+    #[test]
+    fn a_pairing_that_ended_before_a_stop_keeps_its_end() {
+        let closed = iroh::endpoint::ConnectionError::LocallyClosed;
+        assert_eq!(
+            disconnect_end(None, Some("pairing_failed"), true, Some(&closed)),
+            ("pairing_failed".to_string(), None)
+        );
+        assert_eq!(
+            disconnect_end(None, Some("pairing_done"), true, Some(&driver_gone())),
+            ("pairing_done".to_string(), None)
+        );
+    }
+
+    // Nothing the gateway recorded: what the transport said.
+    #[test]
+    fn with_no_reason_of_the_gateway_s_the_transport_s_end_is_said() {
+        let closed = iroh::endpoint::ConnectionError::LocallyClosed;
+        assert_eq!(
+            disconnect_end(None, None, false, Some(&closed)),
+            ("closed_by_gateway".to_string(), None)
+        );
+        assert_eq!(
+            disconnect_end(None, None, true, Some(&closed)),
+            ("stopping".to_string(), None)
+        );
+        assert_eq!(
+            disconnect_end(None, None, false, Some(&driver_gone())),
+            ("error: transport".to_string(), Some(1))
+        );
+        assert_eq!(
+            disconnect_end(None, None, false, None),
+            ("open".to_string(), None)
+        );
     }
 
     #[test]

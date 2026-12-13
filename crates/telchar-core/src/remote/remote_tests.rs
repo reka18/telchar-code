@@ -1879,8 +1879,134 @@ async fn a_gateway_that_stops_says_so_in_each_disconnect() {
         e.event == "disconnect" && e.get("alpn") == Some("remote")
     })
     .await;
-    assert_eq!(d.get("end"), Some("stopping"), "{d:?}");
-    assert!(d.get("after").is_some() && d.get("path").is_some(), "{d:?}");
+    assert_eq!(d.get("end"), Some("stopping"), "{}", whole_log(&path));
+    assert!(
+        d.get("after").is_some() && d.get("path").is_some(),
+        "{}",
+        whole_log(&path)
+    );
+}
+
+/// The whole gateway log, for a failure message.
+fn whole_log(path: &std::path::Path) -> String {
+    super::gwlog::read_all(path).join("\n")
+}
+
+/// A gateway whose ended connections wait for `go` before they write
+/// their `disconnect` lines, saying their protocol on `reached` when they
+/// do (#357).
+async fn held(
+    path: &std::path::Path,
+) -> (
+    Gw,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    tokio::sync::watch::Sender<bool>,
+) {
+    let (reached_tx, reached) = tokio::sync::mpsc::unbounded_channel();
+    let (go, go_rx) = tokio::sync::watch::channel(false);
+    let p2 = path.to_path_buf();
+    let gw = Gw::start(move |o| {
+        o.log = Some(p2);
+        o.disconnect_hold_for_tests = Some((reached_tx, go_rx));
+    })
+    .await;
+    (gw, reached, go)
+}
+
+/// Wait until a connection on `alpn` has ended and is held.
+async fn reached(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, alpn: &str) {
+    loop {
+        let got = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if got == alpn {
+            return;
+        }
+    }
+}
+
+/// The `disconnect` line of the connection on `alpn`.
+async fn disconnect(path: &std::path::Path, alpn: &str) -> super::gwlog::Entry {
+    line_where(path, |e| {
+        e.event == "disconnect" && e.get("alpn") == Some(alpn)
+    })
+    .await
+}
+
+// #357: the stop closes the connection, then the endpoint closes under it
+// before its task writes its line. The transport then calls it an
+// internal error (the endpoint's driver went); the line still says the
+// gateway stopped it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_the_stop_closed_says_stopping_whatever_the_transport_says_after() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let (gw, _reached, go) = held(&path).await;
+    let phone = Phone::new().await.unwrap();
+    paired(&gw, &phone, "ses_1").await;
+    let _c = gw.dial(&phone, REMOTE_ALPN).await;
+    line_where(&path, |e| {
+        e.event == "connect" && e.get("alpn") == Some("remote")
+    })
+    .await;
+    // Stopped, its endpoint closed, before the connection's line.
+    gw.stop().await;
+    go.send(true).unwrap();
+    let d = disconnect(&path, "remote").await;
+    assert_eq!(d.get("end"), Some("stopping"), "{}", whole_log(&path));
+    assert_eq!(d.get("code"), None, "{}", whole_log(&path));
+    assert!(d.get("after").is_some(), "{}", whole_log(&path));
+}
+
+// #357: a device that closed first is the reason, though the gateway
+// stops before the line: neither the stop nor the endpoint's end under it
+// takes the device's close away, nor its code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_closed_says_so_when_the_gateway_stops_before_its_line() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let (gw, mut held_rx, go) = held(&path).await;
+    let phone = Phone::new().await.unwrap();
+    paired(&gw, &phone, "ses_1").await;
+    let c = gw.dial(&phone, REMOTE_ALPN).await;
+    line_where(&path, |e| {
+        e.event == "connect" && e.get("alpn") == Some("remote")
+    })
+    .await;
+    c.close(7u32.into(), b"bye");
+    reached(&mut held_rx, "remote").await;
+    gw.stop().await;
+    go.send(true).unwrap();
+    let d = disconnect(&path, "remote").await;
+    assert_eq!(
+        d.get("end"),
+        Some("closed_by_device"),
+        "{}",
+        whole_log(&path)
+    );
+    assert_eq!(d.get("code"), Some("7"), "{}", whole_log(&path));
+}
+
+// #357: a pairing that had failed is still `pairing_failed` when the
+// gateway stops before its line.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_pairing_says_so_when_the_gateway_stops_before_its_line() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let (gw, mut held_rx, go) = held(&path).await;
+    let (_d, code) = gw.dialog(Some("ses_1")).await;
+    let p = Phone::new().await.unwrap();
+    let conn = gw.dial(&p, PAIR_ALPN).await;
+    let wrong = if code.starts_with('0') { "1" } else { "0" }.repeat(code.len());
+    let r = phone::claim(&conn, &body(&wrong)).await.unwrap();
+    assert_ne!(r.status, 200, "{:?}", r.body);
+    drop(conn);
+    reached(&mut held_rx, "pair").await;
+    gw.stop().await;
+    go.send(true).unwrap();
+    let d = disconnect(&path, "pair").await;
+    assert_eq!(d.get("end"), Some("pairing_failed"), "{}", whole_log(&path));
 }
 
 #[tokio::test(flavor = "multi_thread")]
