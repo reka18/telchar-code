@@ -787,6 +787,9 @@ async fn a_rebuild_keeps_the_model_switched_elsewhere() {
     ui.send(b"\x03carry on\r").await;
     ui.wait_for("Carried on fine.").await;
     assert_eq!(stored().1, "fake/other");
+    // A reply on screen isn't the end of its turn: `/model` waits for
+    // the idle prompt, or it is refused.
+    ui.wait_idle().await;
     // This one's own switch records it.
     ui.send(b"/model fake/m\r").await;
     ui.wait_for("model: fake/m").await;
