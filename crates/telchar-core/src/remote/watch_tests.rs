@@ -190,8 +190,11 @@ impl W {
 pub(super) async fn serve_again(
     opts: &Options,
 ) -> (tokio::task::JoinHandle<std::io::Result<()>>, Ready) {
-    let end = tokio::time::Instant::now() + WAIT;
+    let start = tokio::time::Instant::now();
+    let end = start + WAIT;
+    let mut tries = 0;
     loop {
+        tries += 1;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(gateway::serve(opts.clone(), Some(tx)));
         match tokio::time::timeout_at(end, rx).await {
@@ -199,15 +202,115 @@ pub(super) async fn serve_again(
             Ok(Err(_)) => {
                 // It returned without serving: an error fails here, and
                 // only the lock being taken comes back as `Ok`.
-                task.await.unwrap().unwrap();
+                if let Err(e) = task.await.unwrap() {
+                    panic!(
+                        "the restarted gateway failed: {e}\n{}",
+                        seen(opts, start.elapsed(), tries)
+                    );
+                }
                 assert!(
                     tokio::time::Instant::now() < end,
-                    "the gateway's lock stayed taken"
+                    "the gateway's lock stayed taken\n{}",
+                    seen(opts, start.elapsed(), tries)
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Err(_) => panic!("the restarted gateway never served"),
+            Err(_) => panic!(
+                "the restarted gateway never served\n{}",
+                seen(opts, start.elapsed(), tries)
+            ),
         }
+    }
+}
+
+/// What a gateway restart saw, for a failure (#373): how long it waited and
+/// how many gateways it started, whether the lock is free now, the
+/// gateway's files, and the end of its log.
+pub(super) fn seen(opts: &Options, waited: Duration, tries: u32) -> String {
+    let lock = match std::fs::File::open(opts.dir.join(super::LOCK)) {
+        Ok(f) if crate::daemon::fs::try_lock(&f) => "free",
+        Ok(_) => "taken",
+        Err(_) => "missing",
+    };
+    let file = |name: &str| {
+        if opts.dir.join(name).exists() {
+            "present"
+        } else {
+            "absent"
+        }
+    };
+    let log = opts
+        .log
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| {
+            let lines: Vec<&str> = t.lines().collect();
+            lines[lines.len().saturating_sub(20)..].join("\n")
+        })
+        .unwrap_or_else(|| "(none)".into());
+    format!(
+        "waited {waited:?}, {tries} gateway(s) started; the lock is {lock}, \
+         registration {}, socket {}; the gateway's log:\n{log}",
+        file(super::REGISTRATION),
+        file(super::SOCKET),
+    )
+}
+
+/// Take the gateway's lock in `opts.dir`, as another holder would, once the
+/// stopped gateway's is let go: a child another test forks keeps a copy of
+/// it until it execs (#373).
+async fn take_lock(opts: &Options) -> std::fs::File {
+    let f = std::fs::File::open(opts.dir.join(super::LOCK)).unwrap();
+    let start = tokio::time::Instant::now();
+    while !crate::daemon::fs::try_lock(&f) {
+        assert!(
+            start.elapsed() < WAIT,
+            "the stopped gateway's lock stayed taken\n{}",
+            seen(opts, start.elapsed(), 0)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    f
+}
+
+/// Fork a child that keeps only the descriptors of `path`'s file (the
+/// gateway's lock) until `release` is dropped: what a child another test
+/// forks has between its fork and its exec, without the rest of this
+/// process's descriptors, so other tests' locks stay free.
+fn fork_holding(path: &std::path::Path) -> (std::os::unix::net::UnixStream, libc::pid_t) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).unwrap();
+    let (dev, ino) = (m.dev(), m.ino());
+    let (release, wait) = std::os::unix::net::UnixStream::pair().unwrap();
+    let keep = wait.as_raw_fd();
+    // SAFETY: getdtablesize only reads a limit.
+    let top = unsafe { libc::getdtablesize() }.clamp(0, 65_536);
+    // SAFETY: the child only calls async-signal-safe functions (fstat,
+    // close, read, _exit) on memory set up before the fork.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        let pid = libc::fork();
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            for fd in 0..top {
+                if fd == keep {
+                    continue;
+                }
+                if libc::fstat(fd, &mut st) == 0
+                    && st.st_dev as u64 == dev
+                    && st.st_ino as u64 == ino
+                {
+                    continue;
+                }
+                libc::close(fd);
+            }
+            let mut b = 0u8;
+            // Returns once every copy of `release` is closed.
+            libc::read(keep, (&mut b as *mut u8).cast(), 1);
+            libc::_exit(0);
+        }
+        (release, pid)
     }
 }
 
@@ -1323,24 +1426,38 @@ async fn a_restarted_gateway_gets_the_sessions_again() {
 
 /// A gateway started while something still holds the stopped one's lock
 /// (a child another test forked, until it execs) leaves without serving;
-/// [`serve_again`] starts it once the lock is free.
+/// [`serve_again`] starts it once the lock is free. The test takes the
+/// lock itself only once the stopped gateway's is let go: it once asserted
+/// it free at once, and a child another test forked in that moment failed
+/// it (#373); a child forked here, holding it until released, shows the
+/// wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_while_the_lock_is_held_serves_once_it_is_free() {
-    let mut w = W::start(instant()).await;
+    let mut w = W::start_with(instant(), |o| o.log = Some(o.dir.join("gateway.log"))).await;
+    let (release, pid) = fork_holding(&w.dir.join(super::LOCK));
     let _ = w.ready.stop.send(true);
     let task = std::mem::replace(&mut w.task, tokio::spawn(async { Ok(()) }));
     tokio::time::timeout(WAIT, task)
         .await
-        .unwrap()
+        .expect("the gateway didn't stop")
         .unwrap()
         .unwrap();
+    {
+        let probe = std::fs::File::open(w.dir.join(super::LOCK)).unwrap();
+        assert!(
+            !crate::daemon::fs::try_lock(&probe),
+            "the forked child keeps the stopped gateway's lock"
+        );
+    }
+    let released = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(release);
+        // SAFETY: reaps the child forked above.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    });
     // The lock as such a child has it: another hold on the same file.
-    let held = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(w.dir.join(super::LOCK))
-        .unwrap();
-    assert!(crate::daemon::fs::try_lock(&held));
+    let held = take_lock(&w.opts).await;
+    released.join().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
     gateway::serve(w.opts.clone(), Some(tx)).await.unwrap();
     assert!(rx.await.is_err(), "it left without serving");
@@ -1348,9 +1465,14 @@ async fn a_restart_while_the_lock_is_held_serves_once_it_is_free() {
         std::thread::sleep(Duration::from_millis(300));
         drop(held);
     });
+    let start = std::time::Instant::now();
     (w.task, w.ready) = serve_again(&w.opts).await;
     child.join().unwrap();
-    assert!(control::status(&w.dir).await.is_some(), "it serves");
+    assert!(
+        control::status(&w.dir).await.is_some(),
+        "it serves\n{}",
+        seen(&w.opts, start.elapsed(), 1)
+    );
     w.stop().await;
 }
 
