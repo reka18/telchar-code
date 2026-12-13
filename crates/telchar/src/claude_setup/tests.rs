@@ -1440,6 +1440,7 @@ async fn for_an_agent_a_ctrl_c_after_the_install_stops_before_the_token() {
     );
     assert!(!t.said.contains("wasn't installed"), "{}", t.said);
     assert!(!t.said.contains("Nothing was installed"), "{}", t.said);
+    assert!(!t.said.contains("Now a Claude Code token"), "{}", t.said);
     assert!(!stop_file(&w).exists(), "a Ctrl-C was left pending");
 }
 
@@ -1457,6 +1458,7 @@ async fn for_an_agent_with_no_ctrl_c_the_install_goes_on_to_the_token() {
     let token = token.unwrap().expect("the token setup-token printed");
     assert!(token.starts_with("sk-ant-oat01-"), "{token}");
     assert_eq!(setup_token_runs(&w), 1);
+    assert!(t.said.contains("Now a Claude Code token"), "{}", t.said);
     assert!(!t.said.contains("token step was stopped"), "{}", t.said);
 }
 

@@ -544,7 +544,6 @@ pub async fn install_for_agent(
 ) -> ForAgent {
     let r = match install_for_agent_steps(term, setup, picked).await {
         Ok(found) => {
-            term.say("\nNow a Claude Code token for the agent (`claude setup-token`):\n");
             // A Ctrl-C since the install (or the check of a copy already
             // here) ended stops before the token step: Claude Code stays
             // installed, and that is what is said (#368). One during
@@ -552,6 +551,7 @@ pub async fn install_for_agent(
             if setup.stopped() {
                 ForAgent::TokenStopped(found)
             } else {
+                term.say("\nNow a Claude Code token for the agent (`claude setup-token`):\n");
                 let made = token(&found.path);
                 ForAgent::Ready(found, made)
             }

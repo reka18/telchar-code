@@ -2532,7 +2532,16 @@ impl Wizard {
                 }
             },
             Source::OAuth => Cred::OAuth(self.method_kind().unwrap_or(Kind::Device)),
-            Source::SetupToken => return Action::SetupToken,
+            Source::SetupToken => {
+                // No token is made for a copy Telchar can't use (D114):
+                // its version is checked first, also when it was never
+                // checked because a Ctrl-C ended that check (#368).
+                if let Some(why) = b.claude().and_then(|f| b.claude_problem(&f)) {
+                    self.note = why;
+                    return Action::None;
+                }
+                return Action::SetupToken;
+            }
             Source::Paste => {
                 let v = self.cred_text.trim().to_string();
                 if v.is_empty() {
