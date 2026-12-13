@@ -59,7 +59,7 @@ impl Setup {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        Ui::start_with(&self.e, args, &vars)
+        Ui::start_with(&self.e, args, &vars).map(Ui::traced)
     }
 
     fn installed(&self) -> bool {
@@ -427,7 +427,11 @@ async fn ctrl_c_at_the_login_menu_after_the_install_runs_nothing() {
     ui.wait_for("Install it? [y/N]").await;
     ui.send(b"y\r").await;
     ui.wait_for("Sign in to your Claude subscription").await;
-    ui.wait_for("Which (number, Enter for 1):").await;
+    // The login menu's own prompt, after its last row: the first menu's
+    // "Which (number, Enter for 1):" is still on the terminal as drawn,
+    // so waiting for the prompt alone could match that one (#363).
+    ui.wait_for("saved by Telchar Which (number, Enter for 1):")
+        .await;
     // Ctrl-C stops there: no default taken (the process ends before an
     // Enter could matter).
     ui.send(b"\x03").await;
@@ -437,6 +441,51 @@ async fn ctrl_c_at_the_login_menu_after_the_install_runs_nothing() {
     assert!(!shown.contains("Your OAuth token"), "{shown}");
     assert!(!s.e.home.join("claude-logged-in").exists());
     assert!(shown.contains("not signed in"), "{shown}");
+    assert!(s.installed(), "the install itself finished");
+}
+
+/// A Ctrl-C after the install, while Telchar checks the new copy's login
+/// (before the login menu is drawn), stops at the menu: it isn't
+/// forgotten, leaving the menu waiting for an answer (#363).
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_before_the_login_menu_is_drawn_stops_there() {
+    let Some(s) = Setup::new() else { return };
+    // `claude auth status` waits (until the Ctrl-C ends it).
+    std::fs::write(s.e.home.join("auth-status-waits"), "15").unwrap();
+    let Some(mut ui) = s.ui("auth login claude-agent") else {
+        return;
+    };
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"1\r").await;
+    ui.wait_for("Install it? [y/N]").await;
+    ui.send(b"y\r").await;
+    ui.wait_for("isn't on your PATH").await;
+    let started = s.e.home.join("auth-status-started");
+    let waited = std::time::Instant::now();
+    while !started.exists() {
+        assert!(
+            waited.elapsed() < std::time::Duration::from_secs(30),
+            "claude auth status never ran"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let pressed = std::time::Instant::now();
+    ui.send(b"\x03").await;
+    ui.read_to_end().await;
+    let shown = crate::tui::plain(&ui.screen);
+    // The menu is shown, its question isn't answered with its default.
+    assert!(
+        shown.contains("saved by Telchar Which (number, Enter for 1):"),
+        "{shown}"
+    );
+    assert!(!shown.contains("fake claude auth login"), "{shown}");
+    assert!(!s.e.home.join("claude-logged-in").exists());
+    assert!(shown.contains("not signed in"), "{shown}");
+    assert!(
+        pressed.elapsed() < std::time::Duration::from_secs(10),
+        "Telchar went on after the Ctrl-C: {:?}",
+        pressed.elapsed()
+    );
     assert!(s.installed(), "the install itself finished");
 }
 

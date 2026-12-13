@@ -938,6 +938,56 @@ async fn a_download_folder_others_can_write_to_is_refused() {
     w.refused(r, "only you can write to");
 }
 
+/// A check that hangs (`claude --version`, `auth status`, codesign) is
+/// killed at its limit instead of holding the setup up (#363); one that
+/// ends gives its output.
+#[cfg(unix)]
+#[test]
+fn a_hung_check_is_killed_at_its_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = |name: &str, body: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let hung = script("hung", "echo started; exec sleep 30");
+    let started = std::time::Instant::now();
+    let e = output_within(
+        &mut std::process::Command::new(&hung),
+        std::time::Duration::from_millis(300),
+    )
+    .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+    assert!(e.to_string().contains("didn't finish within"), "{e}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let quick = script(
+        "quick",
+        "echo \"2.1.300 (Claude Code)\"; echo warn >&2; exit 0",
+    );
+    let out = output_within(
+        std::process::Command::new(&quick).arg("--version"),
+        std::time::Duration::from_secs(20),
+    )
+    .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "2.1.300 (Claude Code)\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "warn\n");
+    assert!(reported_version(&quick).unwrap() == "2.1.300");
+    // Standard input is closed: a check that reads it ends.
+    let reads = script("reads", "cat; echo done");
+    let out = output_within(
+        &mut std::process::Command::new(&reads),
+        std::time::Duration::from_secs(20),
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+}
+
 #[test]
 fn a_refused_exec_is_explained() {
     let e = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied));

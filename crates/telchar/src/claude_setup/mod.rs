@@ -320,6 +320,11 @@ fn clear_stop() {
     STOP.store(false, Ordering::SeqCst);
 }
 
+/// Whether Ctrl-C was pressed since it was last acted on; acts on it.
+fn take_stop() -> bool {
+    STOP.swap(false, Ordering::SeqCst)
+}
+
 /// The terminal: messages on stderr, answers read from standard input,
 /// which must be a terminal (piped input can't answer).
 pub struct Tty {
@@ -343,14 +348,16 @@ impl Term for Tty {
 
     fn ask(&mut self, prompt: &str) -> Option<String> {
         use std::io::Write;
-        // A Ctrl-C before this question was for what ran before it (a
-        // download, the previous question), and has been handled.
-        clear_stop();
+        // A Ctrl-C not yet acted on (pressed after the step before this
+        // question had ended, or while this question was being drawn)
+        // stops at this question: forgetting it would leave the question
+        // waiting for an answer the Ctrl-C meant not to give (#363). A
+        // Ctrl-C that stopped an earlier step was acted on there.
         eprint!("{prompt}");
         let _ = std::io::stderr().flush();
         let mut line = Vec::new();
         loop {
-            if stopped() {
+            if take_stop() {
                 eprintln!();
                 return None;
             }
@@ -395,7 +402,7 @@ impl Term for Tty {
         }
         // A Ctrl-C that came with the line (or just before its Enter)
         // still stops: the Enter mustn't take the default.
-        if stopped() {
+        if take_stop() {
             eprintln!();
             return None;
         }
@@ -502,6 +509,10 @@ pub async fn install_for_agent(
             _ => return Err(ForAgent::Stopped),
         },
     };
+    // The wizard's next step (the token) isn't a question that could act
+    // on a Ctrl-C pressed since: it's forgotten, as before #363, so its
+    // "Press Enter to go back" still waits.
+    clear_stop();
     if let Some(why) = version_problem(&found) {
         term.say(&why);
         return Err(ForAgent::TooOld(why));
@@ -542,6 +553,12 @@ async fn install_with_retry(
             How::Native => install(term, setup, picked).await,
             How::Homebrew => brew_install(term, setup, picked).await,
         };
+        if r.is_err() {
+            // A Ctrl-C during the attempt ended it (or came as it failed):
+            // the failure below is its answer, and the questions after it
+            // wait for one of their own.
+            clear_stop();
+        }
         match r {
             Ok(f) => return Some(Ok(f)),
             Err(Failure::Declined) => {
@@ -945,6 +962,11 @@ pub async fn install(
     term.say(&format!(
         "It reports version {reported}. Running `claude install {reported}`…\n"
     ));
+    // A Ctrl-C since the download ended stops before anything is
+    // installed (`claude install` itself ignores it in Telchar).
+    if stopped() {
+        return Err(Failure::Declined);
+    }
     let mut cmd = std::process::Command::new(&binary);
     // Exactly the version the confirmation showed, not whatever `latest`
     // names by now.
@@ -987,18 +1009,82 @@ pub async fn install(
     Ok(found)
 }
 
+/// How long a check run on the way (`claude --version`, `claude auth
+/// status`, `codesign --verify`) may take before Telchar gives up on it:
+/// each answers in well under a second, so one still running has hung.
+const CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `cmd`'s output, with standard input closed, if it ends within `limit`;
+/// otherwise it's killed and this fails. A Ctrl-C reaches it as well (it
+/// runs in Telchar's process group), ending it sooner.
+fn output_within(
+    cmd: &mut std::process::Command,
+    limit: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = crate::upgrade::retry_while_busy(|| cmd.spawn())?;
+    // Read both pipes on their own threads so a chatty child can't fill
+    // one and stall; a grandchild holding a pipe open can't hold this up.
+    let drain = |p: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(mut p) = p {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = p.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+        }
+        rx
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "{} didn't finish within {} seconds",
+                    Path::new(cmd.get_program()).display(),
+                    limit.as_secs()
+                ),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+        rx.recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap_or_default()
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: collect(out),
+        stderr: collect(err),
+    })
+}
+
 /// `codesign --verify --strict`, requiring Anthropic's Apple team.
 fn codesign(binary: &Path, program: Option<&Path>) -> Result<()> {
     let program = program.unwrap_or(Path::new("/usr/bin/codesign"));
-    let out = std::process::Command::new(program)
-        .arg("--verify")
-        .arg("--strict")
-        .arg(format!(
-            "-R=anchor apple generic and certificate leaf[subject.OU] = \"{APPLE_TEAM}\""
-        ))
-        .arg(binary)
-        .stdin(std::process::Stdio::null())
-        .output()?;
+    let out = output_within(
+        std::process::Command::new(program)
+            .arg("--verify")
+            .arg("--strict")
+            .arg(format!(
+                "-R=anchor apple generic and certificate leaf[subject.OU] = \"{APPLE_TEAM}\""
+            ))
+            .arg(binary),
+        CHECK_LIMIT,
+    )?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr);
         return Err(anyhow!(
@@ -1011,12 +1097,10 @@ fn codesign(binary: &Path, program: Option<&Path>) -> Result<()> {
 
 /// The version `<binary> --version` reports (`2.1.341 (Claude Code)`).
 fn reported_version(binary: &Path) -> Result<String> {
-    let out = crate::upgrade::retry_while_busy(|| {
-        std::process::Command::new(binary)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .output()
-    })?;
+    let out = output_within(
+        std::process::Command::new(binary).arg("--version"),
+        CHECK_LIMIT,
+    )?;
     if !out.status.success() {
         return Err(anyhow!("{} --version failed", binary.display()));
     }
@@ -1029,15 +1113,14 @@ fn reported_version(binary: &Path) -> Result<String> {
         .collect())
 }
 
-/// Whether Claude Code says it's logged in (`claude auth status` exits 0).
+/// Whether Claude Code says it's logged in (`claude auth status` exits 0
+/// within [`CHECK_LIMIT`]).
 pub fn logged_in(claude: &Path) -> bool {
-    std::process::Command::new(claude)
-        .args(["auth", "status"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    output_within(
+        std::process::Command::new(claude).args(["auth", "status"]),
+        CHECK_LIMIT,
+    )
+    .is_ok_and(|o| o.status.success())
 }
 
 /// Run `claude auth login` on this terminal (Claude Code's own browser

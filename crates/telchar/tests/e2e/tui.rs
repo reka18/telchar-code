@@ -122,9 +122,61 @@ pub(crate) struct Ui {
     /// The terminal as drawn: diff-based redraws split text in the byte
     /// stream, so waits also look at the screen itself.
     pub(crate) term: vt100::Parser,
+    /// The steps taken and how long each took, kept by [`Self::traced`].
+    trace: Option<Trace>,
+}
+
+/// What a traced [`Ui`] did, printed when its test fails.
+struct Trace {
+    started: std::time::Instant,
+    steps: Vec<String>,
+}
+
+impl Drop for Ui {
+    /// A traced UI whose test failed prints its steps (when each began,
+    /// how long it took) and everything it wrote, so a failure on a busy
+    /// runner explains itself in the log.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Some(t) = &self.trace {
+                eprintln!("{}", self.history(t));
+            }
+        }
+    }
 }
 
 impl Ui {
+    /// Keep a log of the steps taken (waits, keys sent, the end), printed
+    /// with the whole screen history if the test fails.
+    pub(crate) fn traced(mut self) -> Ui {
+        self.trace = Some(Trace {
+            started: std::time::Instant::now(),
+            steps: Vec::new(),
+        });
+        self
+    }
+
+    /// Record `what`, begun at `began`.
+    fn step(&mut self, began: std::time::Instant, what: String) {
+        if let Some(t) = &mut self.trace {
+            let at = began.duration_since(t.started).as_secs_f64();
+            let took = began.elapsed().as_secs_f64();
+            t.steps.push(format!("  +{at:7.2}s  ({took:6.2}s)  {what}"));
+        }
+    }
+
+    fn history(&self, t: &Trace) -> String {
+        format!(
+            "--- steps (start since the UI started, time taken), {:.2}s in all:\n{}\n\
+             --- everything the UI wrote, escapes as spaces:\n{}\n\
+             --- the terminal as drawn last:\n{}",
+            t.started.elapsed().as_secs_f64(),
+            t.steps.join("\n"),
+            plain(&self.screen),
+            self.term.screen().contents()
+        )
+    }
+
     /// The UI with `args`, or `None` where `script(1)` is missing.
     pub(crate) fn start(e: &Env, args: &str) -> Option<Ui> {
         Self::start_with(e, args, &[])
@@ -176,11 +228,13 @@ impl Ui {
             screen: String::new(),
             since: 0,
             term: vt100::Parser::new(30, 100, 0),
+            trace: None,
         })
     }
 
     /// Read output until `text` is drawn (after what was read before).
     pub(crate) async fn wait_for(&mut self, text: &str) {
+        let began = std::time::Instant::now();
         let mut buf = [0u8; 8192];
         // Text read before this wait but after the previous match's chunk
         // began counts too: two expected texts often arrive in one read.
@@ -199,14 +253,20 @@ impl Ui {
                 .join(" ")
                 .contains(text)
         };
+        // Where it was found: in what was written since the last match,
+        // or only on the terminal as drawn (which still shows older text,
+        // such as an earlier prompt with the same words).
         let seen = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                if plain(&fresh).contains(text) || on_screen(term) {
-                    return true;
+                if plain(&fresh).contains(text) {
+                    return Some("in the new output");
+                }
+                if on_screen(term) {
+                    return Some("on the terminal as drawn");
                 }
                 let n = stdout.read(&mut buf).await.unwrap();
                 if n == 0 {
-                    return false;
+                    return None;
                 }
                 term.process(&buf[..n]);
                 last = fresh.len();
@@ -216,7 +276,17 @@ impl Ui {
         .await;
         self.since = before + last;
         self.screen.push_str(&fresh);
-        assert_eq!(seen, Ok(true), "{text:?} was not drawn:\n{}", plain(&fresh));
+        let how = match seen {
+            Ok(Some(how)) => format!("found {how}"),
+            Ok(None) => "NOT FOUND: the output ended".into(),
+            Err(_) => "NOT FOUND: gave up after 30 seconds".into(),
+        };
+        self.step(began, format!("wait for {text:?}: {how}"));
+        assert!(
+            matches!(seen, Ok(Some(_))),
+            "{text:?} was not drawn:\n{}",
+            plain(&fresh)
+        );
     }
 
     /// Wait until `raw` (escape sequences included, e.g. a window-title
@@ -463,15 +533,18 @@ impl Ui {
     }
 
     pub(crate) async fn send(&mut self, bytes: &[u8]) {
+        let began = std::time::Instant::now();
         self.stdin.write_all(bytes).await.unwrap();
         self.stdin.flush().await.unwrap();
+        self.step(began, format!("send {:?}", String::from_utf8_lossy(bytes)));
     }
 
     /// Read all the UI writes until it exits.
     pub(crate) async fn read_to_end(&mut self) {
+        let began = std::time::Instant::now();
         let mut buf = [0u8; 8192];
         let (stdout, term, screen) = (&mut self.stdout, &mut self.term, &mut self.screen);
-        let _ = tokio::time::timeout(Duration::from_secs(20), async {
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 match stdout.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
@@ -483,7 +556,18 @@ impl Ui {
             }
         })
         .await;
-        let _ = tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await;
+        let read = began.elapsed().as_secs_f64();
+        let exited = tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await;
+        let output = match ended {
+            Ok(()) => format!("the output ended after {read:.2}s"),
+            Err(_) => "the output was STILL OPEN after 20 seconds".into(),
+        };
+        let exit = match exited {
+            Ok(Ok(status)) => format!("it exited ({status})"),
+            Ok(Err(e)) => format!("waiting for it failed: {e}"),
+            Err(_) => "it was STILL RUNNING 20 seconds later".into(),
+        };
+        self.step(began, format!("read to the end: {output}; {exit}"));
     }
 
     /// Quit with Ctrl+D on the empty prompt, pressed twice (D109).
