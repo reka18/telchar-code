@@ -47,14 +47,26 @@ on your machine, but that's up to you.
   config (commit signing, hooks, a default branch) and commits as a fixed
   test identity. Building one also switches Telchar's own git in that
   test process (worktrees, `/review`, project ids, anything from
-  `telchar_core::git::command`) to the same config, while Telchar for a
-  real user keeps reading yours; `telchar-core`'s own unit tests start
-  that way. A test that runs Telchar's git on a repository it didn't build
-  with `fixture()` calls `telchar_core::git::use_test_config()` first;
-  one about the user's own config (its credential helpers) calls
-  `telchar_core::git::keep_users_config()` before anything else and
-  points `GIT_CONFIG_GLOBAL` at a stand-in. `fixture()` and those two
-  calls belong in tests only, which a guard test checks.
+  `telchar_core::git::command`) to the same config, for the rest of the
+  process, while Telchar for a real user keeps reading yours. The switch
+  only exists in tests: the `test-git-config` feature, which only
+  dev-dependencies turn on, so a call to it in Telchar itself doesn't
+  compile (CI's `cargo run` step builds without it).
+  - Only `telchar-core`'s own unit tests start in the tests' config.
+    Every other test process starts in yours and switches at its first
+    `fixture()`, so a test that runs Telchar's git without building a
+    fixture first (say, a session in a folder that isn't a repository)
+    calls `telchar_core::git::use_test_config()` before it, or its result
+    could depend on which test ran first.
+  - In the tests' config, a stand-in `GIT_CONFIG_GLOBAL` set on the whole
+    process is ignored: pass one to Telchar's git with
+    `telchar_core::git::command_env`.
+  - A test about the user's own config (its credential helpers) calls
+    `telchar_core::git::keep_users_config()` before anything else and
+    points `GIT_CONFIG_GLOBAL` at a stand-in. That locks the whole process
+    to the user's config for good, so it goes in a test binary of its
+    own, with one test.
+
   `.cargo/config.toml` also empties `GIT_CONFIG_COUNT`
   and `GIT_CONFIG_PARAMETERS` for everything cargo runs, so settings your
   shell passes down that way never reach a test, and you don't need to

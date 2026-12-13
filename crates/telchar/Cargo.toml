@@ -88,6 +88,8 @@ assets = [
 ]
 
 [dev-dependencies]
+# The tests' git switch (#382), for tests only.
+telchar-core = { workspace = true, features = ["test-git-config"] }
 vt100 = "0.15"
 tempfile.workspace = true
 telchar-test-support = { path = "../telchar-test-support" }
