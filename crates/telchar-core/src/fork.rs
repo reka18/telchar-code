@@ -209,9 +209,10 @@ pub fn copied(entries: &[Entry], boundary: Boundary) -> Vec<Entry> {
 /// The message a record was kept with, for one that belongs to a message.
 fn kept_with(r: &Record) -> Option<i64> {
     match r {
-        Record::Metadata { seq, .. } | Record::Typed { seq, .. } | Record::Said { seq, .. } => {
-            Some(*seq)
-        }
+        Record::Metadata { seq, .. }
+        | Record::Typed { seq, .. }
+        | Record::Said { seq, .. }
+        | Record::Todos { seq, .. } => Some(*seq),
         _ => None,
     }
 }
@@ -256,6 +257,37 @@ mod tests {
         // Before the second: only the first message's.
         let first = copied(&entries, Boundary::Before(4));
         assert_eq!(first.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    /// #379: a todo list goes with the message of its call's result, though
+    /// written just after it, as long as that message is copied.
+    #[test]
+    fn copies_a_todo_list_with_its_message() {
+        let e = |seq, record| Entry {
+            seq,
+            created: 0,
+            record,
+        };
+        let user = |t: &str| Record::Message {
+            message: telchar_ai::Message::user(t),
+        };
+        let list = |seq| Record::Todos {
+            seq,
+            todos: vec![crate::tool::todo::Todo {
+                content: "step".into(),
+                status: crate::tool::todo::Status::Pending,
+            }],
+        };
+        let entries = vec![e(1, user("results")), e(2, list(1)), e(3, user("next"))];
+        let seqs = |b| {
+            copied(&entries, b)
+                .iter()
+                .map(|e| e.seq)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seqs(Boundary::Through(1)), [1, 2]);
+        assert_eq!(seqs(Boundary::Before(3)), [1, 2]);
+        assert_eq!(seqs(Boundary::Before(1)), Vec::<i64>::new());
     }
 
     #[test]

@@ -71,9 +71,9 @@ pub struct Written {
 
 /// The list a session's history last left: the input of its latest
 /// `todowrite` call that succeeded (its result, before any later call with
-/// the same id, is not an error). Todos aren't stored as such, so a session
-/// opened again, or moved on by another process (#370), reads its list
-/// here; `None` when no call in the history set one (none made, or
+/// the same id, is not an error): what a session reads when no list was
+/// stored ([`current`], #379), as one stored before Telchar kept them
+/// (#370); `None` when no call in the history set one (none made, or
 /// compacted away).
 ///
 /// The input is repaired as the live call's was (against the tool's schema,
@@ -125,6 +125,85 @@ pub fn latest(messages: &[telchar_ai::Message]) -> Option<Written> {
         }
     }
     None
+}
+
+/// The latest todo list a log stored ([`crate::store::Record::Todos`],
+/// #379) that no undo hid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    /// The record's sequence number.
+    pub at: i64,
+    /// The message it was kept with: the one with the call's result.
+    pub seq: i64,
+    pub todos: Vec<Todo>,
+}
+
+/// The latest visible [`Stored`] list of a log; `None` for a log with none
+/// (one stored before Telchar kept them, or by Telchar 1.0).
+pub fn stored(entries: &[crate::store::Entry]) -> Option<Stored> {
+    let hidden = crate::store::hidden_ranges(entries);
+    entries.iter().rev().find_map(|e| match &e.record {
+        crate::store::Record::Todos { seq, todos }
+            if !hidden.iter().any(|(f, t)| e.seq >= *f && e.seq < *t) =>
+        {
+            Some(Stored {
+                at: e.seq,
+                seq: *seq,
+                todos: todos.clone(),
+            })
+        }
+        _ => None,
+    })
+}
+
+/// A session's todo list, and the message of its history it goes after
+/// in a replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Current {
+    pub todos: Vec<Todo>,
+    /// The index of the message in the history; `None` when the list's
+    /// message isn't in it (compacted away).
+    pub after: Option<usize>,
+    /// The stored list's message ([`Stored::seq`]), when the list is the
+    /// stored one.
+    pub seq: Option<i64>,
+}
+
+/// The session's todo list (#379): the latest one stored, as the call
+/// applied it, compaction or not. A log without one (stored before Telchar
+/// kept them), or whose history has a later call (an older Telchar wrote
+/// it, keeping no list), falls back to the history's ([`latest`]).
+/// `messages` is the history and `seqs` their sequence numbers.
+pub fn current(
+    stored: Option<Stored>,
+    messages: &[telchar_ai::Message],
+    seqs: &[Option<i64>],
+) -> Option<Current> {
+    let written = latest(messages);
+    let later = |w: &Written, s: &Stored| {
+        seqs.get(w.at)
+            .copied()
+            .flatten()
+            .is_some_and(|seq| seq > s.at)
+    };
+    match (stored, written) {
+        (Some(s), Some(w)) if later(&w, &s) => Some(Current {
+            todos: w.todos,
+            after: Some(w.at),
+            seq: None,
+        }),
+        (Some(s), _) => Some(Current {
+            after: seqs.iter().rposition(|q| *q == Some(s.seq)),
+            todos: s.todos,
+            seq: Some(s.seq),
+        }),
+        (None, Some(w)) => Some(Current {
+            todos: w.todos,
+            after: Some(w.at),
+            seq: None,
+        }),
+        (None, None) => None,
+    }
 }
 
 /// The model-facing summary (OpenCode's `summarize`).

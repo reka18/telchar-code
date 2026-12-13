@@ -5955,7 +5955,16 @@ pub fn replay_with_artifacts(
     shown: &str,
     owner: &str,
 ) -> Vec<Entry> {
-    replay_marked(messages, seqs, seqs, marks, records, shown, owner, &[])
+    replay_marked(
+        messages,
+        seqs,
+        seqs,
+        marks,
+        records,
+        shown,
+        owner,
+        (&[], None),
+    )
 }
 
 /// [`replay`] with the cards of the session's bucket (D106) where each
@@ -5968,8 +5977,9 @@ pub fn replay_with_artifacts(
 /// [`telchar_core::session::Session::said_marks`]), read for each message
 /// by its source, `records` the bucket's history, `shown` the session
 /// shown and `owner` the bucket's. Cards are placed by `seqs` alone.
-/// `todos`, the session's list, goes after the message with the call that
-/// wrote it ([`telchar_core::tool::todo::latest`]), else last; an empty
+/// `todos`, the session's list, goes after the message its index names
+/// (the one with the result of the call that applied it,
+/// [`telchar_core::session::Session::todos_after`]), else last; an empty
 /// list shows nothing.
 #[allow(clippy::too_many_arguments)]
 fn replay_marked(
@@ -5980,7 +5990,7 @@ fn replay_marked(
     records: &[telchar_core::artifact::Record],
     shown: &str,
     owner: &str,
-    todos: &[Todo],
+    (todos, at): (&[Todo], Option<usize>),
 ) -> Vec<Entry> {
     let by_message: Vec<Option<&str>> = sources
         .iter()
@@ -5988,10 +5998,9 @@ fn replay_marked(
         .collect();
     let (mut out, mut ends) = replay_ends(messages, &by_message);
     if !todos.is_empty() {
-        let at = telchar_core::tool::todo::latest(messages).map(|w| w.at);
         let pos = at.and_then(|i| ends.get(i).copied()).unwrap_or(out.len());
         out.insert(pos, Entry::Todos(todos.to_vec()));
-        // The messages from the call's on end one entry later.
+        // The messages from that one on end one entry later.
         if let Some(i) = at {
             for e in ends.iter_mut().skip(i) {
                 *e += 1;
@@ -6009,7 +6018,7 @@ fn replay_marked(
 /// recorded with it (D113, #335), a native window's copy with that of the
 /// prompt it copies (#340), the cards of the session's bucket where each
 /// item was made (D106), and the session's todo list after the call that
-/// wrote it, as the turn showed it (#370).
+/// applied it, as the turn showed it (#370, #379).
 pub fn reloaded(s: &telchar_core::session::Session) -> Vec<Entry> {
     let owner = s.bucket_owner().unwrap_or(&s.id).to_string();
     replay_marked(
@@ -6020,7 +6029,7 @@ pub fn reloaded(s: &telchar_core::session::Session) -> Vec<Entry> {
         &s.artifact_history(),
         &s.id,
         &owner,
-        &s.todos,
+        (&s.todos, s.todos_after()),
     )
 }
 

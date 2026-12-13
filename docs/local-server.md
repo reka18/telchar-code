@@ -152,7 +152,8 @@ Every event names the innermost subagent running. The child session is
 stored like any session (with the parent as its `parent_id`), so
 `GET /sessions/{session}` shows its messages once it is over.
 
-`GET /sessions/{id}` returns the session's info, `messages` and `todos`,
+`GET /sessions/{id}` returns the session's info, `messages`, `todos` (the
+list its latest `todowrite` call applied, kept through a compaction),
 `busy` (a turn is running) and, while idle, `background`: how many
 background commands are still running.
 
