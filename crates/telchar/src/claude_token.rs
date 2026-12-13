@@ -34,11 +34,15 @@ pub fn create_on_terminal() -> Result<Option<String>> {
             telchar_ai::claude_agent::catalog::SETUP_URL
         )
     })?;
-    create_on_terminal_at(&claude)
+    create_on_terminal_at(&claude, |_| {})
 }
 
-/// [`create_on_terminal`] with the copy of Claude Code at `claude`.
-pub fn create_on_terminal_at(claude: &Path) -> Result<Option<String>> {
+/// [`create_on_terminal`] with the copy of Claude Code at `claude`, its
+/// command given to `prepare` first (a setup's HOME and PATH, #376).
+pub fn create_on_terminal_at(
+    claude: &Path,
+    prepare: impl FnOnce(&mut std::process::Command),
+) -> Result<Option<String>> {
     use telchar_ai::claude_agent::token;
     // In a new owner-only folder: the record holds the token until it is
     // read, and is removed with the folder right after.
@@ -49,6 +53,7 @@ pub fn create_on_terminal_at(claude: &Path) -> Result<Option<String>> {
         let mut cmd = token::command(claude, &record).ok_or_else(|| {
             anyhow!("this system can't run claude setup-token for you; paste a token instead")
         })?;
+        prepare(&mut cmd);
         eprintln!("\n{EXPLAIN}");
         run_interruptible(&mut cmd)
             .with_context(|| format!("running {} setup-token", claude.display()))?;

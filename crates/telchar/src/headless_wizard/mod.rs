@@ -266,14 +266,11 @@ async fn install_claude(picked: crate::claude_setup::Picked) -> Installed {
         return Installed::No;
     };
     eprintln!();
-    let r = claude_setup::install_for_agent(
-        &mut tty,
-        &claude_setup::Setup::here(),
-        picked,
-        &mut |claude| {
-            crate::claude_token::create_on_terminal_at(claude).map_err(|e| format!("{e:#}"))
-        },
-    )
+    let setup = claude_setup::Setup::here();
+    let r = claude_setup::install_for_agent(&mut tty, &setup, picked, &mut |claude| {
+        crate::claude_token::create_on_terminal_at(claude, |c| setup.child_env(c))
+            .map_err(|e| format!("{e:#}"))
+    })
     .await;
     tty.pause("\nPress Enter to go back to the wizard. ");
     Installed::from(r)

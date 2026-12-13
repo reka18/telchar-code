@@ -536,6 +536,13 @@ impl Setup {
         Vars::Of(&self.env)
     }
 
+    /// Give `cmd` what this setup's children get of the environment: its
+    /// HOME and PATH (#376), for a child run outside this module, such as
+    /// the wizard's `claude setup-token`.
+    pub fn child_env(&self, cmd: &mut std::process::Command) {
+        self.vars().apply(cmd);
+    }
+
     pub fn find(&self) -> Option<Found> {
         telchar_ai::claude_agent::locate(&self.env)
     }
@@ -1416,7 +1423,9 @@ fn login(term: &mut dyn Term, found: &Found, stop: &dyn Fn() -> bool, vars: Vars
             }
         },
         Some(_) => {
-            match crate::claude_token::create_on_terminal() {
+            match crate::claude_token::create_on_terminal_at(&found.path, |c| {
+                vars.apply(c);
+            }) {
                 Ok(Some(t)) => Outcome::Token(crate::cli::Secret(t)),
                 Ok(None) => {
                     term.say("Telchar couldn't find the token in Claude Code's output; paste it instead.");

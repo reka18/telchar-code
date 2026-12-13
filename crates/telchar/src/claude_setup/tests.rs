@@ -1604,9 +1604,30 @@ async fn every_child_the_setup_runs_gets_its_home_and_path() {
         other => panic!("{other:?}: {}", t.said),
     };
     assert_eq!(found.path, launcher);
-    // The agent's install, with Claude Code there: its version check.
+    // The agent's install, with Claude Code there: its version check,
+    // then `claude setup-token` in the command the wizard runs (through
+    // `script`, given the setup's HOME and PATH as the wizard's
+    // `create_on_terminal_at` gives them), where `script` can run it. Its
+    // input stays open until it ends: `script` stops at the end of input.
     let mut t = FakeTerm::new(&[]);
-    let r = install_for_agent(&mut t, &w.setup, Picked(()), &mut Tokens::default().run()).await;
+    let setup = w.setup.clone();
+    let record = root.join("record");
+    let r = install_for_agent(&mut t, &w.setup, Picked(()), &mut |claude| {
+        let Some(mut cmd) = telchar_ai::claude_agent::token::command(claude, &record) else {
+            return Ok(None);
+        };
+        setup.child_env(&mut cmd);
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let input = child.stdin.take();
+        child.wait().map_err(|e| e.to_string())?;
+        drop(input);
+        Ok(None)
+    })
+    .await;
     assert!(matches!(r, ForAgent::Ready(..)), "{r:?}: {}", t.said);
     let mut want = vec![
         "download --version",
@@ -1615,6 +1636,9 @@ async fn every_child_the_setup_runs_gets_its_home_and_path() {
         "claude auth status",
         "claude auth login",
     ];
+    if telchar_ai::claude_agent::token::command(&launcher, &root.join("record")).is_some() {
+        want.push("claude setup-token");
+    }
     if cfg!(target_os = "macos") {
         want.push("codesign");
     }
