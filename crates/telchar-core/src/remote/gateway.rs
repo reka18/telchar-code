@@ -308,8 +308,7 @@ pub struct Ready {
     pub stop: watch::Sender<bool>,
     /// Its places to send media from.
     pub places: super::light::Places,
-    /// Tests only: how many entries the gateway's per-connection maps
-    /// hold (`live`, `closed_why`).
+    /// Tests only: what the gateway counts per connection, now.
     #[cfg(test)]
     pub entries_for_tests: EntriesForTests,
 }
@@ -317,7 +316,20 @@ pub struct Ready {
 /// See [`Ready::entries_for_tests`].
 #[cfg(test)]
 #[derive(Clone)]
-pub struct EntriesForTests(pub Arc<dyn Fn() -> (usize, usize) + Send + Sync>);
+pub struct EntriesForTests(pub Arc<dyn Fn() -> CountsForTests + Send + Sync>);
+
+/// What the gateway holds per connection: its maps' entries (`live`,
+/// `closed_why`, the devices' `conns`), its count of open connections,
+/// and its handshakes in flight.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CountsForTests {
+    pub live: usize,
+    pub closed_why: usize,
+    pub conns: usize,
+    pub open: usize,
+    pub handshakes: usize,
+}
 
 #[cfg(test)]
 impl std::fmt::Debug for EntriesForTests {
@@ -675,7 +687,13 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                 let state = state.clone();
                 EntriesForTests(Arc::new(move || {
                     let st = state.lock().unwrap_or_else(|e| e.into_inner());
-                    (st.live.len(), st.closed_why.len())
+                    CountsForTests {
+                        live: st.live.len(),
+                        closed_why: st.closed_why.len(),
+                        conns: st.conns.values().map(Vec::len).sum(),
+                        open: st.open,
+                        handshakes: st.guard.in_flight(),
+                    }
                 }))
             },
         });
@@ -1352,6 +1370,9 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
             return;
         }
     }
+    // Counted in flight by the guard's check: uncounted however the
+    // handshake ends, even by a panic.
+    let handshake = InFlight(state.clone());
     let accepted = match incoming.accept() {
         Ok(accepting) => match tokio::time::timeout(Duration::from_secs(30), accepting).await {
             Err(_) => Err(Refusal::HandshakeTimeout),
@@ -1360,9 +1381,9 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
         },
         Err(e) => Err(connection_refusal(&e)),
     };
+    drop(handshake);
     let conn = {
         let mut st = state.lock().unwrap();
-        st.guard.done();
         match accepted {
             Ok(c) => c,
             Err(why) => {
@@ -1386,9 +1407,11 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
     let first_end = Box::pin(conn.weak_handle().closed());
     // Declared after `conn`, so dropped before it: the stable id is still
     // this connection's when its entries go.
-    let _entries = Entries {
+    let mut entries = Entries {
         state: state.clone(),
         id: conn.stable_id(),
+        device: id.clone(),
+        counted: false,
     };
     // Subscribed before the path is read, so no change falls between the
     // two. The path carrying data now, which the handshake may have moved
@@ -1409,6 +1432,8 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
             return;
         }
         st.open += 1;
+        // Uncounted when the task ends, however it ends (#361).
+        entries.counted = true;
         let logged = if alpn == REMOTE_ALPN {
             match st.store.is_paired(&id) {
                 Ok(true) => {
@@ -1530,7 +1555,7 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
         fields.push(("path", on));
         st.log.line("disconnect", &fields);
     }
-    st.open -= 1;
+    // `open` goes down with `entries`, after this lock is let go.
 }
 
 /// A `refused` line for the device `short` (D121), at most one a minute
@@ -1712,12 +1737,16 @@ fn connection_refusal(e: &iroh::endpoint::ConnectionError) -> Refusal {
     }
 }
 
-/// A connection's entries in [`State::live`] and `closed_why`, removed
-/// when its task ends, however it ends: a panic in its handler leaves
-/// neither an entry nor a connection kept alive.
+/// A connection's entries in [`State::live`], `closed_why` and its
+/// device's [`State::conns`], and its place in [`State::open`] once
+/// `counted`, all given back when its task ends, however it ends: a panic
+/// in its handler leaves no entry, no connection kept alive, and no count
+/// held against the connection limit (#361).
 struct Entries {
     state: Shared,
     id: usize,
+    device: String,
+    counted: bool,
 }
 
 impl Drop for Entries {
@@ -1725,6 +1754,29 @@ impl Drop for Entries {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.live.remove(&self.id);
         st.closed_why.remove(&self.id);
+        if let Some(v) = st.conns.get_mut(&self.device) {
+            v.retain(|c| c.stable_id() != self.id);
+            if v.is_empty() {
+                st.conns.remove(&self.device);
+            }
+        }
+        if self.counted {
+            st.open = st.open.saturating_sub(1);
+        }
+    }
+}
+
+/// A handshake the guard let through ([`super::guard::Verdict::Accept`]),
+/// in flight until this is dropped, however the handshake ends (#361).
+struct InFlight(Shared);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .guard
+            .done();
     }
 }
 

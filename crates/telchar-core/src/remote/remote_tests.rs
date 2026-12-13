@@ -2032,19 +2032,167 @@ async fn a_connection_s_task_that_panics_leaves_no_entry_behind() {
     // Revoked: a reason recorded, and the connection held before its line.
     revoke(&gw, &phone.id()).await;
     reached(&mut held_rx, "remote").await;
-    let (live, why) = (entries.0)();
-    assert!(live >= 1 && why >= 1, "live={live} closed_why={why}");
+    let c = (entries.0)();
+    assert!(c.live >= 1 && c.closed_why >= 1, "{c:?}");
     gw.stop().await;
     go.send(true).unwrap();
     let deadline = std::time::Instant::now() + WAIT;
-    while (entries.0)() != (0, 0) {
+    while ((entries.0)().live, (entries.0)().closed_why) != (0, 0) {
         assert!(
             std::time::Instant::now() < deadline,
-            "left behind (live, closed_why): {:?}",
+            "left behind: {:?}",
             (entries.0)()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Wait until the gateway's per-connection counts are `want`.
+async fn counts_become(gw: &Gw, want: super::gateway::CountsForTests) {
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let got = (gw.ready.entries_for_tests.0)();
+        if got == want {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "counts: {got:?}, want {want:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// One connection from `phone` on `alpn` that the gateway logs, closed
+/// by the device once it's in; its task then ends (by a panic, when the
+/// gateway's options say so).
+async fn one_connection(gw: &Gw, path: &std::path::Path, phone: &Phone, n: usize) {
+    let c = gw.dial(phone, REMOTE_ALPN).await;
+    let deadline = std::time::Instant::now() + WAIT;
+    while entries(path)
+        .iter()
+        .filter(|e| e.event == "connect" && e.get("alpn") == Some("remote"))
+        .count()
+        < n
+    {
+        assert!(std::time::Instant::now() < deadline, "{}", whole_log(path));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    c.close(0u32.into(), b"bye");
+}
+
+// #361: a connection's task that panics gives back its place in the
+// count of open connections, so the connection limit isn't used up: with
+// a limit of one, connection after connection panics and the next is
+// still let in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_s_task_that_panics_leaves_the_open_count_as_it_was() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let (reached_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
+    // Never held: each task panics as soon as its connection ends.
+    let (_go, go_rx) = tokio::sync::watch::channel(true);
+    let p2 = path.clone();
+    let gw = Gw::start(move |o| {
+        o.log = Some(p2);
+        o.limits.connections = 1;
+        o.disconnect_hold_for_tests = Some((reached_tx, go_rx));
+        o.panic_after_hold_for_tests = true;
+    })
+    .await;
+    let phone = Phone::new().await.unwrap();
+    paired(&gw, &phone, "ses_1").await;
+    let none = super::gateway::CountsForTests::default();
+    counts_become(&gw, none).await;
+    for n in 1..=3 {
+        one_connection(&gw, &path, &phone, n).await;
+        reached(&mut held_rx, "remote").await;
+        counts_become(&gw, none).await;
+    }
+    // The limit isn't used up: the next is let in, not refused.
+    let c = gw.dial(&phone, REMOTE_ALPN).await;
+    let deadline = std::time::Instant::now() + WAIT;
+    while entries(&path)
+        .iter()
+        .filter(|e| e.event == "connect" && e.get("alpn") == Some("remote"))
+        .count()
+        < 4
+    {
+        assert!(std::time::Instant::now() < deadline, "{}", whole_log(&path));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(c.close_reason().is_none(), "{:?}", c.close_reason());
+    let all = entries(&path);
+    assert!(
+        !all.iter().any(|e| e.event == "refused"),
+        "{}",
+        whole_log(&path)
+    );
+    assert_eq!(
+        (gw.ready.entries_for_tests.0)().open,
+        1,
+        "{:?}",
+        (gw.ready.entries_for_tests.0)()
+    );
+    gw.stop().await;
+}
+
+// #361: the normal paths count as before: one open while a connection
+// lasts, none once it ends; a connection over the limit is refused and
+// never counted; nothing is left in flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_open_count_follows_connections_that_end_normally_or_are_refused() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().join("gateway.log");
+    let p2 = path.clone();
+    let gw = Gw::start(move |o| {
+        o.log = Some(p2);
+        o.limits.connections = 1;
+    })
+    .await;
+    let counts = gw.ready.entries_for_tests.clone();
+    let phone = Phone::new().await.unwrap();
+    paired(&gw, &phone, "ses_1").await;
+    let none = super::gateway::CountsForTests::default();
+    counts_become(&gw, none).await;
+    let first = gw.dial(&phone, REMOTE_ALPN).await;
+    line_where(&path, |e| {
+        e.event == "connect" && e.get("alpn") == Some("remote")
+    })
+    .await;
+    let one = super::gateway::CountsForTests {
+        live: 1,
+        conns: 1,
+        open: 1,
+        ..none
+    };
+    counts_become(&gw, one).await;
+    // Over the limit: refused, never counted.
+    let stranger = Phone::new().await.unwrap();
+    let c = gw.dial(&stranger, REMOTE_ALPN).await;
+    assert_eq!(phone::close_code(&c).await, Some(close::STOPPING as u64));
+    counts_become(&gw, one).await;
+    // An unpaired device under the limit: counted while its task runs,
+    // then given back.
+    first.close(0u32.into(), b"bye");
+    disconnect(&path, "remote").await;
+    counts_become(&gw, none).await;
+    let c = gw.dial(&stranger, REMOTE_ALPN).await;
+    assert_eq!(phone::close_code(&c).await, Some(close::UNPAIRED as u64));
+    counts_become(&gw, none).await;
+    // A device closing normally, again and again, leaves the count at
+    // nought each time.
+    for n in 2..=3 {
+        one_connection(&gw, &path, &phone, n).await;
+        counts_become(&gw, none).await;
+    }
+    assert_eq!((counts.0)(), none);
+    gw.stop().await;
+    let ends = entries(&path)
+        .iter()
+        .filter(|e| e.event == "disconnect" && e.get("alpn") == Some("remote"))
+        .count();
+    assert_eq!(ends, 3, "{}", whole_log(&path));
 }
 
 // #357: a device that closed first is the reason, though the gateway
