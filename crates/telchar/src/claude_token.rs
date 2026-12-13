@@ -27,20 +27,26 @@ const RECORD_LIMIT: u64 = 4 * 1024 * 1024;
 /// the token it printed: `None` when it printed none (cancelled, failed,
 /// or a layout Telchar could not read, so the user pastes it).
 pub fn create_on_terminal() -> Result<Option<String>> {
-    use telchar_ai::claude_agent::{process_env, token, which};
+    use telchar_ai::claude_agent::{process_env, which};
     let claude = which(&process_env()).ok_or_else(|| {
         anyhow!(
             "Claude Code isn't installed: install it, then try again ({})",
             telchar_ai::claude_agent::catalog::SETUP_URL
         )
     })?;
+    create_on_terminal_at(&claude)
+}
+
+/// [`create_on_terminal`] with the copy of Claude Code at `claude`.
+pub fn create_on_terminal_at(claude: &Path) -> Result<Option<String>> {
+    use telchar_ai::claude_agent::token;
     // In a new owner-only folder: the record holds the token until it is
     // read, and is removed with the folder right after.
     let dir = telchar_core::paths::new_private_temp_dir("telchar-token-")
         .context("creating a folder for Claude Code's output")?;
     let record = dir.join("session");
     let result = (|| {
-        let mut cmd = token::command(&claude, &record).ok_or_else(|| {
+        let mut cmd = token::command(claude, &record).ok_or_else(|| {
             anyhow!("this system can't run claude setup-token for you; paste a token instead")
         })?;
         eprintln!("\n{EXPLAIN}");

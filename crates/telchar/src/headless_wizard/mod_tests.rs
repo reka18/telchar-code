@@ -107,3 +107,42 @@ fn the_classifiers_provider_signs_in_as_the_provider_step_offers_it() {
     }
     assert!(!none.exists(), "nothing is written");
 }
+
+/// Each way the install for a subscription ends says what is true (#368):
+/// a token step a Ctrl-C stopped says Claude Code is installed at its
+/// path, that the token step was stopped, and the command that makes the
+/// token, never that Claude Code wasn't installed.
+#[test]
+fn each_install_outcome_maps_to_what_the_wizard_says() {
+    use crate::claude_setup::ForAgent;
+    use telchar_ai::claude_agent::Found;
+    let found = Found {
+        path: PathBuf::from("/home/u/.local/bin/claude"),
+        fallback: true,
+    };
+    let Installed::TokenStopped(note) = Installed::from(ForAgent::TokenStopped(found.clone()))
+    else {
+        panic!("not the stopped token step");
+    };
+    assert!(
+        note.contains("Claude Code is installed at /home/u/.local/bin/claude."),
+        "{note}"
+    );
+    assert!(note.contains("The token step was stopped"), "{note}");
+    assert!(
+        note.contains("run `/home/u/.local/bin/claude setup-token`"),
+        "{note}"
+    );
+    assert!(note.contains("\"run claude setup-token now\""), "{note}");
+    assert!(!note.contains("wasn't installed"), "{note}");
+    assert_eq!(
+        Installed::from(ForAgent::Ready(found, Ok(Some("t".into())))),
+        Installed::Yes(Ok(Some("t".into())))
+    );
+    assert_eq!(Installed::from(ForAgent::UseApi), Installed::UseApi);
+    assert_eq!(
+        Installed::from(ForAgent::TooOld("old".into())),
+        Installed::TooOld("old".into())
+    );
+    assert_eq!(Installed::from(ForAgent::Stopped), Installed::No);
+}

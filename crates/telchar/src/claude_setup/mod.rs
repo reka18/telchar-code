@@ -532,21 +532,54 @@ async fn subscription_steps(term: &mut dyn Term, setup: &Setup, picked: Picked) 
 
 /// For a headless agent (the wizard): Claude Code installed when it's
 /// missing (the same confirmation, and the Homebrew row), without its
-/// login: the agent signs in with a token the wizard creates next.
-/// Its copy is then checked as [`login`] checks it: one below Telchar's
-/// minimum is refused, naming how that copy updates.
+/// login: the agent signs in with a token made next by `token` (the
+/// wizard's `claude setup-token`, given the copy's path). Its copy is
+/// checked first as [`login`] checks it: one below Telchar's minimum is
+/// refused, naming how that copy updates, and no token is made.
 pub async fn install_for_agent(
     term: &mut dyn Term,
     setup: &Setup,
     picked: Picked,
-) -> Result<Found, ForAgent> {
-    let r = install_for_agent_steps(term, setup, picked).await;
-    // The wizard's next step (the token) isn't a question that could act
-    // on a Ctrl-C, and its "Press Enter to go back" must wait: none is
-    // left pending.
+    token: &mut dyn FnMut(&Path) -> Result<Option<String>, String>,
+) -> ForAgent {
+    let r = match install_for_agent_steps(term, setup, picked).await {
+        Ok(found) => {
+            // A Ctrl-C since the install (or the check of a copy already
+            // here) ended stops before the token step: Claude Code stays
+            // installed, and that is what is said (#368). One during
+            // `claude setup-token` is its own (Telchar ignores it then).
+            if setup.stopped() {
+                ForAgent::TokenStopped(found)
+            } else {
+                term.say("\nNow a Claude Code token for the agent (`claude setup-token`):\n");
+                let made = token(&found.path);
+                ForAgent::Ready(found, made)
+            }
+        }
+        Err(e) => e,
+    };
+    if let ForAgent::TokenStopped(found) = &r {
+        term.say(&token_stopped_message(&found.path));
+    }
+    // Every Ctrl-C has been acted on by now, and the wizard's "Press
+    // Enter to go back" must wait: none is left pending.
     setup.clear_stop();
     r
 }
+
+/// What is said when a Ctrl-C stopped the wizard before `claude
+/// setup-token` started: Claude Code is installed at `claude`, and how to
+/// make the token later.
+pub fn token_stopped_message(claude: &Path) -> String {
+    format!(
+        "Claude Code is installed at {p}. The token step was stopped before `claude setup-token` started, so no token was made. To make it, pick \"{}\" in the wizard, or run `{p} setup-token` and paste the token it prints.",
+        TOKEN_SOURCE_LABEL,
+        p = claude.display(),
+    )
+}
+
+/// The wizard's row that runs `claude setup-token`.
+pub const TOKEN_SOURCE_LABEL: &str = "run claude setup-token now";
 
 async fn install_for_agent_steps(
     term: &mut dyn Term,
@@ -561,17 +594,31 @@ async fn install_for_agent_steps(
             _ => return Err(ForAgent::Stopped),
         },
     };
-    if let Some(why) = version_problem_in(&found, INSTALLED_CHECK_LIMIT, &|| setup.stopped()) {
-        term.say(&why);
-        return Err(ForAgent::TooOld(why));
+    // A Ctrl-C that ended the version check stopped before the token
+    // step: the copy is installed (its version is checked again at the
+    // wizard's review), which "run the same command again" wouldn't say
+    // in the wizard.
+    match version_check(&found, INSTALLED_CHECK_LIMIT, &|| setup.stopped()) {
+        Some(Unusable::Stopped(_)) => Err(ForAgent::TokenStopped(found)),
+        Some(Unusable::Other(why)) => {
+            term.say(&why);
+            Err(ForAgent::TooOld(why))
+        }
+        None => Ok(found),
     }
-    Ok(found)
 }
 
-/// Why [`install_for_agent`] didn't give a usable copy.
+/// How [`install_for_agent`] ended.
 #[derive(Debug, PartialEq)]
 pub enum ForAgent {
+    /// Installed (or found, and new enough), with the token step's
+    /// outcome.
+    Ready(Found, Result<Option<String>, String>),
+    /// Installed (or found), but a Ctrl-C stopped before `claude
+    /// setup-token` started: no token was made.
+    TokenStopped(Found),
     UseApi,
+    /// Nothing installed.
     Stopped,
     /// Below Telchar's minimum version: what to run.
     TooOld(String),
@@ -597,27 +644,49 @@ fn version_problem_in(
     limit: std::time::Duration,
     stop: &dyn Fn() -> bool,
 ) -> Option<String> {
+    version_check(found, limit, stop).map(|u| match u {
+        Unusable::Stopped(why) | Unusable::Other(why) => why,
+    })
+}
+
+/// Why a copy can't be used yet, and what to say.
+enum Unusable {
+    /// A Ctrl-C ended its version check.
+    Stopped(String),
+    /// Its version is too old or unknown, or the check ran out of time.
+    Other(String),
+}
+
+/// [`version_problem_in`], telling a check a Ctrl-C ended from the rest.
+fn version_check(
+    found: &Found,
+    limit: std::time::Duration,
+    stop: &dyn Fn() -> bool,
+) -> Option<Unusable> {
+    let installed = |how: &str| {
+        format!(
+            "Claude Code is installed at {}, but its version check ({} --version) {how}. Run the same command again to finish setting it up.",
+            found.path.display(),
+            found.path.display(),
+        )
+    };
     let version = match reported_version_within(&found.path, limit) {
         Ok(v) => Some(v),
         Err(e) => {
-            let unfinished = if timed_out(&e) {
-                Some(format!("didn't finish within {} seconds", limit.as_secs()))
-            } else if stop() {
-                Some("was stopped".to_string())
-            } else {
-                None
-            };
-            if let Some(how) = unfinished {
-                return Some(format!(
-                    "Claude Code is installed at {}, but its version check ({} --version) {how}. Run the same command again to finish setting it up.",
-                    found.path.display(),
-                    found.path.display(),
-                ));
+            if timed_out(&e) {
+                return Some(Unusable::Other(installed(&format!(
+                    "didn't finish within {} seconds",
+                    limit.as_secs()
+                ))));
+            }
+            if stop() {
+                return Some(Unusable::Stopped(installed("was stopped")));
             }
             None
         }
     };
     telchar_ai::claude_agent::probe::version_error_at(version.as_deref(), &found.path)
+        .map(Unusable::Other)
 }
 
 /// Whether `e` is [`output_within`]'s time limit.

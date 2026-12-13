@@ -748,3 +748,75 @@ async fn on_a_mac_with_brew_the_homebrew_row_runs_brew_install_cask() {
     );
     assert!(!s.installed(), "the native installer ran too");
 }
+
+/// The headless wizard's install (#368): a Ctrl-C after Claude Code is
+/// installed (here during the installed copy's version check, which it
+/// ends) stops before `claude setup-token`: the token step never runs,
+/// the terminal says Claude Code is installed and how to make the token,
+/// "Press Enter to go back to the wizard" still waits, and the wizard is
+/// then at the token's step with that note. (A Ctrl-C after a version
+/// check that finished has no point a test can time; the unit tests on
+/// `install_for_agent` cover it.)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wizards_install_stops_before_the_token_on_a_ctrl_c() {
+    let Some(s) = Setup::new() else { return };
+    std::fs::write(s.e.home.join("version-waits"), "15").unwrap();
+    let Some(mut ui) = s.ui("headless worker") else {
+        return;
+    };
+    for step in ["Step 1 of 8", "Step 2 of 8", "Step 3 of 8"] {
+        ui.wait_for(step).await;
+        ui.send(b"\r").await;
+    }
+    ui.wait_for("Step 4 of 8").await;
+    ui.send(b"anthropic").await;
+    ui.wait_still(std::time::Duration::from_millis(300)).await;
+    ui.send(b"\r").await;
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"\r").await;
+    ui.wait_for("Install it? [y/N]").await;
+    ui.send(b"y\r").await;
+    let started = s.e.home.join("version-started");
+    let waited = std::time::Instant::now();
+    while !started.exists() {
+        assert!(
+            waited.elapsed() < std::time::Duration::from_secs(30),
+            "the installed copy's --version never ran"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    ui.send(b"\x03").await;
+    ui.wait_for("The token step was stopped").await;
+    ui.wait_for("Press Enter to go back to the wizard").await;
+    ui.wait_still(std::time::Duration::from_millis(500)).await;
+    let calls = std::fs::read_to_string(s.e.home.join("claude-calls")).unwrap_or_default();
+    assert!(!calls.contains("setup-token"), "{calls}");
+    let shown = crate::tui::plain(&ui.screen);
+    assert!(!shown.contains("wasn't installed"), "{shown}");
+    assert!(!shown.contains("Create a Claude Code token"), "{shown}");
+    // Back in the wizard, its screen is cleared, which asks the terminal
+    // where its cursor is (ESC [6n): answered here as a terminal would,
+    // since the test's terminal doesn't.
+    const WHERE: &str = "\x1b[6n";
+    let asked = ui.screen.matches(WHERE).count();
+    ui.send(b"\r").await;
+    ui.wait_until("the wizard asked where the cursor is", |s| {
+        s.matches(WHERE).count() > asked
+    })
+    .await;
+    ui.send(b"\x1b[1;1R").await;
+    // The terminal's message (which names the row and says the step was
+    // stopped) must be gone first: `wait_for` also matches text still
+    // drawn. Then what only the wizard's sign-in step draws: its title,
+    // the token row selected, and the note.
+    ui.wait_gone("Press Enter to go back to the wizard").await;
+    ui.wait_on_screen("Provider: its sign-in").await;
+    ui.wait_on_screen("< run claude setup-token now >").await;
+    ui.wait_on_screen("token step was stopped").await;
+    let shown = ui.term.screen().contents();
+    assert!(!shown.contains("Press Enter"), "{shown}");
+    assert!(!shown.contains("wasn't installed"), "{shown}");
+    assert!(s.installed(), "the install itself finished");
+    let calls = std::fs::read_to_string(s.e.home.join("claude-calls")).unwrap_or_default();
+    assert!(!calls.contains("setup-token"), "{calls}");
+}

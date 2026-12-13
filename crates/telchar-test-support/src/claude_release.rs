@@ -143,7 +143,8 @@ for line in sys.stdin:
 /// `$HOME/auth-status-started` and sleeping as many seconds as
 /// `$HOME/auth-status-waits` says, when that file is there; `--version`
 /// does the same once with `$HOME/version-waits` and
-/// `$HOME/version-started`). Started as
+/// `$HOME/version-started`). `auth login`, `setup-token` and any other
+/// command add their arguments to `$HOME/claude-calls`. Started as
 /// Telchar starts Claude Code (stream-json), it answers the login check
 /// with `python3`.
 pub fn fake_claude(version: &str) -> String {
@@ -165,6 +166,7 @@ auth)
   login) echo "fake claude auth login"; : > "$HOME/claude-logged-in"; echo "$*" >> "$HOME/claude-calls"; exit 0 ;;
   esac ;;
 setup-token)
+  echo "$*" >> "$HOME/claude-calls"
   echo "Your OAuth token (valid for 1 year):"
   echo ""
   echo "sk-ant-oat01-FakeFakeFakeFakeFakeFakeFakeFakeFakeFake0123456789_-FakeFakeFakeFakeFake-xyzAA"
