@@ -29,6 +29,38 @@ pub struct MainReply {
     pub reasoning: String,
     pub prompt_tokens: u64,
     pub cache_read: u64,
+    /// A tool call (id, name, input) instead of the text (Chat only).
+    pub call: Option<(String, String, Value)>,
+}
+
+/// A main reply calling tool `name` with `input`.
+pub fn call_reply(id: &str, name: &str, input: Value, prompt_tokens: u64) -> MainReply {
+    MainReply {
+        prompt_tokens,
+        call: Some((id.into(), name.into(), input)),
+        ..Default::default()
+    }
+}
+
+/// A Chat stream calling one tool.
+fn call_stream(id: &str, name: &str, input: &Value, prompt: u64) -> String {
+    let args = input.to_string();
+    let mut events = vec![
+        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": id, "type": "function",
+            "function": {"name": name, "arguments": args}}]}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ];
+    if prompt > 0 {
+        events.push(
+            json!({"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": 1}}),
+        );
+    }
+    let mut body = String::new();
+    for e in &events {
+        body.push_str(&format!("data: {e}\n\n"));
+    }
+    body.push_str("data: [DONE]\n\n");
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
 }
 
 pub fn reply(text: &str, prompt_tokens: u64) -> MainReply {
@@ -293,7 +325,18 @@ pub async fn model(script: Shared) -> String {
                         }
                         Kind::Main => {
                             let r = sc.main.pop_front().unwrap_or_else(|| reply("ok", 0));
-                            stream(wire, &r.reasoning, &r.text, r.prompt_tokens, r.cache_read)
+                            match &r.call {
+                                Some((id, name, input)) if wire == Wire::Chat => {
+                                    call_stream(id, name, input, r.prompt_tokens)
+                                }
+                                _ => stream(
+                                    wire,
+                                    &r.reasoning,
+                                    &r.text,
+                                    r.prompt_tokens,
+                                    r.cache_read,
+                                ),
+                            }
                         }
                     }
                 };

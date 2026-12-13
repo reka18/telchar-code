@@ -75,3 +75,42 @@ async fn oc_title_does_not_generate_when_the_title_agent_is_removed() {
         Some("Help me debug the failing build")
     );
 }
+
+/// #341: a title given to the stored session while the first turn's title
+/// is being generated (a plugin's rename, another process's) wins: the
+/// generated one is written neither to the store nor to the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_while_the_title_is_generating_wins() {
+    let mut t = start(Setup {
+        store: true,
+        title: None,
+        ..Default::default()
+    })
+    .await;
+    // The turn's response waits until the rename is made.
+    t.push([HOLD.to_string(), text("done")]);
+    let (db, script, id) = (t.store(), t.script.clone(), t.s.id.clone());
+    let mut sink = Rec(t.seen.clone());
+    let rename = async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let asked = {
+                let s = script.lock().unwrap();
+                !s.log.is_empty() && !s.title_log.is_empty()
+            };
+            if asked {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        db.set_title(&id, "Renamed meanwhile").unwrap();
+        let gate = script.lock().unwrap().gate.clone();
+        gate.add_permits(1);
+    };
+    let (r, ()) = tokio::join!(t.s.prompt("write the parser", &mut sink), rename);
+    r.unwrap();
+    assert_eq!(t.s.title.as_deref(), Some("Renamed meanwhile"));
+    let stored = t.store().get(&t.s.id).unwrap().unwrap().title;
+    assert_eq!(stored.as_deref(), Some("Renamed meanwhile"));
+}
