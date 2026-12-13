@@ -295,7 +295,7 @@ impl Source {
             Source::Keep => "keep its saved sign-in",
             Source::Paste => "paste it (not shown)",
             Source::EnvVar => "from an environment variable",
-            Source::SetupToken => "run claude setup-token now",
+            Source::SetupToken => crate::claude_setup::TOKEN_SOURCE_LABEL,
             Source::OAuth => "sign in in the browser when saving",
             Source::Config => "the key your telchar.json gives it, saved in its own auth store",
             Source::NoKey => "no: don't save it (the agent has no key for it)",
@@ -2532,7 +2532,16 @@ impl Wizard {
                 }
             },
             Source::OAuth => Cred::OAuth(self.method_kind().unwrap_or(Kind::Device)),
-            Source::SetupToken => return Action::SetupToken,
+            Source::SetupToken => {
+                // No token is made for a copy Telchar can't use (D114):
+                // its version is checked first, also when it was never
+                // checked because a Ctrl-C ended that check (#368).
+                if let Some(why) = b.claude().and_then(|f| b.claude_problem(&f)) {
+                    self.note = why;
+                    return Action::None;
+                }
+                return Action::SetupToken;
+            }
             Source::Paste => {
                 let v = self.cred_text.trim().to_string();
                 if v.is_empty() {
@@ -2683,10 +2692,28 @@ impl Wizard {
     /// install). Its saved `PATH` gets the copy's folder at the review
     /// ([`Wizard::claude_path`]).
     pub fn claude_installed(&mut self, b: &dyn Backend, token: Result<Option<String>, String>) {
+        if self.go_to_claude_token(b) {
+            self.token_made(b, token);
+        }
+    }
+
+    /// Claude Code was installed for the subscription, but a Ctrl-C
+    /// stopped before `claude setup-token` started (#368): the token's
+    /// step, as after [`Wizard::claude_installed`], with no token yet and
+    /// `note` (where Claude Code is, and how to make the token).
+    pub fn claude_token_stopped(&mut self, b: &dyn Backend, note: String) {
+        if self.go_to_claude_token(b) {
+            self.note = note;
+        }
+    }
+
+    /// The agent on `claude-agent`, at its Claude Code token step; false
+    /// (with a note) when that provider isn't offered.
+    fn go_to_claude_token(&mut self, b: &dyn Backend) -> bool {
         let id = telchar_core::providers::claude_agent::ID;
         let Some(p) = self.providers.iter().find(|p| p.id == id).cloned() else {
             self.note = "Claude Code is installed, but its provider isn't offered here".into();
-            return;
+            return false;
         };
         if self.a.provider.as_deref() != Some(id) {
             self.a.provider = Some(id.to_string());
@@ -2715,7 +2742,7 @@ impl Wizard {
             self.screen = Screen::Provider;
         }
         self.go(b, Screen::Credential);
-        self.token_made(b, token);
+        true
     }
 
     /// The plan the review screen saves, checked.

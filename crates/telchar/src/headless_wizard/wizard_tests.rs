@@ -2054,6 +2054,33 @@ fn an_old_claude_already_there_goes_no_further_and_isnt_saved() {
     assert!(w.note.contains("brew upgrade claude-code"), "{}", w.note);
 }
 
+/// The token step checks the copy's version before `claude setup-token`
+/// runs: a copy too old, or one whose check didn't finish (a Ctrl-C ended
+/// it during the install, #368), gets no token, and the note says why.
+#[test]
+fn the_token_step_checks_the_version_before_any_token() {
+    let b = without_claude();
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_providers(&mut w, &b);
+    typed(&mut w, &b, "claude");
+    enter(&mut w, &b);
+    let mut b = fake();
+    w.claude_token_stopped(&b, "stopped".into());
+    assert_eq!(w.source, Source::SetupToken);
+    for why in [
+        "Claude Code 2.0.1 is too old; 2.1.248 or later is required. Run `claude update`.",
+        "Claude Code is installed at /h/.local/bin/claude, but its version check (/h/.local/bin/claude --version) was stopped. Run the same command again to finish setting it up.",
+    ] {
+        b.claude_problem = Some(why.into());
+        assert_eq!(enter(&mut w, &b), Action::None, "{why}");
+        assert_eq!(w.note, why);
+        assert_eq!(w.screen, Screen::Credential);
+    }
+    // Once the copy is fine, the token step runs.
+    b.claude_problem = None;
+    assert_eq!(enter(&mut w, &b), Action::SetupToken);
+}
+
 #[test]
 fn after_the_install_the_agent_takes_a_claude_code_token() {
     let b = without_claude();
@@ -2088,6 +2115,39 @@ fn after_the_install_the_agent_takes_a_claude_code_token() {
     assert_eq!(w.screen, Screen::Credential);
     assert_eq!(w.source, Source::Paste);
     assert!(w.note.contains("paste it"), "{}", w.note);
+}
+
+/// A Ctrl-C stopped the install's token step (#368): Claude Code is
+/// installed, so the wizard goes to the token's step, as after a token,
+/// with "run claude setup-token now" first and the note saying where
+/// Claude Code is and how to make the token; it never says Claude Code
+/// wasn't installed.
+#[test]
+fn a_stopped_token_step_goes_to_the_token_with_its_note() {
+    let b = without_claude();
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_providers(&mut w, &b);
+    typed(&mut w, &b, "anthropic");
+    enter(&mut w, &b);
+    assert_eq!(enter(&mut w, &b), Action::InstallClaude);
+    let note = crate::claude_setup::token_stopped_message(Path::new("/h/.local/bin/claude"));
+    w.claude_token_stopped(&b, note.clone());
+    assert_eq!(w.a.provider.as_deref(), Some("claude-agent"));
+    assert_eq!(w.screen, Screen::Credential);
+    assert_eq!(w.cred, Cred::None);
+    assert_eq!(w.source, Source::SetupToken);
+    assert_eq!(w.note, note);
+    // Enter there runs `claude setup-token`.
+    assert_eq!(enter(&mut w, &b), Action::SetupToken);
+    // Esc goes to the providers, not back to the question about
+    // installing.
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    to_providers(&mut w, &b);
+    typed(&mut w, &b, "claude");
+    enter(&mut w, &b);
+    w.claude_token_stopped(&b, note);
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Provider);
 }
 
 #[test]

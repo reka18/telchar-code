@@ -1113,12 +1113,14 @@ async fn the_subscription_and_the_agent_install_leave_no_ctrl_c_pending() {
     assert!(t.said.contains("was stopped"), "{}", t.said);
     assert!(!t.said.contains("did not report"), "{}", t.said);
     assert!(!stop_file(&w).exists(), "a Ctrl-C was left pending");
+    // For an agent, a Ctrl-C that ended the check stopped before the
+    // token: the copy is installed, and no token step runs (#368).
     let mut t = FakeTerm::new(&[]);
-    let r = install_for_agent(&mut t, &w.setup, Picked(())).await;
-    assert!(
-        matches!(&r, Err(ForAgent::TooOld(why)) if why.contains("was stopped")),
-        "{r:?}"
-    );
+    let mut tokens = Tokens::default();
+    let r = install_for_agent(&mut t, &w.setup, Picked(()), &mut tokens.run()).await;
+    assert!(matches!(&r, ForAgent::TokenStopped(_)), "{r:?}");
+    assert_eq!(tokens.runs, 0, "the token step ran");
+    assert!(t.said.contains("The token step was stopped"), "{}", t.said);
     assert!(!stop_file(&w).exists(), "a Ctrl-C was left pending");
 }
 
@@ -1338,10 +1340,12 @@ async fn for_an_agent_a_cask_below_the_minimum_is_refused_before_any_token() {
     let mut w = World::new();
     w.with_brew("2.0.1");
     let mut t = FakeTerm::new(&[Some("2"), Some("y")]);
-    let r = install_for_agent(&mut t, &w.setup, Picked(())).await;
-    let Err(ForAgent::TooOld(why)) = r else {
+    let mut tokens = Tokens::default();
+    let r = install_for_agent(&mut t, &w.setup, Picked(()), &mut tokens.run()).await;
+    let ForAgent::TooOld(why) = r else {
         panic!("{r:?}: {}", t.said);
     };
+    assert_eq!(tokens.runs, 0, "a token was made for a copy too old");
     assert!(why.contains("2.0.1 is too old"), "{why}");
     assert!(why.contains("Run `brew upgrade claude-code`."), "{why}");
     assert!(t.said.contains(&why), "{}", t.said);
@@ -1354,8 +1358,8 @@ async fn for_an_agent_an_old_copy_already_there_is_refused_and_a_new_one_used() 
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     telchar_test_support::write_executable(&p, fake::fake_claude("2.0.1"));
     let mut t = FakeTerm::new(&[]);
-    let r = install_for_agent(&mut t, &w.setup, Picked(())).await;
-    let Err(ForAgent::TooOld(why)) = r else {
+    let r = install_for_agent(&mut t, &w.setup, Picked(()), &mut Tokens::default().run()).await;
+    let ForAgent::TooOld(why) = r else {
         panic!("{r:?}");
     };
     assert!(why.contains("Run `claude update`."), "{why}");
@@ -1363,11 +1367,163 @@ async fn for_an_agent_an_old_copy_already_there_is_refused_and_a_new_one_used() 
     // A copy new enough is used as it is, asking nothing.
     telchar_test_support::write_executable(&p, fake::fake_claude(VERSION));
     let mut t = FakeTerm::new(&[]);
-    let f = install_for_agent(&mut t, &w.setup, Picked(()))
-        .await
-        .unwrap();
+    let r = install_for_agent(&mut t, &w.setup, Picked(()), &mut claude_setup_token(&w)).await;
+    let ForAgent::Ready(f, token) = r else {
+        panic!("{r:?}");
+    };
     assert_eq!(f.path, p);
+    assert!(token.unwrap().is_some());
     assert!(t.asked.is_empty());
+}
+
+/// The token step of a test that expects none to run: counts its runs.
+#[derive(Default)]
+struct Tokens {
+    runs: usize,
+}
+
+impl Tokens {
+    fn run(&mut self) -> impl FnMut(&Path) -> Result<Option<String>, String> + '_ {
+        |_| {
+            self.runs += 1;
+            Ok(None)
+        }
+    }
+}
+
+/// The wizard's token step, without a terminal: the fake `claude
+/// setup-token` run with only `w`'s `$HOME` and `PATH` (it records the run
+/// in `$HOME/claude-calls`), and the token it prints.
+fn claude_setup_token(w: &World) -> impl FnMut(&Path) -> Result<Option<String>, String> + '_ {
+    |claude| {
+        let out = std::process::Command::new(claude)
+            .arg("setup-token")
+            .env_clear()
+            .envs(&w.setup.env)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| e.to_string())?;
+        Ok(telchar_ai::claude_agent::token::parse(
+            &String::from_utf8_lossy(&out.stdout),
+        ))
+    }
+}
+
+/// A release whose `claude install` ends with a Ctrl-C pressed (the
+/// test's stop file made) once Claude Code is in place.
+fn release_ctrl_c_after_install(w: &World) {
+    let installer = String::from_utf8(fake::installer(VERSION, VERSION, &w.marker)).unwrap();
+    let done = "  echo \"Claude Code successfully installed!\"\n";
+    assert!(installer.contains(done));
+    let installer = installer.replacen(
+        done,
+        &format!("{done}  : > '{}'\n", stop_file(w).display()),
+        1,
+    );
+    w.server.release(&w.key, VERSION, installer.as_bytes());
+}
+
+/// The `claude setup-token` runs the fake `claude` recorded.
+fn setup_token_runs(w: &World) -> usize {
+    std::fs::read_to_string(w.home.join("claude-calls"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| *l == "setup-token")
+        .count()
+}
+
+/// A Ctrl-C pressed after Claude Code is installed and before `claude
+/// setup-token` starts stops there (#368): the token step never runs,
+/// what is said is that Claude Code is installed at its path and how to
+/// make the token, and no Ctrl-C is left pending.
+#[tokio::test(flavor = "multi_thread")]
+async fn for_an_agent_a_ctrl_c_after_the_install_stops_before_the_token() {
+    let w = World::new();
+    release_ctrl_c_after_install(&w);
+    let mut t = FakeTerm::new(&[Some("y")]);
+    let r = install_for_agent(&mut t, &w.setup, Picked(()), &mut claude_setup_token(&w)).await;
+    let launcher = w.home.join(".local/bin/claude");
+    assert_eq!(
+        r,
+        ForAgent::TokenStopped(Found {
+            path: launcher.clone(),
+            fallback: true
+        }),
+        "{}",
+        t.said
+    );
+    assert!(w.installer_ran().is_some(), "nothing was installed");
+    assert_eq!(setup_token_runs(&w), 0, "claude setup-token ran");
+    let said = token_stopped_message(&launcher);
+    assert!(t.said.contains(&said), "{}", t.said);
+    assert!(
+        said.contains(&format!(
+            "Claude Code is installed at {}.",
+            launcher.display()
+        )),
+        "{said}"
+    );
+    assert!(said.contains("The token step was stopped"), "{said}");
+    assert!(
+        said.contains(&format!("run `{} setup-token`", launcher.display())),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("\"{TOKEN_SOURCE_LABEL}\"")),
+        "{said}"
+    );
+    assert!(!t.said.contains("wasn't installed"), "{}", t.said);
+    assert!(!t.said.contains("Nothing was installed"), "{}", t.said);
+    assert!(!t.said.contains("Now a Claude Code token"), "{}", t.said);
+    assert!(!stop_file(&w).exists(), "a Ctrl-C was left pending");
+}
+
+/// With no Ctrl-C, the same install goes on to `claude setup-token`, as
+/// before, and gives the token it printed.
+#[tokio::test(flavor = "multi_thread")]
+async fn for_an_agent_with_no_ctrl_c_the_install_goes_on_to_the_token() {
+    let w = World::new();
+    let mut t = FakeTerm::new(&[Some("y")]);
+    let r = install_for_agent(&mut t, &w.setup, Picked(()), &mut claude_setup_token(&w)).await;
+    let ForAgent::Ready(found, token) = r else {
+        panic!("{r:?}: {}", t.said);
+    };
+    assert_eq!(found.path, w.home.join(".local/bin/claude"));
+    let token = token.unwrap().expect("the token setup-token printed");
+    assert!(token.starts_with("sk-ant-oat01-"), "{token}");
+    assert_eq!(setup_token_runs(&w), 1);
+    assert!(t.said.contains("Now a Claude Code token"), "{}", t.said);
+    assert!(!t.said.contains("token step was stopped"), "{}", t.said);
+}
+
+/// A copy already here: a Ctrl-C pending when its check ends stops
+/// before the token too, and one pressed at the install's question still
+/// installs nothing and makes no token.
+#[tokio::test(flavor = "multi_thread")]
+async fn for_an_agent_a_ctrl_c_before_the_token_stops_it_for_a_copy_already_here() {
+    let w = World::new();
+    let p = w.home.join(".local/bin/claude");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    telchar_test_support::write_executable(&p, fake::fake_claude(VERSION));
+    std::fs::write(stop_file(&w), "").unwrap();
+    let mut t = FakeTerm::new(&[]);
+    let r = install_for_agent(&mut t, &w.setup, Picked(()), &mut claude_setup_token(&w)).await;
+    assert!(
+        matches!(&r, ForAgent::TokenStopped(f) if f.path == p),
+        "{r:?}"
+    );
+    assert_eq!(setup_token_runs(&w), 0, "claude setup-token ran");
+    assert!(t.said.contains(&token_stopped_message(&p)), "{}", t.said);
+    assert!(!stop_file(&w).exists(), "a Ctrl-C was left pending");
+    // Nothing here, and the install's question stopped by a Ctrl-C (the
+    // terminal gives no answer): nothing installed, no token.
+    let w = World::new();
+    let mut t = FakeTerm::new(&[None]);
+    let mut tokens = Tokens::default();
+    let r = install_for_agent(&mut t, &w.setup, Picked(()), &mut tokens.run()).await;
+    assert_eq!(r, ForAgent::Stopped, "{}", t.said);
+    assert_eq!(tokens.runs, 0);
+    assert_eq!(w.installer_ran(), None);
 }
 
 #[test]
@@ -1450,8 +1606,8 @@ async fn every_child_the_setup_runs_gets_its_home_and_path() {
     assert_eq!(found.path, launcher);
     // The agent's install, with Claude Code there: its version check.
     let mut t = FakeTerm::new(&[]);
-    let r = install_for_agent(&mut t, &w.setup, Picked(())).await;
-    assert!(r.is_ok(), "{r:?}: {}", t.said);
+    let r = install_for_agent(&mut t, &w.setup, Picked(()), &mut Tokens::default().run()).await;
+    assert!(matches!(r, ForAgent::Ready(..)), "{r:?}: {}", t.said);
     let mut want = vec![
         "download --version",
         "download install",

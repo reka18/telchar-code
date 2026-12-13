@@ -196,12 +196,7 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                             let done = install_claude(picked).await;
                             term = ratatui::init();
                             crate::tui::term::clear_screen(&mut term)?;
-                            match done {
-                                Installed::Yes(token) => w.claude_installed(&real, token),
-                                Installed::UseApi => w.use_api(&real),
-                                Installed::TooOld(why) => w.note = why,
-                                Installed::No => w.note = "Claude Code wasn't installed.".into(),
-                            }
+                            done.apply(w, &real);
                         }
                         wizard::Action::Save(plan) => {
                             ratatui::restore();
@@ -222,38 +217,66 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
 }
 
 /// How the install for a subscription ended.
+#[derive(Debug, PartialEq)]
 enum Installed {
     /// Installed (or found, and new enough), with `claude setup-token`'s
     /// outcome.
     Yes(Result<Option<String>, String>),
+    /// Installed (or found), but a Ctrl-C stopped before `claude
+    /// setup-token` started: what to say.
+    TokenStopped(String),
     UseApi,
     /// Its version is below Telchar's minimum: what to run.
     TooOld(String),
     No,
 }
 
+impl Installed {
+    fn from(r: crate::claude_setup::ForAgent) -> Installed {
+        use crate::claude_setup::ForAgent;
+        match r {
+            ForAgent::Ready(_, token) => Installed::Yes(token),
+            ForAgent::TokenStopped(found) => {
+                Installed::TokenStopped(crate::claude_setup::token_stopped_message(&found.path))
+            }
+            ForAgent::UseApi => Installed::UseApi,
+            // Too old: no token is made, and the wizard says why.
+            ForAgent::TooOld(why) => Installed::TooOld(why),
+            ForAgent::Stopped => Installed::No,
+        }
+    }
+
+    /// Take the wizard to the step after this install.
+    fn apply(self, w: &mut wizard::Wizard, b: &dyn wizard::Backend) {
+        match self {
+            Installed::Yes(token) => w.claude_installed(b, token),
+            Installed::TokenStopped(note) => w.claude_token_stopped(b, note),
+            Installed::UseApi => w.use_api(b),
+            Installed::TooOld(why) => w.note = why,
+            Installed::No => w.note = "Claude Code wasn't installed.".into(),
+        }
+    }
+}
+
 /// On the terminal: Claude Code installed with consent (D114), then a
 /// Claude Code token created for the agent, then Enter to go back.
 async fn install_claude(picked: crate::claude_setup::Picked) -> Installed {
-    use crate::claude_setup::{self, ForAgent, Term};
+    use crate::claude_setup;
     let Some(mut tty) = claude_setup::Tty::open() else {
         return Installed::No;
     };
     eprintln!();
-    let r = claude_setup::install_for_agent(&mut tty, &claude_setup::Setup::here(), picked).await;
-    let done = match r {
-        Ok(_) => {
-            tty.say("\nNow a Claude Code token for the agent (`claude setup-token`):\n");
-            let token = crate::claude_token::create_on_terminal().map_err(|e| format!("{e:#}"));
-            Installed::Yes(token)
-        }
-        Err(ForAgent::UseApi) => Installed::UseApi,
-        // Too old: no token is made, and the wizard says why.
-        Err(ForAgent::TooOld(why)) => Installed::TooOld(why),
-        Err(ForAgent::Stopped) => Installed::No,
-    };
+    let r = claude_setup::install_for_agent(
+        &mut tty,
+        &claude_setup::Setup::here(),
+        picked,
+        &mut |claude| {
+            crate::claude_token::create_on_terminal_at(claude).map_err(|e| format!("{e:#}"))
+        },
+    )
+    .await;
     tty.pause("\nPress Enter to go back to the wizard. ");
-    done
+    Installed::from(r)
 }
 
 enum Screen {

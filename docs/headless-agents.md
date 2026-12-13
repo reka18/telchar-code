@@ -128,7 +128,11 @@ agent, each screen shows its answers; its name can't change.
      (only a folder holding a file named `claude`; a copy named
      otherwise through `TELCHAR_CLAUDE_PATH` is pointed out instead). A
      copy below Telchar's minimum version stops here, with
-     `claude update` or `brew upgrade claude-code` to run. A running agent never installs anything: without Claude
+     `claude update` or `brew upgrade claude-code` to run. A Ctrl-C
+     after the install and before `claude setup-token` starts stops
+     there: the wizard says where Claude Code is installed and goes to
+     the token step, where *run claude setup-token now* makes the token
+     (or run `claude setup-token` yourself and paste it). A running agent never installs anything: without Claude
      Code its answers say what to run at a terminal;
    - an OAuth login runs in the browser when you save;
    - changing an agent, "keep its saved sign-in" is offered;
