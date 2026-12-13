@@ -46,8 +46,10 @@ impl Term for FakeTerm {
     }
 }
 
-/// A world: a temp home and empty PATH, the fake server with one release
-/// signed by the test key, and a setup pointing at them.
+/// A world: a temp home and a PATH of its own (with no `claude` or
+/// `brew`, only links to the few system tools the fakes run), the fake
+/// server with one release signed by the test key, and a setup pointing
+/// at them. The setup's children get that home and PATH (#376).
 struct World {
     _dir: tempfile::TempDir,
     home: PathBuf,
@@ -82,6 +84,16 @@ impl World {
         let bin = root.join("bin");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
+        #[cfg(unix)]
+        for tool in ["cat", "chmod", "cp", "grep", "ln", "mkdir", "rm", "sleep"] {
+            if let Some(at) = ["/bin", "/usr/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.exists())
+            {
+                std::os::unix::fs::symlink(at, bin.join(tool)).unwrap();
+            }
+        }
         let key = TestKey::new("Test Release Signing");
         let key_file = root.join("key.asc");
         std::fs::write(&key_file, key.public_armored()).unwrap();
@@ -738,11 +750,17 @@ fn a_logged_in_claude_goes_straight_through_and_an_old_one_is_told_to_update() {
         fallback: false,
     };
     let mut t = FakeTerm::new(&[]);
-    assert_eq!(login(&mut t, &f, &|| false), Outcome::SignedIn(f.clone()));
+    assert_eq!(
+        login(&mut t, &f, &|| false, w.setup.vars()),
+        Outcome::SignedIn(f.clone())
+    );
     assert!(t.asked.is_empty());
     telchar_test_support::write_executable(&p, "#!/bin/sh\necho '2.0.1 (Claude Code)'\n");
     let mut t = FakeTerm::new(&[]);
-    assert_eq!(login(&mut t, &f, &|| false), Outcome::Stopped);
+    assert_eq!(
+        login(&mut t, &f, &|| false, w.setup.vars()),
+        Outcome::Stopped
+    );
     assert!(t.said.contains("Run `claude update`"), "{}", t.said);
 }
 
@@ -1001,7 +1019,7 @@ fn a_hung_check_is_killed_at_its_limit() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stderr), "warn\n");
     assert_eq!(
-        reported_version_within(&quick, CHECK_LIMIT).unwrap(),
+        reported_version_within(&quick, CHECK_LIMIT, Vars::Process).unwrap(),
         "2.1.300"
     );
     // Standard input is closed: a check that reads it ends.
@@ -1115,7 +1133,13 @@ fn an_unfinished_version_check_says_the_copy_is_installed() {
         path: slow.clone(),
         fallback: false,
     };
-    let why = version_problem_in(&found, std::time::Duration::from_millis(300), &|| false).unwrap();
+    let why = version_problem_in(
+        &found,
+        std::time::Duration::from_millis(300),
+        &|| false,
+        Vars::Process,
+    )
+    .unwrap();
     assert!(
         why.contains(&format!("installed at {}", slow.display())),
         "{why}"
@@ -1124,7 +1148,13 @@ fn an_unfinished_version_check_says_the_copy_is_installed() {
     assert!(why.contains("Run the same command again"), "{why}");
     // One that fails outright reported no version, as before.
     telchar_test_support::write_executable(&slow, "#!/bin/sh\nexit 1\n");
-    let why = version_problem_in(&found, std::time::Duration::from_secs(20), &|| false).unwrap();
+    let why = version_problem_in(
+        &found,
+        std::time::Duration::from_secs(20),
+        &|| false,
+        Vars::Process,
+    )
+    .unwrap();
     assert!(why.contains("did not report its version"), "{why}");
 }
 
@@ -1289,7 +1319,10 @@ async fn a_cask_below_the_minimum_is_told_to_brew_upgrade() {
         other => panic!("{other:?}"),
     };
     let mut t = FakeTerm::new(&[]);
-    assert_eq!(login(&mut t, &found, &|| false), Outcome::Stopped);
+    assert_eq!(
+        login(&mut t, &found, &|| false, w.setup.vars()),
+        Outcome::Stopped
+    );
     assert!(t.said.contains("2.0.1 is too old"), "{}", t.said);
     assert!(
         t.said.contains("Run `brew upgrade claude-code`."),
@@ -1343,4 +1376,140 @@ fn one_brew_lookup_serves_the_row_and_the_manual_steps() {
     telchar_test_support::write_executable(bin.join("brew"), "#!/bin/sh\nexit 0\n");
     assert_eq!(find_brew(&w.setup.env, "macos"), Some(bin.join("brew")));
     assert_eq!(find_brew(&w.setup.env, "linux"), None);
+}
+
+/// What each child recorded in `seen` (`what|HOME|PATH` lines): each of
+/// `want` ran, and every run saw the world's own home and PATH.
+#[cfg(unix)]
+fn saw_the_worlds_home(w: &World, seen: &Path, want: &[&str]) {
+    let lines = std::fs::read_to_string(seen).unwrap_or_default();
+    let mut ran = Vec::new();
+    for line in lines.lines() {
+        let mut parts = line.split('|');
+        let (what, home, path) = (
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+        );
+        assert_eq!(home, w.home.display().to_string(), "{what}'s HOME");
+        assert_eq!(path, w.setup.env["PATH"], "{what}'s PATH");
+        ran.push(what.trim().to_string());
+    }
+    for what in want {
+        assert!(ran.iter().any(|r| r == what), "{what} didn't run: {ran:?}");
+    }
+}
+
+/// #376: every child the setup runs (the download's `--version` and
+/// `codesign` check, `claude install`, the installed copy's `--version`,
+/// `claude auth status`, `claude auth login`, `brew`) gets the setup's
+/// own HOME and PATH, here the test's, never the test process's. Each
+/// records them in a file named by its absolute path, so one that saw
+/// another HOME writes nothing there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn every_child_the_setup_runs_gets_its_home_and_path() {
+    let mut w = World::new();
+    let root = w.home.parent().unwrap().to_path_buf();
+    let seen = root.join("seen");
+    let record = |what: &str| format!("echo \"{what}|$HOME|$PATH\" >> '{}'", seen.display());
+    // The copy the installer (and below, `brew`) puts in place.
+    let logged_in = root.join("logged-in");
+    let claude = root.join("claude-src");
+    telchar_test_support::write_executable(
+        &claude,
+        format!(
+            "#!/bin/sh\n{}\ncase \"$1 $2\" in\n'--version ') echo '{VERSION} (Claude Code)' ;;\n'auth status') [ -f '{li}' ] ;;\n'auth login') : > '{li}' ;;\nesac\n",
+            record("claude $1 $2"),
+            li = logged_in.display(),
+        ),
+    );
+    let launcher = w.home.join(".local/bin/claude");
+    let binary = format!(
+        "#!/bin/sh\n# {}\n{}\ncase \"$1\" in\n--version) echo '{VERSION} (Claude Code)' ;;\ninstall) mkdir -p '{dir}' && cp '{src}' '{to}' ;;\nesac\n",
+        w.marker,
+        record("download $1"),
+        dir = launcher.parent().unwrap().display(),
+        src = claude.display(),
+        to = launcher.display(),
+    );
+    w.server.release(&w.key, VERSION, binary.as_bytes());
+    let codesign = root.join("codesign-records");
+    telchar_test_support::write_executable(
+        &codesign,
+        format!("#!/bin/sh\n{}\n", record("codesign")),
+    );
+    w.setup.hooks.codesign = Some(codesign);
+    // The install, the check, and Claude Code's own login (row 1).
+    let mut t = FakeTerm::new(&[Some("y"), Some("1")]);
+    let found = match subscription(&mut t, &w.setup, Picked(())).await {
+        Outcome::SignedIn(f) => f,
+        other => panic!("{other:?}: {}", t.said),
+    };
+    assert_eq!(found.path, launcher);
+    // The agent's install, with Claude Code there: its version check.
+    let mut t = FakeTerm::new(&[]);
+    let r = install_for_agent(&mut t, &w.setup, Picked(())).await;
+    assert!(r.is_ok(), "{r:?}: {}", t.said);
+    let mut want = vec![
+        "download --version",
+        "download install",
+        "claude --version",
+        "claude auth status",
+        "claude auth login",
+    ];
+    if cfg!(target_os = "macos") {
+        want.push("codesign");
+    }
+    saw_the_worlds_home(&w, &seen, &want);
+    let runs = std::fs::read_to_string(&seen).unwrap();
+    // The setup's `--version`, then the agent's.
+    assert_eq!(runs.matches("claude --version").count(), 2, "{runs}");
+
+    // Homebrew's row: `brew` itself.
+    let mut w = World::new();
+    let root = w.home.parent().unwrap().to_path_buf();
+    let seen = root.join("seen");
+    let record = |what: &str| format!("echo \"{what}|$HOME|$PATH\" >> '{}'", seen.display());
+    let brew = root.join("brew");
+    telchar_test_support::write_executable(
+        &brew,
+        format!(
+            "#!/bin/sh\n{}\ncp '{}' '{}/claude'\n",
+            record("brew $1"),
+            claude.display(),
+            w.setup.env["PATH"],
+        ),
+    );
+    w.setup.system.os = "macos";
+    w.setup.brew = Some(brew);
+    let mut t = FakeTerm::new(&[Some("2"), Some("y")]);
+    let r = install_with_retry(&mut t, &w.setup, &Picked(())).await;
+    assert!(matches!(r, Some(Ok(_))), "{r:?}: {}", t.said);
+    saw_the_worlds_home(&w, &seen, &["brew install"]);
+}
+
+/// The setup's children get exactly what they inherit (#376): a setup
+/// made here ([`Setup::here`], as `telchar auth login`, `/login` and the
+/// headless wizard make theirs) gives a child the same environment as
+/// this process's own, every variable and value. Only whether they match
+/// is said, never the values.
+#[cfg(unix)]
+#[test]
+fn a_real_setups_children_get_this_process_environment() {
+    let setup = Setup::here();
+    let env = |vars: Vars| {
+        let mut cmd = std::process::Command::new("/usr/bin/env");
+        vars.apply(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    let inherited = env(Vars::Process);
+    let of_setup = env(setup.vars());
+    assert!(
+        inherited == of_setup,
+        "a real setup's child got another environment"
+    );
+    assert!(!inherited.is_empty());
 }

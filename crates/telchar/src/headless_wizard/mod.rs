@@ -184,7 +184,7 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                             let r = crate::claude_token::create_on_terminal()
                                 .map_err(|e| format!("{e:#}"));
                             term = ratatui::init();
-                            term.clear()?;
+                            crate::tui::term::clear_screen(&mut term)?;
                             w.token_made(&real, r);
                         }
                         wizard::Action::InstallClaude => {
@@ -195,7 +195,7 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                             ratatui::restore();
                             let done = install_claude(picked).await;
                             term = ratatui::init();
-                            term.clear()?;
+                            crate::tui::term::clear_screen(&mut term)?;
                             match done {
                                 Installed::Yes(token) => w.claude_installed(&real, token),
                                 Installed::UseApi => w.use_api(&real),
@@ -208,7 +208,7 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                             eprintln!();
                             let o = save_and_try(&real, &places, &runner, &plan).await;
                             term = ratatui::init();
-                            term.clear()?;
+                            crate::tui::term::clear_screen(&mut term)?;
                             w.finished(o);
                         }
                     },

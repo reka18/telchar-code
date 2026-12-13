@@ -348,6 +348,8 @@ async fn a_headless_run_never_installs() {
     assert!(!s.installed());
 }
 
+/// `/login`'s install runs on the terminal and the UI takes it back, redrawn
+/// without asking the terminal where its cursor is (#376).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_ui_asks_installs_on_the_terminal_and_comes_back_to_the_models() {
     let Some(s) = Setup::new() else { return };
@@ -373,6 +375,13 @@ async fn the_ui_asks_installs_on_the_terminal_and_comes_back_to_the_models() {
     ui.wait_for("Models · Claude Agent").await;
     ui.wait_for("claude-agent/opus").await;
     assert!(s.installed());
+    // On a terminal that never says where its cursor is (this one), the
+    // UI's redraw never asks, and the terminal's text is gone (#376).
+    ui.wait_gone("Press Enter to go back to Telchar").await;
+    assert!(
+        !ui.screen.contains(WHERE),
+        "the UI asked where the cursor is"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -747,4 +756,58 @@ async fn on_a_mac_with_brew_the_homebrew_row_runs_brew_install_cask() {
         "Homebrew's row used the downloads"
     );
     assert!(!s.installed(), "the native installer ran too");
+}
+
+/// What a terminal is sent to ask where its cursor is. The test's
+/// terminal never answers it.
+const WHERE: &str = "\x1b[6n";
+
+/// #376: on a terminal that never says where its cursor is (the test's
+/// own pseudo-terminal doesn't), the headless wizard's redraws after the
+/// install with its token and after `claude setup-token` never ask it, and
+/// the wizard carries on with the terminal's text gone, where it used to
+/// quit with "The cursor position could not be read".
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wizard_comes_back_on_a_terminal_that_never_says_where_its_cursor_is() {
+    let Some(s) = Setup::new() else { return };
+    let Some(mut ui) = s.ui("headless worker") else {
+        return;
+    };
+    for step in ["Step 1 of 8", "Step 2 of 8", "Step 3 of 8"] {
+        ui.wait_for(step).await;
+        ui.send(b"\r").await;
+    }
+    ui.wait_for("Step 4 of 8").await;
+    ui.send(b"anthropic").await;
+    ui.wait_still(std::time::Duration::from_millis(300)).await;
+    ui.send(b"\r").await;
+    ui.wait_for("How do you want to use Claude?").await;
+    ui.send(b"\r").await;
+    ui.wait_for("Install it? [y/N]").await;
+    ui.send(b"y\r").await;
+    // The install, then `claude setup-token`, on the terminal.
+    ui.wait_for("Press Enter to go back to the wizard").await;
+    ui.send(b"\r").await;
+    // Back in the wizard: the token was taken, so the models are next.
+    ui.wait_gone("Press Enter to go back to the wizard").await;
+    ui.wait_on_screen("Provider: model").await;
+    // Back to the sign-in step, and `claude setup-token` from there.
+    ui.send(b"\x1b").await;
+    ui.wait_on_screen("< run claude setup-token now >").await;
+    ui.send(b"\r").await;
+    ui.wait_for("Store this token securely.").await;
+    ui.wait_gone("Store this token securely.").await;
+    ui.wait_on_screen("Provider: model").await;
+    ui.wait_still(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !ui.screen.contains(WHERE),
+        "the wizard asked where the cursor is"
+    );
+    assert!(
+        !crate::tui::plain(&ui.screen).contains("cursor position"),
+        "the wizard said it couldn't read the cursor"
+    );
+    assert!(s.installed());
+    // Still running: Ctrl-C leaves it.
+    ui.quit_sending(b"\x03").await;
 }

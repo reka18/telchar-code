@@ -449,6 +449,24 @@ pub fn write(seq: &str) {
     let _ = out.flush();
 }
 
+/// Clear the whole screen and make the next draw repaint every cell,
+/// without asking the terminal anything (#376), for a full-screen
+/// terminal taken back from a child or the shell.
+///
+/// `Terminal::clear` saves and restores the cursor, so it asks the
+/// terminal where the cursor is (`ESC [6n`) whatever the viewport, and a
+/// terminal that never answers (some multiplexers, serial consoles,
+/// minimal terminals) fails it after two seconds, before anything is
+/// cleared. Resizing to the terminal's own size clears the same way (the
+/// whole screen, and the buffer the next draw compares against) knowing
+/// only the size, which comes from the kernel, not from the terminal.
+pub fn clear_screen<B: ratatui::backend::Backend>(
+    t: &mut ratatui::Terminal<B>,
+) -> Result<(), B::Error> {
+    let size = t.size()?;
+    t.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))
+}
+
 /// Once per process: a panic turns [`MODES`] off before the previous
 /// hook runs (ratatui's, which leaves the alternate screen, then the
 /// default one, which prints the message), so a crash doesn't leave the
@@ -628,5 +646,96 @@ mod tests {
         let env = |k: &str| (k == "TERM_PROGRAM").then(|| "ghostty".to_string());
         assert!(reads_progress(&env));
         assert!(!reads_progress(&|_| None));
+    }
+
+    use ratatui::backend::Backend;
+
+    /// A terminal that never says where its cursor is: the query is an
+    /// error, as crossterm's is when no answer comes in time.
+    struct Mute(ratatui::backend::TestBackend);
+
+    /// A test backend's result, which can't fail.
+    fn ok<T>(r: Result<T, std::convert::Infallible>) -> std::io::Result<T> {
+        Ok(r.unwrap_or_else(|e| match e {}))
+    }
+
+    impl Backend for Mute {
+        type Error = std::io::Error;
+        fn draw<'a, I>(&mut self, content: I) -> std::io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            ok(self.0.draw(content))
+        }
+        fn hide_cursor(&mut self) -> std::io::Result<()> {
+            ok(self.0.hide_cursor())
+        }
+        fn show_cursor(&mut self) -> std::io::Result<()> {
+            ok(self.0.show_cursor())
+        }
+        fn get_cursor_position(&mut self) -> std::io::Result<ratatui::layout::Position> {
+            Err(std::io::Error::other(
+                "The cursor position could not be read within a normal duration",
+            ))
+        }
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            p: P,
+        ) -> std::io::Result<()> {
+            ok(self.0.set_cursor_position(p))
+        }
+        fn clear(&mut self) -> std::io::Result<()> {
+            ok(self.0.clear())
+        }
+        fn clear_region(&mut self, c: ratatui::backend::ClearType) -> std::io::Result<()> {
+            ok(self.0.clear_region(c))
+        }
+        fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+            ok(self.0.size())
+        }
+        fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+            ok(self.0.window_size())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            ok(self.0.flush())
+        }
+    }
+
+    /// #376: on a terminal that never answers where its cursor is,
+    /// `clear_screen` still clears everything, including what a child
+    /// wrote over the last frame, and the next draw repaints every cell,
+    /// where `Terminal::clear` fails before clearing anything.
+    #[test]
+    fn clear_screen_never_asks_where_the_cursor_is() {
+        use ratatui::widgets::Paragraph;
+        let rows = |w: usize, lines: &[&str]| -> Vec<String> {
+            lines.iter().map(|l| format!("{l:w$}")).collect()
+        };
+        let mut t =
+            ratatui::Terminal::new(Mute(ratatui::backend::TestBackend::new(12, 3))).unwrap();
+        t.draw(|f| f.render_widget(Paragraph::new("wizard"), f.area()))
+            .unwrap();
+        // A child (the installer, `claude setup-token`) writes over it.
+        t.backend_mut().0.clear().unwrap();
+        let cells = [(0, 1, &ratatui::buffer::Cell::new("x"))];
+        t.backend_mut().0.draw(cells.into_iter()).unwrap();
+        let e = t.clear().unwrap_err();
+        assert!(e.to_string().contains("cursor position"), "{e}");
+        clear_screen(&mut t).unwrap();
+        t.backend().0.assert_buffer_lines(rows(12, &["", "", ""]));
+        // The same frame again is drawn whole, not skipped as unchanged.
+        t.draw(|f| f.render_widget(Paragraph::new("wizard"), f.area()))
+            .unwrap();
+        t.backend()
+            .0
+            .assert_buffer_lines(rows(12, &["wizard", "", ""]));
+        // A terminal that grew between: the next frame fills it.
+        t.backend_mut().0.resize(14, 4);
+        clear_screen(&mut t).unwrap();
+        t.draw(|f| f.render_widget(Paragraph::new("wizard"), f.area()))
+            .unwrap();
+        t.backend()
+            .0
+            .assert_buffer_lines(rows(14, &["wizard", "", "", ""]));
     }
 }
