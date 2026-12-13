@@ -313,7 +313,7 @@ async fn a_model_signs_only_the_plan_the_person_approved() {
         "{}",
         out.content
     );
-    let o = Command::new("git")
+    let o = telchar_core::git::fixture()
         .args(["log", "-1", "--format=%G?|%GF|%an <%ae>|%B", "task"])
         .current_dir(&repo)
         .env("GNUPGHOME", &gnupg)

@@ -686,13 +686,92 @@ pub fn remote_command(dir: &Path, allow_file: bool) -> Command {
 /// hardening (a fixture may want hooks or filters), but the
 /// [`LOCAL_ENV_VARS`] are cleared, so a test run inside a git hook (the
 /// pre-push CI run) never writes to the hook's repository.
+///
+/// Nor does it read the developer's settings (#380): no system config,
+/// none passed down in `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS`
+/// (both among the [`LOCAL_ENV_VARS`]), and for the global config a
+/// test-owned file with only a fixed `user.name` and `user.email`. So a
+/// fixture commits the same on CI and on a machine whose `~/.gitconfig`
+/// signs commits, runs hooks from `core.hooksPath` or names another
+/// default branch. The repository's own config, `-c` and the
+/// `GIT_AUTHOR_*` variables still win over that identity, and a test that
+/// wants a global config of its own sets `GIT_CONFIG_GLOBAL` on the
+/// command. Only tests call this: Telchar's own git ([`command`]) keeps
+/// the user's settings.
 #[doc(hidden)]
 pub fn fixture() -> Command {
     let mut c = Command::new(GIT);
     for v in LOCAL_ENV_VARS {
         c.env_remove(v);
     }
+    c.env("GIT_CONFIG_GLOBAL", fixture_global_config())
+        .env("GIT_CONFIG_NOSYSTEM", "1");
     c
+}
+
+/// What [`fixture`]'s global config holds: only the test identity.
+const FIXTURE_GLOBAL_CONFIG: &str =
+    "[user]\n\tname = Telchar Tests\n\temail = tests@telchar.invalid\n";
+
+/// The global config [`fixture`] commands read, in [`fixture_dir`]: written
+/// once per process, by rename, so another of this user's test processes
+/// reading it at that moment sees the whole file. Only tests get here, so
+/// a file that can't be written stops the test with the reason.
+fn fixture_global_config() -> &'static Path {
+    static FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let dir = fixture_dir();
+        let file = dir.join("gitconfig");
+        if std::fs::read_to_string(&file).is_ok_and(|t| t == FIXTURE_GLOBAL_CONFIG) {
+            return file;
+        }
+        let part = dir.join(format!("gitconfig.{}", std::process::id()));
+        if let Err(e) = std::fs::write(&part, FIXTURE_GLOBAL_CONFIG)
+            .and_then(|()| std::fs::rename(&part, &file))
+        {
+            let _ = std::fs::remove_file(&part);
+            panic!("can't write the tests' git config {}: {e}", file.display());
+        }
+        file
+    })
+}
+
+/// The folder for [`fixture_global_config`]: one per user in the temporary
+/// folder, which on Linux is `/tmp`, shared with other users. Git runs
+/// what a config names (`core.fsmonitor`, `core.hooksPath`), so the folder
+/// must be one only this user can write: made with mode 0700, and if it
+/// was already there, a real folder (not a link) this user owns that
+/// nobody else may write to. Anything else stops the test. A folder per
+/// user, not per process, so test runs leave nothing new behind.
+fn fixture_dir() -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let dir = std::env::temp_dir().join(format!("telchar-test-git-{uid}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("can't make the tests' git folder {}: {e}", dir.display()),
+        }
+        let meta = std::fs::symlink_metadata(&dir)
+            .unwrap_or_else(|e| panic!("can't read the tests' git folder {}: {e}", dir.display()));
+        assert!(
+            meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0,
+            "{} isn't a folder only you can write to; remove it and run the tests again",
+            dir.display()
+        );
+        dir
+    }
+    #[cfg(not(unix))]
+    {
+        // The temporary folder is the user's own here.
+        let dir = std::env::temp_dir().join("telchar-test-git");
+        std::fs::create_dir_all(&dir)
+            .unwrap_or_else(|e| panic!("can't make the tests' git folder {}: {e}", dir.display()));
+        dir
+    }
 }
 
 /// [`plan`]'s overrides for a modern git and a local command, as text.
@@ -902,5 +981,107 @@ mod tests {
             raw_commands("x/src/hg.rs", text, guarded),
             ["x/src/hg.rs:2"]
         );
+    }
+
+    /// A fixture reads none of the developer's git settings (#380): not a
+    /// `~/.gitconfig` that signs commits with a key nobody has, runs a
+    /// failing hook and names another default branch, nor the system
+    /// config. It commits, unsigned, as the fixed test identity, which the
+    /// repository's own config still overrides.
+    #[test]
+    fn fixtures_leave_out_the_developers_git_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let hooks = tmp.path().join("hooks");
+        let repo = tmp.path().join("repo");
+        for d in [&home, &hooks, &repo] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        telchar_test_support::write_executable(hooks.join("pre-commit"), "#!/bin/sh\nexit 1\n");
+        let config = format!(
+            "[user]\n\tname = Developer\n\temail = dev@example.invalid\n\t\
+             signingkey = 0000000000000000DEADBEEF00000000\n\
+             [commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n\
+             [init]\n\tdefaultBranch = elsewhere\n[core]\n\thooksPath = {}\n",
+            hooks.display()
+        );
+        std::fs::write(home.join(".gitconfig"), &config).unwrap();
+        std::fs::create_dir_all(home.join(".config/git")).unwrap();
+        std::fs::write(home.join(".config/git/config"), &config).unwrap();
+        let git = |args: &[&str]| {
+            let o = fixture()
+                .current_dir(&repo)
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("GNUPGHOME", home.join(".gnupg"))
+                .args(args)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.success(), "git {args:?}: {err}");
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&["tag", "-a", "-m", "t", "v1"]);
+        assert_ne!(git(&["branch", "--show-current"]), "elsewhere");
+        assert_eq!(
+            git(&["log", "-1", "--format=%G?|%an <%ae>"]),
+            "N|Telchar Tests <tests@telchar.invalid>"
+        );
+        let scopes = git(&["config", "--list", "--show-scope"]);
+        assert!(
+            scopes
+                .lines()
+                .all(|l| l.starts_with("local\t") || l.starts_with("global\tuser.")),
+            "{scopes}"
+        );
+        git(&["config", "user.name", "Repo Owner"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "two"]);
+        assert_eq!(git(&["log", "-1", "--format=%an"]), "Repo Owner");
+    }
+
+    /// A fixture never passes on the settings a parent process hands down
+    /// in `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS` (how an agent's
+    /// shell signs commits); `tests/fixture_git_env.rs` runs one with them
+    /// set.
+    #[test]
+    fn fixtures_drop_the_config_passed_down_in_the_environment() {
+        let c = fixture();
+        let envs: Vec<_> = c.get_envs().collect();
+        for v in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
+            assert!(envs.contains(&(OsStr::new(v), None)), "{v}: {envs:?}");
+        }
+    }
+
+    /// The fixtures' global config sits in a folder only this user can
+    /// write (on Linux, the temporary folder is shared), and holds only
+    /// the test identity.
+    #[test]
+    fn the_fixture_config_is_private_and_holds_only_the_identity() {
+        let file = fixture_global_config();
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "[user]\n\tname = Telchar Tests\n\temail = tests@telchar.invalid\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            for p in [file, file.parent().unwrap()] {
+                let m = std::fs::symlink_metadata(p).unwrap();
+                assert!(!m.file_type().is_symlink(), "{}", p.display());
+                assert_eq!(m.uid(), uid, "{}", p.display());
+            }
+            let dir = std::fs::metadata(file.parent().unwrap()).unwrap();
+            assert_eq!(dir.mode() & 0o022, 0, "{:o}", dir.mode());
+        }
+        let c = fixture();
+        let global = c
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_CONFIG_GLOBAL")
+            .and_then(|(_, v)| v);
+        assert_eq!(global, Some(file.as_os_str()));
     }
 }

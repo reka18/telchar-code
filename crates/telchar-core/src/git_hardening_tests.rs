@@ -1271,8 +1271,17 @@ fn the_users_credential_helpers_stay_in_force() {
     let lab = Lab::new();
     let r = lab.path("r");
     repo(&r);
+    // The helpers the user's own git sees: a fixture given back the
+    // process's own global and system config settings, which it leaves
+    // out for other tests.
     let mut plain = fixture();
     plain.current_dir(&r);
+    for v in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] {
+        match std::env::var_os(v) {
+            Some(value) => plain.env(v, value),
+            None => plain.env_remove(v),
+        };
+    }
     let mine = helpers(plain);
     for c in [remote_command(&r, false), command(&r)] {
         assert_eq!(helpers(c), mine);

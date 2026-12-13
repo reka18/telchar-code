@@ -420,7 +420,7 @@ async fn oc_ripgrep_greps_lines_that_are_not_valid_utf8() {
 #[tokio::test(flavor = "multi_thread")]
 async fn oc_ripgrep_keeps_ignored_files_out_of_catch_all_results() {
     let env = Env::new();
-    std::process::Command::new("git")
+    telchar_core::git::fixture()
         .args(["init", "-q"])
         .current_dir(env.root())
         .status()

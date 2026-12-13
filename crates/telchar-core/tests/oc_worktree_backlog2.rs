@@ -9,7 +9,7 @@ use std::process::Command;
 use telchar_core::worktree::{self, Create, WorktreeConfig};
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = telchar_core::git::fixture()
         .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
         .args([
             "-c",

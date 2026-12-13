@@ -618,10 +618,9 @@ async fn oc_watcher_shutdown_releases_an_active_subscription_exactly_once() {
 // ---- watcher.test.ts: LocationWatcher subscriptions --------------------
 
 fn git_init(dir: &Path) {
-    let ok = std::process::Command::new("git")
+    let ok = telchar_core::git::fixture()
         .args(["init", "-q"])
         .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .status()
         .unwrap()
         .success();

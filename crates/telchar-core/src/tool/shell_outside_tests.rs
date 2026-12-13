@@ -21,8 +21,8 @@ async fn sh(ctx: &Ctx<'_>, command: &str) -> Outcome {
 /// shows up in a before-and-after snapshot of the sibling as a change no
 /// command made.
 fn git_command(dir: &Path, quiet: bool) -> std::process::Command {
-    let mut c = crate::git::command(dir);
-    c.args([
+    let mut c = crate::git::fixture();
+    c.current_dir(dir).args([
         "-c",
         "user.name=t",
         "-c",
@@ -35,8 +35,6 @@ fn git_command(dir: &Path, quiet: bool) -> std::process::Command {
     if quiet {
         c.args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"]);
     }
-    c.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_COUNT");
     c
 }
 

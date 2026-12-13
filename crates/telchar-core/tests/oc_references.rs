@@ -419,7 +419,7 @@ fn oc_repository_compares_identity_independent_of_spelling() {
 // --- repository-cache.test.ts, against local bare repositories ---
 
 fn git(cwd: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = telchar_core::git::fixture()
         .args([
             "-c",
             "user.name=Test",

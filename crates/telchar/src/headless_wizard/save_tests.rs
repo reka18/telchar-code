@@ -660,12 +660,9 @@ async fn the_clean_worktrees_of_a_removed_repository_go_and_their_branches_stay(
     };
     let s = run(&w, &r, no_gpg(), &plan).await.unwrap();
     let git = |args: &[&str]| {
-        // git-guard: test fixture (a throwaway repository, no user config)
-        let o = std::process::Command::new("git")
+        let o = telchar_core::git::fixture()
             .args(args)
             .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
