@@ -44,14 +44,18 @@ on your machine, but that's up to you.
 - Tests pass the same with your git config as on CI, which has none:
   build a test's repositories with `telchar_core::git::fixture()`, never
   a bare `Command::new("git")`. It leaves out your global and system git
-  config (commit signing, hooks, a default branch) and commits as a fixed
-  test identity. Building one also switches Telchar's own git in that
-  test process (worktrees, `/review`, project ids, anything from
-  `telchar_core::git::command`) to the same config, for the rest of the
-  process, while Telchar for a real user keeps reading yours. The switch
-  only exists in tests: the `test-git-config` feature, which only
-  dev-dependencies turn on, so a call to it in Telchar itself doesn't
-  compile (CI's `cargo run` step builds without it).
+  config (commit signing, hooks, a default branch) and your global ignore
+  and attributes files (`~/.config/git/ignore` and `attributes`), and
+  commits as a fixed test identity. Building one also switches Telchar's
+  own git in that test process (worktrees, `/review`, project ids,
+  anything from `telchar_core::git::command`) to the same config, for the
+  rest of the process, and git run by every program Telchar starts there
+  too (shell commands, worktree start commands, command templates, MCP
+  and language servers, formatters), while Telchar for a real user keeps
+  reading yours. The switch only exists in tests: the
+  `test-git-config` feature, which only dev-dependencies turn on, so a
+  call to it in Telchar itself doesn't compile (CI's `cargo run` step
+  builds without it).
   - Only `telchar-core`'s own unit tests start in the tests' config.
     Every other test process starts in yours and switches at its first
     `fixture()`, so a test that runs Telchar's git without building a

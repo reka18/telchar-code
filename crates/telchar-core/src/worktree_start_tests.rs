@@ -165,8 +165,7 @@ fn common_setups_still_work() {
     let npm = "mkdir -p node_modules/left-pad && echo 'module.exports = 1' > node_modules/left-pad/index.js && sh scripts/postinstall.sh && t=$(mktemp \"$TMPDIR/npm.XXXXXX\") && echo tmp > \"$t\" && mkdir -p build && cp \"$t\" build/from-tmp";
     let cargo = "echo '# lock' > Cargo.lock && mkdir -p target/debug/.fingerprint && echo f > target/debug/.fingerprint/x";
     let pip = "mkdir -p .venv/lib/site-packages src/pkg.egg-info && echo \"$PWD\" > .venv/lib/site-packages/__editable__.pkg.pth && echo PKG-INFO > src/pkg.egg-info/PKG-INFO";
-    // Nothing from the developer's own git config: no signing, no hooks.
-    let commit = "git -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m 'start'";
+    let commit = "git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m 'start'";
     let start = format!("{npm} && {cargo} && {pip} && {commit}");
     let (wt, _) = create(&cfg(&r, &start), &r.root, &opts("setup", default_sandbox()))
         .unwrap_or_else(|e| panic!("{e:#}"));
@@ -195,6 +194,10 @@ fn common_setups_still_work() {
 fn package_caches_are_writable_unless_turned_off() {
     let r = repo();
     let home = dirs::home_dir().unwrap();
+    // The caches where this test process has them (a developer's
+    // `CARGO_HOME` need not be `~/.cargo`).
+    let caches = crate::sandbox::cache_dirs();
+    assert!(!caches.is_empty());
     let on = start_policy(
         &r.root,
         "worktree-start-test-caches",
@@ -202,8 +205,8 @@ fn package_caches_are_writable_unless_turned_off() {
         &[],
     )
     .unwrap();
-    for c in [".npm", ".cargo/registry", ".cache/pip"] {
-        assert!(on.writes(&home.join(c).join("x")), "{c}");
+    for c in &caches {
+        assert!(on.writes(&c.join("x")), "{}", c.display());
     }
     assert!(!on.writes(&home.join("x")));
     assert!(on.writes(&r.root.join("x")));
@@ -212,7 +215,42 @@ fn package_caches_are_writable_unless_turned_off() {
         ..Default::default()
     };
     let off = start_policy(&r.root, "worktree-start-test-caches", &off, &[]).unwrap();
-    assert!(!off.writes(&home.join(".npm").join("x")));
+    for c in &caches {
+        assert!(!off.writes(&c.join("x")), "{}", c.display());
+    }
+    let _ = crate::sandbox::tmp::sweep_in(&crate::sandbox::tmp::root());
+}
+
+/// The sandbox lets a start command's git read the tests' git config
+/// and its empty global ignore and attributes files (#385): they are in
+/// a per-user folder in the temporary folder (on Linux, `/tmp`), which no
+/// protected path covers and the Landlock read rules reach. Were they
+/// refused, git in the sandbox would fall back to the developer's own
+/// files.
+#[test]
+fn the_sandbox_lets_git_read_the_tests_git_config() {
+    let r = repo();
+    let policy = start_policy(
+        &r.root,
+        "worktree-start-test-git-config",
+        &Settings::default(),
+        &[],
+    )
+    .unwrap();
+    let [(_, global), _] =
+        crate::git::test_config().expect("unit tests start in the tests' config");
+    let global = std::path::Path::new(global).canonicalize().unwrap();
+    let dir = global.parent().unwrap();
+    let (reads, _) = crate::sandbox::landlock_paths(&policy);
+    for f in [global.clone(), dir.join("ignore"), dir.join("attributes")] {
+        assert!(f.is_file(), "{}", f.display());
+        assert!(!policy.refuses_read(&f), "{}", f.display());
+        assert!(
+            reads.iter().any(|p| f.starts_with(p)),
+            "{}: {reads:?}",
+            f.display()
+        );
+    }
     let _ = crate::sandbox::tmp::sweep_in(&crate::sandbox::tmp::root());
 }
 
