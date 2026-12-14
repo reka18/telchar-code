@@ -712,10 +712,12 @@ pub fn remote_command(dir: &Path, allow_file: bool) -> Command {
 /// Nor does it read the developer's settings (#380): no system config,
 /// none passed down in `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS`
 /// (both among the [`LOCAL_ENV_VARS`]), and for the global config a
-/// test-owned file with only a fixed `user.name` and `user.email`. So a
-/// fixture commits the same on CI and on a machine whose `~/.gitconfig`
-/// signs commits, runs hooks from `core.hooksPath` or names another
-/// default branch. The repository's own config, `-c` and the
+/// test-owned file with only a fixed `user.name` and `user.email` and
+/// empty global ignore and attributes files (#385). So a fixture commits
+/// the same on CI and on a machine whose `~/.gitconfig` signs commits,
+/// runs hooks from `core.hooksPath` or names another default branch, or
+/// whose `~/.config/git/ignore` or `attributes` would change what it
+/// adds or how it diffs. The repository's own config, `-c` and the
 /// `GIT_AUTHOR_*` variables still win over that identity, and a test that
 /// wants a global config of its own sets `GIT_CONFIG_GLOBAL` on the
 /// command. Only tests call this: Telchar's own git ([`command`]) keeps
@@ -770,8 +772,10 @@ const USERS_CONFIG_KEPT: u8 = 2;
 
 /// For tests only (the `test-git-config` feature): Telchar's own git in
 /// this process reads the tests' global config (the one [`fixture`] uses:
-/// only the test identity) and no system config, so a test sees the same
-/// on every machine. Every [`fixture`] call makes it; a test that runs
+/// the test identity and empty global ignore and attributes files) and
+/// no system config, so a test sees the same on every machine. So does
+/// git in every program Telchar starts in the process
+/// ([`crate::child_env`]). Every [`fixture`] call makes it; a test that runs
 /// Telchar's git without building a fixture first calls it before. A
 /// process that has called [`keep_users_config`] keeps the user's config.
 #[cfg(any(test, feature = "test-git-config"))]
@@ -800,10 +804,11 @@ pub fn keep_users_config() {
 }
 
 /// The variables Telchar's own git gets in a test process in the tests'
-/// state (see [`CONFIG`]), before a caller's own. The programs Telchar
-/// starts for the model and the project (shell tool commands, worktree
-/// start commands) get them too ([`crate::child_env`]), so git they run
-/// in a test reads the same config (#385).
+/// state (see [`CONFIG`]), before a caller's own. Every program Telchar
+/// starts gets them too ([`crate::child_env`]: shell tool commands,
+/// worktree start commands, command templates, MCP and language servers,
+/// formatters...), so git they run in a test reads the same config
+/// (#385).
 #[cfg(any(test, feature = "test-git-config"))]
 pub(crate) fn test_config() -> Option<[(&'static str, &'static OsStr); 2]> {
     let state = CONFIG.load(std::sync::atomic::Ordering::Relaxed);
@@ -1220,7 +1225,7 @@ mod tests {
     /// the test identity and the global ignore and attributes files, both
     /// empty and in the same folder.
     #[test]
-    fn the_fixture_config_is_private_and_holds_only_the_identity() {
+    fn the_fixture_config_is_private_and_holds_the_identity_and_empty_files() {
         let file = fixture_global_config();
         let dir = file.parent().unwrap();
         let (ignore, attributes) = (dir.join("ignore"), dir.join("attributes"));

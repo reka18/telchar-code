@@ -194,17 +194,10 @@ fn common_setups_still_work() {
 fn package_caches_are_writable_unless_turned_off() {
     let r = repo();
     let home = dirs::home_dir().unwrap();
-    // Where each cache is for this test process: its own variable when set
-    // (a developer's `CARGO_HOME` need not be `~/.cargo`), as `cache_dirs`.
-    let cache = |var: &str, default: &str| {
-        std::env::var_os(var)
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| home.join(default))
-    };
-    let cargo = cache("CARGO_HOME", ".cargo").join("registry");
-    let npm = cache("npm_config_cache", ".npm");
-    let pip = cache("PIP_CACHE_DIR", ".cache/pip");
+    // The caches where this test process has them (a developer's
+    // `CARGO_HOME` need not be `~/.cargo`).
+    let caches = crate::sandbox::cache_dirs();
+    assert!(!caches.is_empty());
     let on = start_policy(
         &r.root,
         "worktree-start-test-caches",
@@ -212,7 +205,7 @@ fn package_caches_are_writable_unless_turned_off() {
         &[],
     )
     .unwrap();
-    for c in [&npm, &cargo, &pip] {
+    for c in &caches {
         assert!(on.writes(&c.join("x")), "{}", c.display());
     }
     assert!(!on.writes(&home.join("x")));
@@ -222,7 +215,42 @@ fn package_caches_are_writable_unless_turned_off() {
         ..Default::default()
     };
     let off = start_policy(&r.root, "worktree-start-test-caches", &off, &[]).unwrap();
-    assert!(!off.writes(&npm.join("x")));
+    for c in &caches {
+        assert!(!off.writes(&c.join("x")), "{}", c.display());
+    }
+    let _ = crate::sandbox::tmp::sweep_in(&crate::sandbox::tmp::root());
+}
+
+/// The sandbox lets a start command's git read the tests' git config
+/// and its empty global ignore and attributes files (#385): they are in
+/// a per-user folder in the temporary folder (on Linux, `/tmp`), which no
+/// protected path covers and the Landlock read rules reach. Were they
+/// refused, git in the sandbox would fall back to the developer's own
+/// files.
+#[test]
+fn the_sandbox_lets_git_read_the_tests_git_config() {
+    let r = repo();
+    let policy = start_policy(
+        &r.root,
+        "worktree-start-test-git-config",
+        &Settings::default(),
+        &[],
+    )
+    .unwrap();
+    let [(_, global), _] =
+        crate::git::test_config().expect("unit tests start in the tests' config");
+    let global = std::path::Path::new(global).canonicalize().unwrap();
+    let dir = global.parent().unwrap();
+    let (reads, _) = crate::sandbox::landlock_paths(&policy);
+    for f in [global.clone(), dir.join("ignore"), dir.join("attributes")] {
+        assert!(f.is_file(), "{}", f.display());
+        assert!(!policy.refuses_read(&f), "{}", f.display());
+        assert!(
+            reads.iter().any(|p| f.starts_with(p)),
+            "{}: {reads:?}",
+            f.display()
+        );
+    }
     let _ = crate::sandbox::tmp::sweep_in(&crate::sandbox::tmp::root());
 }
 

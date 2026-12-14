@@ -236,9 +236,13 @@ impl Policy {
 
     /// Remove what [`Policy::removes`] from an environment. In a test
     /// process whose git reads the tests' config, git in the program
-    /// does too ([`test_git_env`]).
+    /// does too ([`test_git_env`]): a `GIT_CONFIG_GLOBAL` or
+    /// `GIT_CONFIG_NOSYSTEM` the map already holds is replaced, as one
+    /// inherited from the process is; only what is added to the map
+    /// afterwards wins.
     pub fn scrub_map(&self, env: &mut BTreeMap<String, String>) {
         env.retain(|k, _| !self.removes(k));
+        #[cfg(any(test, feature = "test-git-config"))]
         for (k, v) in test_git_env() {
             env.insert(k.to_string(), v.to_string_lossy().into_owned());
         }
@@ -251,6 +255,7 @@ impl Policy {
     /// own setting.
     pub fn scrub_command(&self, cmd: &mut std::process::Command) {
         self.remove_from_command(cmd);
+        #[cfg(any(test, feature = "test-git-config"))]
         for (k, v) in test_git_env() {
             if !cmd.get_envs().any(|(set, _)| set == k) {
                 cmd.env(k, v);
@@ -283,11 +288,13 @@ pub(crate) fn scrub_for_git(cmd: &mut std::process::Command) {
 
 /// In a test process whose own git reads the tests' git config
 /// (`crate::git::use_test_config`), the variables that point git at it
-/// (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`), so git run by a shell
-/// tool command or a worktree start command in a test doesn't read the
-/// developer's git config either (#385). The switch exists only in test
-/// builds: Telchar as built for users never sets them, and a program it
-/// starts reads the user's git config.
+/// (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`), so git run by any
+/// program Telchar starts in a test (shell tool commands, worktree start
+/// commands, command templates, MCP and language servers, formatters...)
+/// doesn't read the developer's git config either (#385). It exists only
+/// in test builds: Telchar as built for users never sets them, and a
+/// program it starts reads the user's git config.
+#[cfg(any(test, feature = "test-git-config"))]
 fn test_git_env() -> impl Iterator<Item = (&'static str, &'static std::ffi::OsStr)> {
     crate::git::test_config().into_iter().flatten()
 }

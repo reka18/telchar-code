@@ -49,9 +49,10 @@ on your machine, but that's up to you.
   commits as a fixed test identity. Building one also switches Telchar's
   own git in that test process (worktrees, `/review`, project ids,
   anything from `telchar_core::git::command`) to the same config, for the
-  rest of the process, and git run by the programs Telchar starts there
-  (shell tool commands, worktree start commands) too, while Telchar for a
-  real user keeps reading yours. The switch only exists in tests: the
+  rest of the process, and git run by every program Telchar starts there
+  too (shell commands, worktree start commands, command templates, MCP
+  and language servers, formatters), while Telchar for a real user keeps
+  reading yours. The switch only exists in tests: the
   `test-git-config` feature, which only dev-dependencies turn on, so a
   call to it in Telchar itself doesn't compile (CI's `cargo run` step
   builds without it).
