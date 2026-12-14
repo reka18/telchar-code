@@ -182,11 +182,17 @@ const AUDIT_CLAIM_ACTIONS: &[&str] = &["claim_failed", "claim_locked"];
 /// The most claim entries ([`AUDIT_CLAIM_ACTIONS`]) kept (#299).
 pub const AUDIT_MAX_CLAIM_ROWS: i64 = 10_000;
 
-/// The most entries of every other action kept (#299): past it, the oldest
-/// go. Every action not named in [`AUDIT_OWNER_ACTIONS`] or
-/// [`AUDIT_CLAIM_ACTIONS`] counts here, a new one included, until someone
-/// decides to list it there.
+/// The most entries of every other action kept that name no device (the
+/// gateway's own, #299): past it, the oldest go. Every action not named in
+/// [`AUDIT_OWNER_ACTIONS`] or [`AUDIT_CLAIM_ACTIONS`] counts here or in
+/// [`AUDIT_MAX_DEVICE_ROWS`], a new one included, until someone decides
+/// to list it there.
 pub const AUDIT_MAX_ROWS: i64 = 10_000;
+
+/// The most entries of every other action kept per device (D124): a
+/// device that floods can push out only its own record. A session a phone
+/// started writes `grant_started`, counted here, not `grant_added`.
+pub const AUDIT_MAX_DEVICE_ROWS: i64 = 5_000;
 
 /// How often a write prunes the audit log, at most.
 const AUDIT_PRUNE_EVERY_MS: i64 = 60 * 60 * 1000;
@@ -703,9 +709,10 @@ impl Store {
     }
 
     /// Keep the audit log to the entries of the last [`AUDIT_KEEP_DAYS`]
-    /// days, with at most the newest [`AUDIT_MAX_CLAIM_ROWS`] claim entries
-    /// and [`AUDIT_MAX_ROWS`] of every other action but the owner's, which
-    /// only age out (#299). Each rule deletes at most `batch` rows; the next
+    /// days, with at most the newest [`AUDIT_MAX_CLAIM_ROWS`] claim entries,
+    /// and of every other action but the owner's, which only age out
+    /// (#299), the newest [`AUDIT_MAX_DEVICE_ROWS`] of each device (D124)
+    /// and [`AUDIT_MAX_ROWS`] of those that name none. Each rule deletes at most `batch` rows; the next
     /// prune takes the rest. Runs when the store is opened for writing and
     /// at most once an hour after a write; never on a read-only store. A
     /// failure never fails an open or a write: the first in this process
@@ -731,7 +738,20 @@ impl Store {
             sql_list(AUDIT_OWNER_ACTIONS),
             sql_list(AUDIT_CLAIM_ACTIONS)
         );
-        for (filter, cap) in [(claims, AUDIT_MAX_CLAIM_ROWS), (others, AUDIT_MAX_ROWS)] {
+        // Each device's own rows (D124): the newest `cap` of each.
+        conn.execute(
+            &format!(
+                "DELETE FROM audit WHERE id IN (
+                   SELECT id FROM (
+                     SELECT id, ROW_NUMBER() OVER (
+                       PARTITION BY device ORDER BY id DESC) AS n
+                     FROM audit WHERE device IS NOT NULL AND {others})
+                   WHERE n > ?1 ORDER BY id LIMIT ?2)"
+            ),
+            params![AUDIT_MAX_DEVICE_ROWS, self.batch],
+        )?;
+        let gateway = format!("device IS NULL AND {others}");
+        for (filter, cap) in [(claims, AUDIT_MAX_CLAIM_ROWS), (gateway, AUDIT_MAX_ROWS)] {
             // The newest `cap` rows of the class by id, which only grows.
             conn.execute(
                 &format!(
@@ -1146,6 +1166,101 @@ mod tests {
         assert_eq!(count(&s, "revoked"), 1);
     }
 
+    /// How many audit rows `device` has of `action`.
+    fn count_of(s: &Store, device: &str, action: &str) -> i64 {
+        s.log(Some(device), 1_000_000)
+            .unwrap()
+            .iter()
+            .filter(|a| a.action == action)
+            .count() as i64
+    }
+
+    // D124: one device's flood pushes out only its own rows, never another
+    // device's, the gateway's own or any owner row.
+    #[test]
+    fn the_count_cap_is_per_device_and_keeps_owner_rows() {
+        let (t, clock) = test_clock(T0);
+        let s = mem(clock);
+        let (a, b) = (id('a'), id('b'));
+        for act in AUDIT_OWNER_ACTIONS {
+            raw_rows(&s, T0 - 80 * DAY, Some(&a), act, "owner", 1);
+        }
+        raw_rows(&s, T0 - 80 * DAY, Some(&b), "prompt_sent", "other", 7);
+        raw_rows(&s, T0 - 80 * DAY, None, "gateway_started", "own", 9);
+        raw_rows(
+            &s,
+            T0,
+            Some(&a),
+            "file_opened",
+            "flood",
+            AUDIT_MAX_DEVICE_ROWS + 30,
+        );
+        set(&t, T0 + HOUR);
+        s.audit(Some(&a), "file_opened", None, Some("flood"))
+            .unwrap();
+        assert_eq!(
+            count_of(&s, &a, "file_opened"),
+            AUDIT_MAX_DEVICE_ROWS,
+            "cut to the device's own cap"
+        );
+        for act in AUDIT_OWNER_ACTIONS {
+            assert_eq!(count_of(&s, &a, act), 1, "{act} kept");
+        }
+        assert_eq!(count_of(&s, &b, "prompt_sent"), 7, "another device's kept");
+        assert_eq!(count(&s, "gateway_started"), 9, "the gateway's kept");
+        // The newest are the ones kept.
+        let newest = s.log(Some(&a), 1).unwrap();
+        assert_eq!(newest[0].detail.as_deref(), Some("flood"));
+    }
+
+    // D124: each device keeps up to its cap, however many devices there are
+    // (no longer 10,000 for all together), and the gateway's own rows keep
+    // their 10,000.
+    #[test]
+    fn each_device_keeps_its_own_cap_and_the_gateway_its_10000() {
+        let (t, clock) = test_clock(T0);
+        let s = mem(clock);
+        let devices = [id('a'), id('b'), id('c')];
+        for d in &devices {
+            raw_rows(&s, T0, Some(d), "prompt_sent", "x", AUDIT_MAX_DEVICE_ROWS);
+        }
+        raw_rows(&s, T0, None, "relay_changed", "x", AUDIT_MAX_ROWS + 3);
+        set(&t, T0 + HOUR);
+        s.audit(None, "relay_changed", None, Some("x")).unwrap();
+        for d in &devices {
+            assert_eq!(count_of(&s, d, "prompt_sent"), AUDIT_MAX_DEVICE_ROWS);
+        }
+        assert_eq!(count(&s, "relay_changed"), AUDIT_MAX_ROWS);
+    }
+
+    // D124: a session the phone started is the device's own act: its
+    // `grant_started` rows are capped with its others, while the owner's
+    // `grant_added` never is.
+    #[test]
+    fn grant_started_is_capped_with_the_devices_rows() {
+        let (t, clock) = test_clock(T0);
+        let s = mem(clock);
+        let a = id('a');
+        raw_rows(&s, T0, Some(&a), "grant_added", "owner", 3);
+        raw_rows(
+            &s,
+            T0,
+            Some(&a),
+            "grant_started",
+            "started",
+            AUDIT_MAX_DEVICE_ROWS + 10,
+        );
+        set(&t, T0 + HOUR);
+        s.audit(Some(&a), "rate_limited", None, Some("start"))
+            .unwrap();
+        assert_eq!(count_of(&s, &a, "grant_added"), 3);
+        assert_eq!(
+            count_of(&s, &a, "grant_started") + count_of(&s, &a, "rate_limited"),
+            AUDIT_MAX_DEVICE_ROWS
+        );
+        assert_eq!(count_of(&s, &a, "rate_limited"), 1, "the newest kept");
+    }
+
     // `telchar remote revoke` opens remote.db, which prunes, then writes
     // `revoked`: a device's own flood mustn't cost it its trail.
     #[test]
@@ -1166,7 +1281,7 @@ mod tests {
             Some(&dev),
             "prompt_sent",
             "flood",
-            AUDIT_MAX_ROWS + 20,
+            AUDIT_MAX_DEVICE_ROWS + 20,
         );
         drop(s);
         // As `telchar remote revoke` does it.
@@ -1183,7 +1298,8 @@ mod tests {
             .filter(|a| a != "prompt_sent")
             .collect();
         assert_eq!(trail, ["paired", "grant_added", "revoked"]);
-        assert_eq!(count(&s, "prompt_sent"), AUDIT_MAX_ROWS);
+        // Cut to the device's own cap (D124).
+        assert_eq!(count(&s, "prompt_sent"), AUDIT_MAX_DEVICE_ROWS);
     }
 
     #[test]

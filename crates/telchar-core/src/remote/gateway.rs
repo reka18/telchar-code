@@ -67,6 +67,8 @@ pub struct Limits {
     pub lockout: Duration,
     /// Connections open at once, of every kind.
     pub connections: usize,
+    /// A paired device's requests, per device (D124).
+    pub requests: super::ratelimit::Limits,
 }
 
 impl Default for Limits {
@@ -76,7 +78,31 @@ impl Default for Limits {
             window: Duration::from_secs(60),
             lockout: Duration::from_secs(300),
             connections: 256,
+            requests: Default::default(),
         }
+    }
+}
+
+/// Tests only: how far the rate limit's clock (D124) runs ahead of the
+/// real one, moved forward by the test so nothing sleeps.
+#[derive(Clone, Default)]
+pub struct TestClock(Arc<std::sync::atomic::AtomicU64>);
+
+impl TestClock {
+    /// Move the clock `by` forward.
+    pub fn advance(&self, by: Duration) {
+        self.0
+            .fetch_add(by.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn ahead(&self) -> Duration {
+        Duration::from_millis(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+impl std::fmt::Debug for TestClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TestClock({:?})", self.ahead())
     }
 }
 
@@ -167,6 +193,9 @@ pub struct Options {
     /// How long a file's transfer may send nothing before it's reset
     /// ([`super::session_files::STALL`]).
     pub stall: Duration,
+    /// Tests only: the rate limit's clock runs this far ahead (D124);
+    /// `None` is the real clock.
+    pub clock_for_tests: Option<TestClock>,
 }
 
 /// How long a pairing dialog waits for the home relay at most (D85): short,
@@ -224,6 +253,7 @@ impl Options {
             start_wait: Duration::from_secs(20),
             buckets: None,
             stall: super::session_files::STALL,
+            clock_for_tests: None,
         }
     }
 
@@ -311,6 +341,27 @@ pub struct Ready {
     /// Tests only: what the gateway counts per connection, now.
     #[cfg(test)]
     pub entries_for_tests: EntriesForTests,
+    /// Tests only: the rate limit's state (D124).
+    #[cfg(test)]
+    pub limiter_for_tests: LimiterForTests,
+}
+
+/// See [`Ready::limiter_for_tests`].
+#[cfg(test)]
+#[derive(Clone)]
+pub struct LimiterForTests {
+    /// Drop the entries no different from a new device's, now (as the
+    /// minute's tick does), and say how many devices are left.
+    pub devices: Arc<dyn Fn() -> usize + Send + Sync>,
+    /// A device's requests in flight, by its id.
+    pub in_flight: Arc<dyn Fn(&str) -> usize + Send + Sync>,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for LimiterForTests {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LimiterForTests")
+    }
 }
 
 /// See [`Ready::entries_for_tests`].
@@ -501,6 +552,19 @@ struct State {
     /// `refused` lines for keys the pairings couldn't be read for, this
     /// minute: they share the summary's cap ([`SUMMARY_LINES`]).
     minute_lines: usize,
+    /// Each paired device's request limits (D124).
+    limiter: super::ratelimit::Limiter,
+}
+
+impl State {
+    /// The time for the rate limit (D124): the real clock, or a test's.
+    fn now(&self) -> std::time::Instant {
+        let now = std::time::Instant::now();
+        match &self.opts.clock_for_tests {
+            Some(c) => now + c.ahead(),
+            None => now,
+        }
+    }
 }
 
 /// The most `refusals` lines a minute (D121); past it, one `refusals_more`.
@@ -651,6 +715,7 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
         revoked,
         refused_at: HashMap::new(),
         minute_lines: 0,
+        limiter: super::ratelimit::Limiter::new(opts.limits.requests.clone()),
     }));
     {
         // A session no process holds any more takes its photos with it.
@@ -695,6 +760,24 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                         handshakes: st.guard.in_flight(),
                     }
                 }))
+            },
+            #[cfg(test)]
+            limiter_for_tests: {
+                let (a, b) = (state.clone(), state.clone());
+                LimiterForTests {
+                    devices: Arc::new(move || {
+                        let mut st = a.lock().unwrap_or_else(|e| e.into_inner());
+                        let now = st.now();
+                        st.limiter.forget(now);
+                        st.limiter.len()
+                    }),
+                    in_flight: Arc::new(move |device: &str| {
+                        b.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .limiter
+                            .in_flight(device)
+                    }),
+                }
             },
         });
     }
@@ -1155,10 +1238,12 @@ fn grant_started(state: &Shared, device: &str, session: &str) -> bool {
     }
     let ok = match st.store.grant(device, session) {
         Ok(store::GrantResult::Added) => {
+            // The device's own act, not the owner's: capped with its other
+            // rows (D124).
             let detail = format!("{} {session} started", store::Control::NAME);
             let _ = st
                 .store
-                .audit(Some(device), "grant_added", Some(session), Some(&detail));
+                .audit(Some(device), "grant_started", Some(session), Some(&detail));
             st.owners.granted(device, session);
             true
         }
@@ -1656,9 +1741,44 @@ fn summarise(state: &Shared) {
     st.refused_at
         .retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
     let sums = st.guard.summaries();
+    let used = sums.len().min(budget);
     for (event, fields) in summary_lines(sums, budget) {
         st.log.line(event, &fields);
     }
+    // Then a line per device a request limit refused (D124), in what's
+    // left of the cap.
+    let limited = st.limiter.summaries();
+    for (event, fields) in limited_lines(limited, budget - used) {
+        st.log.line(event, &fields);
+    }
+    let now = st.now();
+    st.limiter.forget(now);
+}
+
+/// The minute's `limited` lines (D124): one per device a request limit
+/// refused, with the counts refused, `budget` at most, then one
+/// `limited_more` for the devices left over.
+fn limited_lines(
+    sums: Vec<(String, super::ratelimit::Counts)>,
+    budget: usize,
+) -> Vec<(&'static str, Fields)> {
+    let more = sums.len().saturating_sub(budget);
+    let mut out: Vec<(&'static str, Fields)> = sums
+        .into_iter()
+        .take(budget)
+        .map(|(device, c)| {
+            let mut fields = vec![("id", super::gwlog::short(&device))];
+            fields.extend(c.fields().iter().map(|(k, v)| (*k, v.to_string())));
+            ("limited", fields)
+        })
+        .collect();
+    if more > 0 {
+        out.push((
+            "limited_more",
+            vec![("devices", more.to_string()), ("window", "60s".into())],
+        ));
+    }
+    out
 }
 
 type Fields = Vec<(&'static str, String)>;
@@ -2274,6 +2394,25 @@ async fn remote_conn(
                 return Some("pairings_unreadable");
             }
         }
+        // Held off after a flood (D124): closed at once, still paired.
+        let now = st.now();
+        if st.limiter.held(&device, now) {
+            drop(st);
+            conn.close(close::FLOOD.into(), FLOOD_REASON);
+            return Some("flood");
+        }
+        // As many open as one device may: the newest goes (D124).
+        let open = st.conns.get(&device).map_or(0, Vec::len);
+        if open >= st.limiter.limits().connections {
+            let v = st.limiter.refuse_connection(&device, now);
+            limit_refused(&mut st, &device, v);
+            drop(st);
+            conn.close(
+                close::STOPPING.into(),
+                b"too many connections from this device",
+            );
+            return Some("too_many");
+        }
         st.conns
             .entry(device.clone())
             .or_default()
@@ -2286,13 +2425,19 @@ async fn remote_conn(
             // Refused before the whole body was read (a 413 or 429 from
             // the head alone, say): the rest is never wanted.
             let mut unread = false;
+            // Held while the answer goes out, so it counts as in flight
+            // (or as an open stream) until then (D124).
+            let mut _permit = None;
             let reply = match read(&state, &device, &mut recv).await {
                 Err(None) => return,
                 Err(Some(r)) => {
                     unread = true;
-                    Reply::Json(r)
+                    r
                 }
-                Ok((req, ticket)) => route(&state, &endpoint, &device, req, ticket).await,
+                Ok((req, ticket, permit)) => {
+                    _permit = Some(permit);
+                    route(&state, &endpoint, &device, req, ticket).await
+                }
             };
             match reply {
                 Reply::Json(resp) => {
@@ -2366,50 +2511,151 @@ async fn send_media(send: &mut iroh::endpoint::SendStream, m: super::light::Send
     }
 }
 
+/// Close code 4's reason (D124).
+const FLOOD_REASON: &[u8] = b"this device sent too many requests";
+
+/// A request a device's limits admitted (D124): in flight, or an open
+/// event stream, until this is dropped, however its task ends.
+struct Permit {
+    state: Shared,
+    device: String,
+    cost: super::route_table::Cost,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .limiter
+            .release(&self.device, self.cost);
+    }
+}
+
+/// What a refusal of `device`'s limits leads to (D124): a `rate_limited`
+/// audit row, the first in an hour; and on a flood, its connections
+/// closed with code 4 and a `closed` line.
+fn limit_refused(st: &mut State, device: &str, v: super::ratelimit::Verdict) {
+    let super::ratelimit::Verdict::Refused {
+        limit,
+        audit,
+        flood,
+        ..
+    } = v
+    else {
+        return;
+    };
+    if audit {
+        let _ = st
+            .store
+            .audit(Some(device), "rate_limited", None, Some(limit.name()));
+    }
+    if flood {
+        st.log.line(
+            "closed",
+            &[
+                ("id", super::gwlog::short(device)),
+                ("why", "flood".to_string()),
+            ],
+        );
+        for c in st.conns.remove(device).unwrap_or_default() {
+            if c.close_reason().is_none() {
+                st.closed_why.entry(c.stable_id()).or_insert("flood");
+            }
+            c.close(close::FLOOD.into(), FLOOD_REASON);
+        }
+    }
+}
+
+/// The 429 for a request a device's limits refused (D124): `limit` says
+/// which, and the device may try again after `retry`. Its head alone for
+/// a `HEAD`.
+fn limited(limit: super::ratelimit::Limit, retry: Duration, head: bool) -> Reply {
+    let ms = (retry.as_millis() as u64).max(1);
+    let secs = ms.div_ceil(1000);
+    let mut r = Response::error(
+        429,
+        "rate_limited",
+        &format!(
+            "this device sent too many requests; try again in {secs} second{}",
+            if secs == 1 { "" } else { "s" }
+        ),
+    );
+    r.body["error"]["class"] = json!(limit.name());
+    r.body["error"]["retry_after_ms"] = json!(ms);
+    let headers = [("retry-after", secs.to_string())];
+    let mut bytes = r.bytes_with(&headers);
+    if head {
+        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            bytes.truncate(end + 4);
+        }
+    }
+    Reply::Raw(bytes)
+}
+
 /// How long a request may take to arrive, and a photo's upload.
 const REQUEST_TIME: Duration = Duration::from_secs(30);
 const UPLOAD_TIME: Duration = Duration::from_secs(120);
 
-/// Read a device's request: its head, then its body, at most 64 KiB, for
-/// a photo's upload 5 MiB (only with room for it in the device's quota,
-/// else 429), and for a piece of a shared file 1 MiB
+/// Read a device's request: its head, then, once the device's limits
+/// admit it (D124, else 429 from the head alone), its body, at most 64
+/// KiB, for a photo's upload 5 MiB (only with room for it in the device's
+/// quota, else 429), and for a piece of a shared file 1 MiB
 /// ([`super::shares::CHUNK`]), refused (413) from its `Content-Length`
 /// before it's read. `Err(None)`: the stream ended with no request.
 async fn read(
     state: &Shared,
     device: &str,
     recv: &mut iroh::endpoint::RecvStream,
-) -> Result<(HttpRequest, Option<super::uploads::Ticket>), Option<Response>> {
+) -> Result<(HttpRequest, Option<super::uploads::Ticket>, Permit), Option<Reply>> {
     let started = Instant::now();
     let slow = || {
-        Some(Response::error(
+        Some(Reply::Json(Response::error(
             400,
             "bad_request",
             "the request took too long",
-        ))
+        )))
     };
+    let err = |r: Response| Some(Reply::Json(r));
     let head = match tokio::time::timeout(REQUEST_TIME, http::read_head(recv)).await {
         Err(_) => return Err(slow()),
         Ok(Err(http::ReadError::Closed)) => return Err(None),
-        Ok(Err(e)) => return Err(Some(e.into())),
+        Ok(Err(e)) => return Err(err(e.into())),
         Ok(Ok(h)) => h,
+    };
+    // The device's limits, from the head alone (D124).
+    let cost = super::route_table::cost_of(&head.request.method, &head.request.path);
+    let permit = {
+        let mut st = state.lock().unwrap();
+        let now = st.now();
+        match st.limiter.admit(device, cost, now) {
+            super::ratelimit::Verdict::Admit => Permit {
+                state: state.clone(),
+                device: device.to_string(),
+                cost,
+            },
+            v @ super::ratelimit::Verdict::Refused { limit, retry, .. } => {
+                limit_refused(&mut st, device, v);
+                return Err(Some(limited(limit, retry, head.request.method == "HEAD")));
+            }
+        }
     };
     let upload = super::routes::is_upload(&head.request.method, &head.request.path);
     let (max, time, ticket) = if upload {
         if head.length > http::MAX_UPLOAD {
-            return Err(Some(http::ReadError::TooLarge.into()));
+            return Err(err(http::ReadError::TooLarge.into()));
         }
         let u = state.lock().unwrap().uploads.clone();
         match u.begin(device, head.length) {
             Ok(t) => (http::MAX_UPLOAD, UPLOAD_TIME, Some(t)),
             Err(super::uploads::Refusal::Full(m)) => {
-                return Err(Some(Response::error(429, "too_many_uploads", &m)))
+                return Err(err(Response::error(429, "too_many_uploads", &m)))
             }
-            Err(_) => return Err(Some(Response::error(500, "internal", "no room"))),
+            Err(_) => return Err(err(Response::error(500, "internal", "no room"))),
         }
     } else if super::routes::is_share_piece(&head.request.method, &head.request.path) {
         if head.length > super::shares::CHUNK {
-            return Err(Some(http::ReadError::TooLarge.into()));
+            return Err(err(http::ReadError::TooLarge.into()));
         }
         (super::shares::CHUNK, UPLOAD_TIME, None)
     } else {
@@ -2419,8 +2665,8 @@ async fn read(
     match tokio::time::timeout(left, http::read_body(recv, head, max)).await {
         Err(_) => Err(slow()),
         Ok(Err(http::ReadError::Closed)) => Err(None),
-        Ok(Err(e)) => Err(Some(e.into())),
-        Ok(Ok(req)) => Ok((req, ticket)),
+        Ok(Err(e)) => Err(err(e.into())),
+        Ok(Ok(req)) => Ok((req, ticket, permit)),
     }
 }
 

@@ -264,18 +264,18 @@ impl Questioner for Asked {
     }
 }
 
-type Pending = mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<Reply>>;
+pub(super) type Pending = mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<Reply>>;
 
 /// An asker for `tap`'s session, as the owners wrap theirs, and where the
 /// terminal's side of its prompts comes out.
-fn asker(tap: &Tap) -> (Arc<dyn Asker>, Pending) {
+pub(super) fn asker(tap: &Tap) -> (Arc<dyn Asker>, Pending) {
     let slot = TapSlot::default();
     slot.set(tap.clone());
     let (tx, rx) = mpsc::unbounded_channel();
     (slot.asker(Arc::new(Terminal(tx))), rx)
 }
 
-fn edit(path: &str) -> Request {
+pub(super) fn edit(path: &str) -> Request {
     Request {
         action: "edit".into(),
         resources: vec![path.into()],
@@ -286,7 +286,10 @@ fn edit(path: &str) -> Request {
 }
 
 /// Ask `req` on a blocking thread; its reply comes out of the handle.
-fn ask_in_background(a: &Arc<dyn Asker>, req: Request) -> std::thread::JoinHandle<Reply> {
+pub(super) fn ask_in_background(
+    a: &Arc<dyn Asker>,
+    req: Request,
+) -> std::thread::JoinHandle<Reply> {
     let a = a.clone();
     std::thread::spawn(move || a.ask(&req))
 }

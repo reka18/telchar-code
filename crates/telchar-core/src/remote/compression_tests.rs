@@ -142,7 +142,9 @@ async fn a_framed_stream_is_the_sse_stream_in_fewer_bytes() {
 /// both events routes.
 #[tokio::test(flavor = "multi_thread")]
 async fn accept_decides_frames_and_everyone_else_gets_sse() {
-    let w = W::start(instant()).await;
+    // It keeps every stream it opens (24 on one device): more than a
+    // device may have open at once (D124).
+    let w = W::start_with(instant(), |o| o.limits.requests.streams = 64).await;
     w.stored("ses_a");
     let tap = w.tap("ses_a").await;
     let (_p, c) = w.phone(&["ses_a"]).await;

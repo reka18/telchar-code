@@ -81,7 +81,11 @@ pub mod phone;
 pub mod photo;
 #[cfg(feature = "remote")]
 pub mod ports;
+#[cfg(feature = "remote")]
+pub mod ratelimit;
 pub mod rebuild;
+#[cfg(feature = "remote")]
+pub mod route_table;
 #[cfg(feature = "remote")]
 pub mod routes;
 #[cfg(feature = "remote")]
@@ -111,6 +115,8 @@ mod control_tests;
 mod files_tests;
 #[cfg(all(test, feature = "remote"))]
 mod fixture_tests;
+#[cfg(all(test, unix, feature = "remote"))]
+mod limits_tests;
 #[cfg(all(test, unix, feature = "remote"))]
 mod lowdata_tests;
 #[cfg(all(test, unix, feature = "remote"))]
@@ -175,6 +181,10 @@ pub mod close {
     pub const ALPN: u32 = 2;
     /// A pairing connection when no pairing code is live.
     pub const NO_CODE: u32 = 3;
+    /// This device sent too many requests, ignoring 429s (D124): its
+    /// connections are closed, and new ones closed at once for a while.
+    /// It stays paired.
+    pub const FLOOD: u32 = 4;
 }
 
 /// The control socket, registration and locks, in [`dir`].

@@ -203,6 +203,18 @@ changes:
   handshakes) is ignored, with nothing sent back, for a minute, then
   twice as long each time, up to an hour.
 
+**A paired phone's requests are limited too** ([D124](decisions/d124.md)),
+per phone, however many times it reconnects, at numbers well above what
+you do in the app: 600 reads, then 10 a second; 120 actions (messages,
+answers, uploads, saves: everything that goes in the audit log), then one
+a second; 5 background session starts, then one every 6 minutes. At once,
+a phone may have 64 requests in flight, 16 event streams and 8
+connections. Over a limit it's told to wait (429, with how long); a phone
+that keeps going anyway (more than 600 refusals in a minute) is
+disconnected and turned away for a minute. It stays paired. Nothing to
+set: the numbers are fixed. The protocol's
+[limits](remote-protocol.md#limits) have the details.
+
 **The connection log** ([D94](../DECISIONLOG.md#d94),
 [D121](decisions/d121.md)), for when a phone can't connect: `telchar
 remote log` prints the latest lines (`-n 200` for more, `-f` to follow,
@@ -227,6 +239,9 @@ fields (a value with spaces is quoted):
 | `refused` | `id`, `why` (`revoked`, `too_many`, or `pairings_unreadable`), `path`: a device this machine knows was turned away. At most one a minute per device; the rest go in the summary. |
 | `refusals` | `from` (an address, or `relay:<url>` for ones through a relay), then counts: `unknown_key`, `revoked_key`, `no_code` (a pairing with no code live), `too_many` (too many connections open), `tls_failed`, `protocol_mismatch` (an app speaking a protocol this gateway doesn't serve), `handshake_timeout` (30 seconds), `pairings_unreadable` (any key while this machine couldn't read its pairings, past that key's own `refused` line), `limited` (over a limit), `ignored` (while backed off), and `window=60s`. Once a minute per address, so a flood writes a line a minute, not one per attempt. |
 | `refusals_more` | `addresses=N`: past 50 `refusals` lines in a minute, how many more addresses there were. |
+| `limited` | `id`, then how many of its requests each limit refused this minute: `read`, `action`, `start`, `at_once` (too many in flight, streams or connections) ([D124](decisions/d124.md)). One a minute per paired device that was refused anything, within the same 50 lines a minute as `refusals`. |
+| `limited_more` | `devices=N`: past the 50 lines, how many more devices were limited. |
+| `closed` | `id`, `why=flood`: a paired device sent more than 600 refused requests in a minute, so its connections were closed with code 4, and new ones are for a minute. |
 | `stopped` | `why`. |
 
 How a connection ended (`end=`): `closed_by_device` (with its `code`),
@@ -237,7 +252,9 @@ stopping, or a newer Telchar is taking over), `pairing_done` (a pairing
 was made), `pairing_timeout` (none made in the time a pairing connection
 has), `pairing_failed` (none made: a wrong code, say), `revoked` (revoked
 while connected), `no_code` (the pairing code went before the pairing
-began), `pairings_unreadable`, or `closed_by_gateway`.
+began), `pairings_unreadable`, `too_many` (the device already had 8
+connections open), `flood` (closed with code 4, or turned away while held
+off), or `closed_by_gateway`.
 
 Refusals through a relay are only logged: they never count towards an
 address's limit or backoff, since every phone away from your network
@@ -424,7 +441,15 @@ The audit log keeps every entry for at most 90 days, and by count
   days, so no amount of other entries can push them out.
 - **Failed pairing claims** (`claim_failed`, `claim_locked`) keep the
   newest 10,000 of their own.
-- **Every other entry** keeps the newest 10,000.
+- **Every other entry of a device** keeps that device's newest 5,000
+  ([D124](decisions/d124.md)), so one phone that floods can push out only
+  its own record, never another's. A session a phone started is recorded
+  as `grant_started`, the phone's own act, in this class; `grant_added`
+  is a grant you made at the terminal.
+- **The gateway's own entries** (no device) keep the newest 10,000.
+
+A phone over a request limit adds one `rate_limited` entry (its detail
+says which limit) the first time in an hour, so at most 24 a day.
 
 Older entries are deleted, a few thousand at a time, when the gateway or
 `telchar remote revoke` opens `remote.db`, and at most once an hour

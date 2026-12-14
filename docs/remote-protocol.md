@@ -25,6 +25,7 @@ until it's updated. The pairing link's scheme is `telchar://` (see
 - [Pairing](#pairing)
 - [The check code](#the-check-code)
 - [Paired connections](#paired-connections)
+- [Limits](#limits)
 - [Sessions](#sessions)
 - [Events](#events)
 - [Resuming](#resuming)
@@ -62,6 +63,7 @@ The machine closes a connection with these application error codes:
 | 1 | On `telchar/remote/1`: the device key isn't paired, or was just revoked. |
 | 2 | A connection whose ALPN the gateway doesn't serve. (In practice the TLS handshake already fails for an ALPN other than the two above, with `no_application_protocol`, so no connection is made.) |
 | 3 | On `telchar/pair/1`: no pairing code is live (no pairing dialog is open). |
+| 4 | On `telchar/remote/1`: this device sent too many requests, ignoring the 429s ([Limits](#limits), [D124](decisions/d124.md)). Its connections are closed, and new ones are closed at once with code 4 for 60 seconds. It stays paired: wait at least 60 seconds before connecting again, and don't treat it as unpaired. |
 
 ## Requests
 
@@ -89,12 +91,13 @@ never has one.
 
 **An answer before the body.** The machine can refuse a request from its
 head alone, before reading its body: 413 `too_large` from its
-`Content-Length`, 429 `too_many_uploads` from the device's quota, 400 for
-a bad head. It doesn't read the rest of the body, nor read and discard
-it. It sends the whole answer, finishes its side of the stream, waits
-until the device has acknowledged the answer, and then stops the request
-stream: QUIC `STOP_SENDING` with application error code 0. It never
-resets the answer's side. So:
+`Content-Length`, 429 `too_many_uploads` from the device's quota, 429
+`rate_limited` from the device's [limits](#limits), 400 for a bad head.
+It doesn't read the rest of the body, nor read and discard it. It sends
+the whole answer, finishes its side of the stream, waits until the
+device has acknowledged the answer, and then stops the request stream:
+QUIC `STOP_SENDING` with application error code 0. It never resets the
+answer's side. So:
 
 - a client that writes the body while it reads gets the whole answer, then
   its write fails with "stopped, code 0";
@@ -122,7 +125,7 @@ Every error body is:
 | `code_expired` | 410 | The pairing code is wrong, already used, or expired. |
 | `too_large` | 413 | The request is too large, or a photo is over its size or dimensions, or a media item is over the most the machine sends (20 MiB). |
 | `unsupported_type` | 415 | A photo that isn't a JPEG or PNG, or that doesn't decode as one; a shared file that isn't a document or image, or isn't the type its name says. |
-| `rate_limited` | 429 | Too many bad claims from this device key. |
+| `rate_limited` | 429 | Too many bad claims from this device key; or, from a paired device, too many requests ([Limits](#limits)): the error then has `class` and `retry_after_ms`. |
 | `too_many_uploads` | 429 | The device has as many photos waiting, or uploading, as it may; or as many shared files in progress (or the machine has). |
 | `secret` | 403 | A session's file that a secret-file guard covers ([A session's files](#a-sessions-files)). |
 | `protected` | 403 | A session's file that's one of Telchar's own, or another session's shared file or artifact. |
@@ -353,7 +356,7 @@ a grant on the session may use all of them: every grant is control.
               "media_meta", "detail_low", "tool_output", "snapshot_limit", "compression",
               "session_files", "share_upload", "artifacts", "claude_always", "agents",
               "ask_comment", "permission_mode", "permission_mode_change", "auto_blocked",
-              "step_limit_ask", "history_origin"],
+              "step_limit_ask", "history_origin", "rate_limit"],
  "relay": "https://relay.example.com/",
  "addrs": ["192.168.1.20:61823", "100.64.0.7:61823"]}
 ```
@@ -403,6 +406,7 @@ listed:
 | `auto_blocked` | Auto mode's blocks as `notice` events with `kind` `auto_blocked`, and their `tool`, `rule` and `reason` ([D113](decisions/d113.md)). |
 | `step_limit_ask` | The step limit ask ([D120](decisions/d120.md)): a `permission` event with `action: "step_limit"`, answered `once` (Yes, another block of steps) or `reject` (No, stop and summarize), with no comment ([Answering prompts](#answering-prompts)). |
 | `history_origin` | Who sent a turn that a message from another agent started ([D123](decisions/d123.md)): `origin` on its `user_message` event ([Events](#events)) and on its stored user message in the snapshot and `/messages` ([Sessions](#sessions)), the same as its `turn_start.origin`. |
+| `rate_limit` | A paired device's requests are limited per device ([Limits](#limits), [D124](decisions/d124.md)): any route may answer 429 `rate_limited` with `class` and `retry_after_ms` and a `Retry-After` header, and a device that keeps going is closed with code 4. |
 | `sessions_host` | Starting, reopening and stopping background sessions ([Background sessions](#background-sessions)). Listed only while the host can start them. |
 
 With `sessions_host`, the machine also says what a phone may start
@@ -420,6 +424,56 @@ Telchar's default.
 Features name what the machine supports, not what a grant allows: a
 device with a grant may use every one listed. Later ones include `terminal`
 and `push`.
+
+## Limits
+
+With `rate_limit` in `features` ([D124](decisions/d124.md)), a paired
+device's requests on `telchar/remote/1` are limited per device: by its
+key, shared by all its connections, so reconnecting resets nothing. The
+numbers sit well above what a person does in the app.
+
+**Token buckets,** a burst, then a steady rate, one per kind of request,
+told from the method and path alone:
+
+| Class | Routes | Burst | Then |
+|---|---|---|---|
+| `read` | Every `GET` and `HEAD` (the event streams too), `PUT …/read`, and a request for no route | 600 | 10 a second |
+| `action` | Every route that writes an audit entry: messages, aborts, undo and redo, answers, config changes, cancelling a command or an agent, photo uploads and deletes, artifact saves, a shared file's start and delete, reopening and stopping a session | 120 | 1 a second |
+| `start` | `POST /v1/sessions` (starting a background session) | 5 | 1 every 6 minutes |
+
+Opening a file (`files/open`), listing artifacts and an artifact's
+`content` are reads that also write an audit entry: each takes a `read`
+and an `action` token. A piece of a shared file (`PUT
+…/uploads/{uid}`) takes none: the share quota and the offset rule already
+bound it.
+
+**At once,** per device: at most 64 requests in flight (event streams not
+counted), at most 16 event streams open, and at most 8 connections. A
+connection past 8 is closed at once with code 0 ("try again later"); the
+gateway's limit of 256 connections in all stays.
+
+**Over a limit** the answer is 429 `rate_limited`, before the body is read
+(as a 413 is: [An answer before the body](#requests)), with a
+`Retry-After` header in whole seconds:
+
+```json
+{"error": {"code": "rate_limited",
+           "message": "this device sent too many requests; try again in 4 seconds",
+           "class": "read", "retry_after_ms": 3800}}
+```
+
+`class` is `read`, `action`, `start` or `at_once` (too many in flight or
+open); `retry_after_ms` says when a token is back (for `at_once`, 1000).
+The message is for people; act on `retry_after_ms`: wait that long, then
+send the same request again, once. Don't show an error for a read the
+app retries by itself; show the message for an action the person asked
+for. The media loader (4 at once) and the uploader (never limited) stay
+under the limits on their own.
+
+**A device that ignores its 429s:** more than 600 refusals in a minute
+and its connections are closed with [close code 4](#transport); new ones
+are closed at once with code 4 for 60 seconds. Nothing else changes: it
+stays paired, and keeps its grants.
 
 ## Sessions
 
