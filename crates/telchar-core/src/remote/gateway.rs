@@ -1523,6 +1523,30 @@ async fn accept(state: Shared, endpoint: Endpoint, incoming: iroh::endpoint::Inc
             match st.store.is_paired(&id) {
                 Ok(true) => {
                     st.guard.paired(&from, now);
+                    // Refused here, before its `connect` line (D124): a
+                    // device reconnecting while held off, or with as many
+                    // open as it may, gets a `refused` line at most once
+                    // a minute, never a pair of lines per attempt. Its
+                    // address isn't backed off: a shared one serves other
+                    // phones too. `remote_conn` checks again, for two
+                    // connections that come at once.
+                    let at = st.now();
+                    if st.limiter.held(&id, at) {
+                        refused_line(&mut st, &short, "flood", &path, false);
+                        conn.close(close::FLOOD.into(), FLOOD_REASON);
+                        return;
+                    }
+                    let open = st.conns.get(&id).map_or(0, Vec::len);
+                    if open >= st.limiter.limits().connections {
+                        let v = st.limiter.refuse_connection(&id, at);
+                        limit_refused(&mut st, &id, v);
+                        refused_line(&mut st, &short, "too_many", &path, false);
+                        conn.close(
+                            close::STOPPING.into(),
+                            b"too many connections from this device",
+                        );
+                        return;
+                    }
                     true
                 }
                 Ok(false) if st.revoked.contains(&id) => {
@@ -1741,55 +1765,30 @@ fn summarise(state: &Shared) {
     st.refused_at
         .retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
     let sums = st.guard.summaries();
-    let used = sums.len().min(budget);
-    for (event, fields) in summary_lines(sums, budget) {
-        st.log.line(event, &fields);
-    }
     // Then a line per device a request limit refused (D124), in what's
-    // left of the cap.
+    // left of the same cap.
     let limited = st.limiter.summaries();
-    for (event, fields) in limited_lines(limited, budget - used) {
+    for (event, fields) in summary_lines(sums, limited, budget) {
         st.log.line(event, &fields);
     }
     let now = st.now();
     st.limiter.forget(now);
 }
 
-/// The minute's `limited` lines (D124): one per device a request limit
-/// refused, with the counts refused, `budget` at most, then one
-/// `limited_more` for the devices left over.
-fn limited_lines(
-    sums: Vec<(String, super::ratelimit::Counts)>,
-    budget: usize,
-) -> Vec<(&'static str, Fields)> {
-    let more = sums.len().saturating_sub(budget);
-    let mut out: Vec<(&'static str, Fields)> = sums
-        .into_iter()
-        .take(budget)
-        .map(|(device, c)| {
-            let mut fields = vec![("id", super::gwlog::short(&device))];
-            fields.extend(c.fields().iter().map(|(k, v)| (*k, v.to_string())));
-            ("limited", fields)
-        })
-        .collect();
-    if more > 0 {
-        out.push((
-            "limited_more",
-            vec![("devices", more.to_string()), ("window", "60s".into())],
-        ));
-    }
-    out
-}
-
 type Fields = Vec<(&'static str, String)>;
 
-/// The minute's summary lines: one per address, `budget` at most, then one
-/// `refusals_more` for the addresses left over.
+/// The minute's summary lines: one `refusals` per address, then one
+/// `limited` per device a request limit refused (D124), `budget` at most
+/// in all, then one `refusals_more` for the addresses (and, when there
+/// are any, the devices) left over.
 fn summary_lines(
     sums: Vec<(Source, super::guard::Counts)>,
+    limited: Vec<(String, super::ratelimit::Counts)>,
     budget: usize,
 ) -> Vec<(&'static str, Fields)> {
     let more = sums.len().saturating_sub(budget);
+    let room = budget.saturating_sub(sums.len());
+    let more_devices = limited.len().saturating_sub(room);
     let mut out: Vec<(&'static str, Fields)> = sums
         .into_iter()
         .take(budget)
@@ -1800,11 +1799,18 @@ fn summary_lines(
             ("refusals", fields)
         })
         .collect();
-    if more > 0 {
-        out.push((
-            "refusals_more",
-            vec![("addresses", more.to_string()), ("window", "60s".into())],
-        ));
+    out.extend(limited.into_iter().take(room).map(|(device, c)| {
+        let mut fields = vec![("id", super::gwlog::short(&device))];
+        fields.extend(c.fields().iter().map(|(k, v)| (*k, v.to_string())));
+        ("limited", fields)
+    }));
+    if more > 0 || more_devices > 0 {
+        let mut fields = vec![("addresses", more.to_string())];
+        if more_devices > 0 {
+            fields.push(("devices", more_devices.to_string()));
+        }
+        fields.push(("window", "60s".into()));
+        out.push(("refusals_more", fields));
     }
     out
 }
@@ -2551,13 +2557,18 @@ fn limit_refused(st: &mut State, device: &str, v: super::ratelimit::Verdict) {
             .audit(Some(device), "rate_limited", None, Some(limit.name()));
     }
     if flood {
-        st.log.line(
-            "closed",
-            &[
-                ("id", super::gwlog::short(device)),
-                ("why", "flood".to_string()),
-            ],
-        );
+        // Within the minute's cap of lines (D121): a device is held off
+        // for a minute after a flood, so it has at most one a minute.
+        if st.minute_lines < SUMMARY_LINES {
+            st.minute_lines += 1;
+            st.log.line(
+                "closed",
+                &[
+                    ("id", super::gwlog::short(device)),
+                    ("why", "flood".to_string()),
+                ],
+            );
+        }
         for c in st.conns.remove(device).unwrap_or_default() {
             if c.close_reason().is_none() {
                 st.closed_why.entry(c.stable_id()).or_insert("flood");
@@ -2992,7 +3003,7 @@ mod tests {
                 Counts::default(),
             )])
             .collect();
-        let lines = summary_lines(sums.clone(), SUMMARY_LINES);
+        let lines = summary_lines(sums.clone(), vec![], SUMMARY_LINES);
         assert_eq!(lines.len(), SUMMARY_LINES + 1);
         assert!(lines[..SUMMARY_LINES].iter().all(|l| l.0 == "refusals"));
         assert_eq!(lines[0].1[0], ("from", "10.0.0.0".to_string()));
@@ -3006,18 +3017,65 @@ mod tests {
             )
         );
         // `refused` lines this minute leave less room.
-        let lines = summary_lines(sums.clone(), 10);
+        let lines = summary_lines(sums.clone(), vec![], 10);
         assert_eq!(lines.len(), 11);
         assert_eq!(lines[10].1[0].1, "111");
-        assert_eq!(summary_lines(sums, 0).len(), 1);
+        assert_eq!(summary_lines(sums, vec![], 0).len(), 1);
         // Few addresses: no `refusals_more`.
         let few = vec![(
             Source::Relay("relay:https://r.example/".into()),
             Counts::default(),
         )];
-        let lines = summary_lines(few, SUMMARY_LINES);
+        let lines = summary_lines(few, vec![], SUMMARY_LINES);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].1[0].1, "relay:https://r.example/");
+    }
+
+    // D124: the `limited` lines share the minute's cap with `refusals`;
+    // the devices past it are counted on the one `refusals_more` line.
+    #[test]
+    fn limited_lines_share_the_cap_and_the_rest_go_in_refusals_more() {
+        use super::super::ratelimit::Counts as Limited;
+        let addrs: Vec<(Source, super::super::guard::Counts)> = (0..40u8)
+            .map(|n| {
+                (
+                    Source::Ip(std::net::IpAddr::from([10, 0, 0, n])),
+                    Default::default(),
+                )
+            })
+            .collect();
+        let devices: Vec<(String, Limited)> = (0..15)
+            .map(|n| {
+                (
+                    format!("{n:02}{}", "a".repeat(62)),
+                    Limited {
+                        read: n + 1,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let lines = summary_lines(addrs.clone(), devices.clone(), SUMMARY_LINES);
+        assert_eq!(lines.len(), SUMMARY_LINES + 1, "the cap, then one more");
+        assert!(lines[..40].iter().all(|l| l.0 == "refusals"));
+        assert!(lines[40..SUMMARY_LINES].iter().all(|l| l.0 == "limited"));
+        assert_eq!(lines[40].1[0], ("id", "00aaaaaaaa".to_string()));
+        assert_eq!(lines[40].1[1], ("read", "1".to_string()));
+        assert_eq!(
+            lines[SUMMARY_LINES],
+            (
+                "refusals_more",
+                vec![
+                    ("addresses", "0".to_string()),
+                    ("devices", "5".to_string()),
+                    ("window", "60s".into())
+                ]
+            )
+        );
+        // Room for every device: no `refusals_more`.
+        let lines = summary_lines(addrs[..5].to_vec(), devices, SUMMARY_LINES);
+        assert_eq!(lines.len(), 20);
+        assert!(lines.iter().all(|l| l.0 != "refusals_more"));
     }
 
     #[test]

@@ -7,7 +7,8 @@
 /// A rate-limited kind of request (D124), each a token bucket per device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Class {
-    /// Reads: every `GET` and `HEAD`, and `PUT …/read`.
+    /// Reads: every `GET` and `HEAD`, `PUT …/read`, and throwing away a
+    /// photo not sent yet (no audit row).
     Read,
     /// Acts that write audit rows.
     Action,
@@ -178,12 +179,13 @@ impl<'a> Route<'a> {
                 | In::Agents
                 | In::Artifact(_)
                 | In::ShareStatus(_)
-                | In::MarkRead => Cost::Read,
+                | In::MarkRead
+                // A photo not sent yet thrown away: no audit row.
+                | In::DeleteAttachment(_) => Cost::Read,
                 In::Events => Cost::Stream,
                 In::FileOpen | In::Artifacts | In::ArtifactContent(_) => Cost::AuditedRead,
                 In::ArtifactSave(_)
                 | In::Attach
-                | In::DeleteAttachment(_)
                 | In::ShareBegin
                 | In::ShareDelete(_)
                 | In::Open
@@ -284,7 +286,7 @@ mod tests {
             ),
             ("POST", "/v1/sessions/ses_1/artifacts/a1/save", Cost::Action),
             ("POST", "/v1/sessions/ses_1/attachments", Cost::Action),
-            ("DELETE", "/v1/sessions/ses_1/attachments/p1", Cost::Action),
+            ("DELETE", "/v1/sessions/ses_1/attachments/p1", Cost::Read),
             ("POST", "/v1/sessions/ses_1/uploads", Cost::Action),
             ("DELETE", "/v1/sessions/ses_1/uploads/u1", Cost::Action),
             ("PUT", "/v1/sessions/ses_1/uploads/u1", Cost::Free),

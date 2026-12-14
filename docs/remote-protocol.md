@@ -437,8 +437,8 @@ told from the method and path alone:
 
 | Class | Routes | Burst | Then |
 |---|---|---|---|
-| `read` | Every `GET` and `HEAD` (the event streams too), `PUT …/read`, and a request for no route | 600 | 10 a second |
-| `action` | Every route that writes an audit entry: messages, aborts, undo and redo, answers, config changes, cancelling a command or an agent, photo uploads and deletes, artifact saves, a shared file's start and delete, reopening and stopping a session | 120 | 1 a second |
+| `read` | Every `GET` and `HEAD` (the event streams too), `PUT …/read`, `DELETE …/attachments/{aid}` (a photo not sent yet, thrown away), and a request for no route | 600 | 10 a second |
+| `action` | Every other route that writes an audit entry: messages, aborts, undo and redo, answers, background, config changes, cancelling a command or an agent, photo uploads, artifact saves, a shared file's start and delete, reopening and stopping a session | 120 | 1 a second |
 | `start` | `POST /v1/sessions` (starting a background session) | 5 | 1 every 6 minutes |
 
 Opening a file (`files/open`), listing artifacts and an artifact's

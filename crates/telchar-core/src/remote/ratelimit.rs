@@ -245,7 +245,7 @@ impl Limiter {
 
     /// Admit a request of `cost` from `device` at `now`, or refuse it.
     pub fn admit(&mut self, device: &str, cost: Cost, now: Instant) -> Verdict {
-        let limits = self.limits.clone();
+        let limits = &self.limits;
         let d = self
             .devices
             .entry(device.to_string())
@@ -256,7 +256,7 @@ impl Limiter {
             d.in_flight >= limits.in_flight
         };
         if full {
-            return refuse(d, &limits, Limit::AtOnce, Duration::from_secs(1), now);
+            return refuse(d, limits, Limit::AtOnce, Duration::from_secs(1), now);
         }
         // Every bucket is checked before any token is taken, so a refusal
         // costs none.
@@ -266,7 +266,7 @@ impl Limiter {
             let tat = (*d.tat(*c)).max(now) + rate.every;
             let ahead = tat.saturating_duration_since(now);
             if ahead > rate.span() {
-                return refuse(d, &limits, Limit::Class(*c), ahead - rate.span(), now);
+                return refuse(d, limits, Limit::Class(*c), ahead - rate.span(), now);
             }
             next[i] = (*c, tat);
         }
@@ -295,12 +295,11 @@ impl Limiter {
     /// A connection from `device` refused because it had as many open as
     /// it may: counted as an `at_once` refusal (`Refused`, never `Admit`).
     pub fn refuse_connection(&mut self, device: &str, now: Instant) -> Verdict {
-        let limits = self.limits.clone();
         let d = self
             .devices
             .entry(device.to_string())
             .or_insert_with(|| Device::new(now));
-        refuse(d, &limits, Limit::AtOnce, Duration::from_secs(1), now)
+        refuse(d, &self.limits, Limit::AtOnce, Duration::from_secs(1), now)
     }
 
     /// Whether `device` is held off at `now` (its connections are closed

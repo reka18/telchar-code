@@ -236,12 +236,11 @@ fields (a value with spaces is quoted):
 | `connect` | `id` (the device's short id), `alpn` (`remote` or `pair`), `path`: `direct:<address>` or `relay:<url>`. For paired devices, and pairings while a code is live. |
 | `path` | `id`, `from`, `to`: the path carrying the connection's data changed (from the relay to a direct address, say). `lagged=N` with `to` the path now, when changes were missed. At most 10 a minute per connection; past that, one `changes=N window=60s` line for the rest. |
 | `disconnect` | `id`, `alpn`, `end` (below), `code` (a number, never text: the device's own close code with `closed_by_device`, or the QUIC transport error code with `error: transport` and `error: transport_closed`, such as 376, TLS's `no_application_protocol`), `after` (how long it lasted: `5m12s`), `path` (the one it ended on). |
-| `refused` | `id`, `why` (`revoked`, `too_many`, or `pairings_unreadable`), `path`: a device this machine knows was turned away. At most one a minute per device; the rest go in the summary. |
+| `refused` | `id`, `why` (`revoked`, `too_many` (the gateway, or this device, had as many connections open as it may), `flood` (held off for a minute after sending too many requests, [D124](decisions/d124.md)), or `pairings_unreadable`), `path`: a device this machine knows was turned away. At most one a minute per device; the rest go in the summary. |
 | `refusals` | `from` (an address, or `relay:<url>` for ones through a relay), then counts: `unknown_key`, `revoked_key`, `no_code` (a pairing with no code live), `too_many` (too many connections open), `tls_failed`, `protocol_mismatch` (an app speaking a protocol this gateway doesn't serve), `handshake_timeout` (30 seconds), `pairings_unreadable` (any key while this machine couldn't read its pairings, past that key's own `refused` line), `limited` (over a limit), `ignored` (while backed off), and `window=60s`. Once a minute per address, so a flood writes a line a minute, not one per attempt. |
-| `refusals_more` | `addresses=N`: past 50 `refusals` lines in a minute, how many more addresses there were. |
-| `limited` | `id`, then how many of its requests each limit refused this minute: `read`, `action`, `start`, `at_once` (too many in flight, streams or connections) ([D124](decisions/d124.md)). One a minute per paired device that was refused anything, within the same 50 lines a minute as `refusals`. |
-| `limited_more` | `devices=N`: past the 50 lines, how many more devices were limited. |
-| `closed` | `id`, `why=flood`: a paired device sent more than 600 refused requests in a minute, so its connections were closed with code 4, and new ones are for a minute. |
+| `limited` | `id`, then how many of its requests each limit refused this minute: `read`, `action`, `start`, `at_once` (too many in flight, streams or connections) ([D124](decisions/d124.md)). One a minute per paired device that was refused anything, after the `refusals` lines and within the same 50 lines a minute. |
+| `refusals_more` | `addresses=N`: past 50 `refusals` and `limited` lines in a minute, how many more addresses there were; and `devices=N`, how many more devices were limited, when there were any. |
+| `closed` | `id`, `why=flood`: a paired device sent more than 600 refused requests in a minute, so its connections were closed with code 4, and new ones are for a minute (each with its `refused why=flood` line, one a minute). Counts towards the 50 lines a minute. |
 | `stopped` | `why`. |
 
 How a connection ended (`end=`): `closed_by_device` (with its `code`),
@@ -253,8 +252,9 @@ was made), `pairing_timeout` (none made in the time a pairing connection
 has), `pairing_failed` (none made: a wrong code, say), `revoked` (revoked
 while connected), `no_code` (the pairing code went before the pairing
 began), `pairings_unreadable`, `too_many` (the device already had 8
-connections open), `flood` (closed with code 4, or turned away while held
-off), or `closed_by_gateway`.
+connections open; usually it gets a `refused` line instead, before any
+`connect`), `flood` (closed with code 4 after too many requests), or
+`closed_by_gateway`.
 
 Refusals through a relay are only logged: they never count towards an
 address's limit or backoff, since every phone away from your network

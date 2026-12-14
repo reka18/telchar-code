@@ -110,16 +110,18 @@ async fn over_a_limit_is_429_with_the_class_and_retry_after() {
     }
     let r = raw(&c, "GET", "/v1/machine").await;
     assert_eq!(r.status, 429);
-    assert_eq!(r.header("retry-after"), Some("3600"));
     let e = &json_of(&r)["error"];
     assert_eq!(e["code"], "rate_limited");
     assert_eq!(e["class"], "read");
-    // An hour from the first read, less the moments since.
+    // An hour from the first read, less the moments since; the header
+    // and the message in whole seconds, rounded up.
     let ms = e["retry_after_ms"].as_u64().unwrap();
     assert!((3_590_000..=3_600_000).contains(&ms), "{ms}");
+    let secs = ms.div_ceil(1000).to_string();
+    assert_eq!(r.header("retry-after"), Some(secs.as_str()));
     assert_eq!(
         e["message"],
-        "this device sent too many requests; try again in 3600 seconds"
+        format!("this device sent too many requests; try again in {secs} seconds")
     );
     // A file's HEAD is a read too: its head alone, with the header.
     let r = raw(&c, "HEAD", "/v1/sessions/ses_a/files/open?path=a.txt").await;
@@ -221,12 +223,16 @@ async fn a_device_that_ignores_its_429s_is_closed_with_code_4_and_held_off() {
     let d = w.store().device(&p.id()).unwrap().unwrap();
     assert!(d.revoked.is_none());
     assert_eq!(d.grants.len(), 1);
-    // Held off: a new connection is closed at once with code 4.
-    let again = w.connect(&p).await;
-    let code = tokio::time::timeout(WAIT, phone::close_code(&again))
-        .await
-        .unwrap();
-    assert_eq!(code, Some(close::FLOOD as u64));
+    // Held off: each new connection is closed at once with code 4, and
+    // however many come, the log gets one `refused` line a minute for
+    // them, never a `connect` and `disconnect` each.
+    for _ in 0..6 {
+        let again = w.connect(&p).await;
+        let code = tokio::time::timeout(WAIT, phone::close_code(&again))
+            .await
+            .unwrap();
+        assert_eq!(code, Some(close::FLOOD as u64));
+    }
     // Another device isn't.
     let (_q, d2) = w.phone(&[]).await;
     assert_eq!(get(&d2, "/v1/machine").await.status, 200);
@@ -236,6 +242,17 @@ async fn a_device_that_ignores_its_429s_is_closed_with_code_4_and_held_off() {
     assert_eq!(get(&back, "/v1/machine").await.status, 200);
     assert_eq!(get(&back, "/v1/sessions/ses_a").await.status, 200);
     let short = gwlog::short(&p.id());
+    let refused: Vec<gwlog::Entry> = lines(&log, "refused")
+        .into_iter()
+        .filter(|e| e.get("id") == Some(short.as_str()))
+        .collect();
+    assert_eq!(refused.len(), 1, "one line for six held off");
+    assert_eq!(refused[0].get("why"), Some("flood"));
+    let connects = lines(&log, "connect")
+        .iter()
+        .filter(|e| e.get("id") == Some(short.as_str()))
+        .count();
+    assert_eq!(connects, 3, "the first two and the one served after");
     let closed = lines(&log, "closed");
     assert_eq!(closed.len(), 1, "one line for the flood");
     assert_eq!(closed[0].get("id"), Some(short.as_str()));
@@ -247,9 +264,10 @@ async fn a_device_that_ignores_its_429s_is_closed_with_code_4_and_held_off() {
         .filter(|e| e.get("id") == Some(short.as_str()))
         .filter_map(|e| e.get("end").map(String::from))
         .collect();
-    assert!(
-        ends.iter().filter(|e| *e == "flood").count() >= 3,
-        "the two closed and the one held off end flood: {ends:?}"
+    assert_eq!(
+        ends.iter().filter(|e| *e == "flood").count(),
+        2,
+        "the two the flood closed: {ends:?}"
     );
 }
 
@@ -258,15 +276,29 @@ async fn a_device_that_ignores_its_429s_is_closed_with_code_4_and_held_off() {
 #[tokio::test(flavor = "multi_thread")]
 async fn too_many_connections_from_one_device_close_the_newest_with_code_0() {
     let clock = TestClock::default();
-    let (w, _log) = gateway(&clock, |l| l.connections = 2).await;
+    let (w, log) = gateway(&clock, |l| l.connections = 2).await;
     let (p, c1) = w.phone(&[]).await;
     let c2 = w.connect(&p).await;
     assert_eq!(get(&c2, "/v1/machine").await.status, 200);
-    let c3 = w.connect(&p).await;
-    let code = tokio::time::timeout(WAIT, phone::close_code(&c3))
-        .await
-        .unwrap();
-    assert_eq!(code, Some(close::STOPPING as u64));
+    for _ in 0..4 {
+        let c3 = w.connect(&p).await;
+        let code = tokio::time::timeout(WAIT, phone::close_code(&c3))
+            .await
+            .unwrap();
+        assert_eq!(code, Some(close::STOPPING as u64));
+    }
+    // One `refused` line a minute, never a `connect` for each.
+    let short = gwlog::short(&p.id());
+    let mine = |event: &str| -> Vec<gwlog::Entry> {
+        lines(&log, event)
+            .into_iter()
+            .filter(|e| e.get("id") == Some(short.as_str()))
+            .collect()
+    };
+    let refused = mine("refused");
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].get("why"), Some("too_many"));
+    assert_eq!(mine("connect").len(), 2);
     assert_eq!(get(&c1, "/v1/machine").await.status, 200);
     assert_eq!(get(&c2, "/v1/machine").await.status, 200);
     // Another device isn't counted with it.
@@ -474,8 +506,10 @@ async fn a_phone_started_session_is_grant_started_and_starts_are_limited() {
 /// What a phone really sends (from the protocol): connecting with a few
 /// sessions, their snapshots and event streams, a fast history scroll with
 /// its media, read marks, a prompt and a permission answer, a few files
-/// and artifacts, then a reconnect and the same again. Nothing is limited,
-/// at the real numbers.
+/// and artifacts, then a reconnect and the same again, the first
+/// connection's streams still open (as a phone switching networks leaves
+/// them, until QUIC finds the old connection dead). Nothing is limited, at
+/// the real numbers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_normal_phone_session_never_hits_a_limit() {
     let w = W::start(instant()).await;
@@ -489,6 +523,7 @@ async fn a_normal_phone_session_never_hits_a_limit() {
     let (p, c) = w.phone(&sessions).await;
     let mut statuses: Vec<(String, u16)> = Vec::new();
     let mut seen = |what: &str, status: u16| statuses.push((what.to_string(), status));
+    let mut kept = Vec::new();
     for round in 0..2 {
         let c = if round == 0 {
             c.clone()
@@ -562,13 +597,58 @@ async fn a_normal_phone_session_never_hits_a_limit() {
             seen("answer", r.status);
             assert_eq!(asking.join().unwrap(), Reply::Once(None));
         }
-        drop(followed);
-        c.close(0u32.into(), b"backgrounded");
+        // Not closed: still open when the phone connects again.
+        kept.push((c, followed));
     }
     let limited: Vec<&(String, u16)> = statuses.iter().filter(|(_, s)| *s == 429).collect();
     assert!(limited.is_empty(), "limited: {limited:?}");
     assert!(statuses.len() > 350, "{} requests", statuses.len());
     assert!(statuses.contains(&("message".to_string(), 202)));
     assert!(statuses.contains(&("answer".to_string(), 200)));
+    drop(kept);
+    w.stop().await;
+}
+
+/// D124's 16 streams at once, with a phone following 8 sessions (9
+/// streams) that connects again before its old connection is seen dead:
+/// the new connection gets 7 streams, then 429 `at_once` (try again in a
+/// second), until the old connection's streams end. The gateway doesn't
+/// close a device's older connection when it connects again; a phone that
+/// vanished keeps its streams until QUIC's idle timeout ends the
+/// connection (30 seconds).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_following_8_sessions_that_reconnects_waits_for_its_old_streams() {
+    let w = W::start(instant()).await;
+    let sessions = [
+        "ses_a", "ses_b", "ses_c", "ses_d", "ses_e", "ses_f", "ses_g", "ses_h",
+    ];
+    for s in sessions {
+        w.stored(s);
+    }
+    let (p, old) = w.phone(&sessions).await;
+    let follow = |c: iroh::endpoint::Connection| async move {
+        let mut got = vec![stream(&c, "/v1/events", None).await];
+        for s in sessions {
+            got.push(stream(&c, &format!("/v1/sessions/{s}/events"), None).await);
+        }
+        got
+    };
+    let first = follow(old.clone()).await;
+    assert!(first.iter().all(|e| e.status == 200));
+    let new = w.connect(&p).await;
+    let second = follow(new.clone()).await;
+    let statuses: Vec<u16> = second.iter().map(|e| e.status).collect();
+    assert_eq!(statuses, [200, 200, 200, 200, 200, 200, 200, 429, 429]);
+    assert_eq!(second[7].body["error"]["class"], "at_once");
+    assert_eq!(second[7].body["error"]["retry_after_ms"], 1000);
+    // The old connection is still served: nothing closed it.
+    assert_eq!(get(&old, "/v1/machine").await.status, 200);
+    // Once it ends (here closed; a vanished phone's after QUIC's idle
+    // timeout), the retries go through.
+    old.close(0u32.into(), b"gone");
+    drop(first);
+    eventually(|| async { stream(&new, "/v1/sessions/ses_h/events", None).await.status == 200 })
+        .await;
+    drop(second);
     w.stop().await;
 }
