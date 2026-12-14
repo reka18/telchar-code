@@ -475,7 +475,17 @@ async fn stored_rules_still_deny_after_the_creator_is_deleted() {
     })
     .await;
     r.kill(&w.db).await;
-    w.db.delete(&creator).unwrap();
+    // A stopped tick's lease work may still be writing (#386): the delete
+    // waits its turn. Should it fail, say how long it waited (at once: a
+    // refused upgrade; after the retry: a long holder) and who held what.
+    let t = Instant::now();
+    if let Err(e) = w.db.delete(&creator) {
+        panic!(
+            "deleting the creator failed after {:?}: {e:#}\n{}",
+            t.elapsed(),
+            w.writers()
+        );
+    }
     w.db.release_session(&child, "other").unwrap();
     w.stale();
     w.runner().tick().await.unwrap();
