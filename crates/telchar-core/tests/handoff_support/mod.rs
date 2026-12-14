@@ -309,6 +309,56 @@ impl World {
         );
     }
 
+    /// Who holds or last held a lease on the database, and each run's
+    /// phase: what a test prints when a write finds the database locked.
+    pub fn writers(&self) -> String {
+        let now = telchar_core::store::now();
+        let dump = |sql: &str| -> String {
+            self.db
+                .with_conn(|c| {
+                    let mut st = c.prepare(sql)?;
+                    let rows = st
+                        .query_map([], |r| {
+                            Ok(format!(
+                                "{} {} (expires in {} ms)",
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)? - now
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(rows.join("; "))
+                })
+                .unwrap_or_else(|e| format!("unreadable: {e:#}"))
+        };
+        let runs = self
+            .db
+            .with_conn(|c| {
+                let mut st = c.prepare(
+                    "SELECT automation_id, run, phase, updated FROM automation_run ORDER BY automation_id, run",
+                )?;
+                let rows = st
+                    .query_map([], |r| {
+                        Ok(format!(
+                            "{} run {} {} (updated {} ms ago)",
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            now - r.get::<_, i64>(3)?
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows.join("; "))
+            })
+            .unwrap_or_else(|e| format!("unreadable: {e:#}"));
+        format!(
+            "turn leases: [{}]\nscheduler lease: [{}]\nruns: [{}]",
+            dump("SELECT session_id, holder, expires FROM session_lease"),
+            dump("SELECT name, holder, expires FROM automation_lease"),
+            runs
+        )
+    }
+
     pub fn sql<P: rusqlite::Params>(&self, sql: &str, p: P) {
         self.db.with_conn(|c| Ok(c.execute(sql, p)?)).unwrap();
     }

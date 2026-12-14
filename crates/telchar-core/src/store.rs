@@ -505,7 +505,10 @@ impl std::fmt::Display for ValueTooLarge {
 impl std::error::Error for ValueTooLarge {}
 
 /// Run a write transaction, retrying for a while when another connection
-/// holds the write lock past the busy timeout.
+/// holds the write lock past the busy timeout. Only a busy database is
+/// retried; any other error is returned at once. `f` ends its transaction
+/// before it returns an error (a dropped [`rusqlite::Transaction`] rolls
+/// back), so no lock is held while this sleeps between tries.
 fn retry_busy<T>(mut f: impl FnMut() -> rusqlite::Result<T>) -> Result<T> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -704,6 +707,25 @@ impl Store {
         f(&conn)
     }
 
+    /// Run `f` in a write transaction that takes the write lock first
+    /// (`BEGIN IMMEDIATE`), retried as [`retry_busy`] retries while another
+    /// connection (another process, an automation runner, a stopped
+    /// turn's lease work) holds it; `f` may run more than once. Every write
+    /// a user can make goes through here, as appends do, so it waits its
+    /// turn rather than failing with "database is locked" (#386).
+    pub(crate) fn write<T>(
+        &self,
+        mut f: impl FnMut(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        let mut conn = self.conn.lock().unwrap();
+        retry_busy(|| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let r = f(&tx)?;
+            tx.commit()?;
+            Ok(r)
+        })
+    }
+
     /// The database file, or `None` for an in-memory store.
     pub fn path(&self) -> Option<PathBuf> {
         self.conn
@@ -762,12 +784,14 @@ impl Store {
     }
 
     pub fn create(&self, info: &Info) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO session (id, directory, title, agent, model, parent_id, created, updated, usage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![info.id, info.directory, info.title, info.agent, info.model, info.parent_id, info.created, info.updated, serde_json::to_string(&info.usage)?],
-        )?;
-        Ok(())
+        let usage = serde_json::to_string(&info.usage)?;
+        self.write(|c| {
+            c.execute(
+                "INSERT INTO session (id, directory, title, agent, model, parent_id, created, updated, usage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![info.id, info.directory, info.title, info.agent, info.model, info.parent_id, info.created, info.updated, usage],
+            )?;
+            Ok(())
+        })
     }
 
     fn row(r: &rusqlite::Row) -> rusqlite::Result<Info> {
@@ -1059,12 +1083,13 @@ impl Store {
     /// Keep `bytes` as a blob `owner` references (a job's result), and
     /// return its hash; `None` past [`crate::blob::MAX_BYTES`].
     pub fn put_blob(&self, owner: &str, bytes: &[u8], mime: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
-        let Some(h) = crate::blob::put(&conn, bytes, mime)? else {
-            return Ok(None);
-        };
-        crate::blob::record_refs(&conn, owner, 0, &[h.clone()].into())?;
-        Ok(Some(h))
+        self.write(|c| {
+            let Some(h) = crate::blob::put(c, bytes, mime).map_err(sql_err)? else {
+                return Ok(None);
+            };
+            crate::blob::record_refs(c, owner, 0, &[h.clone()].into()).map_err(sql_err)?;
+            Ok(Some(h))
+        })
     }
 
     /// A blob's type and bytes, if it is still kept.
@@ -1075,45 +1100,43 @@ impl Store {
 
     /// Drop every reference `owner` holds, and the blobs nothing else names.
     pub fn release_blobs(&self, owner: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        crate::blob::release(&conn, owner, None)
+        self.write(|c| crate::blob::release(c, owner, None).map_err(sql_err))
     }
 
     /// Move session `id`'s inline media (records written inline, before the
     /// blob store or with it off) into blobs, whatever `media.blob` says:
     /// an offline backfill. Returns how many records were rewritten.
     pub fn migrate_media(&self, id: &str) -> Result<usize> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let rows: Vec<(i64, String)> = {
-            let mut stmt = tx.prepare(
-                "SELECT seq, body FROM record WHERE session_id = ?1 AND body LIKE '%\"base64\"%' ORDER BY seq",
-            )?;
-            let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let mut moved = 0;
-        for (seq, body) in rows {
-            let Ok(mut record) = serde_json::from_str::<Record>(&body) else {
-                continue;
+        self.write(|tx| {
+            let rows: Vec<(i64, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT seq, body FROM record WHERE session_id = ?1 AND body LIKE '%\"base64\"%' ORDER BY seq",
+                )?;
+                let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
             };
-            if !crate::blob::has_inline(&record) {
-                continue;
+            let mut moved = 0;
+            for (seq, body) in rows {
+                let Ok(mut record) = serde_json::from_str::<Record>(&body) else {
+                    continue;
+                };
+                if !crate::blob::has_inline(&record) {
+                    continue;
+                }
+                let hashes = crate::blob::externalize(tx, &mut record).map_err(sql_err)?;
+                let stored = serde_json::to_string(&record).map_err(|e| sql_err(e.into()))?;
+                if stored == body {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE record SET body = ?3 WHERE session_id = ?1 AND seq = ?2",
+                    params![id, seq, stored],
+                )?;
+                crate::blob::record_refs(tx, id, seq, &hashes).map_err(sql_err)?;
+                moved += 1;
             }
-            let hashes = crate::blob::externalize(&tx, &mut record)?;
-            let stored = serde_json::to_string(&record)?;
-            if stored == body {
-                continue;
-            }
-            tx.execute(
-                "UPDATE record SET body = ?3 WHERE session_id = ?1 AND seq = ?2",
-                params![id, seq, stored],
-            )?;
-            crate::blob::record_refs(&tx, id, seq, &hashes)?;
-            moved += 1;
-        }
-        tx.commit()?;
-        Ok(moved)
+            Ok(moved)
+        })
     }
 
     /// The seq of session `id`'s newest record, at or below `upto`, that
@@ -1247,13 +1270,14 @@ impl Store {
 
     /// Give up the turn lease if `holder` has it.
     pub fn release_session(&self, id: &str, holder: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(LEASE_TABLE)?;
-        conn.execute(
-            "DELETE FROM session_lease WHERE session_id = ?1 AND holder = ?2",
-            params![id, holder],
-        )?;
-        Ok(())
+        self.write(|c| {
+            c.execute_batch(LEASE_TABLE)?;
+            c.execute(
+                "DELETE FROM session_lease WHERE session_id = ?1 AND holder = ?2",
+                params![id, holder],
+            )?;
+            Ok(())
+        })
     }
 
     /// Who is running a turn in the session now (an unexpired lease).
@@ -1326,79 +1350,81 @@ impl Store {
     }
 
     pub fn set_title(&self, id: &str, title: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE session SET title = ?2 WHERE id = ?1",
-            params![id, title],
-        )?;
-        Ok(())
+        self.write(|c| {
+            c.execute(
+                "UPDATE session SET title = ?2 WHERE id = ?1",
+                params![id, title],
+            )?;
+            Ok(())
+        })
     }
 
     /// Move session `id` (and its child sessions) to `directory`, where it
     /// is resumed from now on. False when there is no such session.
     pub fn set_directory(&self, id: &str, directory: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let n = conn.execute(
-            "WITH RECURSIVE family(id) AS (
-                SELECT ?1 UNION SELECT s.id FROM session s JOIN family f ON s.parent_id = f.id
-            ) UPDATE session SET directory = ?2 WHERE id IN family",
-            params![id, directory],
-        )?;
+        let n = self.write(|c| {
+            c.execute(
+                "WITH RECURSIVE family(id) AS (
+                    SELECT ?1 UNION SELECT s.id FROM session s JOIN family f ON s.parent_id = f.id
+                ) UPDATE session SET directory = ?2 WHERE id IN family",
+                params![id, directory],
+            )
+        })?;
         Ok(n > 0)
     }
 
     /// Record a switch of agent and model, so a reopened session keeps them.
     pub fn set_selection(&self, id: &str, agent: &str, model: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE session SET agent = ?2, model = ?3 WHERE id = ?1",
-            params![id, agent, model],
-        )?;
-        Ok(())
+        self.write(|c| {
+            c.execute(
+                "UPDATE session SET agent = ?2, model = ?3 WHERE id = ?1",
+                params![id, agent, model],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn set_usage(&self, id: &str, usage: &Usage) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE session SET usage = ?2 WHERE id = ?1",
-            params![id, serde_json::to_string(usage)?],
-        )?;
-        Ok(())
+        let usage = serde_json::to_string(usage)?;
+        self.write(|c| {
+            c.execute(
+                "UPDATE session SET usage = ?2 WHERE id = ?1",
+                params![id, usage],
+            )?;
+            Ok(())
+        })
     }
 
     /// Delete a session and, recursively, its child sessions, with each
     /// one's bucket beside the database (its shared files, D105, and its
     /// artifacts, D106; see [`crate::session_bucket`]) and the bucket's
-    /// index ([`crate::artifact`]).
+    /// index ([`crate::artifact`]). The rows go in one transaction, all or
+    /// none, the children's first.
     pub fn delete(&self, id: &str) -> Result<bool> {
-        // The lock is released before recursing; std's Mutex is not reentrant.
-        let children: Vec<String> = {
-            let conn = self.conn.lock().unwrap();
-            let mut stmt = conn.prepare("SELECT id FROM session WHERE parent_id = ?1")?;
-            let rows = stmt
-                .query_map([id], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
-            rows
-        };
-        for c in children {
-            self.delete(&c)?;
-        }
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(META_TABLE)?;
-        conn.execute("DELETE FROM session_meta WHERE session_id = ?1", [id])?;
-        conn.execute_batch(CONTEXT_TABLE)?;
-        conn.execute("DELETE FROM session_context WHERE session_id = ?1", [id])?;
-        crate::blob::release(&conn, id, None)?;
-        // Its bucket's index (D106): the bucket itself goes below.
-        crate::artifact::forget(&conn, id)?;
-        let gone = conn.execute("DELETE FROM session WHERE id = ?1", [id])? > 0;
-        drop(conn);
-        // The bucket goes after the rows, best effort: a bucket that can't
+        let (family, gone) = self.write(|c| {
+            let family = family_of(c, id)?;
+            c.execute_batch(META_TABLE)?;
+            c.execute_batch(CONTEXT_TABLE)?;
+            let mut gone = false;
+            for s in &family {
+                c.execute("DELETE FROM session_meta WHERE session_id = ?1", [s])?;
+                c.execute("DELETE FROM session_context WHERE session_id = ?1", [s])?;
+                crate::blob::release(c, s, None).map_err(sql_err)?;
+                // Its bucket's index (D106): the bucket itself goes below.
+                crate::artifact::forget(c, s)?;
+                gone = c.execute("DELETE FROM session WHERE id = ?1", [s])? > 0;
+            }
+            Ok((family, gone))
+        })?;
+        // The buckets go after the rows, best effort: a bucket that can't
         // be deleted now is swept when its clock runs out, and never keeps
         // a parent's row behind (there's no log to note it in that every
         // frontend shows, so it isn't reported).
         if let Some(db) = self.path() {
-            let _ = crate::session_bucket::Buckets::beside(&db).delete(id);
+            let buckets = crate::session_bucket::Buckets::beside(&db);
+            for s in &family {
+                let _ = buckets.delete(s);
+            }
         }
         Ok(gone)
     }
@@ -1406,20 +1432,21 @@ impl Store {
     /// Keep `value` with session `id` under `key` (`None` removes it). The
     /// session need not be stored yet.
     pub fn set_meta(&self, id: &str, key: &str, value: Option<&str>) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(META_TABLE)?;
-        match value {
-            Some(v) => conn.execute(
-                "INSERT INTO session_meta (session_id, key, value) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(session_id, key) DO UPDATE SET value = ?3",
-                params![id, key, v],
-            )?,
-            None => conn.execute(
-                "DELETE FROM session_meta WHERE session_id = ?1 AND key = ?2",
-                params![id, key],
-            )?,
-        };
-        Ok(())
+        self.write(|c| {
+            c.execute_batch(META_TABLE)?;
+            match value {
+                Some(v) => c.execute(
+                    "INSERT INTO session_meta (session_id, key, value) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(session_id, key) DO UPDATE SET value = ?3",
+                    params![id, key, v],
+                )?,
+                None => c.execute(
+                    "DELETE FROM session_meta WHERE session_id = ?1 AND key = ?2",
+                    params![id, key],
+                )?,
+            };
+            Ok(())
+        })
     }
 
     /// What [`Store::set_meta`] kept with session `id` under `key`. A
@@ -1454,25 +1481,27 @@ impl Store {
             }
             .into());
         }
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(CONTEXT_TABLE)?;
-        conn.execute(
-            "INSERT INTO session_context (session_id, key, value, removed) VALUES (?1, ?2, ?3, 0)
-             ON CONFLICT(session_id, key) DO UPDATE SET value = ?3, removed = 0",
-            params![id, key, json],
-        )?;
-        Ok(())
+        self.write(|c| {
+            c.execute_batch(CONTEXT_TABLE)?;
+            c.execute(
+                "INSERT INTO session_context (session_id, key, value, removed) VALUES (?1, ?2, ?3, 0)
+                 ON CONFLICT(session_id, key) DO UPDATE SET value = ?3, removed = 0",
+                params![id, key, json],
+            )?;
+            Ok(())
+        })
     }
 
     /// Detach the context under `key`; the model is told it no longer applies.
     pub fn remove_context(&self, id: &str, key: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(CONTEXT_TABLE)?;
-        conn.execute(
-            "UPDATE session_context SET value = NULL, removed = 1 WHERE session_id = ?1 AND key = ?2",
-            params![id, key],
-        )?;
-        Ok(())
+        self.write(|c| {
+            c.execute_batch(CONTEXT_TABLE)?;
+            c.execute(
+                "UPDATE session_context SET value = NULL, removed = 1 WHERE session_id = ?1 AND key = ?2",
+                params![id, key],
+            )?;
+            Ok(())
+        })
     }
 
     /// The context attached to session `id`, by key; with `removed`, the
@@ -1565,17 +1594,17 @@ impl Store {
         }
         for c in self.context(from, true)? {
             if c.removed {
-                let conn = self.conn.lock().unwrap();
-                conn.execute(
-                    "INSERT INTO session_context (session_id, key, value, removed) VALUES (?1, ?2, NULL, 1)",
-                    params![to, c.key],
-                )?;
+                self.write(|conn| {
+                    conn.execute(
+                        "INSERT INTO session_context (session_id, key, value, removed) VALUES (?1, ?2, NULL, 1)",
+                        params![to, c.key],
+                    )
+                })?;
             } else {
                 self.put_context(to, &c.key, &c.value)?;
             }
         }
-        {
-            let conn = self.conn.lock().unwrap();
+        self.write(|conn| {
             conn.execute_batch(META_TABLE)?;
             // The parent's billing split, origin, archiving and read state
             // are not the fork's.
@@ -1594,8 +1623,8 @@ impl Store {
                     VIEWED_META,
                     OUTCOME_META
                 ],
-            )?;
-        }
+            )
+        })?;
         let origin = crate::fork::Origin {
             session: from.to_string(),
             boundary,
@@ -1746,12 +1775,14 @@ impl Store {
     /// Take the fork notice still owed to session `id`: true once, the
     /// first time after it was forked.
     pub fn take_fork_notice(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(META_TABLE)?;
-        Ok(conn.execute(
-            "DELETE FROM session_meta WHERE session_id = ?1 AND key = ?2",
-            params![id, crate::fork::NOTICE_META],
-        )? > 0)
+        let n = self.write(|c| {
+            c.execute_batch(META_TABLE)?;
+            c.execute(
+                "DELETE FROM session_meta WHERE session_id = ?1 AND key = ?2",
+                params![id, crate::fork::NOTICE_META],
+            )
+        })?;
+        Ok(n > 0)
     }
 
     pub fn export(&self, id: &str) -> Result<Export> {
@@ -1766,39 +1797,39 @@ impl Store {
         if self.get(&e.info.id)?.is_some() {
             return Err(anyhow!("session {} already exists", e.info.id));
         }
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO session (id, directory, title, agent, model, parent_id, created, updated, usage) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8)",
-            params![e.info.id, e.info.directory, e.info.title, e.info.agent, e.info.model, e.info.created, e.info.updated, serde_json::to_string(&e.info.usage)?],
-        )?;
+        let usage = serde_json::to_string(&e.info.usage)?;
         let blobs = self.media_blob();
-        for en in &e.entries {
-            // References carried in never reach blobs this session didn't
-            // hold: they read as unavailable. Its own inline media becomes
-            // blobs it references.
-            let mut record = en.record.clone();
-            if !crate::blob::hashes(&record).is_empty() {
-                crate::blob::resolve(&mut record, &Default::default());
-            }
-            let hashes = if blobs {
-                crate::blob::externalize(&tx, &mut record)?
-            } else {
-                Default::default()
-            };
+        self.write(|tx| {
             tx.execute(
-                "INSERT INTO record (session_id, seq, created, body) VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    e.info.id,
-                    en.seq,
-                    en.created,
-                    serde_json::to_string(&record)?
-                ],
+                "INSERT INTO session (id, directory, title, agent, model, parent_id, created, updated, usage) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8)",
+                params![e.info.id, e.info.directory, e.info.title, e.info.agent, e.info.model, e.info.created, e.info.updated, usage],
             )?;
-            crate::blob::record_refs(&tx, &e.info.id, en.seq, &hashes)?;
-        }
-        tx.commit()?;
-        Ok(())
+            for en in &e.entries {
+                // References carried in never reach blobs this session didn't
+                // hold: they read as unavailable. Its own inline media becomes
+                // blobs it references.
+                let mut record = en.record.clone();
+                if !crate::blob::hashes(&record).is_empty() {
+                    crate::blob::resolve(&mut record, &Default::default());
+                }
+                let hashes = if blobs {
+                    crate::blob::externalize(tx, &mut record).map_err(sql_err)?
+                } else {
+                    Default::default()
+                };
+                tx.execute(
+                    "INSERT INTO record (session_id, seq, created, body) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        e.info.id,
+                        en.seq,
+                        en.created,
+                        serde_json::to_string(&record).map_err(|e| sql_err(e.into()))?
+                    ],
+                )?;
+                crate::blob::record_refs(tx, &e.info.id, en.seq, &hashes).map_err(sql_err)?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1881,6 +1912,27 @@ pub fn awaits_reply(messages: &[Message]) -> bool {
 
 fn sql_err(e: anyhow::Error) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(e.into())
+}
+
+/// Session `id` and its child sessions, recursively: each one after its
+/// children, every session once.
+fn family_of(c: &Connection, id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = c.prepare("SELECT id FROM session WHERE parent_id = ?1")?;
+    let mut family = vec![id.to_string()];
+    let mut next = 0;
+    while next < family.len() {
+        let children = stmt
+            .query_map([&family[next]], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for child in children {
+            if !family.contains(&child) {
+                family.push(child);
+            }
+        }
+        next += 1;
+    }
+    family.reverse();
+    Ok(family)
 }
 
 /// Rebuild the model's view of a log.
@@ -2108,24 +2160,26 @@ impl Store {
     /// Store `value` for plugin `plugin` under `key`.
     pub fn plugin_set(&self, plugin: &str, key: &str, value: &serde_json::Value) -> Result<()> {
         let json = serde_json::to_string(value)?;
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(PLUGIN_TABLE)?;
-        conn.execute(
-            "INSERT INTO plugin_storage (plugin, key, value) VALUES (?1, ?2, ?3)
-             ON CONFLICT(plugin, key) DO UPDATE SET value = ?3",
-            params![plugin, key, json],
-        )?;
-        Ok(())
+        self.write(|c| {
+            c.execute_batch(PLUGIN_TABLE)?;
+            c.execute(
+                "INSERT INTO plugin_storage (plugin, key, value) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(plugin, key) DO UPDATE SET value = ?3",
+                params![plugin, key, json],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn plugin_remove(&self, plugin: &str, key: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(PLUGIN_TABLE)?;
-        conn.execute(
-            "DELETE FROM plugin_storage WHERE plugin = ?1 AND key = ?2",
-            params![plugin, key],
-        )?;
-        Ok(())
+        self.write(|c| {
+            c.execute_batch(PLUGIN_TABLE)?;
+            c.execute(
+                "DELETE FROM plugin_storage WHERE plugin = ?1 AND key = ?2",
+                params![plugin, key],
+            )?;
+            Ok(())
+        })
     }
 
     /// Plugin `plugin`'s entries whose keys start with `prefix`, by key. A
@@ -3016,5 +3070,235 @@ mod tests {
             );
             reader.execute_batch("COMMIT;").unwrap();
         }
+    }
+
+    /// Hold the write lock on the database at `path` from now for `ms`,
+    /// as another process writing would; joining the handle waits until
+    /// it's let go.
+    fn hold_write_lock(path: &Path, ms: u64) -> std::thread::JoinHandle<()> {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            c.execute_batch("COMMIT;").unwrap();
+        })
+    }
+
+    /// Regression (#386): the artifact index's one-time setup, which a
+    /// session's delete runs on a database that never kept an artifact,
+    /// read and then wrote in a deferred transaction. SQLite refuses that
+    /// upgrade at once, without the busy wait, while another connection
+    /// writes (here, as in the issue, a stopped automation's lease work),
+    /// so the delete failed with "database is locked". It takes the write
+    /// lock first now, and waits its turn.
+    #[test]
+    fn the_artifact_index_setup_waits_for_another_writer() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.db");
+        let st = Store::open(&path).unwrap();
+        st.create(&info("s", "/p", 1)).unwrap();
+        // The index's tables are there and its path index isn't, as on a
+        // new database just after the setup created them (or an old one).
+        st.with_conn(|c| {
+            c.execute_batch(crate::artifact::TABLE)?;
+            Ok(c.execute_batch(crate::artifact::VERSIONS_TABLE)?)
+        })
+        .unwrap();
+        let writer = hold_write_lock(&path, 300);
+        let r = st.with_conn(|c| Ok(crate::artifact::forget(c, "s")?));
+        writer.join().unwrap();
+        r.unwrap();
+        let indexed: bool = st
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'artifact_live_path')",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(indexed);
+        // And a delete on such a database goes through while another
+        // connection writes.
+        st.with_conn(|c| Ok(c.execute_batch("DROP INDEX artifact_live_path;")?))
+            .unwrap();
+        let writer = hold_write_lock(&path, 300);
+        let r = st.delete("s");
+        writer.join().unwrap();
+        assert!(r.unwrap());
+    }
+
+    /// A user's writes (delete, rename, permissions, archive, import, a
+    /// fork, ...) wait out another connection's write lock past the busy
+    /// timeout and then go through, as appends do (#386), instead of
+    /// failing with "database is locked".
+    #[test]
+    fn user_writes_wait_out_another_writer_past_the_busy_timeout() {
+        type Write = Box<dyn Fn(&mut Store) -> Result<()>>;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.db");
+        let mut st = Store::open(&path).unwrap();
+        // A short busy timeout stands for a writer holding the lock past it.
+        st.with_conn(|c| Ok(c.busy_timeout(std::time::Duration::from_millis(20))?))
+            .unwrap();
+        let writes: Vec<(&str, Write)> = vec![
+            ("create", Box::new(|s| s.create(&info("s", "/p", 1)))),
+            (
+                "create a child",
+                Box::new(|s| {
+                    s.create(&Info {
+                        parent_id: Some("s".into()),
+                        ..info("c", "/p", 1)
+                    })
+                }),
+            ),
+            (
+                "append",
+                Box::new(|s| s.append("s", &msg(Role::User, "hi")).map(|_| ())),
+            ),
+            ("set_title", Box::new(|s| s.set_title("s", "t"))),
+            (
+                "set_directory",
+                Box::new(|s| s.set_directory("s", "/q").map(|_| ())),
+            ),
+            (
+                "set_selection",
+                Box::new(|s| s.set_selection("s", "a", "m")),
+            ),
+            (
+                "set_usage",
+                Box::new(|s| s.set_usage("s", &Usage::default())),
+            ),
+            ("set_meta", Box::new(|s| s.set_meta("s", "k", Some("v")))),
+            ("set_permissions", Box::new(|s| s.set_permissions("s", &[]))),
+            ("archive", Box::new(|s| s.archive("s"))),
+            ("unarchive", Box::new(|s| s.unarchive("s"))),
+            (
+                "set_idle",
+                Box::new(|s| s.set_idle("s", "succeeded").map(|_| ())),
+            ),
+            (
+                "view",
+                Box::new(|s| {
+                    let idle = s.read_state("s")?.idle.unwrap();
+                    s.view("s", idle)
+                }),
+            ),
+            (
+                "put_context",
+                Box::new(|s| s.put_context("s", "k", &serde_json::json!(1))),
+            ),
+            ("remove_context", Box::new(|s| s.remove_context("s", "k"))),
+            (
+                "lease_session",
+                Box::new(|s| s.lease_session("s", "me", 1000).map(|_| ())),
+            ),
+            (
+                "release_session",
+                Box::new(|s| s.release_session("s", "me")),
+            ),
+            (
+                "plugin_set",
+                Box::new(|s| s.plugin_set("p", "k", &serde_json::json!(1))),
+            ),
+            ("plugin_remove", Box::new(|s| s.plugin_remove("p", "k"))),
+            (
+                "put_blob",
+                Box::new(|s| s.put_blob("job", b"bytes", "text/plain").map(|_| ())),
+            ),
+            ("release_blobs", Box::new(|s| s.release_blobs("job"))),
+            (
+                "migrate_media",
+                Box::new(|s| s.migrate_media("s").map(|_| ())),
+            ),
+            ("fork", Box::new(|s| s.fork("s", "f").map(|_| ()))),
+            (
+                "take_fork_notice",
+                Box::new(|s| s.take_fork_notice("f").map(|_| ())),
+            ),
+            (
+                "import",
+                Box::new(|s| {
+                    s.import(&Export {
+                        info: info("i", "/p", 1),
+                        entries: Vec::new(),
+                    })
+                }),
+            ),
+            (
+                "delete",
+                Box::new(|s| {
+                    assert!(s.delete("s")?);
+                    Ok(())
+                }),
+            ),
+        ];
+        for (what, write) in writes {
+            let writer = hold_write_lock(&path, 200);
+            let r = write(&mut st);
+            writer.join().unwrap();
+            r.unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        }
+        assert!(st.get("s").unwrap().is_none());
+        assert!(st.get("c").unwrap().is_none(), "its child went with it");
+        assert_eq!(st.meta("s", "k").unwrap(), None);
+        assert!(st.get("f").unwrap().is_some() && st.get("i").unwrap().is_some());
+    }
+
+    /// A write that fails for a reason other than a busy database fails at
+    /// once, with that reason, and a delete that fails leaves the session
+    /// whole: its rows go in one transaction.
+    #[test]
+    fn a_write_refused_for_another_reason_fails_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.db");
+        let st = Store::open(&path).unwrap();
+        st.create(&info("s", "/p", 1)).unwrap();
+        st.set_meta("s", "k", Some("v")).unwrap();
+        st.with_conn(|c| {
+            Ok(c.execute_batch(
+                "CREATE TRIGGER refuse BEFORE DELETE ON session
+                 BEGIN SELECT RAISE(ABORT, 'refused by a trigger'); END;
+                 CREATE TRIGGER refuse_title BEFORE UPDATE OF title ON session
+                 BEGIN SELECT RAISE(ABORT, 'refused by a trigger'); END;",
+            )?)
+        })
+        .unwrap();
+        let t = std::time::Instant::now();
+        let e = st.delete("s").unwrap_err();
+        assert!(format!("{e:#}").contains("refused by a trigger"), "{e:#}");
+        let e = st.set_title("s", "t").unwrap_err();
+        assert!(format!("{e:#}").contains("refused by a trigger"), "{e:#}");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(st.get("s").unwrap().is_some());
+        assert_eq!(st.meta("s", "k").unwrap().as_deref(), Some("v"));
+    }
+
+    /// The retry only retries a busy database, and only until it's free.
+    #[test]
+    fn the_busy_retry_retries_only_a_busy_database() {
+        let err = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        let mut tries = 0;
+        let r: Result<()> = retry_busy(|| {
+            tries += 1;
+            Err(err(rusqlite::ffi::SQLITE_CONSTRAINT))
+        });
+        assert!(r.is_err());
+        assert_eq!(tries, 1);
+        let mut tries = 0;
+        retry_busy(|| {
+            tries += 1;
+            if tries < 3 {
+                Err(err(rusqlite::ffi::SQLITE_BUSY))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(tries, 3);
     }
 }

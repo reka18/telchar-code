@@ -501,8 +501,19 @@ fn ensure(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     }
     // An index from before `announced` and the unique path index: add the
     // column, and keep the oldest live item of each path (later
-    // duplicates gone, already announced), all at once.
-    conn.execute_batch("SAVEPOINT artifact_ensure")?;
+    // duplicates gone, already announced), all at once. Outside a
+    // transaction it takes the write lock first, so the busy timeout
+    // applies: a deferred one reads, then asks for the lock at its first
+    // write, which SQLite refuses at once ("database is locked", no wait)
+    // while another connection writes (#386). Every step is safe to run
+    // again, should another connection have done it meanwhile. Inside the
+    // caller's transaction, a savepoint.
+    let own = conn.is_autocommit();
+    conn.execute_batch(if own {
+        "BEGIN IMMEDIATE"
+    } else {
+        "SAVEPOINT artifact_ensure"
+    })?;
     let r = (|| {
         let announced: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info('artifact') WHERE name = 'announced')",
@@ -522,13 +533,19 @@ fn ensure(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         )?;
         conn.execute_batch(PATH_INDEX)
     })();
-    match r {
-        Ok(()) => conn.execute_batch("RELEASE artifact_ensure"),
-        Err(e) => {
+    let done = match (r, own) {
+        (Ok(()), true) => conn.execute_batch("COMMIT"),
+        (Ok(()), false) => return conn.execute_batch("RELEASE artifact_ensure"),
+        (Err(e), true) => Err(e),
+        (Err(e), false) => {
             let _ = conn.execute_batch("ROLLBACK TO artifact_ensure; RELEASE artifact_ensure");
-            Err(e)
+            return Err(e);
         }
+    };
+    if done.is_err() && !conn.is_autocommit() {
+        let _ = conn.execute_batch("ROLLBACK");
     }
+    done
 }
 
 /// One row of the index.
@@ -1548,16 +1565,20 @@ pub fn get(
 
 /// Record a copy saved out of session `owner`'s bucket on item `aid`.
 pub fn record_save(store: &Store, owner: &str, aid: &str, saved: Saved) -> Result<()> {
-    store.with_conn(|conn| {
+    // Read and written under the write lock, retried while another
+    // connection holds it (#386).
+    store.write(|conn| {
         ensure(conn)?;
         let Some(r) = one(conn, owner, aid)? else {
             return Ok(());
         };
         let mut all = r.saved;
-        all.push(saved);
+        all.push(saved.clone());
+        let all = serde_json::to_string(&all)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
         conn.execute(
             "UPDATE artifact SET saved = ?3 WHERE session_id = ?1 AND id = ?2",
-            params![owner, aid, serde_json::to_string(&all)?],
+            params![owner, aid, all],
         )?;
         Ok(())
     })
