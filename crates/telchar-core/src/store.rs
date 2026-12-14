@@ -3539,43 +3539,97 @@ mod tests {
         all
     }
 
-    /// Deleting a large family never holds the write lock for all of it:
-    /// another connection's writes, waiting only a moment each, go through
-    /// while it runs.
+    /// Give each of `ids` `n` records of about 1 KB, in one transaction.
+    fn add_records(st: &Store, ids: &[String], n: i64) {
+        let body = serde_json::to_string(&Record::Message {
+            message: Message::user("x".repeat(1000)),
+        })
+        .unwrap();
+        st.with_conn(|c| {
+            c.execute_batch("BEGIN")?;
+            for id in ids {
+                for seq in 1..=n {
+                    c.execute(
+                        "INSERT INTO record (session_id, seq, created, body) VALUES (?1, ?2, 1, ?3)",
+                        params![id, seq, body],
+                    )?;
+                }
+            }
+            Ok(c.execute_batch("COMMIT")?)
+        })
+        .unwrap();
+    }
+
+    /// Deleting a large family never holds the write lock for all of it,
+    /// only for one session at a time. Measured from another connection
+    /// that tries for the lock without waiting, every millisecond: the
+    /// longest stretch it found the lock taken is the longest hold, give
+    /// or take a probe (back-to-back holds can run together when a probe
+    /// misses the gap between them: on a Mac, stretches of 7 to 10 times
+    /// one session's delete). The bound comes from this machine's own
+    /// speed, the time a lone session of the same size takes to delete:
+    /// 40 times it, far below the whole family's hold in one transaction,
+    /// as the delete was before (about 100 times it). A writer waiting
+    /// on SQLite's busy timeout instead backs off between polls and can
+    /// lose to a run of short transactions on a slow machine, which is no
+    /// measure of the hold (#389's CI).
     #[test]
-    fn a_family_delete_lets_other_writers_in() {
+    fn a_family_delete_holds_the_lock_for_one_session_at_a_time() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("s.db");
         let st = Store::open(&path).unwrap();
-        let all = family(&st, &path, "root", 400);
-        let other = Connection::open(&path).unwrap();
-        other
-            .execute_batch("CREATE TABLE elsewhere (x INTEGER);")
-            .unwrap();
-        other
-            .busy_timeout(std::time::Duration::from_millis(100))
-            .unwrap();
+        let mut all = family(&st, &path, "root", 400);
+        st.create(&info("lone", "/p", 1)).unwrap();
+        all.push("lone".into());
+        add_records(&st, &all, 200);
+        // One session's delete, here (its first also sets up the artifact
+        // index, which only makes the bound looser).
+        let t = std::time::Instant::now();
+        assert!(st.delete("lone").unwrap());
+        let one = t.elapsed();
+        let bound = (one * 40).max(std::time::Duration::from_millis(100));
+        let probe = Connection::open(&path).unwrap();
+        probe.busy_timeout(std::time::Duration::ZERO).unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writes = {
+        let prober = {
             let stop = stop.clone();
             std::thread::spawn(move || {
-                let (mut ok, mut refused) = (0, 0);
+                let (mut free, mut taken) = (0, 0);
+                let mut since: Option<std::time::Instant> = None;
+                let mut longest = std::time::Duration::ZERO;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    match other.execute("INSERT INTO elsewhere VALUES (1)", []) {
-                        Ok(_) => ok += 1,
-                        Err(_) => refused += 1,
+                    let t = std::time::Instant::now();
+                    match probe.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
+                        Ok(()) => {
+                            free += 1;
+                            if let Some(s) = since.take() {
+                                longest = longest.max(t - s);
+                            }
+                        }
+                        Err(e) if is_busy(&e) => {
+                            taken += 1;
+                            since.get_or_insert(t);
+                        }
+                        Err(e) => panic!("{e}"),
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                (ok, refused)
+                if let Some(s) = since {
+                    longest = longest.max(s.elapsed());
+                }
+                (free, taken, longest)
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(st.delete("root").unwrap());
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (ok, refused) = writes.join().unwrap();
-        assert!(ok > 0);
-        assert_eq!(refused, 0, "{ok} writes went through");
+        let (free, taken, longest) = prober.join().unwrap();
+        assert!(free > 0);
+        assert!(
+            longest < bound,
+            "the lock was held for {longest:?} at a stretch; one session's delete takes {one:?} \
+             ({free} probes found it free, {taken} taken)"
+        );
         let buckets = crate::session_bucket::Buckets::beside(&path);
         for id in &all {
             assert!(st.get(id).unwrap().is_none(), "{id}");
