@@ -2634,8 +2634,12 @@ async fn read(
         Ok(Err(e)) => return Err(err(e.into())),
         Ok(Ok(h)) => h,
     };
-    // The device's limits, from the head alone (D124).
-    let cost = super::route_table::cost_of(&head.request.method, &head.request.path);
+    // The device's limits, from the head alone (D124): a shared file's
+    // piece is free only for one of its own shares (#393).
+    let shares = state.lock().unwrap().shares.clone();
+    let cost = super::route_table::cost_of(&head.request.method, &head.request.path, |s, u| {
+        shares.owns_piece(device, s, u)
+    });
     let permit = {
         let mut st = state.lock().unwrap();
         let now = st.now();

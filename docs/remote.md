@@ -209,11 +209,12 @@ you do in the app: 600 reads, then 10 a second; 120 actions (messages,
 answers, uploads, saves: everything that goes in the audit log), then one
 a second; 5 background session starts, then one every 6 minutes. At once,
 a phone may have 64 requests in flight, 16 event streams and 8
-connections. Over a limit it's told to wait (429, with how long); a phone
-that keeps going anyway (more than 600 refusals in a minute) is
-disconnected and turned away for a minute. It stays paired. Nothing to
-set: the numbers are fixed. The protocol's
-[limits](remote-protocol.md#limits) have the details.
+connections. A shared file's pieces never count, however fast they
+come; a piece for a share the phone doesn't have counts as a read. Over a
+limit it's told to wait (429, with how long); a phone that keeps going
+anyway (more than 600 refusals in a minute) is disconnected and turned
+away for a minute. It stays paired. Nothing to set: the numbers are
+fixed. The protocol's [limits](remote-protocol.md#limits) have the details.
 
 **The connection log** ([D94](../DECISIONLOG.md#d94),
 [D121](decisions/d121.md)), for when a phone can't connect: `telchar

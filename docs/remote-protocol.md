@@ -444,8 +444,11 @@ told from the method and path alone:
 Opening a file (`files/open`), listing artifacts and an artifact's
 `content` are reads that also write an audit entry: each takes a `read`
 and an `action` token. A piece of a shared file (`PUT
-…/uploads/{uid}`) takes none: the share quota and the offset rule already
-bound it.
+…/uploads/{uid}`) takes none when it's a piece of one of the device's own
+shares, in progress, finished or failed in the last 10 minutes: the share
+quota and the offset rule already bound it. Any other piece (no such
+share, or another device's) takes a `read` token
+([#393](https://github.com/reka18/telchar-code/issues/393)).
 
 **At once,** per device: at most 64 requests in flight (event streams not
 counted), at most 16 event streams open, and at most 8 connections. A

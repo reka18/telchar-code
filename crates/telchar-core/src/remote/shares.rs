@@ -42,6 +42,13 @@ pub const MAX_NAME_BYTES: usize = 255;
 /// The most shared files one message may name.
 pub const MAX_PER_MESSAGE: usize = 10;
 
+/// How long a failed upload's id is remembered, so its device's pieces
+/// still in flight cost nothing (D124, #393).
+pub const FAILED_KEPT: Duration = Duration::from_secs(10 * 60);
+
+/// The most failed uploads remembered; past it, the oldest go.
+pub const FAILED_MAX: usize = 256;
+
 /// What may be shared, by extension (lower case).
 pub const EXTENSIONS: &[&str] = &[
     "pdf", "xlsx", "csv", "tsv", "md", "markdown", "txt", "json", "png", "jpg", "jpeg", "gif",
@@ -316,6 +323,9 @@ pub struct Shares {
     index: Mutex<HashMap<String, (Record, i64)>>,
     /// Uploads a piece is being written to now.
     busy: Mutex<HashSet<String>>,
+    /// Uploads that failed lately, oldest first: their id, device and
+    /// session, and when (ms). See [`Shares::owns_piece`].
+    failed: Mutex<std::collections::VecDeque<(String, String, String, i64)>>,
 }
 
 /// What happened to a piece.
@@ -346,6 +356,7 @@ impl Shares {
             limits,
             index: Mutex::default(),
             busy: Mutex::default(),
+            failed: Mutex::default(),
         };
         s.load();
         s.sweep();
@@ -559,6 +570,38 @@ impl Shares {
         }))
     }
 
+    /// Whether a piece for upload `id` of `session` is one of `device`'s
+    /// own uploads (D124, #393): one in progress, finished, or failed in
+    /// the last [`FAILED_KEPT`]. Such pieces cost the device nothing; any
+    /// other is a read. Decided from memory alone, before the piece is read.
+    pub fn owns_piece(&self, device: &str, session: &str, id: &str) -> bool {
+        let mine = |d: &str, s: &str| d == device && s == session;
+        if let Some((r, _)) = self.index.lock().unwrap().get(id) {
+            return mine(&r.device, &r.session);
+        }
+        let since = crate::session_bucket::now_ms() - FAILED_KEPT.as_millis() as i64;
+        self.failed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(i, d, s, at)| i == id && mine(d, s) && *at >= since)
+    }
+
+    /// Upload `r` failed: remember it for [`Shares::owns_piece`], then
+    /// delete it.
+    fn fail(&self, r: &Record) {
+        {
+            let now = crate::session_bucket::now_ms();
+            let since = now - FAILED_KEPT.as_millis() as i64;
+            let mut f = self.failed.lock().unwrap();
+            while f.front().is_some_and(|e| e.3 < since) || f.len() >= FAILED_MAX {
+                f.pop_front();
+            }
+            f.push_back((r.id.clone(), r.device.clone(), r.session.clone(), now));
+        }
+        self.forget(&r.id);
+    }
+
     /// The upload `id` of `device` and `session`, if there is one.
     pub fn record(&self, device: &str, session: &str, id: &str) -> Option<(Record, i64)> {
         self.index
@@ -730,7 +773,7 @@ impl Shares {
     fn finish(&self, r: &Record, buckets: &Buckets, bucket: &str) -> Put {
         let part = self.part_path(&r.id);
         if sha256_file(&part).as_deref() != Some(r.sha256.as_str()) {
-            self.forget(&r.id);
+            self.fail(r);
             return Put::Failed(Response::error(
                 422,
                 "checksum",
@@ -738,7 +781,7 @@ impl Shares {
             ));
         }
         if !type_matches(&extension(&r.name), &part) {
-            self.forget(&r.id);
+            self.fail(r);
             return Put::Failed(Response::error(
                 415,
                 "unsupported_type",
@@ -748,7 +791,7 @@ impl Shares {
         // The file can't be put in place: the upload is deleted, so a
         // retry doesn't hash it again and again; the phone starts over.
         let internal = || {
-            self.forget(&r.id);
+            self.fail(r);
             Put::Failed(Response::error(
                 500,
                 "internal",

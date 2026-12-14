@@ -894,3 +894,57 @@ fn a_file_that_cant_be_put_in_place_deletes_the_upload() {
     // A retry of the last piece is refused without hashing anything.
     assert!(matches!(t.put(&id, 0, &bytes), Put::Refused(_)));
 }
+
+// #393: a piece is the device's own while its upload is in progress or
+// finished, and for a while after it failed; never another device's or
+// another session's, nor an upload deleted or unknown. The failed uploads
+// remembered are bounded.
+#[test]
+fn a_piece_is_owned_only_by_its_uploads_device_and_session() {
+    let t = t();
+    let bytes = pdf(4096);
+    let id = t.start("a.pdf", &bytes);
+    assert!(t.shares.owns_piece(DEV, SES, &id));
+    assert!(!t.shares.owns_piece("dev2", SES, &id));
+    assert!(!t.shares.owns_piece(DEV, "ses_b", &id));
+    assert!(!t.shares.owns_piece(DEV, SES, "nope"));
+    finished(t.send(&id, &bytes, 1024));
+    assert!(t.shares.owns_piece(DEV, SES, &id), "finished");
+    t.shares.delete(DEV, SES, &id).unwrap();
+    assert!(!t.shares.owns_piece(DEV, SES, &id), "deleted");
+
+    let mut b = begin("b.pdf", &bytes);
+    b.sha256 = "0".repeat(64);
+    let bad = t.shares.begin(DEV, SES, &b).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(matches!(t.send(&bad, &bytes, 1024), Put::Failed(_)));
+    assert!(t.shares.owns_piece(DEV, SES, &bad), "failed lately");
+    assert!(!t.shares.owns_piece("dev2", SES, &bad));
+    // Old enough, or pushed out by newer failures, it's forgotten.
+    t.shares.failed.lock().unwrap()[0].3 -= FAILED_KEPT.as_millis() as i64 + 1;
+    assert!(!t.shares.owns_piece(DEV, SES, &bad), "failed long ago");
+    t.shares.failed.lock().unwrap()[0].3 = crate::session_bucket::now_ms();
+    let r = Record {
+        id: String::new(),
+        device: "dev3".into(),
+        session: SES.into(),
+        name: "x.pdf".into(),
+        size: 1,
+        sha256: String::new(),
+        created: 0,
+        done: None,
+    };
+    for i in 0..FAILED_MAX {
+        t.shares.fail(&Record {
+            id: format!("f{i}"),
+            ..r.clone()
+        });
+    }
+    assert_eq!(t.shares.failed.lock().unwrap().len(), FAILED_MAX);
+    assert!(!t.shares.owns_piece(DEV, SES, &bad), "pushed out");
+    assert!(t
+        .shares
+        .owns_piece("dev3", SES, &format!("f{}", FAILED_MAX - 1)));
+}

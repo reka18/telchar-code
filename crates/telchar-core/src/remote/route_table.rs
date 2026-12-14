@@ -43,8 +43,15 @@ pub enum Cost {
     /// An event stream: one `read` token, and one of the streams open at
     /// once (not of the requests in flight).
     Stream,
-    /// No token: a shared file's piece, which the share quota and the
-    /// offset rule already bound. Still one of the requests in flight.
+    /// A shared file's piece (`PUT uploads/{uid}`): its cost depends on
+    /// the share (#393), so the gateway resolves it before admitting it,
+    /// from memory: [`Cost::Free`] for a piece of one of this device's own
+    /// shares (in progress, finished, or failed lately), which the share
+    /// quota and the offset rule already bound; [`Cost::Read`] for any
+    /// other, which nothing else bounds. Unresolved, it costs a read.
+    Piece,
+    /// No token: a piece of the device's own share ([`Cost::Piece`]).
+    /// Still one of the requests in flight.
     Free,
 }
 
@@ -52,7 +59,7 @@ impl Cost {
     /// The buckets it takes a token from, in the order they're checked.
     pub fn classes(self) -> &'static [Class] {
         match self {
-            Cost::Read | Cost::Stream => &[Class::Read],
+            Cost::Read | Cost::Stream | Cost::Piece => &[Class::Read],
             Cost::AuditedRead => &[Class::Read, Class::Action],
             Cost::Action => &[Class::Action],
             Cost::Start => &[Class::Start],
@@ -191,7 +198,8 @@ impl<'a> Route<'a> {
                 | In::Open
                 | In::Stop
                 | In::Control(_) => Cost::Action,
-                In::SharePiece(_) => Cost::Free,
+                // Free for the device's own share, else a read (#393).
+                In::SharePiece(_) => Cost::Piece,
             },
         }
     }
@@ -238,10 +246,22 @@ impl<'a> In<'a> {
 
 /// What a request for `path` with `method` costs (D124), from its head
 /// alone. A request for no route costs a read, as it does the work of one
-/// (the device's row is read) and writes nothing.
-pub fn cost_of(method: &str, path: &str) -> Cost {
+/// (the device's row is read) and writes nothing. A shared file's piece is
+/// resolved with `owns`, told its session and upload id: whether it's a
+/// piece of the device's own share (#393).
+pub fn cost_of(method: &str, path: &str, owns: impl FnOnce(&str, &str) -> bool) -> Cost {
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    Route::parse(method, &parts).map_or(Cost::Read, |r| r.cost())
+    match Route::parse(method, &parts) {
+        None => Cost::Read,
+        Some(Route::Session(session, In::SharePiece(uid))) => {
+            if owns(session, uid) {
+                Cost::Free
+            } else {
+                Cost::Read
+            }
+        }
+        Some(r) => r.cost(),
+    }
 }
 
 #[cfg(test)]
@@ -289,7 +309,7 @@ mod tests {
             ("DELETE", "/v1/sessions/ses_1/attachments/p1", Cost::Read),
             ("POST", "/v1/sessions/ses_1/uploads", Cost::Action),
             ("DELETE", "/v1/sessions/ses_1/uploads/u1", Cost::Action),
-            ("PUT", "/v1/sessions/ses_1/uploads/u1", Cost::Free),
+            ("PUT", "/v1/sessions/ses_1/uploads/u1", Cost::Piece),
             ("POST", "/v1/sessions/ses_1/open", Cost::Action),
             ("POST", "/v1/sessions/ses_1/stop", Cost::Action),
             ("POST", "/v1/sessions/ses_1/messages", Cost::Action),
@@ -309,8 +329,32 @@ mod tests {
                 Route::parse(method, &parts).is_some(),
                 "{method} {path} is a route"
             );
-            assert_eq!(cost_of(method, path), *cost, "{method} {path}");
+            let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+            let r = Route::parse(method, &parts).unwrap();
+            assert_eq!(r.cost(), *cost, "{method} {path}");
         }
+    }
+
+    // #393: a piece is free only for the device's own share, told the
+    // session and upload id from the path; any other costs a read.
+    #[test]
+    fn a_piece_is_free_only_for_the_devices_own_share() {
+        let path = "/v1/sessions/ses_1/uploads/u1";
+        let mut asked = None;
+        let cost = cost_of("PUT", path, |s, u| {
+            asked = Some((s.to_string(), u.to_string()));
+            true
+        });
+        assert_eq!(cost, Cost::Free);
+        assert_eq!(asked, Some(("ses_1".to_string(), "u1".to_string())));
+        assert_eq!(cost_of("PUT", path, |_, _| false), Cost::Read);
+        // Nothing else asks.
+        assert_eq!(
+            cost_of("GET", "/v1/sessions/ses_1/uploads/u1", |_, _| panic!(
+                "asked"
+            )),
+            Cost::Read
+        );
     }
 
     #[test]
@@ -326,13 +370,19 @@ mod tests {
         ] {
             let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
             assert_eq!(Route::parse(method, &parts), None, "{method} {path}");
-            assert_eq!(cost_of(method, path), Cost::Read, "{method} {path}");
+            assert_eq!(
+                cost_of(method, path, |_, _| true),
+                Cost::Read,
+                "{method} {path}"
+            );
         }
     }
 
     #[test]
     fn only_the_shared_file_piece_is_free_and_only_event_streams_are_streams() {
         assert_eq!(Cost::Free.classes(), &[] as &[Class]);
+        // Unresolved, a piece costs a read (#393).
+        assert_eq!(Cost::Piece.classes(), &[Class::Read]);
         assert_eq!(Cost::AuditedRead.classes(), &[Class::Read, Class::Action]);
         assert!(Cost::Stream.stream());
         assert!(!Cost::Read.stream() && !Cost::Free.stream());

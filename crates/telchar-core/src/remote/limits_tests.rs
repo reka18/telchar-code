@@ -7,6 +7,7 @@ use super::control_tests::{ask_in_background, asker, edit, post, until, Owner};
 use super::gateway::{Options, TestClock};
 use super::phone::{self, Raw};
 use super::ratelimit::Rate;
+use super::share_tests::{begin_body, pdf, put, session_in};
 use super::watch_tests::{get, instant, stream, subscribe, W, WAIT};
 use super::{close, gwlog, http};
 use crate::permission::Reply;
@@ -650,5 +651,164 @@ async fn a_phone_following_8_sessions_that_reconnects_waits_for_its_old_streams(
     eventually(|| async { stream(&new, "/v1/sessions/ses_h/events", None).await.status == 200 })
         .await;
     drop(second);
+    w.stop().await;
+}
+
+/// A phone granted `session`, made in a folder of its own (a share's file
+/// lands there), on a connection of its own.
+async fn sharer(w: &W, session: &str) -> (phone::Phone, iroh::endpoint::Connection) {
+    let p = phone::Phone::new().await.unwrap();
+    w.store()
+        .pair(&p.id(), "Phone", "ios", None, None, Some(session))
+        .unwrap();
+    let c = w.connect(&p).await;
+    (p, c)
+}
+
+/// A shared file's piece for no share of the device's in progress costs a
+/// read (#393): bogus pieces are refused once reads run out, and enough
+/// refusals close the device with code 4 like any other flood.
+#[tokio::test(flavor = "multi_thread")]
+async fn bogus_pieces_cost_reads_and_enough_of_them_are_a_flood() {
+    let clock = TestClock::default();
+    let (w, _log) = gateway(&clock, |l| {
+        l.read = Rate {
+            burst: 2,
+            every: HOUR,
+        };
+        l.flood = 5;
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    session_in(&w, "ses_a", &tmp.path().canonicalize().unwrap());
+    let (_p, c) = sharer(&w, "ses_a").await;
+    for _ in 0..2 {
+        assert_eq!(put(&c, "ses_a", "bogus", 0, b"%PDF").await.status, 404);
+    }
+    for _ in 0..5 {
+        let r = put(&c, "ses_a", "bogus", 0, b"%PDF").await;
+        assert_eq!(r.status, 429, "{}", r.body);
+        assert_eq!(r.body["error"]["class"], "read");
+    }
+    let _ = phone::request(
+        &c,
+        "PUT",
+        "/v1/sessions/ses_a/uploads/bogus?offset=0",
+        &[],
+        b"%PDF",
+    )
+    .await;
+    let code = tokio::time::timeout(WAIT, phone::close_code(&c))
+        .await
+        .unwrap();
+    assert_eq!(code, Some(close::FLOOD as u64));
+    w.stop().await;
+}
+
+/// A real share's pieces cost nothing (#393), however many and with the
+/// device's reads run out: from the first piece after `POST uploads`, a
+/// piece sent again after it finished, and one still coming after it
+/// failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_share_goes_through_with_reads_run_out() {
+    let clock = TestClock::default();
+    let (w, _log) = gateway(&clock, |l| {
+        l.read = Rate {
+            burst: 1,
+            every: HOUR,
+        };
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    session_in(&w, "ses_a", &tmp.path().canonicalize().unwrap());
+    let (_p, c) = sharer(&w, "ses_a").await;
+    assert_eq!(get(&c, "/v1/machine").await.status, 200);
+    assert_eq!(get(&c, "/v1/machine").await.status, 429, "reads run out");
+
+    let piece = 512;
+    let bytes = pdf(40 * piece);
+    let r = post(
+        &c,
+        "/v1/sessions/ses_a/uploads",
+        begin_body("Big.pdf", &bytes),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let uid = r.body["id"].as_str().unwrap().to_string();
+    for (i, chunk) in bytes.chunks(piece).enumerate() {
+        let r = put(&c, "ses_a", &uid, i * piece, chunk).await;
+        assert_eq!(r.status, 200, "piece {i}: {}", r.body);
+    }
+    // Finished; its last piece again is answered again, free.
+    let r = put(
+        &c,
+        "ses_a",
+        &uid,
+        bytes.len() - piece,
+        &bytes[bytes.len() - piece..],
+    )
+    .await;
+    assert_eq!((r.status, &r.body["complete"]), (200, &json!(true)));
+
+    // A share whose file fails its checks: a piece still coming after
+    // it failed is 404, not 429.
+    let mut wrong = begin_body("Bad.pdf", &bytes);
+    wrong["sha256"] = json!("0".repeat(64));
+    let r = post(&c, "/v1/sessions/ses_a/uploads", wrong).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let bad = r.body["id"].as_str().unwrap().to_string();
+    let half = bytes.len() / 2;
+    assert_eq!(put(&c, "ses_a", &bad, 0, &bytes[..half]).await.status, 200);
+    let r = put(&c, "ses_a", &bad, half, &bytes[half..]).await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    let r = put(&c, "ses_a", &bad, half, &bytes[half..]).await;
+    assert_eq!(r.status, 404, "{}", r.body);
+    // Reads are still run out.
+    assert_eq!(get(&c, "/v1/machine").await.status, 429);
+    w.stop().await;
+}
+
+/// Another device's share id is no share of this device's: its pieces
+/// cost a read (#393), and the share's own device is never charged.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_devices_share_id_costs_a_read() {
+    let clock = TestClock::default();
+    let (w, _log) = gateway(&clock, |l| {
+        l.read = Rate {
+            burst: 2,
+            every: HOUR,
+        };
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    session_in(&w, "ses_a", &tmp.path().canonicalize().unwrap());
+    let (_a, owner) = sharer(&w, "ses_a").await;
+    let (_b, other) = sharer(&w, "ses_a").await;
+    let bytes = pdf(4096);
+    let r = post(
+        &owner,
+        "/v1/sessions/ses_a/uploads",
+        begin_body("A.pdf", &bytes),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let uid = r.body["id"].as_str().unwrap().to_string();
+    for _ in 0..2 {
+        assert_eq!(
+            put(&other, "ses_a", &uid, 0, &bytes[..1024]).await.status,
+            404
+        );
+    }
+    let r = put(&other, "ses_a", &uid, 0, &bytes[..1024]).await;
+    assert_eq!(r.status, 429, "{}", r.body);
+    assert_eq!(r.body["error"]["class"], "read");
+    // The owner's pieces still go, and its reads are its own.
+    for (i, chunk) in bytes.chunks(1024).enumerate() {
+        assert_eq!(
+            put(&owner, "ses_a", &uid, i * 1024, chunk).await.status,
+            200
+        );
+    }
+    assert_eq!(get(&owner, "/v1/machine").await.status, 200);
     w.stop().await;
 }

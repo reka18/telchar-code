@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-fn session_in(w: &W, id: &str, folder: &Path) {
+pub(super) fn session_in(w: &W, id: &str, folder: &Path) {
     let now = crate::store::now();
     w.sessions()
         .create(&crate::store::Info {
@@ -27,7 +27,7 @@ fn session_in(w: &W, id: &str, folder: &Path) {
         .unwrap();
 }
 
-async fn put(
+pub(super) async fn put(
     c: &iroh::endpoint::Connection,
     session: &str,
     uid: &str,
@@ -49,7 +49,7 @@ async fn put(
     .unwrap()
 }
 
-fn begin_body(name: &str, bytes: &[u8]) -> Value {
+pub(super) fn begin_body(name: &str, bytes: &[u8]) -> Value {
     json!({"name": name, "size": bytes.len(), "sha256": hex(&Sha256::digest(bytes))})
 }
 
@@ -76,7 +76,7 @@ fn mode(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777
 }
 
-fn pdf(n: usize) -> Vec<u8> {
+pub(super) fn pdf(n: usize) -> Vec<u8> {
     let mut b = b"%PDF-1.7\n".to_vec();
     b.extend((0..n.saturating_sub(9)).map(|i| (i % 241) as u8));
     b
