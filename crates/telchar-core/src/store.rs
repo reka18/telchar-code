@@ -172,6 +172,21 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         media: Vec<telchar_ai::Media>,
     },
+    /// The todo list a `todowrite` call applied (#379), as the panels got
+    /// it (after the plugins' hooks and the input's repair), kept with the
+    /// message at `seq` that holds the call's result and written in the
+    /// same transaction. The session's list is the latest visible one
+    /// ([`crate::tool::todo::current`]): a compaction leaves it, an undo
+    /// hides it with its turn, a fork copies it with its message. Telchar
+    /// 1.0 reads it as [`Record::Unknown`] and leaves it out. The items
+    /// are kept as JSON and read as [`crate::tool::todo::Todo`]s only when
+    /// the list is used, so one this Telchar can't read (a status or a
+    /// field from a newer one) never makes the log unreadable: that list
+    /// is passed over ([`crate::tool::todo::stored`]).
+    Todos {
+        seq: i64,
+        todos: Vec<serde_json::Value>,
+    },
     /// A record kind from a newer Telchar; ignored.
     #[serde(other)]
     Unknown,
@@ -925,6 +940,27 @@ impl Store {
             let seq = insert_record(&tx, id, record, t, blobs)?;
             tx.commit()?;
             Ok(seq)
+        })
+    }
+
+    /// Append `record` and what is kept with it (`kept`, given its
+    /// sequence number) in one transaction, so a reader never sees one
+    /// without the other. Returns both sequence numbers.
+    pub fn append_kept(
+        &self,
+        id: &str,
+        record: &Record,
+        kept: impl Fn(i64) -> Record,
+    ) -> Result<(i64, i64)> {
+        let blobs = self.media_blob();
+        let mut conn = self.conn.lock().unwrap();
+        retry_busy(|| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let t = now();
+            let seq = insert_record(&tx, id, record, t, blobs)?;
+            let with = insert_record(&tx, id, &kept(seq), t, blobs)?;
+            tx.commit()?;
+            Ok((seq, with))
         })
     }
 

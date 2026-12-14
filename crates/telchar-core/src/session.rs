@@ -581,10 +581,16 @@ pub struct Session {
     loaded: Loaded,
     parent: Option<String>,
     depth: u32,
-    /// The todo list: the history's latest when the session opens or
-    /// another process moved it on ([`tool::todo::latest`], #370), then
-    /// each `todowrite` call's.
+    /// The todo list: the stored one when the session opens or another
+    /// process moved it on ([`tool::todo::current`], #379), then each
+    /// `todowrite` call's.
     pub todos: Vec<Todo>,
+    /// The stored message the list was kept with ([`Record::Todos`]'s
+    /// `seq`); `None` for a list read from the history ([`Session::todos_after`]).
+    todos_seq: Option<i64>,
+    /// The list a `todowrite` call of the running step applied, stored
+    /// with the step's results ([`Record::Todos`]).
+    applied_todos: Option<Vec<Todo>>,
     skills: Vec<crate::skill::Skill>,
     jobs: tool::shell::Jobs,
     questioner: Option<Arc<dyn crate::question::Questioner>>,
@@ -1043,6 +1049,7 @@ impl Session {
         let mut metadata = std::collections::HashMap::new();
         let mut said_marks = std::collections::HashMap::new();
         let mut window_sources = Vec::new();
+        let mut stored_todos = None;
         // A fixed id that is already stored is continued, like `resume`.
         let adopt = match (&opts.resume, &opts.id, &store) {
             (Some(r), _, _) => Some(r.clone()),
@@ -1058,6 +1065,7 @@ impl Session {
                 instruction = crate::instruction_state::fold(&entries);
                 metadata = stored_metadata(&entries);
                 said_marks = crate::auto_mode::marks(&entries);
+                stored_todos = tool::todo::stored(&entries);
                 // A native window replays only on the model that made it.
                 let model = opts.model.as_deref().unwrap_or(&info.model);
                 let history;
@@ -1197,11 +1205,11 @@ impl Session {
         };
         // What auto mode's classifier reads of a conversation opened again.
         let said = crate::auto_mode::said_in(&seqs, &said_marks);
-        // The todo list the history last left, whichever process wrote it
-        // (#370): todos aren't stored as such.
-        let todos = tool::todo::latest(&messages)
-            .map(|w| w.todos)
-            .unwrap_or_default();
+        // The todo list last applied, whichever process applied it (#379),
+        // or for a session stored before Telchar kept it, the history's
+        // last (#370).
+        let (todos, todos_seq) = tool::todo::current(stored_todos, &messages, &seqs)
+            .map_or((Vec::new(), None), |c| (c.todos, c.seq));
         let unbilled = match (&store, stored) {
             (Some(st), true) => stored_unbilled(st, &id, &usage),
             _ => Usage::default(),
@@ -1315,6 +1323,8 @@ impl Session {
             parent: opts.parent,
             depth: 0,
             todos,
+            todos_seq,
+            applied_todos: None,
             skills,
             jobs: {
                 // The session's own config decides what its commands may
@@ -1988,17 +1998,17 @@ impl Session {
                     .collect();
                 self.ran_with = last_step_model(&entries);
                 self.instruction = crate::instruction_state::fold(&entries);
-                // The other process's todo calls are in the history now:
-                // its list is the session's, and the panels show it
-                // (#370). None in the history (compacted away, or a native
-                // window) keeps the list there is, where a session opened
-                // on the same history starts with none: the two disagree
-                // until a call writes one.
-                if let Some(todos) = tool::todo::latest(&self.messages).map(|w| w.todos) {
-                    if todos != self.todos {
-                        self.todos = todos;
-                        sink.todos(&self.todos);
-                    }
+                // The list another process applied, or an undo went back
+                // to, is the session's, and the panels show it (#370,
+                // #379): the one a session opened on the same log starts
+                // with.
+                let current =
+                    tool::todo::current(tool::todo::stored(&entries), &self.messages, &self.seqs);
+                let (todos, seq) = current.map_or((Vec::new(), None), |c| (c.todos, c.seq));
+                self.todos_seq = seq;
+                if todos != self.todos {
+                    self.todos = todos;
+                    sink.todos(&self.todos);
                 }
                 if let Some(info) = &info {
                     self.unbilled = stored_unbilled(&st, &self.id, &info.usage);
@@ -2195,6 +2205,71 @@ impl Session {
         })?;
         self.messages.push(message);
         self.seqs.push(seq);
+        Ok(())
+    }
+
+    /// [`Session::push`] for a step's tool results, with the todo list a
+    /// call of the step applied ([`Record::Todos`], #379) in the same
+    /// transaction: a reader sees both or neither.
+    fn push_results(&mut self, message: Message) -> Result<()> {
+        let Some(todos) = self.applied_todos.take() else {
+            return self.push(message);
+        };
+        if self.store.is_none() {
+            return self.push(message);
+        }
+        self.ensure_stored()?;
+        let st = self.store.as_ref().expect("checked above");
+        let (seq, with) = st.append_kept(
+            &self.id,
+            &Record::Message {
+                message: message.clone(),
+            },
+            |seq| Record::Todos {
+                seq,
+                todos: tool::todo::to_stored(&todos),
+            },
+        )?;
+        if seq != self.shared.seen + 1 {
+            self.shared.stale = true;
+        }
+        self.shared.seen = with;
+        self.messages.push(message);
+        self.seqs.push(Some(seq));
+        self.todos_seq = Some(seq);
+        Ok(())
+    }
+
+    /// Before a compaction replaces the history: a list read from the
+    /// history (a session stored before Telchar kept its list, #379) is
+    /// stored now, kept with the message of the call that wrote it, so a
+    /// session opened again, or one taking the turn back, still has it
+    /// once the call is gone.
+    pub(super) fn keep_todos_from_history(&mut self) -> Result<()> {
+        if self.todos_seq.is_some() || self.todos.is_empty() || !self.stored {
+            return Ok(());
+        }
+        let Some(st) = &self.store else {
+            return Ok(());
+        };
+        let Some(w) = tool::todo::latest(&self.messages).filter(|w| w.todos == self.todos) else {
+            return Ok(());
+        };
+        let Some(seq) = self.source(w.at) else {
+            return Ok(());
+        };
+        let at = st.append(
+            &self.id,
+            &Record::Todos {
+                seq,
+                todos: tool::todo::to_stored(&self.todos),
+            },
+        )?;
+        if at != self.shared.seen + 1 {
+            self.shared.stale = true;
+        }
+        self.shared.seen = at;
+        self.todos_seq = Some(seq);
         Ok(())
     }
 
@@ -2424,6 +2499,22 @@ impl Session {
         &self.seqs
     }
 
+    /// The index of the message [`Session::todos`] goes after in a replay
+    /// of [`Session::messages`]: the one with the result of the call that
+    /// applied it (#379); `None` when it isn't in the history.
+    pub fn todos_after(&self) -> Option<usize> {
+        match self.todos_seq {
+            // A native window's copy stands for the stored message it
+            // copies, when the window says which (#340).
+            Some(seq) => (0..self.messages.len()).rposition(|i| self.source(i) == Some(seq)),
+            // Read from the history (a session stored before Telchar kept
+            // the list): the call that wrote it.
+            None => tool::todo::latest(&self.messages)
+                .filter(|w| w.todos == self.todos)
+                .map(|w| w.at),
+        }
+    }
+
     /// The mark Telchar recorded with each stored prompt saying whose
     /// words it is (D113: `user` or `bus`), by the store sequence number
     /// of its message (as [`Session::seqs`] gives it). Kept with the
@@ -2565,8 +2656,23 @@ impl Session {
 
     /// Append a record, creating the session row on first use.
     fn record(&mut self, record: &Record) -> Result<Option<i64>> {
-        let Some(s) = &self.store else {
+        if self.store.is_none() {
             return Ok(None);
+        }
+        self.ensure_stored()?;
+        let s = self.store.as_ref().expect("checked above");
+        let seq = s.append(&self.id, record)?;
+        if seq != self.shared.seen + 1 {
+            self.shared.stale = true;
+        }
+        self.shared.seen = seq;
+        Ok(Some(seq))
+    }
+
+    /// Create the session's row in the store unless it has one.
+    fn ensure_stored(&mut self) -> Result<()> {
+        let Some(s) = &self.store else {
+            return Ok(());
         };
         if !self.stored {
             let t = store::now();
@@ -2583,12 +2689,7 @@ impl Session {
             })?;
             self.stored = true;
         }
-        let seq = s.append(&self.id, record)?;
-        if seq != self.shared.seen + 1 {
-            self.shared.stale = true;
-        }
-        self.shared.seen = seq;
-        Ok(Some(seq))
+        Ok(())
     }
 
     fn request(&self) -> (Request, std::collections::HashMap<String, String>) {
@@ -4352,6 +4453,8 @@ impl Session {
             // that ran keep their real results, the rest are interrupted.
             let mut failure: Option<anyhow::Error> = None;
             let mut pending = calls.into_iter();
+            // A list a dropped step applied was never stored with results.
+            self.applied_todos = None;
             for (id, name, input) in pending.by_ref() {
                 if self.turn.stopped.is_some() {
                     // The user stopped the turn: leave the rest unrun.
@@ -4683,7 +4786,7 @@ impl Session {
                     media: Vec::new(),
                 });
             }
-            self.push(Message {
+            self.push_results(Message {
                 role: Role::User,
                 parts: results,
             })?;
@@ -5374,6 +5477,9 @@ impl Session {
             Ok(todos) => {
                 self.todos = todos;
                 sink.todos(&self.todos);
+                // Stored with the step's results (#379): what a session
+                // opened again shows, whatever a hook did to the input.
+                self.applied_todos = Some(self.todos.clone());
                 (tool::todo::summarize(&self.todos), false)
             }
             Err(e) => (e, true),
