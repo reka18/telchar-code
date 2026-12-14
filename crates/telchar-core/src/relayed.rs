@@ -25,8 +25,91 @@ use crate::auto_mode::Said;
 use crate::remote::tap::Origin;
 use telchar_ai::{Message, Part, Role};
 
+pub mod limit;
 pub mod turn;
+pub use limit::Limit;
 pub use turn::{Answered, Turn};
+
+/// The most requests in a chain of agents asking each other (D125): a
+/// request whose hop would be this or more is refused before it is sent,
+/// whatever transport it would use, and a message that carries this or
+/// more starts no turn. A turn's hop is how many requests came before it
+/// in its chain; the request the person's own turn sends is hop 0, so the
+/// fifth request in a chain is refused. The local bus's broker checks the
+/// same number (`bus::protocol::MAX_HOPS`).
+pub const MAX_HOPS: u32 = 4;
+
+/// The hop of a turn whose transport carried no count (D125): the message
+/// may be part of a chain already, so it starts near the limit, leaving
+/// room for two more requests (a foreground session hands work to a
+/// headless agent, which asks one more), and no more.
+pub const UNCOUNTED_HOP: u32 = MAX_HOPS - 2;
+
+/// "5th": `n` as an ordinal, for the chain's refusals.
+fn ordinal(n: u32) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/// Why a request with hop `hop` isn't sent, when it would be [`MAX_HOPS`]
+/// or more along its chain: what the model is told, in place of the
+/// call's result. `None` when it may go.
+pub fn send_refusal(hop: u32) -> Option<String> {
+    (hop >= MAX_HOPS).then(|| {
+        format!(
+            "refused: this request would be the {} in a chain of requests between agents (the most is {MAX_HOPS}), which looks like a loop. Answer the request you were given instead.",
+            ordinal(hop.saturating_add(1))
+        )
+    })
+}
+
+/// Why a message that carried hop `hop` starts no turn, when it is
+/// [`MAX_HOPS`] or more along its chain: the answer a request gets at
+/// once. `None` (always, for a message whose transport carried no count)
+/// when it may start one.
+pub fn arrival_refusal(hop: Option<u32>) -> Option<String> {
+    hop.filter(|h| *h >= MAX_HOPS).map(|h| {
+        format!(
+            "Not taken: this request is the {} in a chain of requests between agents (the most is {MAX_HOPS}), which looks like a loop.",
+            ordinal(h.saturating_add(1))
+        )
+    })
+}
+
+/// Whether a message from another agent that would start a turn is
+/// taken when it arrives (D125): `None` when it may wait for its turn;
+/// otherwise the answer a request gets at once and the line the person
+/// sees. Refused when it came [`MAX_HOPS`] or more along its chain (`hop`,
+/// `None` where its transport carried no count), or when
+/// [`limit::MAX_WAITING`] messages from other agents wait already
+/// (`waiting`, over every transport). `from` names the sender and `what`
+/// the message's kind, for the line.
+pub fn refuse_arrival(
+    from: &str,
+    what: &str,
+    hop: Option<u32>,
+    waiting: usize,
+) -> Option<(String, String)> {
+    if let Some(why) = arrival_refusal(hop) {
+        return Some((why, arrival_line(from, hop.unwrap_or_default())));
+    }
+    (!limit::takes(waiting)).then(|| (limit::FULL.to_string(), limit::full_line(from, what)))
+}
+
+/// The line a person sees when a message from `from` started no turn
+/// because it came too far along its chain ([`arrival_refusal`]).
+pub fn arrival_line(from: &str, hop: u32) -> String {
+    format!(
+        "⇄ not taken: a message from {from}, the {} in a chain of requests between agents (the most is {MAX_HOPS}), which looks like a loop",
+        ordinal(hop.saturating_add(1))
+    )
+}
 
 /// The `kind` of every relayed turn's origin, on every transport: "a
 /// message from another agent". `name` says who, as its transport names
@@ -130,10 +213,40 @@ pub trait Transport: Sync {
     fn mcp_replies_any(&self) -> bool {
         false
     }
+
+    /// Whether a model's MCP call `call`, about to be made, sends a new
+    /// request to another agent over this transport (D125): `false` (the
+    /// default) for anything else, a reply or a progress note included.
+    /// The session asks every transport before each MCP call, and refuses
+    /// the call when its hop would be [`MAX_HOPS`] or more
+    /// ([`mcp_outgoing`]). Tailbus: `msg_send` on its server with no
+    /// `reply_to`.
+    ///
+    /// Unlike [`Transport::mcp_reply`], `call` hasn't run yet.
+    fn mcp_request(&self, session: &crate::session::Session, call: &McpCall<'_>) -> bool {
+        let _ = (session, call);
+        false
+    }
+
+    /// The arguments of `call`, a request [`Transport::mcp_request`] said
+    /// yes to, with hop count `hop` added, when this transport's server
+    /// takes one; `None` (the default) sends the call as the model made it,
+    /// and the agent that gets it counts it as [`UNCOUNTED_HOP`]. Never
+    /// put the count in the text the model wrote.
+    fn mcp_stamp(
+        &self,
+        session: &crate::session::Session,
+        call: &McpCall<'_>,
+        hop: u32,
+    ) -> Option<serde_json::Value> {
+        let _ = (session, call, hop);
+        None
+    }
 }
 
-/// A model's call of an MCP server's tool, that succeeded, as
-/// [`Transport::mcp_reply`] is shown it.
+/// A model's call of an MCP server's tool, as [`Transport::mcp_reply`]
+/// is shown it after it succeeded, and [`Transport::mcp_request`] and
+/// [`Transport::mcp_stamp`] before it is made.
 #[derive(Debug, Clone, Copy)]
 pub struct McpCall<'a> {
     /// The server's name, as the session's config names it.
@@ -178,6 +291,38 @@ pub fn mcp_answers(
         }
     }
     out
+}
+
+/// What happens to an MCP call `call` the model is about to make (D125):
+/// `Ok(None)` sends it as the model made it; `Ok(Some(args))` sends it with
+/// these arguments, its hop count added; `Err` is why it isn't sent, what
+/// the model is told instead.
+///
+/// A call any transport in [`TRANSPORTS`] takes as a new request
+/// ([`Transport::mcp_request`]) is one hop further along the running
+/// relayed turn's chain ([`Turn::hop_of`]), whatever transport carried
+/// that turn; hop 0 in the person's own turn. At [`MAX_HOPS`] or more it
+/// is refused ([`send_refusal`]); otherwise the first of those transports
+/// that adds the count ([`Transport::mcp_stamp`]) gives the arguments.
+pub fn mcp_outgoing(
+    turn: Option<&Turn>,
+    session: &crate::session::Session,
+    call: &McpCall<'_>,
+) -> Result<Option<serde_json::Value>, String> {
+    let carriers: Vec<&'static dyn Transport> = all()
+        .into_iter()
+        .filter(|t| t.mcp_request(session, call))
+        .collect();
+    if carriers.is_empty() {
+        return Ok(None);
+    }
+    let hop = turn.map_or(0, |t| t.hop_of(true));
+    if let Some(why) = send_refusal(hop) {
+        return Err(why);
+    }
+    Ok(carriers
+        .into_iter()
+        .find_map(|t| t.mcp_stamp(session, call, hop)))
 }
 
 /// Every transport, in the order they're asked. Add a new one here.
@@ -307,6 +452,24 @@ pub(crate) mod fake {
             (call.server == "fake-relay" && call.tool == "send")
                 .then(|| call.args.get("reply_to")?.as_str().map(str::to_string))
                 .flatten()
+        }
+        /// A call of `send` on the server named `fake-relay` with no
+        /// `reply_to`: a new request (D125).
+        fn mcp_request(&self, _: &crate::session::Session, call: &super::McpCall<'_>) -> bool {
+            call.server == "fake-relay"
+                && call.tool == "send"
+                && call.args.get("reply_to").is_none_or(|v| v.is_null())
+        }
+        /// The fake's server takes a `hop` argument: it carries the count.
+        fn mcp_stamp(
+            &self,
+            _: &crate::session::Session,
+            call: &super::McpCall<'_>,
+            hop: u32,
+        ) -> Option<serde_json::Value> {
+            let mut args = call.args.clone();
+            args.as_object_mut()?.insert("hop".into(), hop.into());
+            Some(args)
         }
         fn recognise(&self, stored: &str) -> Option<Relayed> {
             let rest = stored.strip_prefix("<fake-relay from=\"")?;
@@ -551,11 +714,11 @@ mod tests {
                 .collect()
         };
         assert_eq!(names(None), vec![]);
-        let bus = Turn::new(&crate::bus::Transport, "f1", "w", "x", true, 0);
+        let bus = Turn::new(&crate::bus::Transport, "f1", "w", "x", true, Some(0));
         assert_eq!(names(Some(&bus)), vec![]);
-        let other = Turn::new(&fake::Fake, "f2", "robot", "x", true, 0);
+        let other = Turn::new(&fake::Fake, "f2", "robot", "x", true, Some(0));
         assert_eq!(names(Some(&other)), vec![]);
-        let own = Turn::new(&fake::Fake, "f1", "robot", "x", true, 0);
+        let own = Turn::new(&fake::Fake, "f1", "robot", "x", true, Some(0));
         assert_eq!(names(Some(&own)), vec![("fake-relay", "f1".to_string())]);
         // Another server's tool of the same name is none of its.
         let elsewhere = McpCall {
@@ -563,6 +726,192 @@ mod tests {
             ..call
         };
         assert!(mcp_answers(Some(&own), &session, &elsewhere).is_empty());
+    }
+
+    /// D125's numbers and words: the fifth request is refused, on sending
+    /// and on arrival, in the words the decision gives.
+    #[test]
+    fn the_chain_limit_and_its_words() {
+        assert_eq!((MAX_HOPS, UNCOUNTED_HOP), (4, 2));
+        assert_eq!(crate::bus::protocol::MAX_HOPS, MAX_HOPS);
+        assert_eq!(send_refusal(MAX_HOPS - 1), None);
+        assert_eq!(
+            send_refusal(MAX_HOPS).as_deref(),
+            Some("refused: this request would be the 5th in a chain of requests between agents (the most is 4), which looks like a loop. Answer the request you were given instead.")
+        );
+        assert_eq!(
+            arrival_refusal(None),
+            None,
+            "an uncounted message is never refused"
+        );
+        assert_eq!(arrival_refusal(Some(MAX_HOPS - 1)), None);
+        assert_eq!(
+            arrival_refusal(Some(MAX_HOPS)).as_deref(),
+            Some("Not taken: this request is the 5th in a chain of requests between agents (the most is 4), which looks like a loop.")
+        );
+        assert!(arrival_refusal(Some(u32::MAX)).is_some());
+        assert_eq!(
+            arrival_line("worker", 4),
+            "⇄ not taken: a message from worker, the 5th in a chain of requests between agents (the most is 4), which looks like a loop"
+        );
+        let ords: Vec<String> = [1, 2, 3, 4, 11, 12, 13, 21, 22, 103].map(ordinal).to_vec();
+        assert_eq!(
+            ords,
+            ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "103rd"]
+        );
+    }
+
+    /// A message that would start a turn is refused on arrival when it
+    /// came too far along its chain, or when 50 wait already, over every
+    /// transport; the person's line names the sender.
+    #[test]
+    fn a_message_is_refused_on_arrival_too_far_along_or_with_fifty_waiting() {
+        use limit::{FULL, MAX_WAITING};
+        assert_eq!(refuse_arrival("w", "request", Some(0), 0), None);
+        assert_eq!(refuse_arrival("w", "request", None, MAX_WAITING - 1), None);
+        let (why, line) = refuse_arrival("w", "request", Some(MAX_HOPS), 0).unwrap();
+        assert_eq!(Some(why), arrival_refusal(Some(MAX_HOPS)));
+        assert_eq!(line, arrival_line("w", MAX_HOPS));
+        let (why, line) = refuse_arrival("p@m", "response", None, MAX_WAITING).unwrap();
+        assert_eq!(why, FULL);
+        assert_eq!(line, limit::full_line("p@m", "response"));
+    }
+
+    /// D125, layers 1 and 2, through the test transport: a new request
+    /// from a turn is one hop past it, whatever carried the turn, with the
+    /// count added by the transport that takes one; at the limit it is
+    /// refused before it goes; a reply, or another server's call, is left
+    /// as the model made it.
+    #[test]
+    fn an_mcp_request_carries_the_count_and_is_refused_at_the_limit() {
+        fake::register();
+        let (session, _dir) = bare_session();
+        let args = serde_json::json!({"to": "robot", "body": "go"});
+        let call = McpCall {
+            server: "fake-relay",
+            tool: "send",
+            args: &args,
+        };
+        let hop_of = |turn: Option<&Turn>| {
+            mcp_outgoing(turn, &session, &call).map(|a| a.map(|a| a["hop"].clone()))
+        };
+        assert_eq!(hop_of(None), Ok(Some(serde_json::json!(0))));
+        let bus = Turn::new(&crate::bus::Transport, "b1", "w", "x", true, Some(1));
+        assert_eq!(hop_of(Some(&bus)), Ok(Some(serde_json::json!(2))));
+        let uncounted = Turn::new(&fake::Fake, "f1", "robot", "x", true, None);
+        assert_eq!(hop_of(Some(&uncounted)), Ok(Some(serde_json::json!(3))));
+        let last = Turn::new(&fake::Fake, "f1", "robot", "x", true, Some(MAX_HOPS - 1));
+        assert_eq!(hop_of(Some(&last)), Err(send_refusal(MAX_HOPS).unwrap()));
+        // A reply from the same turn goes as it was made.
+        let reply = serde_json::json!({"reply_to": "f1", "body": "done"});
+        let call = McpCall {
+            args: &reply,
+            ..call
+        };
+        assert_eq!(mcp_outgoing(Some(&last), &session, &call), Ok(None));
+        // Another server's tool of the same name is none of its.
+        let elsewhere = McpCall {
+            server: "elsewhere",
+            args: &args,
+            ..call
+        };
+        assert_eq!(mcp_outgoing(Some(&last), &session, &elsewhere), Ok(None));
+    }
+
+    /// A transport that says which calls are requests but carries no count
+    /// (no `mcp_stamp`) still has its requests checked; they go as the
+    /// model made them, and the turn they start elsewhere is uncounted.
+    #[test]
+    fn a_transport_that_carries_no_count_is_still_checked() {
+        struct Mute;
+        impl Transport for Mute {
+            fn name(&self) -> &'static str {
+                "mute-relay"
+            }
+            fn recognise(&self, _: &str) -> Option<Relayed> {
+                None
+            }
+            fn said(&self, _: &str) -> Option<Said> {
+                None
+            }
+            fn mcp_request(&self, _: &crate::session::Session, call: &McpCall<'_>) -> bool {
+                call.server == "mute-relay"
+            }
+        }
+        register_for_tests(&Mute);
+        let (session, _dir) = bare_session();
+        let args = serde_json::json!({"body": "go"});
+        let call = McpCall {
+            server: "mute-relay",
+            tool: "send",
+            args: &args,
+        };
+        let turn = Turn::new(&Mute, "1", "x", "x", true, None);
+        assert_eq!(turn.hop(), UNCOUNTED_HOP);
+        assert_eq!(mcp_outgoing(Some(&turn), &session, &call), Ok(None));
+        let far = Turn::new(&Mute, "1", "x", "x", true, Some(MAX_HOPS - 1));
+        assert!(mcp_outgoing(Some(&far), &session, &call).is_err());
+    }
+
+    /// D125: the test transport looping with itself is ended by each
+    /// layer. Counted, the hop it carries ends the loop on arrival (and the
+    /// send before it); uncounted, every turn is at hop 2 and no hop ends
+    /// it, so the per-session limit does: 30 turns, then messages wait, at
+    /// most 50, the rest answered at once.
+    #[test]
+    fn a_transport_looping_with_itself_is_ended_by_each_layer() {
+        fake::register();
+        let (session, _dir) = bare_session();
+        let args = serde_json::json!({"to": "robot", "body": "again"});
+        let call = McpCall {
+            server: "fake-relay",
+            tool: "send",
+            args: &args,
+        };
+        // Layer 1, counted: each turn sends one more request, stamped.
+        let mut hop = Some(0);
+        let mut turns = 0;
+        loop {
+            if arrival_refusal(hop).is_some() {
+                break;
+            }
+            let turn = Turn::new(&fake::Fake, "f", "robot", "x", true, hop);
+            turns += 1;
+            match mcp_outgoing(Some(&turn), &session, &call) {
+                Ok(Some(a)) => hop = a["hop"].as_u64().map(|h| h as u32),
+                Ok(None) => unreachable!("the fake stamps every request"),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(turns, MAX_HOPS as usize, "ended by the count");
+
+        // Layer 3, uncounted: the hop never ends it; the limit does.
+        let now = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+        let n = now.clone();
+        let limit = Limit::with_clock(std::sync::Arc::new(move || *n.lock().unwrap()));
+        let (mut started, mut waiting, mut refused) = (0, 0usize, 0);
+        for _ in 0..200 {
+            let turn = Turn::new(&fake::Fake, "f", "robot", "x", true, None);
+            assert!(mcp_outgoing(Some(&turn), &session, &call).is_ok());
+            if refuse_arrival("robot", "request", None, waiting).is_some() {
+                refused += 1;
+            } else if limit.wait().is_none() && waiting == 0 {
+                limit.start();
+                started += 1;
+            } else {
+                waiting += 1;
+            }
+        }
+        assert_eq!(started, limit::MAX_TURNS);
+        assert_eq!(waiting, limit::MAX_WAITING);
+        assert_eq!(refused, 200 - limit::MAX_TURNS - limit::MAX_WAITING);
+        // Time passes: those waiting start, 30 per 10 minutes.
+        *now.lock().unwrap() += limit::WINDOW;
+        while waiting > 0 && limit.wait().is_none() {
+            limit.start();
+            waiting -= 1;
+        }
+        assert_eq!(waiting, limit::MAX_WAITING - limit::MAX_TURNS);
     }
 
     #[test]

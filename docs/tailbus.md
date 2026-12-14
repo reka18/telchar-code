@@ -46,6 +46,19 @@ with its model and who pays for it, and can message it as
 - **A request always gets an answer.** The model answers it with
   `tailbus_msg_send`. If it doesn't, its final reply is sent as the
   answer; if you stop the turn, the sender is told so.
+- **A chain of agents asking each other ends** ([D125](decisions/d125.md)).
+  tailbus carries no count of how far along a chain of requests a message
+  is, so Telchar counts each tailbus message as if two requests came
+  before it. A request the model sends on from that turn, with
+  `tailbus_msg_send` or over the [local bus](bus.md), goes (the fourth),
+  and the agent that gets it may not send one more: that would be the
+  fifth, refused in the session before it goes, the model told why. A tailbus that takes a `hop` argument on
+  `msg_send` gets the count added; Telchar never writes it into the
+  message's text. And whatever carries them, a session takes at most 30
+  turns from other agents in any 10 minutes, with at most 50 waiting:
+  see the [local bus's limits](bus.md#limits), which count tailbus's
+  messages too. A request past 50 waiting is answered at once; another
+  message is shown without a turn.
 - **Who may send requests:** the `tailbus_receive` permission, by the
   sender's address (`name@machine`). Allowed by default. For example,
   to take requests only from your own coordinator and ask about the rest:

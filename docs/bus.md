@@ -322,9 +322,26 @@ is.
 
 - A message is at most 64 KiB of text. To share a file, send its path.
 - A session can send at most 30 requests a minute.
-- A request sent from a turn that a request started is one hop further
-  along a chain. A request that would be the fifth in a chain is refused, so
-  two sessions can't keep asking each other forever.
+- A request sent from a turn another agent's message started is one hop
+  further along a chain, whichever transport carried that message: a
+  request from a turn a [tailbus](tailbus.md) message started counts on
+  from there, not from the start. A request that would be the fifth in a
+  chain is refused in the session before it's sent, and the model is told
+  "refused: this request would be the 5th in a chain of requests between
+  agents (the most is 4), which looks like a loop. Answer the request you
+  were given instead." So two sessions can't keep asking each other
+  forever. A message that arrives that far along starts no turn: a
+  request is answered at once ("Not taken: …"), and the session shows a
+  line saying so ([D125](decisions/d125.md)).
+- A session takes at most 30 turns from other agents' messages in any 10
+  minutes, over the bus and tailbus together. More wait, in order, and
+  start as there is room, so a fast loop slows to 3 turns a minute; the
+  session shows a line saying how many wait and when the next starts. At
+  most 50 wait: past that, a request is answered at once ("Not taken: this
+  session has 50 messages from other agents waiting, which looks like a
+  loop. Try again later.") and a response is shown without a turn, as a
+  progress note is. Turns you start yourself are never counted or held up
+  ([D125](decisions/d125.md)).
 - The broker keeps at most 10,000 unhandled messages and 128 connections.
 - Messages expire after 7 days, handled or not.
 

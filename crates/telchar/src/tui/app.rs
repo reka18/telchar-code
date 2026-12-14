@@ -2296,6 +2296,7 @@ impl App {
             | Ev::Bus(_)
             | Ev::Tailbus(_)
             | Ev::TailbusRefused(_)
+            | Ev::RelayedRoom
             | Ev::BusStatus(_)
             | Ev::Context(_) => {}
         }

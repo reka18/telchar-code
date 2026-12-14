@@ -487,3 +487,136 @@ async fn off_tailbus_a_tailbus_server_the_user_configured_keeps_its_tools() {
         .unwrap();
     assert!(r.calls("msg_send").is_empty());
 }
+
+/// A local bus request, `hop` along its chain, from `worker`.
+fn bus_request(id: &str, body: &str, hop: u32) -> telchar_core::bus::Message {
+    telchar_core::bus::Message {
+        id: id.into(),
+        kind: telchar_core::bus::Kind::Request,
+        from: "ses_worker".into(),
+        from_name: "worker".into(),
+        to: "ses_me".into(),
+        to_name: "me".into(),
+        reply_to: None,
+        body: body.into(),
+        sent: 0,
+        hop,
+        project: String::new(),
+        via: None,
+        from_kind: None,
+        repo: None,
+        task: None,
+    }
+}
+
+/// D125: tailbus carries no hop count today, so a tailbus turn is at
+/// `UNCOUNTED_HOP`, and a request it sends on with `msg_send` goes as the
+/// model made it, with no count added.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tailbus_request_goes_without_a_count_when_tailbus_takes_none() {
+    let Some(py) = python() else { return };
+    let r = rig(py, false).await;
+    let mut s = r.session(Reply::Once(None));
+    let m = request(
+        "01A",
+        "call tailbus_msg_send {\"to\": \"other@m\", \"body\": \"ask on\"}",
+    );
+    s.prompt_from_tailbus(&m, &mut Collect(String::new()))
+        .await
+        .unwrap();
+    let sent = r.calls("msg_send");
+    assert_eq!(sent[0]["body"], "ask on");
+    assert!(sent[0].get("hop").is_none(), "{sent:?}");
+}
+
+/// D125: a tailbus whose `msg_send` takes a `hop` gets the request's count:
+/// one past the running turn's, whatever transport carried the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tailbus_that_takes_a_hop_gets_the_chains_count() {
+    let Some(py) = python() else { return };
+    let r = rig_with(py, false, &[("FAKE_TAILBUS_HOP", "1")]).await;
+    let mut s = r.session(Reply::Once(None));
+    // From an uncounted tailbus turn: UNCOUNTED_HOP + 1.
+    let m = request(
+        "01A",
+        "call tailbus_msg_send {\"to\": \"other@m\", \"body\": \"ask on\"}",
+    );
+    s.prompt_from_tailbus(&m, &mut Collect(String::new()))
+        .await
+        .unwrap();
+    // From a bus turn at hop 1: 2.
+    let b = bus_request(
+        "01B",
+        "call tailbus_msg_send {\"to\": \"other@m\", \"body\": \"from the bus\"}",
+        1,
+    );
+    s.prompt_from_bus(&b, &mut Collect(String::new()))
+        .await
+        .unwrap();
+    // From the person's own turn: 0. A reply carries none.
+    s.prompt(
+        "call tailbus_msg_send {\"to\": \"other@m\", \"body\": \"mine\"}",
+        &mut Collect(String::new()),
+    )
+    .await
+    .unwrap();
+    let sent: Vec<(Value, Value)> = r
+        .calls("msg_send")
+        .into_iter()
+        .map(|a| {
+            (
+                a["body"].clone(),
+                a.get("hop").cloned().unwrap_or(Value::Null),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (
+                json!("ask on"),
+                json!(telchar_core::relayed::UNCOUNTED_HOP + 1)
+            ),
+            // The tailbus turn's own answer: a reply, no count.
+            (json!("done"), Value::Null),
+            (json!("from the bus"), json!(2)),
+            (json!("mine"), json!(0)),
+        ]
+    );
+}
+
+/// D125: a request through tailbus from a turn already `MAX_HOPS - 1`
+/// along its chain is refused in the session, before the call is made, and
+/// the model is told why; a reply from the same turn still goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tailbus_request_too_far_along_its_chain_is_refused_before_it_goes() {
+    let Some(py) = python() else { return };
+    let r = rig(py, false).await;
+    let mut s = r.session(Reply::Once(None));
+    let b = bus_request(
+        "01B",
+        "call tailbus_msg_send {\"to\": \"other@m\", \"body\": \"one more\"}",
+        telchar_core::relayed::MAX_HOPS - 1,
+    );
+    s.prompt_from_bus(&b, &mut Collect(String::new()))
+        .await
+        .unwrap();
+    assert!(r.calls("msg_send").is_empty(), "{:?}", r.calls("msg_send"));
+    // The model was told, as the call's result.
+    let reqs = r.requests.lock().unwrap().clone();
+    let told = reqs.last().unwrap()["messages"].to_string();
+    assert!(
+        told.contains("refused: this request would be the 5th in a chain of requests between agents (the most is 4), which looks like a loop. Answer the request you were given instead."),
+        "{told}"
+    );
+    // A reply from a turn that far along isn't a request: it goes.
+    let b = bus_request(
+        "01C",
+        "call tailbus_msg_send {\"to\": \"helper@m\", \"body\": \"answer\", \"reply_to\": \"01T\"}",
+        telchar_core::relayed::MAX_HOPS - 1,
+    );
+    s.prompt_from_bus(&b, &mut Collect(String::new()))
+        .await
+        .unwrap();
+    assert_eq!(r.calls("msg_send").len(), 1);
+}

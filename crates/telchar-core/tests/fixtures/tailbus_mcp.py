@@ -14,7 +14,10 @@ $FAKE_TAILBUS_LATER (a JSON list) is handed out once, on a wait at least
 two seconds after the inbox was.
 
 A tool named in $FAKE_TAILBUS_FAIL (comma-separated) fails: its call is
-logged, and answered with isError."""
+logged, and answered with isError.
+
+With $FAKE_TAILBUS_HOP set, msg_send's input schema lists a `hop`
+argument, as a tailbus that carries a chain's hop count would (D125)."""
 import json, os, sys, time
 
 LOG = os.environ.get("FAKE_TAILBUS_LOG")
@@ -25,6 +28,7 @@ ON_ASK = os.environ.get("FAKE_TAILBUS_ON_ASK")
 ASK_DELAY = float(os.environ.get("FAKE_TAILBUS_ASK_DELAY", "0"))
 LATER = os.environ.get("FAKE_TAILBUS_LATER")
 FAIL = set(filter(None, os.environ.get("FAKE_TAILBUS_FAIL", "").split(",")))
+HOP = bool(os.environ.get("FAKE_TAILBUS_HOP"))
 taken_at = None
 later_taken = False
 queued = []
@@ -65,7 +69,11 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "tailbus", "version": "0"}, "instructions": "You are on tailbus."}})
         log({"client": m["params"].get("clientInfo")})
     elif method == "tools/list":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": t, "description": t, "inputSchema": {"type": "object"}} for t in TOOLS]}})
+        def schema(t):
+            if HOP and t == "msg_send":
+                return {"type": "object", "properties": {"hop": {"type": "integer"}}}
+            return {"type": "object"}
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": t, "description": t, "inputSchema": schema(t)} for t in TOOLS]}})
     elif method == "tools/call":
         name, args = m["params"]["name"], m["params"].get("arguments", {})
         log({"call": name, "args": args})

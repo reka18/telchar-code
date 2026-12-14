@@ -507,6 +507,54 @@ impl crate::relayed::Transport for Transport {
     fn mcp_replies_any(&self) -> bool {
         true
     }
+
+    /// A call of `msg_send` on the session's tailbus server with no
+    /// `reply_to`: a new request to another agent (D125), refused when it
+    /// would be too far along the running turn's chain.
+    fn mcp_request(
+        &self,
+        session: &crate::session::Session,
+        call: &crate::relayed::McpCall<'_>,
+    ) -> bool {
+        session.tailbus_server() == Some(call.server)
+            && call.tool == "msg_send"
+            && call
+                .args
+                .get("reply_to")
+                .is_none_or(|r| r.is_null() || r.as_str() == Some(""))
+    }
+
+    /// The request with `hop` added, only when the server's `msg_send`
+    /// says it takes one (D125's ask of tailbus): until then, tailbus
+    /// carries no count, and the agent that gets the request counts it
+    /// as [`crate::relayed::UNCOUNTED_HOP`].
+    fn mcp_stamp(
+        &self,
+        session: &crate::session::Session,
+        call: &crate::relayed::McpCall<'_>,
+        hop: u32,
+    ) -> Option<Value> {
+        let takes = session
+            .mcp()
+            .tools()
+            .iter()
+            .any(|t| t.server == call.server && t.remote == "msg_send" && takes_hop(&t.schema));
+        if !takes {
+            return None;
+        }
+        let mut args = call.args.clone();
+        args.as_object_mut()?.insert("hop".into(), hop.into());
+        Some(args)
+    }
+}
+
+/// Whether a `msg_send` input schema lists a `hop` argument: a tailbus
+/// that carries a chain's hop count (D125).
+pub fn takes_hop(schema: &Value) -> bool {
+    schema
+        .get("properties")
+        .and_then(|p| p.get("hop"))
+        .is_some()
 }
 
 /// What [`crate::relayed`] says of a message that starts a turn: its

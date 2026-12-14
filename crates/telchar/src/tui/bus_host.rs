@@ -8,6 +8,7 @@ use super::app::Entry;
 use super::bridge::Ev;
 use super::Runner;
 use telchar_core::bus::{self, client, Joined, Kind, Message};
+use telchar_core::relayed;
 use telchar_core::session::Session;
 
 /// The `/bus` help.
@@ -189,6 +190,31 @@ impl Runner {
                 {
                     return;
                 }
+                // Too far along its chain, or too many waiting: no turn
+                // (D125). A request is answered at once; a response is
+                // shown, as a progress note is.
+                let refusal = relayed::refuse_arrival(
+                    &m.from_name,
+                    m.kind.as_str(),
+                    Some(m.hop),
+                    self.relayed_waiting(),
+                );
+                if let Some((why, line)) = refusal {
+                    let first = m.body.lines().next().unwrap_or("");
+                    self.relayed_notice(match m.kind {
+                        Kind::Request => line,
+                        _ => format!("{line}\n⇄ {} ({}): {first}", m.from_name, m.kind.as_str()),
+                    });
+                    if let Some(b) = self.bus.clone() {
+                        tokio::spawn(async move {
+                            if m.kind == Kind::Request {
+                                let _ = b.send("", Kind::Response, &why, Some(&m.id), m.hop).await;
+                            }
+                            let _ = b.ack(&m.id).await;
+                        });
+                    }
+                    return;
+                }
                 self.bus_queue.push_back(m);
                 self.app.bus_waiting = self.bus_queue.len();
                 self.bus_next();
@@ -219,6 +245,8 @@ impl Runner {
             || self.session.is_none()
             || self.relayed_running()
             || self.bus_paused
+            || self.bus_queue.is_empty()
+            || !self.relayed_room()
         {
             return;
         }

@@ -291,6 +291,12 @@ struct Runner {
     tailbus_queue: std::collections::VecDeque<telchar_core::tailbus_peer::Incoming>,
     /// The tailbus message the running turn answers.
     tailbus_running: Option<telchar_core::tailbus_peer::Incoming>,
+    /// A wake is set for when the limit on turns from other agents has
+    /// room again (D125).
+    relayed_timer: bool,
+    /// The person was told messages wait for that limit, since the queues
+    /// last had room.
+    relayed_said: bool,
     /// The running turn's session's cancelled-request set.
     tailbus_cancels: Option<std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>>,
     /// The `/context-import` in progress.
@@ -839,6 +845,48 @@ impl Runner {
     /// transport: no other transport's message starts one meanwhile.
     fn relayed_running(&self) -> bool {
         self.bus_running.is_some() || self.tailbus_running.is_some()
+    }
+
+    /// Messages from other agents waiting for a turn, over every
+    /// transport.
+    fn relayed_waiting(&self) -> usize {
+        self.bus_queue.len() + self.tailbus_queue.len()
+    }
+
+    /// Whether the session shown may start a turn for another agent's
+    /// message now, by the limit on them (D125): 30 in any 10 minutes.
+    /// When it may not, the messages wait in their queues; the person is
+    /// told once, and both queues are tried again when there is room.
+    fn relayed_room(&mut self) -> bool {
+        let Some(wait) = self.session.as_ref().and_then(|s| s.relayed_limit().wait()) else {
+            if self.relayed_waiting() <= 1 {
+                self.relayed_said = false;
+            }
+            return true;
+        };
+        if !self.relayed_said {
+            self.relayed_said = true;
+            let line = telchar_core::relayed::limit::waiting_line(self.relayed_waiting(), wait);
+            self.relayed_notice(line);
+        }
+        if !self.relayed_timer {
+            self.relayed_timer = true;
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let _ = tx.send(Ev::RelayedRoom);
+            });
+        }
+        false
+    }
+
+    /// A line about messages from other agents (D125): in the transcript,
+    /// and to the phones as a plain `notice` event.
+    fn relayed_notice(&mut self, line: String) {
+        self.tap_slot
+            .get()
+            .push(serde_json::json!({"type": "notice", "message": line}));
+        self.app.notice(line);
     }
 
     /// Keep the status line's background count current and, while idle,
@@ -2988,6 +3036,11 @@ impl Runner {
             Ev::Bus(m) => self.on_bus(*m),
             Ev::Tailbus(m) => self.on_tailbus(*m).await,
             Ev::TailbusRefused(s) => self.tailbus_refused(*s),
+            Ev::RelayedRoom => {
+                self.relayed_timer = false;
+                self.bus_next();
+                self.tailbus_next();
+            }
             Ev::Context(l) => self.on_context(*l),
             Ev::BusStatus(st) => self.on_bus_status(st),
             Ev::Diff(r) => self.app.diff_answer(*r),
@@ -3607,6 +3660,8 @@ async fn run_in(
         tailbus_seen: Default::default(),
         tailbus_queue: Default::default(),
         tailbus_running: None,
+        relayed_timer: false,
+        relayed_said: false,
         tailbus_cancels: None,
         context_flow: Default::default(),
         shared_pending: None,

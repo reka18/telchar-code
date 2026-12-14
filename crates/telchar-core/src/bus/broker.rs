@@ -942,8 +942,8 @@ fn send(
         Kind::Request => {
             if hop >= MAX_HOPS {
                 return Err(format!(
-                    "refused: this request would be the {}th in a chain of requests between sessions (the most is {MAX_HOPS}), which looks like a loop",
-                    hop + 1
+                    "refused: this request would be the {}th in a chain of requests between agents (the most is {MAX_HOPS}), which looks like a loop",
+                    hop.saturating_add(1)
                 ));
             }
             let sent = st

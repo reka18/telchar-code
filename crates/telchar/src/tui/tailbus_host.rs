@@ -106,6 +106,37 @@ impl Runner {
             return;
         }
         if peer::starts_turn(&m.kind) {
+            // Too many waiting: no turn (D125); tailbus carries no hop
+            // count, so its messages are never too far along a chain here.
+            // A request is answered at once; anything else is shown, as a
+            // progress note is.
+            if let Some((why, line)) = telchar_core::relayed::refuse_arrival(
+                &m.from,
+                m.kind.as_str(),
+                None,
+                self.relayed_waiting(),
+            ) {
+                let first = m.body.lines().next().unwrap_or("").to_string();
+                if m.kind == Kind::Request {
+                    self.relayed_notice(line);
+                    if let Some(c) = self
+                        .tailbus_server
+                        .as_deref()
+                        .and_then(|n| self.mcp.client(n))
+                    {
+                        tokio::spawn(async move {
+                            let _ = c.call_raw("msg_send", peer::answer_args(&m, &why)).await;
+                        });
+                    }
+                } else {
+                    self.relayed_notice(format!(
+                        "{line}\n⇄ {} ({}): {first}",
+                        m.from,
+                        m.kind.as_str()
+                    ));
+                }
+                return;
+            }
             self.tailbus_queue.push_back(m);
             self.tailbus_next();
             return;
@@ -209,6 +240,8 @@ impl Runner {
             || self.session.is_none()
             || self.relayed_running()
             || self.bus_paused
+            || self.tailbus_queue.is_empty()
+            || !self.relayed_room()
         {
             return;
         }

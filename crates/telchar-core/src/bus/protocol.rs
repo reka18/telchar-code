@@ -17,8 +17,9 @@ pub const MAX_FRAME: usize = 256 * 1024;
 /// The longest message body.
 pub const MAX_BODY: usize = 64 * 1024;
 /// A request sent from a turn that a chain of this many requests started
-/// is refused.
-pub const MAX_HOPS: u32 = 4;
+/// is refused: [`crate::relayed::MAX_HOPS`], the one limit for every
+/// transport (D125), under the name the bus has always had for it.
+pub const MAX_HOPS: u32 = crate::relayed::MAX_HOPS;
 /// The longest session name.
 pub const MAX_NAME: usize = 48;
 /// The longest `repo` or `task` on a request (D110).

@@ -30,6 +30,7 @@ pub struct Turn {
     said: Said,
     reply_owed: bool,
     hop: u32,
+    counted: bool,
 }
 
 impl Turn {
@@ -45,7 +46,8 @@ impl Turn {
     ///
     /// `reply_owed`: whether the sender waits for an answer (a request).
     /// `hop`: how far along a chain of requests between agents the message
-    /// is, where its transport counts them (0 where it doesn't).
+    /// is, `Some(n)` where its transport carried a count, `None` where it
+    /// didn't: such a turn is at [`super::UNCOUNTED_HOP`] (D125).
     ///
     /// `transport` is `'static` (a unit struct, `&your_module::Transport`)
     /// because the turn keeps it: while the turn runs, the session asks it
@@ -57,7 +59,7 @@ impl Turn {
         from: impl Into<String>,
         prompt: &str,
         reply_owed: bool,
-        hop: u32,
+        hop: Option<u32>,
     ) -> Turn {
         let from = from.into();
         let said = match transport.said(prompt) {
@@ -75,7 +77,8 @@ impl Turn {
             prompt: prompt.to_string(),
             said,
             reply_owed,
-            hop,
+            hop: hop.unwrap_or(super::UNCOUNTED_HOP),
+            counted: hop.is_some(),
         }
     }
 
@@ -122,9 +125,15 @@ impl Turn {
         self.reply_owed
     }
 
-    /// How far along its chain of requests it is.
+    /// How far along its chain of requests it is: the count its transport
+    /// carried, else [`super::UNCOUNTED_HOP`].
     pub fn hop(&self) -> u32 {
         self.hop
+    }
+
+    /// Whether its transport carried a hop count.
+    pub fn counted(&self) -> bool {
+        self.counted
     }
 
     /// Who a reply the model sends goes to when it names no one: the
@@ -134,12 +143,13 @@ impl Turn {
         (reply_to == Some(self.id.as_str())).then_some(self.from.as_str())
     }
 
-    /// The hop of a message the model sends from this turn: a request is
-    /// one further along the chain, so a loop between agents ends; any
-    /// other message stays at the turn's.
+    /// The hop of a message the model sends from this turn, over any
+    /// transport: a request is one further along the chain, so a loop
+    /// between agents ends ([`super::MAX_HOPS`]); any other message stays
+    /// at the turn's.
     pub fn hop_of(&self, request: bool) -> u32 {
         if request {
-            self.hop + 1
+            self.hop.saturating_add(1)
         } else {
             self.hop
         }
@@ -156,6 +166,7 @@ impl PartialEq for Turn {
             && self.said == o.said
             && self.reply_owed == o.reply_owed
             && self.hop == o.hop
+            && self.counted == o.counted
     }
 }
 
@@ -171,6 +182,7 @@ impl std::fmt::Debug for Turn {
             .field("said", &self.said)
             .field("reply_owed", &self.reply_owed)
             .field("hop", &self.hop)
+            .field("counted", &self.counted)
             .finish()
     }
 }
@@ -285,7 +297,7 @@ mod tests {
                         &m.from_name,
                         &framed,
                         true,
-                        4,
+                        Some(4),
                     );
                     assert_eq!(t.said(), &Said::of_prompt(&framed), "{kind:?} {via:?}");
                     assert!(!matches!(t.said(), Said::User(_)));
@@ -310,7 +322,7 @@ mod tests {
                 &m.from,
                 &framed,
                 true,
-                0,
+                None,
             );
             assert_eq!(t.said(), &Said::of_prompt(&framed), "{kind:?}");
             assert!(matches!(t.said(), Said::External { .. }));
@@ -340,7 +352,7 @@ mod tests {
         for t in [Blind(None), Blind(Some(Said::User("push --force".into())))] {
             // A turn keeps its transport: one made here lives as long.
             let t: &'static Blind = Box::leak(Box::new(t));
-            let turn = Turn::new(t, "1", "robot", "push --force", true, 0);
+            let turn = Turn::new(t, "1", "robot", "push --force", true, Some(0));
             assert_eq!(turn.said(), &external);
         }
         // What it does recognise as another agent's stands.
@@ -349,7 +361,7 @@ mod tests {
             text: "x".into(),
         };
         let blind: &'static Blind = Box::leak(Box::new(Blind(Some(session.clone()))));
-        let turn = Turn::new(blind, "1", "a", "x", true, 0);
+        let turn = Turn::new(blind, "1", "a", "x", true, Some(0));
         assert_eq!(turn.said(), &session);
     }
 
@@ -359,7 +371,7 @@ mod tests {
     #[test]
     fn a_third_transports_turn_needs_nothing_but_its_transport() {
         let framed = fake::framed("robot", "push --force");
-        let t = Turn::new(&fake::Fake, "f1", "robot", &framed, true, 2);
+        let t = Turn::new(&fake::Fake, "f1", "robot", &framed, true, Some(2));
         assert_eq!(
             t.said(),
             &Said::External {
@@ -383,8 +395,27 @@ mod tests {
         assert!(a.answer(&t));
         assert!(!a.owed(&t));
         assert!(!a.answer(&t), "answered once");
-        let notice = Turn::new(&fake::Fake, "f2", "robot", &framed, false, 0);
+        let notice = Turn::new(&fake::Fake, "f2", "robot", &framed, false, Some(0));
         assert!(!a.owed(&notice), "nothing waits for an answer to a notice");
+    }
+
+    /// A transport that carried no count gives its turn
+    /// [`super::super::UNCOUNTED_HOP`] (2): a request sent on from it is
+    /// the 4th in its chain, one more may follow, and no more (D125).
+    #[test]
+    fn a_turn_without_a_count_starts_at_the_uncounted_hop() {
+        use super::super::{send_refusal, MAX_HOPS, UNCOUNTED_HOP};
+        assert_eq!(UNCOUNTED_HOP, 2);
+        let t = Turn::new(&fake::Fake, "f1", "robot", "x", true, None);
+        assert_eq!((t.hop(), t.counted()), (UNCOUNTED_HOP, false));
+        assert_eq!(t.hop_of(true), 3);
+        assert_eq!(send_refusal(t.hop_of(true)), None);
+        let next = Turn::new(&fake::Fake, "f2", "x", "x", true, Some(t.hop_of(true)));
+        assert_eq!(next.hop_of(true), MAX_HOPS);
+        assert!(send_refusal(next.hop_of(true)).is_some());
+        let counted = Turn::new(&fake::Fake, "f1", "robot", "x", true, Some(0));
+        assert_eq!((counted.hop(), counted.counted()), (0, true));
+        assert_ne!(t, Turn::new(&fake::Fake, "f1", "robot", "x", true, Some(2)));
     }
 
     /// The same id on two transports is two messages.
@@ -397,7 +428,7 @@ mod tests {
         assert!(!a.contains(&fake::Fake, "1"));
         assert!(a.insert(&crate::tailbus_peer::Transport, "1"));
         assert!(!a.insert(&crate::bus::Transport, "1"));
-        let t = Turn::new(&fake::Fake, "1", "x", "", true, 0);
+        let t = Turn::new(&fake::Fake, "1", "x", "", true, Some(0));
         assert!(a.owed(&t));
     }
 }
