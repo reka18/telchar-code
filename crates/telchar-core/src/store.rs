@@ -504,26 +504,68 @@ impl std::fmt::Display for ValueTooLarge {
 
 impl std::error::Error for ValueTooLarge {}
 
-/// Run a write transaction, retrying for a while when another connection
-/// holds the write lock past the busy timeout. Only a busy database is
-/// retried; any other error is returned at once. `f` ends its transaction
-/// before it returns an error (a dropped [`rusqlite::Transaction`] rolls
-/// back), so no lock is held while this sleeps between tries.
-fn retry_busy<T>(mut f: impl FnMut() -> rusqlite::Result<T>) -> Result<T> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+/// The busy timeout every connection to the database starts with: how
+/// long a statement waits for another connection's lock before it fails.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long one try of a retried write ([`Store::write_within`]) waits for
+/// another connection's lock. Between tries the store is let go of, so the
+/// rest of this process (its reads, which never wait in WAL mode) isn't
+/// held up behind a write that waits.
+const TRY_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long a write a person waits on (a delete, a rename, an archive, a
+/// switch of model; from the TUI, `telchar serve` or the phone) waits for
+/// another connection at most before it fails with "database is locked".
+/// Every write transaction in Telchar lasts milliseconds, and a checkpoint
+/// blocks writers for at most [`CHECKPOINT_WAIT`], so this is many times
+/// what a busy database ever needs; and short enough that a request or a
+/// key press that can't go through says so while the user still waits for
+/// it, rather than after half a minute.
+pub const USER_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a write nobody waits on (a turn's records, a turn lease, an
+/// automation's admission) waits for another connection at most: losing
+/// it costs more than waiting.
+pub const BACKGROUND_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `e` is SQLite's "database is locked" from another connection
+/// holding a lock (`SQLITE_BUSY`), which goes away when it lets go. Not
+/// `SQLITE_LOCKED`: without a shared cache (Telchar never uses one) that is
+/// a conflict within one connection, which waiting never clears.
+fn is_busy(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::DatabaseBusy)
+}
+
+/// Call `f` until it doesn't fail with a busy database ([`is_busy`]) or
+/// `deadline` passes, a little apart; any other error is returned at
+/// once. `f` ends its transaction before it returns an error (a dropped
+/// [`rusqlite::Transaction`] rolls back), so no lock is held while this
+/// sleeps between tries.
+fn retry_busy_until<T>(
+    deadline: std::time::Instant,
+    mut f: impl FnMut() -> rusqlite::Result<T>,
+) -> Result<T> {
     loop {
         match f() {
-            Err(rusqlite::Error::SqliteFailure(e, _))
-                if matches!(
-                    e.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                ) && std::time::Instant::now() < deadline =>
-            {
+            Err(e) if is_busy(&e) && std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             r => return Ok(r?),
         }
     }
+}
+
+/// Run `f` in a transaction that takes the write lock first (`BEGIN
+/// IMMEDIATE`), so the busy timeout applies to it.
+fn immediate<T>(
+    conn: &mut Connection,
+    f: &mut impl FnMut(&Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let r = f(&tx)?;
+    tx.commit()?;
+    Ok(r)
 }
 
 /// A session is running a turn in another process (or another session
@@ -653,7 +695,23 @@ impl Drop for InFlight {
 impl Drop for TurnLease {
     fn drop(&mut self) {
         self.renew.abort();
-        let _ = self.store.release_session(&self.id, &self.holder);
+        // Dropped on a runtime's thread or a UI's: one short try here, and
+        // while another connection holds the database, the release waits
+        // its turn in the background. Failing that, the lease only lasts
+        // until it expires.
+        if self
+            .store
+            .release_session_within(&self.id, &self.holder, TRY_WAIT)
+            .is_ok()
+        {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let (store, id, holder) = (self.store.clone(), self.id.clone(), self.holder.clone());
+            rt.spawn_blocking(move || {
+                store.release_session_within(&id, &holder, BACKGROUND_WRITE_WAIT)
+            });
+        }
     }
 }
 
@@ -708,20 +766,32 @@ impl Store {
     }
 
     /// Run `f` in a write transaction that takes the write lock first
-    /// (`BEGIN IMMEDIATE`), retried as [`retry_busy`] retries while another
-    /// connection (another process, an automation runner, a stopped
-    /// turn's lease work) holds it; `f` may run more than once. Every write
-    /// a user can make goes through here, as appends do, so it waits its
-    /// turn rather than failing with "database is locked" (#386).
-    pub(crate) fn write<T>(
+    /// (`BEGIN IMMEDIATE`), tried again while another connection (another
+    /// process, an automation runner, a stopped turn's lease work) holds
+    /// it, for [`USER_WRITE_WAIT`] at most; `f` may run more than once.
+    /// Every write a user can make goes through here, so it waits its turn
+    /// rather than failing with "database is locked" at once (#386).
+    pub(crate) fn write<T>(&self, f: impl FnMut(&Connection) -> rusqlite::Result<T>) -> Result<T> {
+        self.write_within(USER_WRITE_WAIT, f)
+    }
+
+    /// [`Store::write`], waiting `within` at most. Each try waits
+    /// [`TRY_WAIT`] at most for the lock, holding the store; between tries
+    /// the store is free for the rest of the process.
+    pub(crate) fn write_within<T>(
         &self,
+        within: std::time::Duration,
         mut f: impl FnMut(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
-        let mut conn = self.conn.lock().unwrap();
-        retry_busy(|| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let r = f(&tx)?;
-            tx.commit()?;
+        let deadline = std::time::Instant::now() + within;
+        retry_busy_until(deadline, || {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let mut conn = self.conn.lock().unwrap();
+            conn.busy_timeout(left.min(TRY_WAIT))?;
+            let r = immediate(&mut conn, &mut f);
+            let restored = conn.busy_timeout(BUSY_TIMEOUT);
+            let r = r?;
+            restored?;
             Ok(r)
         })
     }
@@ -743,7 +813,7 @@ impl Store {
     fn init(conn: Connection) -> Result<Store> {
         // The busy timeout comes first so a second process opening a new
         // database waits for the first instead of failing.
-        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         wal(&conn)?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -958,12 +1028,8 @@ impl Store {
     /// only those turns named are let go.
     pub fn append_at(&self, id: &str, record: &Record, t: i64) -> Result<i64> {
         let blobs = self.media_blob();
-        let mut conn = self.conn.lock().unwrap();
-        retry_busy(|| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let seq = insert_record(&tx, id, record, t, blobs)?;
-            tx.commit()?;
-            Ok(seq)
+        self.write_within(BACKGROUND_WRITE_WAIT, |tx| {
+            insert_record(tx, id, record, t, blobs)
         })
     }
 
@@ -977,13 +1043,10 @@ impl Store {
         kept: impl Fn(i64) -> Record,
     ) -> Result<(i64, i64)> {
         let blobs = self.media_blob();
-        let mut conn = self.conn.lock().unwrap();
-        retry_busy(|| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.write_within(BACKGROUND_WRITE_WAIT, |tx| {
             let t = now();
-            let seq = insert_record(&tx, id, record, t, blobs)?;
-            let with = insert_record(&tx, id, &kept(seq), t, blobs)?;
-            tx.commit()?;
+            let seq = insert_record(tx, id, record, t, blobs)?;
+            let with = insert_record(tx, id, &kept(seq), t, blobs)?;
             Ok((seq, with))
         })
     }
@@ -1008,10 +1071,8 @@ impl Store {
         let record = Record::Message {
             message: message.clone(),
         };
-        let mut conn = self.conn.lock().unwrap();
-        retry_busy(|| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if !commit(&tx).map_err(sql_err)? {
+        self.write_within(BACKGROUND_WRITE_WAIT, |tx| {
+            if !commit(tx).map_err(sql_err)? {
                 return Ok(None);
             }
             if let Some(info) = info {
@@ -1020,15 +1081,15 @@ impl Store {
                     params![info.id, info.directory, info.title, info.agent, info.model, info.parent_id, info.created, info.updated, serde_json::to_string(&info.usage).map_err(|e| sql_err(e.into()))?],
                 )?;
             }
-            let seq = match tagged(&tx, id, key)? {
+            let seq = match tagged(tx, id, key)? {
                 Some(seq) => seq,
                 None => {
                     let t = now();
-                    let seq = insert_record(&tx, id, &record, t, blobs)?;
+                    let seq = insert_record(tx, id, &record, t, blobs)?;
                     let mut meta = metadata.clone();
                     meta["automation"]["message"] = serde_json::Value::String(key.to_string());
                     insert_record(
-                        &tx,
+                        tx,
                         id,
                         &Record::Metadata {
                             seq,
@@ -1040,7 +1101,6 @@ impl Store {
                     seq
                 }
             };
-            tx.commit()?;
             Ok(Some(seq))
         })
     }
@@ -1107,7 +1167,7 @@ impl Store {
     /// blob store or with it off) into blobs, whatever `media.blob` says:
     /// an offline backfill. Returns how many records were rewritten.
     pub fn migrate_media(&self, id: &str) -> Result<usize> {
-        self.write(|tx| {
+        self.write_within(BACKGROUND_WRITE_WAIT, |tx| {
             let rows: Vec<(i64, String)> = {
                 let mut stmt = tx.prepare(
                     "SELECT seq, body FROM record WHERE session_id = ?1 AND body LIKE '%\"base64\"%' ORDER BY seq",
@@ -1170,9 +1230,7 @@ impl Store {
     /// taken over.
     pub fn lease_session(&self, id: &str, holder: &str, ttl: i64) -> Result<bool> {
         let now = now();
-        let mut conn = self.conn.lock().unwrap();
-        retry_busy(|| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.write_within(BACKGROUND_WRITE_WAIT, |tx| {
             tx.execute_batch(LEASE_TABLE)?;
             tx.execute(
                 "INSERT INTO session_lease (session_id, holder, expires) VALUES (?1, ?2, ?3)
@@ -1185,7 +1243,6 @@ impl Store {
                 [id],
                 |r| r.get(0),
             )?;
-            tx.commit()?;
             Ok(h == holder)
         })
     }
@@ -1199,9 +1256,7 @@ impl Store {
         holder: Holder,
         agents: &[(String, String, i64)],
     ) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        retry_busy(|| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.write_within(BACKGROUND_WRITE_WAIT, |tx| {
             tx.execute_batch(AGENTS_TABLE)?;
             tx.execute(
                 "DELETE FROM session_agents WHERE session_id = ?1 AND pid = ?2 AND pid_start = ?3",
@@ -1215,9 +1270,8 @@ impl Store {
                     params![id, task, description, started, holder.pid, holder.start],
                 )?;
             }
-            tx.commit()
-        })?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// The background agents recorded for every session (D109), those
@@ -1270,7 +1324,17 @@ impl Store {
 
     /// Give up the turn lease if `holder` has it.
     pub fn release_session(&self, id: &str, holder: &str) -> Result<()> {
-        self.write(|c| {
+        self.release_session_within(id, holder, USER_WRITE_WAIT)
+    }
+
+    /// [`Store::release_session`], waiting `within` at most for the lock.
+    fn release_session_within(
+        &self,
+        id: &str,
+        holder: &str,
+        within: std::time::Duration,
+    ) -> Result<()> {
+        self.write_within(within, |c| {
             c.execute_batch(LEASE_TABLE)?;
             c.execute(
                 "DELETE FROM session_lease WHERE session_id = ?1 AND holder = ?2",
@@ -1398,35 +1462,85 @@ impl Store {
     /// Delete a session and, recursively, its child sessions, with each
     /// one's bucket beside the database (its shared files, D105, and its
     /// artifacts, D106; see [`crate::session_bucket`]) and the bucket's
-    /// index ([`crate::artifact`]). The rows go in one transaction, all or
-    /// none, the children's first.
+    /// index ([`crate::artifact`]). Each session goes in a short write of
+    /// its own, children before their parent, so the write lock is never
+    /// held for a whole family (other processes' writers would wait on
+    /// it). A delete that fails partway leaves the sessions it hadn't
+    /// reached whole: a parent may have fewer children, and no child is
+    /// left without its parent. A child added while it runs is deleted too.
     pub fn delete(&self, id: &str) -> Result<bool> {
-        let (family, gone) = self.write(|c| {
-            let family = family_of(c, id)?;
-            c.execute_batch(META_TABLE)?;
-            c.execute_batch(CONTEXT_TABLE)?;
-            let mut gone = false;
+        let buckets = self
+            .path()
+            .map(|db| crate::session_bucket::Buckets::beside(&db));
+        let mut done = std::collections::HashSet::new();
+        let mut gone = false;
+        'family: loop {
+            let family = self.family(id)?;
+            let members: std::collections::HashSet<&str> =
+                family.iter().map(String::as_str).collect();
             for s in &family {
-                c.execute("DELETE FROM session_meta WHERE session_id = ?1", [s])?;
-                c.execute("DELETE FROM session_context WHERE session_id = ?1", [s])?;
-                crate::blob::release(c, s, None).map_err(sql_err)?;
-                // Its bucket's index (D106): the bucket itself goes below.
-                crate::artifact::forget(c, s)?;
-                gone = c.execute("DELETE FROM session WHERE id = ?1", [s])? > 0;
+                if done.contains(s) {
+                    continue;
+                }
+                let deleted = self.write(|c| {
+                    // A child the family read didn't find was added since:
+                    // read it again.
+                    let mut q = c.prepare_cached("SELECT id FROM session WHERE parent_id = ?1")?;
+                    let children = q
+                        .query_map([s], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    if children.iter().any(|k| !members.contains(k.as_str())) {
+                        return Ok(None);
+                    }
+                    delete_rows(c, s).map(Some)
+                })?;
+                let Some(deleted) = deleted else {
+                    continue 'family;
+                };
+                if s == id {
+                    gone = deleted;
+                }
+                done.insert(s.clone());
+                // The bucket goes after the rows, best effort: a bucket
+                // that can't be deleted now is swept when its clock runs
+                // out, and never keeps a row behind (there's no log to
+                // note it in that every frontend shows, so it isn't
+                // reported).
+                if let Some(b) = &buckets {
+                    let _ = b.delete(s);
+                }
             }
-            Ok((family, gone))
-        })?;
-        // The buckets go after the rows, best effort: a bucket that can't
-        // be deleted now is swept when its clock runs out, and never keeps
-        // a parent's row behind (there's no log to note it in that every
-        // frontend shows, so it isn't reported).
-        if let Some(db) = self.path() {
-            let buckets = crate::session_bucket::Buckets::beside(&db);
-            for s in &family {
-                let _ = buckets.delete(s);
+            return Ok(gone);
+        }
+    }
+
+    /// Session `id` and its child sessions, recursively, from one read of
+    /// the session table: each one after its children, every one once.
+    fn family(&self, id: &str) -> Result<Vec<String>> {
+        let mut children: std::collections::HashMap<String, Vec<String>> = Default::default();
+        {
+            let conn = self.conn.lock().unwrap();
+            let mut q =
+                conn.prepare("SELECT id, parent_id FROM session WHERE parent_id IS NOT NULL")?;
+            let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (child, parent) = row?;
+                children.entry(parent).or_default().push(child);
             }
         }
-        Ok(gone)
+        let mut seen = std::collections::HashSet::from([id.to_string()]);
+        let mut family = vec![id.to_string()];
+        let mut next = 0;
+        while next < family.len() {
+            for child in children.get(&family[next]).into_iter().flatten() {
+                if seen.insert(child.clone()) {
+                    family.push(child.clone());
+                }
+            }
+            next += 1;
+        }
+        family.reverse();
+        Ok(family)
     }
 
     /// Keep `value` with session `id` under `key` (`None` removes it). The
@@ -1914,25 +2028,18 @@ fn sql_err(e: anyhow::Error) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(e.into())
 }
 
-/// Session `id` and its child sessions, recursively: each one after its
-/// children, every session once.
-fn family_of(c: &Connection, id: &str) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = c.prepare("SELECT id FROM session WHERE parent_id = ?1")?;
-    let mut family = vec![id.to_string()];
-    let mut next = 0;
-    while next < family.len() {
-        let children = stmt
-            .query_map([&family[next]], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for child in children {
-            if !family.contains(&child) {
-                family.push(child);
-            }
-        }
-        next += 1;
-    }
-    family.reverse();
-    Ok(family)
+/// Delete session `id`'s own rows (its meta, context, blob references and
+/// bucket index, then the session and so its records) inside `c`'s
+/// transaction. Whether there was such a session.
+fn delete_rows(c: &Connection, id: &str) -> rusqlite::Result<bool> {
+    c.execute_batch(META_TABLE)?;
+    c.execute("DELETE FROM session_meta WHERE session_id = ?1", [id])?;
+    c.execute_batch(CONTEXT_TABLE)?;
+    c.execute("DELETE FROM session_context WHERE session_id = ?1", [id])?;
+    crate::blob::release(c, id, None).map_err(sql_err)?;
+    // Its bucket's index (D106): the bucket itself goes after.
+    crate::artifact::forget(c, id)?;
+    Ok(c.execute("DELETE FROM session WHERE id = ?1", [id])? > 0)
 }
 
 /// Rebuild the model's view of a log.
@@ -3137,10 +3244,9 @@ mod tests {
         type Write = Box<dyn Fn(&mut Store) -> Result<()>>;
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("s.db");
+        // The lock is held past the busy timeout's share of one try
+        // (`TRY_WAIT`), so each write goes through only by trying again.
         let mut st = Store::open(&path).unwrap();
-        // A short busy timeout stands for a writer holding the lock past it.
-        st.with_conn(|c| Ok(c.busy_timeout(std::time::Duration::from_millis(20))?))
-            .unwrap();
         let writes: Vec<(&str, Write)> = vec![
             ("create", Box::new(|s| s.create(&info("s", "/p", 1)))),
             (
@@ -3283,14 +3389,24 @@ mod tests {
     fn the_busy_retry_retries_only_a_busy_database() {
         let err = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
         let mut tries = 0;
-        let r: Result<()> = retry_busy(|| {
+        let soon = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let r: Result<()> = retry_busy_until(soon, || {
             tries += 1;
             Err(err(rusqlite::ffi::SQLITE_CONSTRAINT))
         });
         assert!(r.is_err());
         assert_eq!(tries, 1);
+        // SQLITE_LOCKED is a conflict within one connection (no shared
+        // cache): waiting never clears it.
         let mut tries = 0;
-        retry_busy(|| {
+        let r: Result<()> = retry_busy_until(soon, || {
+            tries += 1;
+            Err(err(rusqlite::ffi::SQLITE_LOCKED))
+        });
+        assert!(r.is_err());
+        assert_eq!(tries, 1);
+        let mut tries = 0;
+        retry_busy_until(soon, || {
             tries += 1;
             if tries < 3 {
                 Err(err(rusqlite::ffi::SQLITE_BUSY))
@@ -3300,5 +3416,251 @@ mod tests {
         })
         .unwrap();
         assert_eq!(tries, 3);
+    }
+
+    /// A write waiting for another connection's lock lets go of the store
+    /// between tries, so a read on the same store from another thread
+    /// goes through at once instead of waiting with it (it waited out the
+    /// whole retry, up to half a minute).
+    #[test]
+    fn a_read_goes_through_while_a_write_on_the_same_store_waits() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.db");
+        let st = std::sync::Arc::new(Store::open(&path).unwrap());
+        st.create(&info("s", "/p", 1)).unwrap();
+        let writer = hold_write_lock(&path, 2000);
+        let waiting = {
+            let st = st.clone();
+            std::thread::spawn(move || st.set_title("s", "renamed"))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let t = std::time::Instant::now();
+        assert_eq!(st.get("s").unwrap().unwrap().title, None);
+        assert!(st.meta("s", "k").unwrap().is_none());
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(1000),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(!waiting.is_finished(), "the write still waits");
+        writer.join().unwrap();
+        waiting.join().unwrap().unwrap();
+        assert_eq!(
+            st.get("s").unwrap().unwrap().title.as_deref(),
+            Some("renamed")
+        );
+    }
+
+    /// A write gives up once its bound has passed, with "database is
+    /// locked", not long after; a person's writes have the shorter bound.
+    #[test]
+    fn a_write_gives_up_within_its_bound() {
+        assert!(USER_WRITE_WAIT < BACKGROUND_WRITE_WAIT);
+        assert!(USER_WRITE_WAIT <= std::time::Duration::from_secs(10));
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.db");
+        let st = Store::open(&path).unwrap();
+        st.create(&info("s", "/p", 1)).unwrap();
+        let writer = hold_write_lock(&path, 2000);
+        let t = std::time::Instant::now();
+        let e = st
+            .write_within(std::time::Duration::from_millis(300), |c| {
+                c.execute("UPDATE session SET title = 't' WHERE id = 's'", [])
+            })
+            .unwrap_err();
+        let took = t.elapsed();
+        writer.join().unwrap();
+        assert!(format!("{e:#}").contains("locked"), "{e:#}");
+        assert!(
+            took >= std::time::Duration::from_millis(300)
+                && took < std::time::Duration::from_millis(1200),
+            "{took:?}"
+        );
+    }
+
+    /// Dropping a turn lease while another connection holds the database
+    /// doesn't block the thread dropping it (a runtime's, a UI's): one
+    /// short try, then the release waits its turn in the background.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_lease_never_waits_long_for_the_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.db");
+        let st = Store::open(&path).unwrap();
+        st.create(&info("s", "/p", 1)).unwrap();
+        let lease = TurnLease::acquire(&path, "s", "me", false, || {})
+            .await
+            .unwrap();
+        assert_eq!(st.session_holder("s").unwrap().as_deref(), Some("me"));
+        let writer = hold_write_lock(&path, 1500);
+        let t = std::time::Instant::now();
+        drop(lease);
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(800),
+            "{:?}",
+            t.elapsed()
+        );
+        tokio::task::spawn_blocking(move || writer.join().unwrap())
+            .await
+            .unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while st.session_holder("s").unwrap().is_some() {
+            assert!(
+                std::time::Instant::now() < end,
+                "the lease was never released"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A family of `n` children (half of them with a child of their own)
+    /// under session `root`, each with a meta row and a bucket.
+    fn family(st: &Store, path: &Path, root: &str, n: usize) -> Vec<String> {
+        let buckets = crate::session_bucket::Buckets::beside(path);
+        let mut all = vec![root.to_string()];
+        st.create(&info(root, "/p", 1)).unwrap();
+        for i in 0..n {
+            let parent = if i % 2 == 1 {
+                format!("{root}_c{}", i - 1)
+            } else {
+                root.to_string()
+            };
+            let id = format!("{root}_c{i}");
+            st.create(&Info {
+                parent_id: Some(parent),
+                ..info(&id, "/p", 1)
+            })
+            .unwrap();
+            all.push(id);
+        }
+        for id in &all {
+            st.set_meta(id, "k", Some("v")).unwrap();
+            buckets.make(id).unwrap();
+        }
+        all
+    }
+
+    /// Deleting a large family never holds the write lock for all of it:
+    /// another connection's writes, waiting only a moment each, go through
+    /// while it runs.
+    #[test]
+    fn a_family_delete_lets_other_writers_in() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.db");
+        let st = Store::open(&path).unwrap();
+        let all = family(&st, &path, "root", 400);
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute_batch("CREATE TABLE elsewhere (x INTEGER);")
+            .unwrap();
+        other
+            .busy_timeout(std::time::Duration::from_millis(100))
+            .unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writes = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let (mut ok, mut refused) = (0, 0);
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match other.execute("INSERT INTO elsewhere VALUES (1)", []) {
+                        Ok(_) => ok += 1,
+                        Err(_) => refused += 1,
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                (ok, refused)
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(st.delete("root").unwrap());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (ok, refused) = writes.join().unwrap();
+        assert!(ok > 0);
+        assert_eq!(refused, 0, "{ok} writes went through");
+        let buckets = crate::session_bucket::Buckets::beside(&path);
+        for id in &all {
+            assert!(st.get(id).unwrap().is_none(), "{id}");
+            assert!(!buckets.exists(id), "{id}");
+        }
+    }
+
+    /// A family delete that fails at the parent has deleted its children
+    /// (rows and buckets): the parent, its meta and its bucket stay, and
+    /// deleting it again finishes the job.
+    #[test]
+    fn a_family_delete_that_fails_at_the_parent_keeps_the_parent_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.db");
+        let st = Store::open(&path).unwrap();
+        let all = family(&st, &path, "p", 4);
+        let buckets = crate::session_bucket::Buckets::beside(&path);
+        st.with_conn(|c| {
+            Ok(c.execute_batch(
+                "CREATE TRIGGER refuse BEFORE DELETE ON session WHEN OLD.id = 'p'
+                 BEGIN SELECT RAISE(ABORT, 'refused by a trigger'); END;",
+            )?)
+        })
+        .unwrap();
+        let e = st.delete("p").unwrap_err();
+        assert!(format!("{e:#}").contains("refused by a trigger"), "{e:#}");
+        for child in &all[1..] {
+            assert!(st.get(child).unwrap().is_none(), "{child}");
+            assert_eq!(st.meta(child, "k").unwrap(), None);
+            assert!(!buckets.exists(child), "{child}");
+        }
+        assert!(st.get("p").unwrap().is_some());
+        assert_eq!(st.meta("p", "k").unwrap().as_deref(), Some("v"));
+        assert!(buckets.exists("p"));
+        st.with_conn(|c| Ok(c.execute_batch("DROP TRIGGER refuse;")?))
+            .unwrap();
+        assert!(st.delete("p").unwrap());
+        assert!(st.get("p").unwrap().is_none() && !buckets.exists("p"));
+    }
+
+    /// A family delete that fails at a child leaves that child, its bucket
+    /// and its parent whole: no parent is deleted before its children.
+    #[test]
+    fn a_family_delete_that_fails_at_a_child_keeps_it_and_its_parent() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.db");
+        let st = Store::open(&path).unwrap();
+        family(&st, &path, "p", 2);
+        let buckets = crate::session_bucket::Buckets::beside(&path);
+        // p_c1 is p_c0's child.
+        st.with_conn(|c| {
+            Ok(c.execute_batch(
+                "CREATE TRIGGER refuse BEFORE DELETE ON session WHEN OLD.id = 'p_c1'
+                 BEGIN SELECT RAISE(ABORT, 'refused by a trigger'); END;",
+            )?)
+        })
+        .unwrap();
+        assert!(st.delete("p").is_err());
+        for id in ["p", "p_c0", "p_c1"] {
+            assert!(st.get(id).unwrap().is_some(), "{id}");
+            assert_eq!(st.meta(id, "k").unwrap().as_deref(), Some("v"), "{id}");
+            assert!(buckets.exists(id), "{id}");
+        }
+    }
+
+    /// A child added between the family's read and its parent's delete is
+    /// deleted too, never left without its parent.
+    #[test]
+    fn a_child_added_during_a_family_delete_goes_too() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.db");
+        let st = Store::open(&path).unwrap();
+        family(&st, &path, "p", 2);
+        // A child of p appears the moment p_c1's row goes.
+        st.with_conn(|c| {
+            Ok(c.execute_batch(
+                "CREATE TRIGGER late AFTER DELETE ON session WHEN OLD.id = 'p_c1'
+                 BEGIN INSERT INTO session (id, directory, title, agent, model, parent_id, created, updated, usage)
+                 VALUES ('p_late', '/p', NULL, 'build', 'p/m', 'p', 1, 1, '{}'); END;",
+            )?)
+        })
+        .unwrap();
+        assert!(st.delete("p").unwrap());
+        for id in ["p", "p_c0", "p_c1", "p_late"] {
+            assert!(st.get(id).unwrap().is_none(), "{id}");
+        }
     }
 }
