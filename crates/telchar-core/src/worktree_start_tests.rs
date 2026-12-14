@@ -165,8 +165,7 @@ fn common_setups_still_work() {
     let npm = "mkdir -p node_modules/left-pad && echo 'module.exports = 1' > node_modules/left-pad/index.js && sh scripts/postinstall.sh && t=$(mktemp \"$TMPDIR/npm.XXXXXX\") && echo tmp > \"$t\" && mkdir -p build && cp \"$t\" build/from-tmp";
     let cargo = "echo '# lock' > Cargo.lock && mkdir -p target/debug/.fingerprint && echo f > target/debug/.fingerprint/x";
     let pip = "mkdir -p .venv/lib/site-packages src/pkg.egg-info && echo \"$PWD\" > .venv/lib/site-packages/__editable__.pkg.pth && echo PKG-INFO > src/pkg.egg-info/PKG-INFO";
-    // Nothing from the developer's own git config: no signing, no hooks.
-    let commit = "git -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m 'start'";
+    let commit = "git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m 'start'";
     let start = format!("{npm} && {cargo} && {pip} && {commit}");
     let (wt, _) = create(&cfg(&r, &start), &r.root, &opts("setup", default_sandbox()))
         .unwrap_or_else(|e| panic!("{e:#}"));
@@ -195,6 +194,17 @@ fn common_setups_still_work() {
 fn package_caches_are_writable_unless_turned_off() {
     let r = repo();
     let home = dirs::home_dir().unwrap();
+    // Where each cache is for this test process: its own variable when set
+    // (a developer's `CARGO_HOME` need not be `~/.cargo`), as `cache_dirs`.
+    let cache = |var: &str, default: &str| {
+        std::env::var_os(var)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.join(default))
+    };
+    let cargo = cache("CARGO_HOME", ".cargo").join("registry");
+    let npm = cache("npm_config_cache", ".npm");
+    let pip = cache("PIP_CACHE_DIR", ".cache/pip");
     let on = start_policy(
         &r.root,
         "worktree-start-test-caches",
@@ -202,8 +212,8 @@ fn package_caches_are_writable_unless_turned_off() {
         &[],
     )
     .unwrap();
-    for c in [".npm", ".cargo/registry", ".cache/pip"] {
-        assert!(on.writes(&home.join(c).join("x")), "{c}");
+    for c in [&npm, &cargo, &pip] {
+        assert!(on.writes(&c.join("x")), "{}", c.display());
     }
     assert!(!on.writes(&home.join("x")));
     assert!(on.writes(&r.root.join("x")));
@@ -212,7 +222,7 @@ fn package_caches_are_writable_unless_turned_off() {
         ..Default::default()
     };
     let off = start_policy(&r.root, "worktree-start-test-caches", &off, &[]).unwrap();
-    assert!(!off.writes(&home.join(".npm").join("x")));
+    assert!(!off.writes(&npm.join("x")));
     let _ = crate::sandbox::tmp::sweep_in(&crate::sandbox::tmp::root());
 }
 

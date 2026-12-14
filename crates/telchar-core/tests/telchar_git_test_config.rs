@@ -2,8 +2,8 @@
 //! config until the process builds a fixture (`telchar_core::git::fixture`)
 //! or asks for the tests' config, and from then on only the tests' own, so
 //! a developer's `~/.gitconfig` (commit signing with a key nobody has, a
-//! failing hook, another default branch, a commit template) never changes
-//! what a test sees. A test about the user's config keeps it for good.
+//! failing hook, another default branch, a commit template) or global
+//! ignore and attributes files (#385) never change what a test sees. A test about the user's config keeps it for good.
 //!
 //! The one test in its own binary, because it sets the process's
 //! environment and the process-wide switch.
@@ -57,6 +57,8 @@ fn telchar_git_in_tests_reads_only_the_tests_config() {
         hooks.display()
     );
     std::fs::write(home.join(".gitconfig"), &config).unwrap();
+    std::fs::write(home.join(".config/git/ignore"), "*.rs\n").unwrap();
+    std::fs::write(home.join(".config/git/attributes"), "*.txt binary\n").unwrap();
     // SAFETY: the only test in this binary, before any git runs.
     unsafe {
         std::env::set_var("HOME", &home);
@@ -66,6 +68,10 @@ fn telchar_git_in_tests_reads_only_the_tests_config() {
         std::env::remove_var("GIT_CONFIG_NOSYSTEM");
     }
     let global = |key: &str| out(git::command(&repo), &["config", "--global", "--get", key]);
+    // Whether the global ignore file ignores `a.rs`, and what the global
+    // attributes file says of `a.txt`.
+    let ignored = || out(git::command(&repo), &["check-ignore", "-q", "a.rs"]).is_some();
+    let binary = || out(git::command(&repo), &["check-attr", "binary", "a.txt"]).unwrap();
 
     // A process that hasn't asked for the tests' config is a real user's:
     // their settings are in force.
@@ -85,9 +91,13 @@ fn telchar_git_in_tests_reads_only_the_tests_config() {
     assert_eq!(global("commit.template"), None);
     let scopes = outside_settings(&repo);
     assert!(
-        scopes.iter().all(|l| l.starts_with("global\tuser.")),
+        scopes.iter().all(|l| l.starts_with("global\tuser.")
+            || l.starts_with("global\tcore.excludesfile=")
+            || l.starts_with("global\tcore.attributesfile=")),
         "{scopes:?}"
     );
+    assert!(!ignored());
+    assert_eq!(binary(), "a.txt: binary: unspecified");
     // Telchar's git commits, unsigned and as the test identity, where the
     // developer's config would have it sign with a key nobody has.
     assert_eq!(
@@ -122,4 +132,6 @@ fn telchar_git_in_tests_reads_only_the_tests_config() {
         global("commit.template"),
         Some(base.join("template").display().to_string())
     );
+    assert!(ignored());
+    assert_eq!(binary(), "a.txt: binary: set");
 }

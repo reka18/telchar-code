@@ -356,9 +356,7 @@ async fn each_request_says_whether_the_command_only_reads() {
 #[tokio::test(flavor = "multi_thread")]
 async fn approved_outside_targets_run() {
     let w = world(base_rules());
-    // No hook from the developer's own git config (#382).
-    let command =
-        w.outside("git -c core.hooksPath=/dev/null -C {S} checkout -q -b approved && rm {S}/f");
+    let command = w.outside("git -C {S} checkout -q -b approved && rm {S}/f");
     let out = sh(&w.env.ctx(), &command).await.unwrap();
     assert!(!w.sibling.join("f").exists(), "{}", out.content);
     let asked = asked_external(&w.rec);

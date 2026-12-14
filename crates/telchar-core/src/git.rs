@@ -642,7 +642,8 @@ fn hardened(
             allowed_transports(allow_file, user.as_deref()),
         );
     } else {
-        crate::child_env::scrub(&mut c);
+        // Not `scrub`: in a test, `build` decides on the tests' config.
+        crate::child_env::scrub_for_git(&mut c);
         for v in TRANSPORT_PROGRAM_VARS {
             c.env_remove(v);
         }
@@ -799,9 +800,12 @@ pub fn keep_users_config() {
 }
 
 /// The variables Telchar's own git gets in a test process in the tests'
-/// state (see [`CONFIG`]), before a caller's own.
+/// state (see [`CONFIG`]), before a caller's own. The programs Telchar
+/// starts for the model and the project (shell tool commands, worktree
+/// start commands) get them too ([`crate::child_env`]), so git they run
+/// in a test reads the same config (#385).
 #[cfg(any(test, feature = "test-git-config"))]
-fn test_config() -> Option<[(&'static str, &'static OsStr); 2]> {
+pub(crate) fn test_config() -> Option<[(&'static str, &'static OsStr); 2]> {
     let state = CONFIG.load(std::sync::atomic::Ordering::Relaxed);
     (state == TESTS_CONFIG).then(|| {
         [
@@ -813,35 +817,66 @@ fn test_config() -> Option<[(&'static str, &'static OsStr); 2]> {
 
 /// Without the tests' switch (Telchar as built for users): never any.
 #[cfg(not(any(test, feature = "test-git-config")))]
-fn test_config() -> Option<[(&'static str, &'static OsStr); 2]> {
+pub(crate) fn test_config() -> Option<[(&'static str, &'static OsStr); 2]> {
     None
 }
 
-/// What [`fixture`]'s global config holds: only the test identity.
-const FIXTURE_GLOBAL_CONFIG: &str =
-    "[user]\n\tname = Telchar Tests\n\temail = tests@telchar.invalid\n";
-
-/// The global config [`fixture`] commands read, in [`fixture_dir`]: written
-/// once per process, by rename, so another of this user's test processes
-/// reading it at that moment sees the whole file. Only tests get here, so
-/// a file that can't be written stops the test with the reason.
+/// The global config [`fixture`] commands read, in [`fixture_dir`]: the
+/// test identity, and empty test-owned files for the global ignore and
+/// attributes files (#385). `GIT_CONFIG_GLOBAL` alone doesn't stop git
+/// reading the default ones (`$XDG_CONFIG_HOME/git/ignore` and
+/// `git/attributes`, or under `~/.config`), so without these a
+/// developer's global ignore or attributes would reach test repositories.
+/// Each file is written once per process, by rename, so another of this
+/// user's test processes reading it at that moment sees the whole file.
+/// Only tests get here, so a file that can't be written stops the test
+/// with the reason.
 fn fixture_global_config() -> &'static Path {
     static FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
     FILE.get_or_init(|| {
         let dir = fixture_dir();
-        let file = dir.join("gitconfig");
-        if std::fs::read_to_string(&file).is_ok_and(|t| t == FIXTURE_GLOBAL_CONFIG) {
-            return file;
-        }
-        let part = dir.join(format!("gitconfig.{}", std::process::id()));
-        if let Err(e) = std::fs::write(&part, FIXTURE_GLOBAL_CONFIG)
-            .and_then(|()| std::fs::rename(&part, &file))
-        {
-            let _ = std::fs::remove_file(&part);
-            panic!("can't write the tests' git config {}: {e}", file.display());
-        }
-        file
+        let ignore = fixture_file(&dir, "ignore", "");
+        let attributes = fixture_file(&dir, "attributes", "");
+        // Not `gitconfig`, which test processes built before #385 write
+        // with only the identity: a test run of another checkout at the
+        // same time would swap the two back and forth. A change to what
+        // the file holds takes a new name too.
+        fixture_file(
+            &dir,
+            "global-config",
+            &fixture_config_text(&ignore, &attributes),
+        )
     })
+}
+
+/// What [`fixture_global_config`] holds: the test identity, and the
+/// (empty) global ignore and attributes files.
+fn fixture_config_text(ignore: &Path, attributes: &Path) -> String {
+    // A quoted config value: only `\` and `"` need escaping.
+    let quoted = |p: &Path| {
+        let p = p.display().to_string();
+        format!("\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\""))
+    };
+    format!(
+        "[user]\n\tname = Telchar Tests\n\temail = tests@telchar.invalid\n\
+         [core]\n\texcludesFile = {}\n\tattributesFile = {}\n",
+        quoted(ignore),
+        quoted(attributes)
+    )
+}
+
+/// `dir/name` holding `text`, written (by rename) unless it already does.
+fn fixture_file(dir: &Path, name: &str, text: &str) -> std::path::PathBuf {
+    let file = dir.join(name);
+    if std::fs::read_to_string(&file).is_ok_and(|t| t == text) {
+        return file;
+    }
+    let part = dir.join(format!("{name}.{}", std::process::id()));
+    if let Err(e) = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &file)) {
+        let _ = std::fs::remove_file(&part);
+        panic!("can't write the tests' git file {}: {e}", file.display());
+    }
+    file
 }
 
 /// The folder for [`fixture_global_config`]: one per user in the temporary
@@ -1094,7 +1129,8 @@ mod tests {
     /// A fixture reads none of the developer's git settings (#380): not a
     /// `~/.gitconfig` that signs commits with a key nobody has, runs a
     /// failing hook and names another default branch, nor the system
-    /// config. It commits, unsigned, as the fixed test identity, which the
+    /// config, nor the global ignore and attributes files (#385). It
+    /// commits, unsigned, as the fixed test identity, which the
     /// repository's own config still overrides.
     #[test]
     fn fixtures_leave_out_the_developers_git_config() {
@@ -1116,6 +1152,8 @@ mod tests {
         std::fs::write(home.join(".gitconfig"), &config).unwrap();
         std::fs::create_dir_all(home.join(".config/git")).unwrap();
         std::fs::write(home.join(".config/git/config"), &config).unwrap();
+        std::fs::write(home.join(".config/git/ignore"), "*.rs\n").unwrap();
+        std::fs::write(home.join(".config/git/attributes"), "*.txt binary\n").unwrap();
         let git = |args: &[&str]| {
             let o = fixture()
                 .current_dir(&repo)
@@ -1138,11 +1176,26 @@ mod tests {
             "N|Telchar Tests <tests@telchar.invalid>"
         );
         let scopes = git(&["config", "--list", "--show-scope"]);
+        let file = fixture_global_config().parent().unwrap();
         assert!(
-            scopes
-                .lines()
-                .all(|l| l.starts_with("local\t") || l.starts_with("global\tuser.")),
+            scopes.lines().all(|l| l.starts_with("local\t")
+                || l.starts_with("global\tuser.")
+                || l == format!(
+                    "global\tcore.excludesfile={}",
+                    file.join("ignore").display()
+                )
+                || l == format!(
+                    "global\tcore.attributesfile={}",
+                    file.join("attributes").display()
+                )),
             "{scopes}"
+        );
+        // The developer's global ignore and attributes files are not read.
+        std::fs::write(repo.join("a.rs"), "fn main() {}\n").unwrap();
+        assert_eq!(git(&["status", "--porcelain", "a.rs"]), "?? a.rs");
+        assert_eq!(
+            git(&["check-attr", "binary", "a.txt"]),
+            "a.txt: binary: unspecified"
         );
         git(&["config", "user.name", "Repo Owner"]);
         git(&["commit", "-q", "--allow-empty", "-m", "two"]);
@@ -1164,20 +1217,31 @@ mod tests {
 
     /// The fixtures' global config sits in a folder only this user can
     /// write (on Linux, the temporary folder is shared), and holds only
-    /// the test identity.
+    /// the test identity and the global ignore and attributes files, both
+    /// empty and in the same folder.
     #[test]
     fn the_fixture_config_is_private_and_holds_only_the_identity() {
         let file = fixture_global_config();
+        let dir = file.parent().unwrap();
+        let (ignore, attributes) = (dir.join("ignore"), dir.join("attributes"));
         assert_eq!(
             std::fs::read_to_string(file).unwrap(),
-            "[user]\n\tname = Telchar Tests\n\temail = tests@telchar.invalid\n"
+            format!(
+                "[user]\n\tname = Telchar Tests\n\temail = tests@telchar.invalid\n\
+                 [core]\n\texcludesFile = \"{}\"\n\tattributesFile = \"{}\"\n",
+                ignore.display(),
+                attributes.display()
+            )
         );
+        for f in [&ignore, &attributes] {
+            assert_eq!(std::fs::read_to_string(f).unwrap(), "", "{}", f.display());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             // SAFETY: geteuid has no preconditions.
             let uid = unsafe { libc::geteuid() };
-            for p in [file, file.parent().unwrap()] {
+            for p in [file, ignore.as_path(), attributes.as_path(), dir] {
                 let m = std::fs::symlink_metadata(p).unwrap();
                 assert!(!m.file_type().is_symlink(), "{}", p.display());
                 assert_eq!(m.uid(), uid, "{}", p.display());
