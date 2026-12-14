@@ -11,7 +11,9 @@
 # settings the developer's shell passes down that way (commit signing, say)
 # would reach every git a test runs, whatever config the test gives it.
 # Tests build their repositories with telchar_core::git::fixture, which
-# also leaves out the developer's global and system config.
+# also leaves out the developer's global and system config, and switches
+# Telchar's own git in the test process to the same (#382). Neither is set
+# here: `cargo run` keeps the developer's git config.
 [env]
 TELCHAR_NO_NOTIFY = { value = "1", force = true }
 TELCHAR_DB = { value = "", force = true }

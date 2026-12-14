@@ -41,7 +41,11 @@ step "cargo test --workspace"
 TELCHAR_REQUIRE_GPG=1 cargo test --workspace --no-fail-fast
 
 # Whether this machine can sandbox shell commands, for the log: where it
-# can't (no Landlock), the sandbox tests check the refusal instead.
+# can't (no Landlock), the sandbox tests check the refusal instead. This
+# is also the build of Telchar as users get it, without dev-dependencies
+# and so without the tests' git switch (`test-git-config`, #382): a call
+# to that switch outside tests fails to compile here. (Clippy and the
+# tests above build with dev-dependencies, which turn it on.)
 step "telchar debug sandbox"
 cargo run -q -p telchar -- debug sandbox | sed -n '1,2p'
 

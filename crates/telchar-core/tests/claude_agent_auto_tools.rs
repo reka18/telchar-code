@@ -51,6 +51,9 @@ struct Env {
 }
 
 fn start(script: Vec<Step>) -> Env {
+    // Auto mode's classifier reads the repository with Telchar's git: the
+    // tests' git config, never the developer's (#382).
+    telchar_core::git::use_test_config();
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::new(script, true, &dir.path().join("claude"));
     let server = fake.serve(&dir.path().join("s"));

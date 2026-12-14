@@ -990,6 +990,8 @@ mod tests {
     #[test]
     fn the_viewer_ignores_an_inherited_git_dir() {
         if let Ok(repo) = std::env::var(DECOY_CHILD) {
+            // A process of its own, which builds no fixture (#382).
+            telchar_core::git::use_test_config();
             let p = Path::new(&repo);
             let working = vcs_diff(p, Source::Working, None).unwrap();
             assert_eq!(

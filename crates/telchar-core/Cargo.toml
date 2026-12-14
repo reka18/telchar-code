@@ -51,6 +51,11 @@ zstd = { workspace = true, optional = true }
 default = ["remote"]
 # Remote access from a phone (docs/remote.md): dormant until opted in.
 remote = ["dep:iroh", "dep:httparse", "dep:zstd"]
+# Tests only (#382): the switch that points Telchar's own git at the tests'
+# git config (`git::use_test_config`). Only dev-dependencies turn it on, so
+# Telchar as built for users (`cargo build`, `cargo run`, releases) has no
+# such switch and a call to it there doesn't compile.
+test-git-config = []
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -60,6 +65,8 @@ landlock = "0.4.8"
 seccompiler = "0.5.0"
 
 [dev-dependencies]
+# This crate's integration tests and benches, with the tests' git switch.
+telchar-core = { path = ".", default-features = false, features = ["test-git-config"] }
 tempfile.workspace = true
 telchar-test-support = { path = "../telchar-test-support" }
 tokio = { workspace = true, features = ["test-util"] }

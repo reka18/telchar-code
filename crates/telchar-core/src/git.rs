@@ -576,10 +576,31 @@ fn bare(
     c
 }
 
-/// The hardened command. `also` are other worktrees the subcommand makes
-/// git run git in; `env` is set on the listing and the command alike
-/// (tests use it to stand in for the user's own config).
+/// The hardened command: [`hardened`], with the tests' own git config
+/// ([`test_config`]) in a test process. `env` still wins over it.
 fn build(
+    dir: &Path,
+    git_dir: Option<&Path>,
+    work_tree: Option<&Path>,
+    allow_file: bool,
+    remote: bool,
+    also: &[&Path],
+    env: &[(&str, &OsStr)],
+) -> Command {
+    match test_config() {
+        Some(tests) => {
+            let env: Vec<_> = tests.iter().chain(env).copied().collect();
+            hardened(dir, git_dir, work_tree, allow_file, remote, also, &env)
+        }
+        None => hardened(dir, git_dir, work_tree, allow_file, remote, also, env),
+    }
+}
+
+/// The hardened command, reading the user's own config. `also` are other
+/// worktrees the subcommand makes git run git in; `env` is set on the
+/// listing and the command alike (tests use it to stand in for the user's
+/// own config).
+fn hardened(
     dir: &Path,
     git_dir: Option<&Path>,
     work_tree: Option<&Path>,
@@ -698,8 +719,14 @@ pub fn remote_command(dir: &Path, allow_file: bool) -> Command {
 /// wants a global config of its own sets `GIT_CONFIG_GLOBAL` on the
 /// command. Only tests call this: Telchar's own git ([`command`]) keeps
 /// the user's settings.
+///
+/// A process that builds a fixture is a test, so in a build with the
+/// tests' switch this also switches Telchar's own git in the process to
+/// the tests' config (`use_test_config`).
 #[doc(hidden)]
 pub fn fixture() -> Command {
+    #[cfg(any(test, feature = "test-git-config"))]
+    use_test_config();
     let mut c = Command::new(GIT);
     for v in LOCAL_ENV_VARS {
         c.env_remove(v);
@@ -707,6 +734,87 @@ pub fn fixture() -> Command {
     c.env("GIT_CONFIG_GLOBAL", fixture_global_config())
         .env("GIT_CONFIG_NOSYSTEM", "1");
     c
+}
+
+/// Which git config Telchar's own git ([`command`] and the rest) reads in
+/// this process (#382): the user's (a real user's signing, credential
+/// helpers and hooks stay in force), or in a test the tests' own, so a
+/// developer's `~/.gitconfig` or system config never changes what a test
+/// sees. The switch exists only in this crate's unit tests and in builds
+/// with the `test-git-config` feature, which only dev-dependencies turn
+/// on: Telchar as built for users has no way to leave the user's config.
+/// This crate's own unit tests start in the tests' config; any other test
+/// process starts in the user's and switches at its first [`fixture`] or
+/// `use_test_config` call.
+///
+/// In the tests' state a stand-in `GIT_CONFIG_GLOBAL` (or
+/// `GIT_CONFIG_NOSYSTEM`) set on the whole process is ignored: a test
+/// that wants its own global config passes it with [`command_env`], or
+/// keeps the process's with `keep_users_config`.
+#[cfg(any(test, feature = "test-git-config"))]
+static CONFIG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(if cfg!(test) {
+    TESTS_CONFIG
+} else {
+    USERS_CONFIG
+});
+/// The user's global and system config, as for a real user.
+#[cfg(any(test, feature = "test-git-config"))]
+const USERS_CONFIG: u8 = 0;
+/// The tests' own: [`fixture`]'s global config and no system config.
+#[cfg(any(test, feature = "test-git-config"))]
+const TESTS_CONFIG: u8 = 1;
+/// The user's, kept for good by a test about the user's config.
+#[cfg(any(test, feature = "test-git-config"))]
+const USERS_CONFIG_KEPT: u8 = 2;
+
+/// For tests only (the `test-git-config` feature): Telchar's own git in
+/// this process reads the tests' global config (the one [`fixture`] uses:
+/// only the test identity) and no system config, so a test sees the same
+/// on every machine. Every [`fixture`] call makes it; a test that runs
+/// Telchar's git without building a fixture first calls it before. A
+/// process that has called [`keep_users_config`] keeps the user's config.
+#[cfg(any(test, feature = "test-git-config"))]
+#[doc(hidden)]
+pub fn use_test_config() {
+    use std::sync::atomic::Ordering;
+    let _ = CONFIG.compare_exchange(
+        USERS_CONFIG,
+        TESTS_CONFIG,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+}
+
+/// For tests only (the `test-git-config` feature): Telchar's own git in
+/// this process reads the user's own config for good (in a test, the
+/// stand-in the test points `GIT_CONFIG_GLOBAL` at), whatever
+/// [`use_test_config`] or [`fixture`] asks later. It locks the whole
+/// process, so it belongs in a test binary of its own, with one test (one
+/// about the user's config, such as its credential helpers), called
+/// before anything else.
+#[cfg(any(test, feature = "test-git-config"))]
+#[doc(hidden)]
+pub fn keep_users_config() {
+    CONFIG.store(USERS_CONFIG_KEPT, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The variables Telchar's own git gets in a test process in the tests'
+/// state (see [`CONFIG`]), before a caller's own.
+#[cfg(any(test, feature = "test-git-config"))]
+fn test_config() -> Option<[(&'static str, &'static OsStr); 2]> {
+    let state = CONFIG.load(std::sync::atomic::Ordering::Relaxed);
+    (state == TESTS_CONFIG).then(|| {
+        [
+            ("GIT_CONFIG_GLOBAL", fixture_global_config().as_os_str()),
+            ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
+        ]
+    })
+}
+
+/// Without the tests' switch (Telchar as built for users): never any.
+#[cfg(not(any(test, feature = "test-git-config")))]
+fn test_config() -> Option<[(&'static str, &'static OsStr); 2]> {
+    None
 }
 
 /// What [`fixture`]'s global config holds: only the test identity.

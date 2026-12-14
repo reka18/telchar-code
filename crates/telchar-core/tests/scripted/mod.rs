@@ -238,8 +238,11 @@ impl Sink for Rec {
     }
 }
 
-/// Keep the user's own config, data and skills out of the tests.
+/// Keep the user's own config, data and skills out of the tests, and the
+/// user's git config out of Telchar's own git (auto mode reads the
+/// repository's remotes and branch; #382).
 pub fn isolate() -> std::path::PathBuf {
+    telchar_core::git::use_test_config();
     // A new folder with a random name, created exclusively (0700): a
     // name made from the pid in the shared temporary directory could be
     // created or linked first by another local user.

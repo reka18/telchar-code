@@ -6,7 +6,9 @@
 //! the repository's helper never runs.
 //!
 //! Nothing here reads the user's own config: HOME, XDG_CONFIG_HOME and
-//! git's global config point into a temporary folder.
+//! git's global config point into a temporary folder. That stand-in is
+//! the user's config here, so Telchar's git keeps reading it instead of
+//! the tests' own (`telchar_core::git::keep_users_config`, #382).
 
 #![cfg(unix)]
 
@@ -68,6 +70,7 @@ fn a_repositorys_url_helper_leaves_the_users_helpers_in_force() {
         eprintln!("skipped: no git");
         return;
     }
+    telchar_core::git::keep_users_config();
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let home = base.join("home");

@@ -165,7 +165,8 @@ fn common_setups_still_work() {
     let npm = "mkdir -p node_modules/left-pad && echo 'module.exports = 1' > node_modules/left-pad/index.js && sh scripts/postinstall.sh && t=$(mktemp \"$TMPDIR/npm.XXXXXX\") && echo tmp > \"$t\" && mkdir -p build && cp \"$t\" build/from-tmp";
     let cargo = "echo '# lock' > Cargo.lock && mkdir -p target/debug/.fingerprint && echo f > target/debug/.fingerprint/x";
     let pip = "mkdir -p .venv/lib/site-packages src/pkg.egg-info && echo \"$PWD\" > .venv/lib/site-packages/__editable__.pkg.pth && echo PKG-INFO > src/pkg.egg-info/PKG-INFO";
-    let commit = "git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m 'start'";
+    // Nothing from the developer's own git config: no signing, no hooks.
+    let commit = "git -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m 'start'";
     let start = format!("{npm} && {cargo} && {pip} && {commit}");
     let (wt, _) = create(&cfg(&r, &start), &r.root, &opts("setup", default_sandbox()))
         .unwrap_or_else(|e| panic!("{e:#}"));

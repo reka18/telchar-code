@@ -6089,6 +6089,7 @@ dependencies = [
  "sha2 0.10.9",
  "similar",
  "telchar-ai",
+ "telchar-core",
  "telchar-test-support",
  "tempfile",
  "tokio",
