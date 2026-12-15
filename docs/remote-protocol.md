@@ -1307,8 +1307,12 @@ name, each line saying where, then what, such as `in this project: allow
 Bash(npm test:*)`: Claude Code's own suggestions, nothing else
 ([D112](decisions/d112.md)). A line for a file tool's rule with no path
 ends `, every file anywhere on this computer` (`in this project: allow
-Read, every file anywhere on this computer`): show it whole, as for any
-line ([#301](https://github.com/reka18/telchar-code/issues/301)). Show every line, whole or
+Read, every file anywhere on this computer`), and other tools' rules
+with no limit end with what they cover, such as `in this project: allow
+Bash, every shell command` or `in this project: allow mcp__github__*,
+every tool on the MCP server github`: show them whole, as for any line
+([#301](https://github.com/reka18/telchar-code/issues/301),
+[#359](https://github.com/reka18/telchar-code/issues/359)). Show every line, whole or
 with only its middle cut, next to the `always` button; offer `always` only
 when the event says so, and not when the lines can't all be shown. In a
 turn another session started, the lines already read `for this session:

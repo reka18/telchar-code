@@ -596,7 +596,15 @@ them, such as its MCP servers).
   never saves it: its *always* or *for this session* saves the prompt's
   other rules, and when that rule was all there was, it allows the call
   once and saves nothing
-  ([#301](https://github.com/reka18/telchar-code/issues/301)). Anything else
+  ([#301](https://github.com/reka18/telchar-code/issues/301)). Other
+  tools' rules with no limit are treated the same way, each line saying
+  what it covers: `Bash` or `Bash(*)`, `every shell command`;
+  `PowerShell` or `PowerShell(*)`, `every PowerShell command`; `WebFetch`
+  or `WebFetch(domain:*)`, `every web address`; `WebSearch`, `every web
+  search`; `Skill` or `Skill(*)`, `every skill`; and an MCP rule for a
+  whole server, `mcp__github` or `mcp__github__*`, `every tool on the MCP
+  server github`. A plugin's answer never saves one of these either
+  ([#359](https://github.com/reka18/telchar-code/issues/359)). Anything else
   Claude Code suggests, such as switching its permission mode or removing
   or replacing rules, is neither shown nor applied. **When it suggests
   nothing,** as for most MCP tools, only *Yes* and *No* are offered:

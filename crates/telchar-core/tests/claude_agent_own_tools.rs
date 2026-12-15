@@ -1656,6 +1656,17 @@ async fn plugin_with(
     origin: Option<&str>,
     plugin: bool,
 ) -> (Value, usize) {
+    let (answer, asked) = plugin_asked(reply, suggestions, origin, plugin).await;
+    (answer, asked.len())
+}
+
+/// [`plugin_with`], with the prompts the person was shown.
+async fn plugin_asked(
+    reply: Reply,
+    suggestions: Value,
+    origin: Option<&str>,
+    plugin: bool,
+) -> (Value, Vec<Request>) {
     let _reset = NoPlugins;
     let seen = Arc::new(Mutex::new(Vec::new()));
     if plugin {
@@ -1685,7 +1696,7 @@ async fn plugin_with(
     close().await;
     check(&e.fake);
     assert_eq!(seen.lock().unwrap().len(), usize::from(plugin));
-    let shown = asker.asked.lock().unwrap().len();
+    let shown = asker.asked.lock().unwrap().clone();
     (answer, shown)
 }
 
@@ -1759,13 +1770,112 @@ async fn a_persons_always_saves_the_bare_file_rule_too() {
     assert_eq!(answer["updatedPermissions"], bare_and_bash(), "{answer}");
 }
 
+/// #359: other tools' allow rules with no limit, in Claude Code's syntax.
+fn unlimited_rules() -> Vec<Value> {
+    vec![
+        json!({"toolName": "Bash"}),
+        json!({"toolName": "Bash", "ruleContent": "*"}),
+        json!({"toolName": "PowerShell"}),
+        json!({"toolName": "WebFetch"}),
+        json!({"toolName": "WebFetch", "ruleContent": "domain:*"}),
+        json!({"toolName": "WebSearch"}),
+        json!({"toolName": "Skill"}),
+        json!({"toolName": "mcp__github"}),
+        json!({"toolName": "mcp__github__*"}),
+    ]
+}
+
+/// The narrower rules suggested with one with no limit (#359).
+fn narrow_rules() -> Value {
+    json!([{"toolName": "Bash", "ruleContent": "npm test:*"},
+        {"toolName": "WebFetch", "ruleContent": "domain:docs.rs"},
+        {"toolName": "mcp__github__get_issue"}])
+}
+
+fn suggesting(rules: Value) -> Value {
+    json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+        "rules": rules}])
+}
+
+/// #359, as the maintainer decided on 2026-12-15: a plugin's "always" or
+/// "for this session" (no person sees it) never saves another tool's rule
+/// with no limit (every shell command, every web address, every tool on
+/// an MCP server…), and saves the prompt's narrower rules. When such a
+/// rule is all there is, nothing is saved and the call is allowed once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugins_answer_never_saves_a_rule_with_no_limit() {
+    let _serial = serial();
+    for r in unlimited_rules() {
+        let mut rules = narrow_rules().as_array().unwrap().clone();
+        rules.insert(1, r.clone());
+        for (reply, origin, at) in [
+            (Reply::Always(None), None, "localSettings"),
+            (Reply::Session(None), None, "session"),
+            (Reply::Always(None), Some("worker"), "session"),
+        ] {
+            let (answer, shown) =
+                plugin_with(reply.clone(), suggesting(json!(rules)), origin, true).await;
+            let why = format!("{r} {reply:?} {origin:?}: {answer}");
+            assert_eq!(shown, 0, "{why}");
+            assert_eq!(answer["behavior"], "allow", "{why}");
+            assert_eq!(answer["decisionClassification"], "user_permanent", "{why}");
+            assert_eq!(
+                answer["updatedPermissions"],
+                json!([{"type": "addRules", "behavior": "allow", "destination": at,
+                    "rules": narrow_rules()}]),
+                "{why}"
+            );
+        }
+        let (answer, shown) = plugin_with(
+            Reply::Always(None),
+            suggesting(json!([r.clone()])),
+            None,
+            true,
+        )
+        .await;
+        let why = format!("{r} alone: {answer}");
+        assert_eq!(shown, 0, "{why}");
+        assert_eq!(answer["behavior"], "allow", "{why}");
+        assert!(answer.get("updatedPermissions").is_none(), "{why}");
+        assert_eq!(answer["decisionClassification"], "user_temporary", "{why}");
+    }
+}
+
+/// #359: a person shown the prompt, with what each rule covers, saves
+/// every rule suggested, those with no limit included, as Claude Code's
+/// own prompt would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persons_always_saves_a_rule_with_no_limit_too() {
+    let _serial = serial();
+    // At most four lines, so "always" is offered.
+    let rules = json!([{"toolName": "Bash", "ruleContent": "npm test:*"},
+        {"toolName": "Bash"}, {"toolName": "WebFetch"}, {"toolName": "mcp__github__*"}]);
+    let (answer, shown) =
+        plugin_asked(Reply::Always(None), suggesting(json!(rules)), None, false).await;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(
+        shown[0].save,
+        [
+            "in this project: allow Bash(npm test:*)",
+            "in this project: allow Bash, every shell command",
+            "in this project: allow WebFetch, every web address",
+            "in this project: allow mcp__github__*, every tool on the MCP server github",
+        ]
+    );
+    assert_eq!(
+        answer["updatedPermissions"],
+        suggesting(json!(rules)),
+        "{answer}"
+    );
+}
+
 /// #301: only the relay marks a prompt, from the rules it parsed, and
 /// only a plugin's answer to a relayed prompt so marked is told apart. The
 /// plugin's reply itself is kept as given, also for Telchar's own prompt
 /// whose save line ends with the words.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_relayed_prompt_the_relay_marks_tells_a_plugins_answer_apart() {
-    use telchar_core::permission::{relaying, saving_every_file, Gate};
+    use telchar_core::permission::{relaying, saving_unlimited, Gate};
     use telchar_core::race::Race;
     let _serial = serial();
     let _reset = NoPlugins;
@@ -1786,7 +1896,7 @@ async fn only_a_relayed_prompt_the_relay_marks_tells_a_plugins_answer_apart() {
     // Telchar's own prompt: the text alone changes nothing.
     assert_eq!(gate.ask_user(&req), Reply::Always(None));
     {
-        let e = saving_every_file();
+        let e = saving_unlimited();
         assert_eq!(
             gate.ask_user_racing(&req, &race()),
             Some(Reply::Always(None))
@@ -1795,7 +1905,7 @@ async fn only_a_relayed_prompt_the_relay_marks_tells_a_plugins_answer_apart() {
     }
     {
         let _r = relaying();
-        let e = saving_every_file();
+        let e = saving_unlimited();
         assert_eq!(
             gate.ask_user_racing(&req, &race()),
             Some(Reply::Always(None))

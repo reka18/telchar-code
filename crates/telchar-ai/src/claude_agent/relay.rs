@@ -116,8 +116,8 @@ pub enum Answer {
     /// `interrupt: false`, so the asker goes on.
     Nobody,
     /// An answer no person saw (a plugin's, #301): as the answer it holds,
-    /// but it never saves a file tool's rule with no path
-    /// ([`without_every_file`]).
+    /// but it never saves a rule with no limit ([`without_unlimited`],
+    /// #359).
     Unseen(Box<Answer>),
 }
 
@@ -427,6 +427,28 @@ pub const SESSION: &str = "for this session";
 /// the home folder included.
 pub const EVERYWHERE: &str = "every file anywhere on this computer";
 
+/// What `Bash` or `Bash(*)` allows, as its line says it (#359).
+pub const EVERY_COMMAND: &str = "every shell command";
+
+/// What `PowerShell` or `PowerShell(*)` allows, as its line says it (#359).
+pub const EVERY_POWERSHELL_COMMAND: &str = "every PowerShell command";
+
+/// What `WebFetch` or `WebFetch(domain:*)` allows, as its line says it
+/// (#359).
+pub const EVERY_ADDRESS: &str = "every web address";
+
+/// What `WebSearch`, which takes no limit, allows, as its line says it
+/// (#359).
+pub const EVERY_SEARCH: &str = "every web search";
+
+/// What `Skill` or `Skill(*)` allows, as its line says it (#359).
+pub const EVERY_SKILL: &str = "every skill";
+
+/// What `mcp__<server>` or `mcp__<server>__*` allows, as its line says it,
+/// followed by the server's name: `every tool on the MCP server github`
+/// (#359).
+pub const EVERY_MCP_TOOL: &str = "every tool on the MCP server";
+
 /// Claude Code's tools that work on files by path: `Read` and `Edit`
 /// ([`PATH_TOOLS`]) and the tools that use their rules, `NotebookRead`
 /// (older Claude Code's) included. A rule for one of them with no path
@@ -443,30 +465,76 @@ const FILE_TOOLS: &[&str] = &[
     "LS",
 ];
 
-/// Whether a suggested rule is a file tool's ([`FILE_TOOLS`]) with no
-/// path: every file, anywhere ([`EVERYWHERE`], #301).
-fn every_file(rule: &Value) -> bool {
-    let tool = rule["toolName"].as_str().unwrap_or_default();
-    FILE_TOOLS.contains(&tool) && rule["ruleContent"].as_str().is_none_or(str::is_empty)
+/// What a suggested allow rule with no limit covers, in the words its line
+/// ends with; None for a rule with a limit. These are, in Claude Code's
+/// syntax:
+/// - a file tool's ([`FILE_TOOLS`]) with no path: every file, anywhere
+///   ([`EVERYWHERE`], #301);
+/// - `Bash` or `Bash(*)`, `PowerShell` or `PowerShell(*)`: every command
+///   ([`EVERY_COMMAND`], [`EVERY_POWERSHELL_COMMAND`], #359);
+/// - `WebFetch` or `WebFetch(domain:*)`: every web address
+///   ([`EVERY_ADDRESS`]); `WebSearch`, which takes no limit
+///   ([`EVERY_SEARCH`]); `Skill` or `Skill(*)` ([`EVERY_SKILL`]);
+/// - `mcp__<server>` or `mcp__<server>__*`: every tool on that server
+///   ([`EVERY_MCP_TOOL`], [`mcp_server`]).
+pub fn unlimited(rule: &Value) -> Option<String> {
+    let tool = rule["toolName"].as_str()?;
+    let content = rule["ruleContent"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default();
+    if FILE_TOOLS.contains(&tool) {
+        return content.is_empty().then(|| EVERYWHERE.to_string());
+    }
+    // `Tool(*)` is the bare `Tool` (Claude Code's syntax); spaces around a
+    // `domain:` colon are ignored.
+    let all = content.is_empty() || content == "*";
+    let words = match tool {
+        "Bash" if all => EVERY_COMMAND,
+        "PowerShell" if all => EVERY_POWERSHELL_COMMAND,
+        "WebFetch" if content.is_empty() || content.replace(' ', "") == "domain:*" => EVERY_ADDRESS,
+        "WebSearch" if all => EVERY_SEARCH,
+        "Skill" if all => EVERY_SKILL,
+        _ if content.is_empty() => {
+            return mcp_server(tool).map(|s| format!("{EVERY_MCP_TOOL} {s}"));
+        }
+        _ => return None,
+    };
+    Some(words.to_string())
 }
 
-/// Whether `updates` (as [`shown_suggestions`] gives them) allow a file
-/// tool with no path ([`every_file`], #301): only a person shown the
+/// The server an MCP allow rule covers whole, as Claude Code reads it:
+/// `mcp__<server>__*` (the server's whole name, `__` in it included), or
+/// `mcp__<server>` with no `__` after the server. None for one tool
+/// (`mcp__s__t`), some of a server's tools (`mcp__s__get_*`), or a rule
+/// Claude Code skips as an allow rule (`mcp__*`, a glob in the server).
+fn mcp_server(tool: &str) -> Option<&str> {
+    let rest = tool.strip_prefix("mcp__")?;
+    let server = match rest.strip_suffix("__*") {
+        Some(s) => s,
+        None if !rest.contains("__") => rest,
+        None => return None,
+    };
+    (!server.is_empty() && !server.contains(['*', '?', '['])).then_some(server)
+}
+
+/// Whether `updates` (as [`shown_suggestions`] gives them) allow a rule
+/// with no limit ([`unlimited`], #301, #359): only a person shown the
 /// prompt may save them.
-pub fn saves_every_file(updates: &[Value]) -> bool {
+pub fn saves_unlimited(updates: &[Value]) -> bool {
     updates.iter().any(|u| {
         u["type"] == "addRules"
             && u["behavior"] == "allow"
             && u["rules"]
                 .as_array()
-                .is_some_and(|r| r.iter().any(every_file))
+                .is_some_and(|r| r.iter().any(|r| unlimited(r).is_some()))
     })
 }
 
-/// `updates` without a file tool's rule with no path ([`every_file`]):
-/// what an answer no person saw may save (#301). A suggestion left with no
-/// rules is dropped; every other rule and folder is kept as it was.
-pub fn without_every_file(updates: &[Value]) -> Vec<Value> {
+/// `updates` without a rule with no limit ([`unlimited`]): what an answer
+/// no person saw may save (#301, #359). A suggestion left with no rules is
+/// dropped; every other rule and folder is kept as it was.
+pub fn without_unlimited(updates: &[Value]) -> Vec<Value> {
     updates
         .iter()
         .filter_map(|u| {
@@ -476,7 +544,7 @@ pub fn without_every_file(updates: &[Value]) -> Vec<Value> {
             let rules: Vec<Value> = u["rules"]
                 .as_array()?
                 .iter()
-                .filter(|r| !every_file(r))
+                .filter(|r| unlimited(r).is_none())
                 .cloned()
                 .collect();
             (!rules.is_empty()).then(|| {
@@ -488,21 +556,39 @@ pub fn without_every_file(updates: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// Whether `rule`, a save line's text after `allow `, is a rule with no
+/// limit followed by its words ([`unlimited`]): `Bash, every shell
+/// command`. For showing the line only; what an answer saves is judged
+/// from the parsed rules, never from a line's text.
+pub fn says_unlimited(rule: &str) -> bool {
+    let Some((text, words)) = rule.split_once(", ") else {
+        return false;
+    };
+    let parsed = match text.split_once('(') {
+        Some((tool, c)) => match c.strip_suffix(')') {
+            Some(c) => json!({"toolName": tool, "ruleContent": c}),
+            None => return false,
+        },
+        None => json!({"toolName": text}),
+    };
+    unlimited(&parsed).as_deref() == Some(words)
+}
+
 impl Ask {
-    /// Whether answering "always" or "for this session" saves a file
-    /// tool's rule with no path ([`saves_every_file`], #301).
-    pub fn saves_every_file(&self) -> bool {
-        saves_every_file(&self.updates)
+    /// Whether answering "always" or "for this session" saves a rule with
+    /// no limit ([`saves_unlimited`], #301, #359).
+    pub fn saves_unlimited(&self) -> bool {
+        saves_unlimited(&self.updates)
     }
 }
 
 /// A rule in words: its text; for a folder rule (`…/**`), that it's
-/// everything in that folder; and for a file tool's rule with no path,
-/// that it's every file, anywhere ([`EVERYWHERE`], #301).
+/// everything in that folder; and for a rule with no limit, what it
+/// covers ([`unlimited`], #301, #359).
 fn rule_words(rule: &Value) -> Option<String> {
     let text = rule_text(rule)?;
-    if every_file(rule) {
-        return Some(format!("{text}, {EVERYWHERE}"));
+    if let Some(words) = unlimited(rule) {
+        return Some(format!("{text}, {words}"));
     }
     Some(match rule["ruleContent"].as_str() {
         Some(c) if c.ends_with("/**") => {
@@ -1335,8 +1421,8 @@ pub fn reply_with(request: &Value, answer: &Answer, updates: &[Value]) -> Value 
             r
         }
         Answer::Nobody => return refusal(request, NOBODY_NOW, false),
-        // No person saw it (#301): never a file tool's rule with no path.
-        Answer::Unseen(a) => return reply_with(request, a, &without_every_file(updates)),
+        // No person saw it (#301, #359): never a rule with no limit.
+        Answer::Unseen(a) => return reply_with(request, a, &without_unlimited(updates)),
         Answer::Deny(feedback) => {
             let said = feedback.as_deref().map(str::trim).filter(|f| !f.is_empty());
             json!({
@@ -1610,7 +1696,7 @@ mod tests {
             saves(std::slice::from_ref(&allow)),
             vec![
                 "in this project: allow Bash(npm test:*)",
-                "in this project: allow WebSearch"
+                "in this project: allow WebSearch, every web search"
             ]
         );
         // addDirectories: shown as "add folder …", sent.
@@ -2077,7 +2163,7 @@ mod tests {
         let lines = vec![
             "in this project: allow Bash(npm test:*)",
             "in this project: add folder /w/lib",
-            "in every folder: allow WebSearch",
+            "in every folder: allow WebSearch, every web search",
             "in every folder: allow Read(//w/**), everything in the folder /w",
         ];
         assert_eq!(ask_of(&req).save, lines);
@@ -2104,7 +2190,7 @@ mod tests {
             vec![
                 "for this session: allow Bash(npm test:*)",
                 "for this session: add folder /w/lib",
-                "for this session: allow WebSearch",
+                "for this session: allow WebSearch, every web search",
                 "for this session: allow Read(//w/**), everything in the folder /w",
             ]
         );

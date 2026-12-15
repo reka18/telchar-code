@@ -444,28 +444,27 @@ impl SessionRelay {
         };
         // A phone may answer this one "always" (D108).
         let relaying = crate::permission::relaying();
-        // Saving a file tool's rule with no path: only a person may, so a
-        // plugin's answer saves the other rules only (#301).
-        let every_file = ask
-            .saves_every_file()
-            .then(crate::permission::saving_every_file);
+        // Saving a rule with no limit: only a person may, so a plugin's
+        // answer saves the other rules only (#301, #359).
+        let unlimited = ask
+            .saves_unlimited()
+            .then(crate::permission::saving_unlimited);
         let marked = between.then(crate::permission::between_turns);
         let race = withdrawn_race(cancel, Reply::Reject(None));
         let reply = self.gate.ask_user_racing(&req, &race);
-        let unseen = every_file.as_ref().is_some_and(|e| e.unseen());
+        let unseen = unlimited.as_ref().is_some_and(|e| e.unseen());
         drop(marked);
-        drop(every_file);
+        drop(unlimited);
         drop(relaying);
         // Withdrawn: whatever came back answers nothing.
         if withdrawn(&race) {
             return None;
         }
-        // A plugin's "always" or "for this session" (#301): Claude Code's
-        // other rules are saved, a file tool's rule with no path never.
-        // With nothing else to save, it is allowed once, and counts as
-        // that.
+        // A plugin's "always" or "for this session" (#301, #359): Claude
+        // Code's other rules are saved, a rule with no limit never. With
+        // nothing else to save, it is allowed once, and counts as that.
         let keeps =
-            unseen && !telchar_ai::claude_agent::relay::without_every_file(&ask.updates).is_empty();
+            unseen && !telchar_ai::claude_agent::relay::without_unlimited(&ask.updates).is_empty();
         let reply = match reply? {
             Reply::Always(c) | Reply::Session(c) if unseen && !keeps => Reply::Once(c),
             r => r,

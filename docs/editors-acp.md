@@ -190,7 +190,8 @@ always allow and reject choices as the terminal. See
 
 On Claude Code's own tools, a prompt Claude Code asks says what *always
 allow* would save, with the lines the terminal and the phone show
-(`in this project: allow Read, every file anywhere on this computer`):
+(`in this project: allow Read, every file anywhere on this computer`,
+`in this project: allow Bash, every shell command`):
 in the request's content, under the terminal's label `Yes, and don't
 ask again for:`, and in the *always allow* option's own name, `Yes, and
 don't ask again for:` followed by the lines, joined by `; `. In a turn

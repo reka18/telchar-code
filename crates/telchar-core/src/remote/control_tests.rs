@@ -678,6 +678,59 @@ async fn a_phone_is_told_a_bare_read_rule_is_every_file_anywhere() {
     w.stop().await;
 }
 
+/// #359: a phone is sent what other tools' allow rules with no limit
+/// cover, in the `save` lines it shows by "always": every shell command,
+/// every web address, every tool on an MCP server. A rule with a limit
+/// reads as before, and the phone's "always" still saves them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_is_told_what_a_rule_with_no_limit_covers() {
+    let w = W::start(instant()).await;
+    w.stored("ses_a");
+    let tap = w.tap("ses_a").await;
+    let (_p, c) = w.phone(&["ses_a"]).await;
+    let mut e = subscribe(&c, "ses_a").await;
+    let (a, mut terminal) = asker(&tap);
+    tap.turn_start(&Origin::terminal(), Some("x"));
+    let ask = telchar_ai::claude_agent::relay::ask_of(&json!({
+        "tool_name": "Bash", "input": {"command": "npm test"},
+        "permission_suggestions": [
+            {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+             "rules": [{"toolName": "Bash"}, {"toolName": "WebFetch"},
+                       {"toolName": "mcp__github"},
+                       {"toolName": "Bash", "ruleContent": "npm test:*"}]}]}));
+    let req = Request {
+        action: ask.tool.clone(),
+        resources: vec![ask.title.clone()],
+        save: ask.save.clone(),
+        title: format!("{}{}", crate::permission::CLAUDE_CODE_ASKS, ask.title),
+        access: None,
+    };
+    let asking = std::thread::spawn(move || {
+        let _r = crate::permission::relaying();
+        a.ask(&req)
+    });
+    let shown = terminal.recv().await.unwrap();
+    let p = until(&mut e, "permission").await;
+    assert_eq!(p["always"], true, "{p}");
+    assert_eq!(
+        p["save"],
+        json!([
+            "in this project: allow Bash, every shell command",
+            "in this project: allow WebFetch, every web address",
+            "in this project: allow mcp__github, every tool on the MCP server github",
+            "in this project: allow Bash(npm test:*)",
+        ]),
+        "{p}"
+    );
+    let id = p["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/sessions/ses_a/permissions/{id}");
+    let r = post(&c, &path, json!({"reply": "always"})).await;
+    assert_eq!((r.status, r.body.clone()), (200, json!({"ok": true})));
+    assert_eq!(asking.join().unwrap(), Reply::Always(None));
+    drop(shown);
+    w.stop().await;
+}
+
 /// D108: a phone answers "always" to a prompt Claude Code asks in the
 /// session's own turn (its event says `"always": true`), and Claude Code
 /// saves the rule. Everywhere else "always" is still refused, 400, and the

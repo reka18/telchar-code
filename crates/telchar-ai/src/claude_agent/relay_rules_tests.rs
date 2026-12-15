@@ -804,7 +804,7 @@ fn a_bare_file_rule_says_it_is_every_file_anywhere() {
         "{:?}",
         ask.save
     );
-    assert!(ask.saves_every_file());
+    assert!(ask.saves_unlimited());
     // Another tool's bare rule gets no such words, and isn't every file;
     // nor is a rule with a path, or a bare deny.
     let other = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
@@ -816,10 +816,10 @@ fn a_bare_file_rule_says_it_is_every_file_anywhere() {
             "in this project: allow Read(src/**), everything in the folder src"
         ]
     );
-    assert!(!saves_every_file(other.as_array().unwrap()));
+    assert!(!saves_unlimited(other.as_array().unwrap()));
     let deny = json!([{"type": "addRules", "behavior": "deny", "destination": "localSettings",
         "rules": [{"toolName": "Read"}]}]);
-    assert!(!saves_every_file(deny.as_array().unwrap()));
+    assert!(!saves_unlimited(deny.as_array().unwrap()));
     // A line's text never marks it: only the rules parsed do.
     let named = json!({"tool_name": "Bash", "input": {"command": "ls"},
         "permission_suggestions": [{"type": "addRules", "behavior": "allow",
@@ -827,7 +827,7 @@ fn a_bare_file_rule_says_it_is_every_file_anywhere() {
             "rules": [{"toolName": format!("mcp__s__t, {EVERYWHERE}")}]}]});
     let named = ask_at(&named, Some(&l.home), Some(&l.work));
     assert!(named.save[0].ends_with(EVERYWHERE), "{:?}", named.save);
-    assert!(!named.saves_every_file());
+    assert!(!named.saves_unlimited());
     assert_eq!(
         for_session(&ask.save)[0],
         format!("for this session: allow Read, {EVERYWHERE}")
@@ -863,7 +863,7 @@ fn an_unseen_answer_never_sends_a_bare_file_rule() {
          "rules": [rule("Bash", "npm test:*")]},
         {"type": "addDirectories", "directories": ["/w/lib"], "destination": "session"},
     ]);
-    assert_eq!(Value::Array(without_every_file(updates)), kept);
+    assert_eq!(Value::Array(without_unlimited(updates)), kept);
     let always = Answer::Unseen(Box::new(Answer::Always(Some("ok".into()))));
     assert_eq!(always.comment(), Some("ok"));
     let r = reply_with(&request, &always, updates);
@@ -874,7 +874,7 @@ fn an_unseen_answer_never_sends_a_bare_file_rule() {
     // Only the bare rule: nothing to save.
     let only = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
         "rules": [{"toolName": "Read"}]}]);
-    assert!(without_every_file(only.as_array().unwrap()).is_empty());
+    assert!(without_unlimited(only.as_array().unwrap()).is_empty());
     for a in [Answer::Always(None), Answer::Session(None)] {
         let r = reply_with(
             &request,
@@ -883,5 +883,153 @@ fn an_unseen_answer_never_sends_a_bare_file_rule() {
         );
         assert_eq!(r["behavior"], "allow");
         assert!(r.get("updatedPermissions").is_none(), "{r}");
+    }
+}
+
+/// #359: the rules with no limit other than a file tool's, in Claude
+/// Code's syntax, and the words their lines end with.
+fn unlimited_cases() -> Vec<(Value, String)> {
+    vec![
+        (json!({"toolName": "Bash"}), EVERY_COMMAND.to_string()),
+        (rule("Bash", "*"), EVERY_COMMAND.to_string()),
+        (
+            json!({"toolName": "PowerShell"}),
+            EVERY_POWERSHELL_COMMAND.to_string(),
+        ),
+        (
+            rule("PowerShell", "*"),
+            EVERY_POWERSHELL_COMMAND.to_string(),
+        ),
+        (json!({"toolName": "WebFetch"}), EVERY_ADDRESS.to_string()),
+        (rule("WebFetch", "domain:*"), EVERY_ADDRESS.to_string()),
+        (rule("WebFetch", "domain: *"), EVERY_ADDRESS.to_string()),
+        (json!({"toolName": "WebSearch"}), EVERY_SEARCH.to_string()),
+        (json!({"toolName": "Skill"}), EVERY_SKILL.to_string()),
+        (rule("Skill", "*"), EVERY_SKILL.to_string()),
+        (
+            json!({"toolName": "mcp__github"}),
+            format!("{EVERY_MCP_TOOL} github"),
+        ),
+        (
+            json!({"toolName": "mcp__github__*"}),
+            format!("{EVERY_MCP_TOOL} github"),
+        ),
+        (
+            json!({"toolName": "mcp__reports__v2__*"}),
+            format!("{EVERY_MCP_TOOL} reports__v2"),
+        ),
+    ]
+}
+
+/// #359: each rule with no limit is shown with what it covers, in every
+/// place the save lines go, and "for this session" keeps the words. Rules
+/// with a limit read as before: one command, one domain, one MCP tool or
+/// some of a server's tools, and an MCP glob Claude Code skips as an
+/// allow rule.
+#[test]
+fn a_rule_with_no_limit_says_what_it_covers() {
+    let l = layout();
+    for (r, words) in unlimited_cases() {
+        let request = json!({"tool_name": "Bash", "input": {"command": "ls"},
+            "permission_suggestions": [{"type": "addRules", "behavior": "allow",
+                "destination": "localSettings", "rules": [r.clone()]}]});
+        let ask = ask_at(&request, Some(&l.home), Some(&l.work));
+        let text = rule_text(&r).unwrap();
+        assert_eq!(
+            ask.save,
+            [format!("in this project: allow {text}, {words}")],
+            "{r}"
+        );
+        assert_eq!(
+            for_session(&ask.save),
+            [format!("for this session: allow {text}, {words}")],
+            "{r}"
+        );
+        assert!(ask.saves_unlimited(), "{r}");
+        assert!(says_unlimited(&format!("{text}, {words}")), "{r}");
+        // Sent as Claude Code suggested it.
+        assert_eq!(ask.updates[0]["rules"][0]["toolName"], r["toolName"], "{r}");
+    }
+    for r in [
+        rule("Bash", "npm test:*"),
+        rule("Bash", "ls *"),
+        rule("PowerShell", "Get-ChildItem *"),
+        rule("WebFetch", "domain:example.com"),
+        rule("WebFetch", "domain:*.example.com"),
+        rule("Skill", "commit"),
+        json!({"toolName": "mcp__github__get_issue"}),
+        json!({"toolName": "mcp__github__get_*"}),
+        json!({"toolName": "mcp__reports__v2"}),
+        json!({"toolName": "mcp__*"}),
+        json!({"toolName": "mcp__g*__*"}),
+        json!({"toolName": "mcp__"}),
+        json!({"toolName": "TodoWrite"}),
+    ] {
+        let text = rule_text(&r).unwrap();
+        let s = json!([{"type": "addRules", "behavior": "allow",
+            "destination": "localSettings", "rules": [r.clone()]}]);
+        let s = s.as_array().unwrap();
+        assert_eq!(saves(s), [format!("in this project: allow {text}")], "{r}");
+        assert!(!saves_unlimited(s), "{r}");
+        assert_eq!(without_unlimited(s), s.to_vec(), "{r}");
+    }
+    // A bare deny is neither shown nor counted.
+    let deny = json!([{"type": "addRules", "behavior": "deny", "destination": "localSettings",
+        "rules": [{"toolName": "Bash"}, {"toolName": "mcp__github"}]}]);
+    assert!(!saves_unlimited(deny.as_array().unwrap()));
+    // Words that don't belong to the rule aren't its scope.
+    assert!(!says_unlimited(&format!(
+        "Bash(npm test:*), {EVERY_COMMAND}"
+    )));
+    assert!(!says_unlimited(&format!("Bash, {EVERY_ADDRESS}")));
+    assert!(!says_unlimited(&format!(
+        "mcp__github__*, {EVERY_MCP_TOOL} gitlab"
+    )));
+}
+
+/// #359: an answer no person saw never sends a rule with no limit, and
+/// sends the prompt's narrower rules as they were; with only such rules,
+/// it sends none. A person's answer sends them all.
+#[test]
+fn an_unseen_answer_never_sends_a_rule_with_no_limit() {
+    let request = json!({"tool_name": "Bash", "input": {"command": "npm test"}});
+    let narrow = json!([rule("Bash", "npm test:*"), rule("WebFetch", "domain:docs.rs"),
+        {"toolName": "mcp__github__get_issue"}]);
+    for (r, _) in unlimited_cases() {
+        let mut rules = narrow.as_array().unwrap().clone();
+        rules.insert(1, r.clone());
+        let updates = json!([{"type": "addRules", "behavior": "allow",
+            "destination": "localSettings", "rules": rules}]);
+        let updates = updates.as_array().unwrap();
+        let kept = json!([{"type": "addRules", "behavior": "allow",
+            "destination": "localSettings", "rules": narrow}]);
+        assert_eq!(Value::Array(without_unlimited(updates)), kept, "{r}");
+        for a in [Answer::Always(None), Answer::Session(None)] {
+            let unseen = reply_with(&request, &Answer::Unseen(Box::new(a.clone())), updates);
+            let sent = unseen["updatedPermissions"].as_array().unwrap();
+            assert!(sent.iter().all(|u| u["rules"] == narrow), "{r}: {unseen}");
+            let seen = reply_with(&request, &a, updates);
+            assert!(
+                seen["updatedPermissions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|u| u["rules"].as_array().unwrap().contains(&r)),
+                "{r}: {seen}"
+            );
+        }
+        let only = json!([{"type": "addRules", "behavior": "allow",
+            "destination": "localSettings", "rules": [r.clone()]}]);
+        assert!(
+            without_unlimited(only.as_array().unwrap()).is_empty(),
+            "{r}"
+        );
+        let reply = reply_with(
+            &request,
+            &Answer::Unseen(Box::new(Answer::Always(None))),
+            only.as_array().unwrap(),
+        );
+        assert_eq!(reply["behavior"], "allow", "{r}");
+        assert!(reply.get("updatedPermissions").is_none(), "{reply}");
     }
 }
