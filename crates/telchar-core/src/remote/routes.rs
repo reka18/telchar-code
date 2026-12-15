@@ -43,7 +43,9 @@ use tokio::sync::mpsc;
 /// `auto_blocked` notices (`auto_blocked`, D113) and the step limit ask
 /// (`step_limit_ask`, D120), and `origin` on a user message a message
 /// from another agent started, live and in history (`history_origin`,
-/// D123); no `terminal` or `push` yet.
+/// D123), and its requests limited per device, a 429 saying which limit
+/// and when to try again, and close code 4 for one that keeps going
+/// (`rate_limit`, D124); no `terminal` or `push` yet.
 pub const FEATURES: &[&str] = &[
     "watch",
     "control",
@@ -69,6 +71,7 @@ pub const FEATURES: &[&str] = &[
     "auto_blocked",
     "step_limit_ask",
     "history_origin",
+    "rate_limit",
 ];
 
 /// The most photos one message may carry.
@@ -219,10 +222,13 @@ pub async fn route(ctx: Arc<Ctx>, req: &Request) -> Reply {
 /// [`route`], with the room the gateway took for a photo's upload before
 /// its body was read ([`is_upload`]).
 pub async fn route_with(ctx: Arc<Ctx>, req: &Request, ticket: Option<Ticket>) -> Reply {
+    use super::route_table::{In, Route};
     let parts: Vec<&str> = req.path.trim_end_matches('/').split('/').collect();
-    let get = req.method == "GET";
-    match parts.as_slice() {
-        ["", "v1", "machine"] if get => {
+    let Some(route) = Route::parse(&req.method, &parts) else {
+        return not_found();
+    };
+    match route {
+        Route::Machine => {
             let (relay, addrs) = (ctx.here)();
             let hosting = super::hosting::machine(&ctx).await;
             let mut features: Vec<&str> = FEATURES.to_vec();
@@ -246,12 +252,10 @@ pub async fn route_with(ctx: Arc<Ctx>, req: &Request, ticket: Option<Ticket>) ->
             }
             Reply::Json(Response::ok(body))
         }
-        ["", "v1", "hosting", "folders"] if get => super::hosting::folders(ctx, req).await,
-        ["", "v1", "sessions"] if req.method == "POST" => {
-            super::hosting::start(ctx, &req.body).await
-        }
-        ["", "v1", "sessions"] if get => Reply::Json(list(ctx).await),
-        ["", "v1", "events"] if get => {
+        Route::HostingFolders => super::hosting::folders(ctx, req).await,
+        Route::StartSession => super::hosting::start(ctx, &req.body).await,
+        Route::Sessions => Reply::Json(list(ctx).await),
+        Route::AllEvents => {
             let low = match super::low::wants_low(req) {
                 Ok(l) => l,
                 Err(e) => return Reply::Json(e),
@@ -261,38 +265,30 @@ pub async fn route_with(ctx: Arc<Ctx>, req: &Request, ticket: Option<Ticket>) ->
                 .subscribe_all(&ctx.device, granted(&ctx.grants), tx);
             events_reply(detail(rx, low), req)
         }
-        ["", "v1", "sessions", id, rest @ ..] => {
+        Route::Session(id, at) => {
             if !has_grant(&ctx.grants, id) {
                 return not_found();
             }
             let id = id.to_string();
-            match (get, rest) {
-                (_, ["files", "open"]) if get || req.method == "HEAD" => {
-                    open_file(ctx, &id, req).await
-                }
-                (_, ["artifacts", aid, "content"]) if get || req.method == "HEAD" => {
-                    super::artifacts::content(ctx, &id, aid, req).await
-                }
-                (true, ["artifacts"]) => super::artifacts::list(ctx, &id).await,
-                (true, ["artifacts", aid]) => super::artifacts::show(ctx, &id, aid).await,
-                (false, ["artifacts", aid, "save"]) if req.method == "POST" => {
-                    super::artifacts::save(ctx, &id, aid, req).await
-                }
-                (true, []) => show(ctx, &id, req).await,
-                (true, ["messages"]) => messages(ctx, &id, req).await,
-                (true, ["media", r @ ..]) => media(ctx, &id, r).await,
-                (true, ["tools", call, "output"]) => {
-                    coded(tool_output(ctx, &id, call, req).await, req)
-                }
-                (true, ["events"]) => events(ctx, &id, req).await,
-                (true, ["config"]) => drive(ctx, &id, Drive::Read(Command::GetConfig)).await,
-                (true, ["commands"]) => drive(ctx, &id, Drive::Read(Command::Commands)).await,
+            match at {
+                In::FileOpen => open_file(ctx, &id, req).await,
+                In::ArtifactContent(aid) => super::artifacts::content(ctx, &id, aid, req).await,
+                In::Artifacts => super::artifacts::list(ctx, &id).await,
+                In::Artifact(aid) => super::artifacts::show(ctx, &id, aid).await,
+                In::ArtifactSave(aid) => super::artifacts::save(ctx, &id, aid, req).await,
+                In::Snapshot => show(ctx, &id, req).await,
+                In::Messages => messages(ctx, &id, req).await,
+                In::Media(r) => media(ctx, &id, r).await,
+                In::ToolOutput(call) => coded(tool_output(ctx, &id, call, req).await, req),
+                In::Events => events(ctx, &id, req).await,
+                In::Config => drive(ctx, &id, Drive::Read(Command::GetConfig)).await,
+                In::Commands => drive(ctx, &id, Drive::Read(Command::Commands)).await,
                 // The device's own read state (D53).
-                (false, ["read"]) if req.method == "PUT" => mark_read(ctx, &id, &req.body).await,
-                (true, ["diff"]) => diff(ctx, &id, req).await,
-                (true, ["jobs"]) => drive(ctx, &id, Drive::Read(Command::Jobs)).await,
-                (true, ["agents"]) => drive(ctx, &id, Drive::Read(Command::Agents)).await,
-                (true, ["jobs", jid, "output"]) => {
+                In::MarkRead => mark_read(ctx, &id, &req.body).await,
+                In::Diff => diff(ctx, &id, req).await,
+                In::Jobs => drive(ctx, &id, Drive::Read(Command::Jobs)).await,
+                In::Agents => drive(ctx, &id, Drive::Read(Command::Agents)).await,
+                In::JobOutput(jid) => {
                     let offset = match req.param("offset").map(str::parse::<u64>) {
                         None => 0,
                         Some(Ok(n)) => n,
@@ -304,31 +300,21 @@ pub async fn route_with(ctx: Arc<Ctx>, req: &Request, ticket: Option<Ticket>) ->
                     };
                     coded(drive(ctx, &id, Drive::Read(c)).await, req)
                 }
-                (false, ["attachments"]) if req.method == "POST" => {
-                    upload(ctx, &id, req, ticket).await
-                }
-                (false, ["attachments", aid]) if req.method == "DELETE" => {
-                    delete_upload(ctx, &id, aid).await
-                }
-                (false, ["uploads"]) if req.method == "POST" => share_begin(ctx, &id, req).await,
-                (true, ["uploads", uid]) => share_status(ctx, &id, uid).await,
-                (false, ["uploads", uid]) if req.method == "PUT" => {
-                    share_put(ctx, &id, uid, req).await
-                }
-                (false, ["uploads", uid]) if req.method == "DELETE" => {
-                    share_delete(ctx, &id, uid).await
-                }
-                (false, ["open"]) if req.method == "POST" => super::hosting::open(ctx, &id).await,
-                (false, ["stop"]) if req.method == "POST" => super::hosting::stop(ctx, &id).await,
-                (false, rest) => match control_request(&req.method, rest, &req.body) {
+                In::Attach => upload(ctx, &id, req, ticket).await,
+                In::DeleteAttachment(aid) => delete_upload(ctx, &id, aid).await,
+                In::ShareBegin => share_begin(ctx, &id, req).await,
+                In::ShareStatus(uid) => share_status(ctx, &id, uid).await,
+                In::SharePiece(uid) => share_put(ctx, &id, uid, req).await,
+                In::ShareDelete(uid) => share_delete(ctx, &id, uid).await,
+                In::Open => super::hosting::open(ctx, &id).await,
+                In::Stop => super::hosting::stop(ctx, &id).await,
+                In::Control(rest) => match control_request(&req.method, rest, &req.body) {
                     Ok(Some(d)) => drive(ctx, &id, d).await,
                     Ok(None) => not_found(),
                     Err(e) => Reply::Json(e),
                 },
-                _ => not_found(),
             }
         }
-        _ => not_found(),
     }
 }
 

@@ -221,9 +221,19 @@ impl Response {
     }
 
     pub fn bytes(&self) -> Vec<u8> {
+        self.bytes_with(&[])
+    }
+
+    /// [`Response::bytes`] with `headers` added (a 429's `retry-after`,
+    /// D124). Names and values are the machine's own, never a device's.
+    pub fn bytes_with(&self, headers: &[(&str, String)]) -> Vec<u8> {
         let body = serde_json::to_vec(&self.body).unwrap_or_default();
+        let extra: String = headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\r\n"))
+            .collect();
         let mut out = format!(
-            "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{extra}connection: close\r\n\r\n",
             self.status,
             reason(self.status),
             body.len()
