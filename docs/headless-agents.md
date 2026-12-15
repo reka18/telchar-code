@@ -569,10 +569,23 @@ sessions in parallel ([D110](decisions/d110.md)):
   Requests for one repository run in different sessions; two naming the
   same `task` share its worktree, which stays until the last one ends.
 - **Over the limit, a request waits its turn,** in the order requests
-  came; it's never refused. Its sender gets a progress note that it's
+  came. Its sender gets a progress note that it's
   queued and where in line ("next in line", "3rd in line"); the note
   that says where it works comes when it starts. Its repository is
   checked when it comes, and again when it starts.
+- **Turns from other agents are limited as a session's are**
+  ([D125](decisions/d125.md)): at most 30 requests and responses start in
+  any 10 minutes for the agent as a whole. A request is checked when it
+  comes (its sender, its repository, `bus_receive`), so one that would be
+  refused is answered at once and never waits; one taken waits, in
+  order, and starts as there is room, counted as it leaves that wait and
+  checked again then if it waited. The agent's log says when they wait.
+  At most 50 wait, requests and responses alike, the agent's own line
+  included: past that a request is answered at once ("Not taken: …"),
+  and one that came five requests or more along a chain ([the local
+  bus's limits](bus.md#limits)) is answered so too. A cancel of one
+  waiting gives its place back. When the agent stops, what waits stays
+  in the bus's mailbox for when it's back.
 - **A cancel** of a waiting request takes it out of the line; of a
   running one, stops only that request.
 - **The agent's entry on the local bus** says `working` while anything
@@ -587,7 +600,9 @@ sessions in parallel ([D110](decisions/d110.md)):
   bus's mailbox and runs when the agent is back. None is lost.
 
 An agent with no repositories runs one request at a time in its
-`workspace`, which keeps no two apart.
+`workspace`, which keeps no two apart. Its turns from other agents are
+limited the same way: at most 30 in any 10 minutes, with at most 50
+waiting ([D125](decisions/d125.md)).
 
 ### Per-repo config
 

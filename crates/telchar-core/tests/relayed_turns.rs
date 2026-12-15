@@ -185,10 +185,10 @@ async fn a_bus_request_the_model_leaves_is_answered_with_its_final_text() {
 
 /// A message relayed from another machine over the bus (`via`) and a
 /// tailbus request are external: shown to the classifier, never intent.
-/// A request a tailbus turn sends on over the bus starts a chain of its
-/// own (tailbus counts no hops).
+/// Tailbus carries no hop count, so its turn is at `UNCOUNTED_HOP`, and a
+/// request it sends on over the bus goes on from there (D125), not from 0.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tailbus_turn_is_external_and_starts_no_bus_chain() {
+async fn a_tailbus_turn_is_external_and_its_bus_request_goes_on_from_the_uncounted_hop() {
     let w = World::new().await;
     let other = w.member("ses_other", "other").await;
     let worker = w.member("ses_worker", "worker").await;
@@ -215,7 +215,10 @@ async fn a_tailbus_turn_is_external_and_starts_no_bus_chain() {
         }]
     );
     let on = next(&mut other_rx).await;
-    assert_eq!((on.kind, on.hop), (bus::Kind::Request, 0));
+    assert_eq!(
+        (on.kind, on.hop),
+        (bus::Kind::Request, telchar_core::relayed::UNCOUNTED_HOP + 1)
+    );
 }
 
 /// The user's own prompt after a relayed turn is the user's again, and a
@@ -254,4 +257,258 @@ async fn after_a_relayed_turn_the_users_prompt_is_theirs() {
             Said::User("my own words".into()),
         ]
     );
+}
+
+/// The tool results a session's turns gave, by tool.
+fn results(t: &T, tool: &str) -> Vec<(String, bool)> {
+    t.seen
+        .lock()
+        .unwrap()
+        .tools
+        .iter()
+        .filter(|(n, _, _)| n == tool)
+        .map(|(_, o, e)| (o.clone(), *e))
+        .collect()
+}
+
+const REFUSED: &str = "refused: this request would be the 5th in a chain of requests between agents (the most is 4), which looks like a loop. Answer the request you were given instead.";
+
+/// D125: hops are counted along a chain of sessions over the local bus,
+/// A→B→C→D→E, one more at each; E's request would be the fifth, so the
+/// session refuses it before anything is sent, and the model is told why.
+#[tokio::test(flavor = "multi_thread")]
+async fn hops_are_counted_along_a_chain_and_the_fifth_request_is_refused() {
+    let w = World::new().await;
+    let names = ["a", "b", "c", "d", "e"];
+    let mut members = Vec::new();
+    let mut rxs = Vec::new();
+    for n in names {
+        let b = w.member(&format!("ses_{n}"), n).await;
+        rxs.push(b.incoming().unwrap());
+        members.push(b);
+    }
+    // Each session's model passes the work on to the next, then stops.
+    let mut ts = Vec::new();
+    for (i, b) in members.iter().enumerate() {
+        let mut t = plain().await;
+        t.s.set_bus(Some(b.clone()));
+        let to = names[(i + 1) % names.len()];
+        t.push([
+            call(
+                "c1",
+                "bus_send",
+                json!({"kind": "request", "to": to, "body": format!("over to {to}")}),
+            ),
+            text("passed on"),
+        ]);
+        ts.push(t);
+    }
+    // The person's own turn in A starts the chain at hop 0.
+    ts[0].prompt("start the chain").await.unwrap();
+    let mut hops = Vec::new();
+    for i in 1..names.len() {
+        let m = next(&mut rxs[i]).await;
+        assert_eq!(m.kind, bus::Kind::Request);
+        hops.push(m.hop);
+        let mut sink = Rec(ts[i].seen.clone());
+        ts[i].s.prompt_from_bus(&m, &mut sink).await.unwrap();
+    }
+    assert_eq!(hops, vec![0, 1, 2, 3]);
+    for t in &ts[..4] {
+        assert!(!results(t, "bus_send")[0].1, "{:?}", results(t, "bus_send"));
+    }
+    // E's request went nowhere: refused in the session.
+    assert_eq!(
+        results(&ts[4], "bus_send"),
+        vec![(REFUSED.to_string(), true)]
+    );
+    // A gets nothing but B's answer to its own request.
+    let got = next(&mut rxs[0]).await;
+    assert_eq!(got.kind, bus::Kind::Response);
+    let more = tokio::time::timeout(Duration::from_millis(300), rxs[0].recv()).await;
+    assert!(more.is_err(), "a request reached A: {more:?}");
+}
+
+/// D125: a message that carried a hop of `MAX_HOPS` or more starts no turn
+/// (the broker refuses to send such a request, so it comes only from a
+/// client that miscounts): the model is never asked, the person is told,
+/// and a request is answered at once, saying why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_too_far_along_its_chain_starts_no_turn() {
+    let w = World::new().await;
+    let asker = w.member("ses_asker", "asker").await;
+    let worker = w.member("ses_worker", "worker").await;
+    let mut asker_rx = asker.incoming().unwrap();
+    let mut worker_rx = worker.incoming().unwrap();
+    asker
+        .send("worker", bus::Kind::Request, "go on", None, 3)
+        .await
+        .unwrap();
+    let mut m = next(&mut worker_rx).await;
+    m.hop = telchar_core::relayed::MAX_HOPS;
+    let mut t = plain().await;
+    t.s.set_bus(Some(worker.clone()));
+    let limit = t.s.relayed_limit();
+    let mut sink = Rec(t.seen.clone());
+    t.s.prompt_from_bus(&m, &mut sink).await.unwrap();
+    assert!(t.requests().is_empty(), "the model was asked");
+    assert_eq!(limit.count(), 0, "no turn ran, so none counts");
+    assert_eq!(
+        t.seen.lock().unwrap().notices,
+        vec!["⇄ not taken: a message from asker, the 5th in a chain of requests between agents (the most is 4), which looks like a loop".to_string()]
+    );
+    let reply = next(&mut asker_rx).await;
+    assert_eq!(reply.reply_to.as_deref(), Some(m.id.as_str()));
+    // Below the limit, so the session that asked takes the answer.
+    assert_eq!(reply.hop, telchar_core::relayed::MAX_HOPS - 1);
+    assert_eq!(
+        reply.body,
+        "Not taken: this request is the 5th in a chain of requests between agents (the most is 4), which looks like a loop."
+    );
+    // The same through the transport-neutral entry: no turn, and the
+    // error is the answer.
+    let turn = telchar_core::relayed::Turn::new(
+        &bus::Transport,
+        &m.id,
+        &m.from_name,
+        &bus::framed(&m),
+        true,
+        Some(m.hop),
+    );
+    let e = t.s.prompt_relayed(&turn, &mut sink).await.unwrap_err();
+    assert!(
+        e.to_string()
+            .starts_with("Not taken: this request is the 5th"),
+        "{e}"
+    );
+    assert!(t.requests().is_empty());
+}
+
+/// D125: two sessions whose models always ask the other back stop at the
+/// hop limit on their own (about 15 turns each, well under the rate),
+/// before their scripts run out, and in bounded time: every turn at hop h starts at most two at h + 1 (the
+/// request it sends, and the turn the answer to its own request starts),
+/// and nothing goes past hop 3.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ping_pong_between_two_sessions_stops_at_the_limit() {
+    let w = World::new().await;
+    let a = w.member("ses_ping", "ping").await;
+    let b = w.member("ses_pong", "pong").await;
+    let mut rx = [a.incoming().unwrap(), b.incoming().unwrap()];
+    let mut ts = [plain().await, plain().await];
+    for (i, (t, bus)) in ts.iter_mut().zip([&a, &b]).enumerate() {
+        t.s.set_bus(Some(bus.clone()));
+        let other = ["pong", "ping"][i];
+        for _ in 0..40 {
+            t.push([
+                call(
+                    "c1",
+                    "bus_send",
+                    json!({"kind": "request", "to": other, "body": "your turn"}),
+                ),
+                text("over to you"),
+            ]);
+        }
+    }
+    let run = async {
+        ts[0].prompt("start").await.unwrap();
+        let mut turns = 0;
+        let mut top = 0;
+        loop {
+            // Each side's messages in turn; done when neither has any.
+            let mut any = false;
+            for i in 0..2 {
+                let Ok(Some(m)) =
+                    tokio::time::timeout(Duration::from_millis(500), rx[i].recv()).await
+                else {
+                    continue;
+                };
+                any = true;
+                top = top.max(m.hop);
+                let mut sink = Rec(ts[i].seen.clone());
+                ts[i].s.prompt_from_bus(&m, &mut sink).await.unwrap();
+                turns += 1;
+            }
+            if !any {
+                break (turns, top);
+            }
+        }
+    };
+    let (turns, top) = tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .expect("the ping-pong never stopped");
+    assert_eq!(top, telchar_core::relayed::MAX_HOPS - 1);
+    // 30 turns: T(3) = 2, T(h) = 1 + T(h+1) + (1 + T(h+1)).
+    assert_eq!(turns, 30);
+    let refused: usize = ts
+        .iter()
+        .map(|t| {
+            results(t, "bus_send")
+                .iter()
+                .filter(|(o, _)| o == REFUSED)
+                .count()
+        })
+        .sum();
+    assert!(refused > 0);
+    // Neither model ran out of things to say: the limit ended it.
+    for t in &ts {
+        assert!(!t.script.lock().unwrap().replies.is_empty());
+    }
+}
+
+/// D125: only turns other agents' messages start count towards the
+/// session's limit, on every transport; the person's own turns are never
+/// counted, and run whatever the limit says. The limit reads the test's
+/// clock: nothing sleeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_turns_from_other_agents_count_towards_the_limit() {
+    use std::sync::{Arc, Mutex};
+    use telchar_core::relayed::limit::{MAX_TURNS, WINDOW};
+    let now = Arc::new(Mutex::new(std::time::Instant::now()));
+    let n = now.clone();
+    let mut t = plain().await;
+    t.s.set_relayed_limit(telchar_core::relayed::Limit::with_clock(Arc::new(
+        move || *n.lock().unwrap(),
+    )));
+    let limit = t.s.relayed_limit();
+    for _ in 0..MAX_TURNS + 1 {
+        t.prompt("my own").await.unwrap();
+    }
+    assert_eq!((limit.count(), limit.wait()), (0, None));
+    // Tailbus turns and bus turns alike count.
+    let mut sink = Rec(t.seen.clone());
+    for i in 0..MAX_TURNS / 2 {
+        let m = tailbus_request(&format!("01T{i}"), "peer@far", "hello");
+        t.s.prompt_from_tailbus(&m, &mut sink).await.unwrap();
+    }
+    for i in 0..MAX_TURNS - MAX_TURNS / 2 {
+        let m = bus::Message {
+            id: format!("b{i}"),
+            kind: bus::Kind::Response,
+            from: "ses_far".into(),
+            from_name: "far".into(),
+            to: "ses_me".into(),
+            to_name: "me".into(),
+            reply_to: Some("r".into()),
+            body: "done".into(),
+            sent: 0,
+            hop: 1,
+            project: String::new(),
+            via: None,
+            from_kind: None,
+            repo: None,
+            task: None,
+        };
+        t.s.prompt_from_bus(&m, &mut sink).await.unwrap();
+    }
+    assert_eq!(limit.count(), MAX_TURNS);
+    assert_eq!(limit.wait(), Some(WINDOW));
+    // The person's own turn still runs, and isn't counted.
+    let before = t.requests().len();
+    t.prompt("still mine").await.unwrap();
+    assert_eq!(t.requests().len(), before + 1);
+    assert_eq!(limit.count(), MAX_TURNS);
+    // Ten minutes on, there is room again.
+    *now.lock().unwrap() += WINDOW;
+    assert_eq!((limit.count(), limit.wait()), (0, None));
 }

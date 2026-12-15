@@ -613,6 +613,9 @@ pub struct Session {
     /// Messages from other agents this session answered, on every
     /// transport, so none is answered twice.
     answered: crate::relayed::Answered,
+    /// The turns other agents' messages started here, for the limit on
+    /// them (D125, layer 3); a handle, shared with the front end.
+    relayed_limit: crate::relayed::Limit,
     /// The line a headless agent writes first in a request's frame: where
     /// it runs (D110).
     bus_place: Option<String>,
@@ -1378,6 +1381,7 @@ impl Session {
             bus_tools,
             relayed_turn: None,
             answered: Default::default(),
+            relayed_limit: Default::default(),
             bus_place: None,
             unattended: false,
             bus_task: None,
@@ -1562,11 +1566,20 @@ impl Session {
     /// prompt in it naming the sender, and the turn marked as `turn`'s
     /// while it runs. The transport answers it after
     /// ([`Session::relayed_owed`]).
+    ///
+    /// A message that came [`crate::relayed::MAX_HOPS`] or more along its
+    /// chain of requests starts no turn (D125): the sink is told, and the
+    /// error is the answer its sender gets. The front end checks this
+    /// before (with [`crate::relayed::refuse_arrival`]) and so never gets
+    /// here with one.
     pub async fn prompt_relayed(
         &mut self,
         turn: &crate::relayed::Turn,
         sink: &mut dyn Sink,
     ) -> Result<()> {
+        if let Some(why) = self.refused_on_arrival(turn, sink) {
+            return Err(anyhow::anyhow!(why));
+        }
         let g = self.relayed(turn);
         g.0.prompt_from(Origin::Engine, turn.prompt(), vec![], sink)
             .await
@@ -1576,7 +1589,11 @@ impl Session {
     /// drops: when the turn ends, or when it is dropped partway (a
     /// headless agent's request called off), so no later turn inherits
     /// the marker or the sender on its permission prompts.
+    ///
+    /// The turn counts towards the limit on turns from other agents
+    /// ([`crate::relayed::Limit`], D125).
     fn relayed(&mut self, turn: &crate::relayed::Turn) -> RelayedTurn<'_> {
+        self.relayed_limit.start();
         self.gate.set_origin(Some(turn.from().to_string()));
         self.relayed_turn = Some(turn.clone());
         RelayedTurn(self)
@@ -1595,6 +1612,36 @@ impl Session {
     /// it, or its sender cancelled it): `false` when it was already.
     pub fn note_relayed_answer(&self, transport: &dyn crate::relayed::Transport, id: &str) -> bool {
         self.answered.insert(transport, id)
+    }
+
+    /// Why `turn` starts no turn, when its transport carried a hop count of
+    /// [`crate::relayed::MAX_HOPS`] or more (D125): the sink is told, and
+    /// the answer its sender gets is returned.
+    fn refused_on_arrival(
+        &self,
+        turn: &crate::relayed::Turn,
+        sink: &mut dyn Sink,
+    ) -> Option<String> {
+        let why = crate::relayed::arrival_refusal(turn.counted().then_some(turn.hop()))?;
+        sink.notice(&crate::relayed::arrival_line(turn.from(), turn.hop()));
+        Some(why)
+    }
+
+    /// The limit on turns other agents' messages start in this session
+    /// (D125): a handle, for the front end to ask before it starts one
+    /// ([`crate::relayed::Limit::wait`]). Every turn
+    /// [`Session::prompt_relayed`] or [`Session::prompt_from_bus`] runs
+    /// counts; the person's own never do.
+    pub fn relayed_limit(&self) -> crate::relayed::Limit {
+        self.relayed_limit.clone()
+    }
+
+    /// Count this session's turns from other agents with `limit`: one a
+    /// headless agent shares between the sessions its requests run in, so
+    /// the agent as a whole is held to the rate, or a test's, with its own
+    /// clock.
+    pub fn set_relayed_limit(&mut self, limit: crate::relayed::Limit) {
+        self.relayed_limit = limit;
     }
 
     /// The running turn, when a local bus message started it.
@@ -1625,15 +1672,16 @@ impl Session {
         m: &crate::tailbus_peer::Incoming,
         sink: &mut dyn Sink,
     ) -> Result<()> {
-        // tailbus counts no hops: a request a turn sends on over the bus
-        // starts a chain of its own.
+        // tailbus carries no hop count: the turn is at UNCOUNTED_HOP, and a
+        // request it sends on, over any transport, goes on from there
+        // (D125).
         let turn = crate::relayed::Turn::new(
             &crate::tailbus_peer::Transport,
             &m.id,
             &m.from,
             &crate::tailbus_peer::framed(m),
             m.kind == crate::tailbus_peer::Kind::Request,
-            0,
+            None,
         );
         let r = self.prompt_relayed(&turn, sink).await;
         if self.answered.owed(&turn) {
@@ -1701,8 +1749,27 @@ impl Session {
             &m.from_name,
             &crate::bus::framed_at(m, self.bus_place.as_deref()),
             m.kind == crate::bus::Kind::Request,
-            m.hop,
+            Some(m.hop),
         );
+        // Too far along its chain: no turn, and a request is answered at
+        // once (D125).
+        if let Some(why) = self.refused_on_arrival(&turn, sink) {
+            if self.answered.owed(&turn) {
+                if let Some(bus) = &self.bus {
+                    let _ = bus
+                        .send(
+                            "",
+                            crate::bus::Kind::Response,
+                            &why,
+                            Some(&m.id),
+                            crate::relayed::answer_hop(m.hop),
+                        )
+                        .await;
+                }
+                self.answered.answer(&turn);
+            }
+            return Ok(());
+        }
         let g = self.relayed(&turn);
         let mut r =
             g.0.prompt_from(Origin::Engine, turn.prompt(), vec![], sink)
@@ -1818,6 +1885,20 @@ impl Session {
                     Ok(s) => s,
                     Err(e) => return (e, true),
                 };
+                // A request sent from a turn another agent's message
+                // started, over any transport, is one hop further along its
+                // chain (D125); one from the person's own turn starts a
+                // chain. Too far along, it is refused here, before anything
+                // is asked or sent.
+                let hop = self
+                    .relayed_turn
+                    .as_ref()
+                    .map_or(0, |t| t.hop_of(s.kind == Kind::Request));
+                if s.kind == Kind::Request {
+                    if let Some(why) = crate::relayed::send_refusal(hop) {
+                        return (why, true);
+                    }
+                }
                 // The recipient: a request's `to`, or the sender of the
                 // request a reply belongs to.
                 // Only a turn the bus started: one another transport started
@@ -1890,12 +1971,6 @@ impl Session {
                 if let Err(e) = self.allowed(tb::SEND, &resource, title) {
                     return (e, true);
                 }
-                // A request sent from a turn another session's request
-                // started is one hop further along its chain. A turn another
-                // transport started counts no bus hops: it starts a chain.
-                let hop = self
-                    .bus_turn()
-                    .map_or(0, |t| t.hop_of(s.kind == Kind::Request));
                 let sent = if repo_wire.is_some() || s.task.is_some() {
                     bus.send_request(&s.to, &s.body, hop, repo_wire.as_deref(), s.task.as_deref())
                         .await
@@ -5565,6 +5640,16 @@ impl Session {
                     &t.remote,
                 )
             })
+            // tailbus's `hop`, which Telchar fills in itself (D125).
+            .map(|mut t| {
+                t.schema = crate::tailbus_peer::model_schema(
+                    self.tailbus_server.as_deref(),
+                    &t.server,
+                    &t.remote,
+                    &t.schema,
+                );
+                t
+            })
             .collect()
     }
 
@@ -6546,7 +6631,21 @@ impl Session {
                 .assert_not_denied(&shared, &["*".to_string()])
                 .map_err(|e| e.to_string())?;
         }
-        let args = tool::repair(&tool::input_repair::repair(input, &t.schema));
+        let mut args = tool::repair(&tool::input_repair::repair(input, &t.schema));
+        // A new request to another agent through a transport's server is
+        // one hop further along the running relayed turn's chain: refused
+        // when too far, with the count added where the server takes one
+        // (D125).
+        let call = crate::relayed::McpCall {
+            server: &t.server,
+            tool: &t.remote,
+            args: &args,
+        };
+        if let Some(stamped) =
+            crate::relayed::mcp_outgoing(self.relayed_turn.as_ref(), self, &call)?
+        {
+            args = stamped;
+        }
         let title = format!("Run MCP tool {name}");
         self.allowed(name, "*", title)?;
         self.mcp

@@ -16,6 +16,13 @@ Everything that shows who started such a turn goes through one module,
 - the TUI's transcript, live and after a reload (`⇄ Request from NAME`);
 - ACP's replay of a stored session to an editor.
 
+The same module bounds a chain of agents asking each other, whatever
+carries it ([D125](../decisions/d125.md)): a hop count that follows the
+turn, a start near the limit for a message that carried none, and a limit
+on turns from other agents per session. A transport says only what count
+a message carried, and, if it sends through an MCP server, which calls
+are requests and how to add the count ([step 6](#the-checklist)).
+
 None of those readers names a transport. A transport plugs in by giving a
 `Relayed` for each message live, and by recognising its own stored
 prompt to give the same `Relayed` back. Do that, and phone history, the
@@ -47,6 +54,9 @@ pub trait Transport: Sync {
     // A reply sent through an MCP server's tool (#346); both default to "no".
     fn mcp_reply(&self, session: &Session, call: &McpCall) -> Option<String> { None }
     fn mcp_replies_any(&self) -> bool { false }
+    // A request sent through an MCP server's tool (D125); both default to "no".
+    fn mcp_request(&self, session: &Session, call: &McpCall) -> bool { false }
+    fn mcp_stamp(&self, session: &Session, call: &McpCall, hop: u32) -> Option<Value> { None }
 }
 pub struct McpCall<'a> { pub server: &'a str, pub tool: &'a str, pub args: &'a Value }
 
@@ -57,16 +67,40 @@ pub fn origin_of(m: &Message) -> Option<Origin>;     // a user message's frame
 pub fn stored(text: &str, mark: Option<&str>) -> Option<Relayed>;      // a stored prompt
 pub fn stored_origin(m: &Message, mark: Option<&str>) -> Option<Origin>; // its origin
 
+// A chain of agents asking each other (D125)
+pub const MAX_HOPS: u32 = 4;         // a request at hop 4 (the 5th) is refused
+pub const UNCOUNTED_HOP: u32 = 1;    // MAX_HOPS - 3: a turn whose message carried no count
+pub fn send_refusal(hop: u32) -> Option<String>;              // "refused: … the 5th …"
+pub fn arrival_refusal(hop: Option<u32>) -> Option<String>;   // "Not taken: … the 5th …"
+pub fn refuse_arrival(from, what, hop: Option<u32>, waiting: usize)
+    -> Option<(String, String)>;     // (a request's answer, the person's line), or take it
+pub fn mcp_outgoing(turn: Option<&Turn>, session, call: &McpCall)
+    -> Result<Option<Value>, String>; // before an MCP call: refuse, stamp, or leave it
+
+// crates/telchar-core/src/relayed/limit.rs: turns from other agents per session
+pub const MAX_TURNS: usize = 30;     // in any WINDOW
+pub const WINDOW: Duration;          // 10 minutes
+pub const MAX_WAITING: usize = 50;   // past it, FULL answers a request
+pub struct Limit;                    // a handle; Limit::with_clock(clock) for tests
+impl Limit {
+    pub fn wait(&self) -> Option<Duration>; // None: a turn may start now
+    pub fn start(&self);                    // the session records each turn
+    pub fn count(&self) -> usize;
+}
+pub fn takes(waiting: usize) -> bool;
+pub fn waiting_line(waiting: usize, wait: Duration) -> String; // what the person sees
+
 // crates/telchar-core/src/relayed/turn.rs: the running turn's marker (#336)
 pub struct Turn { /* private: made only by Turn::new */ }
 impl Turn {
     pub fn new(transport: &'static dyn Transport, id, from, prompt: &str,
-               reply_owed: bool, hop: u32) -> Turn; // classifies `prompt` now
+               reply_owed: bool, hop: Option<u32>) -> Turn; // classifies `prompt` now
     pub fn by(&self, t: &dyn Transport) -> bool;     // which transport carried it
     pub fn carrier(&self) -> &'static dyn Transport; // that transport
     pub fn id(&self) -> &str;  pub fn from(&self) -> &str;  pub fn prompt(&self) -> &str;
     pub fn said(&self) -> &Said;                      // for auto mode (D113)
     pub fn reply_owed(&self) -> bool;  pub fn hop(&self) -> u32;
+    pub fn counted(&self) -> bool;                   // its transport carried a count
     pub fn reply_target(&self, reply_to: Option<&str>) -> Option<&str>; // the sender
     pub fn hop_of(&self, request: bool) -> u32;      // a request is one hop further
 }
@@ -84,6 +118,8 @@ impl Session {
     pub fn answers(&self) -> Answered;                // a handle for a reply tool
     pub fn note_relayed_answer(&self, t: &dyn Transport, id: &str) -> bool;
     pub fn last_answer(&self) -> String;              // the turn's final text
+    pub fn relayed_limit(&self) -> relayed::Limit;    // turns from other agents (D125)
+    pub fn set_relayed_limit(&mut self, limit: relayed::Limit);
 }
 ```
 
@@ -227,10 +263,12 @@ names the bus's and tailbus's function that does it.
      a `session.rs` edit (see "State only your transport has" below).
 
    The local bus's `bus_send` is neither: it is one of the session's own
-   tools (`Session::run_bus`), records its answers with
-   `note_relayed_answer` itself, and asks the marker through
-   `Session::bus_turn`, so a request a tailbus turn sends on over the bus
-   starts a chain of its own, at hop 0, since tailbus counts no hops.
+   tools (`Session::run_bus`) and records its answers with
+   `note_relayed_answer` itself. It takes a reply's target only from a
+   turn the bus started (`Session::bus_turn`), but a request's hop from
+   the running turn whatever carried it (`Turn::hop_of`, D125), so a
+   request a tailbus turn sends on over the bus goes on from that turn's
+   `UNCOUNTED_HOP`, not from 0.
 
    Nothing in `session.rs` changes for any of this, with one exception:
    a transport that replies through an MCP server and finds its server
@@ -249,8 +287,9 @@ names the bus's and tailbus's function that does it.
    doesn't recognise your frame, or answers `Said::User`, the turn is the
    sender's, `Said::External`: another agent's message is never recorded
    as the user's words, nor as nobody's. `hop` is how far along a chain of
-   requests between agents the message is, where your transport counts
-   them (the local bus's `Message::hop`); `0` where it doesn't (tailbus).
+   requests between agents the message is: `Some(n)` where your transport
+   carried a count (the local bus's `Message::hop`), `None` where it
+   didn't (tailbus today), which puts the turn at `UNCOUNTED_HOP` (step 6).
 
    The local bus and tailbus have their own wrappers in `session.rs`,
    `prompt_from_bus` and `prompt_from_tailbus`, because what they answer
@@ -316,7 +355,68 @@ names the bus's and tailbus's function that does it.
    classifier no longer sees it. Register your transport, and get `said`
    right.
 
-6. **Tests to copy.**
+6. **Bound a chain of agents** ([D125](../decisions/d125.md)). Agents
+   that ask each other must not do it forever. Three layers do it, all in
+   `relayed`; your transport supplies only what it knows.
+
+   - **Say what count the message carried.** `Turn::new(…, hop)`:
+     `Some(n)` when your message carries one, `None` when it doesn't.
+     Without one, the turn is at `UNCOUNTED_HOP` (1): the message may be
+     part of a chain already, so it leaves room for two more requests. A
+     request the model sends on from it is hop 2, the turn that request
+     starts may send one more (hop 3), and the next (hop 4, the fifth) is
+     refused. That is all a transport without a count does:
+     layers 1 and 3 still bound its chains, with no code of its own.
+   - **Refuse on arrival, before the turn.** When a message that would
+     start a turn arrives, ask
+     `relayed::refuse_arrival(from, kind, hop, waiting)`, with `waiting`
+     the messages from other agents already waiting in this session over
+     every transport (the TUI's `Runner::relayed_waiting`). `Some((answer,
+     line))`: start no turn; answer a request with `answer` at once over
+     your transport, show `line` (the TUI's `Runner::relayed_notice`: the
+     transcript and a plain `notice` event to the phones), and show
+     anything else as a progress note is. Answer at
+     `relayed::answer_hop(hop)`, below the limit, so the session that
+     asked takes the answer. A host that screens requests (a headless
+     agent's `screen`) does it here too, so one it would refuse never
+     waits nor takes a place. It refuses a message that
+     carried `MAX_HOPS` or more, and any past `limit::MAX_WAITING` (50)
+     waiting. `Session::prompt_relayed` checks the hop again and returns
+     the refusal as its error, the answer to send, so a host that forgets
+     still runs no turn. Examples: `Runner::on_bus` in `tui/bus_host.rs`,
+     `Runner::on_tailbus`, and `Held::arrive` in `headless.rs`.
+   - **Wait for the rate before starting a turn.** Before you start a
+     waiting message's turn, ask the session's limit,
+     `s.relayed_limit().wait()`: `None` starts it; `Some(d)` leaves it
+     waiting, in order, and you try again after `d` (the TUI's
+     `Runner::relayed_room` says so once and sends `Ev::RelayedRoom` when
+     there is room; a headless agent's `Held::next` and `Held::room`).
+     The session counts each turn itself as it starts (`prompt_relayed`,
+     `prompt_from_bus`); turns the person starts never count and never
+     ask. At most 30 start in any 10 minutes. A front end that makes a new
+     `Session` for the same session (the TUI's rebuild after an interrupt,
+     an undo or a model change) carries the count over with
+     `set_relayed_limit(old.relayed_limit())` (the TUI's `carried_limit`),
+     or each rebuild would allow 30 more.
+   - **Requests through an MCP server.** If your model sends requests
+     with an MCP server's tool, implement `Transport::mcp_request` (this
+     call, about to be made, sends a new request: tailbus's `msg_send` on
+     its server with no `reply_to`) and, if your server takes a count,
+     `Transport::mcp_stamp` (the call's arguments with `hop` added; tailbus
+     adds it only when its `msg_send` schema lists `hop`). Before every
+     MCP call, direct or inside `execute`, the session asks every
+     registered transport (`relayed::mcp_outgoing`): a request at
+     `MAX_HOPS` or more is refused there, before anything is asked or
+     sent, and the model is told why. Without `mcp_stamp` the request goes
+     as the model made it, and the agent that gets it counts it as
+     uncounted. Never put a count in the text the model wrote. A transport
+     with its own client sends the hop itself: `bus_send` takes it from
+     `Turn::hop_of` and refuses with `relayed::send_refusal`.
+
+   Turns from the person are never counted or held up, and none of this
+   changes anything for a person using Telchar without other agents.
+
+7. **Tests to copy.**
    - Round trip: `relayed::tests::each_transport_gives_back_the_origin_it_had_live`
      (`recognise(framed(m))` equals `relayed(m)`), and a case for your
      transport there.
@@ -346,6 +446,20 @@ names the bus's and tailbus's function that does it.
    - If you change a frame's format: a test that a frame stored by the
      previous version still reads, like
      `bus::tests::unframe_reads_a_frame_stored_by_1_0`.
+   - Chains (D125): `relayed::tests::a_transport_looping_with_itself_is_ended_by_each_layer`
+     (the test-only transport looping with itself, ended by the count,
+     then, uncounted, by the limit), `an_mcp_request_carries_the_count_and_is_refused_at_the_limit`
+     and `a_transport_that_carries_no_count_is_still_checked`;
+     `relayed::turn::tests::a_turn_without_a_count_leaves_room_for_two_more_requests`;
+     `relayed::limit::tests`; through sessions,
+     `crates/telchar-core/tests/relayed_turns.rs`
+     (`hops_are_counted_along_a_chain_and_the_fifth_request_is_refused`,
+     `a_message_too_far_along_its_chain_starts_no_turn`,
+     `a_ping_pong_between_two_sessions_stops_at_the_limit`,
+     `only_turns_from_other_agents_count_towards_the_limit`) and, through
+     an MCP server, tailbus's in `crates/telchar-core/tests/tailbus_peer.rs`
+     (`a_tailbus_that_takes_a_hop_gets_the_chains_count`,
+     `a_tailbus_request_too_far_along_its_chain_is_refused_before_it_goes`).
 
 ## Framing a message for the model
 
@@ -504,12 +618,25 @@ use.
     (`tailbus_cancels`, `Runner::tailbus_cancelled`): only tailbus does;
   - the event for an incoming message in `Ev` and its dispatch in
     `tui/mod.rs` (`Ev::Bus`, `Ev::Tailbus`).
+
+  Shared for the limit on turns from other agents (D125, step 6):
+  `Runner::relayed_waiting` (add your queue's length to it),
+  `Runner::relayed_arrived` (each queued message's place in the arrival
+  order over every transport), `Runner::relayed_first` (whose front came
+  first: your `_next` starts only when it is yours), `Runner::relayed_room`
+  (ask it in your `_next` before taking a message from your queue),
+  `Runner::relayed_notice`, and `Runner::relayed_next`, which tries every
+  queue, oldest first: call it wherever the session comes back or a turn
+  ends (add your `_next` to it). `Ev::RelayedRoom` calls it when there is
+  room, and tries again shortly when nothing could start then.
 - **The headless path** (`crates/telchar/src/headless.rs`), only if
   headless agents should serve your transport: today they serve the local
   bus alone. `screen` decides whether a request may run (who sent it, its
   repository) and `serve_bus` runs it with `prompt_from_bus`; both read
   the bus's own message (its repository and worktree, D110). A transport
-  headless agents should serve needs the same pair.
+  headless agents should serve needs the same pair, and its messages go
+  through the agent's `Held` wait for the limit on turns (D125), one for
+  the agent as a whole.
 - **State only your transport has** stays in its own fields, on
   `Session` where a turn needs it: the bus's handle (`bus`) and a headless
   agent's place line (`bus_place`); tailbus's MCP server

@@ -214,6 +214,9 @@ pub enum Ev {
     Tailbus(Box<telchar_core::tailbus_peer::Incoming>),
     /// A tailbus request was refused and answered: the session comes back.
     TailbusRefused(Box<telchar_core::session::Session>),
+    /// The limit on turns from other agents (D125) has room again: the
+    /// messages waiting for it may start.
+    RelayedRoom,
     /// A paired device's command for one of this UI's sessions (remote
     /// access).
     Remote(Box<super::remote_host::Request>),

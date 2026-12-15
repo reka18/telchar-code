@@ -8,6 +8,7 @@ use super::app::Entry;
 use super::bridge::Ev;
 use super::Runner;
 use telchar_core::bus::{self, client, Joined, Kind, Message};
+use telchar_core::relayed;
 use telchar_core::session::Session;
 
 /// The `/bus` help.
@@ -149,7 +150,7 @@ impl Runner {
                 // waiting here. (A turn already serving it goes on.)
                 let id = m.reply_to.clone().unwrap_or_default();
                 let before = self.bus_queue.len();
-                self.bus_queue.retain(|q| q.id != id);
+                self.bus_queue.retain(|(_, q)| q.id != id);
                 self.app.bus_waiting = self.bus_queue.len();
                 if self.bus_queue.len() != before {
                     self.app
@@ -184,14 +185,50 @@ impl Runner {
                 }
             }
             Kind::Request | Kind::Response => {
-                if self.bus_queue.iter().any(|q| q.id == m.id)
+                if self.bus_queue.iter().any(|(_, q)| q.id == m.id)
                     || self.bus_running.as_ref().is_some_and(|r| r.id == m.id)
                 {
                     return;
                 }
-                self.bus_queue.push_back(m);
+                // Too far along its chain, or too many waiting: no turn
+                // (D125). A request is answered at once; a response is
+                // shown, as a progress note is.
+                let refusal = relayed::refuse_arrival(
+                    &m.from_name,
+                    m.kind.as_str(),
+                    Some(m.hop),
+                    self.relayed_waiting(),
+                );
+                if let Some((why, line)) = refusal {
+                    let first = m.body.lines().next().unwrap_or("");
+                    self.relayed_notice(match m.kind {
+                        Kind::Request => line,
+                        _ => format!("{line}\n⇄ {} ({}): {first}", m.from_name, m.kind.as_str()),
+                    });
+                    if let Some(b) = self.bus.clone() {
+                        tokio::spawn(async move {
+                            if m.kind == Kind::Request {
+                                // Below the chain's limit, so the asking
+                                // session takes it.
+                                let _ = b
+                                    .send(
+                                        "",
+                                        Kind::Response,
+                                        &why,
+                                        Some(&m.id),
+                                        relayed::answer_hop(m.hop),
+                                    )
+                                    .await;
+                            }
+                            let _ = b.ack(&m.id).await;
+                        });
+                    }
+                    return;
+                }
+                let n = self.relayed_arrived();
+                self.bus_queue.push_back((n, m));
                 self.app.bus_waiting = self.bus_queue.len();
-                self.bus_next();
+                self.relayed_next();
             }
         }
     }
@@ -219,15 +256,17 @@ impl Runner {
             || self.session.is_none()
             || self.relayed_running()
             || self.bus_paused
+            || self.relayed_first() != Some(super::First::Bus)
+            || !self.relayed_room()
         {
             return;
         }
-        let Some(m) = self.bus_queue.pop_front() else {
+        let Some((n, m)) = self.bus_queue.pop_front() else {
             return;
         };
         self.app.bus_waiting = self.bus_queue.len();
         let Some(mut s) = self.session.take() else {
-            self.bus_queue.push_front(m);
+            self.bus_queue.push_front((n, m));
             return;
         };
         // `bus_receive`: whether this session takes requests from the sender.
@@ -267,7 +306,7 @@ impl Runner {
                         let _ = b.ack(&id).await;
                     });
                 }
-                self.bus_next();
+                self.relayed_next();
                 return;
             }
         }
@@ -309,7 +348,7 @@ impl Runner {
             }
         }
         self.bus_busy(false);
-        self.bus_next();
+        self.relayed_next();
     }
 
     /// The user stopped a turn. One answering a request answers it so;
@@ -424,8 +463,7 @@ impl Runner {
                     }
                 });
                 if !on {
-                    self.bus_next();
-                    self.tailbus_next();
+                    self.relayed_next();
                 }
             }
             "name" | "help" => self.app.notice(HELP),

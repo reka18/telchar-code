@@ -99,3 +99,5 @@ ring.workspace = true
 blake2 = "0.10"
 # Test-only OpenPGP keys and signatures for the fake Claude Code releases.
 rand.workspace = true
+# Paused time for tests that wait on the limit on turns (D125).
+tokio = { workspace = true, features = ["test-util"] }
