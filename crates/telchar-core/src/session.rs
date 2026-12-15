@@ -1613,6 +1613,14 @@ impl Session {
         self.answered.clone()
     }
 
+    /// Record the messages this session answers in `answered`: one a front
+    /// end shares between the sessions it shows over one transport (the UI
+    /// on tailbus), so what one answered isn't answered again, as the UI
+    /// closes, say (#397).
+    pub fn set_answers(&mut self, answered: crate::relayed::Answered) {
+        self.answered = answered;
+    }
+
     /// Take message `id` on `transport` as answered (its model replied to
     /// it, or its sender cancelled it): `false` when it was already.
     pub fn note_relayed_answer(&self, transport: &dyn crate::relayed::Transport, id: &str) -> bool {
@@ -6886,6 +6894,9 @@ impl Session {
         // A headless agent's subagents are unattended too, and keep its
         // step limit (D117, D120).
         child.set_unattended(self.unattended);
+        // Its requests to other agents are this session's: their responses
+        // come back here, past the cap on messages waiting (#397).
+        child.set_relayed_awaited(self.relayed_awaited());
         self.pass_mode_to(&mut child);
         child.turn.searches = self.turn.searches.clone();
         sink.child_start(&ChildSession {

@@ -406,9 +406,14 @@ names the bus's and tailbus's function that does it.
      `reply_to` a peer writes), record the requests the session sends:
      through an MCP server, implement `Transport::mcp_sent` (the ids a
      successful call's result says it sent; the session records them in
-     its `Awaited` after every MCP call), and pass the session's
-     `relayed_awaited()` (the TUI shares one between the sessions it
-     shows: `Runner::tailbus_awaited`). Then only a response naming one
+     its `Awaited` after every MCP call; reading a result fails closed: a
+     result it can't read records nothing, so the response waits under the
+     cap as before). A transport whose requests go out through a built-in
+     tool of its own, not an MCP server's, records each itself with
+     `session.relayed_awaited().sent(transport, id)` once the request has
+     gone. Pass the session's `relayed_awaited()` (the TUI shares one
+     between the sessions it shows, `Runner::tailbus_awaited`, and a
+     subagent shares its parent's). Then only a response naming one
      of them, each once, passes, so a peer can't skip the cap with things
      marked as responses. `Session::prompt_relayed` checks the hop again and returns
      the refusal as its error, the answer to send, so a host that forgets
@@ -445,8 +450,11 @@ names the bus's and tailbus's function that does it.
    - **Answer what waits when the session closes** (#397). If your
      waiting list is in memory (tailbus's is), answer each waiting
      request with `relayed::CLOSED` as the front end closes (the TUI's
-     `Runner::tailbus_closing`, on every way out of its loop), so its
-     sender isn't left waiting. If your carrier keeps unhandled messages
+     `Runner::tailbus_closing`, when Telchar ends, not when `run` starts
+     the UI again in another folder), so its sender isn't left waiting.
+     Skip one the session answered already (`Answered::contains`; the
+     TUI shares one `Answered` between the sessions it shows), since a
+     model may answer a waiting message in another turn. If your carrier keeps unhandled messages
      (the bus's mailbox), leave them there: they come back when the
      session does.
 

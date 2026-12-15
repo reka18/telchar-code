@@ -1166,7 +1166,12 @@ fn ordinary_frames_are_as_before_343() {
 
 /// #397: the request a `msg_send` sent, read from tailbus's result, so a
 /// response to it is known as the session's own; a reply, a progress note
-/// or a failed call sent none.
+/// or a failed call sent none. The results are tailbus's own words, from
+/// `format::sent` in tailbus 1.0.1 (`src/format.rs`):
+/// `"Sent {id} to {to}: {state}."` then, by kind, `" It's a request, so
+/// they'll answer it."`, `" It's a response, so they won't answer it."`,
+/// `" It's a notice, …"` or `" It's a progress note: …"`. Keep them in step
+/// with tailbus.
 #[test]
 fn a_sent_request_is_read_from_msg_sends_result() {
     let result = |text: &str| json!({"content": [{"type": "text", "text": text}]});

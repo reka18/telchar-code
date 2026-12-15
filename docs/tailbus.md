@@ -63,7 +63,8 @@ with its model and who pays for it, and can message it as
   they came over both: see the [local bus's limits](bus.md#limits), which
   count tailbus's messages too. A request past 50 waiting is answered at
   once; another message is shown without a turn, except a response to a
-  request this session sent with `tailbus_msg_send`, which still waits
+  request this session (or one of its subagents) sent with
+  `tailbus_msg_send`, which still waits
   its turn, in order: your session is waiting for it. tailbus delivers
   whatever `reply_to` a sender writes, so Telchar keeps its own list of
   the requests it sent (the id in tailbus's "Sent ID to …"), and only a
@@ -72,12 +73,15 @@ with its model and who pays for it, and can message it as
 - **Closing answers what waits.** The waiting list is kept in memory, as
   Claude Code's queue of messages from other sessions is. When you quit
   Telchar (`/exit`, Ctrl-D twice, the terminal hanging up, or `/upgrade`
-  closing it), each tailbus request still waiting gets an answer at once:
+  closing it), Telchar says how many it answers, and each tailbus request
+  still waiting that nothing answered yet gets an answer at once:
   "Not taken: this session closed before this request's turn came. Try
   again when it is back." Anything else waiting (a response, a notice) is
   dropped, since nothing answers it. Switching to another session in the
-  same Telchar closes nothing: Telchar stays on tailbus under the same
-  name, and what waits starts in the session you switched to. A Telchar
+  same Telchar closes nothing, nor does opening one in another folder,
+  which starts the UI again in the same process: Telchar stays on tailbus
+  under the same name, and what waits starts in the session you switched
+  to. A Telchar
   that is killed, or crashes, answers nothing. Local bus messages wait in
   the bus's mailbox instead, and come back when the session opens again
   (#397).

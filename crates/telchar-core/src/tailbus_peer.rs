@@ -570,7 +570,12 @@ impl crate::relayed::Transport for Transport {
 
 /// The id of the request a successful `msg_send` sent, from its result:
 /// tailbus says "Sent ID to NAME: STATE." and, for a request, "It's a
-/// request" (a reply that asks something back is one too). A result that
+/// request" (a reply that asks something back is one too). That wording is
+/// tailbus's `format::sent` (`src/format.rs` in tailbus 1.0.1), copied
+/// word for word in `tailbus_peer_tests::a_sent_request_is_read_from_msg_sends_result`:
+/// if tailbus changes it, update both. It fails closed: a result it can't
+/// read records nothing, and a response to that request waits under the
+/// cap like any other message. A result that
 /// says neither (an older tailbus) is a request when the call had no
 /// `reply_to` (`new_request`). `None` for anything else, a failed call
 /// included.

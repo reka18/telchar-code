@@ -297,6 +297,9 @@ struct Runner {
     /// responses haven't come (#397): one list, since tailbus delivers to
     /// this UI, whichever session it shows.
     tailbus_awaited: telchar_core::relayed::Awaited,
+    /// The messages every session shown here answered (#397): one set, so
+    /// closing doesn't answer a tailbus request a session already did.
+    tailbus_answered: telchar_core::relayed::Answered,
     /// A wake is set for when the limit on turns from other agents has
     /// room again (D125).
     relayed_timer: bool,
@@ -424,8 +427,10 @@ impl Runner {
         // agents (D125).
         let limit = carried_limit(&mut self.relayed_kept, &s.id, s.relayed_limit());
         s.set_relayed_limit(limit);
-        // Its tailbus requests' responses are known as its own (#397).
+        // Its tailbus requests' responses are known as its own, and what
+        // it answered is known to every session here (#397).
         s.set_relayed_awaited(self.tailbus_awaited.clone());
+        s.set_answers(self.tailbus_answered.clone());
         self.bus_follow(&mut s);
         if s.id != self.session_id && !self.session_id.is_empty() {
             // This tab moved to another session: the phones see the old
@@ -3538,8 +3543,10 @@ pub async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
     telchar_core::session_bucket::housekeeping(telchar_core::session_bucket::Buckets::here());
     let launch = cwd.clone();
     let (mut cwd, mut opts) = (cwd, opts);
+    // What tailbus left waiting goes on in the UI started again (#397).
+    let mut kept = tailbus_host::Kept::default();
     loop {
-        let Some(next) = run_in(cwd, &launch, &opts).await? else {
+        let Some(next) = run_in(cwd, &launch, &opts, &mut kept).await? else {
             return Ok(());
         };
         // `/upgrade` (D93): upgrade with the UI closed, then start the new
@@ -3564,6 +3571,7 @@ async fn run_in(
     cwd: PathBuf,
     launch: &std::path::Path,
     opts: &Opts,
+    kept: &mut tailbus_host::Kept,
 ) -> Result<Option<browse_host::Relaunch>> {
     let opts = Opts {
         resume: opts.resume.clone(),
@@ -3713,14 +3721,15 @@ async fn run_in(
         tailbus_agent: None,
         tailbus_model: None,
         tailbus_server: None,
-        tailbus_seen: Default::default(),
-        tailbus_queue: Default::default(),
+        tailbus_seen: std::mem::take(&mut kept.seen),
+        tailbus_queue: std::mem::take(&mut kept.queue),
         tailbus_running: None,
         relayed_timer: false,
         relayed_said: false,
-        relayed_seq: 0,
+        relayed_seq: kept.seq,
         relayed_kept: None,
-        tailbus_awaited: Default::default(),
+        tailbus_awaited: kept.awaited.clone(),
+        tailbus_answered: kept.answered.clone(),
         tailbus_cancels: None,
         context_flow: Default::default(),
         shared_pending: None,
@@ -4013,8 +4022,22 @@ async fn run_in(
     }
     .await;
     // tailbus requests still waiting are answered, so their senders
-    // aren't left waiting (#397): on every way out of the loop.
-    r.tailbus_closing().await;
+    // aren't left waiting (#397), when Telchar ends: quitting, a hangup,
+    // an error, or `/upgrade`, which closes the UI and starts the new
+    // Telchar in this one's place. Starting again in another folder in
+    // this process ends nothing: what waits goes on there, as on a switch.
+    if r.relaunch.as_ref().is_none_or(|n| n.upgrade.is_some()) {
+        let n = r.tailbus_owed();
+        if n > 0 {
+            r.app
+                .notice(format!("Answering {n} waiting tailbus request(s)…"));
+            let _ = terminal.draw(|f| view::draw(f, &r.app));
+        }
+        r.tailbus_closing().await;
+    }
+    kept.queue = std::mem::take(&mut r.tailbus_queue);
+    kept.seen = std::mem::take(&mut r.tailbus_seen);
+    kept.seq = r.relayed_seq;
     // Background agents stop with Telchar, each noted why (D109).
     r.stop_agents_on_exit().await;
     r.close_tabs().await;
