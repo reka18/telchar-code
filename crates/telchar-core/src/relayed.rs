@@ -41,9 +41,11 @@ pub const MAX_HOPS: u32 = 4;
 
 /// The hop of a turn whose transport carried no count (D125): the message
 /// may be part of a chain already, so it starts near the limit, leaving
-/// room for two more requests (a foreground session hands work to a
-/// headless agent, which asks one more), and no more.
-pub const UNCOUNTED_HOP: u32 = MAX_HOPS - 2;
+/// room for two more requests (a session hands work to a headless agent,
+/// at hop 2, which asks one more, at hop 3), and no more: the next, hop 4,
+/// is refused. 1 since 2026-12-15 (it was 2, which left room for only
+/// one).
+pub const UNCOUNTED_HOP: u32 = MAX_HOPS - 3;
 
 /// "5th": `n` as an ordinal, for the chain's refusals.
 fn ordinal(n: u32) -> String {
@@ -732,7 +734,7 @@ mod tests {
     /// and on arrival, in the words the decision gives.
     #[test]
     fn the_chain_limit_and_its_words() {
-        assert_eq!((MAX_HOPS, UNCOUNTED_HOP), (4, 2));
+        assert_eq!((MAX_HOPS, UNCOUNTED_HOP), (4, 1));
         assert_eq!(crate::bus::protocol::MAX_HOPS, MAX_HOPS);
         assert_eq!(send_refusal(MAX_HOPS - 1), None);
         assert_eq!(
@@ -799,7 +801,7 @@ mod tests {
         let bus = Turn::new(&crate::bus::Transport, "b1", "w", "x", true, Some(1));
         assert_eq!(hop_of(Some(&bus)), Ok(Some(serde_json::json!(2))));
         let uncounted = Turn::new(&fake::Fake, "f1", "robot", "x", true, None);
-        assert_eq!(hop_of(Some(&uncounted)), Ok(Some(serde_json::json!(3))));
+        assert_eq!(hop_of(Some(&uncounted)), Ok(Some(serde_json::json!(2))));
         let last = Turn::new(&fake::Fake, "f1", "robot", "x", true, Some(MAX_HOPS - 1));
         assert_eq!(hop_of(Some(&last)), Err(send_refusal(MAX_HOPS).unwrap()));
         // A reply from the same turn goes as it was made.
@@ -855,7 +857,7 @@ mod tests {
 
     /// D125: the test transport looping with itself is ended by each
     /// layer. Counted, the hop it carries ends the loop on arrival (and the
-    /// send before it); uncounted, every turn is at hop 2 and no hop ends
+    /// send before it); uncounted, every turn is at hop 1 and no hop ends
     /// it, so the per-session limit does: 30 turns, then messages wait, at
     /// most 50, the rest answered at once.
     #[test]

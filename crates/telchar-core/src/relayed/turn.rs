@@ -400,22 +400,33 @@ mod tests {
     }
 
     /// A transport that carried no count gives its turn
-    /// [`super::super::UNCOUNTED_HOP`] (2): a request sent on from it is
-    /// the 4th in its chain, one more may follow, and no more (D125).
+    /// [`super::super::UNCOUNTED_HOP`] (1): it leaves room for two more
+    /// requests, and no more (D125). Its request goes at hop 2; the agent
+    /// that gets it may ask one more, at hop 3; the one after is refused.
     #[test]
-    fn a_turn_without_a_count_starts_at_the_uncounted_hop() {
+    fn a_turn_without_a_count_leaves_room_for_two_more_requests() {
         use super::super::{send_refusal, MAX_HOPS, UNCOUNTED_HOP};
-        assert_eq!(UNCOUNTED_HOP, 2);
+        assert_eq!(UNCOUNTED_HOP, 1);
         let t = Turn::new(&fake::Fake, "f1", "robot", "x", true, None);
         assert_eq!((t.hop(), t.counted()), (UNCOUNTED_HOP, false));
-        assert_eq!(t.hop_of(true), 3);
-        assert_eq!(send_refusal(t.hop_of(true)), None);
+        assert_eq!(t.hop_of(true), 2);
+        assert_eq!(send_refusal(t.hop_of(true)), None, "the first more goes");
         let next = Turn::new(&fake::Fake, "f2", "x", "x", true, Some(t.hop_of(true)));
-        assert_eq!(next.hop_of(true), MAX_HOPS);
-        assert!(send_refusal(next.hop_of(true)).is_some());
+        assert_eq!(next.hop_of(true), 3);
+        assert_eq!(
+            send_refusal(next.hop_of(true)),
+            None,
+            "the second more goes"
+        );
+        let last = Turn::new(&fake::Fake, "f3", "x", "x", true, Some(next.hop_of(true)));
+        assert_eq!(last.hop_of(true), MAX_HOPS);
+        assert!(
+            send_refusal(last.hop_of(true)).is_some(),
+            "the third is refused"
+        );
         let counted = Turn::new(&fake::Fake, "f1", "robot", "x", true, Some(0));
         assert_eq!((counted.hop(), counted.counted()), (0, true));
-        assert_ne!(t, Turn::new(&fake::Fake, "f1", "robot", "x", true, Some(2)));
+        assert_ne!(t, Turn::new(&fake::Fake, "f1", "robot", "x", true, Some(1)));
     }
 
     /// The same id on two transports is two messages.

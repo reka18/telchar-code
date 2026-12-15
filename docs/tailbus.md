@@ -48,11 +48,12 @@ with its model and who pays for it, and can message it as
   answer; if you stop the turn, the sender is told so.
 - **A chain of agents asking each other ends** ([D125](decisions/d125.md)).
   tailbus carries no count of how far along a chain of requests a message
-  is, so Telchar counts each tailbus message as if two requests came
-  before it. A request the model sends on from that turn, with
-  `tailbus_msg_send` or over the [local bus](bus.md), goes (the fourth),
-  and the agent that gets it may not send one more: that would be the
-  fifth, refused in the session before it goes, the model told why. A tailbus that takes a `hop` argument on
+  is, so Telchar counts each tailbus message as if one request came
+  before it, which leaves room for two more. A request the model sends on
+  from that turn, with `tailbus_msg_send` or over the [local bus](bus.md),
+  goes (the third), and the agent that gets it may send one more (the
+  fourth); the one after that would be the fifth, refused in the session
+  before it goes, the model told why. A tailbus that takes a `hop` argument on
   `msg_send` gets the count added; Telchar never writes it into the
   message's text. And whatever carries them, a session takes at most 30
   turns from other agents in any 10 minutes, with at most 50 waiting:

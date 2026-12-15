@@ -69,7 +69,7 @@ pub fn stored_origin(m: &Message, mark: Option<&str>) -> Option<Origin>; // its 
 
 // A chain of agents asking each other (D125)
 pub const MAX_HOPS: u32 = 4;         // a request at hop 4 (the 5th) is refused
-pub const UNCOUNTED_HOP: u32 = 2;    // MAX_HOPS - 2: a turn whose message carried no count
+pub const UNCOUNTED_HOP: u32 = 1;    // MAX_HOPS - 3: a turn whose message carried no count
 pub fn send_refusal(hop: u32) -> Option<String>;              // "refused: … the 5th …"
 pub fn arrival_refusal(hop: Option<u32>) -> Option<String>;   // "Not taken: … the 5th …"
 pub fn refuse_arrival(from, what, hop: Option<u32>, waiting: usize)
@@ -361,10 +361,11 @@ names the bus's and tailbus's function that does it.
 
    - **Say what count the message carried.** `Turn::new(…, hop)`:
      `Some(n)` when your message carries one, `None` when it doesn't.
-     Without one, the turn is at `UNCOUNTED_HOP` (2): the message may be
-     part of a chain already, so a request the model sends on from it is
-     hop 3, and the turn that request starts may not send another (hop 4,
-     the fifth, is refused). That is all a transport without a count does:
+     Without one, the turn is at `UNCOUNTED_HOP` (1): the message may be
+     part of a chain already, so it leaves room for two more requests. A
+     request the model sends on from it is hop 2, the turn that request
+     starts may send one more (hop 3), and the next (hop 4, the fifth) is
+     refused. That is all a transport without a count does:
      layers 1 and 3 still bound its chains, with no code of its own.
    - **Refuse on arrival, before the turn.** When a message that would
      start a turn arrives, ask
@@ -441,7 +442,7 @@ names the bus's and tailbus's function that does it.
      (the test-only transport looping with itself, ended by the count,
      then, uncounted, by the limit), `an_mcp_request_carries_the_count_and_is_refused_at_the_limit`
      and `a_transport_that_carries_no_count_is_still_checked`;
-     `relayed::turn::tests::a_turn_without_a_count_starts_at_the_uncounted_hop`;
+     `relayed::turn::tests::a_turn_without_a_count_leaves_room_for_two_more_requests`;
      `relayed::limit::tests`; through sessions,
      `crates/telchar-core/tests/relayed_turns.rs`
      (`hops_are_counted_along_a_chain_and_the_fifth_request_is_refused`,
