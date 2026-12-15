@@ -57,6 +57,9 @@ pub trait Transport: Sync {
     // A request sent through an MCP server's tool (D125); both default to "no".
     fn mcp_request(&self, session: &Session, call: &McpCall) -> bool { false }
     fn mcp_stamp(&self, session: &Session, call: &McpCall, hop: u32) -> Option<Value> { None }
+    // Which responses answer the session's own requests (#397); both default to "no".
+    fn vouches_replies(&self) -> bool { false }
+    fn mcp_sent(&self, session: &Session, call: &McpCall, result: &Value) -> Vec<String> { vec![] }
 }
 pub struct McpCall<'a> { pub server: &'a str, pub tool: &'a str, pub args: &'a Value }
 
@@ -72,8 +75,20 @@ pub const MAX_HOPS: u32 = 4;         // a request at hop 4 (the 5th) is refused
 pub const UNCOUNTED_HOP: u32 = 1;    // MAX_HOPS - 3: a turn whose message carried no count
 pub fn send_refusal(hop: u32) -> Option<String>;              // "refused: … the 5th …"
 pub fn arrival_refusal(hop: Option<u32>) -> Option<String>;   // "Not taken: … the 5th …"
-pub fn refuse_arrival(from, what, hop: Option<u32>, waiting: usize)
+pub fn refuse_arrival(from, what, hop: Option<u32>, waiting: usize, own: bool)
     -> Option<(String, String)>;     // (a request's answer, the person's line), or take it
+pub fn own_response(t: &dyn Transport, awaited: Option<&Awaited>, reply_to: Option<&str>)
+    -> bool;                         // a response to this session's request: past the cap
+pub const CLOSED: &str;              // "Not taken: this session closed …": waiting requests on close
+pub fn mcp_sent(session, call: &McpCall, result: &Value)
+    -> Vec<(&'static dyn Transport, String)>; // after an MCP call: the requests it sent
+
+// crates/telchar-core/src/relayed/awaited.rs: requests the session waits on (#397)
+pub struct Awaited;                  // a handle; Session::relayed_awaited, set_relayed_awaited
+impl Awaited {
+    pub fn sent(&self, t: &dyn Transport, id: &str); // at most MAX_AWAITED (1000)
+    pub fn take(&self, t: &dyn Transport, id: &str) -> bool; // once per request
+}
 pub fn mcp_outgoing(turn: Option<&Turn>, session, call: &McpCall)
     -> Result<Option<Value>, String>; // before an MCP call: refuse, stamp, or leave it
 
@@ -381,7 +396,21 @@ names the bus's and tailbus's function that does it.
      agent's `screen`) does it here too, so one it would refuse never
      waits nor takes a place. It refuses a message that
      carried `MAX_HOPS` or more, and any past `limit::MAX_WAITING` (50)
-     waiting. `Session::prompt_relayed` checks the hop again and returns
+     waiting, unless `own` says it is a response to a request this
+     session sent (#397), which waits however many do: ask
+     `relayed::own_response(transport, awaited, reply_to)` for a
+     response, never for a request or a notice. If your carrier vouches
+     that a response it delivers answers the receiving session's request,
+     once (the bus's broker does), say so with
+     `Transport::vouches_replies`. If it doesn't (tailbus delivers any
+     `reply_to` a peer writes), record the requests the session sends:
+     through an MCP server, implement `Transport::mcp_sent` (the ids a
+     successful call's result says it sent; the session records them in
+     its `Awaited` after every MCP call), and pass the session's
+     `relayed_awaited()` (the TUI shares one between the sessions it
+     shows: `Runner::tailbus_awaited`). Then only a response naming one
+     of them, each once, passes, so a peer can't skip the cap with things
+     marked as responses. `Session::prompt_relayed` checks the hop again and returns
      the refusal as its error, the answer to send, so a host that forgets
      still runs no turn. Examples: `Runner::on_bus` in `tui/bus_host.rs`,
      `Runner::on_tailbus`, and `Held::arrive` in `headless.rs`.
@@ -412,6 +441,14 @@ names the bus's and tailbus's function that does it.
      uncounted. Never put a count in the text the model wrote. A transport
      with its own client sends the hop itself: `bus_send` takes it from
      `Turn::hop_of` and refuses with `relayed::send_refusal`.
+
+   - **Answer what waits when the session closes** (#397). If your
+     waiting list is in memory (tailbus's is), answer each waiting
+     request with `relayed::CLOSED` as the front end closes (the TUI's
+     `Runner::tailbus_closing`, on every way out of its loop), so its
+     sender isn't left waiting. If your carrier keeps unhandled messages
+     (the bus's mailbox), leave them there: they come back when the
+     session does.
 
    Turns from the person are never counted or held up, and none of this
    changes anything for a person using Telchar without other agents.
@@ -451,6 +488,13 @@ names the bus's and tailbus's function that does it.
      then, uncounted, by the limit), `an_mcp_request_carries_the_count_and_is_refused_at_the_limit`
      and `a_transport_that_carries_no_count_is_still_checked`;
      `relayed::turn::tests::a_turn_without_a_count_leaves_room_for_two_more_requests`;
+     responses to the session's own requests (#397):
+     `relayed::tests::a_response_the_session_waits_for_is_taken_past_the_cap`,
+     `a_response_is_the_sessions_own_only_when_it_names_a_request_it_sent`,
+     `relayed::awaited::tests`, `headless::tests::a_response_to_our_request_waits_past_the_cap_and_starts_in_order`,
+     and, through the UI on tailbus, `tailbus_ui::a_response_to_our_request_starts_its_turn_with_fifty_waiting`
+     and `closing_answers_each_waiting_tailbus_request_once` in
+     `crates/telchar/tests/e2e/tailbus_ui.rs`;
      `relayed::limit::tests`; through sessions,
      `crates/telchar-core/tests/relayed_turns.rs`
      (`hops_are_counted_along_a_chain_and_the_fifth_request_is_refused`,

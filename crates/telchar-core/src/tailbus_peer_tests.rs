@@ -1163,3 +1163,48 @@ fn ordinary_frames_are_as_before_343() {
         "9c4a600bd14f19cae827bb89a3911abe728893d0661998612e8d39bcbe10cc04"
     );
 }
+
+/// #397: the request a `msg_send` sent, read from tailbus's result, so a
+/// response to it is known as the session's own; a reply, a progress note
+/// or a failed call sent none.
+#[test]
+fn a_sent_request_is_read_from_msg_sends_result() {
+    let result = |text: &str| json!({"content": [{"type": "text", "text": text}]});
+    assert_eq!(
+        sent_request(
+            &result("Sent 01KSENT to helper@m: stored. It's a request, so they'll answer it."),
+            true
+        ),
+        Some("01KSENT".to_string())
+    );
+    // A reply that asks something back is a request too.
+    assert_eq!(
+        sent_request(
+            &result("Sent 01KASK to helper@m: delivered. It's a request, so they'll answer it."),
+            false
+        ),
+        Some("01KASK".to_string())
+    );
+    for text in [
+        "Sent 01KRESP to helper@m: delivered. It's a response, so they won't answer it.",
+        "Sent 01KPROG to helper@m: delivered. It's a progress note: the request stays open until you answer it with a reply.",
+        "Sent 01KNOTE to helper@m: delivered. It's a notice, so they won't answer it.",
+        "ok msg_send",
+        "Sent  to helper@m: stored.",
+        "Sent 01K\nX to helper@m: stored. It's a request",
+    ] {
+        assert_eq!(sent_request(&result(text), true), None, "{text}");
+    }
+    // An older tailbus's result says no kind: the call decides.
+    assert_eq!(
+        sent_request(&result("Sent 01KOLD to helper@m: stored."), true),
+        Some("01KOLD".to_string())
+    );
+    assert_eq!(
+        sent_request(&result("Sent 01KOLD to helper@m: stored."), false),
+        None
+    );
+    let mut failed = result("Sent 01KFAIL to helper@m: stored. It's a request");
+    failed["isError"] = json!(true);
+    assert_eq!(sent_request(&failed, true), None);
+}

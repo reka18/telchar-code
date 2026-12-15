@@ -293,6 +293,10 @@ struct Runner {
     tailbus_queue: std::collections::VecDeque<(u64, telchar_core::tailbus_peer::Incoming)>,
     /// The tailbus message the running turn answers.
     tailbus_running: Option<telchar_core::tailbus_peer::Incoming>,
+    /// The requests every session shown here sent over tailbus whose
+    /// responses haven't come (#397): one list, since tailbus delivers to
+    /// this UI, whichever session it shows.
+    tailbus_awaited: telchar_core::relayed::Awaited,
     /// A wake is set for when the limit on turns from other agents has
     /// room again (D125).
     relayed_timer: bool,
@@ -420,6 +424,8 @@ impl Runner {
         // agents (D125).
         let limit = carried_limit(&mut self.relayed_kept, &s.id, s.relayed_limit());
         s.set_relayed_limit(limit);
+        // Its tailbus requests' responses are known as its own (#397).
+        s.set_relayed_awaited(self.tailbus_awaited.clone());
         self.bus_follow(&mut s);
         if s.id != self.session_id && !self.session_id.is_empty() {
             // This tab moved to another session: the phones see the old
@@ -3714,6 +3720,7 @@ async fn run_in(
         relayed_said: false,
         relayed_seq: 0,
         relayed_kept: None,
+        tailbus_awaited: Default::default(),
         tailbus_cancels: None,
         context_flow: Default::default(),
         shared_pending: None,
@@ -4005,6 +4012,9 @@ async fn run_in(
         Ok(())
     }
     .await;
+    // tailbus requests still waiting are answered, so their senders
+    // aren't left waiting (#397): on every way out of the loop.
+    r.tailbus_closing().await;
     // Background agents stop with Telchar, each noted why (D109).
     r.stop_agents_on_exit().await;
     r.close_tabs().await;

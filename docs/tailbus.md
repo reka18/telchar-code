@@ -62,11 +62,25 @@ with its model and who pays for it, and can message it as
   agents in any 10 minutes, with at most 50 waiting, started in the order
   they came over both: see the [local bus's limits](bus.md#limits), which
   count tailbus's messages too. A request past 50 waiting is answered at
-  once; another message is shown without a turn. tailbus messages still
-  waiting when you close the session are dropped, not answered: the
-  waiting list is kept in memory, as Claude Code's queue of messages from
-  other sessions is. (Local bus messages wait in the bus's mailbox
-  instead, and come back when the session opens again.)
+  once; another message is shown without a turn, except a response to a
+  request this session sent with `tailbus_msg_send`, which still waits
+  its turn, in order: your session is waiting for it. tailbus delivers
+  whatever `reply_to` a sender writes, so Telchar keeps its own list of
+  the requests it sent (the id in tailbus's "Sent ID to …"), and only a
+  response naming one of them, once, passes; anything else marked as a
+  response waits under the cap like any message (#397).
+- **Closing answers what waits.** The waiting list is kept in memory, as
+  Claude Code's queue of messages from other sessions is. When you quit
+  Telchar (`/exit`, Ctrl-D twice, the terminal hanging up, or `/upgrade`
+  closing it), each tailbus request still waiting gets an answer at once:
+  "Not taken: this session closed before this request's turn came. Try
+  again when it is back." Anything else waiting (a response, a notice) is
+  dropped, since nothing answers it. Switching to another session in the
+  same Telchar closes nothing: Telchar stays on tailbus under the same
+  name, and what waits starts in the session you switched to. A Telchar
+  that is killed, or crashes, answers nothing. Local bus messages wait in
+  the bus's mailbox instead, and come back when the session opens again
+  (#397).
 - **Who may send requests:** the `tailbus_receive` permission, by the
   sender's address (`name@machine`). Allowed by default. For example,
   to take requests only from your own coordinator and ask about the rest:

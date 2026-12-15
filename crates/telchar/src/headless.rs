@@ -497,8 +497,9 @@ impl Held {
     /// with at once: a request its sender called off is dropped; one
     /// `screen` refuses, or one too far along its chain or with too many
     /// waiting (`elsewhere` besides these), is answered at once; a
-    /// response too far along or past the line is logged. None of those
-    /// run or wait.
+    /// response too far along is logged. None of those run or wait. A
+    /// response to a request the agent sent waits however many do
+    /// (#397).
     async fn arrive(
         &mut self,
         b: Option<&bus::Bus>,
@@ -518,11 +519,17 @@ impl Held {
         if self.q.iter().any(|w| w.m.id == m.id) {
             return None;
         }
+        // A response to a request this agent sent is never turned away by
+        // the cap: the broker sends one only to the session that asked,
+        // once (#397). It still waits its turn under the rate.
+        let own = m.kind == BusKind::Response
+            && relayed::own_response(&bus::Transport, None, m.reply_to.as_deref());
         let refusal = relayed::refuse_arrival(
             &m.from_name,
             m.kind.as_str(),
             Some(m.hop),
             self.q.len() + elsewhere,
+            own,
         );
         let target = match (&refusal, m.kind) {
             (None, BusKind::Request) => match screen(&m) {
@@ -1719,6 +1726,56 @@ mod tests {
         }
         assert_eq!(started.len(), MAX_WAITING);
         assert_eq!(started.last().map(String::as_str), Some("last"));
+    }
+
+    /// #397: a response to a request the agent sent, arriving with 50
+    /// waiting, still waits and starts its turn, after those before it;
+    /// one with no `reply_to` (which the broker never sends) doesn't skip
+    /// the cap, nor does a request or a notice-like progress note.
+    #[tokio::test]
+    async fn a_response_to_our_request_waits_past_the_cap_and_starts_in_order() {
+        use super::relayed::limit::{MAX_TURNS, MAX_WAITING, WINDOW};
+        use super::BusKind;
+        let (limit, now) = hand_limit();
+        for _ in 0..MAX_TURNS {
+            limit.start();
+        }
+        let cancels = super::bus::ask::Cancels::default();
+        let mut held = super::Held::default();
+        for i in 0..MAX_WAITING {
+            held.arrive(
+                None,
+                &cancels,
+                0,
+                message(&format!("r{i}"), BusKind::Request, 0),
+                &take_all,
+            )
+            .await;
+        }
+        assert_eq!(held.q.len(), MAX_WAITING);
+        // Not the agent's own: turned away.
+        for (id, kind) in [("forged", BusKind::Response), ("req", BusKind::Request)] {
+            held.arrive(None, &cancels, 0, message(id, kind, 0), &take_all)
+                .await;
+        }
+        assert_eq!(held.q.len(), MAX_WAITING);
+        let mut answer = message("answer", BusKind::Response, 1);
+        answer.reply_to = Some("our_request".into());
+        held.arrive(None, &cancels, 0, answer, &take_all).await;
+        assert_eq!(held.q.len(), MAX_WAITING + 1, "it waits past the cap");
+        assert_eq!(waiting(&held).last().map(String::as_str), Some("answer"));
+        // It waits its turn under the rate, then starts after those before it.
+        assert!(held.next(&limit).is_none());
+        let mut started = Vec::new();
+        for _ in 0..3 {
+            *now.lock().unwrap() += WINDOW;
+            while let Some(w) = held.next(&limit) {
+                limit.start();
+                started.push(w.m.id);
+            }
+        }
+        assert_eq!(started.len(), MAX_WAITING + 1);
+        assert_eq!(started.last().map(String::as_str), Some("answer"));
     }
 
     /// D125: a request screening would refuse (its sender, its

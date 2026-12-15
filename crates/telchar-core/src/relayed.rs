@@ -25,8 +25,10 @@ use crate::auto_mode::Said;
 use crate::remote::tap::Origin;
 use telchar_ai::{Message, Part, Role};
 
+pub mod awaited;
 pub mod limit;
 pub mod turn;
+pub use awaited::Awaited;
 pub use limit::Limit;
 pub use turn::{Answered, Turn};
 
@@ -90,19 +92,47 @@ pub fn arrival_refusal(hop: Option<u32>) -> Option<String> {
 /// sees. Refused when it came [`MAX_HOPS`] or more along its chain (`hop`,
 /// `None` where its transport carried no count), or when
 /// [`limit::MAX_WAITING`] messages from other agents wait already
-/// (`waiting`, over every transport). `from` names the sender and `what`
-/// the message's kind, for the line.
+/// (`waiting`, over every transport), unless it is a response to a
+/// request this session sent (`own`, [`own_response`]: #397), which the
+/// session waits for and so never turns away; it still waits its turn
+/// under the rate. `from` names the sender and `what` the message's kind,
+/// for the line.
 pub fn refuse_arrival(
     from: &str,
     what: &str,
     hop: Option<u32>,
     waiting: usize,
+    own: bool,
 ) -> Option<(String, String)> {
     if let Some(why) = arrival_refusal(hop) {
         return Some((why, arrival_line(from, hop.unwrap_or_default())));
     }
-    (!limit::takes(waiting)).then(|| (limit::FULL.to_string(), limit::full_line(from, what)))
+    (!own && !limit::takes(waiting))
+        .then(|| (limit::FULL.to_string(), limit::full_line(from, what)))
 }
+
+/// Whether a response that arrived on `transport`, answering `reply_to`,
+/// answers a request this session sent (#397): always, with a `reply_to`,
+/// when the transport vouches for it ([`Transport::vouches_replies`]);
+/// otherwise only when `awaited` holds that request
+/// ([`Transport::mcp_sent`]), which is then taken, so one request lets
+/// one response through. The caller asks only of a response, never of a
+/// request or a notice.
+pub fn own_response(
+    transport: &dyn Transport,
+    awaited: Option<&Awaited>,
+    reply_to: Option<&str>,
+) -> bool {
+    let Some(r) = reply_to.filter(|r| !r.is_empty()) else {
+        return false;
+    };
+    transport.vouches_replies() || awaited.is_some_and(|a| a.take(transport, r))
+}
+
+/// The answer a request still waiting for its turn gets when the session
+/// closes (#397), so its sender isn't left waiting.
+pub const CLOSED: &str =
+    "Not taken: this session closed before this request's turn came. Try again when it is back.";
 
 /// The hop to answer a request with that carried `hop`: its own, but
 /// below [`MAX_HOPS`], so an answer to a request refused for coming too
@@ -252,6 +282,34 @@ pub trait Transport: Sync {
         let _ = (session, call, hop);
         None
     }
+
+    /// Whether this transport's carrier vouches that a response it
+    /// delivers to a session answers a request that session sent, and
+    /// delivers at most one per request (#397): `false` by default. The
+    /// local bus says yes: its broker sends a response only to the session
+    /// the request came from, once. A transport that says no records the
+    /// requests its session sends ([`Transport::mcp_sent`]), and a
+    /// response is the session's own only when it names one
+    /// ([`own_response`]).
+    fn vouches_replies(&self) -> bool {
+        false
+    }
+
+    /// The ids of the requests a model's successful MCP call `call` sent
+    /// over this transport, read from the call's result `result` (#397):
+    /// empty (the default) for anything else. The session records them in
+    /// its [`Awaited`], so a response to one is never turned away by the
+    /// cap on messages waiting. Tailbus: `msg_send` on its server, whose
+    /// result says "Sent ID to …" and, for a request, "It's a request".
+    fn mcp_sent(
+        &self,
+        session: &crate::session::Session,
+        call: &McpCall<'_>,
+        result: &serde_json::Value,
+    ) -> Vec<String> {
+        let _ = (session, call, result);
+        Vec::new()
+    }
 }
 
 /// A model's call of an MCP server's tool, as [`Transport::mcp_reply`]
@@ -333,6 +391,24 @@ pub fn mcp_outgoing(
     Ok(carriers
         .into_iter()
         .find_map(|t| t.mcp_stamp(session, call, hop)))
+}
+
+/// The requests a successful MCP call `call` sent to other agents, each
+/// with its transport (#397): what every transport in [`TRANSPORTS`]
+/// reads from the call's `result` ([`Transport::mcp_sent`]).
+pub fn mcp_sent(
+    session: &crate::session::Session,
+    call: &McpCall<'_>,
+    result: &serde_json::Value,
+) -> Vec<(&'static dyn Transport, String)> {
+    all()
+        .into_iter()
+        .flat_map(|t| {
+            t.mcp_sent(session, call, result)
+                .into_iter()
+                .map(move |id| (t, id))
+        })
+        .collect()
 }
 
 /// Every transport, in the order they're asked. Add a new one here.
@@ -782,14 +858,58 @@ mod tests {
     #[test]
     fn a_message_is_refused_on_arrival_too_far_along_or_with_fifty_waiting() {
         use limit::{FULL, MAX_WAITING};
-        assert_eq!(refuse_arrival("w", "request", Some(0), 0), None);
-        assert_eq!(refuse_arrival("w", "request", None, MAX_WAITING - 1), None);
-        let (why, line) = refuse_arrival("w", "request", Some(MAX_HOPS), 0).unwrap();
+        assert_eq!(refuse_arrival("w", "request", Some(0), 0, false), None);
+        assert_eq!(
+            refuse_arrival("w", "request", None, MAX_WAITING - 1, false),
+            None
+        );
+        let (why, line) = refuse_arrival("w", "request", Some(MAX_HOPS), 0, false).unwrap();
         assert_eq!(Some(why), arrival_refusal(Some(MAX_HOPS)));
         assert_eq!(line, arrival_line("w", MAX_HOPS));
-        let (why, line) = refuse_arrival("p@m", "response", None, MAX_WAITING).unwrap();
+        let (why, line) = refuse_arrival("p@m", "response", None, MAX_WAITING, false).unwrap();
         assert_eq!(why, FULL);
         assert_eq!(line, limit::full_line("p@m", "response"));
+    }
+
+    /// #397: a response to a request this session sent is never turned
+    /// away by the cap, however many wait; it is still refused when it
+    /// came too far along its chain.
+    #[test]
+    fn a_response_the_session_waits_for_is_taken_past_the_cap() {
+        use limit::MAX_WAITING;
+        for waiting in [0, MAX_WAITING, MAX_WAITING + 40] {
+            assert_eq!(
+                refuse_arrival("p@m", "response", None, waiting, true),
+                None,
+                "{waiting} waiting"
+            );
+        }
+        assert!(refuse_arrival("p@m", "response", Some(MAX_HOPS), 0, true).is_some());
+        assert!(CLOSED.starts_with("Not taken: "), "D125's style");
+    }
+
+    /// #397: which responses are the session's own. The bus's broker
+    /// vouches for every response with a `reply_to`. On a transport that
+    /// doesn't (tailbus), only a response naming a request the session
+    /// recorded as sent, each once: a forged one, or a second one, isn't.
+    #[test]
+    fn a_response_is_the_sessions_own_only_when_it_names_a_request_it_sent() {
+        let bus = &crate::bus::Transport;
+        let tailbus = &crate::tailbus_peer::Transport;
+        assert!(bus.vouches_replies() && !tailbus.vouches_replies());
+        assert!(own_response(bus, None, Some("01ANY")));
+        assert!(!own_response(bus, None, None));
+        assert!(!own_response(bus, None, Some("")));
+        let awaited = Awaited::default();
+        awaited.sent(tailbus, "01SENT");
+        assert!(!own_response(tailbus, Some(&awaited), Some("01FORGED")));
+        assert!(!own_response(tailbus, Some(&awaited), None));
+        assert!(!own_response(tailbus, None, Some("01SENT")));
+        assert!(own_response(tailbus, Some(&awaited), Some("01SENT")));
+        assert!(
+            !own_response(tailbus, Some(&awaited), Some("01SENT")),
+            "one request lets one response through"
+        );
     }
 
     /// D125, layers 1 and 2, through the test transport: a new request
@@ -908,7 +1028,7 @@ mod tests {
         for _ in 0..200 {
             let turn = Turn::new(&fake::Fake, "f", "robot", "x", true, None);
             assert!(mcp_outgoing(Some(&turn), &session, &call).is_ok());
-            if refuse_arrival("robot", "request", None, waiting).is_some() {
+            if refuse_arrival("robot", "request", None, waiting, false).is_some() {
                 refused += 1;
             } else if limit.wait().is_none() && waiting == 0 {
                 limit.start();

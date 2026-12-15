@@ -582,6 +582,7 @@ sessions in parallel ([D110](decisions/d110.md)):
   checked again then if it waited. The agent's log says when they wait.
   At most 50 wait, requests and responses alike, the agent's own line
   included: past that a request is answered at once ("Not taken: …"),
+  but a response to a request the agent sent still waits its turn (#397),
   and one that came five requests or more along a chain ([the local
   bus's limits](bus.md#limits)) is answered so too. A cancel of one
   waiting gives its place back. When the agent stops, what waits stays

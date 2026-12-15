@@ -616,6 +616,10 @@ pub struct Session {
     /// The turns other agents' messages started here, for the limit on
     /// them (D125, layer 3); a handle, shared with the front end.
     relayed_limit: crate::relayed::Limit,
+    /// The requests this session sent to other agents whose responses
+    /// haven't come, on a transport that doesn't vouch for them (#397); a
+    /// handle, shared with the front end.
+    relayed_awaited: crate::relayed::Awaited,
     /// The line a headless agent writes first in a request's frame: where
     /// it runs (D110).
     bus_place: Option<String>,
@@ -1382,6 +1386,7 @@ impl Session {
             relayed_turn: None,
             answered: Default::default(),
             relayed_limit: Default::default(),
+            relayed_awaited: Default::default(),
             bus_place: None,
             unattended: false,
             bus_task: None,
@@ -1642,6 +1647,21 @@ impl Session {
     /// clock.
     pub fn set_relayed_limit(&mut self, limit: crate::relayed::Limit) {
         self.relayed_limit = limit;
+    }
+
+    /// The requests this session sent to other agents and waits to hear
+    /// back about (#397): a handle, for the front end to ask whether a
+    /// response is the session's own ([`crate::relayed::own_response`]),
+    /// which the cap on messages waiting never turns away.
+    pub fn relayed_awaited(&self) -> crate::relayed::Awaited {
+        self.relayed_awaited.clone()
+    }
+
+    /// Record this session's requests in `awaited`: one a front end shares
+    /// between the sessions it shows over one transport (the UI on
+    /// tailbus, whose responses go to whichever session is shown).
+    pub fn set_relayed_awaited(&mut self, awaited: crate::relayed::Awaited) {
+        self.relayed_awaited = awaited;
     }
 
     /// The running turn, when a local bus message started it.
@@ -6648,11 +6668,22 @@ impl Session {
         }
         let title = format!("Run MCP tool {name}");
         self.allowed(name, "*", title)?;
-        self.mcp
-            .call_raw_for(name, args, self.questioner.clone(), Some(&self.id))
+        let raw = self
+            .mcp
+            .call_raw_for(name, args.clone(), self.questioner.clone(), Some(&self.id))
             .await
-            .map(|raw| (raw, t.output_schema.is_some()))
-            .map_err(|e| format!("MCP tool {name} failed: {e:#}"))
+            .map_err(|e| format!("MCP tool {name} failed: {e:#}"))?;
+        // A request it sent to another agent: its response is awaited
+        // (#397).
+        let call = crate::relayed::McpCall {
+            server: &t.server,
+            tool: &t.remote,
+            args: &args,
+        };
+        for (transport, id) in crate::relayed::mcp_sent(self, &call, &raw) {
+            self.relayed_awaited.sent(transport, &id);
+        }
+        Ok((raw, t.output_schema.is_some()))
     }
 
     /// A file attached to a prompt by path, as `read` would see it: the path

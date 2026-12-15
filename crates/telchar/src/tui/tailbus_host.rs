@@ -12,6 +12,10 @@ use telchar_core::permission::Reply;
 use telchar_core::tailbus_asks as asks;
 use telchar_core::tailbus_peer::{self as peer, Incoming, Kind};
 
+/// The most the UI waits, as it closes, for tailbus to take the answers
+/// to the requests still waiting (#397).
+const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How the transcript shows a message that starts a turn, live, with the
 /// files it came with listed after the body; a reload shows the same
 /// ([`telchar_core::relayed`], #144, D123).
@@ -110,11 +114,22 @@ impl Runner {
             // count, so its messages are never too far along a chain here.
             // A request is answered at once; anything else is shown, as a
             // progress note is.
+            // A response to a request a session here sent is never turned
+            // away by the cap (#397): only one whose `reply_to` names a
+            // request recorded as sent, once, since tailbus delivers any
+            // `reply_to` a peer writes.
+            let own = m.kind == Kind::Response
+                && telchar_core::relayed::own_response(
+                    &peer::Transport,
+                    Some(&self.tailbus_awaited),
+                    m.reply_to.as_deref(),
+                );
             if let Some((why, line)) = telchar_core::relayed::refuse_arrival(
                 &m.from,
                 m.kind.as_str(),
                 None,
                 self.relayed_waiting(),
+                own,
             ) {
                 let first = m.body.lines().next().unwrap_or("").to_string();
                 if m.kind == Kind::Request {
@@ -304,6 +319,40 @@ impl Runner {
         }
         self.tailbus_follow();
         self.relayed_next();
+    }
+
+    /// The UI closes (#397): each tailbus request still waiting for its
+    /// turn is answered at once with [`telchar_core::relayed::CLOSED`], so
+    /// its sender isn't left waiting; the list is kept in memory only.
+    /// Anything else waiting (a response, a notice) is dropped: nothing
+    /// answers it. Waits at most a few seconds for tailbus.
+    pub(super) async fn tailbus_closing(&mut self) {
+        let waiting: Vec<Incoming> = std::mem::take(&mut self.tailbus_queue)
+            .into_iter()
+            .map(|(_, m)| m)
+            .filter(|m| m.kind == Kind::Request)
+            .collect();
+        let Some(c) = self
+            .tailbus_server
+            .as_deref()
+            .and_then(|n| self.mcp.client(n))
+        else {
+            return;
+        };
+        if waiting.is_empty() {
+            return;
+        }
+        let answers = async {
+            for m in &waiting {
+                let _ = c
+                    .call_raw(
+                        "msg_send",
+                        peer::answer_args(m, telchar_core::relayed::CLOSED),
+                    )
+                    .await;
+            }
+        };
+        let _ = tokio::time::timeout(CLOSING_WAIT, answers).await;
     }
 
     /// The user stopped a turn. The request it answered is told so; waiting messages hold until `/bus resume`, as local
