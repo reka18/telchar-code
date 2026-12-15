@@ -1508,12 +1508,12 @@ impl Gate {
 }
 
 /// A plugin's answer to a prompt Claude Code asks (D96), which no person
-/// saw: when the relay marked the prompt as saving a file tool's rule with
-/// no path ([`saving_every_file`], #301), say so ([`SavingEveryFile::unseen`]),
+/// saw: when the relay marked the prompt as saving a rule with no limit
+/// ([`saving_unlimited`], #301, #359), say so ([`SavingUnlimited::unseen`]),
 /// so the answer saves the prompt's other rules but never that one. The
 /// reply itself is the plugin's.
 fn unseen(reply: Reply) -> Reply {
-    if relayed() && saves_every_file() {
+    if relayed() && saves_unlimited() {
         UNSEEN.with(|u| u.set(true));
     }
     reply
@@ -2041,47 +2041,48 @@ pub fn relayed() -> bool {
 }
 
 thread_local! {
-    static EVERY_FILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static UNLIMITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static UNSEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// While it lives, the prompt Claude Code asks on this thread would save a
-/// file tool's rule with no path (every file, anywhere) if answered
-/// "always" or "for this session" (#301). Only Telchar's relay makes one,
-/// from the rules it parsed, never from a line's text.
-pub struct SavingEveryFile {
-    every_file: bool,
+/// rule with no limit (every file, every shell command, every web address,
+/// a whole MCP server…) if answered "always" or "for this session" (#301,
+/// #359). Only Telchar's relay makes one, from the rules it parsed, never
+/// from a line's text.
+pub struct SavingUnlimited {
+    unlimited: bool,
     unseen: bool,
 }
 
 /// Mark the prompt asked on this thread, until the result is dropped, as
-/// saving a file tool's rule with no path.
-pub fn saving_every_file() -> SavingEveryFile {
-    SavingEveryFile {
-        every_file: EVERY_FILE.with(|r| r.replace(true)),
+/// saving a rule with no limit.
+pub fn saving_unlimited() -> SavingUnlimited {
+    SavingUnlimited {
+        unlimited: UNLIMITED.with(|r| r.replace(true)),
         unseen: UNSEEN.with(|r| r.replace(false)),
     }
 }
 
-impl SavingEveryFile {
+impl SavingUnlimited {
     /// Whether a plugin answered the prompt, so no person saw it (#301):
-    /// its answer saves the prompt's other rules, never a file tool's rule
-    /// with no path.
+    /// its answer saves the prompt's other rules, never a rule with no
+    /// limit.
     pub fn unseen(&self) -> bool {
         UNSEEN.with(|r| r.get())
     }
 }
 
-impl Drop for SavingEveryFile {
+impl Drop for SavingUnlimited {
     fn drop(&mut self) {
-        EVERY_FILE.with(|r| r.set(self.every_file));
+        UNLIMITED.with(|r| r.set(self.unlimited));
         UNSEEN.with(|r| r.set(self.unseen));
     }
 }
 
-/// Whether the prompt asked on this thread is marked [`saving_every_file`].
-fn saves_every_file() -> bool {
-    EVERY_FILE.with(|r| r.get())
+/// Whether the prompt asked on this thread is marked [`saving_unlimited`].
+fn saves_unlimited() -> bool {
+    UNLIMITED.with(|r| r.get())
 }
 
 /// The countdown a paused auto mode's ask runs (D113): after 3 blocks in

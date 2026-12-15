@@ -282,7 +282,7 @@ const RULE_ROWS: usize = 2;
 /// always shown.
 pub(super) fn fitted_rule(line: &str, width: usize) -> Vec<String> {
     let inner = width.saturating_sub(2).max(8);
-    if let Some(rows) = every_file_rule(line, inner) {
+    if let Some(rows) = unlimited_rule(line, inner) {
         return rows;
     }
     let chars: Vec<char> = line.chars().collect();
@@ -303,26 +303,35 @@ pub(super) fn fitted_rule(line: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
-/// The most rows a file tool's rule with no path takes (#301), unless
-/// its rule and words alone need more.
-const EVERY_FILE_ROWS: usize = 3;
+/// The fewest characters a rule with no limit's line keeps of where it
+/// applies, "…" included: `in this project…`, `in every folder…`, `for
+/// this session…` all keep their start.
+const UNLIMITED_AT: usize = 16;
 
-/// A [`fitted_rule`] line that allows a file tool with no path (`… allow
-/// Read, every file anywhere on this computer`, #301), in rows of `inner`
-/// columns: `allow`, the tool and the words are always shown whole; only
-/// where it applies (the part before `: `) loses its end to "…" when the
-/// line needs more than [`EVERY_FILE_ROWS`] rows. None for any other line.
-fn every_file_rule(line: &str, inner: usize) -> Option<Vec<String>> {
-    use telchar_ai::claude_agent::relay::EVERYWHERE;
-    let suffix = format!(", {EVERYWHERE}");
+/// The most rows a rule with no limit takes (#301, #359), unless its rule
+/// and words alone need more.
+const UNLIMITED_ROWS: usize = 3;
+
+/// A [`fitted_rule`] line that allows a rule with no limit (`… allow
+/// Read, every file anywhere on this computer`, `… allow Bash, every shell
+/// command`, #301, #359), in rows of `inner` columns: `allow`, the rule
+/// and its words are always shown whole; only where it applies (the part
+/// before `: `) loses its end to "…" when the line needs more than
+/// [`UNLIMITED_ROWS`] rows, keeping at least its first row's worth. None
+/// for any other line.
+fn unlimited_rule(line: &str, inner: usize) -> Option<Vec<String>> {
     let (at, rule) = line.split_once(": allow ")?;
-    if !rule.ends_with(&suffix) {
+    if !telchar_ai::claude_agent::relay::says_unlimited(rule) {
         return None;
     }
     let rule = format!("allow {rule}");
     let at: Vec<char> = at.chars().collect();
-    let cap = inner * EVERY_FILE_ROWS;
-    let room = cap.saturating_sub(rule.chars().count() + 2);
+    let cap = inner * UNLIMITED_ROWS;
+    // When the rule and words alone (nearly) fill the rows, where it
+    // applies still keeps its start ([`UNLIMITED_AT`]), within one row.
+    let room = cap
+        .saturating_sub(rule.chars().count() + 2)
+        .max(UNLIMITED_AT.min(inner.saturating_sub(2)));
     let at: String = if at.len() <= room {
         at.iter().collect()
     } else {
@@ -3739,6 +3748,68 @@ mod tests {
         // A line that fits is whole.
         let rows = super::fitted_rule(&line, 200);
         assert_eq!(rows, [format!("  {line}")]);
+    }
+
+    /// #359: other tools' allow rules with no limit are offered as Claude
+    /// Code offers them, and option 2 says what each covers: every shell
+    /// command, every web address, every tool on an MCP server. On a
+    /// narrow screen `allow`, the rule and its words stay whole; a rule
+    /// with a limit reads as before.
+    #[test]
+    fn a_rule_with_no_limit_says_what_it_covers() {
+        let request = serde_json::json!({"tool_name": "Bash", "input": {"command": "ls"},
+        "permission_suggestions": [
+            {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+             "rules": [{"toolName": "Bash"}, {"toolName": "WebFetch"},
+                       {"toolName": "mcp__github__*"}]},
+            {"type": "addRules", "behavior": "allow", "destination": "session",
+             "rules": [{"toolName": "Bash", "ruleContent": "npm test:*"}]},
+        ]});
+        let mut a = App::new();
+        relayed(&mut a, request, None);
+        let rows = screen(&a, 120, 30);
+        let s = rows.join("\n");
+        let text = dialog_text(&rows);
+        assert!(s.contains("2. Yes, and don't ask again for:"), "{s}");
+        for line in [
+            "in this project: allow Bash, every shell command",
+            "in this project: allow WebFetch, every web address",
+            "in this project: allow mcp__github__*, every tool on the MCP server github",
+            "for this session: allow Bash(npm test:*)",
+        ] {
+            assert!(has(&text, line), "{line}: {s}");
+        }
+        assert!(!has(&text, "Bash(npm test:*), every"), "{s}");
+        // Narrow: each line's rule and words whole, where it applies cut.
+        let line = "in this project, for everyone who shares it: allow";
+        for rule in [
+            "allow Bash, every shell command",
+            "allow PowerShell(*), every PowerShell command",
+            "allow WebFetch(domain:*), every web address",
+            "allow Bash(**), every shell command",
+            "allow Skill, every skill",
+            "allow mcp__github, every tool on the MCP server github",
+        ] {
+            let full = format!("{line}{}", rule.trim_start_matches("allow"));
+            for inner in [24usize, 34, 44] {
+                let rows = super::fitted_rule(&full, inner + 2);
+                let joined: String = rows.iter().map(|r| &r[2..]).collect();
+                assert!(joined.contains(rule), "{inner}: {rows:?}");
+                assert!(joined.starts_with("in this"), "{inner}: {rows:?}");
+                assert!(rows.len() <= 3, "{inner}: {rows:?}");
+            }
+        }
+        // A rule and words that alone need more than three rows: all of
+        // them shown, and where it applies keeps its start
+        // ([`super::UNLIMITED_AT`]), not cut to nothing.
+        let rule = "allow mcp__plugin_my-plugin_database-tools__*, \
+                    every tool on the MCP server plugin_my-plugin_database-tools";
+        let full = format!("{line}{}", rule.trim_start_matches("allow"));
+        let rows = super::fitted_rule(&full, 26);
+        let joined: String = rows.iter().map(|r| &r[2..]).collect();
+        assert_eq!(joined, format!("in this project…: {rule}"), "{rows:?}");
+        assert!(rows.iter().all(|r| r.chars().count() <= 26), "{rows:?}");
+        assert_eq!(rows[0], "  in this project…: allow ", "{rows:?}");
     }
 
     /// D108: when only "for this session" can be answered, option 2 says

@@ -3856,6 +3856,53 @@ mod tests {
         );
     }
 
+    // #359: an editor is told what other tools' allow rules with no limit
+    // cover, as the terminal and a phone are: every shell command, every
+    // web address, every tool on an MCP server, in the request's content
+    // and in the "always" option's name.
+    #[test]
+    fn an_editor_is_told_what_a_rule_with_no_limit_covers() {
+        let ask = telchar_ai::claude_agent::relay::ask_of(&json!({
+            "tool_name": "Bash", "input": {"command": "npm test"},
+            "permission_suggestions": [
+                {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+                 "rules": [{"toolName": "Bash"}, {"toolName": "WebFetch"},
+                           {"toolName": "mcp__github__*"},
+                           {"toolName": "Bash", "ruleContent": "npm test:*"}]}]}));
+        let req = Request {
+            action: ask.tool.clone(),
+            resources: vec![ask.title.clone()],
+            save: ask.save.clone(),
+            title: format!(
+                "{}{}",
+                telchar_core::permission::CLAUDE_CODE_ASKS,
+                ask.title
+            ),
+            access: None,
+        };
+        let lines = [
+            "in this project: allow Bash, every shell command",
+            "in this project: allow WebFetch, every web address",
+            "in this project: allow mcp__github__*, every tool on the MCP server github",
+            "in this project: allow Bash(npm test:*)",
+        ];
+        assert_eq!(req.save, lines);
+        let label = "Yes, and don't ask again for:";
+        let (asker, mut rx) = acp_asker(None);
+        let p = permission_params(&asker, &mut rx, &req, true, false);
+        assert_eq!(
+            p["toolCall"]["content"],
+            json!([{"type": "content", "content": {"type": "text",
+                "text": format!("{label}\n- {}", lines.join("\n- "))}}]),
+            "{p}"
+        );
+        assert_eq!(
+            p["options"][1]["name"],
+            format!("{label} {}", lines.join("; ")),
+            "{p}"
+        );
+    }
+
     // #356: what changes is only Claude Code's prompts with something to
     // save. One with nothing to save, and Telchar's own prompts (whose
     // "always" saves its own rule), are sent as before, byte for byte.
