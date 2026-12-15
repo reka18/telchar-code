@@ -35,7 +35,7 @@ impl World {
             mailbox: tmp.path().join("state").join("mailbox.db"),
             idle: Duration::from_secs(60),
             limits: broker::Limits::default(),
-            version: "1.0.0".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
         };
         let broker = tokio::spawn(broker::serve(opts));
         let start = std::time::Instant::now();
