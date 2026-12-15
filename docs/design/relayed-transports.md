@@ -375,7 +375,11 @@ names the bus's and tailbus's function that does it.
      line))`: start no turn; answer a request with `answer` at once over
      your transport, show `line` (the TUI's `Runner::relayed_notice`: the
      transcript and a plain `notice` event to the phones), and show
-     anything else as a progress note is. It refuses a message that
+     anything else as a progress note is. Answer at
+     `relayed::answer_hop(hop)`, below the limit, so the session that
+     asked takes the answer. A host that screens requests (a headless
+     agent's `screen`) does it here too, so one it would refuse never
+     waits nor takes a place. It refuses a message that
      carried `MAX_HOPS` or more, and any past `limit::MAX_WAITING` (50)
      waiting. `Session::prompt_relayed` checks the hop again and returns
      the refusal as its error, the answer to send, so a host that forgets
@@ -389,7 +393,11 @@ names the bus's and tailbus's function that does it.
      there is room; a headless agent's `Held::next` and `Held::room`).
      The session counts each turn itself as it starts (`prompt_relayed`,
      `prompt_from_bus`); turns the person starts never count and never
-     ask. At most 30 start in any 10 minutes.
+     ask. At most 30 start in any 10 minutes. A front end that makes a new
+     `Session` for the same session (the TUI's rebuild after an interrupt,
+     an undo or a model change) carries the count over with
+     `set_relayed_limit(old.relayed_limit())` (the TUI's `carried_limit`),
+     or each rebuild would allow 30 more.
    - **Requests through an MCP server.** If your model sends requests
      with an MCP server's tool, implement `Transport::mcp_request` (this
      call, about to be made, sends a new request: tailbus's `msg_send` on
@@ -613,10 +621,14 @@ use.
 
   Shared for the limit on turns from other agents (D125, step 6):
   `Runner::relayed_waiting` (add your queue's length to it),
-  `Runner::relayed_room` (ask it in your `_next` before taking a message
-  from your queue), `Runner::relayed_notice`, and `Ev::RelayedRoom`, which
-  tries the bus's and tailbus's queues again when there is room (add your
-  `_next` to its dispatch).
+  `Runner::relayed_arrived` (each queued message's place in the arrival
+  order over every transport), `Runner::relayed_first` (whose front came
+  first: your `_next` starts only when it is yours), `Runner::relayed_room`
+  (ask it in your `_next` before taking a message from your queue),
+  `Runner::relayed_notice`, and `Runner::relayed_next`, which tries every
+  queue, oldest first: call it wherever the session comes back or a turn
+  ends (add your `_next` to it). `Ev::RelayedRoom` calls it when there is
+  room, and tries again shortly when nothing could start then.
 - **The headless path** (`crates/telchar/src/headless.rs`), only if
   headless agents should serve your transport: today they serve the local
   bus alone. `screen` decides whether a request may run (who sent it, its

@@ -1757,7 +1757,13 @@ impl Session {
             if self.answered.owed(&turn) {
                 if let Some(bus) = &self.bus {
                     let _ = bus
-                        .send("", crate::bus::Kind::Response, &why, Some(&m.id), m.hop)
+                        .send(
+                            "",
+                            crate::bus::Kind::Response,
+                            &why,
+                            Some(&m.id),
+                            crate::relayed::answer_hop(m.hop),
+                        )
                         .await;
                 }
                 self.answered.answer(&turn);
@@ -5633,6 +5639,16 @@ impl Session {
                     &t.server,
                     &t.remote,
                 )
+            })
+            // tailbus's `hop`, which Telchar fills in itself (D125).
+            .map(|mut t| {
+                t.schema = crate::tailbus_peer::model_schema(
+                    self.tailbus_server.as_deref(),
+                    &t.server,
+                    &t.remote,
+                    &t.schema,
+                );
+                t
             })
             .collect()
     }

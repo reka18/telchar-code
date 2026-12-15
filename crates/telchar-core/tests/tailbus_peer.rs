@@ -620,3 +620,46 @@ async fn a_tailbus_request_too_far_along_its_chain_is_refused_before_it_goes() {
         .unwrap();
     assert_eq!(r.calls("msg_send").len(), 1);
 }
+
+/// D125: when tailbus's `msg_send` takes a `hop`, the model's copy of its
+/// schema doesn't show it: Telchar fills it in, as it keeps the runtime's
+/// own tools from the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_never_sees_the_hop_argument() {
+    let Some(py) = python() else { return };
+    let r = rig_with(py, false, &[("FAKE_TAILBUS_HOP", "1")]).await;
+    // The server lists it…
+    let listed = r
+        .mcp
+        .tools()
+        .into_iter()
+        .find(|t| t.remote == "msg_send")
+        .unwrap();
+    assert!(peer::takes_hop(&listed.schema), "{}", listed.schema);
+    // …the model isn't shown it.
+    let mut s = r.session(Reply::Once(None));
+    s.prompt("hello", &mut Collect(String::new()))
+        .await
+        .unwrap();
+    let req = r.requests.lock().unwrap()[0].clone();
+    let send = req["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "tailbus_msg_send")
+        .cloned()
+        .expect("msg_send is offered");
+    assert!(
+        send["function"]["parameters"]["properties"]
+            .get("hop")
+            .is_none(),
+        "{send}"
+    );
+    // Off tailbus, a tailbus server the user configured shows it as it is.
+    assert!(peer::takes_hop(&peer::model_schema(
+        None,
+        peer::SERVER,
+        "msg_send",
+        &listed.schema
+    )));
+}

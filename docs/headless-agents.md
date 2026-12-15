@@ -575,13 +575,17 @@ sessions in parallel ([D110](decisions/d110.md)):
   checked when it comes, and again when it starts.
 - **Turns from other agents are limited as a session's are**
   ([D125](decisions/d125.md)): at most 30 requests and responses start in
-  any 10 minutes for the agent as a whole, counted as each leaves that
-  wait, before it is checked and queued. More wait, in order, and start as
-  there is room; the agent's log says so. At most 50 wait, the agent's
-  own line included: past that a request is answered at once ("Not
-  taken: …"), and one that came five requests or more along a chain
-  ([the local bus's limits](bus.md#limits)) is answered so too. When the
-  agent stops, what waits stays in the bus's mailbox for when it's back.
+  any 10 minutes for the agent as a whole. A request is checked when it
+  comes (its sender, its repository, `bus_receive`), so one that would be
+  refused is answered at once and never waits; one taken waits, in
+  order, and starts as there is room, counted as it leaves that wait and
+  checked again then if it waited. The agent's log says when they wait.
+  At most 50 wait, requests and responses alike, the agent's own line
+  included: past that a request is answered at once ("Not taken: …"),
+  and one that came five requests or more along a chain ([the local
+  bus's limits](bus.md#limits)) is answered so too. A cancel of one
+  waiting gives its place back. When the agent stops, what waits stays
+  in the bus's mailbox for when it's back.
 - **A cancel** of a waiting request takes it out of the line; of a
   running one, stops only that request.
 - **The agent's entry on the local bus** says `working` while anything

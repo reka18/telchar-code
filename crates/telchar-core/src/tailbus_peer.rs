@@ -548,6 +548,25 @@ impl crate::relayed::Transport for Transport {
     }
 }
 
+/// The model's copy of tool `remote`'s input schema on server `server`,
+/// when the runtime is on tailbus through `on`: `msg_send`'s without its
+/// `hop` argument (D125), which Telchar fills in itself
+/// ([`crate::relayed::Transport::mcp_stamp`]), as the tools only the
+/// runtime calls are hidden ([`runtime_only`]). Any other schema as it is.
+pub fn model_schema(on: Option<&str>, server: &str, remote: &str, schema: &Value) -> Value {
+    if on != Some(server) || remote != "msg_send" || !takes_hop(schema) {
+        return schema.clone();
+    }
+    let mut copy = schema.clone();
+    if let Some(p) = copy.get_mut("properties").and_then(Value::as_object_mut) {
+        p.remove("hop");
+    }
+    if let Some(r) = copy.get_mut("required").and_then(Value::as_array_mut) {
+        r.retain(|v| v != "hop");
+    }
+    copy
+}
+
 /// Whether a `msg_send` input schema lists a `hop` argument: a tailbus
 /// that carries a chain's hop count (D125).
 pub fn takes_hop(schema: &Value) -> bool {

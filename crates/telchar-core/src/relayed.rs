@@ -104,6 +104,14 @@ pub fn refuse_arrival(
     (!limit::takes(waiting)).then(|| (limit::FULL.to_string(), limit::full_line(from, what)))
 }
 
+/// The hop to answer a request with that carried `hop`: its own, but
+/// below [`MAX_HOPS`], so an answer to a request refused for coming too
+/// far along its chain isn't itself turned away by the session that asked
+/// ([`arrival_refusal`]).
+pub fn answer_hop(hop: u32) -> u32 {
+    hop.min(MAX_HOPS - 1)
+}
+
 /// The line a person sees when a message from `from` started no turn
 /// because it came too far along its chain ([`arrival_refusal`]).
 pub fn arrival_line(from: &str, hop: u32) -> String {
@@ -752,6 +760,11 @@ mod tests {
             Some("Not taken: this request is the 5th in a chain of requests between agents (the most is 4), which looks like a loop.")
         );
         assert!(arrival_refusal(Some(u32::MAX)).is_some());
+        // A refused request is answered below the limit, so the session
+        // that asked takes the answer.
+        assert_eq!(answer_hop(2), 2);
+        assert_eq!(answer_hop(MAX_HOPS), MAX_HOPS - 1);
+        assert_eq!(answer_hop(u32::MAX), MAX_HOPS - 1);
         assert_eq!(
             arrival_line("worker", 4),
             "⇄ not taken: a message from worker, the 5th in a chain of requests between agents (the most is 4), which looks like a loop"

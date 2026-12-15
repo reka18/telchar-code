@@ -359,6 +359,8 @@ async fn a_message_too_far_along_its_chain_starts_no_turn() {
     );
     let reply = next(&mut asker_rx).await;
     assert_eq!(reply.reply_to.as_deref(), Some(m.id.as_str()));
+    // Below the limit, so the session that asked takes the answer.
+    assert_eq!(reply.hop, telchar_core::relayed::MAX_HOPS - 1);
     assert_eq!(
         reply.body,
         "Not taken: this request is the 5th in a chain of requests between agents (the most is 4), which looks like a loop."
@@ -383,8 +385,8 @@ async fn a_message_too_far_along_its_chain_starts_no_turn() {
 }
 
 /// D125: two sessions whose models always ask the other back stop at the
-/// hop limit on their own, well before their scripts run out, and in
-/// bounded time: every turn at hop h starts at most two at h + 1 (the
+/// hop limit on their own (about 15 turns each, well under the rate),
+/// before their scripts run out, and in bounded time: every turn at hop h starts at most two at h + 1 (the
 /// request it sends, and the turn the answer to its own request starts),
 /// and nothing goes past hop 3.
 #[tokio::test(flavor = "multi_thread")]
@@ -432,7 +434,7 @@ async fn a_ping_pong_between_two_sessions_stops_at_the_limit() {
             }
         }
     };
-    let (turns, top) = tokio::time::timeout(Duration::from_secs(120), run)
+    let (turns, top) = tokio::time::timeout(Duration::from_secs(20), run)
         .await
         .expect("the ping-pong never stopped");
     assert_eq!(top, telchar_core::relayed::MAX_HOPS - 1);

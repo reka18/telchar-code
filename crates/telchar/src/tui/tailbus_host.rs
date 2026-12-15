@@ -137,8 +137,9 @@ impl Runner {
                 }
                 return;
             }
-            self.tailbus_queue.push_back(m);
-            self.tailbus_next();
+            let n = self.relayed_arrived();
+            self.tailbus_queue.push_back((n, m));
+            self.relayed_next();
             return;
         }
         let first = m.body.lines().next().unwrap_or("").to_string();
@@ -208,7 +209,7 @@ impl Runner {
     async fn tailbus_cancelled(&mut self, m: Incoming) {
         let Some(id) = m.reply_to.clone() else { return };
         let before = self.tailbus_queue.len();
-        self.tailbus_queue.retain(|q| q.id != id);
+        self.tailbus_queue.retain(|(_, q)| q.id != id);
         if self.tailbus_queue.len() != before {
             self.app.notice(format!(
                 "⇄ {} cancelled its request before it started",
@@ -240,16 +241,16 @@ impl Runner {
             || self.session.is_none()
             || self.relayed_running()
             || self.bus_paused
-            || self.tailbus_queue.is_empty()
+            || self.relayed_first() != Some(super::First::Tailbus)
             || !self.relayed_room()
         {
             return;
         }
-        let Some(m) = self.tailbus_queue.pop_front() else {
+        let Some((n, m)) = self.tailbus_queue.pop_front() else {
             return;
         };
         let Some(mut s) = self.session.take() else {
-            self.tailbus_queue.push_front(m);
+            self.tailbus_queue.push_front((n, m));
             return;
         };
         if m.kind == Kind::Request {
@@ -291,7 +292,9 @@ impl Runner {
     /// message may go.
     pub(super) fn tailbus_refused(&mut self, s: telchar_core::session::Session) {
         self.session = Some(s);
-        self.tailbus_next();
+        // The session is back: the oldest message waiting, on any
+        // transport, may go.
+        self.relayed_next();
     }
 
     /// A turn ended: the next tailbus message may go.
@@ -300,7 +303,7 @@ impl Runner {
             self.app.relayed_from = None;
         }
         self.tailbus_follow();
-        self.tailbus_next();
+        self.relayed_next();
     }
 
     /// The user stopped a turn. The request it answered is told so; waiting messages hold until `/bus resume`, as local

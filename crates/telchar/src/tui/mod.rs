@@ -270,7 +270,8 @@ struct Runner {
     /// shown.
     bus: Option<telchar_core::bus::Bus>,
     /// Messages from other sessions waiting for a turn.
-    bus_queue: std::collections::VecDeque<telchar_core::bus::Message>,
+    /// Each with its place in the arrival order across transports.
+    bus_queue: std::collections::VecDeque<(u64, telchar_core::bus::Message)>,
     /// Asks shown for headless agents serving this session's requests
     /// (D101), so a withdrawn one closes.
     bus_asked: Arc<telchar_core::bus::ask::Asked>,
@@ -288,7 +289,8 @@ struct Runner {
     /// tailbus messages already taken (delivery is at least once).
     tailbus_seen: std::collections::HashSet<String>,
     /// tailbus messages waiting for a turn.
-    tailbus_queue: std::collections::VecDeque<telchar_core::tailbus_peer::Incoming>,
+    /// Each with its place in the arrival order across transports.
+    tailbus_queue: std::collections::VecDeque<(u64, telchar_core::tailbus_peer::Incoming)>,
     /// The tailbus message the running turn answers.
     tailbus_running: Option<telchar_core::tailbus_peer::Incoming>,
     /// A wake is set for when the limit on turns from other agents has
@@ -297,6 +299,13 @@ struct Runner {
     /// The person was told messages wait for that limit, since the queues
     /// last had room.
     relayed_said: bool,
+    /// The next message from another agent's place in the order they
+    /// came, over every transport: the oldest waiting starts first.
+    relayed_seq: u64,
+    /// The shown session's count of turns from other agents, kept by its
+    /// id across rebuilds (an interrupt, an undo, a model change), which
+    /// make a new `Session` (D125).
+    relayed_kept: Option<(String, telchar_core::relayed::Limit)>,
     /// The running turn's session's cancelled-request set.
     tailbus_cancels: Option<std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>>,
     /// The `/context-import` in progress.
@@ -407,6 +416,10 @@ impl Runner {
     fn install(&mut self, mut s: Session, replay: bool) {
         // Opening a session is a use of it (D105, D106).
         s.touch_bucket();
+        // The same session, rebuilt, keeps counting its turns from other
+        // agents (D125).
+        let limit = carried_limit(&mut self.relayed_kept, &s.id, s.relayed_limit());
+        s.set_relayed_limit(limit);
         self.bus_follow(&mut s);
         if s.id != self.session_id && !self.session_id.is_empty() {
             // This tab moved to another session: the phones see the old
@@ -851,6 +864,28 @@ impl Runner {
     /// transport.
     fn relayed_waiting(&self) -> usize {
         self.bus_queue.len() + self.tailbus_queue.len()
+    }
+
+    /// The next place in the arrival order of messages from other agents.
+    fn relayed_arrived(&mut self) -> u64 {
+        self.relayed_seq += 1;
+        self.relayed_seq
+    }
+
+    /// Which queue's front came first (D125: they start in order).
+    fn relayed_first(&self) -> Option<First> {
+        first(
+            self.bus_queue.front().map(|(n, _)| *n),
+            self.tailbus_queue.front().map(|(n, _)| *n),
+        )
+    }
+
+    /// Start the next message from another agent that waits, whichever
+    /// transport carried it, the oldest first. Called wherever the session
+    /// comes back or room opens, so no queue is left waiting.
+    fn relayed_next(&mut self) {
+        self.bus_next();
+        self.tailbus_next();
     }
 
     /// Whether the session shown may start a turn for another agent's
@@ -3038,8 +3073,23 @@ impl Runner {
             Ev::TailbusRefused(s) => self.tailbus_refused(*s),
             Ev::RelayedRoom => {
                 self.relayed_timer = false;
-                self.bus_next();
-                self.tailbus_next();
+                self.relayed_next();
+                // Nothing could start (the session was out for a refusal,
+                // say) while messages wait: try again shortly, so none is
+                // left waiting for a wake that already came.
+                if !self.relayed_timer
+                    && self.relayed_waiting() > 0
+                    && !self.relayed_running()
+                    && !self.bus_paused
+                    && self.task.is_none()
+                {
+                    self.relayed_timer = true;
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        let _ = tx.send(Ev::RelayedRoom);
+                    });
+                }
             }
             Ev::Context(l) => self.on_context(*l),
             Ev::BusStatus(st) => self.on_bus_status(st),
@@ -3662,6 +3712,8 @@ async fn run_in(
         tailbus_running: None,
         relayed_timer: false,
         relayed_said: false,
+        relayed_seq: 0,
+        relayed_kept: None,
         tailbus_cancels: None,
         context_flow: Default::default(),
         shared_pending: None,
@@ -4207,5 +4259,83 @@ mod mobile_tests {
             let e = mobile_args(bad, "ses_1", None).unwrap_err();
             assert!(e.starts_with("/mobile shows this session"), "{bad}: {e}");
         }
+    }
+}
+
+/// Which of two queues' fronts came first, by their places in the arrival
+/// order (D125).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum First {
+    Bus,
+    Tailbus,
+}
+
+/// Which front came first: `None` when neither queue has one.
+fn first(bus: Option<u64>, tailbus: Option<u64>) -> Option<First> {
+    match (bus, tailbus) {
+        (Some(b), Some(t)) if t < b => Some(First::Tailbus),
+        (Some(_), _) => Some(First::Bus),
+        (None, Some(_)) => Some(First::Tailbus),
+        (None, None) => None,
+    }
+}
+
+/// The limit on turns from other agents for session `id`, being installed
+/// with `fresh` (D125): the one kept for it when it is the same session
+/// rebuilt, else `fresh`, kept from now on.
+fn carried_limit(
+    kept: &mut Option<(String, telchar_core::relayed::Limit)>,
+    id: &str,
+    fresh: telchar_core::relayed::Limit,
+) -> telchar_core::relayed::Limit {
+    match kept {
+        Some((k, l)) if k == id => l.clone(),
+        _ => {
+            *kept = Some((id.to_string(), fresh.clone()));
+            fresh
+        }
+    }
+}
+
+#[cfg(test)]
+mod relayed_limit_tests {
+    use super::{carried_limit, first, First};
+    use std::time::{Duration, Instant};
+    use telchar_core::relayed::Limit;
+
+    fn fixed() -> Limit {
+        let at = Instant::now();
+        Limit::with_clock(std::sync::Arc::new(move || at))
+    }
+
+    /// D125: a session rebuilt (an interrupt, a reload, a model change)
+    /// keeps its count of turns from other agents; another session starts
+    /// its own.
+    #[test]
+    fn the_count_survives_a_rebuild_of_the_same_session() {
+        let mut kept = None;
+        let first_install = carried_limit(&mut kept, "ses_a", fixed());
+        for _ in 0..telchar_core::relayed::limit::MAX_TURNS {
+            first_install.start();
+        }
+        // An interrupt, then a reload: each makes a new Session.
+        for _ in 0..2 {
+            let rebuilt = carried_limit(&mut kept, "ses_a", fixed());
+            assert_eq!(rebuilt.count(), telchar_core::relayed::limit::MAX_TURNS);
+            assert!(rebuilt.wait().is_some_and(|w| w > Duration::ZERO));
+        }
+        let other = carried_limit(&mut kept, "ses_b", fixed());
+        assert_eq!(other.count(), 0);
+    }
+
+    /// D125: messages from other agents start in the order they came,
+    /// whichever transport carried them.
+    #[test]
+    fn the_oldest_waiting_message_starts_first() {
+        assert_eq!(first(None, None), None);
+        assert_eq!(first(Some(3), None), Some(First::Bus));
+        assert_eq!(first(None, Some(3)), Some(First::Tailbus));
+        assert_eq!(first(Some(2), Some(5)), Some(First::Bus));
+        assert_eq!(first(Some(7), Some(5)), Some(First::Tailbus));
     }
 }
