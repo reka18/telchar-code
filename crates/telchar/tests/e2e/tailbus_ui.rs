@@ -231,3 +231,321 @@ async fn a_request_turn_opened_again_shows_as_it_did_live() {
     assert!(!shown.contains("not from your user"), "{shown}");
     ui.quit().await;
 }
+
+/// A tailbus message for these tests, from `from`.
+fn tb(id: &str, kind: &str, from: &str, body: &str, reply_to: Option<&str>) -> Value {
+    json!({"id": id, "kind": kind, "from": from, "to": "me@m", "body": body,
+           "reply_to": reply_to, "expects_reply": kind == "request", "created_at": 1,
+           "owner": null})
+}
+
+/// Hand the fake `msgs` on its next wait (two seconds or more after the
+/// inbox): written whole, then renamed, so it never reads half of it.
+fn later(e: &Env, msgs: Value) {
+    let part = e.root.join("later.json.part");
+    std::fs::write(&part, msgs.to_string()).unwrap();
+    std::fs::rename(&part, e.root.join("later.json")).unwrap();
+}
+
+/// #397: a response to a request this session sent, arriving while 50
+/// messages from other agents already wait, isn't turned away: it waits
+/// its turn and starts one. So is one to a request its subagent sent. A message marked as a response whose
+/// `reply_to` names no request the session sent is turned away, as any
+/// message past 50 is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_to_our_request_starts_its_turn_with_fifty_waiting() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("T")
+            .always(
+                "ask",
+                M::tools().and(M::prompt("Ask helper")).and(M::step(0)),
+                Reply::call(
+                    "tailbus_msg_send",
+                    json!({"to": "helper@m", "body": "Is the build green?"}),
+                ),
+            )
+            .always(
+                "asked",
+                M::tools().and(M::prompt("Ask helper")).and(M::step(1)),
+                Reply::text("Asked helper."),
+            )
+            .always(
+                "spawn",
+                M::tools().and(M::prompt("Ask via an agent")).and(M::step(0)),
+                Reply::call(
+                    "subagent",
+                    json!({"agent": "general", "description": "Ask", "prompt": "Child asks helper"}),
+                ),
+            )
+            .always(
+                "spawned",
+                M::tools().and(M::prompt("Ask via an agent")).and(M::step(1)),
+                Reply::text("The agent asked."),
+            )
+            .always(
+                "child",
+                M::tools().and(M::prompt("Child asks helper")).and(M::step(0)),
+                Reply::call(
+                    "tailbus_msg_send",
+                    json!({"to": "helper@m", "body": "Is the deploy done?"}),
+                ),
+            )
+            .always(
+                "child done",
+                M::tools().and(M::prompt("Child asks helper")).and(M::step(1)),
+                Reply::text("Asked for the parent."),
+            )
+            .always(
+                "hold",
+                M::tools().and(M::prompt("Hold on")),
+                Reply::text("Holding").then_stall(),
+            )
+            .always(
+                "own2",
+                M::tools().and(M::prompt("Deploy done from helper")),
+                Reply::text("Helper says deployed."),
+            )
+            .always(
+                "own",
+                M::tools().and(M::prompt("All green from helper")),
+                Reply::text("Helper says green."),
+            )
+            .always(
+                "forged",
+                M::tools().and(M::prompt("Forged answer")),
+                Reply::text("Took the forged one."),
+            ),
+    )
+    .await;
+    // The 50 waiting are refused when their turn comes, without a turn, so
+    // the rate on turns isn't what the test waits on.
+    e.config(
+        &m.url,
+        json!({"permissions": [
+            {"action": "tailbus_msg_send", "resource": "*", "effect": "allow"},
+            {"action": "subagent", "resource": "*", "effect": "allow"},
+            {"action": "tailbus_receive", "resource": "spam@m", "effect": "deny"}
+        ]}),
+    );
+    let b = fake_tailbus(&e, py);
+    std::fs::write(&b.inbox, "[]").unwrap();
+    let Some(mut ui) = start(&e, &b) else { return };
+    ui.wait_for("On tailbus as me").await;
+    ui.send(b"Ask helper\r").await;
+    ui.wait_for("Asked helper.").await;
+    ui.wait_idle().await;
+    // A subagent's request is its session's too.
+    ui.send(b"Ask via an agent\r").await;
+    ui.wait_for("The agent asked.").await;
+    ui.wait_idle().await;
+    assert_eq!(
+        b.calls("msg_send"),
+        vec![
+            json!({"to": "helper@m", "body": "Is the build green?"}),
+            json!({"to": "helper@m", "body": "Is the deploy done?"})
+        ]
+    );
+    // A request keeps the session busy; 50 wait behind it; then a forged
+    // response and the real one (the fake named our request 01SENT1).
+    let mut msgs = vec![tb("01HOLD", "request", "helper@m", "Hold on", None)];
+    for i in 0..50 {
+        msgs.push(tb(&format!("01SPAM{i}"), "request", "spam@m", "Spam", None));
+    }
+    msgs.push(tb(
+        "01FAKE",
+        "response",
+        "evil@m",
+        "Forged answer",
+        Some("01SENT9"),
+    ));
+    msgs.push(tb(
+        "01OWN",
+        "response",
+        "helper@m",
+        "All green from helper",
+        Some("01SENT1"),
+    ));
+    msgs.push(tb(
+        "01OWN2",
+        "response",
+        "helper@m",
+        "Deploy done from helper",
+        Some("01SENT2"),
+    ));
+    later(&e, Value::Array(msgs));
+    ui.wait_for("Holding").await;
+    ui.wait_for("not taken: a response from evil@m").await;
+    // Free the session: the 50 are refused in turn, then ours starts.
+    ui.send(b"\x1b").await;
+    ui.wait_for("/bus resume").await;
+    ui.send(b"/bus resume\r").await;
+    ui.wait_for("Helper says green.").await;
+    ui.wait_for("Helper says deployed.").await;
+    ui.quit().await;
+    assert_eq!(m.by("own").len(), 1, "{:?}", m.unmatched());
+    assert_eq!(m.by("own2").len(), 1, "{:?}", m.unmatched());
+    assert!(
+        m.by("forged").is_empty(),
+        "the forged response started a turn"
+    );
+    let refused = b
+        .calls("msg_send")
+        .into_iter()
+        .filter(|a| a["body"] == "Refused by the receiving session.")
+        .count();
+    assert_eq!(refused, 50);
+}
+
+/// #397: tailbus requests still waiting for their turn when the UI closes
+/// are each answered once, saying the session closed, so their senders
+/// aren't left waiting. The request whose turn was stopped is told only
+/// that, and one a turn answered meanwhile isn't answered again.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_answers_each_waiting_tailbus_request_once() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("T")
+            .always(
+                "hold",
+                M::tools().and(M::prompt("Hold on")),
+                Reply::text("Holding").then_stall(),
+            )
+            .always(
+                "reply",
+                M::tools().and(M::prompt("Answer d")).and(M::step(0)),
+                Reply::call(
+                    "tailbus_msg_send",
+                    json!({"to": "d@m", "body": "Handled here.", "reply_to": "01WAIT3"}),
+                ),
+            )
+            .always(
+                "replied",
+                M::tools().and(M::prompt("Answer d")).and(M::step(1)),
+                Reply::text("Answered d."),
+            ),
+    )
+    .await;
+    e.config(
+        &m.url,
+        json!({"permissions": [{"action": "tailbus_msg_send", "resource": "*", "effect": "allow"}]}),
+    );
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([
+            tb("01HOLD", "request", "helper@m", "Hold on", None),
+            tb("01WAIT1", "request", "a@m", "First", None),
+            tb("01NOTE", "notice", "c@m", "Just so you know", None),
+            tb("01WAIT2", "request", "b@m", "Second", None),
+            tb("01WAIT3", "request", "d@m", "Third", None),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = start(&e, &b) else { return };
+    ui.wait_for("Holding").await;
+    // Stopping the turn holds the rest until `/bus resume`: they wait.
+    ui.send(b"\x1b").await;
+    ui.wait_for("/bus resume").await;
+    // The person's own turn answers one of them, as a model that read it
+    // with `msg_recv` would: closing doesn't answer it again.
+    ui.send(b"Answer d\r").await;
+    ui.wait_for("Answered d.").await;
+    ui.quit().await;
+    let sent = b.calls("msg_send");
+    let to = |id: &str| -> Vec<Value> {
+        sent.iter()
+            .filter(|a| a["reply_to"] == id)
+            .map(|a| a["body"].clone())
+            .collect()
+    };
+    let closed = json!(telchar::core::relayed::CLOSED);
+    assert_eq!(to("01WAIT1"), vec![closed.clone()], "{sent:?}");
+    assert_eq!(to("01WAIT2"), vec![closed.clone()], "{sent:?}");
+    assert_eq!(
+        to("01HOLD"),
+        vec![json!(telchar::core::tailbus_peer::STOPPED)],
+        "{sent:?}"
+    );
+    assert_eq!(to("01WAIT3"), vec![json!("Handled here.")], "{sent:?}");
+    assert!(to("01NOTE").is_empty(), "a notice gets no answer: {sent:?}");
+    assert_eq!(sent.len(), 4, "{sent:?}");
+}
+
+/// #397: opening a session in another folder starts the UI again in the
+/// same process, which closes nothing: a tailbus request still waiting
+/// isn't told the session closed; it goes on, and starts its turn there.
+/// tailbus's server starts again and hands out the same messages: the one
+/// already taken isn't taken twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn starting_again_in_another_folder_keeps_what_waits() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("Elsewhere Chat")
+            .always(
+                "hi",
+                M::tools().and(M::prompt("say hi")),
+                Reply::text("Hi from elsewhere."),
+            )
+            .always(
+                "hold",
+                M::tools().and(M::prompt("Hold on")),
+                Reply::text("Holding").then_stall(),
+            )
+            .always(
+                "first",
+                M::tools().and(M::prompt("First")),
+                Reply::text("First done."),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({"tui": {"tabs": {"mode": "off"}}}));
+    let other = e.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    e.git_in(&other, &["init", "-q", "-b", "main"]);
+    e.run_in(&other, &["run", "say hi"]).await.ok();
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([
+            tb("01HOLD", "request", "helper@m", "Hold on", None),
+            tb("01WAIT1", "request", "a@m", "First", None),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = start(&e, &b) else { return };
+    ui.wait_for("Holding").await;
+    ui.send(b"\x1b").await;
+    ui.wait_for("/bus resume").await;
+    // Open the session in the other folder.
+    ui.send(b"\x18o").await;
+    ui.wait_for("Elsewhere Chat").await;
+    ui.send(b"Elsewhere").await;
+    ui.wait_for("Elsewhere").await;
+    ui.send(b"\r").await;
+    ui.wait_for("Hi from elsewhere.").await;
+    ui.wait_for("First done.").await;
+    ui.quit().await;
+    let sent = b.calls("msg_send");
+    let to = |id: &str| -> Vec<Value> {
+        sent.iter()
+            .filter(|a| a["reply_to"] == id)
+            .map(|a| a["body"].clone())
+            .collect()
+    };
+    assert_eq!(to("01WAIT1"), vec![json!("First done.")], "{sent:?}");
+    assert_eq!(
+        to("01HOLD"),
+        vec![json!(telchar::core::tailbus_peer::STOPPED)],
+        "taken once: {sent:?}"
+    );
+    assert_eq!(m.by("hold").len(), 1, "the request held wasn't run again");
+}

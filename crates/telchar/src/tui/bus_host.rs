@@ -192,12 +192,18 @@ impl Runner {
                 }
                 // Too far along its chain, or too many waiting: no turn
                 // (D125). A request is answered at once; a response is
-                // shown, as a progress note is.
+                // shown, as a progress note is. A response to this
+                // session's own request is never turned away by the cap:
+                // the broker sends one only to the session that asked,
+                // once (#397).
+                let own = m.kind == Kind::Response
+                    && relayed::own_response(&bus::Transport, None, m.reply_to.as_deref());
                 let refusal = relayed::refuse_arrival(
                     &m.from_name,
                     m.kind.as_str(),
                     Some(m.hop),
                     self.relayed_waiting(),
+                    own,
                 );
                 if let Some((why, line)) = refusal {
                     let first = m.body.lines().next().unwrap_or("");

@@ -524,6 +524,26 @@ impl crate::relayed::Transport for Transport {
                 .is_none_or(|r| r.is_null() || r.as_str() == Some(""))
     }
 
+    /// The request a successful `msg_send` on the session's tailbus server
+    /// sent (#397), from its result ([`sent_request`]): tailbus delivers a
+    /// message with any `reply_to` its sender wrote, so the session keeps
+    /// its own list of the requests it waits on.
+    fn mcp_sent(
+        &self,
+        session: &crate::session::Session,
+        call: &crate::relayed::McpCall<'_>,
+        result: &Value,
+    ) -> Vec<String> {
+        if session.tailbus_server() != Some(call.server)
+            || call.tool != "msg_send"
+            || call.args.get("progress").and_then(Value::as_bool) == Some(true)
+        {
+            return Vec::new();
+        }
+        let request = self.mcp_request(session, call);
+        sent_request(result, request).into_iter().collect()
+    }
+
     /// The request with `hop` added, only when the server's `msg_send`
     /// says it takes one (D125's ask of tailbus): until then, tailbus
     /// carries no count, and the agent that gets the request counts it
@@ -546,6 +566,44 @@ impl crate::relayed::Transport for Transport {
         args.as_object_mut()?.insert("hop".into(), hop.into());
         Some(args)
     }
+}
+
+/// The id of the request a successful `msg_send` sent, from its result:
+/// tailbus says "Sent ID to NAME: STATE." and, for a request, "It's a
+/// request" (a reply that asks something back is one too). That wording is
+/// tailbus's `format::sent` (`src/format.rs` in tailbus 1.0.1), copied
+/// word for word in `tailbus_peer_tests::a_sent_request_is_read_from_msg_sends_result`:
+/// if tailbus changes it, update both. It fails closed: a result it can't
+/// read records nothing, and a response to that request waits under the
+/// cap like any other message. A result that
+/// says neither (an older tailbus) is a request when the call had no
+/// `reply_to` (`new_request`). `None` for anything else, a failed call
+/// included.
+pub fn sent_request(result: &Value, new_request: bool) -> Option<String> {
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let text: String = result
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let rest = text.trim_start().strip_prefix("Sent ")?;
+    let (id, _) = rest.split_once(" to ")?;
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let request = if text.contains("It's a request") {
+        true
+    } else if text.contains("It's a ") {
+        false
+    } else {
+        new_request
+    };
+    request.then(|| id.to_string())
 }
 
 /// The model's copy of tool `remote`'s input schema on server `server`,

@@ -481,6 +481,15 @@ impl crate::relayed::Transport for Transport {
         "bus"
     }
 
+    /// Yes (#397): the broker takes a response only from the session a
+    /// request was sent to, sends it only to the session that sent the
+    /// request, and only once (`broker::send`), so a response the bus
+    /// delivers always answers one of the receiving session's requests,
+    /// even one sent before the session was last opened.
+    fn vouches_replies(&self) -> bool {
+        true
+    }
+
     /// A stored prompt [`unframe`] reads: when its first line was the place
     /// line Telchar wrote (the frame built again with it as the place, by
     /// the rules it was stored by, is the stored text byte for byte), that

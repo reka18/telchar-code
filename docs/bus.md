@@ -340,8 +340,12 @@ is.
   most 50 wait: past that, a request is answered at once ("Not taken: this
   session has 50 messages from other agents waiting, which looks like a
   loop. Try again later.") and a response is shown without a turn, as a
-  progress note is. Turns you start yourself are never counted or held up
-  ([D125](decisions/d125.md)).
+  progress note is. A response to a request your session sent is never
+  turned away, however many wait: it waits its turn, in order, like any
+  other message, since your session is waiting for it. Only the broker
+  sends a response, only to the session that sent the request, once, so
+  nothing else can pass for one. Turns you start yourself are never
+  counted or held up ([D125](decisions/d125.md), #397).
 - The broker keeps at most 10,000 unhandled messages and 128 connections.
 - Messages expire after 7 days, handled or not.
 

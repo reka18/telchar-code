@@ -16,6 +16,10 @@ two seconds after the inbox was.
 A tool named in $FAKE_TAILBUS_FAIL (comma-separated) fails: its call is
 logged, and answered with isError.
 
+A msg_send with no reply_to (a new request) answers as tailbus does,
+"Sent 01SENT<n> to NAME: stored. It's a request, …"; any other call
+answers "ok NAME".
+
 With $FAKE_TAILBUS_HOP set, msg_send's input schema lists a `hop`
 argument, as a tailbus that carries a chain's hop count would (D125)."""
 import json, os, sys, time
@@ -33,6 +37,7 @@ taken_at = None
 later_taken = False
 queued = []
 asks = 0
+sent = 0
 
 def log(entry):
     if LOG:
@@ -102,6 +107,11 @@ for line in sys.stdin:
                                "body": "", "reply_to": ask_id, "expects_reply": False,
                                "ext": {"answer": json.loads(ON_ASK)}, "owner": None})
             send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "Sent to helper@m: stored. Ask id: %s. The answer comes back as a message of kind \"answer\"." % ask_id}]}})
+        elif name == "msg_send" and not args.get("reply_to") and not args.get("progress"):
+            # A new request: tailbus's own words, with an id (#397).
+            sent += 1
+            text = "Sent 01SENT%d to %s: stored. It's a request, so they'll answer it." % (sent, args.get("to"))
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}]}})
         else:
             send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "ok " + name}]}})
     elif mid is not None:
