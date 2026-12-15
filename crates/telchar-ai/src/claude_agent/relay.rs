@@ -437,11 +437,8 @@ pub const EVERY_POWERSHELL_COMMAND: &str = "every PowerShell command";
 /// (#359).
 pub const EVERY_ADDRESS: &str = "every web address";
 
-/// What `WebSearch`, which takes no limit, allows, as its line says it
-/// (#359).
-pub const EVERY_SEARCH: &str = "every web search";
-
-/// What `Skill` or `Skill(*)` allows, as its line says it (#359).
+/// What `Skill` or `Skill(*)` (or older Claude Code's `SlashCommand`)
+/// allows, as its line says it (#359).
 pub const EVERY_SKILL: &str = "every skill";
 
 /// What `mcp__<server>` or `mcp__<server>__*` allows, as its line says it,
@@ -466,35 +463,53 @@ const FILE_TOOLS: &[&str] = &[
 ];
 
 /// What a suggested allow rule with no limit covers, in the words its line
-/// ends with; None for a rule with a limit. These are, in Claude Code's
-/// syntax:
+/// ends with; None for a rule with a limit. A rule with no limit is one
+/// that could be limited but isn't, in Claude Code's syntax:
 /// - a file tool's ([`FILE_TOOLS`]) with no path: every file, anywhere
 ///   ([`EVERYWHERE`], #301);
-/// - `Bash` or `Bash(*)`, `PowerShell` or `PowerShell(*)`: every command
-///   ([`EVERY_COMMAND`], [`EVERY_POWERSHELL_COMMAND`], #359);
-/// - `WebFetch` or `WebFetch(domain:*)`: every web address
-///   ([`EVERY_ADDRESS`]); `WebSearch`, which takes no limit
-///   ([`EVERY_SEARCH`]); `Skill` or `Skill(*)` ([`EVERY_SKILL`]);
+/// - `Bash`, `PowerShell`, `Skill` (older `SlashCommand`) alone or with
+///   `*` ([`EVERY_COMMAND`], [`EVERY_POWERSHELL_COMMAND`], [`EVERY_SKILL`],
+///   #359);
+/// - `WebFetch` alone, with `*` or with `domain:*`: every web address
+///   ([`EVERY_ADDRESS`]);
 /// - `mcp__<server>` or `mcp__<server>__*`: every tool on that server
 ///   ([`EVERY_MCP_TOOL`], [`mcp_server`]).
+///
+/// `*` stands for any content made only of `*` and `:` with a `*` in it
+/// (`**`, `:*`), and a tool name that carries its content in parentheses
+/// (`Bash(*)` as the name) is read as [`says_unlimited`] reads a line. A
+/// tool whose rule can't take a limit (`WebSearch`, one MCP tool) has a
+/// limit already: the tool.
 pub fn unlimited(rule: &Value) -> Option<String> {
-    let tool = rule["toolName"].as_str()?;
+    let name = rule["toolName"].as_str()?;
     let content = rule["ruleContent"]
         .as_str()
         .map(str::trim)
         .unwrap_or_default();
+    // The content in the name: `{"toolName": "Bash(*)"}`.
+    let (tool, content) = match name.split_once('(') {
+        Some((tool, c)) if content.is_empty() => (tool, c.strip_suffix(')')?.trim()),
+        _ => (name, content),
+    };
     if FILE_TOOLS.contains(&tool) {
         return content.is_empty().then(|| EVERYWHERE.to_string());
     }
-    // `Tool(*)` is the bare `Tool` (Claude Code's syntax); spaces around a
-    // `domain:` colon are ignored.
-    let all = content.is_empty() || content == "*";
+    let all = content.is_empty() || every_one(content);
     let words = match tool {
         "Bash" if all => EVERY_COMMAND,
         "PowerShell" if all => EVERY_POWERSHELL_COMMAND,
-        "WebFetch" if content.is_empty() || content.replace(' ', "") == "domain:*" => EVERY_ADDRESS,
-        "WebSearch" if all => EVERY_SEARCH,
-        "Skill" if all => EVERY_SKILL,
+        "Skill" | "SlashCommand" if all => EVERY_SKILL,
+        // Spaces around the colon are ignored, and a trailing `.` is
+        // stripped from the domain, as Claude Code does.
+        "WebFetch"
+            if all
+                || content
+                    .replace(' ', "")
+                    .strip_prefix("domain:")
+                    .is_some_and(|d| every_one(d.trim_end_matches('.'))) =>
+        {
+            EVERY_ADDRESS
+        }
         _ if content.is_empty() => {
             return mcp_server(tool).map(|s| format!("{EVERY_MCP_TOOL} {s}"));
         }
@@ -503,17 +518,24 @@ pub fn unlimited(rule: &Value) -> Option<String> {
     Some(words.to_string())
 }
 
+/// Whether a rule's content matches everything: only `*` and `:`, with a
+/// `*` in it (`*`, `**`, `:*`). A lone `:` is a command of its own.
+fn every_one(content: &str) -> bool {
+    content.contains('*') && content.chars().all(|c| c == '*' || c == ':')
+}
+
 /// The server an MCP allow rule covers whole, as Claude Code reads it:
-/// `mcp__<server>__*` (the server's whole name, `__` in it included), or
-/// `mcp__<server>` with no `__` after the server. None for one tool
-/// (`mcp__s__t`), some of a server's tools (`mcp__s__get_*`), or a rule
-/// Claude Code skips as an allow rule (`mcp__*`, a glob in the server).
+/// `mcp__<server>__*` (or `__**`: the server's whole name, `__` in it
+/// included), or `mcp__<server>` with no `__` after the server. None for
+/// one tool (`mcp__s__t`), some of a server's tools (`mcp__s__get_*`), or
+/// a rule Claude Code skips as an allow rule (`mcp__*`, a glob in the
+/// server).
 fn mcp_server(tool: &str) -> Option<&str> {
     let rest = tool.strip_prefix("mcp__")?;
-    let server = match rest.strip_suffix("__*") {
-        Some(s) => s,
-        None if !rest.contains("__") => rest,
-        None => return None,
+    let server = match rest.rsplit_once("__") {
+        Some((s, t)) if !t.is_empty() && t.chars().all(|c| c == '*') => s,
+        Some(_) => return None,
+        None => rest,
     };
     (!server.is_empty() && !server.contains(['*', '?', '['])).then_some(server)
 }
@@ -1696,7 +1718,7 @@ mod tests {
             saves(std::slice::from_ref(&allow)),
             vec![
                 "in this project: allow Bash(npm test:*)",
-                "in this project: allow WebSearch, every web search"
+                "in this project: allow WebSearch"
             ]
         );
         // addDirectories: shown as "add folder …", sent.
@@ -2163,7 +2185,7 @@ mod tests {
         let lines = vec![
             "in this project: allow Bash(npm test:*)",
             "in this project: add folder /w/lib",
-            "in every folder: allow WebSearch, every web search",
+            "in every folder: allow WebSearch",
             "in every folder: allow Read(//w/**), everything in the folder /w",
         ];
         assert_eq!(ask_of(&req).save, lines);
@@ -2190,7 +2212,7 @@ mod tests {
             vec![
                 "for this session: allow Bash(npm test:*)",
                 "for this session: add folder /w/lib",
-                "for this session: allow WebSearch, every web search",
+                "for this session: allow WebSearch",
                 "for this session: allow Read(//w/**), everything in the folder /w",
             ]
         );

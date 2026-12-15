@@ -599,11 +599,13 @@ them, such as its MCP servers).
   ([#301](https://github.com/reka18/telchar-code/issues/301)). Other
   tools' rules with no limit are treated the same way, each line saying
   what it covers: `Bash` or `Bash(*)`, `every shell command`;
-  `PowerShell` or `PowerShell(*)`, `every PowerShell command`; `WebFetch`
-  or `WebFetch(domain:*)`, `every web address`; `WebSearch`, `every web
-  search`; `Skill` or `Skill(*)`, `every skill`; and an MCP rule for a
-  whole server, `mcp__github` or `mcp__github__*`, `every tool on the MCP
-  server github`. A plugin's answer never saves one of these either
+  `PowerShell` or `PowerShell(*)`, `every PowerShell command`; `WebFetch`,
+  `WebFetch(*)` or `WebFetch(domain:*)`, `every web address`; `Skill` (or
+  older `SlashCommand`) or `Skill(*)`, `every skill`; and an MCP rule for
+  a whole server, `mcp__github` or `mcp__github__*`, `every tool on the
+  MCP server github`. A rule for one tool that takes no limit, such as
+  `WebSearch` or `mcp__github__search_issues`, is unchanged. A plugin's
+  answer never saves a rule with no limit either
   ([#359](https://github.com/reka18/telchar-code/issues/359)). Anything else
   Claude Code suggests, such as switching its permission mode or removing
   or replacing rules, is neither shown nor applied. **When it suggests

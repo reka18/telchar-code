@@ -1776,10 +1776,12 @@ fn unlimited_rules() -> Vec<Value> {
         json!({"toolName": "Bash"}),
         json!({"toolName": "Bash", "ruleContent": "*"}),
         json!({"toolName": "PowerShell"}),
+        json!({"toolName": "PowerShell", "ruleContent": "*"}),
         json!({"toolName": "WebFetch"}),
         json!({"toolName": "WebFetch", "ruleContent": "domain:*"}),
-        json!({"toolName": "WebSearch"}),
+        json!({"toolName": "WebFetch", "ruleContent": "domain: *"}),
         json!({"toolName": "Skill"}),
+        json!({"toolName": "Skill", "ruleContent": "*"}),
         json!({"toolName": "mcp__github"}),
         json!({"toolName": "mcp__github__*"}),
     ]

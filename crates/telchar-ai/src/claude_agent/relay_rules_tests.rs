@@ -805,6 +805,15 @@ fn a_bare_file_rule_says_it_is_every_file_anywhere() {
         ask.save
     );
     assert!(ask.saves_unlimited());
+    // A path of only spaces is no path: every file too (#359).
+    let blank = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+        "rules": [rule("Read", " ")]}]);
+    assert_eq!(
+        saves(blank.as_array().unwrap()),
+        [format!("in this project: allow Read( ), {EVERYWHERE}")]
+    );
+    assert!(saves_unlimited(blank.as_array().unwrap()));
+    assert!(without_unlimited(blank.as_array().unwrap()).is_empty());
     // Another tool's bare rule gets no such words, and isn't every file;
     // nor is a rule with a path, or a bare deny.
     let other = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
@@ -903,9 +912,31 @@ fn unlimited_cases() -> Vec<(Value, String)> {
         (json!({"toolName": "WebFetch"}), EVERY_ADDRESS.to_string()),
         (rule("WebFetch", "domain:*"), EVERY_ADDRESS.to_string()),
         (rule("WebFetch", "domain: *"), EVERY_ADDRESS.to_string()),
-        (json!({"toolName": "WebSearch"}), EVERY_SEARCH.to_string()),
+        (rule("Bash", "**"), EVERY_COMMAND.to_string()),
+        (rule("Bash", ":*"), EVERY_COMMAND.to_string()),
+        (json!({"toolName": "Bash(*)"}), EVERY_COMMAND.to_string()),
+        (
+            rule("PowerShell", "**"),
+            EVERY_POWERSHELL_COMMAND.to_string(),
+        ),
+        (
+            rule("PowerShell", ":*"),
+            EVERY_POWERSHELL_COMMAND.to_string(),
+        ),
+        (rule("WebFetch", "*"), EVERY_ADDRESS.to_string()),
+        (rule("WebFetch", "domain:*."), EVERY_ADDRESS.to_string()),
+        (
+            json!({"toolName": "WebFetch(domain:*)"}),
+            EVERY_ADDRESS.to_string(),
+        ),
         (json!({"toolName": "Skill"}), EVERY_SKILL.to_string()),
         (rule("Skill", "*"), EVERY_SKILL.to_string()),
+        (json!({"toolName": "SlashCommand"}), EVERY_SKILL.to_string()),
+        (rule("SlashCommand", "*"), EVERY_SKILL.to_string()),
+        (
+            json!({"toolName": "mcp__github__**"}),
+            format!("{EVERY_MCP_TOOL} github"),
+        ),
         (
             json!({"toolName": "mcp__github"}),
             format!("{EVERY_MCP_TOOL} github"),
@@ -963,7 +994,13 @@ fn a_rule_with_no_limit_says_what_it_covers() {
         json!({"toolName": "mcp__*"}),
         json!({"toolName": "mcp__g*__*"}),
         json!({"toolName": "mcp__"}),
+        json!({"toolName": "mcp__github__"}),
         json!({"toolName": "TodoWrite"}),
+        json!({"toolName": "WebSearch"}),
+        rule("Bash", ":"),
+        rule("WebFetch", "domain:*.example.com."),
+        rule("Skill", "commit:*"),
+        json!({"toolName": "Bash(npm test:*)"}),
     ] {
         let text = rule_text(&r).unwrap();
         let s = json!([{"type": "addRules", "behavior": "allow",

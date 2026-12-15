@@ -303,6 +303,11 @@ pub(super) fn fitted_rule(line: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
+/// The fewest characters a rule with no limit's line keeps of where it
+/// applies, "…" included: `in this project…`, `in every folder…`, `for
+/// this session…` all keep their start.
+const UNLIMITED_AT: usize = 16;
+
 /// The most rows a rule with no limit takes (#301, #359), unless its rule
 /// and words alone need more.
 const UNLIMITED_ROWS: usize = 3;
@@ -312,7 +317,8 @@ const UNLIMITED_ROWS: usize = 3;
 /// command`, #301, #359), in rows of `inner` columns: `allow`, the rule
 /// and its words are always shown whole; only where it applies (the part
 /// before `: `) loses its end to "…" when the line needs more than
-/// [`UNLIMITED_ROWS`] rows. None for any other line.
+/// [`UNLIMITED_ROWS`] rows, keeping at least its first row's worth. None
+/// for any other line.
 fn unlimited_rule(line: &str, inner: usize) -> Option<Vec<String>> {
     let (at, rule) = line.split_once(": allow ")?;
     if !telchar_ai::claude_agent::relay::says_unlimited(rule) {
@@ -321,7 +327,11 @@ fn unlimited_rule(line: &str, inner: usize) -> Option<Vec<String>> {
     let rule = format!("allow {rule}");
     let at: Vec<char> = at.chars().collect();
     let cap = inner * UNLIMITED_ROWS;
-    let room = cap.saturating_sub(rule.chars().count() + 2);
+    // When the rule and words alone (nearly) fill the rows, where it
+    // applies still keeps its start ([`UNLIMITED_AT`]), within one row.
+    let room = cap
+        .saturating_sub(rule.chars().count() + 2)
+        .max(UNLIMITED_AT.min(inner.saturating_sub(2)));
     let at: String = if at.len() <= room {
         at.iter().collect()
     } else {
@@ -3776,7 +3786,8 @@ mod tests {
             "allow Bash, every shell command",
             "allow PowerShell(*), every PowerShell command",
             "allow WebFetch(domain:*), every web address",
-            "allow WebSearch, every web search",
+            "allow Bash(**), every shell command",
+            "allow Skill, every skill",
             "allow mcp__github, every tool on the MCP server github",
         ] {
             let full = format!("{line}{}", rule.trim_start_matches("allow"));
@@ -3788,6 +3799,17 @@ mod tests {
                 assert!(rows.len() <= 3, "{inner}: {rows:?}");
             }
         }
+        // A rule and words that alone need more than three rows: all of
+        // them shown, and where it applies keeps its start
+        // ([`super::UNLIMITED_AT`]), not cut to nothing.
+        let rule = "allow mcp__plugin_my-plugin_database-tools__*, \
+                    every tool on the MCP server plugin_my-plugin_database-tools";
+        let full = format!("{line}{}", rule.trim_start_matches("allow"));
+        let rows = super::fitted_rule(&full, 26);
+        let joined: String = rows.iter().map(|r| &r[2..]).collect();
+        assert_eq!(joined, format!("in this project…: {rule}"), "{rows:?}");
+        assert!(rows.iter().all(|r| r.chars().count() <= 26), "{rows:?}");
+        assert_eq!(rows[0], "  in this project…: allow ", "{rows:?}");
     }
 
     /// D108: when only "for this session" can be answered, option 2 says
