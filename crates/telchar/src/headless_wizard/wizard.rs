@@ -13,7 +13,11 @@
 //! when the classifier is on another provider that needs a sign-in
 //! (D113, [`classifier_step`]).
 //! Esc goes back a screen; Enter checks the screen's answers and goes on.
+//! Leaving with answers given (Ctrl-C anywhere, Esc on the first screen)
+//! asks first, and the answers so far are kept as a draft in the agent's
+//! folder, never with a key ([`super::draft`], #404).
 
+use super::draft::{self, Draft};
 use super::save::{ClassifierLogin, Cred, Plan, Removal, SignPlan};
 use super::signing::SecretKey;
 use crate::cli::Secret;
@@ -141,6 +145,24 @@ pub trait Backend {
     /// What the user's entry for `provider` has that the agent's copy
     /// leaves out, by name (#274).
     fn own_copy(&self, provider: &str) -> Option<agents::OwnCopy>;
+    /// Each of the gateway's API routes tried with one small request to
+    /// the chosen model: the route, and whether it answered (#405). Empty:
+    /// nothing to try (not a gateway, or no new key).
+    fn routes(&self, _a: &Answers, _cred: &Cred) -> Vec<(String, Result<String, String>)> {
+        Vec::new()
+    }
+    /// Agent `name`'s wizard draft, if there's one (#404).
+    fn draft(&self, name: &str) -> Option<Draft> {
+        draft::read(&self.root(), name)
+    }
+    /// Keep `d` as its agent's draft.
+    fn keep_draft(&self, d: &Draft) -> Result<(), String> {
+        draft::write(&self.root(), d)
+    }
+    /// Remove agent `name`'s draft.
+    fn drop_draft(&self, name: &str) {
+        draft::remove(&self.root(), name)
+    }
 }
 
 /// How an agent signs in to auto mode's classifier's provider (D113).
@@ -190,6 +212,9 @@ pub enum Screen {
     Method,
     Credential,
     Model,
+    /// A gateway's API route, when more than one answered or none did
+    /// (#405).
+    Route,
     Effort,
     Mode,
     Permissions,
@@ -216,6 +241,7 @@ impl Screen {
             | Screen::Method
             | Screen::Credential
             | Screen::Model
+            | Screen::Route
             | Screen::Effort => 4,
             Screen::Mode => 5,
             Screen::Permissions => 6,
@@ -235,6 +261,7 @@ impl Screen {
             Screen::Method => "Provider: how it signs in",
             Screen::Credential => "Provider: its sign-in",
             Screen::Model => "Provider: model",
+            Screen::Route => "Provider: the gateway's API route",
             Screen::Effort => "Provider: effort",
             Screen::Mode => "Agent and mode",
             Screen::Permissions => "What it may do without asking",
@@ -264,6 +291,9 @@ pub enum Action {
     Save(Box<Plan>),
     /// Leave the done screen.
     Close,
+    /// Start its service, stopped after its test request failed (#405):
+    /// then [`Wizard::service_started`].
+    StartService,
 }
 
 /// Where the credential comes from.
@@ -463,6 +493,17 @@ pub struct Outcome {
     pub answer: Option<Result<String, String>>,
     /// Its log's tail, when something failed.
     pub log: String,
+    /// The test request's own turn failed, so its service was stopped:
+    /// whether that worked (#405). None: not stopped (it answered, or no
+    /// answer came, which isn't its turn failing).
+    pub stop: Option<Result<(), String>>,
+}
+
+impl Outcome {
+    /// Its service is stopped now.
+    pub fn stopped(&self) -> bool {
+        matches!(self.stop, Some(Ok(())))
+    }
 }
 
 pub struct Wizard {
@@ -541,6 +582,52 @@ pub struct Wizard {
     own_key: Option<agents::ConfigKey>,
     /// The sign-in drafted is that key, saved in its store (#274).
     pub cred_from_config: bool,
+    /// The answers it started with: a draft is kept once they change.
+    start: Answers,
+    /// Asking "Leave without saving? (y/n)" (#404).
+    pub leaving: bool,
+    /// A draft of this agent's answers, offered for resuming (#404).
+    pub offer: Option<Draft>,
+    /// The draft offer was answered (or there was none to make).
+    draft_answered: bool,
+    /// The agent this wizard keeps its draft for.
+    pub drafted: Option<String>,
+    /// Why the model list failed, on the model screen: its choices are
+    /// then re-entering the key, trying again, or typing the id (#404).
+    pub list_failed: Option<String>,
+    /// Typing the model's id after the list failed.
+    pub typing_id: bool,
+    /// The key the list failed for on the key step: Enter with nothing
+    /// pasted goes on with it.
+    failed_cred: Option<Cred>,
+    /// The list fetched when the key was checked, for the model screen.
+    prefetched: Option<Vec<ModelRow>>,
+    /// Pre-filled from an answers file (`--answers`): straight to the
+    /// sign-in, then the review. Esc ends it.
+    pub quick: bool,
+    /// The answers file's answers, when it was given (#404).
+    from_file: Option<Answers>,
+    /// The gateway's API routes as tried, and whether each answered
+    /// (#405).
+    pub routes: Vec<(String, Result<String, String>)>,
+}
+
+/// A choice on the model screen after the list failed (#404).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListChoice {
+    ReKey,
+    Retry,
+    TypeId,
+}
+
+impl ListChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            ListChoice::ReKey => "re-enter the key",
+            ListChoice::Retry => "try again",
+            ListChoice::TypeId => "type the model's id",
+        }
+    }
 }
 
 /// A row of the classifier's way-in list.
@@ -1014,13 +1101,90 @@ impl Wizard {
         } else {
             Mode::New
         };
-        let mut a = existing.unwrap_or_else(|| Answers::new(name.unwrap_or("")));
-        let had_classifier = a.classifier_login.clone();
-        let had_key = match &a.signing {
+        let a = existing.unwrap_or_else(|| Answers::new(name.unwrap_or("")));
+        let had = a.clone();
+        let mut w = Wizard::build(b, mode, a, &had, None);
+        // A draft of this agent's answers: offered first (#404).
+        if let Some(n) = name {
+            w.offer_draft(b, n);
+        }
+        w
+    }
+
+    /// Agent `given.name`, its answers pre-filled from an answers file
+    /// (`--answers FILE`, the agent's `existing` answers when it's saved
+    /// already): straight to its sign-in, when it needs one, then the
+    /// review. Nothing is saved before the review.
+    pub fn from_file(b: &dyn Backend, mut given: Answers, existing: Option<Answers>) -> Wizard {
+        let mode = if existing.is_some() {
+            Mode::Update
+        } else {
+            Mode::New
+        };
+        let had = existing
+            .clone()
+            .unwrap_or_else(|| Answers::new(&given.name));
+        if mode == Mode::New {
+            // What another agent's file records of its own saved state
+            // isn't this one's.
+            given.classifier_login = None;
+            if matches!(given.signing, Signing::Agent { .. }) {
+                given.signing = Signing::default();
+            }
+        }
+        let file = given.clone();
+        let mut w = Wizard::build(b, mode, given, &had, Some(Screen::Review.step()));
+        w.from_file = Some(file);
+        w.start = had;
+        w.draft_answered = true;
+        w.quick = true;
+        let Some(p) = w.provider().cloned() else {
+            w.quick = false;
+            w.note =
+                "The answers file names no provider offered here: choose one at step 4.".into();
+            return w;
+        };
+        let had_draft = b.draft(&w.a.name).is_some();
+        if p.id == telchar_core::providers::bifrost::ID && w.a.base_url.is_none() {
+            // The gateway's URL first: the key is checked against it.
+            w.go(b, Screen::BaseUrl);
+        } else {
+            w.after_url(b, Some(p));
+        }
+        // A draft kept before is replaced by these answers: said (#404).
+        let name = w.a.name.clone();
+        if had_draft {
+            let said = format!(
+                "There was a draft of {name}'s answers: the answers file's replace it as you go on."
+            );
+            w.note = if w.note.is_empty() {
+                said
+            } else {
+                format!("{} {said}", w.note)
+            };
+        }
+        w
+    }
+
+    /// The wizard for answers `a` (`had`: the agent's saved answers, or
+    /// `a`), resumed from a draft that had reached step `resumed`.
+    fn build(
+        b: &dyn Backend,
+        mode: Mode,
+        mut a: Answers,
+        had: &Answers,
+        resumed: Option<usize>,
+    ) -> Wizard {
+        let had_classifier = had.classifier_login.clone();
+        let had_key = match &had.signing {
             Signing::Agent { subkey } => Some(subkey.clone()),
             _ => None,
         };
-        if mode == Mode::New {
+        let had_auto_mode = mode == Mode::Update && had.asks == Asks::AutoMode;
+        // A resumed draft has its own identity answers, and its deny rules
+        // once it got past them.
+        let permissions_done = resumed.is_some_and(|s| s > Screen::Permissions.step());
+        if mode == Mode::New && resumed.is_none() {
             a.git.name = b.git_default("user.name");
             a.git.email = b.git_default("user.email");
             a.signing = Signing::User {
@@ -1046,7 +1210,7 @@ impl Wizard {
                         action: action.to_string(),
                         resource: resource.to_string(),
                     },
-                    mode == Mode::New,
+                    mode == Mode::New && !permissions_done,
                 ));
             }
         }
@@ -1121,16 +1285,151 @@ impl Wizard {
             classifier_has: false,
             classifier_way_picked: false,
             had_classifier,
-            had_auto_mode: mode == Mode::Update && a.asks == Asks::AutoMode,
+            had_auto_mode,
             own_key: None,
             cred_from_config: false,
+            start: a.clone(),
+            leaving: false,
+            offer: None,
+            draft_answered: false,
+            drafted: None,
+            list_failed: None,
+            typing_id: false,
+            failed_cred: None,
+            prefetched: None,
+            quick: false,
+            from_file: None,
+            routes: Vec::new(),
             a,
         };
         if w.a.path.is_none() {
             w.a.path = Some(b.path());
         }
+        w.start = w.a.clone();
         w.enter(b, Screen::Name);
         w
+    }
+
+    /// Offer agent `name`'s draft, when there's one of this kind (#404).
+    fn offer_draft(&mut self, b: &dyn Backend, name: &str) {
+        if self.draft_answered {
+            return;
+        }
+        let update = self.mode == Mode::Update;
+        match b.draft(name).filter(|d| d.update == update) {
+            Some(d) => {
+                self.note = offer_text(&d);
+                self.offer = Some(d);
+            }
+            None => self.draft_answered = true,
+        }
+    }
+
+    /// A key while the draft is offered: `y` resumes it, `n` or Esc
+    /// starts afresh, Ctrl-C leaves; anything else waits for an answer.
+    fn offer_key(&mut self, k: KeyEvent, b: &dyn Backend) -> Action {
+        // Ctrl-C or Esc: leave, the draft kept as it is (nothing is
+        // answered yet, and nothing is written while it's offered).
+        let ctrl_c = k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c');
+        if ctrl_c || k.code == KeyCode::Esc {
+            return Action::Cancel;
+        }
+        match k.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => self.resume(b),
+            // n: start afresh, and the draft goes (the dashboard can't
+            // remove a new agent's draft).
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                if let Some(d) = self.offer.take() {
+                    b.drop_draft(&d.answers.name);
+                }
+                self.draft_answered = true;
+                self.note = "Starting afresh: the draft is deleted.".into();
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    /// Take up the offered draft: its answers on each screen, from the
+    /// first; the sign-in is asked again.
+    fn resume(&mut self, b: &dyn Backend) {
+        let Some(d) = self.offer.take() else {
+            return;
+        };
+        let had = if self.mode == Mode::Update {
+            self.start.clone()
+        } else {
+            Answers::new(&d.answers.name)
+        };
+        let mut w = Wizard::build(b, self.mode, d.answers.clone(), &had, Some(d.step));
+        w.start = self.start.clone();
+        w.draft_answered = true;
+        w.drafted = Some(d.answers.name.clone());
+        if self.to_review {
+            w.open_repositories(b);
+        }
+        w.note = format!(
+            "Resumed the draft (it had reached step {}: {}). Its answers are on each screen: Enter goes on. The sign-in is asked again.",
+            d.step, d.screen
+        );
+        *self = w;
+    }
+
+    /// Whether leaving now would lose answers.
+    fn has_answers(&self) -> bool {
+        self.a != self.start
+            || !self.history.is_empty()
+            || (self.mode == Mode::New && self.input.trim() != self.start.name)
+    }
+
+    /// Leave, or, with answers given, ask first (#404): staying is the
+    /// default.
+    fn ask_leave(&mut self, b: &dyn Backend) -> Action {
+        if !self.has_answers() {
+            return Action::Cancel;
+        }
+        self.keep_draft(b);
+        self.leaving = true;
+        self.note = match &self.drafted {
+            Some(n) => format!(
+                "Leave without saving? (y/n)  Your answers so far stay as a draft (never the key): telchar headless {n} offers it."
+            ),
+            None => "Leave without saving? (y/n)  Your answers so far are lost.".into(),
+        };
+        Action::None
+    }
+
+    /// Keep the answers so far as the agent's draft, once they differ
+    /// from what it started with (#404). Never the key: a draft is the
+    /// answers alone ([`super::draft`]).
+    fn keep_draft(&mut self, b: &dyn Backend) {
+        if self.offer.is_some() || self.screen == Screen::Done {
+            return;
+        }
+        let name = self.a.name.clone();
+        if !agents::valid_name(&name) || RESERVED.contains(&name.as_str()) {
+            return;
+        }
+        if self.mode == Mode::New && b.agents().contains(&name) {
+            return;
+        }
+        if self.a == self.start && self.drafted.is_none() {
+            return;
+        }
+        if let Some(old) = self.drafted.clone().filter(|o| *o != name) {
+            b.drop_draft(&old);
+            self.drafted = None;
+        }
+        let (step, _) = self.step();
+        let d = Draft::new(
+            self.mode == Mode::Update,
+            step,
+            self.screen.title(),
+            &self.a,
+        );
+        if b.keep_draft(&d).is_ok() {
+            self.drafted = Some(name);
+        }
     }
 
     /// Open on the repositories screen, then straight to the review (the
@@ -1261,8 +1560,18 @@ impl Wizard {
 
     /// Go to `s`, remembering this screen for Esc.
     fn go(&mut self, b: &dyn Backend, s: Screen) {
+        // From an answers file: past the sign-in, straight on (#404).
+        if self.quick {
+            match s {
+                Screen::Model if self.a.model.is_some() => return self.after_permissions(b),
+                Screen::Mode => return self.after_permissions(b),
+                Screen::Identity => return self.go(b, Screen::Review),
+                _ => {}
+            }
+        }
         self.history.push(self.screen);
         self.enter(b, s);
+        self.keep_draft(b);
     }
 
     /// Show `s`, with the draft's answers in its fields.
@@ -1273,6 +1582,9 @@ impl Wizard {
         self.own_key = self.a.provider.as_deref().and_then(|p| b.config_key(p));
         self.screen = s;
         self.note.clear();
+        self.list_failed = None;
+        self.typing_id = false;
+        let prefetched = self.prefetched.take();
         self.offered.clear();
         self.filter.clear();
         self.cursor = 0;
@@ -1339,26 +1651,31 @@ impl Wizard {
                     }
                 };
                 self.cred_text.clear();
+                self.failed_cred = None;
                 // Ready to paste or type the variable.
                 if matches!(self.source, Source::Paste | Source::EnvVar) {
                     self.row = 1;
                 }
             }
             Screen::Model => {
-                match b.models(&self.a, &self.cred) {
+                match prefetched.map_or_else(|| b.models(&self.a, &self.cred), Ok) {
                     Ok(m) => self.models = m,
                     Err(e) => {
+                        // Why, and what to do: re-enter the key, try
+                        // again, or type the id (#404).
                         self.models = Vec::new();
-                        self.note = e;
+                        self.list_failed = Some(shown_error(&e));
                     }
                 }
-                if self.models.is_empty() && self.note.is_empty() {
+                if self.models.is_empty() && self.list_failed.is_none() {
                     self.note = "No models listed: type the model's id and press Enter.".into();
                 }
                 if let Some(m) = &self.a.model {
                     match self.models.iter().position(|r| &r.id == m) {
                         Some(i) => self.cursor = i,
-                        None if self.models.is_empty() => self.filter = m.clone(),
+                        None if self.models.is_empty() && self.list_failed.is_none() => {
+                            self.filter = m.clone()
+                        }
                         None => {}
                     }
                 }
@@ -1383,6 +1700,8 @@ impl Wizard {
 
     /// Back a screen; leaving the first one cancels.
     fn back(&mut self, b: &dyn Backend) -> Action {
+        // Going back from an answers file's shortcut: every screen again.
+        self.quick = false;
         match self.history.pop() {
             Some(s) => {
                 self.enter(b, s);
@@ -1446,6 +1765,69 @@ impl Wizard {
         }
     }
 
+    /// Try the gateway's API routes with the chosen model (#405): one that
+    /// answers alone is used; with more than one, or none, the route
+    /// screen asks. True when it went there.
+    fn try_routes(&mut self, b: &dyn Backend) -> bool {
+        self.routes = b.routes(&self.a, &self.cred);
+        let ok: Vec<String> = self
+            .routes
+            .iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(n, _)| n.clone())
+            .collect();
+        match ok.as_slice() {
+            _ if self.routes.is_empty() => false,
+            [one] => {
+                self.a.api = Some(one.clone());
+                false
+            }
+            _ => {
+                self.go(b, Screen::Route);
+                let start = self
+                    .a
+                    .api
+                    .as_ref()
+                    .and_then(|a| ok.iter().position(|o| o == a))
+                    .or_else(|| (!ok.is_empty()).then_some(0));
+                if let Some(i) =
+                    start.and_then(|i| self.routes.iter().position(|(n, _)| *n == ok[i]))
+                {
+                    self.cursor = i;
+                }
+                true
+            }
+        }
+    }
+
+    /// What the route found says, when one answered alone.
+    fn route_said(&self) -> Option<String> {
+        let ok: Vec<&String> = self
+            .routes
+            .iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(n, _)| n)
+            .collect();
+        match ok.as_slice() {
+            [one] => Some(format!(
+                "The gateway answered on its {one} API route only: the agent uses it."
+            )),
+            _ => None,
+        }
+    }
+
+    /// The choices on the model screen after the list failed: re-entering
+    /// the key when it was given on a screen before, trying again, and
+    /// typing the model's id.
+    pub fn list_choices(&self) -> Vec<ListChoice> {
+        let mut v = Vec::new();
+        if self.history.contains(&Screen::Credential) {
+            v.push(ListChoice::ReKey);
+        }
+        v.extend([ListChoice::Retry, ListChoice::TypeId]);
+        v
+    }
+
     /// The models matching the filter.
     pub fn shown_models(&self) -> Vec<&ModelRow> {
         let f = self.filter.to_lowercase();
@@ -1464,16 +1846,48 @@ impl Wizard {
     }
 
     pub fn key(&mut self, k: KeyEvent, b: &dyn Backend) -> Action {
-        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
-            return Action::Cancel;
-        }
+        let ctrl_c = k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c');
         if self.screen == Screen::Done {
+            // A failed test request (#405): back to the provider step, or
+            // start its service anyway.
+            let stopped = self.outcome.as_ref().is_some_and(Outcome::stopped);
             return match k.code {
+                KeyCode::Char('b') if self.failed_test() => {
+                    self.back_to_provider(b);
+                    Action::None
+                }
+                KeyCode::Char('s') if stopped => Action::StartService,
                 KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => Action::Close,
+                _ if ctrl_c => Action::Close,
                 _ => Action::None,
             };
         }
+        if self.offer.is_some() {
+            return self.offer_key(k, b);
+        }
+        // Asking whether to leave: only `y` leaves; any other key stays.
+        if self.leaving {
+            self.leaving = false;
+            if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y'))
+                && !k.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                return Action::Cancel;
+            }
+            self.note = "Still here: nothing was lost.".into();
+            return Action::None;
+        }
+        // No single key leaves with answers given, a pasted Ctrl-C
+        // included: it asks first (#404).
+        if ctrl_c {
+            return self.ask_leave(b);
+        }
         if key_is(&k, KeyCode::Esc) {
+            if self.screen == Screen::Model && self.typing_id {
+                self.typing_id = false;
+                self.filter.clear();
+                self.cursor = 0;
+                return Action::None;
+            }
             if self.screen == Screen::Repository && self.repo_mode != RepoMode::List {
                 self.repo_mode = RepoMode::List;
                 self.input.clear();
@@ -1481,7 +1895,10 @@ impl Wizard {
                 self.note.clear();
                 return Action::None;
             }
-            return self.back(b);
+            return match self.back(b) {
+                Action::Cancel => self.ask_leave(b),
+                a => a,
+            };
         }
         match self.screen {
             Screen::Name | Screen::BaseUrl => self.text_key(k, b),
@@ -1497,6 +1914,7 @@ impl Wizard {
             | Screen::Method
             | Screen::ClassifierMethod
             | Screen::Model
+            | Screen::Route
             | Screen::Effort => self.pick_key(k, b),
             Screen::Credential
             | Screen::ClassifierSignIn
@@ -1585,7 +2003,12 @@ impl Wizard {
                         );
                         return;
                     }
-                    self.a.name = n;
+                    self.a.name = n.clone();
+                    // A draft kept under this name: offered first (#404).
+                    self.offer_draft(b, &n);
+                    if self.offer.is_some() {
+                        return;
+                    }
                 }
                 self.go(b, Screen::Folder);
             }
@@ -1599,6 +2022,10 @@ impl Wizard {
                 if host.is_none() {
                     self.note = format!("{u} isn't an http(s) URL");
                     return;
+                }
+                // Another gateway: its route is found again (#405).
+                if self.a.base_url.as_deref() != Some(u.as_str()) {
+                    self.a.api = None;
                 }
                 self.a.base_url = Some(u);
                 let p = self.provider().cloned();
@@ -1835,6 +2262,10 @@ impl Wizard {
             Screen::Method => self.provider().map_or(0, |p| p.methods.len()),
             // Its ways in, then skipping it.
             Screen::ClassifierMethod => self.classifier_choices().len(),
+            Screen::Model if self.list_failed.is_some() && !self.typing_id => {
+                self.list_choices().len()
+            }
+            Screen::Route => self.routes.len(),
             Screen::Model => self.shown_models().len(),
             Screen::Effort => self.efforts.len() + 1,
             _ => 0,
@@ -1849,6 +2280,13 @@ impl Wizard {
             KeyCode::PageUp => self.cursor = self.cursor.saturating_sub(10),
             KeyCode::PageDown => self.cursor = (self.cursor + 10).min(n.saturating_sub(1)),
             KeyCode::Enter => return self.choose(b),
+            // The list failed: nothing typed (a pasted key, say) goes in
+            // the filter until "type the model's id" is chosen (#404).
+            _ if self.screen == Screen::Model && self.list_failed.is_some() && !self.typing_id => {
+                if matches!(k.code, KeyCode::Char(_)) {
+                    self.note = "Choose with ↑↓ and Enter: nothing typed goes in here until you choose \"type the model's id\".".into();
+                }
+            }
             _ => {
                 let filters = matches!(self.screen, Screen::Provider | Screen::Model);
                 if filters && edit_text(&mut self.filter, &k) {
@@ -1877,6 +2315,7 @@ impl Wizard {
                     self.a.model = None;
                     self.a.effort = None;
                     self.a.base_url = None;
+                    self.a.api = None;
                     self.method = 0;
                     self.cred = Cred::None;
                     self.cred_from_config = false;
@@ -1922,6 +2361,25 @@ impl Wizard {
                     self.credential_given(b, Cred::None)
                 }
             },
+            Screen::Model if self.list_failed.is_some() && !self.typing_id => {
+                match self.list_choices().get(self.cursor) {
+                    Some(ListChoice::ReKey) => {
+                        // Back to the key step, as Esc would get there.
+                        while let Some(s) = self.history.pop() {
+                            if s == Screen::Credential {
+                                self.enter(b, s);
+                                break;
+                            }
+                        }
+                    }
+                    Some(ListChoice::Retry) => self.enter(b, Screen::Model),
+                    Some(ListChoice::TypeId) | None => {
+                        self.typing_id = true;
+                        self.cursor = 0;
+                        self.filter = self.a.model.clone().unwrap_or_default();
+                    }
+                }
+            }
             Screen::Model => {
                 let chosen = match self.shown_models().get(self.cursor) {
                     Some(m) => m.id.clone(),
@@ -1947,7 +2405,24 @@ impl Wizard {
                     self.a.effort = None;
                 }
                 self.a.model = Some(chosen);
-                self.after_model(b);
+                // A gateway: its API routes, tried (#405).
+                if !self.try_routes(b) {
+                    let said = self.route_said();
+                    self.after_model(b);
+                    if let Some(s) = said {
+                        self.note = s;
+                    }
+                }
+            }
+            Screen::Route => {
+                if let Some((name, _)) = self.routes.get(self.cursor) {
+                    self.a.api = Some(name.clone());
+                }
+                if self.quick {
+                    self.after_permissions(b);
+                } else {
+                    self.after_model(b);
+                }
             }
             Screen::Effort => {
                 self.a.effort = match self.cursor {
@@ -2545,6 +3020,12 @@ impl Wizard {
             Source::Paste => {
                 let v = self.cred_text.trim().to_string();
                 if v.is_empty() {
+                    // The key that failed its check: on with it anyway.
+                    if let Some(c) = self.failed_cred.take() {
+                        self.cred_text.clear();
+                        self.credential_given(b, c);
+                        return Action::None;
+                    }
                     self.note = "paste it first".into();
                     return Action::None;
                 }
@@ -2582,8 +3063,37 @@ impl Wizard {
                 }
             }
         };
-        self.cred_text.clear();
         let main = !self.for_classifier();
+        // A gateway's key is checked as it's given: its models are listed
+        // with it (#404). When that fails, the step stays, says why, and
+        // takes the key again; Enter with nothing pasted goes on with it.
+        if main
+            && matches!(cred, Cred::Key(_))
+            && self.a.provider.as_deref() == Some(telchar_core::providers::bifrost::ID)
+            && self.failed_cred.as_ref() != Some(&cred)
+        {
+            match b.models(&self.a, &cred) {
+                Ok(m) => self.prefetched = Some(m),
+                Err(e) => {
+                    let e = shown_error(&e);
+                    self.note = match self.source {
+                        Source::Paste => format!(
+                            "{e}. Paste the key again, or press Enter with nothing pasted to go on with this one."
+                        ),
+                        _ => format!(
+                            "{e}. Choose another key, or press Enter again to go on with this one."
+                        ),
+                    };
+                    if self.source == Source::Paste {
+                        self.cred_text.clear();
+                    }
+                    self.failed_cred = Some(cred);
+                    return Action::None;
+                }
+            }
+        }
+        self.cred_text.clear();
+        self.failed_cred = None;
         self.credential_given(b, cred);
         if main {
             self.cred_from_config = from_config;
@@ -2720,6 +3230,7 @@ impl Wizard {
             self.a.model = None;
             self.a.effort = None;
             self.a.base_url = None;
+            self.a.api = None;
         }
         self.cred = Cred::None;
         self.cred_from_config = false;
@@ -2880,6 +3391,16 @@ impl Wizard {
         };
         let mut out = Vec::new();
         let yes = |v: bool| if v { "yes" } else { "no" };
+        // Answers from an answers file that let it do more, or copy
+        // secrets: shown first, to check (#404).
+        let given = self.file_consents();
+        if !given.is_empty() {
+            out.push("From the answers file, check these:".into());
+            for g in given {
+                out.push(format!("  ! {g}"));
+            }
+            out.push(String::new());
+        }
         out.push(format!("Name          {}", a.name));
         out.push(format!("Folder        {}", shown(&layout.dir(), &home)));
         if a.repositories.is_empty() {
@@ -2922,6 +3443,9 @@ impl Wizard {
         ));
         if let Some(u) = &a.base_url {
             out.push(format!("Gateway       {u}"));
+        }
+        if let Some(r) = &a.api {
+            out.push(format!("API route     {r}"));
         }
         let (cred, from_config) = self.main_cred(b);
         match (&self.own_key, from_config) {
@@ -3062,8 +3586,74 @@ impl Wizard {
         out
     }
 
+    /// The answers an answers file gave that bear on what the agent may
+    /// do or copy (#404): its asks, read-only, more folders to write, and
+    /// MCP secrets copied. Empty when not from a file.
+    pub fn file_consents(&self) -> Vec<String> {
+        let Some(f) = &self.from_file else {
+            return Vec::new();
+        };
+        let mut v = Vec::new();
+        if f.asks != Asks::default() {
+            v.push(format!("asks: {}", asks_label(f.asks)));
+        }
+        if f.read_only {
+            v.push("read-only: on".into());
+        }
+        if !f.sandbox_write.is_empty() {
+            v.push(format!(
+                "more folders it may write: {}",
+                f.sandbox_write.join(", ")
+            ));
+        }
+        if !f.mcp_secrets.is_empty() {
+            v.push(format!(
+                "MCP servers whose secrets are copied into its folder: {}",
+                f.mcp_secrets.join(", ")
+            ));
+        }
+        v
+    }
+
+    /// Saved, and its test request failed (#405).
+    pub fn failed_test(&self) -> bool {
+        self.outcome
+            .as_ref()
+            .is_some_and(|o| o.saved.is_ok() && matches!(o.answer, Some(Err(_))))
+    }
+
+    /// Back from the done screen to the provider step, the agent saved:
+    /// changing it from there, its answers on each screen (#405).
+    fn back_to_provider(&mut self, b: &dyn Backend) {
+        self.mode = Mode::Update;
+        self.cred = Cred::Keep;
+        self.cred_from_config = false;
+        self.start = self.a.clone();
+        self.outcome = None;
+        self.history = vec![Screen::Name, Screen::Folder, Screen::Repository];
+        self.enter(b, Screen::Provider);
+    }
+
+    /// Its service was started after all (or why not).
+    pub fn service_started(&mut self, r: Result<(), String>) {
+        if let Some(o) = &mut self.outcome {
+            o.stop = r.is_err().then_some(Ok(()));
+        }
+        self.note = match r {
+            Ok(()) => "Started its service.".into(),
+            Err(e) => format!("Couldn't start its service: {e}"),
+        };
+    }
+
     /// Saving (and the test request) came to `o`.
-    pub fn finished(&mut self, o: Outcome) {
+    pub fn finished(&mut self, b: &dyn Backend, o: Outcome) {
+        // Saved: the draft has served (#404). Not saved: it's kept.
+        if o.saved.is_ok() {
+            b.drop_draft(&self.a.name);
+            self.drafted = None;
+        } else {
+            self.keep_draft(b);
+        }
         self.outcome = Some(o);
         self.history.clear();
         self.screen = Screen::Done;
@@ -3325,7 +3915,29 @@ impl Wizard {
                     });
                 }
             }
+            Screen::Model if self.list_failed.is_some() && !self.typing_id => {
+                out.push(Line::styled(
+                    "Telchar couldn't list the models:".to_string(),
+                    bold,
+                ));
+                out.push(Line::from(format!(
+                    "  {}",
+                    self.list_failed.clone().unwrap_or_default()
+                )));
+                out.push(Line::from(""));
+                for (i, c) in self.list_choices().iter().enumerate() {
+                    let s = format!("  {}", c.label());
+                    out.push(if i == self.cursor {
+                        Line::styled(s, rev)
+                    } else {
+                        Line::from(s)
+                    });
+                }
+            }
             Screen::Model => {
+                if let Some(why) = &self.list_failed {
+                    out.push(Line::styled(format!("The list failed: {why}"), dim));
+                }
                 out.push(Line::from(vec![
                     Span::styled("Which model? (newest first) ", bold),
                     Span::raw(self.filter.clone()),
@@ -3334,6 +3946,28 @@ impl Wizard {
                 let start = self.cursor.saturating_sub(14);
                 for (i, m) in shown.iter().enumerate().skip(start).take(15) {
                     let s = format!("  {:<40}{}", m.id, m.detail);
+                    out.push(if i == self.cursor {
+                        Line::styled(s, rev)
+                    } else {
+                        Line::from(s)
+                    });
+                }
+            }
+            Screen::Route => {
+                let any = self.routes.iter().any(|(_, r)| r.is_ok());
+                out.push(Line::styled(
+                    if any {
+                        "The gateway answered a small request on more than one API route: which should the agent use?".to_string()
+                    } else {
+                        "The gateway answered a small request on none of its API routes: the agent's requests would fail. Esc goes back to change the key or the model; or choose one to use anyway.".to_string()
+                    },
+                    bold,
+                ));
+                for (i, (name, r)) in self.routes.iter().enumerate() {
+                    let s = match r {
+                        Ok(said) => format!("  {name:<10}{}", shown_error(said)),
+                        Err(e) => format!("  {name:<10}failed: {}", shown_error(e)),
+                    };
                     out.push(if i == self.cursor {
                         Line::styled(s, rev)
                     } else {
@@ -3443,7 +4077,11 @@ impl Wizard {
                     match &o.saved {
                         Ok(notes) => {
                             out.push(Line::styled(
-                                format!("Saved {}, and started its service.", self.a.name),
+                                match &o.stop {
+                                    Some(Ok(())) => format!("Saved {}, but its test request failed: its service is stopped (until you start it, or your next login).", self.a.name),
+                                    Some(Err(e)) => format!("Saved {}, but its test request failed, and stopping its service failed too ({e}): it may still be running.", self.a.name),
+                                    None => format!("Saved {}, and started its service.", self.a.name),
+                                },
                                 bold,
                             ));
                             for n in notes {
@@ -3470,7 +4108,14 @@ impl Wizard {
                         }
                         Some(Err(e)) => {
                             out.push(Line::from(""));
-                            out.push(Line::styled(format!("The test request failed: {e}"), bold));
+                            out.push(Line::styled(
+                                "The test request FAILED: the agent can't work like this."
+                                    .to_string(),
+                                bold,
+                            ));
+                            for l in e.lines().take(20) {
+                                out.push(plain(format!("  {}", crate::render::safe(l))));
+                            }
                         }
                         None => {}
                     }
@@ -3485,7 +4130,9 @@ impl Wizard {
             }
         }
         out.push(Line::from(""));
-        if !self.note.is_empty() {
+        if let Some(d) = &self.offer {
+            out.push(Line::from(offer_text(d)));
+        } else if !self.note.is_empty() {
             out.push(Line::from(self.note.clone()));
         }
         let keys = match self.screen {
@@ -3502,7 +4149,11 @@ impl Wizard {
             },
             Screen::Folder => "Enter next  Esc back",
             Screen::Provider | Screen::Model => "type to filter  ↑↓ move  Enter choose  Esc back",
-            Screen::Method | Screen::ClassifierMethod | Screen::Effort | Screen::ClaudeChoice => {
+            Screen::Method
+            | Screen::ClassifierMethod
+            | Screen::Route
+            | Screen::Effort
+            | Screen::ClaudeChoice => {
                 "↑↓ move  Enter choose  Esc back"
             }
             Screen::Credential
@@ -3516,7 +4167,27 @@ impl Wizard {
                 "Enter saves it, installs and starts its service  ↑↓ Space leave a per-repo file out  Esc back"
             }
             Screen::Review => "Enter saves it, installs and starts its service  Esc back",
+            Screen::Done if self.failed_test() => {
+                if self.outcome.as_ref().is_some_and(Outcome::stopped) {
+                    "b back to the provider step  s start its service anyway  Enter or Esc leave it stopped"
+                } else {
+                    "b back to the provider step  Enter or Esc to go on"
+                }
+            }
             Screen::Done => "Enter or Esc to go on",
+        };
+        let keys = if self.offer.is_some() {
+            "y resume the draft  n start afresh"
+        } else if self.leaving {
+            "y leave  any other key stays"
+        } else if self.screen == Screen::Model && self.list_failed.is_some() {
+            if self.typing_id {
+                "type the model's id  Enter choose  Esc back to the choices"
+            } else {
+                "↑↓ move  Enter choose  Esc back"
+            }
+        } else {
+            keys
         };
         out.push(Line::styled(keys.to_string(), dim));
         out
@@ -3526,6 +4197,26 @@ impl Wizard {
         let p = Paragraph::new(self.lines(b)).wrap(ratatui::widgets::Wrap { trim: false });
         f.render_widget(p, f.area());
     }
+}
+
+/// A gateway's error text as the wizard shows it: without control
+/// characters or escapes, and cut short (#404).
+pub fn shown_error(e: &str) -> String {
+    let cut: String = e.chars().take(600).collect();
+    crate::render::safe(&cut)
+}
+
+/// What the wizard says when it offers draft `d` (#404).
+pub fn offer_text(d: &Draft) -> String {
+    let stale = if d.stale {
+        " The agent was saved after it, so it may undo those changes."
+    } else {
+        ""
+    };
+    format!(
+        "There's a draft of {}'s answers, kept when the wizard was left at step {} ({}).{stale} Resume it? (y/n; n deletes it, Esc leaves)",
+        d.answers.name, d.step, d.screen
+    )
 }
 
 /// The longest start every one of `v` shares (on char boundaries).

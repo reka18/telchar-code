@@ -7,6 +7,7 @@
 //! ([`NoTerminal`]).
 
 pub(crate) mod dash;
+pub(crate) mod draft;
 pub(crate) mod save;
 pub(crate) mod signing;
 pub(crate) mod wizard;
@@ -33,6 +34,12 @@ pub(crate) struct HeadlessArgs {
     /// none yet).
     #[arg(value_name = "NAME")]
     pub name: Option<String>,
+    /// Pre-fill NAME's answers from FILE (the format of an agent's
+    /// agent.json, never a key): the wizard goes straight to the sign-in,
+    /// when one is needed, then to the review. Nothing is saved before
+    /// the review.
+    #[arg(long, value_name = "FILE", requires = "name")]
+    pub answers: Option<PathBuf>,
     /// `telchar headless sign …`: review an agent's work and re-sign it.
     #[command(subcommand)]
     pub what: Option<crate::headless_sign::HeadlessCmd>,
@@ -54,6 +61,10 @@ impl std::error::Error for NoTerminal {}
 
 /// The exit code for a run with no terminal.
 pub(crate) const NO_TERMINAL_CODE: i32 = 2;
+
+/// How long keys are ignored once the wizard asks whether to leave, so the
+/// rest of a paste can't answer it (#404).
+const LEAVE_DEAF: Duration = Duration::from_millis(300);
 
 /// How long the test request waits for the agent to come on the bus, and
 /// then for its answer.
@@ -91,10 +102,14 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
             } else {
                 None
             };
-            Screen::Wizard(
-                Box::new(wizard::Wizard::new(&real, Some(n), existing)),
-                false,
-            )
+            let w = match &args.answers {
+                Some(file) => {
+                    let given = draft::answers_file(file, n).map_err(|e| anyhow!(e))?;
+                    wizard::Wizard::from_file(&real, given, existing)
+                }
+                None => wizard::Wizard::new(&real, Some(n), existing),
+            };
+            Screen::Wizard(Box::new(w), false)
         }
         None if agents::list(&real.root).is_empty() => {
             Screen::Wizard(Box::new(wizard::Wizard::new(&real, None, None)), true)
@@ -169,6 +184,24 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                         }
                     }
                     Screen::Wizard(w, to_dash) => match w.key(k, &real) {
+                        wizard::Action::None if w.leaving => {
+                            // Asking whether to leave: what's left of a
+                            // paste (a pasted Ctrl-C, say, whose rest can
+                            // come in chunks over ssh) never answers it:
+                            // keys in the next 300 ms are dropped (#404).
+                            let until = std::time::Instant::now() + LEAVE_DEAF;
+                            let mut n = 0;
+                            while n < 100_000 {
+                                let left =
+                                    until.saturating_duration_since(std::time::Instant::now());
+                                if left.is_zero() || !event::poll(left)? {
+                                    break;
+                                }
+                                let _ = event::read()?;
+                                n += 1;
+                            }
+                            break;
+                        }
                         wizard::Action::None => {}
                         wizard::Action::Cancel | wizard::Action::Close => {
                             if !*to_dash {
@@ -178,6 +211,10 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                             screen = Screen::Dash;
                             d.refresh(&sys);
                             d.select(&name);
+                        }
+                        wizard::Action::StartService => {
+                            let name = w.a.name.clone();
+                            w.service_started(agent_service::start(&places, &name, &runner));
                         }
                         wizard::Action::SetupToken => {
                             ratatui::restore();
@@ -204,7 +241,7 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                             let o = save_and_try(&real, &places, &runner, &plan).await;
                             term = ratatui::init();
                             crate::tui::term::clear_screen(&mut term)?;
-                            w.finished(o);
+                            w.finished(&real, o);
                         }
                     },
                 }
@@ -312,7 +349,10 @@ async fn save_and_try(
     match save::save(&ctx, plan).await {
         Ok(s) => {
             eprintln!("Sending {} a test request…", s.answers.name);
-            let answer = agents::try_request(
+            let logged_before = std::fs::metadata(s.layout.log())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let tried = agents::send_try(
                 &s.answers.name,
                 agents::TRY_BODY,
                 None,
@@ -320,23 +360,32 @@ async fn save_and_try(
                 ANSWER_WAIT,
             )
             .await;
+            // A turn of its own that failed is a failure, whatever it
+            // answered; only then is its service stopped (#405). No answer
+            // in time, or no bus, is said, and it keeps running: a first
+            // turn can be slow.
+            let (answer, turn_failed) =
+                save::judge_answer(&tried, &save::log_since(&s.layout.log(), logged_before));
             let log = if answer.is_err() {
                 save::log_tail(&s.layout.log(), 20)
             } else {
                 String::new()
             };
+            let stop = turn_failed.then(|| agent_service::stop(places, &s.answers.name, runner));
             let mut notes = s.notes;
             notes.insert(0, format!("Its service: {}", s.service.display()));
             wizard::Outcome {
                 saved: Ok(notes),
                 answer: Some(answer),
                 log,
+                stop,
             }
         }
         Err(e) => wizard::Outcome {
             saved: Err(e),
             answer: None,
             log: String::new(),
+            stop: None,
         },
     }
 }
@@ -418,7 +467,14 @@ impl Real {
             "agent"
         };
         let layout = agents::Layout::new(&self.root, name).ok()?;
-        self.config_of(&agents::config_json(a, &layout, &self.user))
+        // As saving writes it: with the settings set by hand in its own
+        // config kept (#405), so the route probe sends what it will.
+        let saved = std::fs::symlink_metadata(layout.answers()).is_ok();
+        self.config_of(&agents::config_to_save(
+            &layout,
+            agents::config_json(a, &layout, &self.user),
+            saved,
+        ))
     }
 }
 
@@ -482,6 +538,151 @@ fn provider_row(cfg: &config::Config, c: telchar_core::providers::signin::Choice
     }
 }
 
+/// The chat models the Bifrost gateway of the agent's config `cfg` lists
+/// for `key`; when there are none, why, in plain words (#404): the gateway
+/// refused the key, couldn't be reached, or lists no models for it.
+pub(crate) async fn gateway_models(
+    cfg: &config::Config,
+    key: &str,
+) -> Result<Vec<telchar_core::catalog::Model>, String> {
+    use telchar_core::providers::bifrost;
+    let urls = cfg
+        .provider(bifrost::ID)
+        .and_then(|p| bifrost::urls(&p.settings, &cli_env()).ok().flatten())
+        .ok_or("the gateway's URL isn't set: Esc back to it")?;
+    let mut m = cfg
+        .resolve_model(&format!("{}/_", bifrost::ID))
+        .map_err(|e| format!("{e:#}"))?;
+    m.provider.api_key = Some(key.to_string());
+    let client = reqwest::Client::new();
+    let data = bifrost::fetch(&client, &m.provider, &urls)
+        .await
+        .map_err(|e| gateway_problem(&e, &urls.models.url, key))?;
+    let catalog = cfg.models_dev.as_ref().map(|c| c.catalog());
+    let listed: Vec<telchar_core::catalog::Model> =
+        bifrost::derive(&bifrost::normalize(&data), catalog.as_deref())
+            .into_iter()
+            .filter(|m| m.kind == "chat")
+            .collect();
+    if listed.is_empty() {
+        return Err(format!(
+            "the gateway lists no models for this key (at {})",
+            bifrost::shown(&urls.models.url)
+        ));
+    }
+    Ok(listed)
+}
+
+/// The body of the wizard's one small request on each route (#405): one
+/// token at most.
+pub(crate) fn probe_body(model: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "Reply with one word: ready."}],
+        "max_tokens": 1,
+        "stream": false,
+    })
+}
+
+/// Each of the Bifrost gateway's API routes in the agent's config `cfg`,
+/// tried with one small request (one token) to `model` with `key`: the
+/// route's name, and `Ok` with what it answered when the route is served
+/// (an API error such as 400, 401, 429 or 5xx means it is), `Err` when
+/// the gateway refused the route itself or couldn't be reached (#405).
+/// None to try for a model that isn't sent as OpenAI chat (`anthropic/…`
+/// goes to the gateway's Anthropic surface, whatever the route), when a
+/// URL for OpenAI-shaped requests is set (`openaiBaseURL`), or when the
+/// gateway's URL isn't.
+pub(crate) async fn probe_routes(
+    cfg: &config::Config,
+    key: &str,
+    model: &str,
+) -> Vec<(String, Result<String, String>)> {
+    use telchar_core::providers::bifrost::{self, Api};
+    let Some(urls) = cfg
+        .provider(bifrost::ID)
+        .and_then(|p| bifrost::urls(&p.settings, &cli_env()).ok().flatten())
+    else {
+        return Vec::new();
+    };
+    if urls.openai_override.is_some() {
+        return Vec::new();
+    }
+    let protocol = cfg
+        .resolve_model(&format!("{}/{model}", bifrost::ID))
+        .map(|m| m.provider.protocol)
+        .unwrap_or_else(|_| bifrost::protocol_for(model, None));
+    if protocol != telchar_ai::Protocol::OpenaiChat {
+        return Vec::new();
+    }
+    let Ok(mut m) = cfg.resolve_model(&format!("{}/_", bifrost::ID)) else {
+        return Vec::new();
+    };
+    m.provider.api_key = Some(key.to_string());
+    let client = reqwest::Client::new();
+    let body = probe_body(model);
+    let mut out = Vec::new();
+    for api in [Api::Unified, Api::Openai] {
+        let url = format!("{}/chat/completions", api.root(&urls.root));
+        let shown = bifrost::shown(&url);
+        let said = |body: &str| {
+            crate::render::safe(&telchar_ai::bifrost::gateway_message(body, Some(key)))
+        };
+        let r = match telchar_ai::bifrost::post_json(
+            &m.provider,
+            &client,
+            &url,
+            &body,
+            Duration::from_secs(30),
+        )
+        .await
+        {
+            Ok(_) => Ok("answered".to_string()),
+            // The gateway doesn't serve this route at all.
+            Err(telchar_ai::Error::Status { status, body })
+                if telchar_ai::bifrost::is_route_refusal(status, &body) =>
+            {
+                Err(format!("{shown} answered HTTP {status}: {}", said(&body)))
+            }
+            // An API's own error: the route is there.
+            Err(telchar_ai::Error::Status { status, body }) => Ok(format!(
+                "answered HTTP {status} ({}): the route is served",
+                said(&body)
+            )),
+            Err(e) => Err(format!(
+                "{shown}: {}",
+                crate::render::safe(&telchar_ai::bifrost::redact(&e.to_string(), Some(key)))
+            )),
+        };
+        out.push((api.name().to_string(), r));
+    }
+    out
+}
+
+/// Why listing the gateway's models at `url` failed, in plain words, with
+/// `key` never in it.
+fn gateway_problem(e: &anyhow::Error, url: &str, key: &str) -> String {
+    use telchar_ai::bifrost as bf;
+    let shown = telchar_core::providers::bifrost::shown(url);
+    match e.downcast_ref::<telchar_ai::Error>() {
+        Some(telchar_ai::Error::Status {
+            status: s @ (401 | 403),
+            body,
+        }) => format!(
+            "the gateway refused this key (HTTP {s}: {})",
+            bf::gateway_message(body, Some(key))
+        ),
+        Some(telchar_ai::Error::Transport(why)) => format!(
+            "couldn't reach the gateway at {shown}: {}",
+            bf::redact(&telchar_ai::redact_urls(why), Some(key))
+        ),
+        _ => format!(
+            "couldn't list the gateway's models for this key at {shown}: {}",
+            bf::redact(&format!("{e:#}"), Some(key))
+        ),
+    }
+}
+
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
 }
@@ -542,34 +743,10 @@ impl Backend for Real {
             .ok_or("couldn't read the agent's config")?;
         if pid == bifrost::ID {
             let key = match cred {
-                save::Cred::Key(k) => Some(k.0.clone()),
-                _ => None,
+                save::Cred::Key(k) => k.0.clone(),
+                _ => return Err("Telchar can list the gateway's models only with a new key".into()),
             };
-            let urls = cfg
-                .provider(&pid)
-                .and_then(|p| bifrost::urls(&p.settings, &cli_env()).ok().flatten());
-            let (Some(key), Some(urls)) = (key, urls) else {
-                return Err(
-                    "Telchar can list the gateway's models only with a new key: type the model's id".into(),
-                );
-            };
-            let mut m = cfg
-                .resolve_model(&format!("{pid}/_"))
-                .map_err(|e| format!("{e:#}"))?;
-            m.provider.api_key = Some(key.clone());
-            let client = reqwest::Client::new();
-            let data = block_on(bifrost::fetch(&client, &m.provider, &urls)).map_err(|e| {
-                format!(
-                    "couldn't list the gateway's models for this key: {}",
-                    telchar_ai::bifrost::redact(&format!("{e:#}"), Some(&key))
-                )
-            })?;
-            let catalog = cfg.models_dev.as_ref().map(|c| c.catalog());
-            let listed: Vec<telchar_core::catalog::Model> =
-                bifrost::derive(&bifrost::normalize(&data), catalog.as_deref())
-                    .into_iter()
-                    .filter(|m| m.kind == "chat")
-                    .collect();
+            let listed = block_on(gateway_models(&cfg, &key))?;
             let rows = listed
                 .iter()
                 .map(|m| ModelRow {
@@ -595,6 +772,19 @@ impl Backend for Real {
                 detail: i.detail,
             })
             .collect())
+    }
+
+    fn routes(&self, a: &Answers, cred: &save::Cred) -> Vec<(String, Result<String, String>)> {
+        let (Some(model), save::Cred::Key(k)) = (&a.model, cred) else {
+            return Vec::new();
+        };
+        if a.provider.as_deref() != Some(telchar_core::providers::bifrost::ID) {
+            return Vec::new();
+        }
+        let Some(cfg) = self.agent_config(a) else {
+            return Vec::new();
+        };
+        block_on(probe_routes(&cfg, &k.0, model))
     }
 
     fn efforts(&self, a: &Answers, _cred: &save::Cred) -> Vec<String> {

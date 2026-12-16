@@ -37,6 +37,10 @@ use std::path::{Component, Path, PathBuf};
 pub const CHILD_ARG: &str = "__agent";
 /// The saved answers' file in an agent's folder.
 pub const FILE: &str = "agent.json";
+/// The wizard's draft of an agent's answers, in its folder (#404): the
+/// answers given so far, never a key. A folder holding a draft and no
+/// [`FILE`] isn't an agent yet ([`list`]).
+pub const DRAFT: &str = "wizard-draft.json";
 /// The answers' format. Version 2 (D110) has a list of repositories
 /// instead of version 1's one `repository`; version 1 is still read
 /// ([`Answers`]'s deserializer turns it into a list of one).
@@ -353,6 +357,11 @@ pub struct Answers {
     /// gateway): `providers.PROVIDER.settings.baseURL` in its config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// The gateway's API route (Bifrost's `unified` or `openai`):
+    /// `providers.PROVIDER.settings.api` in its config, found by trying
+    /// each at the provider step (#405).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
     /// The model's id at the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -478,6 +487,7 @@ impl Answers {
             parallel: None,
             provider: None,
             base_url: None,
+            api: None,
             model: None,
             effort: None,
             agent: None,
@@ -576,6 +586,17 @@ impl Answers {
             ));
         }
         check_repositories(&self.repositories, root, homes)?;
+        // The gateway's route (#405): one Bifrost knows, for Bifrost only.
+        if let Some(api) = &self.api {
+            if crate::providers::bifrost::Api::parse(api).is_none() {
+                return Err(format!(
+                    "{api:?} isn't a gateway API route: use \"unified\" or \"openai\""
+                ));
+            }
+            if self.provider.as_deref() != Some(crate::providers::bifrost::ID) {
+                return Err("an API route (api) is for the bifrost provider only".into());
+            }
+        }
         match (&self.default_repository, self.repositories.is_empty()) {
             (None, false) => return Err("an agent with repositories needs a default one".into()),
             (Some(d), true) => {
@@ -2507,6 +2528,28 @@ pub fn config_json(a: &Answers, layout: &Layout, user: &UserSetup) -> Value {
                 .unwrap()
                 .insert("baseURL".into(), json!(url));
         }
+        if let Some(api) = a
+            .api
+            .as_ref()
+            .filter(|_| p == crate::providers::bifrost::ID)
+        {
+            let entry = providers.entry(p.clone()).or_insert_with(|| json!({}));
+            if !entry.is_object() {
+                *entry = json!({});
+            }
+            let settings = entry
+                .as_object_mut()
+                .unwrap()
+                .entry("settings".to_string())
+                .or_insert_with(|| json!({}));
+            if !settings.is_object() {
+                *settings = json!({});
+            }
+            settings
+                .as_object_mut()
+                .unwrap()
+                .insert("api".into(), json!(api));
+        }
     }
     if let Some(t) = a.claude_tools {
         let entry = providers
@@ -2763,6 +2806,108 @@ fn touch_private(path: &Path) -> Result<(), String> {
     }
 }
 
+/// The config the answers made last, in an agent's folder: what its
+/// `telchar.json` has beyond it was set by hand (#405).
+pub const GENERATED: &str = "config.generated.json";
+
+/// Provider settings the answers own: never kept from a hand edit (the
+/// answers say them, or that there's none).
+const OWNED_SETTINGS: &[&str] = &["api", "baseURL", "openaiBaseURL", "tools"];
+
+/// The config agent `layout` gets: `generated` from its answers, and,
+/// changing one that's saved (`update`), the provider settings set by
+/// hand in its `telchar.json` since ([`keep_provider_settings`]).
+pub fn config_to_save(layout: &Layout, mut generated: Value, update: bool) -> Value {
+    if !update {
+        return generated;
+    }
+    let read = |p: PathBuf| {
+        std::fs::read(p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    };
+    if let Some(old) = read(layout.config_dir().join("telchar.json")) {
+        let made = read(layout.dir().join(GENERATED));
+        keep_provider_settings(&mut generated, &old, made.as_ref());
+    }
+    generated
+}
+
+/// What `old` has that `made` doesn't, or has otherwise: its hand edits.
+fn hand_set(old: &Value, made: &Value) -> Option<Value> {
+    match (old, made) {
+        (Value::Object(o), Value::Object(m)) => {
+            let mut out = Map::new();
+            for (k, v) in o {
+                match m.get(k) {
+                    None => {
+                        out.insert(k.clone(), v.clone());
+                    }
+                    Some(mv) => {
+                        if let Some(d) = hand_set(v, mv) {
+                            out.insert(k.clone(), d);
+                        }
+                    }
+                }
+            }
+            (!out.is_empty()).then_some(Value::Object(out))
+        }
+        (o, m) if o == m => None,
+        (o, _) => Some(o.clone()),
+    }
+}
+
+/// Into the agent's newly made config `new`, the provider settings set by
+/// hand in its previous config `old` (#405): what differs from `made`, the
+/// config its answers made last (all of `old` when there's no such copy,
+/// an agent saved before it was kept), for a provider `new` also has.
+/// They pass the allowlist the user's own entry does, so a key or a
+/// secret-looking header is never kept, and settings the answers own
+/// (`api`, `baseURL`, `openaiBaseURL`, `tools`) never are. What the
+/// answers give wins; a setting the answers or the user's entry dropped
+/// is gone, since it was in `made`.
+pub fn keep_provider_settings(new: &mut Value, old: &Value, made: Option<&Value>) {
+    fn fill(new: &mut Value, old: &Value) {
+        let (Some(n), Some(o)) = (new.as_object_mut(), old.as_object()) else {
+            return;
+        };
+        for (k, v) in o {
+            match n.get_mut(k) {
+                None => {
+                    n.insert(k.clone(), v.clone());
+                }
+                Some(x) if x.is_object() && v.is_object() => fill(x, v),
+                Some(_) => {}
+            }
+        }
+    }
+    let Some(old_providers) = old["providers"].as_object() else {
+        return;
+    };
+    let Some(new_providers) = new.get_mut("providers").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (id, entry) in new_providers.iter_mut() {
+        let Some(o) = old_providers.get(id) else {
+            continue;
+        };
+        let by_hand = match made.map(|m| &m["providers"][id]) {
+            Some(m) if !m.is_null() => hand_set(o, m),
+            _ => Some(o.clone()),
+        };
+        let Some(by_hand) = by_hand else {
+            continue;
+        };
+        let mut kept = own_provider_entry(id, &by_hand);
+        if let Some(s) = kept.get_mut("settings").and_then(Value::as_object_mut) {
+            for k in OWNED_SETTINGS {
+                s.remove(*k);
+            }
+        }
+        fill(entry, &kept);
+    }
+}
+
 /// The names of the agents in `root`, sorted.
 pub fn list(root: &Path) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(root) else {
@@ -2773,9 +2918,62 @@ pub fn list(root: &Path) -> Vec<String> {
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| valid_name(n))
+        .filter(|n| !draft_only(&root.join(n)))
         .collect();
     out.sort();
     out
+}
+
+/// Whether the folder `dir` holds a wizard's draft and no answers: an
+/// agent not saved yet (#404).
+fn draft_only(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(FILE)).is_err()
+        && std::fs::symlink_metadata(dir.join(DRAFT)).is_ok_and(|m| m.is_file())
+}
+
+/// Write agent `name`'s wizard draft in its folder in `root` (0600, never
+/// through a symlink), making the folder (0700) when it isn't there yet.
+pub fn write_draft(root: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let layout = Layout::new(root, name)?;
+    if let Some(parent) = root.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    private_folder(root)?;
+    let dir = layout.dir();
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("{} is a symlink; refusing it", dir.display()));
+    }
+    private_folder(&dir)?;
+    write_file(&dir.join(DRAFT), bytes)
+}
+
+/// Agent `name`'s wizard draft in `root`, if there's one.
+pub fn read_draft(root: &Path, name: &str) -> Option<Vec<u8>> {
+    let layout = Layout::new(root, name).ok()?;
+    let dir = layout.dir();
+    if std::fs::symlink_metadata(&dir)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    read_nofollow(&dir.join(DRAFT)).ok()
+}
+
+/// Remove agent `name`'s wizard draft in `root`, and its folder when the
+/// draft was all it held.
+pub fn remove_draft(root: &Path, name: &str) {
+    let Ok(layout) = Layout::new(root, name) else {
+        return;
+    };
+    let dir = layout.dir();
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    let _ = std::fs::remove_file(dir.join(DRAFT));
+    // Only an empty folder goes.
+    let _ = std::fs::remove_dir(&dir);
 }
 
 /// Save `a` in `root` (new, or changing an existing agent), with its
@@ -2786,8 +2984,10 @@ pub fn save(root: &Path, a: &Answers, mode: Mode, user: &UserSetup) -> Result<La
     let layout = Layout::new(root, &a.name)?;
     let text = gitconfig(a);
     let md = agents_md(a, &layout);
-    let cfg =
-        serde_json::to_vec_pretty(&config_json(a, &layout, user)).map_err(|e| e.to_string())?;
+    let generated = config_json(a, &layout, user);
+    let cfg = config_to_save(&layout, generated.clone(), mode == Mode::Update);
+    let cfg = serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?;
+    let generated = serde_json::to_vec_pretty(&generated).map_err(|e| e.to_string())?;
     // Written in this Telchar's format: a version 1 agent becomes version
     // 2 only now, when it's saved.
     let mut current = a.clone();
@@ -2820,6 +3020,12 @@ pub fn save(root: &Path, a: &Answers, mode: Mode, user: &UserSetup) -> Result<La
     let dir = layout.dir();
     match mode {
         Mode::New => {
+            // A folder holding only the wizard's draft (#404) isn't an
+            // agent: it goes, and the folder is made below as for any
+            // new agent.
+            if draft_only(&dir) {
+                remove_draft(root, &a.name);
+            }
             // Made here and only here: two wizards making the same name
             // can't both succeed.
             #[cfg(unix)]
@@ -2860,6 +3066,9 @@ pub fn save(root: &Path, a: &Answers, mode: Mode, user: &UserSetup) -> Result<La
     touch_private(&layout.log())?;
     write_per_repo(&layout, &copies)?;
     write_file(&layout.config_dir().join("telchar.json"), &cfg)?;
+    // What the answers made, beside it: what differs from it later was
+    // set by hand ([`config_to_save`]).
+    write_file(&layout.dir().join(GENERATED), &generated)?;
     write_file(&layout.config_dir().join("AGENTS.md"), md.as_bytes())?;
     write_file(&layout.gitconfig(), text.as_bytes())?;
     write_file(&layout.answers(), &answers)?;
@@ -3125,6 +3334,48 @@ pub async fn try_request(
     join: std::time::Duration,
     answer: std::time::Duration,
 ) -> Result<String, String> {
+    send_try(name, body, dir, join, answer).await.answer
+}
+
+/// What [`send_try`] came to (#405).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tried {
+    /// The request's id on the bus, once the bus took it.
+    pub id: Option<String>,
+    /// Its answer, or why there's none.
+    pub answer: Result<String, String>,
+    /// The agent answered (as opposed to: the bus couldn't be joined,
+    /// didn't take the request, or no answer came in time).
+    pub answered: bool,
+}
+
+/// [`try_request`], with the request's id and whether an answer came, so
+/// the caller can tell the agent's own failed turn (its log names the id)
+/// from a request that never got one.
+pub async fn send_try(
+    name: &str,
+    body: &str,
+    dir: Option<PathBuf>,
+    join: std::time::Duration,
+    answer: std::time::Duration,
+) -> Tried {
+    let mut id = None;
+    let r = send_try_inner(name, body, dir, join, answer, &mut id).await;
+    Tried {
+        answered: r.is_ok(),
+        id,
+        answer: r,
+    }
+}
+
+async fn send_try_inner(
+    name: &str,
+    body: &str,
+    dir: Option<PathBuf>,
+    join: std::time::Duration,
+    answer: std::time::Duration,
+    sent_id: &mut Option<String>,
+) -> Result<String, String> {
     use crate::bus::{client, Kind, SessionKind};
     use std::time::{Duration, Instant};
     let session = client::transient_id("ses_headless");
@@ -3166,6 +3417,7 @@ pub async fn try_request(
         .and_then(|s| s["id"].as_str())
         .ok_or("the bus didn't take the request")?
         .to_string();
+    *sent_id = Some(id.clone());
     let start = Instant::now();
     while start.elapsed() < answer {
         if let Some(r) = b.wait(Duration::from_secs(2), Some(&id)).await {

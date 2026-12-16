@@ -225,6 +225,8 @@ impl Sys for Agents<'_> {
     fn remove(&mut self, name: &str, folder: bool) -> Result<(), String> {
         let layout = Layout::new(&self.root, name)?;
         agent_service::uninstall(&self.places, name, self.runner)?;
+        // A wizard's draft of its answers goes with it (#404).
+        super::draft::remove(&self.root, name);
         if !folder {
             return Ok(());
         }

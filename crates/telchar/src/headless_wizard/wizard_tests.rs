@@ -40,6 +40,52 @@ struct Fake {
     /// How each provider signs in for the classifier; any other is
     /// offered a key.
     classifier_signins: HashMap<String, ClassifierSignIn>,
+    /// Why listing the models fails, when it does (#404).
+    list_fail: RefCell<Option<String>>,
+    /// Keys pressed: a test that presses more than [`KEY_BUDGET`] loops,
+    /// and fails instead of hanging.
+    pressed: std::cell::Cell<usize>,
+    /// Ends the watchdog when the test is done ([`watchdog`]).
+    _watchdog: Watchdog,
+    /// Offer the drafts kept (#404): off where a test opens a second
+    /// wizard on the same agent and expects to start afresh.
+    offer_drafts: bool,
+    /// How the gateway's API routes answer (#405).
+    routes: RefCell<Vec<(String, Result<String, String>)>>,
+}
+
+/// Keys a test may press.
+const KEY_BUDGET: usize = 20_000;
+
+/// How long a wizard test may take before the watchdog ends the run.
+const TEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Aborts the test binary when a test outlives [`TEST_LIMIT`]: a hang
+/// fails in bounded time instead of running on (it waits on a channel,
+/// using no CPU). Dropped with the test's [`Fake`].
+struct Watchdog(Option<std::sync::mpsc::Sender<()>>);
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn watchdog() -> Watchdog {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let name = std::thread::current()
+        .name()
+        .unwrap_or("a wizard test")
+        .to_string();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(TEST_LIMIT) {
+            eprintln!("{name} took over {TEST_LIMIT:?}: it hangs; ending the run");
+            std::process::abort();
+        }
+    });
+    Watchdog(Some(tx))
 }
 
 fn fake() -> Fake {
@@ -147,6 +193,11 @@ fn fake() -> Fake {
         claude_problem: None,
         setup: agents::UserSetup::default(),
         classifier_signins: HashMap::new(),
+        list_fail: RefCell::new(None),
+        pressed: std::cell::Cell::new(0),
+        _watchdog: watchdog(),
+        offer_drafts: false,
+        routes: RefCell::new(Vec::new()),
         _dir: dir,
     }
 }
@@ -180,6 +231,9 @@ impl Backend for Fake {
     }
     fn models(&self, a: &Answers, cred: &Cred) -> Result<Vec<ModelRow>, String> {
         self.asked.borrow_mut().push((a.clone(), cred.clone()));
+        if let Some(e) = self.list_fail.borrow().clone() {
+            return Err(e);
+        }
         Ok(self.models.clone())
     }
     fn efforts(&self, a: &Answers, _: &Cred) -> Vec<String> {
@@ -298,6 +352,18 @@ impl Backend for Fake {
             .get(provider)
             .map(|def| agents::own_copy(provider, def))
     }
+    fn routes(&self, a: &Answers, _: &Cred) -> Vec<(String, Result<String, String>)> {
+        if a.provider.as_deref() == Some("bifrost") {
+            self.routes.borrow().clone()
+        } else {
+            Vec::new()
+        }
+    }
+    fn draft(&self, name: &str) -> Option<Draft> {
+        self.offer_drafts
+            .then(|| draft::read(&self.root, name))
+            .flatten()
+    }
     fn classifier(&self, a: &Answers) -> ClassifierView {
         let l = Layout::new(&self.root, "worker").unwrap();
         ClassifierView {
@@ -318,6 +384,13 @@ fn key(code: KeyCode) -> KeyEvent {
 }
 
 fn press(w: &mut Wizard, b: &Fake, code: KeyCode) -> Action {
+    b.pressed.set(b.pressed.get() + 1);
+    assert!(
+        b.pressed.get() <= KEY_BUDGET,
+        "over {KEY_BUDGET} keys: the test loops (on {:?}: {})",
+        w.screen,
+        w.note
+    );
     w.key(key(code), b)
 }
 
@@ -428,7 +501,13 @@ fn a_new_agent_walks_eight_steps_and_writes_nothing_before_the_review() {
     assert_eq!((w.screen, w.screen.step()), (Screen::Name, 1));
     to_review(&mut w, &b, "worker");
     assert_eq!(w.screen.step(), 8);
-    assert!(!b.root.exists(), "nothing written before the review");
+    // Nothing of the agent's before the review: only the wizard's draft
+    // (#404).
+    assert!(!b.root.join("worker").join(agents::FILE).exists());
+    assert!(
+        agents::list(&b.root).is_empty(),
+        "nothing written before the review"
+    );
     let shown = text(&w, &b);
     assert!(
         shown.contains("telchar --headless --name worker -m gateway/m-new#high"),
@@ -479,13 +558,20 @@ fn a_new_agent_walks_eight_steps_and_writes_nothing_before_the_review() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(!b.root.exists(), "the wizard itself never writes");
+    assert!(
+        agents::list(&b.root).is_empty(),
+        "the wizard itself never saves"
+    );
     // Saved: the done screen.
-    w.finished(Outcome {
-        saved: Ok(vec!["Its service: x.plist".into()]),
-        answer: Some(Ok("Ready.".into())),
-        log: String::new(),
-    });
+    w.finished(
+        &b,
+        Outcome {
+            saved: Ok(vec!["Its service: x.plist".into()]),
+            answer: Some(Ok("Ready.".into())),
+            log: String::new(),
+            stop: None,
+        },
+    );
     assert_eq!(w.screen, Screen::Done);
     let shown = text(&w, &b);
     assert!(shown.contains("It answered the test request") && shown.contains("Ready."));
@@ -496,19 +582,28 @@ fn a_new_agent_walks_eight_steps_and_writes_nothing_before_the_review() {
 fn the_done_screen_shows_a_failure_and_the_log() {
     let b = fake();
     let mut w = Wizard::new(&b, Some("worker"), None);
-    w.finished(Outcome {
-        saved: Ok(vec![]),
-        answer: Some(Err("worker didn't answer within 180 seconds".into())),
-        log: "error: no key\nexiting".into(),
-    });
+    w.finished(
+        &b,
+        Outcome {
+            saved: Ok(vec![]),
+            answer: Some(Err("worker didn't answer within 180 seconds".into())),
+            log: "error: no key\nexiting".into(),
+            stop: None,
+        },
+    );
     let shown = text(&w, &b);
-    assert!(shown.contains("The test request failed: worker didn't answer"));
+    assert!(shown.contains("The test request FAILED"), "{shown}");
+    assert!(shown.contains("worker didn't answer"), "{shown}");
     assert!(shown.contains("The end of its log") && shown.contains("error: no key"));
-    w.finished(Outcome {
-        saved: Err("the signing check failed: bad".into()),
-        answer: None,
-        log: String::new(),
-    });
+    w.finished(
+        &b,
+        Outcome {
+            saved: Err("the signing check failed: bad".into()),
+            answer: None,
+            log: String::new(),
+            stop: None,
+        },
+    );
     assert!(text(&w, &b).contains("It wasn't saved"));
 }
 
@@ -581,8 +676,11 @@ fn esc_goes_back_a_screen_and_leaving_the_first_cancels() {
     press(&mut w, &b, KeyCode::Esc);
     assert_eq!(w.screen, Screen::Name);
     assert_eq!(w.input, "worker");
-    assert_eq!(press(&mut w, &b, KeyCode::Esc), Action::Cancel);
-    // Ctrl-C leaves from anywhere.
+    // Leaving the first screen with answers given asks first (#404).
+    assert_eq!(press(&mut w, &b, KeyCode::Esc), Action::None);
+    assert!(w.leaving);
+    assert_eq!(press(&mut w, &b, KeyCode::Char('y')), Action::Cancel);
+    // Ctrl-C leaves at once with nothing answered.
     let mut w = Wizard::new(&b, None, None);
     let a = w.key(
         KeyEvent {
@@ -594,7 +692,7 @@ fn esc_goes_back_a_screen_and_leaving_the_first_cancels() {
         &b,
     );
     assert_eq!(a, Action::Cancel);
-    assert!(!b.root.exists());
+    assert!(agents::list(&b.root).is_empty());
 }
 
 #[test]
@@ -603,9 +701,12 @@ fn esc_walks_back_from_the_review_through_every_screen() {
     let mut w = Wizard::new(&b, None, None);
     to_review(&mut w, &b, "worker");
     let mut seen = vec![w.screen];
-    while press(&mut w, &b, KeyCode::Esc) == Action::None {
+    // Esc back to the first screen, where leaving asks first (#404).
+    while press(&mut w, &b, KeyCode::Esc) == Action::None && !w.leaving {
         seen.push(w.screen);
     }
+    assert!(w.leaving, "leaving asks first");
+    assert_eq!(press(&mut w, &b, KeyCode::Char('y')), Action::Cancel);
     assert_eq!(
         seen,
         vec![
@@ -1583,7 +1684,10 @@ fn the_repositories_screen_adds_names_and_moves_the_default_and_sets_the_limit()
     press(&mut w, &b, KeyCode::Char('d'));
     assert_eq!(w.a.default_repository.as_deref(), Some("app"));
     assert_eq!(w.a.repositories.len(), 1);
-    assert!(!b.root.exists(), "nothing written");
+    assert!(
+        !b.root.join("worker").join(agents::FILE).exists(),
+        "nothing written"
+    );
     enter(&mut w, &b);
     assert_eq!(w.screen, Screen::Provider);
 }
@@ -1735,7 +1839,10 @@ fn removing_a_repository_with_worktrees_offers_keep_remove_clean_or_cancel() {
     };
     assert_eq!(p.prune, w.prune);
     assert_eq!(p.answers.repositories.len(), 1);
-    assert!(!b.root.exists(), "the wizard itself never writes");
+    assert!(
+        !b.root.join("worker").join(agents::FILE).exists(),
+        "the wizard itself never writes"
+    );
 }
 
 #[test]
@@ -3315,4 +3422,626 @@ fn the_review_lists_headers_copied_and_left_out() {
     );
     assert!(review.contains("headers.X-Gateway-Key"), "{review}");
     assert!(!review.contains("lit-H-key"), "{review}");
+}
+
+// ----- #404: no slip loses the answers ---------------------------------------
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent {
+        code: KeyCode::Char(c),
+        modifiers: KeyModifiers::CONTROL,
+        kind: KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    }
+}
+
+/// A new agent on the Bifrost gateway, walked to its key step.
+fn to_gateway_key(w: &mut Wizard, b: &Fake, name: &str) {
+    typed(w, b, name);
+    enter(w, b);
+    enter(w, b);
+    add_repo(w, b, "~/code/app", None);
+    enter(w, b);
+    assert_eq!(w.screen, Screen::Provider, "{}", w.note);
+    typed(w, b, "bifrost");
+    enter(w, b);
+    assert_eq!(w.screen, Screen::BaseUrl, "{}", w.note);
+    enter(w, b);
+    assert_eq!(w.screen, Screen::Credential, "{}", w.note);
+    assert_eq!(w.source, Source::Paste);
+}
+
+fn draft_text(b: &Fake, name: &str) -> String {
+    std::fs::read_to_string(b.root.join(name).join(agents::DRAFT)).unwrap_or_default()
+}
+
+/// The key that ended the wizard at the key step and the model step was
+/// Ctrl-C (typed, or a 0x03 byte in a paste, which the terminal reads as
+/// Ctrl-C): it left at once, saving nothing. Now no single key leaves
+/// once there are answers; every candidate is tried at both steps.
+#[test]
+fn no_single_key_leaves_the_key_or_model_step_once_there_are_answers() {
+    let b = fake();
+    let mut w = Wizard::new(&b, None, None);
+    to_gateway_key(&mut w, &b, "worker");
+    let candidates = |w: &mut Wizard, enters: bool| {
+        let screen = w.screen;
+        // A second Enter with nothing pasted (on the key step; on the
+        // model step Enter picks a choice), Ctrl-D, q, a pasted ESC byte
+        // alone, and a paste's plain characters: none leaves.
+        if enters {
+            for _ in 0..2 {
+                assert_ne!(enter(w, &b), Action::Cancel);
+            }
+        }
+        for k in [ctrl('d'), key(KeyCode::Char('q')), key(KeyCode::Char('x'))] {
+            assert_ne!(w.key(k, &b), Action::Cancel, "{k:?} on {screen:?}");
+        }
+        assert_eq!(w.screen, screen);
+        // Ctrl-C asks; any key but y stays, a second Ctrl-C included.
+        assert_eq!(w.key(ctrl('c'), &b), Action::None);
+        assert!(w.leaving);
+        assert!(w.note.contains("Leave without saving? (y/n)"), "{}", w.note);
+        assert!(text(w, &b).contains("y leave  any other key stays"));
+        assert_eq!(w.key(ctrl('c'), &b), Action::None);
+        assert!(!w.leaving);
+        assert_eq!(w.screen, screen);
+        assert_eq!(w.key(ctrl('c'), &b), Action::None);
+        assert_eq!(press(w, &b, KeyCode::Char('n')), Action::None);
+        assert_eq!(w.screen, screen);
+        // Esc then Ctrl-C (as a terminal sends Ctrl-Alt-C, split in two):
+        // back a screen, then asked.
+        for k in crate::tui::keymap::split_key(KeyEvent {
+            code: KeyCode::Char('c'),
+            modifiers: KeyModifiers::CONTROL | KeyModifiers::ALT,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }) {
+            assert_ne!(w.key(k, &b), Action::Cancel);
+        }
+        press(w, &b, KeyCode::Char('n'));
+    };
+    candidates(&mut w, true);
+    assert_eq!(w.screen, Screen::BaseUrl, "Esc went back a screen");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Credential, "{}", w.note);
+    // The model step, with a list that failed.
+    *b.list_fail.borrow_mut() =
+        Some("couldn't reach the gateway at http://127.0.0.1:8080/v1/models: refused".into());
+    typed(&mut w, &b, "sk-SECRET-1");
+    enter(&mut w, &b);
+    assert!(w.note.contains("couldn't reach"), "{}", w.note);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Model, "{} / {:?}", w.note, w.source);
+    candidates(&mut w, false);
+    assert_eq!(w.screen, Screen::Credential, "Esc went back a screen");
+    typed(&mut w, &b, "sk-SECRET-2");
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+    // Only y, after the question, leaves; the answers stay as a draft.
+    assert_eq!(w.key(ctrl('c'), &b), Action::None);
+    assert_eq!(press(&mut w, &b, KeyCode::Char('y')), Action::Cancel);
+    let d = draft_text(&b, "worker");
+    assert!(d.contains("\"bifrost\"") && d.contains("code/app"), "{d}");
+    // Esc on the first screen asks too, once there are answers.
+    let mut w = Wizard::new(&b, None, None);
+    typed(&mut w, &b, "other");
+    assert_eq!(press(&mut w, &b, KeyCode::Esc), Action::None);
+    assert!(w.leaving);
+    assert_eq!(press(&mut w, &b, KeyCode::Char('y')), Action::Cancel);
+    // With nothing answered, Ctrl-C and Esc leave at once.
+    let mut w = Wizard::new(&b, None, None);
+    assert_eq!(w.key(ctrl('c'), &b), Action::Cancel);
+    let mut w = Wizard::new(&b, None, None);
+    assert_eq!(press(&mut w, &b, KeyCode::Esc), Action::Cancel);
+}
+
+/// A rejected key: the key step stays, says why, and takes the key again.
+#[test]
+fn a_rejected_key_stays_on_the_key_step_with_the_reason() {
+    let b = fake();
+    let mut w = Wizard::new(&b, None, None);
+    to_gateway_key(&mut w, &b, "worker");
+    *b.list_fail.borrow_mut() =
+        Some("the gateway refused this key (HTTP 401: authentication is required)".into());
+    typed(&mut w, &b, "sk-wrong-SECRET");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Credential, "stays on the key step");
+    assert!(
+        w.note.contains("the gateway refused this key"),
+        "{}",
+        w.note
+    );
+    assert!(w.note.contains("Paste the key again"), "{}", w.note);
+    assert_eq!(w.cred_text, "", "ready for the next paste");
+    let asked = b.asked.borrow().last().cloned().unwrap();
+    assert_eq!(asked.1, Cred::Key(Secret("sk-wrong-SECRET".into())));
+    // The right key goes on, its list already fetched.
+    *b.list_fail.borrow_mut() = None;
+    typed(&mut w, &b, "sk-right-SECRET");
+    let n = b.asked.borrow().len();
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+    assert_eq!(
+        b.asked.borrow().len(),
+        n + 1,
+        "listed once, at the key step"
+    );
+    assert_eq!(w.models.len(), 2);
+    assert_eq!(w.cred, Cred::Key(Secret("sk-right-SECRET".into())));
+}
+
+/// An unreachable gateway or an empty list: the model screen says why and
+/// offers re-entering the key, trying again, or typing the id; a paste
+/// there doesn't land in the filter.
+#[test]
+fn a_failed_or_empty_list_says_why_and_offers_the_key_and_a_retry() {
+    let b = fake();
+    let mut w = Wizard::new(&b, None, None);
+    to_gateway_key(&mut w, &b, "worker");
+    for why in [
+        "couldn't reach the gateway at http://127.0.0.1:9/v1/models: connection refused",
+        "the gateway lists no models for this key (at http://127.0.0.1:8080/v1/models)",
+    ] {
+        *b.list_fail.borrow_mut() = Some(why.into());
+        typed(&mut w, &b, "sk-SECRET");
+        enter(&mut w, &b);
+        assert_eq!(w.screen, Screen::Credential);
+        assert!(w.note.starts_with(why), "{}", w.note);
+        // Enter with nothing pasted goes on with that key.
+        enter(&mut w, &b);
+        assert_eq!(w.screen, Screen::Model, "{}", w.note);
+        assert_eq!(w.list_failed.as_deref(), Some(why));
+        let shown = text(&w, &b);
+        assert!(shown.contains(why), "{shown}");
+        for c in ["re-enter the key", "try again", "type the model's id"] {
+            assert!(shown.contains(c), "{c}: {shown}");
+        }
+        // A paste (a key, say) doesn't go in the filter.
+        typed(&mut w, &b, "sk-pasted");
+        assert_eq!(w.filter, "");
+        assert!(w.note.contains("nothing typed goes in"), "{}", w.note);
+        // Re-enter the key: back on the key step.
+        assert_eq!(w.list_choices()[0], ListChoice::ReKey);
+        enter(&mut w, &b);
+        assert_eq!(w.screen, Screen::Credential);
+        assert_eq!(w.cred_text, "");
+    }
+    // Try again, once the gateway answers: the list.
+    typed(&mut w, &b, "sk-SECRET");
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Model);
+    *b.list_fail.borrow_mut() = None;
+    press(&mut w, &b, KeyCode::Down);
+    assert_eq!(w.list_choices()[w.cursor], ListChoice::Retry);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Model);
+    assert_eq!(w.list_failed, None);
+    assert_eq!(w.models.len(), 2);
+    // Typing the id, when chosen.
+    *b.list_fail.borrow_mut() = Some("the gateway lists no models for this key".into());
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Credential);
+    typed(&mut w, &b, "sk-SECRET");
+    enter(&mut w, &b);
+    enter(&mut w, &b);
+    press(&mut w, &b, KeyCode::Down);
+    press(&mut w, &b, KeyCode::Down);
+    enter(&mut w, &b);
+    assert!(w.typing_id);
+    typed(&mut w, &b, "my-model");
+    enter(&mut w, &b);
+    assert_eq!(w.a.model.as_deref(), Some("my-model"));
+}
+
+/// The answers so far are kept as a draft, never with the key, and the
+/// next `telchar headless NAME` offers to resume it; saving deletes it.
+#[test]
+fn a_draft_keeps_the_answers_never_the_key_and_is_offered_again() {
+    let mut b = fake();
+    b.offer_drafts = true;
+    let mut w = Wizard::new(&b, None, None);
+    to_gateway_key(&mut w, &b, "worker");
+    clear(&mut w, &b);
+    typed(&mut w, &b, "sk-pasted-SECRET");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+    enter(&mut w, &b);
+    // A gateway URL with a user and password: those stay out too.
+    w.a.base_url = Some("https://user:pw-SECRET@gw.example.invalid".into());
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Mode);
+    let path = b.root.join("worker").join(agents::DRAFT);
+    let d = std::fs::read_to_string(&path).unwrap();
+    assert!(!d.contains("SECRET"), "never the key: {d}");
+    assert!(
+        d.contains("gw.example.invalid") && d.contains("m-new"),
+        "{d}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let m = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(m & 0o777, 0o600);
+    }
+    // A folder holding only a draft isn't an agent.
+    assert!(agents::list(&b.root).is_empty());
+    // A slip: Ctrl-C, y.
+    w.key(ctrl('c'), &b);
+    assert_eq!(press(&mut w, &b, KeyCode::Char('y')), Action::Cancel);
+    // `telchar headless worker`: offered; n starts afresh, y resumes.
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    assert!(w.offer.is_some());
+    let shown = text(&w, &b);
+    assert!(
+        shown.contains("There's a draft of worker's answers"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Resume it? (y/n; n deletes it, Esc leaves)"),
+        "{shown}"
+    );
+    // Keys other than y, n and Esc wait for an answer.
+    press(&mut w, &b, KeyCode::Enter);
+    assert!(w.offer.is_some());
+    press(&mut w, &b, KeyCode::Char('y'));
+    assert!(w.offer.is_none());
+    assert_eq!(w.mode, Mode::New);
+    assert_eq!(w.a.provider.as_deref(), Some("bifrost"));
+    assert_eq!(w.a.model.as_deref(), Some("m-new"));
+    assert_eq!(w.a.base_url.as_deref(), Some("https://gw.example.invalid"));
+    assert_eq!(w.a.repositories.len(), 1);
+    assert_eq!(w.cred, Cred::None, "the key is asked again");
+    assert!(w.note.contains("Resumed the draft"), "{}", w.note);
+    // Typing the name of a drafted agent offers it too.
+    let mut w2 = Wizard::new(&b, None, None);
+    typed(&mut w2, &b, "worker");
+    enter(&mut w2, &b);
+    assert!(w2.offer.is_some());
+    assert_eq!(w2.screen, Screen::Name);
+    press(&mut w2, &b, KeyCode::Char('n'));
+    assert!(w2.offer.is_none());
+    enter(&mut w2, &b);
+    assert_eq!(w2.screen, Screen::Folder);
+    // Saving deletes it, and its folder when it held only the draft.
+    w.finished(
+        &b,
+        Outcome {
+            saved: Ok(vec![]),
+            answer: None,
+            log: String::new(),
+            stop: None,
+        },
+    );
+    assert!(!path.exists());
+    assert!(!b.root.join("worker").exists());
+}
+
+/// Saving a new agent over a folder holding only its draft works, and
+/// drops the draft.
+#[test]
+fn saving_a_new_agent_takes_its_draft_folder() {
+    let b = fake();
+    let mut a = Answers::new("worker");
+    a.provider = Some("gateway".into());
+    draft::write(&b.root, &Draft::new(false, 4, "Provider", &a)).unwrap();
+    assert!(draft::read(&b.root, "worker").is_some());
+    assert!(!agents::list(&b.root).contains(&"worker".to_string()));
+    // A draft of another name, or a broken one, isn't offered.
+    std::fs::create_dir_all(b.root.join("other")).unwrap();
+    std::fs::write(b.root.join("other").join(agents::DRAFT), "{").unwrap();
+    assert!(draft::read(&b.root, "other").is_none());
+    draft::remove(&b.root, "worker");
+    assert!(!b.root.join("worker").exists());
+}
+
+/// `--answers FILE`: an agent.json's answers, never a key; the wizard goes
+/// to the key step, then the review.
+#[test]
+fn an_answers_file_prefills_and_goes_to_the_key_then_the_review() {
+    let b = fake();
+    let mut a = Answers::new("someone-else");
+    a.provider = Some("gateway".into());
+    a.model = Some("m-old".into());
+    a.repositories = vec![Repository {
+        name: "app".into(),
+        path: b.repo.clone(),
+        leave_out: vec![],
+    }];
+    a.default_repository = Some("app".into());
+    let file = b.home.join("answers.json");
+    std::fs::write(&file, serde_json::to_vec(&a).unwrap()).unwrap();
+    let given = draft::answers_file(&file, "worker").unwrap();
+    assert_eq!(given.name, "worker");
+    let mut w = Wizard::from_file(&b, given, None);
+    assert_eq!(w.screen, Screen::Credential, "{}", w.note);
+    typed(&mut w, &b, "sk-SECRET");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review, "{}", w.note);
+    assert!(matches!(enter(&mut w, &b), Action::Save(_)));
+    // Esc goes back to the key, then every screen again.
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Credential);
+    // A file carrying anything else (a key) is refused.
+    let mut v = serde_json::to_value(&a).unwrap();
+    v["apiKey"] = serde_json::json!("sk-SECRET");
+    std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+    let e = draft::answers_file(&file, "worker").unwrap_err();
+    assert!(e.contains("apiKey") && e.contains("never a key"), "{e}");
+}
+
+// ----- #405: the gateway's API route, and a failed test request -----------
+
+fn route(name: &str, ok: bool) -> (String, Result<String, String>) {
+    (
+        name.to_string(),
+        if ok {
+            Ok("answered".into())
+        } else {
+            Err("http://gw/v1/chat/completions answered HTTP 403: This hostname serves inference only".into())
+        },
+    )
+}
+
+/// The Bifrost walk to the model screen, a key given.
+fn to_gateway_model(w: &mut Wizard, b: &Fake) {
+    to_gateway_key(w, b, "worker");
+    typed(w, b, "sk-SECRET");
+    enter(w, b);
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+}
+
+#[test]
+fn the_one_route_that_answers_is_used_and_shown_in_the_review() {
+    let b = fake();
+    *b.routes.borrow_mut() = vec![route("unified", false), route("openai", true)];
+    let mut w = Wizard::new(&b, None, None);
+    to_gateway_model(&mut w, &b);
+    enter(&mut w, &b);
+    assert_ne!(w.screen, Screen::Route, "one answered: nothing to ask");
+    assert_eq!(w.a.api.as_deref(), Some("openai"));
+    assert!(w.note.contains("openai API route only"), "{}", w.note);
+    while w.screen != Screen::Review {
+        let at = w.screen;
+        enter(&mut w, &b);
+        assert_ne!(w.screen, at, "stuck on {at:?}: {}", w.note);
+    }
+    assert!(text(&w, &b).contains("API route     openai"));
+    let Action::Save(p) = enter(&mut w, &b) else {
+        panic!("{}", w.note)
+    };
+    assert_eq!(p.answers.api.as_deref(), Some("openai"));
+}
+
+#[test]
+fn two_routes_answering_or_none_ask_which() {
+    let b = fake();
+    *b.routes.borrow_mut() = vec![route("unified", true), route("openai", true)];
+    let mut w = Wizard::new(&b, None, None);
+    to_gateway_model(&mut w, &b);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Route);
+    assert!(text(&w, &b).contains("more than one API route"));
+    press(&mut w, &b, KeyCode::Down);
+    enter(&mut w, &b);
+    assert_eq!(w.a.api.as_deref(), Some("openai"));
+    assert_eq!(w.screen, Screen::Effort);
+    // None: said plainly, with why; Esc goes back.
+    *b.routes.borrow_mut() = vec![route("unified", false), route("openai", false)];
+    press(&mut w, &b, KeyCode::Esc);
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Model);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Route);
+    let shown = text(&w, &b);
+    assert!(shown.contains("none of its API routes"), "{shown}");
+    assert!(shown.contains("serves inference only"), "{shown}");
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Model);
+}
+
+#[test]
+fn a_failed_test_request_is_a_failure_and_offers_the_provider_step() {
+    let b = fake();
+    let mut w = Wizard::new(&b, None, None);
+    to_review(&mut w, &b, "worker");
+    w.finished(
+        &b,
+        Outcome {
+            saved: Ok(vec![]),
+            answer: Some(Err("HTTP 403: This hostname serves inference only".into())),
+            log: String::new(),
+            stop: Some(Ok(())),
+        },
+    );
+    let shown = text(&w, &b);
+    assert!(!shown.contains("It answered the test request"), "{shown}");
+    assert!(shown.contains("The test request FAILED"), "{shown}");
+    assert!(shown.contains("its service is stopped"), "{shown}");
+    assert!(shown.contains("b back to the provider step"), "{shown}");
+    assert!(shown.contains("s start its service anyway"), "{shown}");
+    assert_eq!(press(&mut w, &b, KeyCode::Char('s')), Action::StartService);
+    w.service_started(Ok(()));
+    assert!(w.note.contains("Started its service"));
+    press(&mut w, &b, KeyCode::Char('b'));
+    assert_eq!(w.screen, Screen::Provider);
+    assert_eq!(w.mode, Mode::Update, "it's saved now: changed from here");
+    assert_eq!(w.cred, Cred::Keep);
+    assert_eq!(press(&mut w, &b, KeyCode::Esc), Action::None);
+    assert_eq!(w.screen, Screen::Repository);
+}
+
+#[test]
+fn only_the_test_requests_own_failed_turn_counts_as_a_failure() {
+    use super::super::save::judge_answer;
+    let tried = |answer: Result<String, String>, answered: bool| agents::Tried {
+        id: Some("msg_test".into()),
+        answer,
+        answered,
+    };
+    let own = "telchar: msg_test failed: HTTP 403: inference only\n";
+    assert_eq!(
+        judge_answer(&tried(Ok("HTTP 403: inference only".into()), true), own),
+        (Err("HTTP 403: inference only".into()), true)
+    );
+    let (r, failed) = judge_answer(&tried(Ok(String::new()), true), own);
+    assert!(r.unwrap_err().contains("its log says") && failed);
+    // Another request's failure, a message quoting "failed: ", or a task
+    // that failed: none is this request's turn.
+    let others = "telchar: msg_other failed: HTTP 500\n\
+                  telchar: a request's task failed: gone\n\
+                  telchar: msg_test from a session: the build failed: see above\n";
+    assert_eq!(
+        judge_answer(&tried(Ok("Ready.".into()), true), others),
+        (Ok("Ready.".into()), false)
+    );
+    // No answer in time, or no bus: a failure, but not of its turn (its
+    // service isn't stopped).
+    assert_eq!(
+        judge_answer(
+            &tried(Err("worker didn't answer within 180 seconds".into()), false),
+            own
+        ),
+        (Err("worker didn't answer within 180 seconds".into()), false)
+    );
+}
+
+// ----- PR #409's review ---------------------------------------------------
+
+/// Ctrl-C or Esc on the draft offer leaves, and never writes over the
+/// draft it offers; `n` deletes it.
+#[test]
+fn leaving_the_draft_offer_keeps_the_draft_and_n_deletes_it() {
+    let mut b = fake();
+    b.offer_drafts = true;
+    let mut a = Answers::new("worker");
+    a.provider = Some("gateway".into());
+    a.model = Some("m-old".into());
+    draft::write(&b.root, &Draft::new(false, 4, "Provider: model", &a)).unwrap();
+    let path = b.root.join("worker").join(agents::DRAFT);
+    let before = std::fs::read(&path).unwrap();
+    for k in [ctrl('c'), key(KeyCode::Esc)] {
+        let mut w = Wizard::new(&b, Some("worker"), None);
+        assert!(w.offer.is_some());
+        assert_eq!(w.key(k, &b), Action::Cancel, "{k:?} leaves");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "{k:?}: the draft is as it was"
+        );
+    }
+    // Typing the name: the same.
+    let mut w = Wizard::new(&b, None, None);
+    typed(&mut w, &b, "worker");
+    enter(&mut w, &b);
+    assert!(w.offer.is_some());
+    assert_eq!(w.key(ctrl('c'), &b), Action::Cancel);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // n: afresh, the draft deleted.
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    press(&mut w, &b, KeyCode::Char('n'));
+    assert!(w.offer.is_none());
+    assert!(!path.exists());
+    assert!(w.note.contains("deleted"), "{}", w.note);
+}
+
+/// A new agent's wizard with only its given name leaves on Ctrl-C without
+/// asking: nothing is answered.
+#[test]
+fn a_named_new_agent_with_nothing_answered_leaves_at_once() {
+    let b = fake();
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    assert_eq!(w.key(ctrl('c'), &b), Action::Cancel);
+}
+
+/// A draft older than the agent's last save says so; an answers file
+/// replacing a draft says so.
+#[test]
+fn a_stale_draft_and_an_answers_file_over_a_draft_are_said() {
+    let mut b = fake();
+    b.offer_drafts = true;
+    let mut a = Answers::new("worker");
+    a.provider = Some("gateway".into());
+    draft::write(&b.root, &Draft::new(true, 4, "Provider", &a)).unwrap();
+    // Saved after the draft.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(b.root.join("worker").join(agents::FILE), "{}").unwrap();
+    let d = draft::read(&b.root, "worker").unwrap();
+    assert!(d.stale);
+    assert!(
+        offer_text(&d).contains("saved after it"),
+        "{}",
+        offer_text(&d)
+    );
+    std::fs::remove_file(b.root.join("worker").join(agents::FILE)).unwrap();
+    // An answers file over a draft.
+    a.model = Some("m-old".into());
+    let w = Wizard::from_file(&b, a, None);
+    assert!(
+        w.note.contains("There was a draft of worker's answers"),
+        "{}",
+        w.note
+    );
+}
+
+/// The route is found again when the gateway's URL changes.
+#[test]
+fn another_gateway_url_clears_the_route() {
+    let b = fake();
+    let mut w = Wizard::new(&b, None, None);
+    to_gateway_key(&mut w, &b, "worker");
+    w.a.api = Some("openai".into());
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::BaseUrl);
+    enter(&mut w, &b);
+    assert_eq!(w.a.api.as_deref(), Some("openai"), "the same URL keeps it");
+    press(&mut w, &b, KeyCode::Esc);
+    clear(&mut w, &b);
+    typed(&mut w, &b, "http://other.example.invalid");
+    enter(&mut w, &b);
+    assert_eq!(w.a.api, None);
+}
+
+/// An answers file's answers that let the agent do more are marked in
+/// the review; a file that isn't plain, or is too big, is refused.
+#[test]
+fn an_answers_files_consents_are_marked_and_odd_files_refused() {
+    let b = fake();
+    let mut a = Answers::new("worker");
+    a.provider = Some("gateway".into());
+    a.model = Some("m-old".into());
+    a.asks = Asks::Auto;
+    a.sandbox_write = vec!["~/scratch".into()];
+    a.mcp_secrets = vec!["tok".into()];
+    a.mcp = vec!["tok".into()];
+    let mut w = Wizard::from_file(&b, a.clone(), None);
+    typed(&mut w, &b, "sk-SECRET");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review, "{}", w.note);
+    let shown = text(&w, &b);
+    assert!(
+        shown.contains("From the answers file, check these:"),
+        "{shown}"
+    );
+    for g in ["asks:", "~/scratch", "tok"] {
+        assert!(shown.contains(g), "{g}: {shown}");
+    }
+    // A symlink to a plain file is read; to a FIFO, refused; too big,
+    // refused.
+    let file = b.home.join("answers.json");
+    std::fs::write(&file, serde_json::to_vec(&a).unwrap()).unwrap();
+    let link = b.home.join("link.json");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(draft::answers_file(&link, "worker").is_ok());
+    let fifo = b.home.join("fifo.json");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let e = draft::answers_file(&fifo, "worker").unwrap_err();
+    assert!(e.contains("isn't a plain file"), "{e}");
+    let big = b.home.join("big.json");
+    std::fs::write(&big, vec![b' '; 1024 * 1024 + 2]).unwrap();
+    let e = draft::answers_file(&big, "worker").unwrap_err();
+    assert!(e.contains("too big"), "{e}");
 }

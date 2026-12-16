@@ -29,6 +29,7 @@ it asks.
 ```sh
 telchar headless          # the dashboard; the wizard when there are no agents yet
 telchar headless NAME     # the wizard for NAME: a new agent, or change it
+telchar headless NAME --answers FILE   # the wizard, its answers from FILE
 ```
 
 It needs a terminal; with none it says so and exits with status 2. It
@@ -59,8 +60,44 @@ passes the [checks](#its-repositories), is shown on the row as a warning
 ### The wizard
 
 One screen per step. Esc goes back a screen (on the first, it leaves),
-and nothing is written until you press Enter on the last. Changing an
-agent, each screen shows its answers; its name can't change.
+and nothing of the agent's is written until you press Enter on the
+last. Changing an agent, each screen shows its answers; its name can't
+change.
+
+**Leaving, and its draft.** Once you've given answers, no single key
+leaves: Ctrl-C on any screen, and Esc on the first, ask *Leave without
+saving? (y/n)*, and only `y` leaves; any other key stays, and keys in
+the next 300 ms are dropped, so the rest of a paste (a pasted Ctrl-C byte
+followed by a `y`, say) never answers it. A new agent with nothing but
+its name given leaves at once. As you go, the
+answers so far are kept as a draft in the agent's folder
+(`wizard-draft.json`, 0600). It holds the answers alone, as `agent.json`
+does: never a key, token or other sign-in, and a gateway URL without any
+user, password or query in it. The next `telchar headless NAME` (or
+typing that name on the first screen, or Enter on the agent in the
+dashboard) offers to resume it, and says so when the agent was saved
+after the draft (resuming it may undo what was saved since): `y` puts its
+answers on every screen, from the first, and asks the sign-in again; `n`
+starts afresh and deletes the draft; Esc or Ctrl-C leave, the draft kept
+as it is (nothing is written while it's offered). Saving the agent, or
+removing it from the dashboard, also deletes it; a new agent's draft,
+which the dashboard doesn't list (a folder holding only a draft isn't an
+agent), goes with `n` on the offer.
+
+**From a file.** `telchar headless NAME --answers FILE` fills the
+answers from FILE, in the format of an agent's `agent.json` (copy one,
+or write one for someone else to finish), then goes straight to the
+sign-in, when the provider needs one, and to the review; nothing is
+saved before you press Enter there. The key is never in the file: a field
+Telchar doesn't know (an `apiKey`, say) is refused. The agent's name is
+NAME, whatever the file says, and the file must be a plain file (a
+FIFO, say, is refused) of at most 1 MiB. A draft kept before is
+replaced by the file's answers, and the wizard says so. The review lists
+first, to check, what the file gave that lets the agent do more or
+copies secrets: its asks, read-only, more folders it may write, and the
+MCP servers whose secrets are copied. Esc from the sign-in step goes back
+a screen at a time, like everywhere, and from then on every screen is
+asked as usual.
 
 1. **Name:** its name on the local bus (lowercase letters, digits and
    single dashes, starting with a letter), unique among your agents.
@@ -108,7 +145,12 @@ agent, each screen shows its answers; its name can't change.
      only sign-ins an agent can use on its own are offered (a key, a
      Claude Code token, a provider's OAuth), not ones that rest on files
      in your own home;
-   - for Bifrost, the gateway's URL first, then its virtual key;
+   - for Bifrost, the gateway's URL first, then its virtual key, checked
+     as you give it: Telchar lists the gateway's models with it. When that
+     fails, the step stays and says why: *the gateway refused this key*
+     (with its message), *couldn't reach the gateway at URL: …*, or *the
+     gateway lists no models for this key*; paste it again, or press
+     Enter with nothing pasted to go on with it anyway;
    - a key pasted (never shown: the screen says only how long it is) or
      taken from an environment variable you name;
    - for `claude-agent`, a Claude Code token: Telchar runs `claude
@@ -153,7 +195,25 @@ agent, each screen shows its answers; its name can't change.
      current $VAR" in its store is offered last, as a choice: a copy,
      which changing the variable later doesn't change;
    - then the model, newest first (type to narrow the list, or type an
-     id when none is listed), and that model's own effort levels.
+     id when none is listed), and that model's own effort levels. When
+     the list couldn't be had, the screen says why and offers *re-enter
+     the key*, *try again* and *type the model's id*; nothing typed or
+     pasted goes in as the model until you choose the last;
+   - for Bifrost, with a key given here and no `openaiBaseURL` set, its
+     API route: the wizard sends the chosen model one small request (one
+     token) on each route, `unified` (`<URL>/v1`) and `openai`
+     (`<URL>/openai/v1`). The one that answers alone is used, and the
+     screen says so; when both answer, or neither, a screen asks which,
+     with what each answered (a gateway that "serves inference only" on
+     one route, say). A route counts as missing only when the gateway
+     refuses the route itself; an API's own error there (a 400, 401, 429
+     or 5xx) means the route is served. The route is saved as
+     `providers.bifrost.settings.api` in its config, in its answers
+     (`api`, also from an `--answers` file, `unified` or `openai`) and in
+     the review; another gateway URL or provider clears it. A model sent
+     as Anthropic Messages (`anthropic/…`, which goes to the gateway's
+     `/anthropic/v1` whatever the route) skips this, and the route is
+     left as it was.
 
    The sign-in is saved in the agent's own auth store
    (`home/.local/share/telchar/auth.json`, 0600), which its Telchar reads
@@ -249,7 +309,17 @@ agent, each screen shows its answers; its name can't change.
    installs (or reinstalls) its login service and starts it, then sends
    the agent a test request on the local bus, as your session at the
    terminal, and shows its answer, or why there's none with the end of
-   its log.
+   its log. A request whose own turn failed (its log's line for that
+   request says so) is a failure, not an answer: the screen says the test
+   request FAILED, its service is stopped, and `b` goes back to the
+   provider step (the agent is saved now, so from there you change it),
+   `s` starts its service anyway, and Enter or Esc leave it stopped,
+   until you start it from the dashboard or your next login starts it.
+   When stopping fails, the screen says it may still be running. No
+   answer at all (the bus couldn't be joined, didn't take the request,
+   or no answer came within 180 seconds) is shown as a failure too, but
+   its service keeps running: a first turn can be slow (a repository to
+   clone, a cold model), and `b` still goes back to the provider step.
 
 ## Its signing key
 
@@ -413,9 +483,21 @@ agent starts. Saving writes, from `agent.json`:
   when it has a key.
 
 These files are rewritten whenever the answers are saved, so change
-`agent.json`, not them.
+`agent.json`, not them; in its `telchar.json`, only what [Its provider
+entry](#its-provider-entry) says is kept.
 
 ### Its provider entry
+
+Saving an agent again rewrites its config from the answers, but a
+setting of its provider set by hand in its own `telchar.json` (a header
+the gateway needs, say) is kept: what differs from the config its
+answers made last, which is kept beside it (`config.generated.json`).
+What's kept passes the same allowlist as your own entry below, so a key
+or a secret-looking header never is, and the settings the answers own
+(`api`, `baseURL`, `openaiBaseURL`, `tools`) never are. What the answers
+give wins, and a setting the answers or your own entry dropped goes. An
+agent saved before this copy was kept keeps whatever of its provider
+entry passes the allowlist, once.
 
 The agent's config gets your config's entry for its provider through an
 allowlist, as auto mode's classifier's provider does ([Its
