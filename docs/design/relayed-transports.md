@@ -468,17 +468,29 @@ names the bus's and tailbus's function that does it.
    can read messages itself (the local bus's `bus_wait`, and the replies
    `bus_inbox` lists), whatever it read is handled: it must not also wait
    in your queue for a turn of its own. Copies can be there already: a
-   reply delivered before a wait began went to the queue too. The bus
-   marks each reply the model read (`Bus::taken`); the TUI's
-   `Runner::bus_next` and a headless agent's `Held::purge` and `run_turn`
-   drop those. If only the runtime takes messages (tailbus's `msg_recv`
+   reply delivered before a wait began went to the queue too. Take a
+   read reply only once the model has it: the bus holds what a read
+   returns provisionally, and the session commits it (`Reads::commit`,
+   then `Bus::taken`) after the step's results are saved, or releases it
+   if they never are (a stopped turn), so it starts its turn as before.
+   Sessions sharing one connection take only replies to their own
+   requests (`Bus::wait_mine`, `read_inbox`'s `mine`), and a headless
+   agent leaves a reply to a running request's session for it
+   (`Bus::claimant`). The TUI's `Runner::bus_purge_taken` (on arrival,
+   on a stop and before the next turn) and a headless agent's
+   `Held::purge`, its own-turn queue and `run_turn` drop the taken
+   ones. If only the runtime takes messages (tailbus's `msg_recv`
    and `msg_wait`, hidden from the model, `RUNTIME_TOOLS`), and what the
    model can list doesn't take them (`msg_inbox`), there's nothing to do.
    Tests: `bus::bus_tests::replies_a_wait_returns_are_taken_though_incoming_has_them`,
-   `an_inbox_read_takes_replies_and_leaves_requests`, and, end to end,
-   `tui::answers_bus_wait_returned_start_no_turn_of_their_own` and
+   `an_inbox_read_takes_only_its_own_replies_up_to_the_cap`,
+   `concurrent_waits_on_one_member_take_only_their_own_replies`, and, end
+   to end, `tui::answers_bus_wait_returned_start_no_turn_of_their_own`,
+   `replies_a_stopped_step_read_start_their_own_turns_once`,
+   `a_stop_after_reading_replies_holds_nothing_up`,
    `headless::a_headless_agents_bus_wait_answers_start_no_turn_of_their_own`
-   in `crates/telchar/tests/e2e/`.
+   and `parallel_requests_each_take_only_their_own_answer` in
+   `crates/telchar/tests/e2e/`.
 
 8. **Say where a sent message is now** (#408). What a send reports
    ("delivered", tailbus's "stored") is where the message was then; a
@@ -504,7 +516,11 @@ names the bus's and tailbus's function that does it.
    leaves no pointer to it. If your send is a tool of Telchar's own, add
    the note in its result yourself (`bus_send`). Don't put it in the
    frame's instructions: a stored frame must rebuild byte for byte
-   (step 4). Tests: `bus::bus_tests::a_sender_looks_up_where_its_message_is_now`,
+   (step 4). Name the lookup only when the model is offered it (the
+   local bus checks `bus_inbox` with `Session::offers`). Tests:
+   `bus::bus_tests::a_sender_looks_up_where_its_message_is_now`,
+   `relayed_turns::a_bus_sends_note_names_bus_inbox_only_when_it_is_offered`,
+   `a_failed_sends_result_gets_no_note`,
    `a_sends_result_says_its_status_is_a_snapshot_and_where_to_look` in
    `crates/telchar-core/tests/tailbus_peer.rs`, and the `bus_send` result
    in `tui::a_run_asks_a_ui_session_over_the_bus_and_waits_for_its_answer`.

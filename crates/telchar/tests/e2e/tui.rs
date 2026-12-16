@@ -2660,6 +2660,250 @@ async fn answers_bus_wait_returned_start_no_turn_of_their_own() {
     ui.quit().await;
 }
 
+/// A member named `worker` that answers `n` requests with "answer to
+/// BODY", then writes `ready` (#407, #410).
+async fn bus_worker(e: &Env, n: usize, ready: std::path::PathBuf) -> tokio::task::JoinHandle<()> {
+    use telchar::core::bus::{client, Kind, SessionKind};
+    let worker = crate::headless::member(e, "ses_worker", Some(SessionKind::Interactive)).await;
+    worker
+        .update(client::Change {
+            name: Some("worker".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut rx = worker.incoming().unwrap();
+    tokio::spawn(async move {
+        let mut got = Vec::new();
+        while got.len() < n {
+            let r = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("the requests in time")
+                .expect("open");
+            if r.kind == Kind::Request {
+                got.push(r);
+            }
+        }
+        for r in &got {
+            worker
+                .send(
+                    "",
+                    Kind::Response,
+                    &format!("answer to {}", r.body),
+                    Some(&r.id),
+                    0,
+                )
+                .await
+                .unwrap();
+            worker.ack(&r.id).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::fs::write(&ready, "").unwrap();
+    })
+}
+
+/// Script lines: given `prompt`, send each of `asks` to `worker`, then
+/// hold (a loop the shell's rules ask about) until `ready` exists, at
+/// most 30 s. Steps 0 to `asks.len()`.
+fn bus_sends_then_hold(
+    script: Script,
+    prompt: &str,
+    asks: &[&str],
+    ready: &std::path::Path,
+) -> Script {
+    let mut script = script;
+    for (i, q) in asks.iter().enumerate() {
+        script = script.then(
+            &format!("send-{i}"),
+            M::tools().and(M::prompt(prompt)).and(M::step(i)),
+            Reply::call("bus_send", json!({"to": "worker", "body": q})),
+        );
+    }
+    let hold = format!(
+        "for i in $(seq 300); do [ -f '{}' ] && break; sleep 0.1; done",
+        ready.display()
+    );
+    script.then(
+        "hold",
+        M::tools().and(M::prompt(prompt)).and(M::step(asks.len())),
+        Reply::call("shell", json!({"command": hold, "description": "wait"})),
+    )
+}
+
+/// #410: replies a step's `bus_wait`s returned reach the model only with
+/// the step's results. Stopped during the last of three waits in one
+/// step, the two it had returned are unhandled again: each starts its own
+/// turn once the bus resumes, and reaches the model there, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_a_stopped_step_read_start_their_own_turns_once() {
+    let e = Env::new();
+    let ready = e.root.join("answers-sent");
+    let prompt = "collect the answers";
+    let script = bus_sends_then_hold(
+        Script::new().titled("Boss"),
+        prompt,
+        &["q-one", "q-two"],
+        &ready,
+    );
+    let m = Model::start(
+        script
+            .then(
+                "waits",
+                M::tools().and(M::prompt(prompt)).and(M::step(3)),
+                Reply::call("bus_wait", json!({"timeout": 5}))
+                    .and_call("bus_wait", json!({"timeout": 5}))
+                    .and_call("bus_wait", json!({"timeout": 60})),
+            )
+            .always(
+                "again",
+                M::tools().and(M::prompt("answer to q-")),
+                Reply::text("Took it in its own turn."),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let Some(mut ui) = Ui::start(&e, "") else {
+        return;
+    };
+    ui.wait_for("/help for commands").await;
+    ui.send(b"/bus name boss\r").await;
+    ui.wait_for("now boss on the bus").await;
+    let answering = bus_worker(&e, 2, ready).await;
+    ui.send(format!("{prompt}\r").as_bytes()).await;
+    ui.wait_for("Do you want to proceed?").await;
+    ui.send(b"1").await;
+    tokio::time::timeout(Duration::from_secs(60), answering)
+        .await
+        .expect("answered in time")
+        .unwrap();
+    let start = std::time::Instant::now();
+    while m.by("waits").is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the waits never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The first two return at once; the third waits.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    ui.send(b"\x03").await;
+    ui.wait_for("/bus resume to take them").await;
+    ui.send(b"/bus resume\r").await;
+    let start = std::time::Instant::now();
+    while m.by("again").len() < 2 {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            m.by("again").len()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    ui.wait_idle().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Each answer reached the model once: as its own turn's prompt, never
+    // as a result of the stopped step.
+    for q in ["q-one", "q-two"] {
+        let a = format!("answer to {q}");
+        let prompts = m
+            .seen()
+            .iter()
+            .filter(|s| s.body.get("tools").is_some())
+            .filter(|s| crate::model::prompt(&s.body).contains(&a))
+            .count();
+        assert!(prompts >= 1, "{a}");
+        assert_eq!(
+            m.by("again")
+                .iter()
+                .filter(|b| crate::model::prompt(b).contains(&a))
+                .count(),
+            1,
+            "{a}"
+        );
+        for b in m.steps() {
+            assert!(
+                !crate::model::results(&b).iter().any(|r| r.contains(&a)),
+                "{a} was a tool result too"
+            );
+        }
+    }
+    ui.quit().await;
+}
+
+/// #410: replies the model read are handled even when a later step of the
+/// turn is stopped: their copies hold nothing up, so the bus isn't paused
+/// for them, and none starts a turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_after_reading_replies_holds_nothing_up() {
+    let e = Env::new();
+    let ready = e.root.join("answers-sent");
+    let prompt = "collect then wait";
+    let asks = ["q-one", "q-two"];
+    let mut script = bus_sends_then_hold(Script::new().titled("Boss"), prompt, &asks, &ready);
+    for i in 0..asks.len() {
+        script = script.then(
+            &format!("wait-{i}"),
+            M::tools().and(M::prompt(prompt)).and(M::step(3 + i)),
+            Reply::call("bus_wait", json!({"timeout": 30})),
+        );
+    }
+    let m = Model::start(
+        script
+            .then(
+                "block",
+                M::tools().and(M::prompt(prompt)).and(M::step(5)),
+                Reply::call("bus_wait", json!({"reply_to": "01NOTHING", "timeout": 60})),
+            )
+            .always(
+                "again",
+                M::tools().and(M::prompt("answer to q-")),
+                Reply::text("A second copy."),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let Some(mut ui) = Ui::start(&e, "") else {
+        return;
+    };
+    ui.wait_for("/help for commands").await;
+    ui.send(b"/bus name boss\r").await;
+    ui.wait_for("now boss on the bus").await;
+    let answering = bus_worker(&e, 2, ready).await;
+    ui.send(format!("{prompt}\r").as_bytes()).await;
+    ui.wait_for("Do you want to proceed?").await;
+    ui.send(b"1").await;
+    tokio::time::timeout(Duration::from_secs(60), answering)
+        .await
+        .expect("answered in time")
+        .unwrap();
+    let start = std::time::Instant::now();
+    while m.by("block").is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "never got to the block"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let results = crate::model::results(&m.by("block")[0]).join("\n");
+    for q in asks {
+        assert_eq!(
+            results.matches(&format!("answer to {q}")).count(),
+            1,
+            "{results}"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ui.send(b"\x03").await;
+    ui.wait_idle().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !ui.screen.contains("/bus resume to take them"),
+        "{}",
+        ui.screen
+    );
+    assert!(m.by("again").is_empty(), "a read reply started a turn");
+    ui.quit().await;
+}
+
 /// Regression (iTerm2, resuming with `-c`): the terminal's answer to the
 /// color query came after Telchar stopped waiting and was typed into the
 /// prompt (`11;rgb:0000/0000/0000`). Late replies are dropped, at start

@@ -571,6 +571,36 @@ async fn a_sends_result_says_its_status_is_a_snapshot_and_where_to_look() {
     assert!(!last_result(&r).contains("snapshot"), "{}", last_result(&r));
 }
 
+/// #408: a send tailbus refused (`isError`) sent nothing, so its result
+/// gets no note about a status.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_sends_result_gets_no_note() {
+    let Some(py) = python() else { return };
+    let r = rig_with(py, false, &[("FAKE_TAILBUS_FAIL", "msg_send")]).await;
+    let mut s = r.session(Reply::Once(None));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        s.prompt(
+            "call tailbus_msg_send {\"to\": \"other@m\", \"body\": \"ask\"}",
+            &mut Collect(String::new()),
+        ),
+    )
+    .await
+    .expect("in time")
+    .unwrap();
+    let reqs = r.requests.lock().unwrap();
+    let got = reqs.last().unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .map(|m| m["content"].to_string())
+        .unwrap_or_default();
+    assert!(got.contains("failed msg_send"), "{got}");
+    assert!(!got.contains("snapshot"), "{got}");
+}
+
 /// D125: tailbus carries no hop count today, so a tailbus turn is at
 /// `UNCOUNTED_HOP`, and a request it sends on with `msg_send` goes as the
 /// model made it, with no count added.

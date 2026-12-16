@@ -495,9 +495,12 @@ impl crate::relayed::Transport for Transport {
     }
 
     /// `bus_inbox` with the message's id (#408): where the broker's
-    /// mailbox has it now. `bus_send` adds the note to its own result.
-    fn state_lookup(&self, _: &crate::session::Session) -> Option<String> {
-        Some(STATE_LOOKUP.into())
+    /// mailbox has it now, when the model is offered `bus_inbox`.
+    /// `bus_send` adds the note to its own result.
+    fn state_lookup(&self, session: &crate::session::Session) -> Option<String> {
+        session
+            .offers(crate::tool::bus::INBOX)
+            .then(|| STATE_LOOKUP.into())
     }
 
     /// A stored prompt [`unframe`] reads: when its first line was the place

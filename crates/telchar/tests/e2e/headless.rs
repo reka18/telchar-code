@@ -296,100 +296,142 @@ async fn headless_answers_local_requests_stops_on_sigterm_and_continues_after_a_
     assert!(!said.contains(&first), "{said}");
 }
 
-/// Regression (D101): with `TAILBUS_AGENT` set, as tailbus's launcher
-/// set it, `--headless` still never starts or contacts tailbus. It stays
-/// on the local bus under `--name`.
-/// Regression (#407), on a headless agent: answers already waiting when
-/// its `bus_wait` ran were returned by it, then waited for turns of their
-/// own. Each reaches its model once, and none starts a turn.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_headless_agents_bus_wait_answers_start_no_turn_of_their_own() {
-    let e = Env::new();
-    let prompt = "fan out";
-    let asks = ["q-one", "q-two", "q-three"];
-    let mut script = Script::new().titled("Headless");
+/// A script that waits, at most 30 s, until `ready` exists: a hold no
+/// model step can pass before the test says so (#407).
+fn hold_script(ready: &std::path::Path) -> String {
+    format!(
+        "for i in $(seq 300); do [ -f '{}' ] && exit 0; sleep 0.1; done\n",
+        ready.display()
+    )
+}
+
+/// Script lines: given `prompt`, a session sends each of `asks` to
+/// `helper`, holds (`sh hold.sh`) until the answers are in, collects
+/// them with as many `bus_wait`s, and says `done`. A turn on an answer is
+/// `again`.
+fn collector(script: Script, label: &str, prompt: &str, asks: &[&str], done: &str) -> Script {
+    let mut s = script;
     for (i, q) in asks.iter().enumerate() {
-        script = script.then(
-            &format!("send-{i}"),
+        s = s.then(
+            &format!("{label}-send-{i}"),
             M::tools().and(M::prompt(prompt)).and(M::step(i)),
-            Reply::call("bus_send", json!({"to": "worker", "body": q})),
+            Reply::call("bus_send", json!({"to": "helper", "body": q})),
         );
     }
-    // A wait for a reply that never comes takes none of the answers, so
-    // all three are in before the waits that take them.
-    script = script.then(
-        "hold",
-        M::tools().and(M::prompt(prompt)).and(M::step(3)),
-        Reply::call("bus_wait", json!({"reply_to": "01NOTHING", "timeout": 3})),
+    s = s.then(
+        &format!("{label}-hold"),
+        M::tools().and(M::prompt(prompt)).and(M::step(asks.len())),
+        Reply::call(
+            "shell",
+            json!({"command": "sh hold.sh", "description": "hold"}),
+        ),
     );
     for i in 0..asks.len() {
-        script = script.then(
-            &format!("wait-{i}"),
-            M::tools().and(M::prompt(prompt)).and(M::step(4 + i)),
+        s = s.then(
+            &format!("{label}-wait-{i}"),
+            M::tools()
+                .and(M::prompt(prompt))
+                .and(M::step(asks.len() + 1 + i)),
             Reply::call("bus_wait", json!({"timeout": 30})),
         );
     }
-    let m = Model::start(
-        script
-            .always(
-                "collected",
-                M::tools().and(M::prompt(prompt)).and(M::step(7)),
-                Reply::text("Collected all three."),
-            )
-            .always(
-                "again",
-                M::tools().and(M::prompt("answer to q-")),
-                Reply::text("A second copy."),
-            ),
+    s.always(
+        label,
+        M::tools()
+            .and(M::prompt(prompt))
+            .and(M::step(2 * asks.len() + 1)),
+        Reply::text(done),
     )
-    .await;
-    e.config(&m.url, json!({}));
-    let agent = start(&e, "api", &[]);
-    agent.wait_for("started as api").await;
-    let worker = member(&e, "ses_worker", Some(SessionKind::Interactive)).await;
-    worker
+}
+
+/// A member named `helper` that answers `n` requests with "answer to
+/// BODY", in the reverse of the order they came, then writes `ready`.
+async fn helper(e: &Env, n: usize, ready: PathBuf) -> tokio::task::JoinHandle<()> {
+    let helper = member(e, "ses_helper", Some(SessionKind::Interactive)).await;
+    helper
         .update(client::Change {
-            name: Some("worker".into()),
+            name: Some("helper".into()),
             ..Default::default()
         })
         .await
         .unwrap();
-    let mut rx = worker.incoming().unwrap();
-    let answering = {
-        let worker = worker.clone();
-        tokio::spawn(async move {
-            let mut got = Vec::new();
-            while got.len() < 3 {
-                let r = tokio::time::timeout(Duration::from_secs(60), rx.recv())
-                    .await
-                    .expect("three requests in time")
-                    .expect("open");
-                if r.kind == lbus::Kind::Request {
-                    got.push(r);
-                }
+    let mut rx = helper.incoming().unwrap();
+    tokio::spawn(async move {
+        let mut got = Vec::new();
+        while got.len() < n {
+            let r = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("the requests in time")
+                .expect("open");
+            if r.kind == lbus::Kind::Request {
+                got.push(r);
             }
-            for r in &got {
-                worker
-                    .send(
-                        "",
-                        lbus::Kind::Response,
-                        &format!("answer to {}", r.body),
-                        Some(&r.id),
-                        0,
-                    )
-                    .await
-                    .unwrap();
-                worker.ack(&r.id).await.unwrap();
-            }
-        })
-    };
+        }
+        for r in got.iter().rev() {
+            helper
+                .send(
+                    "",
+                    lbus::Kind::Response,
+                    &format!("answer to {}", r.body),
+                    Some(&r.id),
+                    0,
+                )
+                .await
+                .unwrap();
+            helper.ack(&r.id).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::fs::write(&ready, "").unwrap();
+    })
+}
+
+/// The tool results `label`'s step got, joined.
+fn got(m: &Model, label: &str) -> String {
+    m.by(label)
+        .last()
+        .map(|b| crate::model::results(b).join("\n"))
+        .unwrap_or_default()
+}
+
+/// Regression (#407), on a headless agent with no repositories: answers
+/// already waiting when its `bus_wait` ran were returned by it, then
+/// waited for turns of their own. Each reaches its model once, and none
+/// starts a turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_headless_agents_bus_wait_answers_start_no_turn_of_their_own() {
+    let e = Env::new();
+    let ready = e.root.join("answers-sent");
+    std::fs::write(e.project.join("hold.sh"), hold_script(&ready)).unwrap();
+    let asks = ["q-one", "q-two", "q-three"];
+    let m = Model::start(
+        collector(
+            Script::new().titled("Headless"),
+            "collected",
+            "fan out",
+            &asks,
+            "Collected all three.",
+        )
+        .always(
+            "again",
+            M::tools().and(M::prompt("answer to q-")),
+            Reply::text("A second copy."),
+        ),
+    )
+    .await;
+    e.config(
+        &m.url,
+        json!({"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}),
+    );
+    let agent = start(&e, "api", &[]);
+    agent.wait_for("started as api").await;
+    let answering = helper(&e, 3, ready).await;
     let ui = member(&e, "ses_ui", Some(SessionKind::Interactive)).await;
-    assert_eq!(request(&ui, "api", prompt).await, "Collected all three.");
+    assert_eq!(request(&ui, "api", "fan out").await, "Collected all three.");
     tokio::time::timeout(Duration::from_secs(60), answering)
         .await
         .expect("answered in time")
         .unwrap();
-    let results = crate::model::results(&m.by("collected")[0]).join("\n");
+    let results = got(&m, "collected");
     for q in asks {
         let a = format!("answer to {q}");
         assert_eq!(results.matches(&a).count(), 1, "{a}: {results}");
@@ -410,6 +452,96 @@ async fn a_headless_agents_bus_wait_answers_start_no_turn_of_their_own() {
     assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
 }
 
+/// #407 and #410, on an agent with a repository, whose requests run at
+/// once in sessions of their own on one bus member: two requests each
+/// send one of their own, both answers are in before either waits (the
+/// second's first), and each `bus_wait` takes its own session's answer
+/// alone. Neither answer starts a turn in the agent's own session.
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_requests_each_take_only_their_own_answer() {
+    use telchar::core::agents::{self, Answers, Mode, UserSetup};
+    let e = Env::new();
+    let ready = e.root.join("answers-sent");
+    let alpha = e.home.join("code/alpha");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::write(alpha.join("hold.sh"), hold_script(&ready)).unwrap();
+    e.git_in(&alpha, &["init", "-q", "-b", "main"]);
+    e.git_in(&alpha, &["add", "-A"]);
+    e.git_in(&alpha, &["commit", "-q", "--no-gpg-sign", "-m", "first"]);
+    let alpha = alpha.canonicalize().unwrap();
+    let script = Script::new().titled("Worker");
+    let script = collector(script, "done-a", "fan out A", &["q-A"], "Done A.");
+    let script = collector(script, "done-b", "fan out B", &["q-B"], "Done B.");
+    let m = Model::start(script.always(
+        "again",
+        M::tools().and(M::prompt("answer to q-")),
+        Reply::text("A second copy."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let root = e.data.join("telchar/agents");
+    let text = std::fs::read_to_string(e.config_dir.join("telchar.json")).unwrap();
+    let user = UserSetup::from_config_text(&text, &e.config_dir, vec![e.home.clone()]);
+    let mut a = Answers::new("worker");
+    a.provider = Some("fake".into());
+    a.model = Some("m".into());
+    a.path = Some(std::env::var("PATH").unwrap_or_default());
+    a.asks = agents::Asks::Auto;
+    a.add_repository(agents::Repository::named_from(alpha));
+    agents::save(&root, &a, Mode::New, &user).unwrap();
+    let mut c = e.command(&["__agent", "worker"]);
+    c.stderr(std::process::Stdio::piped());
+    let child = c.spawn().unwrap();
+    let pid = child.id().unwrap() as i32;
+    let fg = member(&e, "ses_fg", Some(SessionKind::Interactive)).await;
+    let start = Instant::now();
+    while !fg
+        .peers()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p.name == "worker")
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the agent never joined"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let answering = helper(&e, 2, ready).await;
+    let (ra, rb) = tokio::join!(
+        request(&fg, "worker", "fan out A"),
+        request(&fg, "worker", "fan out B")
+    );
+    assert_eq!((ra.as_str(), rb.as_str()), ("Done A.", "Done B."));
+    tokio::time::timeout(Duration::from_secs(60), answering)
+        .await
+        .expect("answered in time")
+        .unwrap();
+    for (label, own, other) in [("done-a", "q-A", "q-B"), ("done-b", "q-B", "q-A")] {
+        let r = got(&m, label);
+        assert_eq!(
+            r.matches(&format!("answer to {own}")).count(),
+            1,
+            "{label}: {r}"
+        );
+        assert!(!r.contains(&format!("answer to {other}")), "{label}: {r}");
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(m.by("again").is_empty(), "an answer started a turn");
+    unsafe { kill(pid, 15) };
+    let out = finish(child).await;
+    assert_eq!(
+        out.stderr.matches("no turn of its own").count(),
+        2,
+        "{}",
+        out.both()
+    );
+}
+
+/// Regression (D101): with `TAILBUS_AGENT` set, as tailbus's launcher
+/// set it, `--headless` still never starts or contacts tailbus. It stays
+/// on the local bus under `--name`.
 #[tokio::test(flavor = "multi_thread")]
 async fn headless_never_joins_tailbus_even_with_tailbus_agent_set() {
     let Some(py) = python() else { return };

@@ -512,3 +512,38 @@ async fn only_turns_from_other_agents_count_towards_the_limit() {
     *now.lock().unwrap() += WINDOW;
     assert_eq!((limit.count(), limit.wait()), (0, None));
 }
+
+/// #408: `bus_send`'s result says its status is a snapshot and names
+/// `bus_inbox` to look it up; with `bus_inbox` denied, nothing names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bus_sends_note_names_bus_inbox_only_when_it_is_offered() {
+    let w = World::new().await;
+    let me = w.member("ses_me", "me").await;
+    let _peer = w.member("ses_peer", "peer").await;
+    let deny = json!({"permissions": [{"action": "bus_inbox", "resource": "*", "effect": "deny"}]});
+    for (extra, noted) in [(json!({}), true), (deny, false)] {
+        let mut t = start(Setup {
+            extra,
+            ..Default::default()
+        })
+        .await;
+        t.s.set_bus(Some(me.clone()));
+        t.push([
+            call("c1", "bus_send", json!({"to": "peer", "body": "hi"})),
+            text("sent"),
+        ]);
+        tokio::time::timeout(T, t.prompt("send it"))
+            .await
+            .expect("in time")
+            .unwrap();
+        let r = results(&t, "bus_send");
+        assert!(!r[0].1, "{r:?}");
+        assert_eq!(
+            r[0].0
+                .contains("look up its current state with bus_inbox with its id"),
+            noted,
+            "{r:?}"
+        );
+        assert_eq!(r[0].0.contains("snapshot"), noted, "{r:?}");
+    }
+}

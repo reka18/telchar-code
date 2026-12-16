@@ -367,15 +367,52 @@ pub fn describe_status(st: &crate::bus::protocol::Status) -> String {
     )
 }
 
+/// The most replies one `bus_inbox` listing takes; the rest wait for the
+/// next (#410).
+pub const INBOX_TAKES: usize = 20;
+
 /// What `bus_inbox` tells the model ([`crate::bus::Bus::read_inbox`]):
-/// [`describe_inbox`], and, when a request is listed, that it waits for a
-/// turn of its own, so it isn't acted on twice (#407). The responses and
-/// progress notes listed are handled by being read.
-pub fn describe_read_inbox(list: &[Message]) -> String {
-    let mut out = describe_inbox(list);
+/// [`describe_inbox`], then a line for each thing it should know: a
+/// request listed waits for a turn of its own, so it isn't acted on twice
+/// (#407); replies to requests this session didn't send aren't its to
+/// take; more of its own replies wait for the next listing (#410). Its own
+/// replies listed are handled by being read.
+pub fn describe_read_inbox(read: &crate::bus::client::InboxRead) -> String {
+    let list = &read.list;
+    let mut out = if list.is_empty() && read.more == 0 {
+        describe_inbox(list)
+    } else {
+        list.iter()
+            .map(describe_message)
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let mut add = |line: String| {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&line);
+    };
     if list.iter().any(|m| m.kind == Kind::Request) {
-        out.push_str("\n\n");
-        out.push_str(INBOX_REQUESTS);
+        add(INBOX_REQUESTS.into());
+    }
+    if read.others > 0 {
+        add(format!(
+            "{} {} listed answer{} a request this session didn't send: not yours to take, {} still arrive{} where {} sent.",
+            read.others,
+            if read.others == 1 { "reply" } else { "replies" },
+            if read.others == 1 { "s" } else { "" },
+            if read.others == 1 { "it" } else { "they" },
+            if read.others == 1 { "s" } else { "" },
+            if read.others == 1 { "its request was" } else { "their requests were" },
+        ));
+    }
+    if read.more > 0 {
+        add(format!(
+            "{} more {} to your requests wait: call bus_inbox again to read them.",
+            read.more,
+            if read.more == 1 { "reply" } else { "replies" }
+        ));
     }
     out
 }
