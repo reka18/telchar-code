@@ -83,6 +83,10 @@ use crate::headless_msg::{Asking, Carry, Msg, Tailbus};
 /// when it moves to `--name` with the same name.
 pub(crate) const META: &str = agent_requests::AGENT_META;
 
+/// The context key a tailbus request's place is given under (D110,
+/// D126): its repository, worktree and branch.
+const PLACE_CONTEXT: &str = "telchar-request-place";
+
 /// What a request in progress is told when the agent shuts down.
 const SHUTTING_DOWN: &str =
     "The agent was shut down before it finished this request. Send it again once it's back.";
@@ -564,7 +568,12 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
             store,
             sessions: Arc::default(),
         });
-        serve_parallel(sh, s, loaded, cwd, work_rx, cancel_rx, stop, route).await?;
+        let intake = Intake {
+            work: work_rx,
+            called_off: cancel_rx,
+            route,
+        };
+        serve_parallel(sh, s, loaded, cwd, intake, stop).await?;
     } else {
         // One at a time in its workspace, which keeps no two apart.
         drop(cancel_rx);
@@ -978,11 +987,14 @@ async fn serve_parallel(
     s: Session,
     loaded: config::Loaded,
     cwd: PathBuf,
-    mut work_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Msg>>,
-    mut cancel_rx: tokio::sync::mpsc::UnboundedReceiver<crate::headless_msg::CalledOff>,
+    intake: Intake,
     mut stop: Shutdown,
-    route: Option<crate::headless_msg::TailbusRoute>,
 ) -> Result<()> {
+    let Intake {
+        work: mut work_rx,
+        called_off: mut cancel_rx,
+        route,
+    } = intake;
     use crate::headless_queue::{queued_note, Arrived, Queue};
     let cancels = sh.opener.asks.cancels();
     let mut q: Queue<Job> = Queue::new(sh.repos.answers.limit() as usize);
@@ -1245,6 +1257,14 @@ async fn serve_parallel(
     Ok(())
 }
 
+/// What a parallel agent takes in: messages from both transports, the
+/// requests called off, and tailbus's router to drain as it stops.
+struct Intake {
+    work: Option<tokio::sync::mpsc::UnboundedReceiver<Msg>>,
+    called_off: tokio::sync::mpsc::UnboundedReceiver<crate::headless_msg::CalledOff>,
+    route: Option<crate::headless_msg::TailbusRoute>,
+}
+
 /// Start `job`'s request in a task of its own.
 fn spawn_request(
     tasks: &mut tokio::task::JoinSet<Done>,
@@ -1469,6 +1489,18 @@ fn screen(
             return Err(refusal(name, &b.from_name, b.from_kind));
         }
     }
+    // A tailbus request names its repository in its first lines (D126):
+    // one that can't be read is refused, never taken as the default.
+    if let Err(why) = m.named() {
+        log(format!(
+            "refused request {} from {}: {why}",
+            m.id(),
+            m.from()
+        ));
+        return Err(format!(
+            "Refused: {why}. Name a repository on the first line as `repo: NAME` (and a worktree as `task: NAME`), or leave both out for {name}'s default."
+        ));
+    }
     // Which repository, before anything else runs (D110).
     let target = match repos {
         Some(r) => match repo_target(r, m) {
@@ -1603,7 +1635,7 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
     };
     let git = telchar_core::sign_work::Git::new();
     let wt = match tokio::task::block_in_place(|| {
-        agent_requests::open_worktree(&git, &layout, &t, m.task().as_deref(), m.body())
+        agent_requests::open_worktree(&git, &layout, &t, m.task().as_deref(), &m.request_text())
     }) {
         Ok(w) => w,
         Err(why) => {
@@ -1721,7 +1753,23 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
         Some(wt.task.clone()),
         not_default.then(|| t.repo.name.clone()),
     );
+    // A tailbus frame has no place line (D110): the request's place is
+    // context on its session instead, in Telchar's words, outside the
+    // sender's message, and taken off after its turn.
+    let placed = matches!(m, Msg::Tailbus(_))
+        && sh
+            .store
+            .put_context(
+                &s.id,
+                PLACE_CONTEXT,
+                &serde_json::Value::String(agent_requests::place_line(&t, &wt)),
+            )
+            .map_err(|e| log(format!("couldn't give {} its place: {e:#}", m.id())))
+            .is_ok();
     let ended = run_turn(&mut s, &asks, c, &m, &mut stop).await;
+    if placed {
+        let _ = sh.store.remove_context(&s.id, PLACE_CONTEXT);
+    }
     drop(s);
     drop(claim);
     finish(wt);

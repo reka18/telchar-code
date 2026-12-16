@@ -768,7 +768,14 @@ use.
   go to its sender through `relayed::asks::Router`: give your transport
   a `relayed::asks::Route` (an asker and questioner that says when it
   serves the running turn, as `bus::ask::Asks` and
-  `tailbus_asks::Asks` do) and add it to `headless_msg::Asking`.
+  `tailbus_asks::Asks` do) and add it to `headless_msg::Asking`. `Route`
+  carries no `begin` or `end`, since what a turn serves is the
+  transport's own message type: every transport provides them through
+  `Asking::begin` and `Asking::end`, which `run_turn` calls around each
+  turn, so a route serves exactly its own transport's turns. Only the
+  sender asked may answer an ask, and a cancel calls off a request only
+  on its own transport (`relayed::Cancels`, keyed as `Answered` is) and,
+  where the carrier delivers anyone's messages, only from its sender.
 - **State only your transport has** stays in its own fields, on
   `Session` where a turn needs it: the bus's handle (`bus`) and a headless
   agent's place line (`bus_place`); tailbus's MCP server

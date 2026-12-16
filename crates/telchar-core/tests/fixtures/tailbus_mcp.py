@@ -9,7 +9,8 @@ An ask_send answers "Ask id: 01ASK<n>". Then, by $FAKE_TAILBUS_ON_ASK:
 a JSON answer is delivered as an "answer" message on the next msg_wait,
 from the sender of the request the ask is about when the fake handed
 that request out (else helper@m), or from $FAKE_TAILBUS_ANSWER_FROM;
-"cancel" delivers a cancel of the request the ask was about instead;
+"cancel" delivers a cancel of the request the ask was about instead,
+from that request's sender;
 unset, nothing comes back.
 
 $FAKE_TAILBUS_LATER (a JSON list) is handed out once, on a wait at least
@@ -112,7 +113,7 @@ for line in sys.stdin:
             asks += 1
             ask_id = "01ASK%d" % asks
             if ON_ASK == "cancel":
-                queued.append({"id": "01CANCEL%d" % asks, "kind": "cancel", "from": "helper@m", "to": "api@m",
+                queued.append({"id": "01CANCEL%d" % asks, "kind": "cancel", "from": senders.get(args.get("reply_to"), "helper@m"), "to": "api@m",
                                "body": "", "reply_to": args.get("reply_to"), "expects_reply": False,
                                "ext": {"cancel": args.get("reply_to")}, "owner": None})
             elif ON_ASK:

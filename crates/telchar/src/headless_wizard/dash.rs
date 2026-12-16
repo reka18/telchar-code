@@ -321,6 +321,9 @@ pub enum Action {
     Edit(String),
     /// The wizard's repositories screen for this agent, then its review.
     Repos(String),
+    /// Put this agent on tailbus or take it off ([`Dash::tailbus`]), once
+    /// "Checking tailbus…" is shown.
+    Tailbus(String),
 }
 
 pub struct Dash {
@@ -429,21 +432,10 @@ impl Dash {
                     if let Some(e) = &r.error {
                         self.note = format!("{} can't be changed: {e}", r.name);
                     } else {
-                        let on = !r.tailbus;
-                        self.note = match sys.set_tailbus(&r.name, on) {
-                            Ok(()) if on => format!(
-                                "{} is on tailbus too{}: any peer on your tailnet can send it work and answer its asks.",
-                                r.name,
-                                if r.running { ", restarted" } else { "" }
-                            ),
-                            Ok(()) => format!(
-                                "{} is off tailbus{}: the local bus only.",
-                                r.name,
-                                if r.running { ", restarted" } else { "" }
-                            ),
-                            Err(e) => format!("Couldn't change {}: {e}", r.name),
-                        };
-                        self.refresh(sys);
+                        // Looking for tailbus takes a moment: the loop says
+                        // so first, then calls [`Dash::tailbus`].
+                        self.note = "Checking tailbus…".into();
+                        return Action::Tailbus(r.name);
                     }
                 }
             }
@@ -464,6 +456,29 @@ impl Dash {
             _ => {}
         }
         Action::None
+    }
+
+    /// Put agent `name` on tailbus too, or take it off (D126), and say how
+    /// it went.
+    pub fn tailbus(&mut self, name: &str, sys: &mut dyn Sys) {
+        let Some(r) = self.rows.iter().find(|r| r.name == name).cloned() else {
+            return;
+        };
+        let on = !r.tailbus;
+        self.note = match sys.set_tailbus(&r.name, on) {
+            Ok(()) if on => format!(
+                "{} is on tailbus too{}: any peer on your tailnet can send it work and answer its asks.",
+                r.name,
+                if r.running { ", restarted" } else { "" }
+            ),
+            Ok(()) => format!(
+                "{} is off tailbus{}: the local bus only.",
+                r.name,
+                if r.running { ", restarted" } else { "" }
+            ),
+            Err(e) => format!("Couldn't change {}: {e}", r.name),
+        };
+        self.refresh(sys);
     }
 
     fn removing(&mut self, name: String, k: KeyEvent, sys: &mut dyn Sys) {

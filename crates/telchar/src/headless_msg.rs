@@ -94,23 +94,40 @@ impl Msg {
         self.body().lines().next().unwrap_or("")
     }
 
-    /// The repository it names (D110): the bus request's `repo`, or a
-    /// tailbus request's first lines ([`peer::named`]).
-    pub(crate) fn repo(&self) -> Option<String> {
+    /// What a request names (D110): the bus request's `repo` and `task`,
+    /// or a tailbus request's first lines ([`peer::named`]), with the rest
+    /// of its body; `Err` says why those lines can't be read.
+    pub(crate) fn named(&self) -> Result<peer::Named, String> {
         match self {
-            Msg::Bus(m) => m.repo.clone(),
-            Msg::Tailbus(m) if m.kind == TbKind::Request => peer::named(&m.body).repo,
-            Msg::Tailbus(_) => None,
+            Msg::Bus(m) => Ok(peer::Named {
+                repo: m.repo.clone(),
+                task: m.task.clone(),
+                rest: m.body.clone(),
+            }),
+            Msg::Tailbus(m) if m.kind == TbKind::Request => peer::named(&m.body),
+            Msg::Tailbus(m) => Ok(peer::Named {
+                rest: m.body.clone(),
+                ..Default::default()
+            }),
         }
     }
 
-    /// The task it names (D110), as [`Msg::repo`].
+    /// The repository it names, when it names one readably.
+    pub(crate) fn repo(&self) -> Option<String> {
+        self.named().ok().and_then(|n| n.repo)
+    }
+
+    /// The task it names, when it names one readably.
     pub(crate) fn task(&self) -> Option<String> {
-        match self {
-            Msg::Bus(m) => m.task.clone(),
-            Msg::Tailbus(m) if m.kind == TbKind::Request => peer::named(&m.body).task,
-            Msg::Tailbus(_) => None,
-        }
+        self.named().ok().and_then(|n| n.task)
+    }
+
+    /// The request's own words, without the lines naming its repository
+    /// and task: what its worktree is named from.
+    pub(crate) fn request_text(&self) -> String {
+        self.named()
+            .map(|n| n.rest)
+            .unwrap_or_else(|_| self.body().to_string())
     }
 }
 

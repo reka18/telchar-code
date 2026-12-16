@@ -864,16 +864,30 @@ you choose it, per agent.
   Fix the date test.
   ```
 
-  Each is optional, at most once, and the first other line ends them.
-  `repo` is a name from the agent's list, or an absolute path to one of
-  its repositories or a folder inside it, checked as a local bus
-  request's is ([Its requests](#its-requests)); none means the default.
-  One it doesn't have is refused with `Refused:`, the reason and the
-  list, with no turn. An agent with no repositories refuses a request
-  that names one. Its sender is told where it works in a progress note,
-  as on the local bus.
+  Each is optional and at most once, in any case (`Repo:` too), after any
+  blank lines; the first other line ends them, and the rest is the
+  request (its worktree is named from it). `repo` is a name from the
+  agent's list, or a path on the agent's machine, absolute, to one of its
+  repositories or a folder inside it, checked as a local bus request's is
+  ([Its requests](#its-requests)); none means the default. One it doesn't
+  have is refused with `Refused:`, the reason and the list, with no turn,
+  and so is a first line that looks like one but isn't (`repo:` with
+  nothing after it, a second `repo:`, `repository: app`, `repo = app`):
+  it never quietly means the default. An agent with no repositories
+  refuses a request that names a repository or a task, as on the local
+  bus ([D110](decisions/d110.md)). Its sender is told where it works in a
+  progress note, as on the local bus, and the turn is told its
+  repository, worktree and branch as context on its session (tailbus's
+  frame has no place line), taken off after the turn.
 - **Always answered:** the model answers with `tailbus_msg_send`, or its
-  final reply is sent; a refusal is sent at once.
+  final reply is sent, starting with the step-limit line when the turn
+  stopped there ([D117](decisions/d117.md)); a refusal is sent at once.
+  On Claude Code's own tools, its background agents keep the request open
+  until they end, with a progress note saying it waits
+  ([D109](decisions/d109.md)), as a local bus request's do; the same
+  holds for a session started with `tailbus @NAME telchar`.
+- **Cancels:** a tailbus `cancel` calls off a request only when it comes
+  from that request's sender, and only a tailbus request.
 - **The limits are shared:** a tailbus message carries no hop count, so
   it starts as one that has come one request along a chain
   ([D125](decisions/d125.md)), and the agent's 30 turns in 10 minutes
@@ -1032,11 +1046,14 @@ permission prompt or question carousel, a Claude Code session with its
 question UI), and the answer that comes back (kind `answer`) decides it.
 A permission offers allow once, allow for the rest of that session, or
 reject; "always" counts as "for this session", for that sender only, and
-nothing is saved as a rule. `remote.prompt_timeout` applies (30 minutes
-unless set), and the ask lapses then. Anything but an answer refuses,
-with the model told why: a reject or dismissal, no answer in time, the
-sender calling the request off, the agent stopping, or tailbus refusing
-the ask. With `"asks": "auto-mode"`, auto mode blocks what it would block
+nothing is saved as a rule. Only the sender asked can answer: an answer
+from any other peer is ignored, and logged. `remote.prompt_timeout`
+applies (30 minutes unless set), and the ask lapses then. For a
+permission, anything but an answer refuses, with the model told why: a
+reject or dismissal, no answer in time, the sender calling the request
+off, the agent stopping, or tailbus refusing the ask. Questions with no
+answer, for any of those reasons, reach the model as dismissed, as on
+the local bus. With `"asks": "auto-mode"`, auto mode blocks what it would block
 for a local request, and asks it passes on go to the sender; with
 `"auto"`, permissions no rule denies are approved and questions go to the
 sender. A local bus request's asks are unchanged.

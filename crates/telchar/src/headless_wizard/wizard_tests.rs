@@ -54,6 +54,8 @@ struct Fake {
     routes: RefCell<Vec<(String, Result<String, String>)>>,
     /// tailbus here, when it is (D126).
     tailbus: Option<telchar_core::tailbus_peer::Here>,
+    /// The agents whose services run.
+    running: Vec<String>,
 }
 
 /// Keys a test may press.
@@ -201,6 +203,7 @@ fn fake() -> Fake {
         offer_drafts: false,
         routes: RefCell::new(Vec::new()),
         tailbus: None,
+        running: Vec::new(),
         _dir: dir,
     }
 }
@@ -208,6 +211,9 @@ fn fake() -> Fake {
 impl Backend for Fake {
     fn tailbus(&self) -> Option<telchar_core::tailbus_peer::Here> {
         self.tailbus.clone()
+    }
+    fn running(&self, name: &str) -> bool {
+        self.running.iter().any(|n| n == name)
     }
     fn agents(&self) -> Vec<String> {
         self.agents.clone()
@@ -4195,8 +4201,18 @@ fn an_answers_files_tailbus_is_checked_at_the_review() {
         w.file_consents()
     );
     assert!(w.plan(&b).unwrap_err().contains("worker@this-mac is taken"));
-    // The agent itself holds it: no refusal.
+    // The agent itself holds it while it runs on tailbus: no refusal.
     b.agents = vec!["worker".into()];
+    let w = Wizard::new(&b, Some("worker"), Some(given.clone()));
+    assert!(
+        w.tailbus_problem(&b).is_some(),
+        "stopped, the live session holding the name isn't it"
+    );
+    b.running = vec!["worker".into()];
     let w = Wizard::new(&b, Some("worker"), Some(given));
-    assert_eq!(w.tailbus_problem(), None);
+    assert_eq!(
+        w.tailbus_problem(&b),
+        None,
+        "running, it holds its own name"
+    );
 }

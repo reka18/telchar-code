@@ -153,7 +153,10 @@ fn started_as(f: &Fake) -> Option<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tailbus_request_is_served_in_the_repository_it_names_and_answered() {
     crate::need_git!();
-    let Some(py) = python() else { return };
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
     let e = Env::new();
     let alpha = repo_in(&e, "code/alpha");
     let beta = repo_in(&e, "code/beta");
@@ -175,6 +178,8 @@ async fn a_tailbus_request_is_served_in_the_repository_it_names_and_answered() {
         &json!([
             request("01R1", "repo: beta\nLook here"),
             request("01R2", "repo: nope\nLook there"),
+            request("01R3", "Look around"),
+            request("01R4", "Repository: beta\nLook there"),
         ]),
         &[],
     );
@@ -199,8 +204,33 @@ async fn a_tailbus_request_is_served_in_the_repository_it_names_and_answered() {
         "{refused}"
     );
     assert_eq!(f.answers("01R1").len(), 1, "answered once");
-    // Only the beta request reached the model.
-    assert!(m.by("other").is_empty(), "{:?}", m.unmatched());
+    // Its place, in Telchar's words, outside the sender's message.
+    let sent = serde_json::to_string(m.by("beta").last().unwrap()).unwrap();
+    assert!(
+        sent.contains("this request works in the repository beta"),
+        "{sent}"
+    );
+    // No `repo:` line: the default repository.
+    assert_eq!(f.answer(&agent, "01R3").await, "Looked.");
+    assert!(
+        f.notes("01R3")
+            .iter()
+            .any(|n| n.starts_with("Working in alpha (~/code/alpha), worker's default")),
+        "{:?}",
+        f.notes("01R3")
+    );
+    // A line that looks like one and isn't: refused, not the default.
+    let refused = f.answer(&agent, "01R4").await;
+    assert!(
+        refused.starts_with("Refused:") && refused.contains("Repository: beta"),
+        "{refused}"
+    );
+    assert_eq!(
+        m.by("other").len(),
+        1,
+        "only the default one: {:?}",
+        m.unmatched()
+    );
     assert_eq!(started_as(&f).as_deref(), Some("worker"));
     let said = agent.said();
     assert!(said.contains("on tailbus as worker"), "{said}");
@@ -250,31 +280,53 @@ fn results(m: &Model, label: &str) -> String {
 /// refused, and the model is told why.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ask_goes_to_the_tailbus_sender_and_its_answer_decides() {
-    let Some(py) = python() else { return };
-    for (answer, expect) in [
-        (Some(r#"{"reply": "once"}"#), "tailbus-secret"),
-        (None, "answered within 3 seconds"),
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    for (answer, from, repos, expect) in [
+        (Some(r#"{"reply": "once"}"#), None, false, "tailbus-secret"),
+        (None, None, false, "answered within 3 seconds"),
+        // Parallel: a request in a repository asks its own sender.
+        (Some(r#"{"reply": "once"}"#), None, true, "tailbus-secret"),
+        // Only the sender asked can answer.
+        (
+            Some(r#"{"reply": "once"}"#),
+            Some("evil@near-mac"),
+            false,
+            "answered within 3 seconds",
+        ),
     ] {
         let e = Env::new();
         let path = outside(&e, "tailbus-secret");
         let m = Model::start(reads(&path)).await;
         e.config(&m.url, json!({}));
-        let vars: Vec<(&str, &str)> = answer
+        let mut vars: Vec<(&str, &str)> = answer
             .map(|a| ("FAKE_TAILBUS_ON_ASK", a))
             .into_iter()
             .collect();
+        vars.extend(from.map(|f| ("FAKE_TAILBUS_ANSWER_FROM", f)));
         let f = fake(&e, py, &json!([request("01R1", "Read it")]), &vars);
-        let agent = run_agent(
-            &e,
-            Answers::new("worker"),
-            json!({"prompt_timeout": "3s"}),
-            &f,
-        );
+        let mut a = Answers::new("worker");
+        if repos {
+            crate::need_git!();
+            a.add_repository(agents::Repository::named_from(repo_in(&e, "code/alpha")));
+        }
+        let agent = run_agent(&e, a, json!({"prompt_timeout": "3s"}), &f);
         assert_eq!(f.answer(&agent, "01R1").await, "Done reading.");
         let r = results(&m, "done");
         assert!(r.contains(expect), "{answer:?}: {r}");
-        if answer.is_none() {
+        if expect != "tailbus-secret" {
             assert!(!r.contains("tailbus-secret"), "{r}");
+        }
+        if from.is_some() {
+            assert!(
+                agent
+                    .said()
+                    .contains("ignored an answer to ask 01ASK1 from evil@near-mac"),
+                "{}",
+                agent.said()
+            );
         }
         let asks = f.calls("ask_send");
         assert_eq!(asks.len(), 1, "{asks:?}");
@@ -294,7 +346,10 @@ async fn an_ask_goes_to_the_tailbus_sender_and_its_answer_decides() {
 /// it was shut down and the waiting one "not taken", each once.
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_answers_the_waiting_tailbus_requests() {
-    let Some(py) = python() else { return };
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
     let e = Env::new();
     let m = Model::start(Script::new().titled("Worker").always(
         "slow",
@@ -335,7 +390,10 @@ async fn stopping_answers_the_waiting_tailbus_requests() {
 /// later requests only: another sender is asked again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_answer_covers_only_that_sender() {
-    let Some(py) = python() else { return };
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
     let e = Env::new();
     let path = outside(&e, "tailbus-secret");
     let m = Model::start(reads(&path)).await;
@@ -369,4 +427,56 @@ async fn a_session_answer_covers_only_that_sender() {
     assert_eq!(asked, vec![json!("01R1"), json!("01R2")]);
     let (out, said) = agent.stop().await;
     assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+}
+
+/// D126: the sender calling its request off while the agent asks it ends
+/// the ask and the turn, and nothing answers the request; the agent
+/// stopping while an ask waits (with no timeout) answers the request that
+/// it was shut down, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_or_a_stop_ends_an_open_ask() {
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    // Called off by its sender while asked.
+    {
+        let e = Env::new();
+        let path = outside(&e, "tailbus-secret");
+        let m = Model::start(reads(&path)).await;
+        e.config(&m.url, json!({}));
+        let f = fake(
+            &e,
+            py,
+            &json!([request("01R1", "Read it")]),
+            &[("FAKE_TAILBUS_ON_ASK", "cancel")],
+        );
+        let agent = run_agent(&e, Answers::new("worker"), json!({"prompt_timeout": 0}), &f);
+        agent
+            .wait_for("stopped request 01R1: coord@far-mac called it off")
+            .await;
+        assert_eq!(f.calls("ask_send").len(), 1);
+        let (out, said) = agent.stop().await;
+        assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+        assert!(f.answers("01R1").is_empty(), "{:?}", f.answers("01R1"));
+    }
+    // The agent stops while asked.
+    {
+        let e = Env::new();
+        let path = outside(&e, "tailbus-secret");
+        let m = Model::start(reads(&path)).await;
+        e.config(&m.url, json!({}));
+        let f = fake(&e, py, &json!([request("01R1", "Read it")]), &[]);
+        let agent = run_agent(&e, Answers::new("worker"), json!({"prompt_timeout": 0}), &f);
+        let start = Instant::now();
+        while f.calls("ask_send").is_empty() {
+            assert!(start.elapsed() < T, "never asked:\n{}", agent.said());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (out, said) = agent.stop().await;
+        assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+        let a = f.answers("01R1");
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert!(a[0].contains("shut down"), "{a:?}");
+    }
 }

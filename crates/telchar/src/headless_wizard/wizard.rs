@@ -160,6 +160,10 @@ pub trait Backend {
     fn tailbus(&self) -> Option<telchar_core::tailbus_peer::Here> {
         None
     }
+    /// Whether agent `name`'s service runs now.
+    fn running(&self, _name: &str) -> bool {
+        false
+    }
     /// Agent `name`'s wizard draft, if there's one (#404).
     fn draft(&self, name: &str) -> Option<Draft> {
         draft::read(&self.root(), name)
@@ -528,9 +532,12 @@ impl Outcome {
 pub struct Wizard {
     pub mode: Mode,
     pub a: Answers,
-    /// tailbus on this machine, looked at once (D126): the "Also on
+    /// tailbus on this machine (D126), once looked at (after the identity
+    /// screen, when the backend has had time to find it): the "Also on
     /// tailbus" step is shown only when it's here.
     pub tailbus_here: Option<telchar_core::tailbus_peer::Here>,
+    /// Whether [`Wizard::tailbus_here`] was looked at yet.
+    tailbus_checked: bool,
     /// The agent was on tailbus already: a live session holding its name
     /// is the agent itself.
     had_tailbus: bool,
@@ -787,11 +794,12 @@ impl Wizard {
     /// Why the agent can't be on tailbus under its name (D126): a live
     /// tailbus session on this machine holds it. The agent itself holds
     /// it while it runs, when it was on tailbus already.
-    pub fn tailbus_problem(&self) -> Option<String> {
-        if !self.a.tailbus || self.had_tailbus {
+    pub fn tailbus_problem(&self, b: &dyn Backend) -> Option<String> {
+        // Its own name, held by itself while it runs on tailbus already.
+        if !self.a.tailbus || (self.had_tailbus && b.running(&self.a.name)) {
             return None;
         }
-        let here = self.tailbus_here.as_ref()?;
+        let here = self.here(b)?;
         here.taken(&self.a.name).then(|| {
             format!(
                 "{} is taken: a live tailbus session on this machine holds that name. Stop it, or leave this agent off tailbus.",
@@ -800,8 +808,26 @@ impl Wizard {
         })
     }
 
+    /// tailbus here: what was found, or (not looked at yet) found now.
+    fn here(&self, b: &dyn Backend) -> Option<telchar_core::tailbus_peer::Here> {
+        if self.tailbus_checked {
+            self.tailbus_here.clone()
+        } else {
+            b.tailbus()
+        }
+    }
+
+    /// Look for tailbus here, once.
+    fn check_tailbus(&mut self, b: &dyn Backend) {
+        if !self.tailbus_checked {
+            self.tailbus_here = b.tailbus();
+            self.tailbus_checked = true;
+        }
+    }
+
     /// After the identity screen: tailbus when it's here, else the review.
     fn after_identity(&mut self, b: &dyn Backend) {
+        self.check_tailbus(b);
         if self.tailbus_here.is_some() {
             self.go(b, Screen::Tailbus);
         } else {
@@ -1289,7 +1315,8 @@ impl Wizard {
         let sandbox = a.sandbox_write.join(", ");
         let mut w = Wizard {
             mode,
-            tailbus_here: b.tailbus(),
+            tailbus_here: None,
+            tailbus_checked: false,
             had_tailbus: mode == Mode::Update && had.tailbus,
             screen: Screen::Name,
             history: Vec::new(),
@@ -3042,7 +3069,7 @@ impl Wizard {
                 self.after_identity(b);
             }
             Screen::Tailbus => {
-                if let Some(e) = self.tailbus_problem() {
+                if let Some(e) = self.tailbus_problem(b) {
                     self.note = e;
                     return Action::None;
                 }
@@ -3334,7 +3361,7 @@ impl Wizard {
 
     /// The plan the review screen saves, checked.
     pub fn plan(&self, b: &dyn Backend) -> Result<Plan, String> {
-        if let Some(e) = self.tailbus_problem() {
+        if let Some(e) = self.tailbus_problem(b) {
             return Err(e);
         }
         let mut a = self.a.clone();
@@ -3566,10 +3593,11 @@ impl Wizard {
                 Asks::AutoMode => format!("auto mode. {}", self.auto_mode_hint()),
             }
         ));
-        if self.a.tailbus || self.tailbus_here.is_some() {
+        let here = self.here(b);
+        if self.a.tailbus || here.is_some() {
             out.push(format!(
                 "Tailbus       {}",
-                match (&self.tailbus_here, self.a.tailbus) {
+                match (&here, self.a.tailbus) {
                     (Some(h), true) => format!(
                         "also on tailbus as {}: any peer on your tailnet can send it work and answer its asks",
                         h.address(&a.name)

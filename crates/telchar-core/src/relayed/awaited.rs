@@ -30,8 +30,11 @@ pub struct Awaited(
     Arc<Mutex<VecDeque<(&'static str, String)>>>,
     /// Which session sent each request, when it said (D126, #410): kept
     /// after its response comes, at most [`MAX_AWAITED`].
-    Arc<Mutex<VecDeque<(&'static str, String, String)>>>,
+    Arc<Mutex<VecDeque<SentBy>>>,
 );
+
+/// A request's transport, id and the session that sent it.
+type SentBy = (&'static str, String, String);
 
 impl std::fmt::Debug for Awaited {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

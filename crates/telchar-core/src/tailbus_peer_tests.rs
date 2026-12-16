@@ -1231,29 +1231,42 @@ fn msg_of(id: &str, kind: Kind, reply_to: Option<&str>) -> Incoming {
 }
 
 /// D126: a tailbus request to a headless agent names its repository and
-/// task in its first lines, each once, before anything else.
+/// task in its first lines, each once, in any case, after any blank
+/// lines; the rest is the request. A line that looks like one and isn't
+/// is refused rather than meaning the default.
 #[test]
 fn a_request_names_its_repository_and_task_in_its_first_lines() {
-    assert_eq!(named("fix the build"), Named::default());
+    let n = named("fix the build").unwrap();
     assert_eq!(
-        named("repo: app\ntask: fix-build\nFix the build."),
-        Named {
-            repo: Some("app".into()),
-            task: Some("fix-build".into())
-        }
+        (n.repo, n.task, n.rest.as_str()),
+        (None, None, "fix the build")
     );
-    assert_eq!(
-        named("task: t1\r\nrepo:  /w/app/src \nrest"),
-        Named {
-            repo: Some("/w/app/src".into()),
-            task: Some("t1".into())
-        }
-    );
-    // Only at the start, and a second `repo:` ends them.
-    assert_eq!(named("Please\nrepo: app").repo, None);
-    assert_eq!(named("repo: a\nrepo: b").repo.as_deref(), Some("a"));
-    assert_eq!(named("repo:\nmore").repo, None);
-    assert_eq!(named("Repo: app").repo, None);
+    let n = named("repo: app\ntask: fix-build\nFix the build.").unwrap();
+    assert_eq!(n.repo.as_deref(), Some("app"));
+    assert_eq!(n.task.as_deref(), Some("fix-build"));
+    assert_eq!(n.rest, "Fix the build.");
+    let n = named("\n  \nTask: t1\r\nREPO:  /w/app/src \nrest").unwrap();
+    assert_eq!(n.repo.as_deref(), Some("/w/app/src"));
+    assert_eq!(n.task.as_deref(), Some("t1"));
+    assert_eq!(n.rest, "rest");
+    // Only at the start.
+    let n = named("Please\nrepo: app").unwrap();
+    assert_eq!(n.repo, None);
+    assert_eq!(n.rest, "Please\nrepo: app");
+    for bad in [
+        "repo: a\nrepo: b",
+        "repo:\nmore",
+        "repo:   \nrepo: b",
+        "repository: app\ngo",
+        "repo = app\ngo",
+        "Task= t\ngo",
+        "task: t\nworktree: w",
+    ] {
+        assert!(named(bad).is_err(), "{bad:?}");
+    }
+    // Words that merely start the same are the request.
+    assert_eq!(named("Report the status").unwrap().repo, None);
+    assert_eq!(named("tasks: a list").unwrap().task, None);
 }
 
 /// D126: what `telchar headless` reads of tailbus on this machine: its

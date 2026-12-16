@@ -501,13 +501,13 @@ fn t_turns_tailbus_on_and_off_rewriting_and_restarting_the_service() {
     d.select("worker");
 
     // No tailbus here: refused, nothing changed.
-    d.key(key(KeyCode::Char('t')), &mut sys);
+    press_t(&mut d, &mut sys);
     assert!(d.note.contains("tailbus isn't running here"), "{}", d.note);
     assert!(!agents::load(&w.root, "worker").unwrap().tailbus);
 
     sys.tailbus = tailbus_here;
     m.cmds.lock().unwrap().clear();
-    d.key(key(KeyCode::Char('t')), &mut sys);
+    press_t(&mut d, &mut sys);
     assert!(
         d.note.contains("worker is on tailbus too, restarted"),
         "{}",
@@ -524,7 +524,7 @@ fn t_turns_tailbus_on_and_off_rewriting_and_restarting_the_service() {
     assert!(restarted, "{ran:?}");
     assert!(text(&d).contains("on tailbus"), "{}", text(&d));
 
-    d.key(key(KeyCode::Char('t')), &mut sys);
+    press_t(&mut d, &mut sys);
     assert!(d.note.contains("worker is off tailbus"), "{}", d.note);
     assert!(!agents::load(&w.root, "worker").unwrap().tailbus);
     let file = std::fs::read_to_string(w.places.file("worker")).unwrap();
@@ -532,7 +532,18 @@ fn t_turns_tailbus_on_and_off_rewriting_and_restarting_the_service() {
 
     // A name a live tailbus session holds: refused.
     d.select("taken");
-    d.key(key(KeyCode::Char('t')), &mut sys);
+    press_t(&mut d, &mut sys);
     assert!(d.note.contains("taken@this-mac is taken"), "{}", d.note);
     assert!(!agents::load(&w.root, "taken").unwrap().tailbus);
+}
+
+/// `t`, as the terminal loop runs it: "Checking tailbus…", then the change.
+fn press_t(d: &mut Dash, sys: &mut Agents) {
+    match d.key(key(KeyCode::Char('t')), sys) {
+        Action::Tailbus(name) => {
+            assert_eq!(d.note, "Checking tailbus…");
+            d.tailbus(&name, sys);
+        }
+        a => panic!("{a:?}"),
+    }
 }

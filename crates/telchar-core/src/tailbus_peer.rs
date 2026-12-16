@@ -914,37 +914,83 @@ pub async fn answer_closed(
 
 /// What a tailbus request to a headless agent with repositories names
 /// (D110, D126): tailbus carries no field for it, so the first lines of
-/// the body may say `repo: NAME|PATH` and `task: NAME`, each at most once,
-/// before anything else. The rest of the body is the request.
+/// the body may say `repo: NAME|PATH` and `task: NAME` (in any case, after
+/// any blank lines), each at most once, before anything else. A `PATH` is
+/// one on the agent's machine, and absolute. The rest of the body is the
+/// request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Named {
     pub repo: Option<String>,
     pub task: Option<String>,
+    /// The body without those lines.
+    pub rest: String,
 }
 
 /// The repository and task the first lines of `body` name ([`Named`]).
-/// A line that isn't `repo: …` or `task: …` ends them; one with an empty
-/// value names nothing.
-pub fn named(body: &str) -> Named {
+/// The first line that is neither ends them. `Err` says why a line that
+/// looks like one isn't: an empty value, one named twice, or another
+/// spelling (`repository:`, `repo =`), so a mistyped line never quietly
+/// means the default repository.
+pub fn named(body: &str) -> Result<Named, String> {
     let mut n = Named::default();
-    for line in body.lines() {
-        let line = line.trim_end_matches('\r');
-        let (slot, value) = if let Some(v) = line.strip_prefix("repo:") {
-            (&mut n.repo, v)
-        } else if let Some(v) = line.strip_prefix("task:") {
-            (&mut n.task, v)
+    let mut lines = body.split_inclusive('\n').peekable();
+    let mut seen_any = false;
+    while let Some(raw) = lines.peek() {
+        let line = raw.trim_end_matches(['\n', '\r']);
+        if line.trim().is_empty() && !seen_any {
+            lines.next();
+            continue;
+        }
+        let lower = line.trim_start().to_ascii_lowercase();
+        let (key, value) = if let Some(v) = lower.strip_prefix("repo:") {
+            (
+                "repo",
+                &line.trim_start()[line.trim_start().len() - v.len()..],
+            )
+        } else if let Some(v) = lower.strip_prefix("task:") {
+            (
+                "task",
+                &line.trim_start()[line.trim_start().len() - v.len()..],
+            )
         } else {
+            if looks_like_a_name_line(&lower) {
+                return Err(format!(
+                    "the line {:?} looks like it names a repository or task, but isn't `repo: NAME` or `task: NAME`",
+                    line.trim()
+                ));
+            }
             break;
         };
-        if slot.is_some() {
-            break;
-        }
+        let slot = if key == "repo" {
+            &mut n.repo
+        } else {
+            &mut n.task
+        };
         let v = value.trim();
-        if !v.is_empty() {
-            *slot = Some(v.to_string());
+        if v.is_empty() {
+            return Err(format!("`{key}:` names nothing"));
         }
+        if slot.is_some() {
+            return Err(format!("`{key}:` is given twice"));
+        }
+        *slot = Some(v.to_string());
+        seen_any = true;
+        lines.next();
     }
-    n
+    n.rest = lines.collect();
+    Ok(n)
+}
+
+/// Whether a first line, lowercased, reads like a repository or task line
+/// in another spelling: `repo`, `repository`, `task` or `worktree` then
+/// `:` or `=`.
+fn looks_like_a_name_line(lower: &str) -> bool {
+    let t = lower.trim_start();
+    ["repository", "repo", "task", "worktree"].iter().any(|k| {
+        t.strip_prefix(k)
+            .map(str::trim_start)
+            .is_some_and(|r| r.starts_with(':') || r.starts_with('='))
+    })
 }
 
 /// tailbus on this machine, as `telchar headless` finds it (D126): its
@@ -1026,8 +1072,12 @@ fn look(bin: &str, args: &[&str]) -> Option<String> {
             }
         }
     };
-    let text = reader.join().ok()?;
-    ok.then_some(text)
+    // Killed, or failed: its output isn't waited for (a child of its own
+    // could hold the pipe open); the reader ends with the pipe.
+    if !ok {
+        return None;
+    }
+    reader.join().ok()
 }
 
 /// tailbus on this machine ([`Here`]), when [`bin`] is installed and its

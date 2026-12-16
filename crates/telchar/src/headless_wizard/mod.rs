@@ -174,6 +174,10 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                                 }
                                 Err(e) => d.note = e,
                             },
+                            dash::Action::Tailbus(name) => {
+                                term.draw(|f| d.draw(f))?;
+                                d.tailbus(&name, &mut sys);
+                            }
                             dash::Action::Repos(name) => match agents::load(&real.root, &name) {
                                 Ok(a) => {
                                     let mut w = wizard::Wizard::new(&real, Some(&name), Some(a));
@@ -391,6 +395,40 @@ async fn save_and_try(
     }
 }
 
+/// tailbus on this machine (D126), looked for on a thread of its own
+/// ([`telchar_core::tailbus_peer::here`] runs `tailbus` and may take
+/// seconds), so the screens never wait for it unless asked before it's
+/// done.
+pub(crate) struct Probe {
+    rx: std::sync::Mutex<
+        Option<std::sync::mpsc::Receiver<Option<telchar_core::tailbus_peer::Here>>>,
+    >,
+    got: std::sync::Mutex<Option<Option<telchar_core::tailbus_peer::Here>>>,
+}
+
+impl Probe {
+    pub(crate) fn start() -> Probe {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(telchar_core::tailbus_peer::here());
+        });
+        Probe {
+            rx: std::sync::Mutex::new(Some(rx)),
+            got: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// What was found, waiting for it when it isn't in yet.
+    pub(crate) fn get(&self) -> Option<telchar_core::tailbus_peer::Here> {
+        let mut got = self.got.lock().unwrap_or_else(|e| e.into_inner());
+        if got.is_none() {
+            let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner()).take();
+            *got = Some(rx.and_then(|r| r.recv().ok()).flatten());
+        }
+        got.clone().flatten()
+    }
+}
+
 /// This machine, for the wizard.
 pub(crate) struct Real {
     pub root: PathBuf,
@@ -404,6 +442,8 @@ pub(crate) struct Real {
     scratch: PathBuf,
     /// The models Bifrost listed last, for their effort levels.
     bifrost: RefCell<Vec<telchar_core::catalog::Model>>,
+    /// tailbus here (D126), looked for off the UI thread from the start.
+    tailbus: Probe,
 }
 
 impl Drop for Real {
@@ -434,6 +474,7 @@ impl Real {
             user_dirs,
             scratch,
             bifrost: RefCell::new(Vec::new()),
+            tailbus: Probe::start(),
         })
     }
 
@@ -690,7 +731,13 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 
 impl Backend for Real {
     fn tailbus(&self) -> Option<telchar_core::tailbus_peer::Here> {
-        telchar_core::tailbus_peer::here()
+        self.tailbus.get()
+    }
+
+    fn running(&self, name: &str) -> bool {
+        Places::user()
+            .map(|p| agent_service::status(&p, name, &agent_service::System).running)
+            .unwrap_or(false)
     }
 
     fn agents(&self) -> Vec<String> {
