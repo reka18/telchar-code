@@ -1213,3 +1213,102 @@ fn a_sent_request_is_read_from_msg_sends_result() {
     failed["isError"] = json!(true);
     assert_eq!(sent_request(&failed, true), None);
 }
+
+fn msg_of(id: &str, kind: Kind, reply_to: Option<&str>) -> Incoming {
+    Incoming {
+        id: id.into(),
+        kind,
+        from: "coordinator@other-mac".into(),
+        to: "worker@this-mac".into(),
+        owner: None,
+        body: "do it".into(),
+        reply_to: reply_to.map(str::to_string),
+        expects_reply: true,
+        attachments: vec![],
+        ask: None,
+        answer: None,
+    }
+}
+
+/// D126: a tailbus request to a headless agent names its repository and
+/// task in its first lines, each once, before anything else.
+#[test]
+fn a_request_names_its_repository_and_task_in_its_first_lines() {
+    assert_eq!(named("fix the build"), Named::default());
+    assert_eq!(
+        named("repo: app\ntask: fix-build\nFix the build."),
+        Named {
+            repo: Some("app".into()),
+            task: Some("fix-build".into())
+        }
+    );
+    assert_eq!(
+        named("task: t1\r\nrepo:  /w/app/src \nrest"),
+        Named {
+            repo: Some("/w/app/src".into()),
+            task: Some("t1".into())
+        }
+    );
+    // Only at the start, and a second `repo:` ends them.
+    assert_eq!(named("Please\nrepo: app").repo, None);
+    assert_eq!(named("repo: a\nrepo: b").repo.as_deref(), Some("a"));
+    assert_eq!(named("repo:\nmore").repo, None);
+    assert_eq!(named("Repo: app").repo, None);
+}
+
+/// D126: what `telchar headless` reads of tailbus on this machine: its
+/// name from `tailbus status`, and the names live sessions hold here from
+/// `tailbus peers --json`.
+#[test]
+fn tailbus_here_is_read_from_status_and_peers() {
+    assert_eq!(
+        machine_of("tailbus 1.0.1 on my-mac (me@example.com)\nListening on …"),
+        Some("my-mac".into())
+    );
+    assert_eq!(machine_of("tailbus 1.0.1 on Bad Name"), None);
+    assert_eq!(machine_of("error: no daemon"), None);
+    let peers = json!([
+        {"name": "api", "live": true, "this_machine": true},
+        {"name": "old", "live": false, "this_machine": true},
+        {"name": "far", "live": true, "this_machine": false},
+        {"live": true, "this_machine": true}
+    ]);
+    assert_eq!(live_here(&peers), vec!["api".to_string()]);
+    assert!(live_here(&json!({"not": "a list"})).is_empty());
+    let h = Here {
+        machine: "m1".into(),
+        live: vec!["api".into()],
+    };
+    assert!(h.taken("api") && !h.taken("worker"));
+    assert_eq!(h.address("worker"), "worker@m1");
+}
+
+/// D125, #397, shared by the UI and a headless agent (D126): past 50
+/// waiting a request is turned away, but never a response naming a
+/// request this side sent, and only once.
+#[test]
+fn arrival_turns_away_past_the_cap_but_never_our_own_response() {
+    use crate::relayed::limit::MAX_WAITING;
+    let awaited = crate::relayed::Awaited::default();
+    let req = msg_of("01R", Kind::Request, None);
+    assert!(arrival(&req, Some(&awaited), 0).is_none());
+    let (why, _) = arrival(&req, Some(&awaited), MAX_WAITING).unwrap();
+    assert!(why.starts_with("Not taken"), "{why}");
+    let resp = msg_of("01A", Kind::Response, Some("01SENT1"));
+    assert!(arrival(&resp, Some(&awaited), MAX_WAITING).is_some());
+    awaited.sent(&Transport, "01SENT1");
+    assert!(arrival(&resp, Some(&awaited), MAX_WAITING).is_none());
+    assert!(
+        arrival(&resp, Some(&awaited), MAX_WAITING).is_some(),
+        "once only"
+    );
+}
+
+#[test]
+fn a_progress_note_replies_to_the_request_and_says_progress() {
+    let m = msg_of("01R", Kind::Request, None);
+    assert_eq!(
+        progress_args(&m, "queued"),
+        json!({"to": "coordinator@other-mac", "body": "queued", "reply_to": "01R", "progress": true})
+    );
+}

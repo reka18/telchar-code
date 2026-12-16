@@ -95,3 +95,60 @@ fn answers_stay_within_what_the_ask_offers() {
         json!({"reply_to": "q", "dismissed": true})
     );
 }
+
+/// D126: the asking side's permission ask offers once, session and
+/// reject, naming a command as one.
+#[test]
+fn a_permission_ask_offers_once_session_and_reject() {
+    let req = crate::permission::Request {
+        action: "shell".into(),
+        resources: vec!["make deploy".into()],
+        save: vec![],
+        title: "make deploy".into(),
+        access: None,
+    };
+    let a = permission_ask(&req, 42);
+    assert_eq!(
+        a,
+        json!({"expires_at": 42, "permission": {"action": "shell", "command": "make deploy", "offer": ["once", "session", "reject"]}})
+    );
+    assert_eq!(
+        ask_id("Sent to x: stored. Ask id: 01ASK7. The answer…"),
+        Some("01ASK7".into())
+    );
+    assert_eq!(ask_id("no id"), None);
+}
+
+/// D126: only an answer allows; a reject, a dismissal or anything else
+/// refuses, and the model is told why.
+#[test]
+fn only_an_answer_allows_and_the_rest_refuse_saying_why() {
+    assert_eq!(
+        reply_of(&json!({"reply": "once"}), "c@m"),
+        Reply::Once(None)
+    );
+    assert_eq!(
+        reply_of(&json!({"reply": "session"}), "c@m"),
+        Reply::Session(None)
+    );
+    for (a, said) in [
+        (json!({"reply": "reject"}), "declined"),
+        (json!({"dismissed": true}), "dismissed"),
+        (json!({"reply": "yes please"}), "couldn't read"),
+        (json!(null), "couldn't read"),
+    ] {
+        match reply_of(&a, "c@m") {
+            Reply::Reject(Some(why)) => assert!(why.contains(said) && why.contains("c@m"), "{why}"),
+            r => panic!("{a}: {r:?}"),
+        }
+    }
+    assert_eq!(
+        answers_of(&json!({"answers": [["a"], ["b", "c"]]}), 2),
+        Some(vec![
+            vec!["a".to_string()],
+            vec!["b".to_string(), "c".to_string()]
+        ])
+    );
+    assert_eq!(answers_of(&json!({"answers": [["a"]]}), 2), None);
+    assert_eq!(answers_of(&json!({"dismissed": true}), 1), None);
+}

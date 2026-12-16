@@ -103,6 +103,9 @@ pub async fn run(l: Launch) -> i32 {
                 root: root.clone(),
                 homes: homes.clone(),
             }),
+        // On tailbus too, when its answers say so (D126): `prepare` set
+        // `TAILBUS_AGENT` to its name.
+        tailbus: l.tailbus,
     };
     // `prepare` went to the folder; its read-only setting is set already.
     let cwd = match l.cwd.canonicalize() {

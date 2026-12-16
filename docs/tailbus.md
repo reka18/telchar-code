@@ -129,18 +129,37 @@ can still send but takes no requests.
 
 ### A headless agent on tailbus
 
-A headless Telchar agent is never on tailbus
-([D101](../DECISIONLOG.md#d101)). `tailbus @NAME telchar --headless` is
-gone: `telchar --headless` takes `TAILBUS_AGENT` out of its environment
-at startup, so nothing it runs sees it, and starts no tailbus client. A
-tailbus MCP server you configure for it yourself is yours to keep.
+A [`telchar headless`](headless-agents.md#setting-one-up-telchar-headless)
+agent can be on tailbus too, as `NAME@machine`
+([D126](decisions/d126.md)): the wizard offers it when `tailbus` is
+installed and its daemon answers, and `t` on the dashboard turns it on or
+off. Its login service then runs with `TAILBUS_AGENT=NAME`, and the agent
+runs `tailbus mcp` as a session does. tailbus keeps no headless service of
+its own.
 
-Headless agents are on the [local bus](bus.md) only, under their own
-name, and answer the sessions on this machine. [`telchar
-headless`](headless-agents.md#setting-one-up-telchar-headless) sets one
-up and runs it as a login service. To reach one from
-another machine, send to a session that is on tailbus (`tailbus @NAME
-telchar`), and have it pass the work on over the local bus.
+- Any peer on the tailnet may send it requests; its `tailbus_receive`
+  rules still apply.
+- A request names one of the agent's repositories in its first lines,
+  `repo: NAME` and `task: NAME`, since tailbus has no field for them; none
+  means its default ([On tailbus
+  too](headless-agents.md#on-tailbus-too)).
+- What would ask goes back to the request's sender as a tailbus `ask`, and
+  the sender's answer decides it ([Its asks](headless-agents.md#its-asks)).
+  A Telchar session sending it work shows these as described in
+  [Questions from an agent working for
+  you](#questions-from-an-agent-working-for-you).
+- Its limits on turns from other agents count tailbus and the local bus
+  together, and when it stops, tailbus requests still waiting are
+  answered "not taken".
+
+Any other headless run is never on tailbus ([D101](../DECISIONLOG.md#d101)):
+`telchar --headless` takes `TAILBUS_AGENT` out of its environment at
+startup, so nothing it runs sees it, and starts no tailbus client, and an
+agent whose answers leave tailbus off has the variable cleared by
+`telchar __agent`. A tailbus MCP server you configure for it yourself is
+yours to keep. Such an agent is on the [local bus](bus.md) only; to reach
+it from another machine, send to a session that is on tailbus (`tailbus
+@NAME telchar`), and have it pass the work on over the local bus.
 
 ## A run for another agent
 

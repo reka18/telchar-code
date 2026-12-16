@@ -1,16 +1,26 @@
-//! Questions over tailbus (D91): an agent working on a request this
-//! session sent asks this session's user ([`Received`]), shown with its
-//! own permission prompt or question carousel, and the answer goes back
-//! with `ask_answer`.
+//! Questions over tailbus (D91, D126), both ways.
 //!
-//! The asking side, a headless Telchar asking a tailbus request's sender,
-//! went when headless agents left tailbus (D101).
+//! - **Answering** ([`Received`]): an agent working on a request this
+//!   session sent asks this session's user, shown with its own permission
+//!   prompt or question carousel, and the answer goes back with
+//!   `ask_answer`.
+//! - **Asking** ([`Asks`], D126): a headless agent on tailbus asks the
+//!   sender of the tailbus request a turn serves. A permission that would
+//!   ask, or the `question` tool, becomes an `ask_send` to that sender
+//!   (tailbus's `RunAsk`); the turn waits for the answer (a message of
+//!   kind `answer` whose `reply_to` is the ask's id) until
+//!   `remote.prompt_timeout` passes, the sender cancels the request, or the
+//!   agent stops. Anything but an answer refuses, and the model is told
+//!   why. "Always" counts as "for this session", for that sender only.
 //!
 //! [D91]: https://github.com/reka18/telchar-code/blob/main/DECISIONLOG.md#d91
 
 use crate::permission::{Reply, Request};
 use crate::question::{Choice, Prompt};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// An ask received from an agent serving this session's request, as this
 /// session's user is shown it.
@@ -135,6 +145,548 @@ pub fn questions_answer(id: &str, answers: Option<Vec<Vec<String>>>) -> Value {
     match answers {
         Some(a) => json!({"reply_to": id, "answers": a}),
         None => json!({"reply_to": id, "dismissed": true}),
+    }
+}
+
+/// What tailbus allows a question's header: 12 characters.
+const HEADER_MAX: usize = 12;
+
+/// How long an ask with no `remote.prompt_timeout` (`0`, wait for ever)
+/// stays open on tailbus: a year.
+const FOREVER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// How often a waiting ask checks whether its prompt was settled elsewhere
+/// (Claude Code withdrew it).
+const GONE_POLL: Duration = Duration::from_millis(50);
+
+/// The most answers kept for asks not registered yet: a peer can't grow
+/// the list without end.
+const EARLY_MAX: usize = 64;
+
+/// What follows each refusal, for the model.
+const CARRY_ON: &str = "Carry on without it, or say in your answer what couldn't be done and why.";
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The `ask` of an `ask_send` for permission request `req`: allow once,
+/// allow for the rest of that session, or reject.
+pub fn permission_ask(req: &Request, expires_at: u64) -> Value {
+    let resource = req.resources.join(", ");
+    let mut p = json!({
+        "action": req.action,
+        "offer": ["once", "session", "reject"],
+    });
+    if req.action == "shell" {
+        p["command"] = json!(resource);
+    } else if !resource.is_empty() {
+        p["resource"] = json!(resource);
+    }
+    if let Some(a) = req.access {
+        p["access"] = json!(a.as_str());
+    }
+    json!({"expires_at": expires_at, "permission": p})
+}
+
+/// The `ask` of an `ask_send` for the `question` tool's `prompts`. A
+/// header is cut to tailbus's 12 characters; options are sent only when
+/// there are 2 to 4 of them (otherwise the question takes free text).
+pub fn questions_ask(prompts: &[Prompt], expires_at: u64) -> Value {
+    let qs: Vec<Value> = prompts
+        .iter()
+        .map(|p| {
+            let header: String = p.header.chars().take(HEADER_MAX).collect();
+            let mut q = json!({"question": p.question, "header": header});
+            if (2..=4).contains(&p.options.len()) {
+                q["options"] = p
+                    .options
+                    .iter()
+                    .map(|o| {
+                        let mut c = json!({"label": o.label});
+                        if !o.description.is_empty() {
+                            c["description"] = json!(o.description);
+                        }
+                        c
+                    })
+                    .collect();
+            }
+            if p.multiple {
+                q["multiSelect"] = json!(true);
+            }
+            q
+        })
+        .collect();
+    json!({"expires_at": expires_at, "questions": qs})
+}
+
+/// The ask id in an `ask_send` result's text (`… Ask id: <id>. …`).
+pub fn ask_id(text: &str) -> Option<String> {
+    let rest = text.split("Ask id: ").nth(1)?;
+    let id: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    (!id.is_empty()).then_some(id)
+}
+
+/// A permission answer from `from` (`{"reply": …}`) as a [`Reply`]:
+/// anything but `once` or `session` refuses, saying why.
+pub fn reply_of(answer: &Value, from: &str) -> Reply {
+    match answer.get("reply").and_then(Value::as_str) {
+        Some("once") => Reply::Once(None),
+        Some("session") | Some("always") => Reply::Session(None),
+        Some("reject") => Reply::Reject(Some(format!("{from}'s user declined this. {CARRY_ON}"))),
+        _ if answer.get("dismissed").and_then(Value::as_bool) == Some(true) => Reply::Reject(Some(
+            format!("{from}'s user dismissed this without answering, so it's refused. {CARRY_ON}"),
+        )),
+        _ => Reply::Reject(Some(format!(
+            "{from} sent an answer Telchar couldn't read, so it's refused. {CARRY_ON}"
+        ))),
+    }
+}
+
+/// A questions answer (`{"answers": [[…], …]}`): `None` when dismissed,
+/// missing, or not one list per question.
+pub fn answers_of(answer: &Value, count: usize) -> Option<Vec<Vec<String>>> {
+    let a = answer.get("answers")?.as_array()?;
+    let out: Vec<Vec<String>> = a
+        .iter()
+        .map(|q| {
+            q.as_array().map(|l| {
+                l.iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect()
+            })
+        })
+        .collect::<Option<_>>()?;
+    (out.len() == count).then_some(out)
+}
+
+/// The tailbus request a turn serves: whom its asks go to.
+#[derive(Debug, Clone)]
+struct Serving {
+    request: String,
+    from: String,
+}
+
+/// An ask's answer slot: someone waits for it, or it came first.
+enum Slot {
+    Waiting(tokio::sync::oneshot::Sender<Value>),
+    Early(Value),
+}
+
+/// Says when an ask is no longer needed: its prompt was settled elsewhere.
+type Gone = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// Whether a request's approval mustn't be kept (a secret's guard): the
+/// agent's gate answers.
+pub type Guarded = Box<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
+
+/// A headless agent's asks over tailbus (D126): its gate's
+/// [`crate::permission::Asker`] and its [`crate::question::Questioner`],
+/// asking the sender of the tailbus request the running turn serves.
+/// Needs a Tokio runtime.
+pub struct Asks {
+    mcp: Arc<crate::mcp::Mcp>,
+    server: String,
+    handle: tokio::runtime::Handle,
+    turn: Mutex<Option<Serving>>,
+    timeout: Option<Duration>,
+    /// The agent's shutdown signal, and what the request a waiting ask
+    /// belongs to is answered with then.
+    stop: Mutex<Option<(tokio::sync::watch::Receiver<bool>, String)>>,
+    /// What an ask gets in a turn no tailbus request started.
+    nobody: String,
+    cancels: Arc<crate::bus::ask::Cancels>,
+    /// Answers by ask id, shared by every request's asks
+    /// ([`Asks::child`]): the agent hands each `answer` it gets to
+    /// [`Asks::deliver`].
+    waiting: Arc<Mutex<HashMap<String, Slot>>>,
+    /// Approvals "for this session", by the sender that gave them.
+    grants: Arc<Mutex<HashMap<String, Vec<crate::permission::Rule>>>>,
+    guarded: Mutex<Option<Guarded>>,
+    /// The messages the agent answered: a request cut short by a shutdown
+    /// while it asks is answered once.
+    answered: crate::relayed::Answered,
+}
+
+impl Asks {
+    /// Asks through MCP server `server`, waiting up to `timeout` for each
+    /// answer (`None`: until answered, called off or the agent stops).
+    /// `nobody` is what one gets in a turn no tailbus request started;
+    /// `cancels` holds the requests their senders called off. Call inside
+    /// a Tokio runtime.
+    pub fn new(
+        mcp: Arc<crate::mcp::Mcp>,
+        server: &str,
+        timeout: Option<Duration>,
+        nobody: &str,
+        cancels: Arc<crate::bus::ask::Cancels>,
+        answered: crate::relayed::Answered,
+    ) -> Arc<Asks> {
+        Arc::new(Asks {
+            mcp,
+            server: server.to_string(),
+            handle: tokio::runtime::Handle::current(),
+            turn: Mutex::new(None),
+            timeout,
+            stop: Mutex::new(None),
+            nobody: nobody.to_string(),
+            cancels,
+            waiting: Arc::default(),
+            grants: Arc::default(),
+            guarded: Mutex::new(None),
+            answered,
+        })
+    }
+
+    /// Asks for one request running beside others: everything shared but
+    /// the turn served and the session's guard. Make it after
+    /// [`Asks::set_stop`].
+    pub fn child(&self) -> Arc<Asks> {
+        Arc::new(Asks {
+            mcp: self.mcp.clone(),
+            server: self.server.clone(),
+            handle: self.handle.clone(),
+            turn: Mutex::new(None),
+            timeout: self.timeout,
+            stop: Mutex::new(self.stop.lock().unwrap().clone()),
+            nobody: self.nobody.clone(),
+            cancels: self.cancels.clone(),
+            waiting: self.waiting.clone(),
+            grants: self.grants.clone(),
+            guarded: Mutex::new(None),
+            answered: self.answered.clone(),
+        })
+    }
+
+    /// Stop waiting once `rx` turns true (the agent shutting down): the
+    /// ask's request is answered with `answer` first.
+    pub fn set_stop(&self, rx: tokio::sync::watch::Receiver<bool>, answer: &str) {
+        *self.stop.lock().unwrap() = Some((rx, answer.to_string()));
+    }
+
+    /// What says a request's approval mustn't be kept: such a grant is
+    /// allowed once only.
+    pub fn set_guarded(&self, g: Guarded) {
+        *self.guarded.lock().unwrap() = Some(g);
+    }
+
+    /// The turn that follows serves `m`: asks go to its sender when it's a
+    /// request.
+    pub fn begin(&self, m: &crate::tailbus_peer::Incoming) {
+        *self.turn.lock().unwrap() =
+            (m.kind == crate::tailbus_peer::Kind::Request).then(|| Serving {
+                request: m.id.clone(),
+                from: m.from.clone(),
+            });
+    }
+
+    /// The turn ended.
+    pub fn end(&self) {
+        *self.turn.lock().unwrap() = None;
+    }
+
+    /// Take `m` if it answers an ask: `true` when it's an answer.
+    pub fn deliver(&self, m: &crate::tailbus_peer::Incoming) -> bool {
+        if m.kind != crate::tailbus_peer::Kind::Answer {
+            return false;
+        }
+        let Some(id) = m.reply_to.clone() else {
+            return true;
+        };
+        let answer = m.answer.clone().unwrap_or(Value::Null);
+        let mut w = self.waiting.lock().unwrap();
+        match w.remove(&id) {
+            Some(Slot::Waiting(tx)) => {
+                let _ = tx.send(answer);
+            }
+            _ => {
+                if w.values().filter(|s| matches!(s, Slot::Early(_))).count() >= EARLY_MAX {
+                    w.retain(|_, s| matches!(s, Slot::Waiting(_)));
+                }
+                w.insert(id, Slot::Early(answer));
+            }
+        }
+        true
+    }
+
+    /// Whether `from` granted `req` for the session already.
+    fn granted(&self, from: &str, req: &Request) -> bool {
+        self.grants.lock().unwrap().get(from).is_some_and(|rules| {
+            crate::permission::evaluate_all(&req.action, &req.resources, rules)
+                == crate::permission::Effect::Allow
+        })
+    }
+
+    /// Keep `from`'s grant of `req` for its later requests, unless a
+    /// secret's guard covers it.
+    fn grant(&self, from: &str, req: &Request) {
+        if self
+            .guarded
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|g| g(&req.action, &req.resources))
+        {
+            return;
+        }
+        let mut grants = self.grants.lock().unwrap();
+        let rules = grants.entry(from.to_string()).or_default();
+        for s in crate::permission::always_saves(req) {
+            rules.push(crate::permission::Rule::new(
+                &req.action,
+                &s,
+                crate::permission::Effect::Allow,
+            ));
+        }
+    }
+
+    /// Ask the sender, and wait for its answer: `Ok(None)` when `gone`
+    /// withdrew it first, `Err` saying why there's none. Blocks: called on
+    /// a blocking section of the session task.
+    fn exchange(
+        &self,
+        make: impl FnOnce(u64) -> Value,
+        gone: Option<Gone>,
+    ) -> Result<Option<(Value, String)>, String> {
+        let Some(turn) = self.turn.lock().unwrap().clone() else {
+            return Err(self.nobody.clone());
+        };
+        let expires_at = now_ms() + self.timeout.unwrap_or(FOREVER).as_millis() as u64;
+        let ask = make(expires_at);
+        let ctx = Exchange {
+            mcp: self.mcp.clone(),
+            server: self.server.clone(),
+            turn: turn.clone(),
+            timeout: self.timeout,
+            stop: self.stop.lock().unwrap().clone(),
+            cancels: self.cancels.clone(),
+            waiting: self.waiting.clone(),
+            answered: self.answered.clone(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.handle.spawn(async move {
+            let _ = tx.send(ctx.converse(ask, gone).await);
+        });
+        rx.recv()
+            .unwrap_or_else(|_| Err(format!("Asking {} stopped. {CARRY_ON}", turn.from)))
+            .map(|a| a.map(|v| (v, turn.from)))
+    }
+
+    fn permission(
+        &self,
+        req: &Request,
+        gone: Option<Gone>,
+        race: Option<&crate::race::Race<Reply>>,
+    ) -> Option<Reply> {
+        let from = self.turn.lock().unwrap().as_ref().map(|t| t.from.clone());
+        // This sender allowed it for the session before: no need to ask.
+        if from.as_deref().is_some_and(|f| self.granted(f, req)) {
+            return Some(Reply::Once(None));
+        }
+        let reply = match self.exchange(|at| permission_ask(req, at), gone) {
+            Ok(Some((a, from))) => match reply_of(&a, &from) {
+                // Kept here, for this sender only, never as a rule.
+                Reply::Session(c) | Reply::Always(c) => {
+                    self.grant(&from, req);
+                    Reply::Once(c)
+                }
+                r => r,
+            },
+            Ok(None) => return None,
+            Err(why) => Reply::Reject(Some(why)),
+        };
+        match race {
+            Some(r) if !r.settle(reply.clone(), crate::race::Answerer::terminal()) => None,
+            _ => Some(reply),
+        }
+    }
+
+    fn questions(
+        &self,
+        prompts: &[Prompt],
+        gone: Option<Gone>,
+        race: Option<&crate::race::Race<crate::question::Answers>>,
+    ) -> Option<crate::question::Answers> {
+        let answers = match self.exchange(|at| questions_ask(prompts, at), gone) {
+            Ok(Some((a, _))) => answers_of(&a, prompts.len()),
+            Ok(None) => return None,
+            Err(_) => None,
+        };
+        match race {
+            Some(r) if !r.settle(answers.clone(), crate::race::Answerer::terminal()) => None,
+            _ => Some(answers),
+        }
+    }
+}
+
+/// One ask on its way: what [`Asks::exchange`] hands the runtime.
+struct Exchange {
+    mcp: Arc<crate::mcp::Mcp>,
+    server: String,
+    turn: Serving,
+    timeout: Option<Duration>,
+    stop: Option<(tokio::sync::watch::Receiver<bool>, String)>,
+    cancels: Arc<crate::bus::ask::Cancels>,
+    waiting: Arc<Mutex<HashMap<String, Slot>>>,
+    answered: crate::relayed::Answered,
+}
+
+impl Exchange {
+    /// Answer the request being served with `text`, once.
+    async fn answer_request(&self, client: Option<&crate::mcp::Client>, text: &str) {
+        if text.is_empty()
+            || !self
+                .answered
+                .insert(&crate::tailbus_peer::Transport, &self.turn.request)
+        {
+            return;
+        }
+        if let Some(c) = client {
+            let args = json!({"to": self.turn.from, "body": text, "reply_to": self.turn.request});
+            let _ = c.call_raw("msg_send", args).await;
+        }
+    }
+
+    async fn converse(mut self, ask: Value, gone: Option<Gone>) -> Result<Option<Value>, String> {
+        let from = self.turn.from.clone();
+        let client = self.mcp.client(&self.server);
+        let shutting_down =
+            format!("The agent is shutting down, so this is refused before {from} answered.");
+        let (mut stop, stop_answer) = match self.stop.take() {
+            Some((rx, a)) => (Some(rx), a),
+            None => (None, String::new()),
+        };
+        if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+            self.answer_request(client.as_deref(), &stop_answer).await;
+            return Err(shutting_down);
+        }
+        let called_off = || format!("{from} called off its request, so this is refused.");
+        if self.cancels.is_cancelled(&self.turn.request) {
+            return Err(called_off());
+        }
+        if gone.as_ref().is_some_and(|g| g()) {
+            return Ok(None);
+        }
+        let Some(c) = client.clone() else {
+            return Err(format!(
+                "Couldn't ask {from}: the agent isn't on tailbus now. {CARRY_ON}"
+            ));
+        };
+        let args = json!({"reply_to": self.turn.request, "ask": ask});
+        let r = c
+            .call_raw("ask_send", args)
+            .await
+            .map_err(|e| format!("Couldn't ask {from}: {e}. {CARRY_ON}"))?;
+        let (text, is_error) = crate::mcp::result_text(&r);
+        if is_error {
+            return Err(format!("Couldn't ask {from}: {}. {CARRY_ON}", text.trim()));
+        }
+        let Some(id) = ask_id(&text) else {
+            return Err(format!(
+                "Couldn't ask {from}: tailbus gave no ask id. {CARRY_ON}"
+            ));
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut w = self.waiting.lock().unwrap();
+            if let Some(Slot::Early(a)) = w.remove(&id) {
+                return Ok(Some(a));
+            }
+            w.insert(id.clone(), Slot::Waiting(tx));
+        }
+        let forget = |w: &Mutex<HashMap<String, Slot>>| {
+            w.lock().unwrap().remove(&id);
+        };
+        let timeout = self.timeout.unwrap_or(FOREVER);
+        let stopping = async {
+            match stop.as_mut() {
+                Some(rx) => {
+                    let _ = rx.wait_for(|s| *s).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let settled = async {
+            match &gone {
+                Some(g) => loop {
+                    if g() {
+                        return;
+                    }
+                    tokio::time::sleep(GONE_POLL).await;
+                },
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let out = tokio::select! {
+            a = rx => match a {
+                Ok(a) => Ok(Some(a)),
+                Err(_) => Err(format!("Asking {from} stopped. {CARRY_ON}")),
+            },
+            _ = tokio::time::sleep(timeout) => {
+                let t = crate::remote::tap::human_duration(timeout);
+                Err(format!("Nobody at {from} answered within {t}, so it's refused. {CARRY_ON}"))
+            }
+            _ = self.cancels.wait(&self.turn.request) => Err(called_off()),
+            _ = settled => Ok(None),
+            _ = stopping => {
+                self.answer_request(client.as_deref(), &stop_answer).await;
+                Err(shutting_down.clone())
+            }
+        };
+        forget(&self.waiting);
+        out
+    }
+}
+
+impl crate::permission::Asker for Asks {
+    fn ask(&self, req: &Request) -> Reply {
+        self.permission(req, None, None)
+            .unwrap_or(Reply::Reject(None))
+    }
+
+    /// A prompt settled elsewhere first (Claude Code withdrew it) stops
+    /// waiting; the ask lapses at its `expires_at`.
+    fn ask_racing(
+        &self,
+        req: &Request,
+        _by: Option<&str>,
+        race: &crate::race::Race<Reply>,
+    ) -> Option<Reply> {
+        let r = race.clone();
+        self.permission(req, Some(Box::new(move || r.won().is_some())), Some(race))
+    }
+}
+
+impl crate::question::Questioner for Asks {
+    fn ask(&self, prompts: &[Prompt]) -> Option<Vec<Vec<String>>> {
+        self.questions(prompts, None, None).flatten()
+    }
+
+    fn ask_racing(
+        &self,
+        prompts: &[Prompt],
+        race: &crate::race::Race<crate::question::Answers>,
+    ) -> Option<crate::question::Answers> {
+        let r = race.clone();
+        self.questions(
+            prompts,
+            Some(Box::new(move || r.won().is_some())),
+            Some(race),
+        )
+    }
+}
+
+/// Beside the local bus's asks (D126): this route serves a turn for a
+/// tailbus request.
+impl crate::relayed::asks::Route for Asks {
+    fn serving(&self) -> bool {
+        self.turn.lock().unwrap().is_some()
     }
 }
 

@@ -11,7 +11,9 @@
 //! what it may do without asking, identity and signing, and the review.
 //! A ninth, after what it may do, signs it in for auto mode's classifier
 //! when the classifier is on another provider that needs a sign-in
-//! (D113, [`classifier_step`]).
+//! (D113, [`classifier_step`]). Another, before the review, offers to put
+//! it on tailbus too, shown only when tailbus is here (D126,
+//! [`Screen::Tailbus`]).
 //! Esc goes back a screen; Enter checks the screen's answers and goes on.
 //! Leaving with answers given (Ctrl-C anywhere, Esc on the first screen)
 //! asks first, and the answers so far are kept as a draft in the agent's
@@ -151,6 +153,13 @@ pub trait Backend {
     fn routes(&self, _a: &Answers, _cred: &Cred) -> Vec<(String, Result<String, String>)> {
         Vec::new()
     }
+    /// tailbus on this machine (D126): `Some` when `tailbus` is installed
+    /// and its daemon answers, with this machine's name on it and the
+    /// names live sessions hold here. The "Also on tailbus" step is shown
+    /// only then.
+    fn tailbus(&self) -> Option<telchar_core::tailbus_peer::Here> {
+        None
+    }
     /// Agent `name`'s wizard draft, if there's one (#404).
     fn draft(&self, name: &str) -> Option<Draft> {
         draft::read(&self.root(), name)
@@ -223,6 +232,9 @@ pub enum Screen {
     /// Auto mode's classifier's provider: its sign-in (D113).
     ClassifierSignIn,
     Identity,
+    /// Also on tailbus as `NAME@machine` (D126), shown only when tailbus
+    /// is here.
+    Tailbus,
     Review,
     Done,
 }
@@ -246,7 +258,7 @@ impl Screen {
             Screen::Mode => 5,
             Screen::Permissions => 6,
             Screen::ClassifierMethod | Screen::ClassifierSignIn | Screen::Identity => 7,
-            Screen::Review | Screen::Done => 8,
+            Screen::Tailbus | Screen::Review | Screen::Done => 8,
         }
     }
 
@@ -268,6 +280,7 @@ impl Screen {
             Screen::ClassifierMethod => "Sign in for auto mode's classifier: how it signs in",
             Screen::ClassifierSignIn => "Sign in for auto mode's classifier",
             Screen::Identity => "Identity and signing",
+            Screen::Tailbus => "Also on tailbus",
             Screen::Review => "Review",
             Screen::Done => "Done",
         }
@@ -345,6 +358,8 @@ pub enum SignChoice {
 /// A row of a form screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowId {
+    /// Also on tailbus (D126).
+    Tailbus,
     CredSource,
     CredValue,
     Agent,
@@ -419,6 +434,10 @@ pub const RESERVED: &[&str] = &["sign"];
 
 /// The warning shown with "approve everything no rule denies".
 pub const AUTO_WARNING: &str = "Warning: it then does whatever no deny rule forbids, without asking anyone, for any request a session sends it.";
+
+/// Said beside the "Also on tailbus" choice (D126): who may send, where
+/// asks go, the risk.
+pub const TAILBUS_HINT: &str = "Off by default. On: any peer on your tailnet can send it work, and that sender answers its asks, with nobody watching here. Deny rules are never asked, and it works only in its own repositories.";
 
 /// The asks choices, as the Asks row cycles them.
 pub const ASKS: [Asks; 3] = [Asks::Sender, Asks::Auto, Asks::AutoMode];
@@ -509,6 +528,12 @@ impl Outcome {
 pub struct Wizard {
     pub mode: Mode,
     pub a: Answers,
+    /// tailbus on this machine, looked at once (D126): the "Also on
+    /// tailbus" step is shown only when it's here.
+    pub tailbus_here: Option<telchar_core::tailbus_peer::Here>,
+    /// The agent was on tailbus already: a live session holding its name
+    /// is the agent itself.
+    had_tailbus: bool,
     pub screen: Screen,
     history: Vec<Screen>,
     /// What went wrong, or a hint, on this screen.
@@ -744,16 +769,44 @@ impl Wizard {
         self.classifier = Some(view);
     }
 
-    /// This screen's step, and how many there are: nine when the
-    /// classifier's sign-in is asked (step 7), else eight.
+    /// This screen's step, and how many there are: eight, one more when
+    /// the classifier's sign-in is asked (step 7), and one more when
+    /// tailbus is here to offer (D126, before the review).
     pub fn step(&self) -> (usize, usize) {
         let extra = usize::from(self.classifier_signin.is_some());
+        let tb = usize::from(self.tailbus_here.is_some());
         let n = match self.screen {
             Screen::Identity => 7 + extra,
-            Screen::Review | Screen::Done => 8 + extra,
+            Screen::Tailbus => 8 + extra,
+            Screen::Review | Screen::Done => 8 + extra + tb,
             s => s.step(),
         };
-        (n, 8 + extra)
+        (n, 8 + extra + tb)
+    }
+
+    /// Why the agent can't be on tailbus under its name (D126): a live
+    /// tailbus session on this machine holds it. The agent itself holds
+    /// it while it runs, when it was on tailbus already.
+    pub fn tailbus_problem(&self) -> Option<String> {
+        if !self.a.tailbus || self.had_tailbus {
+            return None;
+        }
+        let here = self.tailbus_here.as_ref()?;
+        here.taken(&self.a.name).then(|| {
+            format!(
+                "{} is taken: a live tailbus session on this machine holds that name. Stop it, or leave this agent off tailbus.",
+                here.address(&self.a.name)
+            )
+        })
+    }
+
+    /// After the identity screen: tailbus when it's here, else the review.
+    fn after_identity(&mut self, b: &dyn Backend) {
+        if self.tailbus_here.is_some() {
+            self.go(b, Screen::Tailbus);
+        } else {
+            self.go(b, Screen::Review);
+        }
     }
 
     /// Whether this screen asks the classifier's sign-in, not the agent's.
@@ -1236,6 +1289,8 @@ impl Wizard {
         let sandbox = a.sandbox_write.join(", ");
         let mut w = Wizard {
             mode,
+            tailbus_here: b.tailbus(),
+            had_tailbus: mode == Mode::Update && had.tailbus,
             screen: Screen::Name,
             history: Vec::new(),
             note: String::new(),
@@ -1920,7 +1975,8 @@ impl Wizard {
             | Screen::ClassifierSignIn
             | Screen::Mode
             | Screen::Permissions
-            | Screen::Identity => self.form_key(k, b),
+            | Screen::Identity
+            | Screen::Tailbus => self.form_key(k, b),
             Screen::Review => {
                 match k.code {
                     KeyCode::Enter => {
@@ -2487,6 +2543,18 @@ impl Wizard {
                     _ => {}
                 }
             }
+            Screen::Tailbus => {
+                let address = match &self.tailbus_here {
+                    Some(h) => h.address(&self.a.name),
+                    None => format!("{}@this machine", self.a.name),
+                };
+                push(
+                    RowId::Tailbus,
+                    &format!("Also on tailbus as {address}?"),
+                    RowKind::Toggle(self.a.tailbus),
+                    TAILBUS_HINT,
+                );
+            }
             Screen::Mode => {
                 push(
                     RowId::Agent,
@@ -2718,6 +2786,7 @@ impl Wizard {
                 }
             }
             RowId::ReadOnly => self.a.read_only = !self.a.read_only,
+            RowId::Tailbus => self.a.tailbus = !self.a.tailbus,
             RowId::ClaudeTools => {
                 let v = [None, Some(ClaudeTools::Claude), Some(ClaudeTools::Telchar)];
                 self.a.claude_tools = cycle(&v, &self.a.claude_tools, by);
@@ -2969,6 +3038,13 @@ impl Wizard {
                         }
                     }
                     _ => {}
+                }
+                self.after_identity(b);
+            }
+            Screen::Tailbus => {
+                if let Some(e) = self.tailbus_problem() {
+                    self.note = e;
+                    return Action::None;
                 }
                 self.go(b, Screen::Review);
             }
@@ -3258,6 +3334,9 @@ impl Wizard {
 
     /// The plan the review screen saves, checked.
     pub fn plan(&self, b: &dyn Backend) -> Result<Plan, String> {
+        if let Some(e) = self.tailbus_problem() {
+            return Err(e);
+        }
         let mut a = self.a.clone();
         if a.asks == Asks::AutoMode {
             if let agents::Classifier::Refused(why) = b.classifier(&a).classifier {
@@ -3487,6 +3566,22 @@ impl Wizard {
                 Asks::AutoMode => format!("auto mode. {}", self.auto_mode_hint()),
             }
         ));
+        if self.a.tailbus || self.tailbus_here.is_some() {
+            out.push(format!(
+                "Tailbus       {}",
+                match (&self.tailbus_here, self.a.tailbus) {
+                    (Some(h), true) => format!(
+                        "also on tailbus as {}: any peer on your tailnet can send it work and answer its asks",
+                        h.address(&a.name)
+                    ),
+                    (None, true) => format!(
+                        "also on tailbus as {}@this machine (tailbus isn't running here now): any peer on your tailnet can send it work and answer its asks",
+                        a.name
+                    ),
+                    (_, false) => "off: the local bus only".to_string(),
+                }
+            ));
+        }
         out.extend(self.classifier_lines(b));
         for (p, why) in self.classifier_dropped(b) {
             out.push(format!("Removed       its sign-in for {p}: {}", why.why()));
@@ -3599,6 +3694,12 @@ impl Wizard {
         }
         if f.read_only {
             v.push("read-only: on".into());
+        }
+        if f.tailbus {
+            v.push(
+                "also on tailbus: any peer on your tailnet can send it work and answer its asks"
+                    .into(),
+            );
         }
         if !f.sandbox_write.is_empty() {
             v.push(format!(
@@ -3998,7 +4099,15 @@ impl Wizard {
             | Screen::ClassifierSignIn
             | Screen::Mode
             | Screen::Permissions
-            | Screen::Identity => {
+            | Screen::Identity
+            | Screen::Tailbus => {
+                if self.screen == Screen::Tailbus {
+                    out.push(plain(
+                        "tailbus is running here. It can put this agent on tailbus too, so agents on other machines can send it work directly (D126).".to_string(),
+                    ));
+                    out.push(plain(TAILBUS_HINT.to_string()));
+                    out.push(plain(String::new()));
+                }
                 if self.screen == Screen::ClassifierSignIn {
                     for l in self.classifier_intro() {
                         out.push(plain(l));
@@ -4160,7 +4269,8 @@ impl Wizard {
             | Screen::ClassifierSignIn
             | Screen::Mode
             | Screen::Permissions
-            | Screen::Identity => {
+            | Screen::Identity
+            | Screen::Tailbus => {
                 "↑↓ move  Space or ← → change  type to edit  Enter next  Esc back"
             }
             Screen::Review if !self.repo_files.is_empty() => {

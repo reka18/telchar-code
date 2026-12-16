@@ -3364,3 +3364,50 @@ fn an_api_route_is_bifrosts_and_one_it_knows() {
     let e = a.check(&w.root, std::slice::from_ref(&w.home)).unwrap_err();
     assert!(e.contains("bifrost provider only"), "{e}");
 }
+
+/// D126: an agent on tailbus launches with `TAILBUS_AGENT` set to its own
+/// name; off, the variable is removed, as before.
+#[test]
+fn the_launch_sets_tailbus_agent_only_when_on_tailbus() {
+    let w = world();
+    let mut a = Answers::new("plain");
+    let l = Layout::new(&w.root, "plain").unwrap();
+    let off = launch(&a, &l, &user_dirs());
+    assert!(off.remove.contains(&"TAILBUS_AGENT".to_string()));
+    assert!(!off.set.contains_key("TAILBUS_AGENT"));
+    assert!(!off.tailbus);
+    a.tailbus = true;
+    let on = launch(&a, &l, &user_dirs());
+    assert_eq!(on.set["TAILBUS_AGENT"], "plain");
+    assert!(!on.remove.contains(&"TAILBUS_AGENT".to_string()));
+    assert!(on.tailbus);
+}
+
+/// D126: `tailbus` is left out of agent.json when off, written when on,
+/// and read back; an older Telchar (one without the field, as `Answers`
+/// read through a copy without it shows) keeps it as an unknown answer and
+/// writes it back unchanged.
+#[test]
+fn the_tailbus_answer_round_trips_and_an_older_telchar_keeps_it() {
+    let mut a = Answers::new("solo");
+    let v = serde_json::to_value(&a).unwrap();
+    assert!(v.get("tailbus").is_none(), "{v}");
+    a.tailbus = true;
+    let v = serde_json::to_value(&a).unwrap();
+    assert_eq!(v["tailbus"], json!(true));
+    let back: Answers = serde_json::from_value(v.clone()).unwrap();
+    assert!(back.tailbus);
+    assert!(back.extra.is_empty(), "{:?}", back.extra);
+    // An older Telchar's answers: every field but `tailbus`, and unknown
+    // ones kept in a flattened map, as `Answers::extra` is.
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Older {
+        name: String,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, Value>,
+    }
+    let old: Older = serde_json::from_value(v).unwrap();
+    assert_eq!(old.extra["tailbus"], json!(true));
+    let again = serde_json::to_value(&old).unwrap();
+    assert_eq!(again["tailbus"], json!(true));
+}

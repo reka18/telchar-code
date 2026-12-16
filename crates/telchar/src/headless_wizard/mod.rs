@@ -123,6 +123,7 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
         user_dirs: real.user_dirs.clone(),
         homes: real.user.homes.clone(),
         requests: dash::bus_requests,
+        tailbus: telchar_core::tailbus_peer::here,
     };
     let mut d = dash::Dash::new(&sys);
     let mut term = ratatui::init();
@@ -688,6 +689,10 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 }
 
 impl Backend for Real {
+    fn tailbus(&self) -> Option<telchar_core::tailbus_peer::Here> {
+        telchar_core::tailbus_peer::here()
+    }
+
     fn agents(&self) -> Vec<String> {
         agents::list(&self.root)
     }

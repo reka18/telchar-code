@@ -108,6 +108,7 @@ mod context_claude;
 mod delegation;
 mod folder;
 mod headless;
+mod headless_tailbus;
 mod leave;
 mod limits;
 mod mcp;

@@ -1,0 +1,372 @@
+//! A `telchar headless` agent on tailbus too (D126): saved with
+//! `"tailbus": true` and run the way its service runs it (`telchar
+//! __agent NAME`), against a scripted model and the fake `tailbus mcp`
+//! (`FAKE_TAILBUS_*`). Requests come from a peer on another machine; the
+//! agent serves each in the repository it names, refuses one it doesn't
+//! have, asks the sender as a tailbus ask, and answers waiting requests
+//! "not taken" when it stops. No real tailbus, network, launchd or
+//! systemd.
+
+use crate::harness::{python, Env};
+use crate::headless::{start_command, Agent};
+use crate::model::{Model, Reply, Script, M};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use telchar::core::agents::{self, Answers, Mode, UserSetup};
+
+const T: Duration = Duration::from_secs(60);
+
+/// The fake tailbus, with `vars` set for it (`FAKE_TAILBUS_ON_ASK`, say).
+struct Fake {
+    log: PathBuf,
+    bin: PathBuf,
+}
+
+fn fake(e: &Env, py: &str, inbox: &Value, vars: &[(&str, &str)]) -> Fake {
+    let fixture = format!(
+        "{}/../telchar-core/tests/fixtures/tailbus_mcp.py",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let (log, inbox_file, bin) = (
+        e.root.join("tailbus.log"),
+        e.root.join("inbox.json"),
+        e.root.join("tailbus"),
+    );
+    std::fs::write(&inbox_file, serde_json::to_vec(inbox).unwrap()).unwrap();
+    let extra: String = vars.iter().map(|(k, v)| format!("{k}='{v}' ")).collect();
+    telchar_test_support::write_executable(
+        &bin,
+        format!(
+            "#!/bin/sh\n{extra}FAKE_TAILBUS_LOG='{}' FAKE_TAILBUS_INBOX='{}' exec {py} {fixture} \"$@\"\n",
+            log.display(),
+            inbox_file.display(),
+        ),
+    );
+    Fake { log, bin }
+}
+
+impl Fake {
+    fn entries(&self) -> Vec<Value> {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect()
+    }
+
+    fn calls(&self, tool: &str) -> Vec<Value> {
+        self.entries()
+            .into_iter()
+            .filter(|e| e["call"] == tool)
+            .map(|e| e["args"].clone())
+            .collect()
+    }
+
+    /// The `msg_send`s replying to `id` that aren't progress notes.
+    fn answers(&self, id: &str) -> Vec<String> {
+        self.calls("msg_send")
+            .into_iter()
+            .filter(|a| a["reply_to"] == id && a["progress"] != json!(true))
+            .map(|a| a["body"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    fn notes(&self, id: &str) -> Vec<String> {
+        self.calls("msg_send")
+            .into_iter()
+            .filter(|a| a["reply_to"] == id && a["progress"] == json!(true))
+            .map(|a| a["body"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    /// The one answer to `id`, once it comes.
+    async fn answer(&self, agent: &Agent, id: &str) -> String {
+        let start = Instant::now();
+        loop {
+            let a = self.answers(id);
+            if let Some(first) = a.first() {
+                return first.clone();
+            }
+            assert!(
+                start.elapsed() < T,
+                "no answer to {id}; the agent said:\n{}\ntailbus saw:\n{}",
+                agent.said(),
+                std::fs::read_to_string(&self.log).unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// A tailbus request from a peer on another machine.
+fn request(id: &str, body: &str) -> Value {
+    json!({"id": id, "kind": "request", "from": "coord@far-mac", "to": "worker@this-mac",
+           "body": body, "reply_to": null, "expects_reply": true, "ext": {}, "owner": null})
+}
+
+/// A repository with one commit on `main`, under the world's home.
+fn repo_in(e: &Env, rel: &str) -> PathBuf {
+    let p = e.home.join(rel);
+    std::fs::create_dir_all(p.join("src")).unwrap();
+    std::fs::write(p.join("src/lib.txt"), "x\n").unwrap();
+    e.git_in(&p, &["init", "-q", "-b", "main"]);
+    e.git_in(&p, &["add", "-A"]);
+    e.git_in(&p, &["commit", "-q", "--no-gpg-sign", "-m", "first"]);
+    p.canonicalize().unwrap()
+}
+
+/// Agent `worker` saved with `a`'s answers (on tailbus), its own config
+/// given `remote`, then run as its service runs it with the fake tailbus.
+fn run_agent(e: &Env, mut a: Answers, remote: Value, f: &Fake) -> Agent {
+    let root = e.data.join("telchar/agents");
+    let text = std::fs::read_to_string(e.config_dir.join("telchar.json")).unwrap();
+    let user = UserSetup::from_config_text(&text, &e.config_dir, vec![e.home.clone()]);
+    a.provider = Some("fake".into());
+    a.model = Some("m".into());
+    a.path = Some(std::env::var("PATH").unwrap_or_default());
+    a.tailbus = true;
+    let layout = agents::save(&root, &a, Mode::New, &user).unwrap();
+    // The ask timeout, in the agent's own config.
+    let cfg = layout.config_dir().join("telchar.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    v["remote"] = remote;
+    std::fs::write(&cfg, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let mut c = e.command(&["__agent", "worker"]);
+    c.env("TAILBUS_BIN", &f.bin)
+        // Whatever the service's caller had, the agent holds its own name.
+        .env("TAILBUS_AGENT", "someone-else");
+    start_command(e, "worker", c)
+}
+
+fn started_as(f: &Fake) -> Option<String> {
+    f.entries()
+        .iter()
+        .find_map(|e| e["started"]["TAILBUS_AGENT"].as_str().map(str::to_string))
+}
+
+/// D126 with repositories (requests at once): a tailbus request naming a
+/// repository in its first line is served in a worktree of it, its sender
+/// told where in a progress note and answered with the turn's text; one
+/// naming a repository the agent doesn't have is refused with the list,
+/// with no turn. The agent holds its own name on tailbus.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tailbus_request_is_served_in_the_repository_it_names_and_answered() {
+    crate::need_git!();
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let alpha = repo_in(&e, "code/alpha");
+    let beta = repo_in(&e, "code/beta");
+    let m = Model::start(
+        Script::new()
+            .titled("Worker")
+            .always(
+                "beta",
+                M::prompt("tailbus-message").and(M::prompt("Look here")),
+                Reply::text("Looked in beta."),
+            )
+            .always("other", M::prompt("Look"), Reply::text("Looked.")),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let f = fake(
+        &e,
+        py,
+        &json!([
+            request("01R1", "repo: beta\nLook here"),
+            request("01R2", "repo: nope\nLook there"),
+        ]),
+        &[],
+    );
+    let mut a = Answers::new("worker");
+    a.asks = agents::Asks::Auto;
+    a.add_repository(agents::Repository::named_from(alpha.clone()));
+    a.add_repository(agents::Repository::named_from(beta.clone()));
+    let agent = run_agent(&e, a, json!({}), &f);
+
+    assert_eq!(f.answer(&agent, "01R1").await, "Looked in beta.");
+    let notes = f.notes("01R1");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("Working in beta (~/code/beta)")),
+        "{notes:?}"
+    );
+    let refused = f.answer(&agent, "01R2").await;
+    assert!(refused.starts_with("Refused:"), "{refused}");
+    assert!(
+        refused.contains("alpha") && refused.contains("beta"),
+        "{refused}"
+    );
+    assert_eq!(f.answers("01R1").len(), 1, "answered once");
+    // Only the beta request reached the model.
+    assert!(m.by("other").is_empty(), "{:?}", m.unmatched());
+    assert_eq!(started_as(&f).as_deref(), Some("worker"));
+    let said = agent.said();
+    assert!(said.contains("on tailbus as worker"), "{said}");
+    assert!(
+        said.contains("tailbus request 01R1 from coord@far-mac in beta"),
+        "{said}"
+    );
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+}
+
+/// The agent's own config with no `remote`: a file outside the project to
+/// read, which asks.
+fn outside(e: &Env, text: &str) -> String {
+    let dir = e.root.join("outside");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("secret.txt");
+    std::fs::write(&p, text).unwrap();
+    p.display().to_string()
+}
+
+fn reads(path: &str) -> Script {
+    Script::new()
+        .titled("Worker")
+        .always(
+            "read",
+            M::tools().and(M::prompt("Read it")).and(M::step(0)),
+            Reply::call("read", json!({"path": path})),
+        )
+        .always(
+            "done",
+            M::prompt("Read it").and(M::step(1)),
+            Reply::text("Done reading."),
+        )
+}
+
+fn results(m: &Model, label: &str) -> String {
+    m.by(label)
+        .last()
+        .map(|b| crate::model::results(b).join("\n"))
+        .unwrap_or_default()
+}
+
+/// D126: what would ask in a tailbus request's turn goes to its sender as
+/// a tailbus `ask` (`ask_send`, `reply_to` the request), and the sender's
+/// answer decides it; with no answer within `remote.prompt_timeout` it's
+/// refused, and the model is told why.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ask_goes_to_the_tailbus_sender_and_its_answer_decides() {
+    let Some(py) = python() else { return };
+    for (answer, expect) in [
+        (Some(r#"{"reply": "once"}"#), "tailbus-secret"),
+        (None, "answered within 3 seconds"),
+    ] {
+        let e = Env::new();
+        let path = outside(&e, "tailbus-secret");
+        let m = Model::start(reads(&path)).await;
+        e.config(&m.url, json!({}));
+        let vars: Vec<(&str, &str)> = answer
+            .map(|a| ("FAKE_TAILBUS_ON_ASK", a))
+            .into_iter()
+            .collect();
+        let f = fake(&e, py, &json!([request("01R1", "Read it")]), &vars);
+        let agent = run_agent(
+            &e,
+            Answers::new("worker"),
+            json!({"prompt_timeout": "3s"}),
+            &f,
+        );
+        assert_eq!(f.answer(&agent, "01R1").await, "Done reading.");
+        let r = results(&m, "done");
+        assert!(r.contains(expect), "{answer:?}: {r}");
+        if answer.is_none() {
+            assert!(!r.contains("tailbus-secret"), "{r}");
+        }
+        let asks = f.calls("ask_send");
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert_eq!(asks[0]["reply_to"], "01R1");
+        assert_eq!(asks[0]["ask"]["permission"]["action"], "external_directory");
+        assert_eq!(
+            asks[0]["ask"]["permission"]["offer"],
+            json!(["once", "session", "reject"])
+        );
+        let (out, said) = agent.stop().await;
+        assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+    }
+}
+
+/// D126, #397, one request at a time: while one tailbus request's turn
+/// runs, another waits; stopping the agent answers the running one that
+/// it was shut down and the waiting one "not taken", each once.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_answers_the_waiting_tailbus_requests() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("Worker").always(
+        "slow",
+        M::prompt("Take your time"),
+        Reply::text("…").then_stall(),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let f = fake(
+        &e,
+        py,
+        &json!([
+            request("01R1", "Take your time"),
+            request("01R2", "Take your time too"),
+        ]),
+        &[],
+    );
+    let agent = run_agent(&e, Answers::new("worker"), json!({}), &f);
+    let start = Instant::now();
+    while m.by("slow").is_empty() {
+        assert!(start.elapsed() < T, "never started:\n{}", agent.said());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+    let first = f.answers("01R1");
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0].contains("shut down"), "{first:?}");
+    assert_eq!(
+        f.answers("01R2"),
+        vec![telchar::core::relayed::CLOSED.to_string()],
+        "{said}"
+    );
+    assert!(said.contains("answered tailbus request 01R2"), "{said}");
+}
+
+/// D126: "for this session" from one tailbus sender covers that sender's
+/// later requests only: another sender is asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_answer_covers_only_that_sender() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let path = outside(&e, "tailbus-secret");
+    let m = Model::start(reads(&path)).await;
+    e.config(&m.url, json!({}));
+    let mut other = request("01R2", "Read it");
+    other["from"] = json!("other@far-mac");
+    let f = fake(
+        &e,
+        py,
+        &json!([
+            request("01R1", "Read it"),
+            other,
+            request("01R3", "Read it")
+        ]),
+        &[("FAKE_TAILBUS_ON_ASK", r#"{"reply": "session"}"#)],
+    );
+    let agent = run_agent(
+        &e,
+        Answers::new("worker"),
+        json!({"prompt_timeout": "30s"}),
+        &f,
+    );
+    for id in ["01R1", "01R2", "01R3"] {
+        assert_eq!(f.answer(&agent, id).await, "Done reading.");
+    }
+    let asked: Vec<Value> = f
+        .calls("ask_send")
+        .into_iter()
+        .map(|a| a["reply_to"].clone())
+        .collect();
+    assert_eq!(asked, vec![json!("01R1"), json!("01R2")]);
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+}

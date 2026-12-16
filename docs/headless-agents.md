@@ -2,7 +2,9 @@
 
 A headless agent is a Telchar session that runs on its own, started at
 login by a service, and works for your foreground sessions on this
-machine over the [local bus](bus.md). Each one has its own folder, its own
+machine over the [local bus](bus.md), and, when you choose, for agents on
+other machines over [tailbus](tailbus.md) too
+([D126](decisions/d126.md)). Each one has its own folder, its own
 `HOME`, config, keys and git identity, and its own login service
 ([D101](../DECISIONLOG.md#d101)).
 
@@ -21,6 +23,7 @@ it asks.
 - [Its login service](#its-login-service)
 - [What no agent can change](#what-no-agent-can-change)
 - [Whom it answers](#whom-it-answers)
+- [On tailbus too](#on-tailbus-too)
 - [Its asks](#its-asks)
 - [Calling a request off](#calling-a-request-off)
 
@@ -53,6 +56,7 @@ passes the [checks](#its-repositories), is shown on the row as a warning
 | `r` | Opens the wizard on its repositories (step 3), then goes straight to the review. |
 | `n` | Makes a new agent. |
 | `s` | Starts it, or stops it (it stays stopped until started again). An agent with no service gets one. |
+| `t` | Puts it [on tailbus too](#on-tailbus-too), or takes it off: its answers are saved, its service file is rewritten with or without `TAILBUS_AGENT`, and a running service is restarted to take it. Turning it on refuses when tailbus isn't running here, or a live tailbus session on this machine holds its name. Its row says `· on tailbus`. |
 | `l` | Its log (`agent.log`): ↑↓ and PgUp/PgDn scroll, `g` and `G` go to the top and the end, `r` reloads, Esc goes back. |
 | `u` | Removes it, after asking: `y` removes its service and keeps its folder (`telchar headless NAME` sets it up again); `d` removes its folder too, with its keys, sessions and worktrees (each of its repositories forgets them); `n` keeps it. |
 | `R`, `q` | Refresh (it also refreshes every two seconds); close. |
@@ -300,7 +304,14 @@ asked as usual.
    - **Make a subkey of my key**, or **Import a key file**: see
      [Its signing key](#its-signing-key).
    - Changing an agent with a key, "keep its key" is offered.
-8. **Review:** the answers (each repository with its worktrees folder,
+8. **Also on tailbus** ([D126](decisions/d126.md)), shown only when
+   `tailbus` is on the `PATH` and its daemon answers (`tailbus status`):
+   *Also on tailbus as `NAME@machine`?*, off by default. On, the agent is
+   [on tailbus too](#on-tailbus-too). A name a live tailbus session on
+   this machine already holds (`tailbus peers`) is refused here and at
+   the review, unless it's the agent's own, already on tailbus. With
+   this step, the review is step 9 (10 with the classifier's sign-in).
+9. **Review:** the answers (each repository with its worktrees folder,
    the default and the limit), the files it will write, the
    [per-repo config](#per-repo-config) that will be copied for each
    repository (↑↓ and Space leave one out), and the exact
@@ -402,6 +413,7 @@ default.
   "claude_tools": "claude",            // on claude-agent: "claude" or "telchar" (D96)
   "asks": "sender",                    // or "auto": approve everything no rule denies (no checks),
                                        // or "auto-mode": auto mode's classifier decides (D113)
+  "tailbus": true,                     // also on tailbus as NAME@machine (D126); left out when off
   "deny": [{"action": "shell", "resource": "git push --force*"}],
   "steps": 400,
   "websearch": "off",                  // a web search mode, or "off"
@@ -450,6 +462,10 @@ default.
   (`mcp-SERVER-VAR`, or `mcp-SERVER-FILENAME`) instead.
 - **`agent`**: one of yours (from your `telchar.json` or its `agents/`
   Markdown files) is copied into its config.
+- **`tailbus`**: also on tailbus ([On tailbus too](#on-tailbus-too)).
+  Left out of the file when off. An older Telchar keeps it as an answer
+  it doesn't know, writes it back unchanged, and runs the agent off
+  tailbus, as it always did.
 - **`classifier_login`**: the provider whose sign-in in the agent's auth
   store the wizard saved for auto mode's classifier, not for its own
   model ([Sign in for auto mode's classifier](#the-wizard)). Saving the
@@ -468,7 +484,8 @@ agent starts. Saving writes, from `agent.json`:
   own config, with `{env:...}` and `{file:...}` left as written, so no
   secret is copied) and provider (through an allowlist, without its key:
   [Its provider entry](#its-provider-entry)), skills, Claude Code's tools setting, and `"bus":
-  true`, `"tailbus": false`; with `"asks": "auto-mode"`, a copy of your
+  true`, `"tailbus": false` (an agent on tailbus joins it itself, from
+  its answers, so no other session reading this config does); with `"asks": "auto-mode"`, a copy of your
   global `autoMode` (see [Its asks](#its-asks));
 - `home/.config/telchar/AGENTS.md`: its repositories and the default,
   that Telchar makes a worktree for each request under
@@ -733,9 +750,11 @@ The service runs `telchar __agent NAME`, a hidden subcommand. It reads
 - sets `HOME` to the agent's `home`, `GNUPGHOME` to its GPG home when it
   has a key (and never passes yours on otherwise), and `PATH` to the one
   saved with it;
-- clears `TAILBUS_AGENT`, and the variables that would point it at your
-  config, data or session database (`XDG_*_HOME`, `TELCHAR_CONFIG_DIR`,
-  `TELCHAR_DB`), so it finds its own under its `HOME`;
+- sets `TAILBUS_AGENT` to its name when it's [on tailbus
+  too](#on-tailbus-too), and clears it otherwise; clears the variables
+  that would point it at your config, data or session database
+  (`XDG_*_HOME`, `TELCHAR_CONFIG_DIR`, `TELCHAR_DB`), so it finds its own
+  under its `HOME`;
 - runs `gpg-connect-agent /bye` first when it has a key, so its
   `gpg-agent` is up before the first commit;
 - runs the headless session, the same code as `telchar --headless --name
@@ -744,7 +763,8 @@ The service runs `telchar __agent NAME`, a hidden subcommand. It reads
   repositories (the log shows it as the flags it amounts to);
 - is on the local bus under its name whatever its config or
   `TELCHAR_BUS` say. That holds for this process only: the commands it
-  runs keep the variable as it is. It never joins tailbus.
+  runs keep the variable as it is. It joins tailbus only when it's on
+  tailbus too; `telchar --headless` run by hand never does.
 
 It logs one line per request to `agent.log`, and continues its session
 after a restart.
@@ -762,8 +782,10 @@ Each agent has its own login service, as the
 It starts at login, restarts when it fails, and writes to the agent's
 `agent.log`. It passes on the saved `PATH`, a UTF-8 `LANG`, and where your
 data, state and service folders are, so `telchar __agent` finds the agent
-whatever environment the service manager gives it. `telchar headless`
-installs, starts, stops and removes it.
+whatever environment the service manager gives it, and, for an agent
+[on tailbus too](#on-tailbus-too), `TAILBUS_AGENT=NAME`. `telchar
+headless` installs, starts, stops and removes it, and rewrites it when
+tailbus is turned on or off.
 
 ## What no agent can change
 
@@ -811,8 +833,67 @@ it (`kind`). It is
 what each Telchar session says of itself, not a proof: the bus is yours
 alone, so it keeps your own sessions apart, not someone else's.
 
-Reaching an agent from another machine goes through a foreground session
-there that is on tailbus: the agent itself is never on the network.
+Without [tailbus](#on-tailbus-too), reaching an agent from another
+machine goes through a foreground session there that is on tailbus, which
+passes the work on over the local bus. That still works with it.
+
+## On tailbus too
+
+An agent can also be on [tailbus](tailbus.md) as `NAME@machine`
+([D126](decisions/d126.md), replacing [D118](decisions/d118.md)): the
+wizard's *Also on tailbus* step, or `t` on the dashboard. It's off unless
+you choose it, per agent.
+
+- **How:** its service runs with `TAILBUS_AGENT=NAME`, so the agent runs
+  tailbus's own MCP server (`tailbus mcp`) and holds the name for as long
+  as it runs, as a foreground session does. tailbus keeps no headless
+  service of its own: Telchar's is the only one. If joining fails (the
+  daemon is down, say), its log says why and it serves the local bus
+  only.
+- **Who may send it work:** any peer on the tailnet that tailbus
+  delivers from. The tailnet is the boundary. Its `tailbus_receive`
+  rules still apply, by the sender's address. Local bus requests still
+  come only from your foreground sessions on this machine.
+- **Which repository:** tailbus carries no `repo` or `task` field, so a
+  tailbus request names them in its first lines, before the request
+  itself:
+
+  ```text
+  repo: app
+  task: fix-date-test
+  Fix the date test.
+  ```
+
+  Each is optional, at most once, and the first other line ends them.
+  `repo` is a name from the agent's list, or an absolute path to one of
+  its repositories or a folder inside it, checked as a local bus
+  request's is ([Its requests](#its-requests)); none means the default.
+  One it doesn't have is refused with `Refused:`, the reason and the
+  list, with no turn. An agent with no repositories refuses a request
+  that names one. Its sender is told where it works in a progress note,
+  as on the local bus.
+- **Always answered:** the model answers with `tailbus_msg_send`, or its
+  final reply is sent; a refusal is sent at once.
+- **The limits are shared:** a tailbus message carries no hop count, so
+  it starts as one that has come one request along a chain
+  ([D125](decisions/d125.md)), and the agent's 30 turns in 10 minutes
+  and 50 waiting count both transports together, in arrival order. A
+  response to a request the agent sent with `tailbus_msg_send` passes
+  the cap, once.
+- **Never your intent:** a tailbus request is another machine's words, so
+  auto mode never counts it as yours ([D113](decisions/d113.md)).
+- **Stopping:** a running tailbus request is told the agent was shut
+  down; each one still waiting is answered at once, "Not taken: this
+  session closed before this request's turn came. Try again when it is
+  back." (#397). Local bus requests still wait in the bus's mailbox.
+- **Its asks** go to the tailbus sender ([below](#its-asks)).
+
+**The risk you accept.** An agent elsewhere on your tailnet can send this
+agent work and approve its asks, with nobody watching on this machine.
+That's why it was off the network before ([D118](decisions/d118.md)), and
+Claude Code never lets a sender approve for a worker. What limits it: it's
+opt-in per agent, the tailnet is the boundary, its deny rules are never
+asked, and it works only in its own repositories and worktrees.
 
 ## Its asks
 
@@ -943,6 +1024,22 @@ the request**, over the local bus, and its user answers it:
   history change (an undo, a compaction) included; only the compaction
   after Claude Code rejected a prompt as too long, mid-turn, stops them,
   noting why.
+
+**A tailbus request's asks** ([D126](decisions/d126.md)) go to its
+sender over tailbus, as a tailbus `ask` (`ask_send`, about that request):
+the sending session shows it to its user (a Telchar session as its
+permission prompt or question carousel, a Claude Code session with its
+question UI), and the answer that comes back (kind `answer`) decides it.
+A permission offers allow once, allow for the rest of that session, or
+reject; "always" counts as "for this session", for that sender only, and
+nothing is saved as a rule. `remote.prompt_timeout` applies (30 minutes
+unless set), and the ask lapses then. Anything but an answer refuses,
+with the model told why: a reject or dismissal, no answer in time, the
+sender calling the request off, the agent stopping, or tailbus refusing
+the ask. With `"asks": "auto-mode"`, auto mode blocks what it would block
+for a local request, and asks it passes on go to the sender; with
+`"auto"`, permissions no rule denies are approved and questions go to the
+sender. A local bus request's asks are unchanged.
 
 The agent's own rules come first: what they deny is never asked. The bus
 messages are described in [the bus's docs](bus.md#a-headless-agents-asks).

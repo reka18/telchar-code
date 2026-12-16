@@ -315,8 +315,9 @@ Telchar session that's on tailbus itself: start it with `tailbus @NAME
 telchar` (see [a session on tailbus](tailbus.md#a-session-on-tailbus-no-bridge)).
 tailbus 1.0 has no bridges, so `telchar bridge init`, `telchar bus relay`
 and `/bus share` are gone ([D101](../DECISIONLOG.md#d101)). A headless
-agent is never on tailbus: other machines reach it through a session that
-is.
+agent is on tailbus only when you put it there ([D126](decisions/d126.md),
+[on tailbus too](headless-agents.md#on-tailbus-too)); otherwise other
+machines reach it through a session that is.
 
 ## Limits
 

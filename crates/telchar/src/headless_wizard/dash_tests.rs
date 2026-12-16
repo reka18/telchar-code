@@ -56,7 +56,19 @@ fn agents_in<'a>(w: &World, m: &'a Manager) -> Agents<'a> {
         user_dirs: dirs(w),
         homes: vec![w.home.clone()],
         requests: no_requests,
+        tailbus: no_tailbus,
     }
+}
+
+fn no_tailbus() -> Option<telchar_core::tailbus_peer::Here> {
+    None
+}
+
+fn tailbus_here() -> Option<telchar_core::tailbus_peer::Here> {
+    Some(telchar_core::tailbus_peer::Here {
+        machine: "this-mac".into(),
+        live: vec!["taken".into()],
+    })
 }
 
 fn no_requests() -> std::collections::HashMap<String, (u32, u32)> {
@@ -465,4 +477,62 @@ fn removing_an_agent_with_its_folder_prunes_every_repositorys_worktrees() {
         // Its branch stays.
         assert!(git(repo, &["branch", "--list", "multi/task"]).contains("multi/task"));
     }
+}
+
+/// D126: `t` puts an agent on tailbus too, or takes it off: its answers
+/// are saved, its service file rewritten with or without
+/// `TAILBUS_AGENT=NAME`, and a running service restarted. Without tailbus
+/// here, or with its name held by a live tailbus session, it refuses and
+/// changes nothing.
+#[test]
+fn t_turns_tailbus_on_and_off_rewriting_and_restarting_the_service() {
+    let w = world();
+    let m = Manager::default();
+    saved(&w, "worker");
+    saved(&w, "taken");
+    let mut sys = agents_in(&w, &m);
+    // Installed and running, as the wizard leaves it.
+    let a = agents::load(&w.root, "worker").unwrap();
+    let layout = Layout::new(&w.root, "worker").unwrap();
+    let spec = agent_service::Spec::for_agent(&a, &layout, dirs(&w)).unwrap();
+    agent_service::install(&w.places, &spec, &m).unwrap();
+    m.running.lock().unwrap().push("worker".into());
+    let mut d = Dash::new(&sys);
+    d.select("worker");
+
+    // No tailbus here: refused, nothing changed.
+    d.key(key(KeyCode::Char('t')), &mut sys);
+    assert!(d.note.contains("tailbus isn't running here"), "{}", d.note);
+    assert!(!agents::load(&w.root, "worker").unwrap().tailbus);
+
+    sys.tailbus = tailbus_here;
+    m.cmds.lock().unwrap().clear();
+    d.key(key(KeyCode::Char('t')), &mut sys);
+    assert!(
+        d.note.contains("worker is on tailbus too, restarted"),
+        "{}",
+        d.note
+    );
+    assert!(agents::load(&w.root, "worker").unwrap().tailbus);
+    let file = std::fs::read_to_string(w.places.file("worker")).unwrap();
+    assert!(file.contains("TAILBUS_AGENT"), "{file}");
+    let ran = m.cmds.lock().unwrap().clone();
+    let restarted = match w.places.os {
+        Os::Mac => ran.iter().any(|c| c.starts_with("launchctl bootstrap")),
+        Os::Linux => ran.iter().any(|c| c.contains("systemctl --user restart")),
+    };
+    assert!(restarted, "{ran:?}");
+    assert!(text(&d).contains("on tailbus"), "{}", text(&d));
+
+    d.key(key(KeyCode::Char('t')), &mut sys);
+    assert!(d.note.contains("worker is off tailbus"), "{}", d.note);
+    assert!(!agents::load(&w.root, "worker").unwrap().tailbus);
+    let file = std::fs::read_to_string(w.places.file("worker")).unwrap();
+    assert!(!file.contains("TAILBUS_AGENT"), "{file}");
+
+    // A name a live tailbus session holds: refused.
+    d.select("taken");
+    d.key(key(KeyCode::Char('t')), &mut sys);
+    assert!(d.note.contains("taken@this-mac is taken"), "{}", d.note);
+    assert!(!agents::load(&w.root, "taken").unwrap().tailbus);
 }

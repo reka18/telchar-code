@@ -25,6 +25,7 @@ use crate::auto_mode::Said;
 use crate::remote::tap::Origin;
 use telchar_ai::{Message, Part, Role};
 
+pub mod asks;
 pub mod awaited;
 pub mod limit;
 pub mod turn;

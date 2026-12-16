@@ -786,6 +786,14 @@ impl Questioner for Asks {
     }
 }
 
+/// The local bus's asks beside another transport's (D126): this route
+/// serves a turn for a local bus request.
+impl crate::relayed::asks::Route for Asks {
+    fn serving(&self) -> bool {
+        self.turn.lock().unwrap().is_some()
+    }
+}
+
 /// Answer ask `m` with "cancelled", for a session that can't show it.
 pub async fn decline(bus: &Bus, m: &Message, why: &str) {
     let text = serde_json::to_string(&AnswerBody::cancelled(why)).unwrap_or_default();
