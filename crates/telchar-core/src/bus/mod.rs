@@ -476,6 +476,10 @@ fn unframe_as(text: &str, format: Format) -> Option<Message> {
 /// ([`unframe`]).
 pub struct Transport;
 
+/// How the model looks up where a message it sent over the bus is now
+/// (#408).
+pub const STATE_LOOKUP: &str = "bus_inbox with its id";
+
 impl crate::relayed::Transport for Transport {
     fn name(&self) -> &'static str {
         "bus"
@@ -488,6 +492,12 @@ impl crate::relayed::Transport for Transport {
     /// even one sent before the session was last opened.
     fn vouches_replies(&self) -> bool {
         true
+    }
+
+    /// `bus_inbox` with the message's id (#408): where the broker's
+    /// mailbox has it now. `bus_send` adds the note to its own result.
+    fn state_lookup(&self, _: &crate::session::Session) -> Option<String> {
+        Some(STATE_LOOKUP.into())
     }
 
     /// A stored prompt [`unframe`] reads: when its first line was the place

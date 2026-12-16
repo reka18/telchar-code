@@ -303,6 +303,76 @@ async fn an_inbox_read_takes_replies_and_leaves_requests() {
     .expect("in time");
 }
 
+/// #408: a sender looks up where its message is now: stored, delivered,
+/// handled, answered. Only the two sessions it's between can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sender_looks_up_where_its_message_is_now() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let w = World::new().await;
+        let a = w.session("ses_a", "Asker", "/p").await;
+        let b = w.session("ses_b", "Helper", "/p").await;
+        let c = w.session("ses_c", "Other", "/p").await;
+        let mut b_in = b.incoming().unwrap();
+        let sent = a.send("helper", Kind::Request, "q", None, 0).await.unwrap();
+        let id = sent[0]["id"].as_str().unwrap().to_string();
+        let r = next(&mut b_in).await;
+        let st = a.message_state(&id).await.unwrap();
+        assert_eq!((st.state.as_str(), st.answered), ("delivered", false));
+        assert_eq!(
+            (st.to_name.as_str(), st.from_name.as_str()),
+            ("helper", "asker")
+        );
+        let shown = crate::tool::bus::describe_status(&st);
+        assert!(
+            shown.contains("delivered to helper, not handled yet, not answered yet"),
+            "{shown}"
+        );
+        // Answered and handled.
+        let resp = b
+            .send("", Kind::Response, "a", Some(&r.id), 0)
+            .await
+            .unwrap();
+        b.ack(&r.id).await.unwrap();
+        let st = a.message_state(&id).await.unwrap();
+        assert_eq!((st.state.as_str(), st.answered), ("acked", true));
+        assert!(crate::tool::bus::describe_status(&st)
+            .ends_with("handled (acknowledged), and answered."));
+        // The response: the helper sees it delivered, then handled once read.
+        let rid = resp[0]["id"].as_str().unwrap().to_string();
+        let m = a.wait(T, Some(&id)).await.expect("the response");
+        assert_eq!(m.id, rid);
+        let st = b.message_state(&rid).await.unwrap();
+        assert_eq!(st.state, "acked");
+        let shown = crate::tool::bus::describe_status(&st);
+        assert!(
+            shown.starts_with(&format!(
+                "response {rid} from helper: delivered to asker and handled"
+            )),
+            "{shown}"
+        );
+        assert!(!shown.contains("answered"), "{shown}");
+        // A third session can't look, nor anyone at an unknown id.
+        let e = c.message_state(&id).await.unwrap_err();
+        assert!(e.contains("no message"), "{e}");
+        assert!(a.message_state("01NOPE").await.is_err());
+        // One for a closed session: stored, not delivered.
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sent = a
+            .send("other", Kind::Request, "later", None, 0)
+            .await
+            .unwrap();
+        let st = a
+            .message_state(sent[0]["id"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(st.state, "queued");
+        assert!(crate::tool::bus::describe_status(&st).contains("stored until other opens"));
+    })
+    .await
+    .expect("in time");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_gets_replies_but_not_requests() {
     let w = World::new().await;

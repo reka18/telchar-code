@@ -686,6 +686,25 @@ fn handle(state: &Shared, id: u64, rid: u64, req: Request) -> Reply {
             Ok(_) => Err(format!("no message {mid} to this session")),
             Err(e) => Err(format!("{e:#}")),
         },
+        Request::Status { id: mid } => match st.mailbox.get(&mid) {
+            Ok(Some(m)) if m.to == member.session || m.from == member.session => {
+                let state = st.mailbox.state_of(&mid).ok().flatten();
+                let answered = st.mailbox.answered(&mid).unwrap_or(false);
+                Ok(json!(protocol::Status {
+                    id: m.id,
+                    kind: m.kind,
+                    to_name: m.to_name,
+                    from_name: m.from_name,
+                    state: state.map_or("acked", MsgState::as_str).to_string(),
+                    answered,
+                }))
+            }
+            Ok(_) => Err(format!(
+                "no message {} from or to this session (messages are kept 7 days)",
+                mid.chars().take(protocol::MAX_ID).collect::<String>()
+            )),
+            Err(e) => Err(format!("{e:#}")),
+        },
         Request::Pause { on } => {
             if let Some(c) = st.conns.get_mut(&id) {
                 c.paused = on;

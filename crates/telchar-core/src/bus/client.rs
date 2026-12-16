@@ -379,6 +379,13 @@ impl Bus {
         serde_json::from_value(v).map_err(|e| e.to_string())
     }
 
+    /// Where message `id`, which this session sent or was sent, is now
+    /// (#408).
+    pub async fn message_state(&self, id: &str) -> Result<super::protocol::Status, String> {
+        let v = self.call(Request::Status { id: id.into() }).await?;
+        serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+
     /// Mark a message handled.
     pub async fn ack(&self, id: &str) -> Result<(), String> {
         self.call(Request::Ack { id: id.into() }).await.map(|_| ())

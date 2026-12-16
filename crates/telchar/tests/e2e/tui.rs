@@ -2496,6 +2496,14 @@ async fn a_run_asks_a_ui_session_over_the_bus_and_waits_for_its_answer() {
         "the run didn't deliver its request: {results:?}\n{}",
         o.both()
     );
+    // A send's status is a snapshot, and the model is told where to look
+    // again (#408).
+    assert!(
+        results
+            .first()
+            .is_some_and(|r| r.contains("look up its current state with bus_inbox with its id")),
+        "{results:?}"
+    );
     assert!(
         results.get(1).is_some_and(|r| r.contains("LGTM, ship it.")),
         "the run got no answer: {results:?}\n{}",

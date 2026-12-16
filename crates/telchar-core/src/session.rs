@@ -1871,9 +1871,16 @@ impl Session {
             },
             // Read here, a response or progress note is handled: it
             // starts no turn of its own (#407).
-            Tool::BusInbox => match bus.read_inbox().await {
-                Ok(list) => (tb::describe_read_inbox(&list), false),
-                Err(e) => (format!("The bus didn't answer: {e}"), true),
+            Tool::BusInbox => match tb::inbox_id(input) {
+                // One message's state now (#408).
+                Some(id) => match bus.message_state(id).await {
+                    Ok(st) => (tb::describe_status(&st), false),
+                    Err(e) => (e, true),
+                },
+                None => match bus.read_inbox().await {
+                    Ok(list) => (tb::describe_read_inbox(&list), false),
+                    Err(e) => (format!("The bus didn't answer: {e}"), true),
+                },
             },
             Tool::BusWait => {
                 let secs = tb::wait_secs(input);
@@ -2035,6 +2042,9 @@ impl Session {
                         if s.kind == Kind::Request {
                             out.push_str("\nWait for the answer with bus_wait (reply_to the id above), or carry on and it will arrive as a message.");
                         }
+                        // The status above is a snapshot (#408).
+                        out.push('\n');
+                        out.push_str(&crate::relayed::sent_note(crate::bus::STATE_LOOKUP));
                         (out, false)
                     }
                     Err(e) => (e, true),
@@ -5651,7 +5661,7 @@ impl Session {
     /// MCP tools this agent may use: hidden when its rules deny the tool
     /// outright, by the name it is offered under or, for a tool renamed
     /// after a collision, by the shared name rules were written for.
-    fn permitted_mcp(&self) -> Vec<crate::mcp::McpTool> {
+    pub(crate) fn permitted_mcp(&self) -> Vec<crate::mcp::McpTool> {
         let rules = &self.agent.permissions;
         let denied = |name: &str| {
             crate::permission::evaluate(name, "*", rules) == crate::permission::Effect::Deny
@@ -6678,7 +6688,7 @@ impl Session {
         }
         let title = format!("Run MCP tool {name}");
         self.allowed(name, "*", title)?;
-        let raw = self
+        let mut raw = self
             .mcp
             .call_raw_for(name, args.clone(), self.questioner.clone(), Some(&self.id))
             .await
@@ -6692,6 +6702,15 @@ impl Session {
         };
         for (transport, id) in crate::relayed::mcp_sent(self, &call, &raw) {
             self.relayed_awaited.sent(transport, &id);
+        }
+        // A message sent to another agent: the status it reports is a
+        // snapshot, and the model is told where to look again (#408).
+        if raw.get("isError").and_then(|e| e.as_bool()) != Some(true) {
+            if let Some(note) = crate::relayed::mcp_send_note(self, &call) {
+                if let Some(content) = raw.get_mut("content").and_then(|c| c.as_array_mut()) {
+                    content.push(serde_json::json!({"type": "text", "text": note}));
+                }
+            }
         }
         Ok((raw, t.output_schema.is_some()))
     }

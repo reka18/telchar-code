@@ -262,6 +262,8 @@ async fn the_model_never_sees_the_runtimes_tools() {
         "tailbus_peer_list",
         "tailbus_msg_inbox",
         "tailbus_msg_cancel",
+        // Where a sent message is now (#408).
+        "tailbus_msg_thread",
     ] {
         assert!(tools.contains(&t.to_string()), "{t} offered: {tools:?}");
     }
@@ -507,6 +509,66 @@ fn bus_request(id: &str, body: &str, hop: u32) -> telchar_core::bus::Message {
         repo: None,
         task: None,
     }
+}
+
+/// Regression (#408): a model took `msg_send`'s "stored" as final. Every
+/// send's result says the status is a snapshot and names `msg_thread` to
+/// look it up; with `msg_thread` denied, nothing points at it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sends_result_says_its_status_is_a_snapshot_and_where_to_look() {
+    let Some(py) = python() else { return };
+    let r = rig(py, false).await;
+    let last_result = |r: &Rig| -> String {
+        let reqs = r.requests.lock().unwrap();
+        let body = reqs.last().unwrap();
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .map(|m| m["content"].to_string())
+            .unwrap_or_default()
+    };
+    let note = telchar_core::relayed::sent_note("tailbus_msg_thread with its id");
+    let sends = [
+        "call tailbus_msg_send {\"to\": \"other@m\", \"body\": \"ask\"}",
+        "call tailbus_msg_send {\"to\": \"other@m\", \"body\": \"re\", \"reply_to\": \"01Z\"}",
+    ];
+    let mut s = r.session(Reply::Once(None));
+    for line in sends {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            s.prompt(line, &mut Collect(String::new())),
+        )
+        .await
+        .expect("in time")
+        .unwrap();
+        let got = last_result(&r);
+        assert!(got.contains(&note), "{line}: {got}");
+    }
+    // Another tool's result has none.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        s.prompt("call tailbus_peer_list {}", &mut Collect(String::new())),
+    )
+    .await
+    .expect("in time")
+    .unwrap();
+    assert!(!last_result(&r).contains("snapshot"), "{}", last_result(&r));
+    // msg_thread denied: no lookup to point at.
+    let mut s = r.session_with(
+        Reply::Once(None),
+        json!([{"action": "tailbus_msg_thread", "resource": "*", "effect": "deny"}]),
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        s.prompt(sends[0], &mut Collect(String::new())),
+    )
+    .await
+    .expect("in time")
+    .unwrap();
+    assert!(!last_result(&r).contains("snapshot"), "{}", last_result(&r));
 }
 
 /// D125: tailbus carries no hop count today, so a tailbus turn is at

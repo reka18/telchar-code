@@ -39,8 +39,14 @@ pub fn spec(name: &str) -> (String, Value) {
             }),
         ),
         INBOX => (
-            "List the messages other sessions sent this one that haven't been handled yet: requests waiting for this session, and responses or progress notes on requests it sent. A response or progress note listed is handled once you read it here, and doesn't arrive again.".into(),
-            json!({"type": "object", "properties": {}, "required": []}),
+            "List the messages other sessions sent this one that haven't been handled yet: requests waiting for this session, and responses or progress notes on requests it sent. A response or progress note listed is handled once you read it here, and doesn't arrive again. With `id`, show instead where that message (one you sent or got) is now: stored, delivered, or handled, and whether a request is answered.".into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "A message's id (from bus_send or a message you got): its current state, instead of the inbox."}
+                },
+                "required": []
+            }),
         ),
         WAIT => (
             "Wait for a response or progress note from another session, such as the answer to a request you sent with bus_send, instead of checking repeatedly. Returns as soon as one arrives, or after the timeout. A timeout only means nothing came yet: the request goes on, and you can wait again.".into(),
@@ -329,6 +335,36 @@ pub fn describe_inbox(list: &[Message]) -> String {
         .map(describe_message)
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// The message `bus_inbox` is asked about, by `id` (#408).
+pub fn inbox_id(input: &Value) -> Option<&str> {
+    input
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Where a message is now, as `bus_inbox` with an `id` says (#408).
+pub fn describe_status(st: &crate::bus::protocol::Status) -> String {
+    let to = &st.to_name;
+    let state = match st.state.as_str() {
+        "queued" => format!("stored until {to} opens: not delivered yet"),
+        "delivered" => format!("delivered to {to}, not handled yet"),
+        _ => format!("delivered to {to} and handled (acknowledged)"),
+    };
+    let answered = match (&st.kind, st.answered) {
+        (Kind::Request | Kind::Ask, true) => ", and answered",
+        (Kind::Request | Kind::Ask, false) => ", not answered yet",
+        _ => "",
+    };
+    format!(
+        "{} {} from {}: {state}{answered}.",
+        st.kind.as_str(),
+        st.id,
+        st.from_name
+    )
 }
 
 /// What `bus_inbox` tells the model ([`crate::bus::Bus::read_inbox`]):
