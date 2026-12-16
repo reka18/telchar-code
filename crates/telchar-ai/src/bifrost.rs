@@ -149,10 +149,12 @@ pub async fn get_json(
     if !status.is_success() {
         return Err(crate::Error::Status {
             status: status.as_u16(),
-            body: redact(
-                &crate::redact_urls(&text.chars().take(2000).collect::<String>()),
-                p.api_key.as_deref(),
-            ),
+            // Redacted whole first, then cut: a key across the cut is
+            // never left half-shown.
+            body: redact(&crate::redact_urls(&text), p.api_key.as_deref())
+                .chars()
+                .take(2000)
+                .collect(),
         });
     }
     serde_json::from_str(&text).map_err(|e| crate::Error::Decode(e.to_string()))
@@ -183,10 +185,12 @@ pub async fn post_json(
     if !status.is_success() {
         return Err(crate::Error::Status {
             status: status.as_u16(),
-            body: redact(
-                &crate::redact_urls(&text.chars().take(2000).collect::<String>()),
-                p.api_key.as_deref(),
-            ),
+            // Redacted whole first, then cut: a key across the cut is
+            // never left half-shown.
+            body: redact(&crate::redact_urls(&text), p.api_key.as_deref())
+                .chars()
+                .take(2000)
+                .collect(),
         });
     }
     serde_json::from_str(&text).map_err(|e| crate::Error::Decode(e.to_string()))

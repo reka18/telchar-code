@@ -244,12 +244,20 @@ async fn a_rejected_key_an_unreachable_gateway_and_an_empty_list_each_say_why() 
 
 // ----- #405: the gateway's API routes, each tried ---------------------------
 
-/// A fake gateway that serves inference only on its OpenAI route
-/// (`/openai/v1/...`); its unified route answers 403. Its address.
-fn openai_only_gateway() -> String {
+type Answer = (&'static str, &'static str);
+
+/// A fake gateway answering its unified chat route (`/v1/...`) with
+/// `unified` and its OpenAI route (`/openai/v1/...`) with `openai`, as
+/// (status, body). Its address, and the request bodies it was sent.
+fn route_gateway(
+    unified: Answer,
+    openai: Answer,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = seen.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -267,17 +275,14 @@ fn openai_only_gateway() -> String {
             }
             let mut body = vec![0u8; length];
             let _ = reader.read_exact(&mut body);
+            kept.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).into_owned());
             let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
-            let (status, text) = if path.starts_with("/openai/v1/chat/completions") {
-                (
-                    "200 OK",
-                    r#"{"choices":[{"message":{"role":"assistant","content":"ready"}}]}"#,
-                )
+            let (status, text) = if path.starts_with("/openai/v1/") {
+                openai
             } else {
-                (
-                    "403 Forbidden",
-                    r#"{"error":{"type":"forbidden","message":"This hostname serves inference only"}}"#,
-                )
+                unified
             };
             let mut s = stream;
             let _ = write!(
@@ -287,13 +292,25 @@ fn openai_only_gateway() -> String {
             );
         }
     });
-    base
+    (base, seen)
 }
 
+const OK: Answer = (
+    "200 OK",
+    r#"{"choices":[{"message":{"role":"assistant","content":"ready"}}]}"#,
+);
+/// A refusal of the route itself (not an API's error): the gateway doesn't
+/// serve inference here.
+const NOT_HERE: Answer = (
+    "403 Forbidden",
+    r#"{"error":"This hostname serves inference only"}"#,
+);
+
 #[tokio::test]
-async fn each_route_is_tried_and_only_the_one_that_answers_works() {
+async fn each_route_is_tried_and_only_a_refused_route_doesnt_count() {
     let dir = tempfile::tempdir().unwrap();
-    let url = openai_only_gateway();
+    // Served only on the OpenAI route.
+    let (url, seen) = route_gateway(NOT_HERE, OK);
     let tried = probe_routes(
         &gateway_config(dir.path(), &url),
         "sk-SECRET",
@@ -309,4 +326,38 @@ async fn each_route_is_tried_and_only_the_one_that_answers_works() {
     );
     assert!(!e.contains("SECRET"), "{e}");
     assert!(tried[1].1.is_ok(), "{:?}", tried[1]);
+    // One token at most, each time.
+    for b in seen.lock().unwrap().iter() {
+        let v: serde_json::Value = serde_json::from_str(b).unwrap();
+        assert_eq!(v["max_tokens"], 1, "{b}");
+        assert_eq!(v["model"], "openai/gpt-x", "{b}");
+    }
+    // A 429 on one route: that route is there (rate-limited), so both are.
+    let (url, _) = route_gateway(
+        (
+            "429 Too Many Requests",
+            r#"{"error":{"type":"rate_limit","message":"slow down"}}"#,
+        ),
+        OK,
+    );
+    let tried = probe_routes(&gateway_config(dir.path(), &url), "k", "openai/gpt-x").await;
+    assert!(tried.iter().all(|(_, r)| r.is_ok()), "{tried:?}");
+    assert!(tried[0].1.as_ref().unwrap().contains("429"), "{tried:?}");
+    // A 400 on both: both routes are served.
+    let bad = (
+        "400 Bad Request",
+        r#"{"error":{"type":"invalid_request","message":"max_tokens"}}"#,
+    );
+    let (url, _) = route_gateway(bad, bad);
+    let tried = probe_routes(&gateway_config(dir.path(), &url), "k", "openai/gpt-x").await;
+    assert!(tried.iter().all(|(_, r)| r.is_ok()), "{tried:?}");
+}
+
+#[tokio::test]
+async fn an_anthropic_model_skips_the_route_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, seen) = route_gateway(OK, OK);
+    let tried = probe_routes(&gateway_config(dir.path(), &url), "k", "anthropic/claude-x").await;
+    assert!(tried.is_empty(), "{tried:?}");
+    assert!(seen.lock().unwrap().is_empty(), "nothing sent");
 }

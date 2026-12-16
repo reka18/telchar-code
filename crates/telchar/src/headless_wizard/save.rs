@@ -800,7 +800,6 @@ fn quiet_io() -> crate::cli::LoginIo {
     }
 }
 
-/// The last `lines` lines of `log`, without control characters.
 /// What agent's log `log` got from byte `from` on (at most 256 KiB).
 pub fn log_since(log: &Path, from: u64) -> String {
     use std::io::{Read, Seek, SeekFrom};
@@ -813,24 +812,35 @@ pub fn log_since(log: &Path, from: u64) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// The test request's outcome (#405): an answer whose turn the agent's
-/// log, written meanwhile (`logged`), says failed is a failure, not an
-/// answer: an agent answers a failed turn with its error.
-pub fn judge_answer(answer: Result<String, String>, logged: &str) -> Result<String, String> {
-    let failed = logged
-        .lines()
-        .find(|l| l.contains(" failed: "))
-        .map(|l| l.chars().filter(|c| !c.is_control()).collect::<String>());
-    match (answer, failed) {
-        (Ok(text), Some(line)) => Err(if text.trim().is_empty() {
-            format!("its log says: {}", line.trim())
-        } else {
-            text.trim().to_string()
-        }),
-        (r, _) => r,
+/// The test request's outcome (#405), and whether its own turn failed.
+/// An answer to request `id` whose turn the agent's log, written meanwhile
+/// (`logged`), says failed (its own line, `telchar: ID failed: …`) is a
+/// failure, not an answer: an agent answers a failed turn with its error.
+/// Any other line (another request's, a message quoting "failed: ")
+/// counts for nothing. No answer at all (the bus, or the wait, ran out)
+/// is a failure too, but not of its turn.
+pub fn judge_answer(tried: &agents::Tried, logged: &str) -> (Result<String, String>, bool) {
+    let own = tried.id.as_ref().and_then(|id| {
+        let mark = format!("telchar: {id} failed: ");
+        logged
+            .lines()
+            .find(|l| l.contains(&mark))
+            .map(|l| l.chars().filter(|c| !c.is_control()).collect::<String>())
+    });
+    match (&tried.answer, own) {
+        (Ok(text), Some(line)) if tried.answered => (
+            Err(if text.trim().is_empty() {
+                format!("its log says: {}", line.trim())
+            } else {
+                text.trim().to_string()
+            }),
+            true,
+        ),
+        (r, _) => (r.clone(), false),
     }
 }
 
+/// The last `lines` lines of `log`, without control characters.
 pub fn log_tail(log: &Path, lines: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(log) else {

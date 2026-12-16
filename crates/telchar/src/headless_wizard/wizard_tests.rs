@@ -51,7 +51,7 @@ struct Fake {
     /// wizard on the same agent and expects to start afresh.
     offer_drafts: bool,
     /// How the gateway's API routes answer (#405).
-    routes: RefCell<Vec<(String, Result<(), String>)>>,
+    routes: RefCell<Vec<(String, Result<String, String>)>>,
 }
 
 /// Keys a test may press.
@@ -352,7 +352,7 @@ impl Backend for Fake {
             .get(provider)
             .map(|def| agents::own_copy(provider, def))
     }
-    fn routes(&self, a: &Answers, _: &Cred) -> Vec<(String, Result<(), String>)> {
+    fn routes(&self, a: &Answers, _: &Cred) -> Vec<(String, Result<String, String>)> {
         if a.provider.as_deref() == Some("bifrost") {
             self.routes.borrow().clone()
         } else {
@@ -569,7 +569,7 @@ fn a_new_agent_walks_eight_steps_and_writes_nothing_before_the_review() {
             saved: Ok(vec!["Its service: x.plist".into()]),
             answer: Some(Ok("Ready.".into())),
             log: String::new(),
-            stopped: false,
+            stop: None,
         },
     );
     assert_eq!(w.screen, Screen::Done);
@@ -588,7 +588,7 @@ fn the_done_screen_shows_a_failure_and_the_log() {
             saved: Ok(vec![]),
             answer: Some(Err("worker didn't answer within 180 seconds".into())),
             log: "error: no key\nexiting".into(),
-            stopped: false,
+            stop: None,
         },
     );
     let shown = text(&w, &b);
@@ -601,7 +601,7 @@ fn the_done_screen_shows_a_failure_and_the_log() {
             saved: Err("the signing check failed: bad".into()),
             answer: None,
             log: String::new(),
-            stopped: false,
+            stop: None,
         },
     );
     assert!(text(&w, &b).contains("It wasn't saved"));
@@ -3679,7 +3679,10 @@ fn a_draft_keeps_the_answers_never_the_key_and_is_offered_again() {
         shown.contains("There's a draft of worker's answers"),
         "{shown}"
     );
-    assert!(shown.contains("Resume it? (y/n)"), "{shown}");
+    assert!(
+        shown.contains("Resume it? (y/n; n deletes it, Esc leaves)"),
+        "{shown}"
+    );
     // Keys other than y, n and Esc wait for an answer.
     press(&mut w, &b, KeyCode::Enter);
     assert!(w.offer.is_some());
@@ -3709,7 +3712,7 @@ fn a_draft_keeps_the_answers_never_the_key_and_is_offered_again() {
             saved: Ok(vec![]),
             answer: None,
             log: String::new(),
-            stopped: false,
+            stop: None,
         },
     );
     assert!(!path.exists());
@@ -3771,11 +3774,11 @@ fn an_answers_file_prefills_and_goes_to_the_key_then_the_review() {
 
 // ----- #405: the gateway's API route, and a failed test request -----------
 
-fn route(name: &str, ok: bool) -> (String, Result<(), String>) {
+fn route(name: &str, ok: bool) -> (String, Result<String, String>) {
     (
         name.to_string(),
         if ok {
-            Ok(())
+            Ok("answered".into())
         } else {
             Err("http://gw/v1/chat/completions answered HTTP 403: This hostname serves inference only".into())
         },
@@ -3850,7 +3853,7 @@ fn a_failed_test_request_is_a_failure_and_offers_the_provider_step() {
             saved: Ok(vec![]),
             answer: Some(Err("HTTP 403: This hostname serves inference only".into())),
             log: String::new(),
-            stopped: true,
+            stop: Some(Ok(())),
         },
     );
     let shown = text(&w, &b);
@@ -3871,18 +3874,174 @@ fn a_failed_test_request_is_a_failure_and_offers_the_provider_step() {
 }
 
 #[test]
-fn an_answer_whose_turn_failed_counts_as_a_failure() {
+fn only_the_test_requests_own_failed_turn_counts_as_a_failure() {
     use super::super::save::judge_answer;
-    let log = "2026-12-16T10:00:00Z msg_1 failed: HTTP 403: inference only\n";
+    let tried = |answer: Result<String, String>, answered: bool| agents::Tried {
+        id: Some("msg_test".into()),
+        answer,
+        answered,
+    };
+    let own = "telchar: msg_test failed: HTTP 403: inference only\n";
     assert_eq!(
-        judge_answer(Ok("HTTP 403: inference only".into()), log),
-        Err("HTTP 403: inference only".into())
+        judge_answer(&tried(Ok("HTTP 403: inference only".into()), true), own),
+        (Err("HTTP 403: inference only".into()), true)
     );
-    assert!(judge_answer(Ok(String::new()), log)
-        .unwrap_err()
-        .contains("its log says"));
+    let (r, failed) = judge_answer(&tried(Ok(String::new()), true), own);
+    assert!(r.unwrap_err().contains("its log says") && failed);
+    // Another request's failure, a message quoting "failed: ", or a task
+    // that failed: none is this request's turn.
+    let others = "telchar: msg_other failed: HTTP 500\n\
+                  telchar: a request's task failed: gone\n\
+                  telchar: msg_test from a session: the build failed: see above\n";
     assert_eq!(
-        judge_answer(Ok("Ready.".into()), "2026 started\n"),
-        Ok("Ready.".into())
+        judge_answer(&tried(Ok("Ready.".into()), true), others),
+        (Ok("Ready.".into()), false)
     );
+    // No answer in time, or no bus: a failure, but not of its turn (its
+    // service isn't stopped).
+    assert_eq!(
+        judge_answer(
+            &tried(Err("worker didn't answer within 180 seconds".into()), false),
+            own
+        ),
+        (Err("worker didn't answer within 180 seconds".into()), false)
+    );
+}
+
+// ----- PR #409's review ---------------------------------------------------
+
+/// Ctrl-C or Esc on the draft offer leaves, and never writes over the
+/// draft it offers; `n` deletes it.
+#[test]
+fn leaving_the_draft_offer_keeps_the_draft_and_n_deletes_it() {
+    let mut b = fake();
+    b.offer_drafts = true;
+    let mut a = Answers::new("worker");
+    a.provider = Some("gateway".into());
+    a.model = Some("m-old".into());
+    draft::write(&b.root, &Draft::new(false, 4, "Provider: model", &a)).unwrap();
+    let path = b.root.join("worker").join(agents::DRAFT);
+    let before = std::fs::read(&path).unwrap();
+    for k in [ctrl('c'), key(KeyCode::Esc)] {
+        let mut w = Wizard::new(&b, Some("worker"), None);
+        assert!(w.offer.is_some());
+        assert_eq!(w.key(k, &b), Action::Cancel, "{k:?} leaves");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "{k:?}: the draft is as it was"
+        );
+    }
+    // Typing the name: the same.
+    let mut w = Wizard::new(&b, None, None);
+    typed(&mut w, &b, "worker");
+    enter(&mut w, &b);
+    assert!(w.offer.is_some());
+    assert_eq!(w.key(ctrl('c'), &b), Action::Cancel);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // n: afresh, the draft deleted.
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    press(&mut w, &b, KeyCode::Char('n'));
+    assert!(w.offer.is_none());
+    assert!(!path.exists());
+    assert!(w.note.contains("deleted"), "{}", w.note);
+}
+
+/// A new agent's wizard with only its given name leaves on Ctrl-C without
+/// asking: nothing is answered.
+#[test]
+fn a_named_new_agent_with_nothing_answered_leaves_at_once() {
+    let b = fake();
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    assert_eq!(w.key(ctrl('c'), &b), Action::Cancel);
+}
+
+/// A draft older than the agent's last save says so; an answers file
+/// replacing a draft says so.
+#[test]
+fn a_stale_draft_and_an_answers_file_over_a_draft_are_said() {
+    let mut b = fake();
+    b.offer_drafts = true;
+    let mut a = Answers::new("worker");
+    a.provider = Some("gateway".into());
+    draft::write(&b.root, &Draft::new(true, 4, "Provider", &a)).unwrap();
+    // Saved after the draft.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(b.root.join("worker").join(agents::FILE), "{}").unwrap();
+    let d = draft::read(&b.root, "worker").unwrap();
+    assert!(d.stale);
+    assert!(
+        offer_text(&d).contains("saved after it"),
+        "{}",
+        offer_text(&d)
+    );
+    std::fs::remove_file(b.root.join("worker").join(agents::FILE)).unwrap();
+    // An answers file over a draft.
+    a.model = Some("m-old".into());
+    let w = Wizard::from_file(&b, a, None);
+    assert!(
+        w.note.contains("There was a draft of worker's answers"),
+        "{}",
+        w.note
+    );
+}
+
+/// The route is found again when the gateway's URL changes.
+#[test]
+fn another_gateway_url_clears_the_route() {
+    let b = fake();
+    let mut w = Wizard::new(&b, None, None);
+    to_gateway_key(&mut w, &b, "worker");
+    w.a.api = Some("openai".into());
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::BaseUrl);
+    enter(&mut w, &b);
+    assert_eq!(w.a.api.as_deref(), Some("openai"), "the same URL keeps it");
+    press(&mut w, &b, KeyCode::Esc);
+    clear(&mut w, &b);
+    typed(&mut w, &b, "http://other.example.invalid");
+    enter(&mut w, &b);
+    assert_eq!(w.a.api, None);
+}
+
+/// An answers file's answers that let the agent do more are marked in
+/// the review; a file that isn't plain, or is too big, is refused.
+#[test]
+fn an_answers_files_consents_are_marked_and_odd_files_refused() {
+    let b = fake();
+    let mut a = Answers::new("worker");
+    a.provider = Some("gateway".into());
+    a.model = Some("m-old".into());
+    a.asks = Asks::Auto;
+    a.sandbox_write = vec!["~/scratch".into()];
+    a.mcp_secrets = vec!["tok".into()];
+    a.mcp = vec!["tok".into()];
+    let mut w = Wizard::from_file(&b, a.clone(), None);
+    typed(&mut w, &b, "sk-SECRET");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review, "{}", w.note);
+    let shown = text(&w, &b);
+    assert!(
+        shown.contains("From the answers file, check these:"),
+        "{shown}"
+    );
+    for g in ["asks:", "~/scratch", "tok"] {
+        assert!(shown.contains(g), "{g}: {shown}");
+    }
+    // A symlink to a plain file is read; to a FIFO, refused; too big,
+    // refused.
+    let file = b.home.join("answers.json");
+    std::fs::write(&file, serde_json::to_vec(&a).unwrap()).unwrap();
+    let link = b.home.join("link.json");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(draft::answers_file(&link, "worker").is_ok());
+    let fifo = b.home.join("fifo.json");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let e = draft::answers_file(&fifo, "worker").unwrap_err();
+    assert!(e.contains("isn't a plain file"), "{e}");
+    let big = b.home.join("big.json");
+    std::fs::write(&big, vec![b' '; 1024 * 1024 + 2]).unwrap();
+    let e = draft::answers_file(&big, "worker").unwrap_err();
+    assert!(e.contains("too big"), "{e}");
 }

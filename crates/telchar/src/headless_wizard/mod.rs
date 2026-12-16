@@ -62,6 +62,10 @@ impl std::error::Error for NoTerminal {}
 /// The exit code for a run with no terminal.
 pub(crate) const NO_TERMINAL_CODE: i32 = 2;
 
+/// How long keys are ignored once the wizard asks whether to leave, so the
+/// rest of a paste can't answer it (#404).
+const LEAVE_DEAF: Duration = Duration::from_millis(300);
+
 /// How long the test request waits for the agent to come on the bus, and
 /// then for its answer.
 const JOIN_WAIT: Duration = Duration::from_secs(30);
@@ -182,10 +186,17 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                     Screen::Wizard(w, to_dash) => match w.key(k, &real) {
                         wizard::Action::None if w.leaving => {
                             // Asking whether to leave: what's left of a
-                            // paste (a pasted Ctrl-C, say) never answers
-                            // it (#404).
+                            // paste (a pasted Ctrl-C, say, whose rest can
+                            // come in chunks over ssh) never answers it:
+                            // keys in the next 300 ms are dropped (#404).
+                            let until = std::time::Instant::now() + LEAVE_DEAF;
                             let mut n = 0;
-                            while n < 100_000 && event::poll(Duration::from_millis(30))? {
+                            while n < 100_000 {
+                                let left =
+                                    until.saturating_duration_since(std::time::Instant::now());
+                                if left.is_zero() || !event::poll(left)? {
+                                    break;
+                                }
                                 let _ = event::read()?;
                                 n += 1;
                             }
@@ -341,7 +352,7 @@ async fn save_and_try(
             let logged_before = std::fs::metadata(s.layout.log())
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let answer = agents::try_request(
+            let tried = agents::send_try(
                 &s.answers.name,
                 agents::TRY_BODY,
                 None,
@@ -349,31 +360,32 @@ async fn save_and_try(
                 ANSWER_WAIT,
             )
             .await;
-            // A turn that failed is a failure, whatever it answered (#405).
-            let answer =
-                save::judge_answer(answer, &save::log_since(&s.layout.log(), logged_before));
+            // A turn of its own that failed is a failure, whatever it
+            // answered; only then is its service stopped (#405). No answer
+            // in time, or no bus, is said, and it keeps running: a first
+            // turn can be slow.
+            let (answer, turn_failed) =
+                save::judge_answer(&tried, &save::log_since(&s.layout.log(), logged_before));
             let log = if answer.is_err() {
                 save::log_tail(&s.layout.log(), 20)
             } else {
                 String::new()
             };
-            // Failed: its service doesn't run on unless the person says so.
-            let stopped =
-                answer.is_err() && agent_service::stop(places, &s.answers.name, runner).is_ok();
+            let stop = turn_failed.then(|| agent_service::stop(places, &s.answers.name, runner));
             let mut notes = s.notes;
             notes.insert(0, format!("Its service: {}", s.service.display()));
             wizard::Outcome {
                 saved: Ok(notes),
                 answer: Some(answer),
                 log,
-                stopped,
+                stop,
             }
         }
         Err(e) => wizard::Outcome {
             saved: Err(e),
             answer: None,
             log: String::new(),
-            stopped: false,
+            stop: None,
         },
     }
 }
@@ -455,7 +467,14 @@ impl Real {
             "agent"
         };
         let layout = agents::Layout::new(&self.root, name).ok()?;
-        self.config_of(&agents::config_json(a, &layout, &self.user))
+        // As saving writes it: with the settings set by hand in its own
+        // config kept (#405), so the route probe sends what it will.
+        let saved = std::fs::symlink_metadata(layout.answers()).is_ok();
+        self.config_of(&agents::config_to_save(
+            &layout,
+            agents::config_json(a, &layout, &self.user),
+            saved,
+        ))
     }
 }
 
@@ -554,16 +573,31 @@ pub(crate) async fn gateway_models(
     Ok(listed)
 }
 
+/// The body of the wizard's one small request on each route (#405): one
+/// token at most.
+pub(crate) fn probe_body(model: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "Reply with one word: ready."}],
+        "max_tokens": 1,
+        "stream": false,
+    })
+}
+
 /// Each of the Bifrost gateway's API routes in the agent's config `cfg`,
 /// tried with one small request (one token) to `model` with `key`: the
-/// route's name, and whether it answered (#405). None to try when a URL
-/// for OpenAI-shaped requests is set (`openaiBaseURL`) or the gateway's
-/// URL isn't.
+/// route's name, and `Ok` with what it answered when the route is served
+/// (an API error such as 400, 401, 429 or 5xx means it is), `Err` when
+/// the gateway refused the route itself or couldn't be reached (#405).
+/// None to try for a model that isn't sent as OpenAI chat (`anthropic/…`
+/// goes to the gateway's Anthropic surface, whatever the route), when a
+/// URL for OpenAI-shaped requests is set (`openaiBaseURL`), or when the
+/// gateway's URL isn't.
 pub(crate) async fn probe_routes(
     cfg: &config::Config,
     key: &str,
     model: &str,
-) -> Vec<(String, Result<(), String>)> {
+) -> Vec<(String, Result<String, String>)> {
     use telchar_core::providers::bifrost::{self, Api};
     let Some(urls) = cfg
         .provider(bifrost::ID)
@@ -574,21 +608,27 @@ pub(crate) async fn probe_routes(
     if urls.openai_override.is_some() {
         return Vec::new();
     }
+    let protocol = cfg
+        .resolve_model(&format!("{}/{model}", bifrost::ID))
+        .map(|m| m.provider.protocol)
+        .unwrap_or_else(|_| bifrost::protocol_for(model, None));
+    if protocol != telchar_ai::Protocol::OpenaiChat {
+        return Vec::new();
+    }
     let Ok(mut m) = cfg.resolve_model(&format!("{}/_", bifrost::ID)) else {
         return Vec::new();
     };
     m.provider.api_key = Some(key.to_string());
     let client = reqwest::Client::new();
-    let body = serde_json::json!({
-        "model": model,
-        "messages": [{"role": "user", "content": "Reply with one word: ready."}],
-        "max_tokens": 1,
-        "stream": false,
-    });
+    let body = probe_body(model);
     let mut out = Vec::new();
     for api in [Api::Unified, Api::Openai] {
         let url = format!("{}/chat/completions", api.root(&urls.root));
-        let r = telchar_ai::bifrost::post_json(
+        let shown = bifrost::shown(&url);
+        let said = |body: &str| {
+            crate::render::safe(&telchar_ai::bifrost::gateway_message(body, Some(key)))
+        };
+        let r = match telchar_ai::bifrost::post_json(
             &m.provider,
             &client,
             &url,
@@ -596,20 +636,24 @@ pub(crate) async fn probe_routes(
             Duration::from_secs(30),
         )
         .await
-        .map(|_| ())
-        .map_err(|e| {
-            let shown = bifrost::shown(&url);
-            match e {
-                telchar_ai::Error::Status { status, body } => format!(
-                    "{shown} answered HTTP {status}: {}",
-                    telchar_ai::bifrost::gateway_message(&body, Some(key))
-                ),
-                e => format!(
-                    "{shown}: {}",
-                    telchar_ai::bifrost::redact(&e.to_string(), Some(key))
-                ),
+        {
+            Ok(_) => Ok("answered".to_string()),
+            // The gateway doesn't serve this route at all.
+            Err(telchar_ai::Error::Status { status, body })
+                if telchar_ai::bifrost::is_route_refusal(status, &body) =>
+            {
+                Err(format!("{shown} answered HTTP {status}: {}", said(&body)))
             }
-        });
+            // An API's own error: the route is there.
+            Err(telchar_ai::Error::Status { status, body }) => Ok(format!(
+                "answered HTTP {status} ({}): the route is served",
+                said(&body)
+            )),
+            Err(e) => Err(format!(
+                "{shown}: {}",
+                crate::render::safe(&telchar_ai::bifrost::redact(&e.to_string(), Some(key)))
+            )),
+        };
         out.push((api.name().to_string(), r));
     }
     out
@@ -730,7 +774,7 @@ impl Backend for Real {
             .collect())
     }
 
-    fn routes(&self, a: &Answers, cred: &save::Cred) -> Vec<(String, Result<(), String>)> {
+    fn routes(&self, a: &Answers, cred: &save::Cred) -> Vec<(String, Result<String, String>)> {
         let (Some(model), save::Cred::Key(k)) = (&a.model, cred) else {
             return Vec::new();
         };

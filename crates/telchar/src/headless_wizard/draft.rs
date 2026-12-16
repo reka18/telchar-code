@@ -2,7 +2,7 @@
 //! agent's folder (`wizard-draft.json`, 0600) so a slip never loses them.
 //! It holds the answers alone, as `agent.json` does: never a key, token or
 //! sign-in, which the wizard keeps only in memory, and a gateway URL
-//! without any user or password in it. The next `telchar headless NAME`
+//! without any user, password or query in it. The next `telchar headless NAME`
 //! offers to resume it; saving the agent, or removing it, deletes it.
 //!
 //! Also the answers file of `telchar headless NAME --answers FILE`: an
@@ -24,6 +24,9 @@ pub struct Draft {
     pub step: usize,
     pub screen: String,
     pub answers: Answers,
+    /// Read from a draft older than the agent's last save (its
+    /// `agent.json`): resuming it may undo what was saved since.
+    pub stale: bool,
 }
 
 impl Draft {
@@ -35,19 +38,22 @@ impl Draft {
             step,
             screen: screen.to_string(),
             answers: clean(answers.clone()),
+            stale: false,
         }
     }
 }
 
-/// `a` without anything secret a draft mustn't hold: a user or password
-/// in the gateway's URL. (The answers hold no key: sign-ins live in the
+/// `a` without anything secret a draft mustn't hold: a user, password or
+/// query in the gateway's URL. (The answers hold no key: sign-ins live in the
 /// agent's auth store, written only when it's saved.)
 pub fn clean(mut a: Answers) -> Answers {
     if let Some(u) = &a.base_url {
         if let Ok(mut url) = reqwest::Url::parse(u) {
-            if !url.username().is_empty() || url.password().is_some() {
+            if !url.username().is_empty() || url.password().is_some() || url.query().is_some() {
+                // A query may carry a token too.
                 let _ = url.set_username("");
                 let _ = url.set_password(None);
+                url.set_query(None);
                 a.base_url = Some(url.to_string().trim_end_matches('/').to_string());
             }
         }
@@ -79,6 +85,17 @@ pub fn read(root: &Path, name: &str) -> Option<Draft> {
         step: usize::try_from(v["step"].as_u64()?).ok()?,
         screen: v["screen"].as_str()?.to_string(),
         answers: serde_json::from_value(v["answers"].clone()).ok()?,
+        stale: false,
+    };
+    let dir = root.join(name);
+    let when = |f: &str| {
+        std::fs::symlink_metadata(dir.join(f))
+            .and_then(|m| m.modified())
+            .ok()
+    };
+    let d = Draft {
+        stale: matches!((when(agents::FILE), when(agents::DRAFT)), (Some(saved), Some(drafted)) if saved > drafted),
+        ..d
     };
     (d.version == VERSION && d.answers.name == name).then_some(d)
 }
@@ -95,6 +112,14 @@ pub fn remove(root: &Path, name: &str) {
 pub fn answers_file(file: &Path, name: &str) -> Result<Answers, String> {
     use std::io::Read;
     let shown = file.display();
+    // A plain file only: a FIFO or a device would block or never end.
+    let m = std::fs::metadata(file).map_err(|e| format!("{shown}: {e}"))?;
+    if !m.is_file() {
+        return Err(format!("{shown} isn't a plain file"));
+    }
+    if m.len() > 1024 * 1024 {
+        return Err(format!("{shown} is too big for an agent's answers"));
+    }
     let f = std::fs::File::open(file).map_err(|e| format!("{shown}: {e}"))?;
     let mut bytes = Vec::new();
     f.take(1024 * 1024 + 1)

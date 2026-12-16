@@ -148,7 +148,7 @@ pub trait Backend {
     /// Each of the gateway's API routes tried with one small request to
     /// the chosen model: the route, and whether it answered (#405). Empty:
     /// nothing to try (not a gateway, or no new key).
-    fn routes(&self, _a: &Answers, _cred: &Cred) -> Vec<(String, Result<(), String>)> {
+    fn routes(&self, _a: &Answers, _cred: &Cred) -> Vec<(String, Result<String, String>)> {
         Vec::new()
     }
     /// Agent `name`'s wizard draft, if there's one (#404).
@@ -493,8 +493,17 @@ pub struct Outcome {
     pub answer: Option<Result<String, String>>,
     /// Its log's tail, when something failed.
     pub log: String,
-    /// The test request failed, and its service was stopped (#405).
-    pub stopped: bool,
+    /// The test request's own turn failed, so its service was stopped:
+    /// whether that worked (#405). None: not stopped (it answered, or no
+    /// answer came, which isn't its turn failing).
+    pub stop: Option<Result<(), String>>,
+}
+
+impl Outcome {
+    /// Its service is stopped now.
+    pub fn stopped(&self) -> bool {
+        matches!(self.stop, Some(Ok(())))
+    }
 }
 
 pub struct Wizard {
@@ -596,9 +605,11 @@ pub struct Wizard {
     /// Pre-filled from an answers file (`--answers`): straight to the
     /// sign-in, then the review. Esc ends it.
     pub quick: bool,
+    /// The answers file's answers, when it was given (#404).
+    from_file: Option<Answers>,
     /// The gateway's API routes as tried, and whether each answered
     /// (#405).
-    pub routes: Vec<(String, Result<(), String>)>,
+    pub routes: Vec<(String, Result<String, String>)>,
 }
 
 /// A choice on the model screen after the list failed (#404).
@@ -1121,7 +1132,9 @@ impl Wizard {
                 given.signing = Signing::default();
             }
         }
+        let file = given.clone();
         let mut w = Wizard::build(b, mode, given, &had, Some(Screen::Review.step()));
+        w.from_file = Some(file);
         w.start = had;
         w.draft_answered = true;
         w.quick = true;
@@ -1131,11 +1144,24 @@ impl Wizard {
                 "The answers file names no provider offered here: choose one at step 4.".into();
             return w;
         };
+        let had_draft = b.draft(&w.a.name).is_some();
         if p.id == telchar_core::providers::bifrost::ID && w.a.base_url.is_none() {
             // The gateway's URL first: the key is checked against it.
             w.go(b, Screen::BaseUrl);
         } else {
             w.after_url(b, Some(p));
+        }
+        // A draft kept before is replaced by these answers: said (#404).
+        let name = w.a.name.clone();
+        if had_draft {
+            let said = format!(
+                "There was a draft of {name}'s answers: the answers file's replace it as you go on."
+            );
+            w.note = if w.note.is_empty() {
+                said
+            } else {
+                format!("{} {said}", w.note)
+            };
         }
         w
     }
@@ -1272,6 +1298,7 @@ impl Wizard {
             failed_cred: None,
             prefetched: None,
             quick: false,
+            from_file: None,
             routes: Vec::new(),
             a,
         };
@@ -1301,18 +1328,22 @@ impl Wizard {
     /// A key while the draft is offered: `y` resumes it, `n` or Esc
     /// starts afresh, Ctrl-C leaves; anything else waits for an answer.
     fn offer_key(&mut self, k: KeyEvent, b: &dyn Backend) -> Action {
-        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
-            self.offer = None;
-            self.draft_answered = true;
-            self.note.clear();
-            return self.ask_leave(b);
+        // Ctrl-C or Esc: leave, the draft kept as it is (nothing is
+        // answered yet, and nothing is written while it's offered).
+        let ctrl_c = k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c');
+        if ctrl_c || k.code == KeyCode::Esc {
+            return Action::Cancel;
         }
         match k.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => self.resume(b),
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                self.offer = None;
+            // n: start afresh, and the draft goes (the dashboard can't
+            // remove a new agent's draft).
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                if let Some(d) = self.offer.take() {
+                    b.drop_draft(&d.answers.name);
+                }
                 self.draft_answered = true;
-                self.note = "Starting afresh: the draft is replaced once you answer.".into();
+                self.note = "Starting afresh: the draft is deleted.".into();
             }
             _ => {}
         }
@@ -1348,7 +1379,7 @@ impl Wizard {
     fn has_answers(&self) -> bool {
         self.a != self.start
             || !self.history.is_empty()
-            || (self.mode == Mode::New && !self.input.trim().is_empty())
+            || (self.mode == Mode::New && self.input.trim() != self.start.name)
     }
 
     /// Leave, or, with answers given, ask first (#404): staying is the
@@ -1633,7 +1664,7 @@ impl Wizard {
                         // Why, and what to do: re-enter the key, try
                         // again, or type the id (#404).
                         self.models = Vec::new();
-                        self.list_failed = Some(e);
+                        self.list_failed = Some(shown_error(&e));
                     }
                 }
                 if self.models.is_empty() && self.list_failed.is_none() {
@@ -1819,7 +1850,7 @@ impl Wizard {
         if self.screen == Screen::Done {
             // A failed test request (#405): back to the provider step, or
             // start its service anyway.
-            let stopped = self.outcome.as_ref().is_some_and(|o| o.stopped);
+            let stopped = self.outcome.as_ref().is_some_and(Outcome::stopped);
             return match k.code {
                 KeyCode::Char('b') if self.failed_test() => {
                     self.back_to_provider(b);
@@ -1991,6 +2022,10 @@ impl Wizard {
                 if host.is_none() {
                     self.note = format!("{u} isn't an http(s) URL");
                     return;
+                }
+                // Another gateway: its route is found again (#405).
+                if self.a.base_url.as_deref() != Some(u.as_str()) {
+                    self.a.api = None;
                 }
                 self.a.base_url = Some(u);
                 let p = self.provider().cloned();
@@ -2280,6 +2315,7 @@ impl Wizard {
                     self.a.model = None;
                     self.a.effort = None;
                     self.a.base_url = None;
+                    self.a.api = None;
                     self.method = 0;
                     self.cred = Cred::None;
                     self.cred_from_config = false;
@@ -3039,6 +3075,7 @@ impl Wizard {
             match b.models(&self.a, &cred) {
                 Ok(m) => self.prefetched = Some(m),
                 Err(e) => {
+                    let e = shown_error(&e);
                     self.note = match self.source {
                         Source::Paste => format!(
                             "{e}. Paste the key again, or press Enter with nothing pasted to go on with this one."
@@ -3193,6 +3230,7 @@ impl Wizard {
             self.a.model = None;
             self.a.effort = None;
             self.a.base_url = None;
+            self.a.api = None;
         }
         self.cred = Cred::None;
         self.cred_from_config = false;
@@ -3353,6 +3391,16 @@ impl Wizard {
         };
         let mut out = Vec::new();
         let yes = |v: bool| if v { "yes" } else { "no" };
+        // Answers from an answers file that let it do more, or copy
+        // secrets: shown first, to check (#404).
+        let given = self.file_consents();
+        if !given.is_empty() {
+            out.push("From the answers file, check these:".into());
+            for g in given {
+                out.push(format!("  ! {g}"));
+            }
+            out.push(String::new());
+        }
         out.push(format!("Name          {}", a.name));
         out.push(format!("Folder        {}", shown(&layout.dir(), &home)));
         if a.repositories.is_empty() {
@@ -3538,6 +3586,35 @@ impl Wizard {
         out
     }
 
+    /// The answers an answers file gave that bear on what the agent may
+    /// do or copy (#404): its asks, read-only, more folders to write, and
+    /// MCP secrets copied. Empty when not from a file.
+    pub fn file_consents(&self) -> Vec<String> {
+        let Some(f) = &self.from_file else {
+            return Vec::new();
+        };
+        let mut v = Vec::new();
+        if f.asks != Asks::default() {
+            v.push(format!("asks: {}", asks_label(f.asks)));
+        }
+        if f.read_only {
+            v.push("read-only: on".into());
+        }
+        if !f.sandbox_write.is_empty() {
+            v.push(format!(
+                "more folders it may write: {}",
+                f.sandbox_write.join(", ")
+            ));
+        }
+        if !f.mcp_secrets.is_empty() {
+            v.push(format!(
+                "MCP servers whose secrets are copied into its folder: {}",
+                f.mcp_secrets.join(", ")
+            ));
+        }
+        v
+    }
+
     /// Saved, and its test request failed (#405).
     pub fn failed_test(&self) -> bool {
         self.outcome
@@ -3560,7 +3637,7 @@ impl Wizard {
     /// Its service was started after all (or why not).
     pub fn service_started(&mut self, r: Result<(), String>) {
         if let Some(o) = &mut self.outcome {
-            o.stopped = r.is_err();
+            o.stop = r.is_err().then_some(Ok(()));
         }
         self.note = match r {
             Ok(()) => "Started its service.".into(),
@@ -3888,8 +3965,8 @@ impl Wizard {
                 ));
                 for (i, (name, r)) in self.routes.iter().enumerate() {
                     let s = match r {
-                        Ok(()) => format!("  {name:<10}answered"),
-                        Err(e) => format!("  {name:<10}failed: {e}"),
+                        Ok(said) => format!("  {name:<10}{}", shown_error(said)),
+                        Err(e) => format!("  {name:<10}failed: {}", shown_error(e)),
                     };
                     out.push(if i == self.cursor {
                         Line::styled(s, rev)
@@ -4000,10 +4077,10 @@ impl Wizard {
                     match &o.saved {
                         Ok(notes) => {
                             out.push(Line::styled(
-                                if o.stopped {
-                                    format!("Saved {}, but its test request failed: its service is stopped.", self.a.name)
-                                } else {
-                                    format!("Saved {}, and started its service.", self.a.name)
+                                match &o.stop {
+                                    Some(Ok(())) => format!("Saved {}, but its test request failed: its service is stopped (until you start it, or your next login).", self.a.name),
+                                    Some(Err(e)) => format!("Saved {}, but its test request failed, and stopping its service failed too ({e}): it may still be running.", self.a.name),
+                                    None => format!("Saved {}, and started its service.", self.a.name),
                                 },
                                 bold,
                             ));
@@ -4091,7 +4168,7 @@ impl Wizard {
             }
             Screen::Review => "Enter saves it, installs and starts its service  Esc back",
             Screen::Done if self.failed_test() => {
-                if self.outcome.as_ref().is_some_and(|o| o.stopped) {
+                if self.outcome.as_ref().is_some_and(Outcome::stopped) {
                     "b back to the provider step  s start its service anyway  Enter or Esc leave it stopped"
                 } else {
                     "b back to the provider step  Enter or Esc to go on"
@@ -4122,10 +4199,22 @@ impl Wizard {
     }
 }
 
+/// A gateway's error text as the wizard shows it: without control
+/// characters or escapes, and cut short (#404).
+pub fn shown_error(e: &str) -> String {
+    let cut: String = e.chars().take(600).collect();
+    crate::render::safe(&cut)
+}
+
 /// What the wizard says when it offers draft `d` (#404).
 pub fn offer_text(d: &Draft) -> String {
+    let stale = if d.stale {
+        " The agent was saved after it, so it may undo those changes."
+    } else {
+        ""
+    };
     format!(
-        "There's a draft of {}'s answers, kept when the wizard was left at step {} ({}). Resume it? (y/n)",
+        "There's a draft of {}'s answers, kept when the wizard was left at step {} ({}).{stale} Resume it? (y/n; n deletes it, Esc leaves)",
         d.answers.name, d.step, d.screen
     )
 }

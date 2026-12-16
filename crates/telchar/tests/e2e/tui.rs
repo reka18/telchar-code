@@ -406,6 +406,11 @@ impl Ui {
         );
     }
 
+    /// Whether the UI is still running.
+    pub(crate) fn running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Read until the screen as drawn has stayed the same for `quiet`, so
     /// what a test finds on it (a row to click) is still there when its
     /// keys or mouse events arrive.

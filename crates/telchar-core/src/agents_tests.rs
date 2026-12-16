@@ -3275,49 +3275,92 @@ fn the_agents_own_copy_leaves_out_the_cluster_settings() {
     }
 }
 
-/// #405: a provider setting set by hand in the agent's config (a header,
-/// a route) is kept when the wizard saves it again; what the answers give
-/// wins, and a folder holding only a draft is taken by a new agent (#404).
+/// #405: a provider setting set by hand in the agent's config (a header)
+/// is kept when the wizard saves it again; a key, a secret header and the
+/// settings the answers own never are; one the user's entry dropped goes;
+/// and a folder holding only a draft is taken by a new agent (#404).
 #[test]
 fn hand_set_provider_settings_are_kept_across_saves() {
     let w = world();
     let mut a = full(&w);
     a.provider = Some("bifrost".into());
     a.base_url = Some("https://gw.example.invalid".into());
-    let u = user(&w);
+    let mut u = user(&w);
+    u.providers = serde_json::from_value(json!({
+        "bifrost": {"headers": {"X-From-User": "one", "X-Dropped-Later": "two"}}
+    }))
+    .unwrap();
     // A draft-only folder first: not an agent, and saving takes it.
     write_draft(&w.root, &a.name, b"{}").unwrap();
     assert!(!list(&w.root).contains(&a.name));
     let l = save(&w.root, &a, Mode::New, &u).unwrap();
     assert!(!l.dir().join(DRAFT).exists());
+    assert!(l.dir().join(GENERATED).exists());
     let file = l.config_dir().join("telchar.json");
-    let mut cfg: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    cfg["providers"]["bifrost"]["headers"] = json!({"X-Gateway-Team": "core"});
-    // A key set there by hand is never kept.
-    cfg["providers"]["bifrost"]["settings"]["apiKey"] = json!("sk-hand-SECRET");
-    cfg["providers"]["bifrost"]["settings"]["api"] = json!("openai");
-    cfg["providers"]["bifrost"]["settings"]["baseURL"] = json!("https://old.example.invalid");
+    let read = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    let mut cfg = read();
+    assert_eq!(
+        cfg["providers"]["bifrost"]["headers"]["X-Dropped-Later"],
+        "two"
+    );
+    // By hand: a header, a key, a secret header, the route, the URL.
+    let e = &mut cfg["providers"]["bifrost"];
+    e["headers"]["X-Gateway-Team"] = json!("core");
+    e["headers"]["Authorization"] = json!("Bearer sk-hand-SECRET");
+    e["settings"]["apiKey"] = json!("sk-hand-SECRET");
+    e["settings"]["api"] = json!("openai");
+    e["settings"]["baseURL"] = json!("https://old.example.invalid");
     std::fs::write(&file, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    // The user's entry drops a header.
+    u.providers = serde_json::from_value(json!({
+        "bifrost": {"headers": {"X-From-User": "one"}}
+    }))
+    .unwrap();
     save(&w.root, &a, Mode::Update, &u).unwrap();
-    let cfg: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    let s = &cfg["providers"]["bifrost"]["settings"];
-    assert_eq!(
-        cfg["providers"]["bifrost"]["headers"]["X-Gateway-Team"], "core",
-        "{cfg}"
+    let cfg = read();
+    let e = &cfg["providers"]["bifrost"];
+    assert_eq!(e["headers"]["X-Gateway-Team"], "core", "{cfg}");
+    assert_eq!(e["headers"]["X-From-User"], "one", "{cfg}");
+    assert!(
+        e["headers"]["X-Dropped-Later"].is_null(),
+        "the user dropped it: {cfg}"
     );
+    assert!(e["headers"]["Authorization"].is_null(), "{cfg}");
     assert!(!cfg.to_string().contains("sk-hand-SECRET"), "{cfg}");
-    assert_eq!(s["api"], "openai", "{cfg}");
-    assert_eq!(
-        s["baseURL"], "https://gw.example.invalid",
-        "the answers win"
+    assert!(
+        e["settings"]["api"].is_null(),
+        "the answers own the route: {cfg}"
     );
-    // The route in the answers wins over the one set by hand.
-    a.api = Some("unified".into());
+    assert_eq!(e["settings"]["baseURL"], "https://gw.example.invalid");
+    // The route from the answers, and the hand-set header still there.
+    a.api = Some("openai".into());
     save(&w.root, &a, Mode::Update, &u).unwrap();
-    let cfg: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    assert_eq!(cfg["providers"]["bifrost"]["settings"]["api"], "unified");
+    let cfg = read();
+    assert_eq!(cfg["providers"]["bifrost"]["settings"]["api"], "openai");
     assert_eq!(
         cfg["providers"]["bifrost"]["headers"]["X-Gateway-Team"],
         "core"
     );
+    // Cleared in the answers: gone.
+    a.api = None;
+    save(&w.root, &a, Mode::Update, &u).unwrap();
+    assert!(read()["providers"]["bifrost"]["settings"]["api"].is_null());
+}
+
+/// #405: the route is checked: a bogus one, or one on another provider,
+/// is refused.
+#[test]
+fn an_api_route_is_bifrosts_and_one_it_knows() {
+    let w = world();
+    let mut a = full(&w);
+    a.provider = Some("bifrost".into());
+    a.api = Some("openai".into());
+    a.check(&w.root, std::slice::from_ref(&w.home)).unwrap();
+    a.api = Some("sideways".into());
+    let e = a.check(&w.root, std::slice::from_ref(&w.home)).unwrap_err();
+    assert!(e.contains("isn't a gateway API route"), "{e}");
+    a.api = Some("openai".into());
+    a.provider = Some("gateway".into());
+    let e = a.check(&w.root, std::slice::from_ref(&w.home)).unwrap_err();
+    assert!(e.contains("bifrost provider only"), "{e}");
 }

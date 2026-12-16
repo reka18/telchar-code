@@ -810,8 +810,12 @@ async fn the_wizard_comes_back_on_a_terminal_that_never_says_where_its_cursor_is
     assert!(s.installed());
     // Still running: Ctrl-C asks first, with answers given (#404); y
     // leaves.
-    ui.send(b"\x03").await;
+    // A pasted Ctrl-C with a y after it, in one write: the y never
+    // answers the question.
+    ui.send(b"\x03y").await;
     ui.wait_for("Leave without saving? (y/n)").await;
+    ui.wait_still(std::time::Duration::from_millis(800)).await;
+    assert!(ui.running(), "the pasted y left the wizard");
     ui.quit_sending(b"y").await;
 }
 
