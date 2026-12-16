@@ -50,6 +50,8 @@ struct Fake {
     /// Offer the drafts kept (#404): off where a test opens a second
     /// wizard on the same agent and expects to start afresh.
     offer_drafts: bool,
+    /// How the gateway's API routes answer (#405).
+    routes: RefCell<Vec<(String, Result<(), String>)>>,
 }
 
 /// Keys a test may press.
@@ -195,6 +197,7 @@ fn fake() -> Fake {
         pressed: std::cell::Cell::new(0),
         _watchdog: watchdog(),
         offer_drafts: false,
+        routes: RefCell::new(Vec::new()),
         _dir: dir,
     }
 }
@@ -348,6 +351,13 @@ impl Backend for Fake {
             .providers
             .get(provider)
             .map(|def| agents::own_copy(provider, def))
+    }
+    fn routes(&self, a: &Answers, _: &Cred) -> Vec<(String, Result<(), String>)> {
+        if a.provider.as_deref() == Some("bifrost") {
+            self.routes.borrow().clone()
+        } else {
+            Vec::new()
+        }
     }
     fn draft(&self, name: &str) -> Option<Draft> {
         self.offer_drafts
@@ -559,6 +569,7 @@ fn a_new_agent_walks_eight_steps_and_writes_nothing_before_the_review() {
             saved: Ok(vec!["Its service: x.plist".into()]),
             answer: Some(Ok("Ready.".into())),
             log: String::new(),
+            stopped: false,
         },
     );
     assert_eq!(w.screen, Screen::Done);
@@ -577,10 +588,12 @@ fn the_done_screen_shows_a_failure_and_the_log() {
             saved: Ok(vec![]),
             answer: Some(Err("worker didn't answer within 180 seconds".into())),
             log: "error: no key\nexiting".into(),
+            stopped: false,
         },
     );
     let shown = text(&w, &b);
-    assert!(shown.contains("The test request failed: worker didn't answer"));
+    assert!(shown.contains("The test request FAILED"), "{shown}");
+    assert!(shown.contains("worker didn't answer"), "{shown}");
     assert!(shown.contains("The end of its log") && shown.contains("error: no key"));
     w.finished(
         &b,
@@ -588,6 +601,7 @@ fn the_done_screen_shows_a_failure_and_the_log() {
             saved: Err("the signing check failed: bad".into()),
             answer: None,
             log: String::new(),
+            stopped: false,
         },
     );
     assert!(text(&w, &b).contains("It wasn't saved"));
@@ -3695,6 +3709,7 @@ fn a_draft_keeps_the_answers_never_the_key_and_is_offered_again() {
             saved: Ok(vec![]),
             answer: None,
             log: String::new(),
+            stopped: false,
         },
     );
     assert!(!path.exists());
@@ -3752,4 +3767,122 @@ fn an_answers_file_prefills_and_goes_to_the_key_then_the_review() {
     std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
     let e = draft::answers_file(&file, "worker").unwrap_err();
     assert!(e.contains("apiKey") && e.contains("never a key"), "{e}");
+}
+
+// ----- #405: the gateway's API route, and a failed test request -----------
+
+fn route(name: &str, ok: bool) -> (String, Result<(), String>) {
+    (
+        name.to_string(),
+        if ok {
+            Ok(())
+        } else {
+            Err("http://gw/v1/chat/completions answered HTTP 403: This hostname serves inference only".into())
+        },
+    )
+}
+
+/// The Bifrost walk to the model screen, a key given.
+fn to_gateway_model(w: &mut Wizard, b: &Fake) {
+    to_gateway_key(w, b, "worker");
+    typed(w, b, "sk-SECRET");
+    enter(w, b);
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+}
+
+#[test]
+fn the_one_route_that_answers_is_used_and_shown_in_the_review() {
+    let b = fake();
+    *b.routes.borrow_mut() = vec![route("unified", false), route("openai", true)];
+    let mut w = Wizard::new(&b, None, None);
+    to_gateway_model(&mut w, &b);
+    enter(&mut w, &b);
+    assert_ne!(w.screen, Screen::Route, "one answered: nothing to ask");
+    assert_eq!(w.a.api.as_deref(), Some("openai"));
+    assert!(w.note.contains("openai API route only"), "{}", w.note);
+    while w.screen != Screen::Review {
+        let at = w.screen;
+        enter(&mut w, &b);
+        assert_ne!(w.screen, at, "stuck on {at:?}: {}", w.note);
+    }
+    assert!(text(&w, &b).contains("API route     openai"));
+    let Action::Save(p) = enter(&mut w, &b) else {
+        panic!("{}", w.note)
+    };
+    assert_eq!(p.answers.api.as_deref(), Some("openai"));
+}
+
+#[test]
+fn two_routes_answering_or_none_ask_which() {
+    let b = fake();
+    *b.routes.borrow_mut() = vec![route("unified", true), route("openai", true)];
+    let mut w = Wizard::new(&b, None, None);
+    to_gateway_model(&mut w, &b);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Route);
+    assert!(text(&w, &b).contains("more than one API route"));
+    press(&mut w, &b, KeyCode::Down);
+    enter(&mut w, &b);
+    assert_eq!(w.a.api.as_deref(), Some("openai"));
+    assert_eq!(w.screen, Screen::Effort);
+    // None: said plainly, with why; Esc goes back.
+    *b.routes.borrow_mut() = vec![route("unified", false), route("openai", false)];
+    press(&mut w, &b, KeyCode::Esc);
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Model);
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Route);
+    let shown = text(&w, &b);
+    assert!(shown.contains("none of its API routes"), "{shown}");
+    assert!(shown.contains("serves inference only"), "{shown}");
+    press(&mut w, &b, KeyCode::Esc);
+    assert_eq!(w.screen, Screen::Model);
+}
+
+#[test]
+fn a_failed_test_request_is_a_failure_and_offers_the_provider_step() {
+    let b = fake();
+    let mut w = Wizard::new(&b, None, None);
+    to_review(&mut w, &b, "worker");
+    w.finished(
+        &b,
+        Outcome {
+            saved: Ok(vec![]),
+            answer: Some(Err("HTTP 403: This hostname serves inference only".into())),
+            log: String::new(),
+            stopped: true,
+        },
+    );
+    let shown = text(&w, &b);
+    assert!(!shown.contains("It answered the test request"), "{shown}");
+    assert!(shown.contains("The test request FAILED"), "{shown}");
+    assert!(shown.contains("its service is stopped"), "{shown}");
+    assert!(shown.contains("b back to the provider step"), "{shown}");
+    assert!(shown.contains("s start its service anyway"), "{shown}");
+    assert_eq!(press(&mut w, &b, KeyCode::Char('s')), Action::StartService);
+    w.service_started(Ok(()));
+    assert!(w.note.contains("Started its service"));
+    press(&mut w, &b, KeyCode::Char('b'));
+    assert_eq!(w.screen, Screen::Provider);
+    assert_eq!(w.mode, Mode::Update, "it's saved now: changed from here");
+    assert_eq!(w.cred, Cred::Keep);
+    assert_eq!(press(&mut w, &b, KeyCode::Esc), Action::None);
+    assert_eq!(w.screen, Screen::Repository);
+}
+
+#[test]
+fn an_answer_whose_turn_failed_counts_as_a_failure() {
+    use super::super::save::judge_answer;
+    let log = "2026-12-16T10:00:00Z msg_1 failed: HTTP 403: inference only\n";
+    assert_eq!(
+        judge_answer(Ok("HTTP 403: inference only".into()), log),
+        Err("HTTP 403: inference only".into())
+    );
+    assert!(judge_answer(Ok(String::new()), log)
+        .unwrap_err()
+        .contains("its log says"));
+    assert_eq!(
+        judge_answer(Ok("Ready.".into()), "2026 started\n"),
+        Ok("Ready.".into())
+    );
 }

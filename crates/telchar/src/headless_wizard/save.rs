@@ -801,6 +801,36 @@ fn quiet_io() -> crate::cli::LoginIo {
 }
 
 /// The last `lines` lines of `log`, without control characters.
+/// What agent's log `log` got from byte `from` on (at most 256 KiB).
+pub fn log_since(log: &Path, from: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(log) else {
+        return String::new();
+    };
+    let _ = f.seek(SeekFrom::Start(from));
+    let mut bytes = Vec::new();
+    let _ = f.take(256 * 1024).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The test request's outcome (#405): an answer whose turn the agent's
+/// log, written meanwhile (`logged`), says failed is a failure, not an
+/// answer: an agent answers a failed turn with its error.
+pub fn judge_answer(answer: Result<String, String>, logged: &str) -> Result<String, String> {
+    let failed = logged
+        .lines()
+        .find(|l| l.contains(" failed: "))
+        .map(|l| l.chars().filter(|c| !c.is_control()).collect::<String>());
+    match (answer, failed) {
+        (Ok(text), Some(line)) => Err(if text.trim().is_empty() {
+            format!("its log says: {}", line.trim())
+        } else {
+            text.trim().to_string()
+        }),
+        (r, _) => r,
+    }
+}
+
 pub fn log_tail(log: &Path, lines: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(log) else {

@@ -187,7 +187,15 @@ first screen, and from there every screen is asked as usual.
      id when none is listed), and that model's own effort levels. When
      the list couldn't be had, the screen says why and offers *re-enter
      the key*, *try again* and *type the model's id*; nothing typed or
-     pasted goes in as the model until you choose the last.
+     pasted goes in as the model until you choose the last;
+   - for Bifrost, with a key given here and no `openaiBaseURL` set, its
+     API route: the wizard sends the chosen model one small request (one
+     token) on each route, `unified` (`<URL>/v1`) and `openai`
+     (`<URL>/openai/v1`). The one that answers alone is used, and the
+     screen says so; when both answer, or neither, a screen asks which,
+     with what each answered (a gateway that "serves inference only" on
+     one route, say). The route is saved as `providers.bifrost.settings.api`
+     in its config, in its answers (`api`) and in the review.
 
    The sign-in is saved in the agent's own auth store
    (`home/.local/share/telchar/auth.json`, 0600), which its Telchar reads
@@ -283,7 +291,11 @@ first screen, and from there every screen is asked as usual.
    installs (or reinstalls) its login service and starts it, then sends
    the agent a test request on the local bus, as your session at the
    terminal, and shows its answer, or why there's none with the end of
-   its log.
+   its log. A request whose turn failed (its log says so) is a failure,
+   not an answer: the screen says the test request FAILED, its service is
+   stopped, and `b` goes back to the provider step (the agent is saved
+   now, so from there you change it), `s` starts its service anyway, and
+   Enter or Esc leave it stopped.
 
 ## Its signing key
 
@@ -450,6 +462,11 @@ These files are rewritten whenever the answers are saved, so change
 `agent.json`, not them.
 
 ### Its provider entry
+
+Saving an agent again rewrites its config from the answers, but a
+setting of its provider that was set by hand in its own `telchar.json`
+(a header the gateway needs, say) and that the answers don't give is
+kept; what the answers give wins.
 
 The agent's config gets your config's entry for its provider through an
 allowlist, as auto mode's classifier's provider does ([Its

@@ -241,3 +241,72 @@ async fn a_rejected_key_an_unreachable_gateway_and_an_empty_list_each_say_why() 
         .unwrap();
     assert!(m.iter().any(|m| m.id.contains("gpt-x")), "{m:?}");
 }
+
+// ----- #405: the gateway's API routes, each tried ---------------------------
+
+/// A fake gateway that serves inference only on its OpenAI route
+/// (`/openai/v1/...`); its unified route answers 403. Its address.
+fn openai_only_gateway() -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap_or(0);
+            let mut length = 0usize;
+            loop {
+                let mut l = String::new();
+                if reader.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                    break;
+                }
+                if let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; length];
+            let _ = reader.read_exact(&mut body);
+            let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (status, text) = if path.starts_with("/openai/v1/chat/completions") {
+                (
+                    "200 OK",
+                    r#"{"choices":[{"message":{"role":"assistant","content":"ready"}}]}"#,
+                )
+            } else {
+                (
+                    "403 Forbidden",
+                    r#"{"error":{"type":"forbidden","message":"This hostname serves inference only"}}"#,
+                )
+            };
+            let mut s = stream;
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn each_route_is_tried_and_only_the_one_that_answers_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = openai_only_gateway();
+    let tried = probe_routes(
+        &gateway_config(dir.path(), &url),
+        "sk-SECRET",
+        "openai/gpt-x",
+    )
+    .await;
+    let names: Vec<&str> = tried.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["unified", "openai"]);
+    let e = tried[0].1.as_ref().unwrap_err();
+    assert!(
+        e.contains("403") && e.contains("serves inference only"),
+        "{e}"
+    );
+    assert!(!e.contains("SECRET"), "{e}");
+    assert!(tried[1].1.is_ok(), "{:?}", tried[1]);
+}

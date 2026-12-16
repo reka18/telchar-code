@@ -357,6 +357,11 @@ pub struct Answers {
     /// gateway): `providers.PROVIDER.settings.baseURL` in its config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// The gateway's API route (Bifrost's `unified` or `openai`):
+    /// `providers.PROVIDER.settings.api` in its config, found by trying
+    /// each at the provider step (#405).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
     /// The model's id at the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -482,6 +487,7 @@ impl Answers {
             parallel: None,
             provider: None,
             base_url: None,
+            api: None,
             model: None,
             effort: None,
             agent: None,
@@ -2511,6 +2517,24 @@ pub fn config_json(a: &Answers, layout: &Layout, user: &UserSetup) -> Value {
                 .unwrap()
                 .insert("baseURL".into(), json!(url));
         }
+        if let Some(api) = &a.api {
+            let entry = providers.entry(p.clone()).or_insert_with(|| json!({}));
+            if !entry.is_object() {
+                *entry = json!({});
+            }
+            let settings = entry
+                .as_object_mut()
+                .unwrap()
+                .entry("settings".to_string())
+                .or_insert_with(|| json!({}));
+            if !settings.is_object() {
+                *settings = json!({});
+            }
+            settings
+                .as_object_mut()
+                .unwrap()
+                .insert("api".into(), json!(api));
+        }
     }
     if let Some(t) = a.claude_tools {
         let entry = providers
@@ -2767,6 +2791,41 @@ fn touch_private(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Into the agent's newly made config `new`, what its previous config
+/// `old` set for a provider `new` also has and doesn't set itself (#405):
+/// a header or a route set there by hand stays across saves, through the
+/// same allowlist as the user's entry (no key or secret header). What
+/// the answers give wins.
+pub fn keep_provider_settings(new: &mut Value, old: &Value) {
+    fn fill(new: &mut Value, old: &Value) {
+        let (Some(n), Some(o)) = (new.as_object_mut(), old.as_object()) else {
+            return;
+        };
+        for (k, v) in o {
+            match n.get_mut(k) {
+                None => {
+                    n.insert(k.clone(), v.clone());
+                }
+                Some(x) if x.is_object() && v.is_object() => fill(x, v),
+                Some(_) => {}
+            }
+        }
+    }
+    let Some(old_providers) = old["providers"].as_object() else {
+        return;
+    };
+    let Some(new_providers) = new.get_mut("providers").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (id, entry) in new_providers.iter_mut() {
+        if let Some(o) = old_providers.get(id) {
+            // Only what the allowlist lets an agent's entry have (#274):
+            // a key or a secret header set there by hand is never kept.
+            fill(entry, &own_provider_entry(id, o));
+        }
+    }
+}
+
 /// The names of the agents in `root`, sorted.
 pub fn list(root: &Path) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(root) else {
@@ -2843,8 +2902,18 @@ pub fn save(root: &Path, a: &Answers, mode: Mode, user: &UserSetup) -> Result<La
     let layout = Layout::new(root, &a.name)?;
     let text = gitconfig(a);
     let md = agents_md(a, &layout);
-    let cfg =
-        serde_json::to_vec_pretty(&config_json(a, &layout, user)).map_err(|e| e.to_string())?;
+    let mut generated = config_json(a, &layout, user);
+    // Settings of its providers that were set by hand in its config (a
+    // header, say) and that the answers don't give are kept (#405).
+    if mode == Mode::Update {
+        if let Some(old) = std::fs::read(layout.config_dir().join("telchar.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        {
+            keep_provider_settings(&mut generated, &old);
+        }
+    }
+    let cfg = serde_json::to_vec_pretty(&generated).map_err(|e| e.to_string())?;
     // Written in this Telchar's format: a version 1 agent becomes version
     // 2 only now, when it's saved.
     let mut current = a.clone();

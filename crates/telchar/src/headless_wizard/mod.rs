@@ -201,6 +201,10 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                             d.refresh(&sys);
                             d.select(&name);
                         }
+                        wizard::Action::StartService => {
+                            let name = w.a.name.clone();
+                            w.service_started(agent_service::start(&places, &name, &runner));
+                        }
                         wizard::Action::SetupToken => {
                             ratatui::restore();
                             let r = crate::claude_token::create_on_terminal()
@@ -334,6 +338,9 @@ async fn save_and_try(
     match save::save(&ctx, plan).await {
         Ok(s) => {
             eprintln!("Sending {} a test request…", s.answers.name);
+            let logged_before = std::fs::metadata(s.layout.log())
+                .map(|m| m.len())
+                .unwrap_or(0);
             let answer = agents::try_request(
                 &s.answers.name,
                 agents::TRY_BODY,
@@ -342,23 +349,31 @@ async fn save_and_try(
                 ANSWER_WAIT,
             )
             .await;
+            // A turn that failed is a failure, whatever it answered (#405).
+            let answer =
+                save::judge_answer(answer, &save::log_since(&s.layout.log(), logged_before));
             let log = if answer.is_err() {
                 save::log_tail(&s.layout.log(), 20)
             } else {
                 String::new()
             };
+            // Failed: its service doesn't run on unless the person says so.
+            let stopped =
+                answer.is_err() && agent_service::stop(places, &s.answers.name, runner).is_ok();
             let mut notes = s.notes;
             notes.insert(0, format!("Its service: {}", s.service.display()));
             wizard::Outcome {
                 saved: Ok(notes),
                 answer: Some(answer),
                 log,
+                stopped,
             }
         }
         Err(e) => wizard::Outcome {
             saved: Err(e),
             answer: None,
             log: String::new(),
+            stopped: false,
         },
     }
 }
@@ -539,6 +554,67 @@ pub(crate) async fn gateway_models(
     Ok(listed)
 }
 
+/// Each of the Bifrost gateway's API routes in the agent's config `cfg`,
+/// tried with one small request (one token) to `model` with `key`: the
+/// route's name, and whether it answered (#405). None to try when a URL
+/// for OpenAI-shaped requests is set (`openaiBaseURL`) or the gateway's
+/// URL isn't.
+pub(crate) async fn probe_routes(
+    cfg: &config::Config,
+    key: &str,
+    model: &str,
+) -> Vec<(String, Result<(), String>)> {
+    use telchar_core::providers::bifrost::{self, Api};
+    let Some(urls) = cfg
+        .provider(bifrost::ID)
+        .and_then(|p| bifrost::urls(&p.settings, &cli_env()).ok().flatten())
+    else {
+        return Vec::new();
+    };
+    if urls.openai_override.is_some() {
+        return Vec::new();
+    }
+    let Ok(mut m) = cfg.resolve_model(&format!("{}/_", bifrost::ID)) else {
+        return Vec::new();
+    };
+    m.provider.api_key = Some(key.to_string());
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "Reply with one word: ready."}],
+        "max_tokens": 1,
+        "stream": false,
+    });
+    let mut out = Vec::new();
+    for api in [Api::Unified, Api::Openai] {
+        let url = format!("{}/chat/completions", api.root(&urls.root));
+        let r = telchar_ai::bifrost::post_json(
+            &m.provider,
+            &client,
+            &url,
+            &body,
+            Duration::from_secs(30),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            let shown = bifrost::shown(&url);
+            match e {
+                telchar_ai::Error::Status { status, body } => format!(
+                    "{shown} answered HTTP {status}: {}",
+                    telchar_ai::bifrost::gateway_message(&body, Some(key))
+                ),
+                e => format!(
+                    "{shown}: {}",
+                    telchar_ai::bifrost::redact(&e.to_string(), Some(key))
+                ),
+            }
+        });
+        out.push((api.name().to_string(), r));
+    }
+    out
+}
+
 /// Why listing the gateway's models at `url` failed, in plain words, with
 /// `key` never in it.
 fn gateway_problem(e: &anyhow::Error, url: &str, key: &str) -> String {
@@ -652,6 +728,19 @@ impl Backend for Real {
                 detail: i.detail,
             })
             .collect())
+    }
+
+    fn routes(&self, a: &Answers, cred: &save::Cred) -> Vec<(String, Result<(), String>)> {
+        let (Some(model), save::Cred::Key(k)) = (&a.model, cred) else {
+            return Vec::new();
+        };
+        if a.provider.as_deref() != Some(telchar_core::providers::bifrost::ID) {
+            return Vec::new();
+        }
+        let Some(cfg) = self.agent_config(a) else {
+            return Vec::new();
+        };
+        block_on(probe_routes(&cfg, &k.0, model))
     }
 
     fn efforts(&self, a: &Answers, _cred: &save::Cred) -> Vec<String> {

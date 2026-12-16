@@ -3274,3 +3274,50 @@ fn the_agents_own_copy_leaves_out_the_cluster_settings() {
         assert!(entry["settings"].get(k).is_none(), "{k}: {entry}");
     }
 }
+
+/// #405: a provider setting set by hand in the agent's config (a header,
+/// a route) is kept when the wizard saves it again; what the answers give
+/// wins, and a folder holding only a draft is taken by a new agent (#404).
+#[test]
+fn hand_set_provider_settings_are_kept_across_saves() {
+    let w = world();
+    let mut a = full(&w);
+    a.provider = Some("bifrost".into());
+    a.base_url = Some("https://gw.example.invalid".into());
+    let u = user(&w);
+    // A draft-only folder first: not an agent, and saving takes it.
+    write_draft(&w.root, &a.name, b"{}").unwrap();
+    assert!(!list(&w.root).contains(&a.name));
+    let l = save(&w.root, &a, Mode::New, &u).unwrap();
+    assert!(!l.dir().join(DRAFT).exists());
+    let file = l.config_dir().join("telchar.json");
+    let mut cfg: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    cfg["providers"]["bifrost"]["headers"] = json!({"X-Gateway-Team": "core"});
+    // A key set there by hand is never kept.
+    cfg["providers"]["bifrost"]["settings"]["apiKey"] = json!("sk-hand-SECRET");
+    cfg["providers"]["bifrost"]["settings"]["api"] = json!("openai");
+    cfg["providers"]["bifrost"]["settings"]["baseURL"] = json!("https://old.example.invalid");
+    std::fs::write(&file, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    save(&w.root, &a, Mode::Update, &u).unwrap();
+    let cfg: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let s = &cfg["providers"]["bifrost"]["settings"];
+    assert_eq!(
+        cfg["providers"]["bifrost"]["headers"]["X-Gateway-Team"], "core",
+        "{cfg}"
+    );
+    assert!(!cfg.to_string().contains("sk-hand-SECRET"), "{cfg}");
+    assert_eq!(s["api"], "openai", "{cfg}");
+    assert_eq!(
+        s["baseURL"], "https://gw.example.invalid",
+        "the answers win"
+    );
+    // The route in the answers wins over the one set by hand.
+    a.api = Some("unified".into());
+    save(&w.root, &a, Mode::Update, &u).unwrap();
+    let cfg: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(cfg["providers"]["bifrost"]["settings"]["api"], "unified");
+    assert_eq!(
+        cfg["providers"]["bifrost"]["headers"]["X-Gateway-Team"],
+        "core"
+    );
+}

@@ -158,6 +158,40 @@ pub async fn get_json(
     serde_json::from_str(&text).map_err(|e| crate::Error::Decode(e.to_string()))
 }
 
+/// POST `body` to `url` on the gateway with `p`'s key and headers, as
+/// [`get_json`] reads: the answer's JSON, or the error, the key redacted
+/// (the wizard's one small request on each API route, #405).
+pub async fn post_json(
+    p: &Provider,
+    client: &reqwest::Client,
+    url: &str,
+    body: &serde_json::Value,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, crate::Error> {
+    let mut rb = client.post(url).timeout(timeout).json(body);
+    for (k, v) in p.auth_headers(p.headers.clone()) {
+        rb = rb.header(k, v);
+    }
+    let resp = crate::endpoint::execute(p, rb)
+        .await
+        .map_err(|e| redact_error(e, p.api_key.as_deref()))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| redact_error(crate::Error::from(e), p.api_key.as_deref()))?;
+    if !status.is_success() {
+        return Err(crate::Error::Status {
+            status: status.as_u16(),
+            body: redact(
+                &crate::redact_urls(&text.chars().take(2000).collect::<String>()),
+                p.api_key.as_deref(),
+            ),
+        });
+    }
+    serde_json::from_str(&text).map_err(|e| crate::Error::Decode(e.to_string()))
+}
+
 /// Whether a gateway's `status` and `body` say the route itself isn't
 /// served there, rather than anything about the key or the model: a 405;
 /// or a 403 or 404 whose body isn't an API error, which every Bifrost

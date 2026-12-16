@@ -145,6 +145,12 @@ pub trait Backend {
     /// What the user's entry for `provider` has that the agent's copy
     /// leaves out, by name (#274).
     fn own_copy(&self, provider: &str) -> Option<agents::OwnCopy>;
+    /// Each of the gateway's API routes tried with one small request to
+    /// the chosen model: the route, and whether it answered (#405). Empty:
+    /// nothing to try (not a gateway, or no new key).
+    fn routes(&self, _a: &Answers, _cred: &Cred) -> Vec<(String, Result<(), String>)> {
+        Vec::new()
+    }
     /// Agent `name`'s wizard draft, if there's one (#404).
     fn draft(&self, name: &str) -> Option<Draft> {
         draft::read(&self.root(), name)
@@ -206,6 +212,9 @@ pub enum Screen {
     Method,
     Credential,
     Model,
+    /// A gateway's API route, when more than one answered or none did
+    /// (#405).
+    Route,
     Effort,
     Mode,
     Permissions,
@@ -232,6 +241,7 @@ impl Screen {
             | Screen::Method
             | Screen::Credential
             | Screen::Model
+            | Screen::Route
             | Screen::Effort => 4,
             Screen::Mode => 5,
             Screen::Permissions => 6,
@@ -251,6 +261,7 @@ impl Screen {
             Screen::Method => "Provider: how it signs in",
             Screen::Credential => "Provider: its sign-in",
             Screen::Model => "Provider: model",
+            Screen::Route => "Provider: the gateway's API route",
             Screen::Effort => "Provider: effort",
             Screen::Mode => "Agent and mode",
             Screen::Permissions => "What it may do without asking",
@@ -280,6 +291,9 @@ pub enum Action {
     Save(Box<Plan>),
     /// Leave the done screen.
     Close,
+    /// Start its service, stopped after its test request failed (#405):
+    /// then [`Wizard::service_started`].
+    StartService,
 }
 
 /// Where the credential comes from.
@@ -479,6 +493,8 @@ pub struct Outcome {
     pub answer: Option<Result<String, String>>,
     /// Its log's tail, when something failed.
     pub log: String,
+    /// The test request failed, and its service was stopped (#405).
+    pub stopped: bool,
 }
 
 pub struct Wizard {
@@ -580,6 +596,9 @@ pub struct Wizard {
     /// Pre-filled from an answers file (`--answers`): straight to the
     /// sign-in, then the review. Esc ends it.
     pub quick: bool,
+    /// The gateway's API routes as tried, and whether each answered
+    /// (#405).
+    pub routes: Vec<(String, Result<(), String>)>,
 }
 
 /// A choice on the model screen after the list failed (#404).
@@ -1253,6 +1272,7 @@ impl Wizard {
             failed_cred: None,
             prefetched: None,
             quick: false,
+            routes: Vec::new(),
             a,
         };
         if w.a.path.is_none() {
@@ -1714,6 +1734,57 @@ impl Wizard {
         }
     }
 
+    /// Try the gateway's API routes with the chosen model (#405): one that
+    /// answers alone is used; with more than one, or none, the route
+    /// screen asks. True when it went there.
+    fn try_routes(&mut self, b: &dyn Backend) -> bool {
+        self.routes = b.routes(&self.a, &self.cred);
+        let ok: Vec<String> = self
+            .routes
+            .iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(n, _)| n.clone())
+            .collect();
+        match ok.as_slice() {
+            _ if self.routes.is_empty() => false,
+            [one] => {
+                self.a.api = Some(one.clone());
+                false
+            }
+            _ => {
+                self.go(b, Screen::Route);
+                let start = self
+                    .a
+                    .api
+                    .as_ref()
+                    .and_then(|a| ok.iter().position(|o| o == a))
+                    .or_else(|| (!ok.is_empty()).then_some(0));
+                if let Some(i) =
+                    start.and_then(|i| self.routes.iter().position(|(n, _)| *n == ok[i]))
+                {
+                    self.cursor = i;
+                }
+                true
+            }
+        }
+    }
+
+    /// What the route found says, when one answered alone.
+    fn route_said(&self) -> Option<String> {
+        let ok: Vec<&String> = self
+            .routes
+            .iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(n, _)| n)
+            .collect();
+        match ok.as_slice() {
+            [one] => Some(format!(
+                "The gateway answered on its {one} API route only: the agent uses it."
+            )),
+            _ => None,
+        }
+    }
+
     /// The choices on the model screen after the list failed: re-entering
     /// the key when it was given on a screen before, trying again, and
     /// typing the model's id.
@@ -1746,7 +1817,15 @@ impl Wizard {
     pub fn key(&mut self, k: KeyEvent, b: &dyn Backend) -> Action {
         let ctrl_c = k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c');
         if self.screen == Screen::Done {
+            // A failed test request (#405): back to the provider step, or
+            // start its service anyway.
+            let stopped = self.outcome.as_ref().is_some_and(|o| o.stopped);
             return match k.code {
+                KeyCode::Char('b') if self.failed_test() => {
+                    self.back_to_provider(b);
+                    Action::None
+                }
+                KeyCode::Char('s') if stopped => Action::StartService,
                 KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => Action::Close,
                 _ if ctrl_c => Action::Close,
                 _ => Action::None,
@@ -1804,6 +1883,7 @@ impl Wizard {
             | Screen::Method
             | Screen::ClassifierMethod
             | Screen::Model
+            | Screen::Route
             | Screen::Effort => self.pick_key(k, b),
             Screen::Credential
             | Screen::ClassifierSignIn
@@ -2150,6 +2230,7 @@ impl Wizard {
             Screen::Model if self.list_failed.is_some() && !self.typing_id => {
                 self.list_choices().len()
             }
+            Screen::Route => self.routes.len(),
             Screen::Model => self.shown_models().len(),
             Screen::Effort => self.efforts.len() + 1,
             _ => 0,
@@ -2288,7 +2369,24 @@ impl Wizard {
                     self.a.effort = None;
                 }
                 self.a.model = Some(chosen);
-                self.after_model(b);
+                // A gateway: its API routes, tried (#405).
+                if !self.try_routes(b) {
+                    let said = self.route_said();
+                    self.after_model(b);
+                    if let Some(s) = said {
+                        self.note = s;
+                    }
+                }
+            }
+            Screen::Route => {
+                if let Some((name, _)) = self.routes.get(self.cursor) {
+                    self.a.api = Some(name.clone());
+                }
+                if self.quick {
+                    self.after_permissions(b);
+                } else {
+                    self.after_model(b);
+                }
             }
             Screen::Effort => {
                 self.a.effort = match self.cursor {
@@ -3298,6 +3396,9 @@ impl Wizard {
         if let Some(u) = &a.base_url {
             out.push(format!("Gateway       {u}"));
         }
+        if let Some(r) = &a.api {
+            out.push(format!("API route     {r}"));
+        }
         let (cred, from_config) = self.main_cred(b);
         match (&self.own_key, from_config) {
             (Some(k), true) => out.push(format!(
@@ -3435,6 +3536,36 @@ impl Wizard {
         out.push(format!("  telchar {}", l.args().join(" ")));
         out.push(format!("  in {}", shown(&l.cwd, &home)));
         out
+    }
+
+    /// Saved, and its test request failed (#405).
+    pub fn failed_test(&self) -> bool {
+        self.outcome
+            .as_ref()
+            .is_some_and(|o| o.saved.is_ok() && matches!(o.answer, Some(Err(_))))
+    }
+
+    /// Back from the done screen to the provider step, the agent saved:
+    /// changing it from there, its answers on each screen (#405).
+    fn back_to_provider(&mut self, b: &dyn Backend) {
+        self.mode = Mode::Update;
+        self.cred = Cred::Keep;
+        self.cred_from_config = false;
+        self.start = self.a.clone();
+        self.outcome = None;
+        self.history = vec![Screen::Name, Screen::Folder, Screen::Repository];
+        self.enter(b, Screen::Provider);
+    }
+
+    /// Its service was started after all (or why not).
+    pub fn service_started(&mut self, r: Result<(), String>) {
+        if let Some(o) = &mut self.outcome {
+            o.stopped = r.is_err();
+        }
+        self.note = match r {
+            Ok(()) => "Started its service.".into(),
+            Err(e) => format!("Couldn't start its service: {e}"),
+        };
     }
 
     /// Saving (and the test request) came to `o`.
@@ -3745,6 +3876,28 @@ impl Wizard {
                     });
                 }
             }
+            Screen::Route => {
+                let any = self.routes.iter().any(|(_, r)| r.is_ok());
+                out.push(Line::styled(
+                    if any {
+                        "The gateway answered a small request on more than one API route: which should the agent use?".to_string()
+                    } else {
+                        "The gateway answered a small request on none of its API routes: the agent's requests would fail. Esc goes back to change the key or the model; or choose one to use anyway.".to_string()
+                    },
+                    bold,
+                ));
+                for (i, (name, r)) in self.routes.iter().enumerate() {
+                    let s = match r {
+                        Ok(()) => format!("  {name:<10}answered"),
+                        Err(e) => format!("  {name:<10}failed: {e}"),
+                    };
+                    out.push(if i == self.cursor {
+                        Line::styled(s, rev)
+                    } else {
+                        Line::from(s)
+                    });
+                }
+            }
             Screen::Effort => {
                 out.push(Line::styled(
                     format!(
@@ -3847,7 +4000,11 @@ impl Wizard {
                     match &o.saved {
                         Ok(notes) => {
                             out.push(Line::styled(
-                                format!("Saved {}, and started its service.", self.a.name),
+                                if o.stopped {
+                                    format!("Saved {}, but its test request failed: its service is stopped.", self.a.name)
+                                } else {
+                                    format!("Saved {}, and started its service.", self.a.name)
+                                },
                                 bold,
                             ));
                             for n in notes {
@@ -3874,7 +4031,14 @@ impl Wizard {
                         }
                         Some(Err(e)) => {
                             out.push(Line::from(""));
-                            out.push(Line::styled(format!("The test request failed: {e}"), bold));
+                            out.push(Line::styled(
+                                "The test request FAILED: the agent can't work like this."
+                                    .to_string(),
+                                bold,
+                            ));
+                            for l in e.lines().take(20) {
+                                out.push(plain(format!("  {}", crate::render::safe(l))));
+                            }
                         }
                         None => {}
                     }
@@ -3908,7 +4072,11 @@ impl Wizard {
             },
             Screen::Folder => "Enter next  Esc back",
             Screen::Provider | Screen::Model => "type to filter  ↑↓ move  Enter choose  Esc back",
-            Screen::Method | Screen::ClassifierMethod | Screen::Effort | Screen::ClaudeChoice => {
+            Screen::Method
+            | Screen::ClassifierMethod
+            | Screen::Route
+            | Screen::Effort
+            | Screen::ClaudeChoice => {
                 "↑↓ move  Enter choose  Esc back"
             }
             Screen::Credential
@@ -3922,6 +4090,13 @@ impl Wizard {
                 "Enter saves it, installs and starts its service  ↑↓ Space leave a per-repo file out  Esc back"
             }
             Screen::Review => "Enter saves it, installs and starts its service  Esc back",
+            Screen::Done if self.failed_test() => {
+                if self.outcome.as_ref().is_some_and(|o| o.stopped) {
+                    "b back to the provider step  s start its service anyway  Enter or Esc leave it stopped"
+                } else {
+                    "b back to the provider step  Enter or Esc to go on"
+                }
+            }
             Screen::Done => "Enter or Esc to go on",
         };
         let keys = if self.offer.is_some() {
