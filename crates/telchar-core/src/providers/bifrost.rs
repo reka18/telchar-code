@@ -623,7 +623,25 @@ fn get_error(
                 bf::gateway_message(body, p.api_key.as_deref())
             )
         }
-        _ => anyhow!("{}", bf::redact(&e.to_string(), p.api_key.as_deref())),
+        // The error itself, its texts redacted, so a caller can tell a
+        // refused key from a gateway it couldn't reach (#404).
+        _ => {
+            let key = p.api_key.as_deref();
+            let r = |s: &str| bf::redact(s, key);
+            anyhow::Error::new(match e {
+                telchar_ai::Error::Status { status, body } => telchar_ai::Error::Status {
+                    status,
+                    body: r(&body),
+                },
+                telchar_ai::Error::Transport(s) => telchar_ai::Error::Transport(r(&s)),
+                telchar_ai::Error::Decode(s) => telchar_ai::Error::Decode(r(&s)),
+                telchar_ai::Error::Provider { message, retryable } => telchar_ai::Error::Provider {
+                    message: r(&message),
+                    retryable,
+                },
+                telchar_ai::Error::Invalid(s) => telchar_ai::Error::Invalid(r(&s)),
+            })
+        }
     }
 }
 

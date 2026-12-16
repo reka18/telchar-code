@@ -7,6 +7,7 @@
 //! ([`NoTerminal`]).
 
 pub(crate) mod dash;
+pub(crate) mod draft;
 pub(crate) mod save;
 pub(crate) mod signing;
 pub(crate) mod wizard;
@@ -33,6 +34,12 @@ pub(crate) struct HeadlessArgs {
     /// none yet).
     #[arg(value_name = "NAME")]
     pub name: Option<String>,
+    /// Pre-fill NAME's answers from FILE (the format of an agent's
+    /// agent.json, never a key): the wizard goes straight to the sign-in,
+    /// when one is needed, then to the review. Nothing is saved before
+    /// the review.
+    #[arg(long, value_name = "FILE", requires = "name")]
+    pub answers: Option<PathBuf>,
     /// `telchar headless sign …`: review an agent's work and re-sign it.
     #[command(subcommand)]
     pub what: Option<crate::headless_sign::HeadlessCmd>,
@@ -91,10 +98,14 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
             } else {
                 None
             };
-            Screen::Wizard(
-                Box::new(wizard::Wizard::new(&real, Some(n), existing)),
-                false,
-            )
+            let w = match &args.answers {
+                Some(file) => {
+                    let given = draft::answers_file(file, n).map_err(|e| anyhow!(e))?;
+                    wizard::Wizard::from_file(&real, given, existing)
+                }
+                None => wizard::Wizard::new(&real, Some(n), existing),
+            };
+            Screen::Wizard(Box::new(w), false)
         }
         None if agents::list(&real.root).is_empty() => {
             Screen::Wizard(Box::new(wizard::Wizard::new(&real, None, None)), true)
@@ -169,6 +180,17 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                         }
                     }
                     Screen::Wizard(w, to_dash) => match w.key(k, &real) {
+                        wizard::Action::None if w.leaving => {
+                            // Asking whether to leave: what's left of a
+                            // paste (a pasted Ctrl-C, say) never answers
+                            // it (#404).
+                            let mut n = 0;
+                            while n < 100_000 && event::poll(Duration::from_millis(30))? {
+                                let _ = event::read()?;
+                                n += 1;
+                            }
+                            break;
+                        }
                         wizard::Action::None => {}
                         wizard::Action::Cancel | wizard::Action::Close => {
                             if !*to_dash {
@@ -204,7 +226,7 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                             let o = save_and_try(&real, &places, &runner, &plan).await;
                             term = ratatui::init();
                             crate::tui::term::clear_screen(&mut term)?;
-                            w.finished(o);
+                            w.finished(&real, o);
                         }
                     },
                 }
@@ -482,6 +504,65 @@ fn provider_row(cfg: &config::Config, c: telchar_core::providers::signin::Choice
     }
 }
 
+/// The chat models the Bifrost gateway of the agent's config `cfg` lists
+/// for `key`; when there are none, why, in plain words (#404): the gateway
+/// refused the key, couldn't be reached, or lists no models for it.
+pub(crate) async fn gateway_models(
+    cfg: &config::Config,
+    key: &str,
+) -> Result<Vec<telchar_core::catalog::Model>, String> {
+    use telchar_core::providers::bifrost;
+    let urls = cfg
+        .provider(bifrost::ID)
+        .and_then(|p| bifrost::urls(&p.settings, &cli_env()).ok().flatten())
+        .ok_or("the gateway's URL isn't set: Esc back to it")?;
+    let mut m = cfg
+        .resolve_model(&format!("{}/_", bifrost::ID))
+        .map_err(|e| format!("{e:#}"))?;
+    m.provider.api_key = Some(key.to_string());
+    let client = reqwest::Client::new();
+    let data = bifrost::fetch(&client, &m.provider, &urls)
+        .await
+        .map_err(|e| gateway_problem(&e, &urls.models.url, key))?;
+    let catalog = cfg.models_dev.as_ref().map(|c| c.catalog());
+    let listed: Vec<telchar_core::catalog::Model> =
+        bifrost::derive(&bifrost::normalize(&data), catalog.as_deref())
+            .into_iter()
+            .filter(|m| m.kind == "chat")
+            .collect();
+    if listed.is_empty() {
+        return Err(format!(
+            "the gateway lists no models for this key (at {})",
+            bifrost::shown(&urls.models.url)
+        ));
+    }
+    Ok(listed)
+}
+
+/// Why listing the gateway's models at `url` failed, in plain words, with
+/// `key` never in it.
+fn gateway_problem(e: &anyhow::Error, url: &str, key: &str) -> String {
+    use telchar_ai::bifrost as bf;
+    let shown = telchar_core::providers::bifrost::shown(url);
+    match e.downcast_ref::<telchar_ai::Error>() {
+        Some(telchar_ai::Error::Status {
+            status: s @ (401 | 403),
+            body,
+        }) => format!(
+            "the gateway refused this key (HTTP {s}: {})",
+            bf::gateway_message(body, Some(key))
+        ),
+        Some(telchar_ai::Error::Transport(why)) => format!(
+            "couldn't reach the gateway at {shown}: {}",
+            bf::redact(&telchar_ai::redact_urls(why), Some(key))
+        ),
+        _ => format!(
+            "couldn't list the gateway's models for this key at {shown}: {}",
+            bf::redact(&format!("{e:#}"), Some(key))
+        ),
+    }
+}
+
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
 }
@@ -542,34 +623,10 @@ impl Backend for Real {
             .ok_or("couldn't read the agent's config")?;
         if pid == bifrost::ID {
             let key = match cred {
-                save::Cred::Key(k) => Some(k.0.clone()),
-                _ => None,
+                save::Cred::Key(k) => k.0.clone(),
+                _ => return Err("Telchar can list the gateway's models only with a new key".into()),
             };
-            let urls = cfg
-                .provider(&pid)
-                .and_then(|p| bifrost::urls(&p.settings, &cli_env()).ok().flatten());
-            let (Some(key), Some(urls)) = (key, urls) else {
-                return Err(
-                    "Telchar can list the gateway's models only with a new key: type the model's id".into(),
-                );
-            };
-            let mut m = cfg
-                .resolve_model(&format!("{pid}/_"))
-                .map_err(|e| format!("{e:#}"))?;
-            m.provider.api_key = Some(key.clone());
-            let client = reqwest::Client::new();
-            let data = block_on(bifrost::fetch(&client, &m.provider, &urls)).map_err(|e| {
-                format!(
-                    "couldn't list the gateway's models for this key: {}",
-                    telchar_ai::bifrost::redact(&format!("{e:#}"), Some(&key))
-                )
-            })?;
-            let catalog = cfg.models_dev.as_ref().map(|c| c.catalog());
-            let listed: Vec<telchar_core::catalog::Model> =
-                bifrost::derive(&bifrost::normalize(&data), catalog.as_deref())
-                    .into_iter()
-                    .filter(|m| m.kind == "chat")
-                    .collect();
+            let listed = block_on(gateway_models(&cfg, &key))?;
             let rows = listed
                 .iter()
                 .map(|m| ModelRow {

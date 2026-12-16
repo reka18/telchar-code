@@ -37,6 +37,10 @@ use std::path::{Component, Path, PathBuf};
 pub const CHILD_ARG: &str = "__agent";
 /// The saved answers' file in an agent's folder.
 pub const FILE: &str = "agent.json";
+/// The wizard's draft of an agent's answers, in its folder (#404): the
+/// answers given so far, never a key. A folder holding a draft and no
+/// [`FILE`] isn't an agent yet ([`list`]).
+pub const DRAFT: &str = "wizard-draft.json";
 /// The answers' format. Version 2 (D110) has a list of repositories
 /// instead of version 1's one `repository`; version 1 is still read
 /// ([`Answers`]'s deserializer turns it into a list of one).
@@ -2773,9 +2777,62 @@ pub fn list(root: &Path) -> Vec<String> {
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| valid_name(n))
+        .filter(|n| !draft_only(&root.join(n)))
         .collect();
     out.sort();
     out
+}
+
+/// Whether the folder `dir` holds a wizard's draft and no answers: an
+/// agent not saved yet (#404).
+fn draft_only(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(FILE)).is_err()
+        && std::fs::symlink_metadata(dir.join(DRAFT)).is_ok_and(|m| m.is_file())
+}
+
+/// Write agent `name`'s wizard draft in its folder in `root` (0600, never
+/// through a symlink), making the folder (0700) when it isn't there yet.
+pub fn write_draft(root: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let layout = Layout::new(root, name)?;
+    if let Some(parent) = root.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    private_folder(root)?;
+    let dir = layout.dir();
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("{} is a symlink; refusing it", dir.display()));
+    }
+    private_folder(&dir)?;
+    write_file(&dir.join(DRAFT), bytes)
+}
+
+/// Agent `name`'s wizard draft in `root`, if there's one.
+pub fn read_draft(root: &Path, name: &str) -> Option<Vec<u8>> {
+    let layout = Layout::new(root, name).ok()?;
+    let dir = layout.dir();
+    if std::fs::symlink_metadata(&dir)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    read_nofollow(&dir.join(DRAFT)).ok()
+}
+
+/// Remove agent `name`'s wizard draft in `root`, and its folder when the
+/// draft was all it held.
+pub fn remove_draft(root: &Path, name: &str) {
+    let Ok(layout) = Layout::new(root, name) else {
+        return;
+    };
+    let dir = layout.dir();
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    let _ = std::fs::remove_file(dir.join(DRAFT));
+    // Only an empty folder goes.
+    let _ = std::fs::remove_dir(&dir);
 }
 
 /// Save `a` in `root` (new, or changing an existing agent), with its
@@ -2820,6 +2877,12 @@ pub fn save(root: &Path, a: &Answers, mode: Mode, user: &UserSetup) -> Result<La
     let dir = layout.dir();
     match mode {
         Mode::New => {
+            // A folder holding only the wizard's draft (#404) isn't an
+            // agent: it goes, and the folder is made below as for any
+            // new agent.
+            if draft_only(&dir) {
+                remove_draft(root, &a.name);
+            }
             // Made here and only here: two wizards making the same name
             // can't both succeed.
             #[cfg(unix)]

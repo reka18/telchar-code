@@ -146,3 +146,98 @@ fn each_install_outcome_maps_to_what_the_wizard_says() {
     );
     assert_eq!(Installed::from(ForAgent::Stopped), Installed::No);
 }
+
+// ----- #404: the key is checked against a fake gateway -----------------------
+
+/// A fake gateway on this machine: every request is answered `status` with
+/// `body`. Its address.
+fn fake_gateway(status: &'static str, body: &'static str) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut l = String::new();
+                if reader.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                    break;
+                }
+            }
+            let mut s = stream;
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    base
+}
+
+/// The agent's config with its Bifrost gateway at `url`, read from a
+/// scratch folder (no one's config).
+fn gateway_config(dir: &Path, url: &str) -> config::Config {
+    let content = json!({"providers": {"bifrost": {"settings": {"baseURL": url}}}});
+    let sources = config::Sources {
+        global_dir: dir.to_path_buf(),
+        file: None,
+        content: Some(content.to_string()),
+        project: false,
+        per_repo: false,
+    };
+    config::load_from(dir, &sources).unwrap().config
+}
+
+#[tokio::test]
+async fn a_rejected_key_an_unreachable_gateway_and_an_empty_list_each_say_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "sk-bad-SECRET";
+    // Rejected.
+    let url = fake_gateway(
+        "401 Unauthorized",
+        r#"{"error":{"message":"authentication is required"}}"#,
+    );
+    let e = gateway_models(&gateway_config(dir.path(), &url), key)
+        .await
+        .unwrap_err();
+    assert!(
+        e.starts_with("the gateway refused this key (HTTP 401"),
+        "{e}"
+    );
+    assert!(e.contains("authentication is required"), "{e}");
+    assert!(!e.contains("SECRET"), "{e}");
+    // Empty.
+    let url = fake_gateway("200 OK", r#"{"data":[]}"#);
+    let e = gateway_models(&gateway_config(dir.path(), &url), key)
+        .await
+        .unwrap_err();
+    assert!(
+        e.starts_with("the gateway lists no models for this key"),
+        "{e}"
+    );
+    // Unreachable: a port nothing listens on.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let e = gateway_models(&gateway_config(dir.path(), &url), key)
+        .await
+        .unwrap_err();
+    assert!(
+        e.starts_with(&format!("couldn't reach the gateway at {url}/v1/models")),
+        "{e}"
+    );
+    assert!(!e.contains("SECRET"), "{e}");
+    // Listed.
+    let url = fake_gateway(
+        "200 OK",
+        r#"{"data":[{"id":"openai/gpt-x","object":"model"}]}"#,
+    );
+    let m = gateway_models(&gateway_config(dir.path(), &url), key)
+        .await
+        .unwrap();
+    assert!(m.iter().any(|m| m.id.contains("gpt-x")), "{m:?}");
+}
