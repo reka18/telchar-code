@@ -82,6 +82,10 @@ struct Inner {
     incoming_tx: mpsc::UnboundedSender<Message>,
     incoming_rx: Mutex<Option<mpsc::UnboundedReceiver<Message>>>,
     seen: Mutex<VecDeque<String>>,
+    /// Messages a model's read took ([`Bus::wait`], [`Bus::read_inbox`]),
+    /// most recent last: one may also be in [`Bus::incoming`], or in a
+    /// queue fed by it, and must start no turn there (#407).
+    taken: Mutex<VecDeque<String>>,
     /// Requests this member sent headless agents, not yet answered, with
     /// the turn each was sent in: a stopped turn cancels its own (D101).
     outstanding: Mutex<HashMap<String, u64>>,
@@ -116,6 +120,7 @@ impl Bus {
             incoming_tx,
             incoming_rx: Mutex::new(Some(incoming_rx)),
             seen: Mutex::new(VecDeque::new()),
+            taken: Mutex::new(VecDeque::new()),
             outstanding: Mutex::new(Default::default()),
             turn: Default::default(),
         });
@@ -337,6 +342,34 @@ impl Bus {
         done
     }
 
+    /// Whether a model already read message `id` ([`Bus::wait`],
+    /// [`Bus::read_inbox`]): it's handled, and starts no turn, wherever
+    /// else it waits (#407).
+    pub fn taken(&self, id: &str) -> bool {
+        self.inner.taken.lock().unwrap().iter().any(|t| t == id)
+    }
+
+    /// What `bus_inbox` shows the model: the messages to this session not
+    /// yet handled. The responses and progress notes among them are its
+    /// to read now, so they're taken as [`Bus::wait`] takes one: handled,
+    /// and no turn of their own (#407). A request stays for its own turn.
+    pub async fn read_inbox(&self) -> Result<Vec<Message>, String> {
+        let list = self.inbox(None).await?;
+        for m in list.iter().filter(|m| takes(None, m)) {
+            self.took(m).await;
+        }
+        Ok(list)
+    }
+
+    /// `m`, which a model read, is handled: acknowledged, and marked taken
+    /// so it starts no turn ([`Bus::taken`]).
+    async fn took(&self, m: &Message) {
+        settled(&self.inner, m);
+        take(&self.inner, &m.id);
+        remember(&self.inner, &m.id);
+        let _ = self.ack(&m.id).await;
+    }
+
     pub async fn inbox(&self, session: Option<&str>) -> Result<Vec<Message>, String> {
         let v = self
             .call(Request::Inbox {
@@ -424,14 +457,15 @@ impl Bus {
         // One that came before the wait began, and is still unhandled.
         if let Ok(pending) = self.inbox(None).await {
             if let Some(m) = pending.into_iter().find(|m| takes(reply_to, m)) {
-                settled(&self.inner, &m);
+                // Delivered before the wait began, so it went to
+                // `incoming` too: marked taken, it starts no turn there
+                // (#407).
                 self.inner
                     .waiters
                     .lock()
                     .unwrap()
                     .retain(|w| !w.tx.is_closed());
-                let _ = self.ack(&m.id).await;
-                remember(&self.inner, &m.id);
+                self.took(&m).await;
                 return Some(m);
             }
         }
@@ -445,7 +479,7 @@ impl Bus {
             .unwrap()
             .retain(|w| !w.tx.is_closed());
         if let Some(m) = &r {
-            let _ = self.ack(&m.id).await;
+            self.took(m).await;
         }
         r
     }
@@ -477,6 +511,18 @@ fn remember(inner: &Inner, id: &str) -> bool {
         seen.pop_front();
     }
     true
+}
+
+/// Mark `id` taken by a model's read ([`Bus::taken`]).
+fn take(inner: &Inner, id: &str) {
+    let mut taken = inner.taken.lock().unwrap();
+    if taken.iter().any(|t| t == id) {
+        return;
+    }
+    taken.push_back(id.to_string());
+    while taken.len() > SEEN {
+        taken.pop_front();
+    }
 }
 
 /// Whether a wait for replies (to `reply_to` when given) takes `m`: a

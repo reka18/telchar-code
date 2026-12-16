@@ -1869,8 +1869,10 @@ impl Session {
                 Ok(p) => (tb::describe_peers(&bus.session(), &p), false),
                 Err(e) => (format!("The bus didn't answer: {e}"), true),
             },
-            Tool::BusInbox => match bus.inbox(None).await {
-                Ok(list) => (tb::describe_inbox(&list), false),
+            // Read here, a response or progress note is handled: it
+            // starts no turn of its own (#407).
+            Tool::BusInbox => match bus.read_inbox().await {
+                Ok(list) => (tb::describe_read_inbox(&list), false),
                 Err(e) => (format!("The bus didn't answer: {e}"), true),
             },
             Tool::BusWait => {

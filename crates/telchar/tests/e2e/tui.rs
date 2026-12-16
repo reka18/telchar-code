@@ -2524,6 +2524,134 @@ async fn a_run_asks_a_ui_session_over_the_bus_and_waits_for_its_answer() {
     ui.quit().await;
 }
 
+/// Regression (#407): answers already waiting when `bus_wait` ran were
+/// returned by it and then each started a turn of its own, as duplicates.
+/// Three requests, all three answers in before the first wait: the waits
+/// return each once, and no answer starts a turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_bus_wait_returned_start_no_turn_of_their_own() {
+    use telchar::core::bus::{client, Kind, SessionKind};
+    let e = Env::new();
+    let ready = e.root.join("answers-sent");
+    let prompt = "collect the answers";
+    let asks = ["q-one", "q-two", "q-three"];
+    let mut script = Script::new().titled("Boss");
+    for (i, q) in asks.iter().enumerate() {
+        script = script.then(
+            &format!("send-{i}"),
+            M::tools().and(M::prompt(prompt)).and(M::step(i)),
+            Reply::call("bus_send", json!({"to": "worker", "body": q})),
+        );
+    }
+    // No wait runs until every answer was sent (bounded: 30 s).
+    let hold = format!(
+        "for i in $(seq 300); do [ -f '{}' ] && break; sleep 0.1; done",
+        ready.display()
+    );
+    script = script.then(
+        "hold",
+        M::tools().and(M::prompt(prompt)).and(M::step(3)),
+        Reply::call("shell", json!({"command": hold, "description": "wait"})),
+    );
+    for i in 0..asks.len() {
+        script = script.then(
+            &format!("wait-{i}"),
+            M::tools().and(M::prompt(prompt)).and(M::step(4 + i)),
+            Reply::call("bus_wait", json!({"timeout": 30})),
+        );
+    }
+    let m = Model::start(
+        script
+            .always(
+                "collected",
+                M::tools().and(M::prompt(prompt)).and(M::step(7)),
+                Reply::text("Collected all three."),
+            )
+            .always(
+                "again",
+                M::tools().and(M::prompt("answer to q-")),
+                Reply::text("A second copy."),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let Some(mut ui) = Ui::start(&e, "") else {
+        return;
+    };
+    ui.wait_for("/help for commands").await;
+    ui.send(b"/bus name boss\r").await;
+    ui.wait_for("now boss on the bus").await;
+    let worker = crate::headless::member(&e, "ses_worker", Some(SessionKind::Interactive)).await;
+    worker
+        .update(client::Change {
+            name: Some("worker".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut rx = worker.incoming().unwrap();
+    let answering = {
+        let worker = worker.clone();
+        let ready = ready.clone();
+        tokio::spawn(async move {
+            let mut got = Vec::new();
+            while got.len() < 3 {
+                let r = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                    .await
+                    .expect("three requests in time")
+                    .expect("open");
+                if r.kind == Kind::Request {
+                    got.push(r);
+                }
+            }
+            for r in &got {
+                worker
+                    .send(
+                        "",
+                        Kind::Response,
+                        &format!("answer to {}", r.body),
+                        Some(&r.id),
+                        0,
+                    )
+                    .await
+                    .unwrap();
+                worker.ack(&r.id).await.unwrap();
+            }
+            // Delivered to the boss's session as they were sent.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            std::fs::write(&ready, "").unwrap();
+        })
+    };
+    ui.send(format!("{prompt}\r").as_bytes()).await;
+    // The hold is a loop, which the shell's rules can't check command by
+    // command: allowed once.
+    ui.wait_for("Do you want to proceed?").await;
+    ui.send(b"1").await;
+    ui.wait_for("Collected all three.").await;
+    tokio::time::timeout(Duration::from_secs(60), answering)
+        .await
+        .expect("answered in time")
+        .unwrap();
+    // Each answer reached the model once, through the waits.
+    let results = crate::model::results(&m.by("collected")[0]).join("\n");
+    for q in asks {
+        let a = format!("answer to {q}");
+        assert_eq!(results.matches(&a).count(), 1, "{a}: {results}");
+    }
+    // And none starts a turn afterwards.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        m.by("again").is_empty(),
+        "an answer bus_wait returned started a turn: {:?}",
+        m.by("again")
+            .iter()
+            .map(crate::model::prompt)
+            .collect::<Vec<_>>()
+    );
+    assert!(!ui.screen.contains("A second copy."), "{}", ui.screen);
+    ui.quit().await;
+}
+
 /// Regression (iTerm2, resuming with `-c`): the terminal's answer to the
 /// color query came after Telchar stopped waiting and was typed into the
 /// prompt (`11;rgb:0000/0000/0000`). Late replies are dropped, at start

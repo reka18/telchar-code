@@ -83,8 +83,8 @@ A session on the bus has five tools:
 |---|---|
 | `bus_peers` | Lists the other sessions: name, project folder, agent, model, working or idle, and a headless agent's [repositories](#naming-a-repository) and how many of its requests run and wait. |
 | `bus_send` | Sends a request, a progress note or a response. `to` is a name, or `*` for every other session in the same project folder (requests only). A response or progress note needs `reply_to`, the request's id. A request to a headless agent can name one of its repositories (`repo`) and a worktree (`task`): [below](#naming-a-repository). |
-| `bus_inbox` | Lists messages to this session that haven't been handled. |
-| `bus_wait` | Waits up to ten minutes (default five) for a response or progress note, optionally to one request. A headless agent's [asks](#a-headless-agents-asks) never come here. A timeout only means nothing came yet: the request goes on. |
+| `bus_inbox` | Lists messages to this session that haven't been handled. A response or progress note it lists is handled by being read: it doesn't arrive again or start a turn. A request it lists still waits for its own turn. |
+| `bus_wait` | Waits up to ten minutes (default five) for a response or progress note, optionally to one request. A headless agent's [asks](#a-headless-agents-asks) never come here. A timeout only means nothing came yet: the request goes on. A reply it returns is handled, even one that came before the wait began: it doesn't also start a turn. |
 | `bus_cancel` | Calls off a request this session sent that isn't answered yet (`reply_to`, its id): it won't be answered, and a headless agent serving it stops. Only the request's sender can. It needs the same permission as `bus_send`, on the request's id. |
 
 The `plan` agent can use `bus_peers`, `bus_inbox` and `bus_wait` but not

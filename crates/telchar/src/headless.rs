@@ -562,9 +562,17 @@ impl Held {
         None
     }
 
-    /// Drop the requests waiting here that their senders called off: each
-    /// gives its place back.
+    /// Drop the requests waiting here that their senders called off, and
+    /// the replies the agent's model read meanwhile with `bus_wait` or
+    /// `bus_inbox` (#407): each gives its place back.
     async fn purge(&mut self, b: Option<&bus::Bus>, cancels: &bus::ask::Cancels) {
+        self.q.retain(|w| {
+            let read = taken(b, &w.m);
+            if read {
+                log(read_already(&w.m));
+            }
+            !read
+        });
         let (gone, kept): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut self.q)
             .into_iter()
             .partition(|w| w.m.kind == BusKind::Request && cancels.is_cancelled(&w.m.id));
@@ -617,6 +625,23 @@ impl Held {
             ));
         }
     }
+}
+
+/// Whether the agent's model already read reply `m` with `bus_wait` or
+/// `bus_inbox` (#407): it's handled, and starts no turn. A request never
+/// is.
+fn taken(b: Option<&bus::Bus>, m: &bus::Message) -> bool {
+    m.kind != BusKind::Request && b.is_some_and(|b| b.taken(&m.id))
+}
+
+/// The log's line for a reply [`taken`] skips.
+fn read_already(m: &bus::Message) -> String {
+    format!(
+        "{} {} from {} was read with bus_wait or bus_inbox: no turn of its own",
+        m.kind.as_str(),
+        m.id,
+        m.from_name
+    )
 }
 
 /// A request its sender called off before it started: marked handled and
@@ -1481,6 +1506,11 @@ async fn run_turn(
     m: &bus::Message,
     stop: &mut Shutdown,
 ) -> Ended<()> {
+    // A reply the model read meanwhile is handled: no turn (#407).
+    if taken(b, m) {
+        log(read_already(m));
+        return Ended::Done(());
+    }
     let mut sink = Quiet;
     asks.begin(m);
     let cancels = asks.cancels();

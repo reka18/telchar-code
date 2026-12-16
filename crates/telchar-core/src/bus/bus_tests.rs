@@ -201,6 +201,108 @@ async fn a_message_to_a_closed_session_waits_for_it() {
     assert!(b.inbox(None).await.unwrap().is_empty());
 }
 
+/// Regression (#407): a reply delivered before a wait began goes to
+/// `incoming` too. The wait that returns it marks it taken, so whoever
+/// reads `incoming` starts no turn on it; each wait returns another.
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_a_wait_returns_are_taken_though_incoming_has_them() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let w = World::new().await;
+        let a = w.session("ses_a", "Asker", "/p").await;
+        let b = w.session("ses_b", "Helper", "/p").await;
+        let mut a_in = a.incoming().unwrap();
+        let mut b_in = b.incoming().unwrap();
+        let mut ids = Vec::new();
+        for q in ["one", "two", "three"] {
+            let sent = a.send("helper", Kind::Request, q, None, 0).await.unwrap();
+            ids.push(sent[0]["id"].as_str().unwrap().to_string());
+        }
+        for _ in 0..3 {
+            let r = next(&mut b_in).await;
+            b.send(
+                "",
+                Kind::Response,
+                &format!("re {}", r.body),
+                Some(&r.id),
+                0,
+            )
+            .await
+            .unwrap();
+            b.ack(&r.id).await.unwrap();
+        }
+        // All three reach `incoming`: no wait ran.
+        let mut queued = Vec::new();
+        for _ in 0..3 {
+            queued.push(next(&mut a_in).await);
+        }
+        assert!(queued.iter().all(|m| !a.taken(&m.id)));
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let m = a.wait(T, None).await.expect("a reply");
+            assert!(a.taken(&m.id), "{}", m.id);
+            got.push(m.id);
+        }
+        got.sort();
+        let mut want: Vec<String> = queued.iter().map(|m| m.id.clone()).collect();
+        want.sort();
+        assert_eq!(got, want, "each once");
+        assert!(a.wait(Duration::from_millis(200), None).await.is_none());
+        assert!(a.inbox(None).await.unwrap().is_empty(), "acknowledged");
+        // None comes to `incoming` again, nor any request is taken.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), a_in.recv())
+                .await
+                .is_err()
+        );
+        assert!(ids.iter().all(|id| !a.taken(id)));
+    })
+    .await
+    .expect("in time");
+}
+
+/// #407: what `bus_inbox` lists is read, so its responses and progress
+/// notes are taken and acknowledged; a request stays for its own turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inbox_read_takes_replies_and_leaves_requests() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let w = World::new().await;
+        let a = w.session("ses_a", "Asker", "/p").await;
+        let b = w.session("ses_b", "Helper", "/p").await;
+        let mut a_in = a.incoming().unwrap();
+        let mut b_in = b.incoming().unwrap();
+        a.send("helper", Kind::Request, "help", None, 0)
+            .await
+            .unwrap();
+        let r = next(&mut b_in).await;
+        b.send("", Kind::Progress, "halfway", Some(&r.id), 0)
+            .await
+            .unwrap();
+        b.send("", Kind::Response, "done", Some(&r.id), 0)
+            .await
+            .unwrap();
+        b.send("asker", Kind::Request, "a request back", None, 0)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            next(&mut a_in).await;
+        }
+        let list = a.read_inbox().await.unwrap();
+        assert_eq!(list.len(), 3, "{list:?}");
+        for m in &list {
+            assert_eq!(a.taken(&m.id), m.kind != Kind::Request, "{:?}", m.kind);
+        }
+        let left = a.inbox(None).await.unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].kind, Kind::Request);
+        let shown = crate::tool::bus::describe_read_inbox(&list);
+        assert!(shown.ends_with(crate::tool::bus::INBOX_REQUESTS), "{shown}");
+        assert!(!crate::tool::bus::describe_read_inbox(&list[..2])
+            .contains(crate::tool::bus::INBOX_REQUESTS));
+    })
+    .await
+    .expect("in time");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_gets_replies_but_not_requests() {
     let w = World::new().await;

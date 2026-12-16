@@ -461,7 +461,23 @@ names the bus's and tailbus's function that does it.
    Turns from the person are never counted or held up, and none of this
    changes anything for a person using Telchar without other agents.
 
-7. **Tests to copy.**
+7. **A message the model read starts no turn** (#407). If your model
+   can read messages itself (the local bus's `bus_wait`, and the replies
+   `bus_inbox` lists), whatever it read is handled: it must not also wait
+   in your queue for a turn of its own. Copies can be there already: a
+   reply delivered before a wait began went to the queue too. The bus
+   marks each reply the model read (`Bus::taken`); the TUI's
+   `Runner::bus_next` and a headless agent's `Held::purge` and `run_turn`
+   drop those. If only the runtime takes messages (tailbus's `msg_recv`
+   and `msg_wait`, hidden from the model, `RUNTIME_TOOLS`), and what the
+   model can list doesn't take them (`msg_inbox`), there's nothing to do.
+   Tests: `bus::bus_tests::replies_a_wait_returns_are_taken_though_incoming_has_them`,
+   `an_inbox_read_takes_replies_and_leaves_requests`, and, end to end,
+   `tui::answers_bus_wait_returned_start_no_turn_of_their_own` and
+   `headless::a_headless_agents_bus_wait_answers_start_no_turn_of_their_own`
+   in `crates/telchar/tests/e2e/`.
+
+8. **Tests to copy.**
    - Round trip: `relayed::tests::each_transport_gives_back_the_origin_it_had_live`
      (`recognise(framed(m))` equals `relayed(m)`), and a case for your
      transport there.

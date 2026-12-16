@@ -39,7 +39,7 @@ pub fn spec(name: &str) -> (String, Value) {
             }),
         ),
         INBOX => (
-            "List the messages other sessions sent this one that haven't been handled yet: requests waiting for this session, and responses or progress notes on requests it sent.".into(),
+            "List the messages other sessions sent this one that haven't been handled yet: requests waiting for this session, and responses or progress notes on requests it sent. A response or progress note listed is handled once you read it here, and doesn't arrive again.".into(),
             json!({"type": "object", "properties": {}, "required": []}),
         ),
         WAIT => (
@@ -330,6 +330,23 @@ pub fn describe_inbox(list: &[Message]) -> String {
         .collect::<Vec<_>>()
         .join("\n\n")
 }
+
+/// What `bus_inbox` tells the model ([`crate::bus::Bus::read_inbox`]):
+/// [`describe_inbox`], and, when a request is listed, that it waits for a
+/// turn of its own, so it isn't acted on twice (#407). The responses and
+/// progress notes listed are handled by being read.
+pub fn describe_read_inbox(list: &[Message]) -> String {
+    let mut out = describe_inbox(list);
+    if list.iter().any(|m| m.kind == Kind::Request) {
+        out.push_str("\n\n");
+        out.push_str(INBOX_REQUESTS);
+    }
+    out
+}
+
+/// The line after an inbox listing a request.
+pub const INBOX_REQUESTS: &str =
+    "Each request listed starts a turn of its own when this session is free: act on it then, not now.";
 
 #[cfg(test)]
 mod tests {
