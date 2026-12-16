@@ -1782,3 +1782,130 @@ async fn a_wait_for_a_report_that_never_comes_ends_after_its_grace() {
     close_global().await;
     check(&e.fake);
 }
+
+/// A fake `tailbus mcp` for one test: the fixture, logging every call to
+/// `log`.
+async fn fake_tailbus(
+    dir: &std::path::Path,
+) -> Option<(Arc<telchar_core::mcp::Mcp>, std::path::PathBuf)> {
+    let py = ["python3", "python"].into_iter().find(|p| {
+        std::process::Command::new(p)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })?;
+    use telchar_core::tailbus_peer as peer;
+    let fixture = format!(
+        "{}/tests/fixtures/tailbus_mcp.py",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bin = dir.join("tailbus");
+    telchar_test_support::write_executable(
+        &bin,
+        format!("#!/bin/sh\nexec {py} {fixture} \"$@\"\n"),
+    );
+    let log = dir.join("tailbus.jsonl");
+    let mut server = peer::server_config(bin.to_str().unwrap(), "worker", "none", "m");
+    if let telchar_core::mcp::ServerConfig::Local { environment, .. } = &mut server {
+        environment.insert("FAKE_TAILBUS_LOG".into(), log.display().to_string());
+    }
+    let mcp = telchar_core::mcp::Mcp::connect(&telchar_core::mcp::McpConfig::default(), dir).await;
+    let st = mcp.add(peer::SERVER, server).await;
+    assert!(
+        !matches!(st, telchar_core::mcp::Status::Failed(_)),
+        "{st:?}"
+    );
+    Some((mcp, log))
+}
+
+fn tailbus_sends(log: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["call"] == "msg_send")
+        .map(|e| e["args"].clone())
+        .collect()
+}
+
+// D126 with D109: a tailbus request whose turn started a background agent
+// stays open until the agent ends: the sender gets a progress note saying
+// it waits, the background agent's ask is the request's own, and the
+// answer is the turn its report starts, sent only then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tailbus_requests_answer_waits_for_its_background_agents() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_part(REC, "launch"),
+        expect_interrupt(),
+    ]);
+    let Some((mcp, log)) = fake_tailbus(e.dir.path()).await else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let asker = Asked::new(Reply::Once(None));
+    let mut o = options();
+    o.mcp = Some(mcp);
+    let mut s = Session::new(
+        &loaded(e.dir.path()),
+        e.dir.path().to_path_buf(),
+        o,
+        asker.clone(),
+        None,
+    )
+    .unwrap();
+    s.set_tailbus_server(Some(telchar_core::tailbus_peer::SERVER.into()));
+    let m = telchar_core::tailbus_peer::Incoming {
+        id: "01REQ".into(),
+        kind: telchar_core::tailbus_peer::Kind::Request,
+        from: "coord@far-mac".into(),
+        to: "worker@this-mac".into(),
+        owner: None,
+        body: FIRST.into(),
+        reply_to: None,
+        expects_reply: true,
+        attachments: vec![],
+        ask: None,
+        answer: None,
+    };
+    let jobs = s.jobs();
+    let shown = Shown::default();
+    let mut sink = shown.clone();
+    let served = tokio::spawn(async move {
+        let r = s.prompt_from_tailbus(&m, &mut sink).await;
+        (s, r)
+    });
+    let notes = |l: &std::path::Path| -> Vec<Value> {
+        tailbus_sends(l)
+            .into_iter()
+            .filter(|a| a["progress"] == json!(true))
+            .collect()
+    };
+    until("the sender is told it waits", || !notes(&log).is_empty()).await;
+    assert_eq!(notes(&log)[0]["body"], "waiting for 1 background agent");
+    assert_eq!(notes(&log)[0]["reply_to"], "01REQ");
+    assert!(
+        tailbus_sends(&log)
+            .iter()
+            .all(|a| a["progress"] == json!(true)),
+        "not answered while its agent runs: {:?}",
+        tailbus_sends(&log)
+    );
+    assert!(!served.is_finished());
+    let run = e.fake.run(0);
+    agent_ends_and_claude_answers(&run).await;
+    let (s, r) = within("settled", served).await.unwrap();
+    r.unwrap();
+    let answers: Vec<Value> = tailbus_sends(&log)
+        .into_iter()
+        .filter(|a| a["progress"] != json!(true))
+        .collect();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0]["reply_to"], "01REQ");
+    assert_eq!(answers[0]["body"], OWN);
+    drop(s);
+    drop(jobs);
+    close_global().await;
+    check(&e.fake);
+}

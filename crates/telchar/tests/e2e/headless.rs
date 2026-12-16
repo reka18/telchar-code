@@ -130,6 +130,17 @@ pub(crate) fn start(e: &Env, name: &str, vars: &[(&str, &str)]) -> Agent {
     start_with(e, name, &[], vars)
 }
 
+/// A headless agent run by `c` (`telchar __agent NAME`, say), its log in
+/// a file read as it's written.
+pub(crate) fn start_command(e: &Env, name: &str, mut c: tokio::process::Command) -> Agent {
+    let log = e.root.join(format!("headless-{name}.log"));
+    c.stderr(std::fs::File::create(&log).unwrap());
+    Agent {
+        child: c.spawn().unwrap(),
+        log,
+    }
+}
+
 /// [`start`], with more flags.
 pub(crate) fn start_with(e: &Env, name: &str, flags: &[&str], vars: &[(&str, &str)]) -> Agent {
     // Truncated by a restart under the same name: only this run's lines.

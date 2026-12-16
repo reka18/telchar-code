@@ -52,6 +52,10 @@ struct Fake {
     offer_drafts: bool,
     /// How the gateway's API routes answer (#405).
     routes: RefCell<Vec<(String, Result<String, String>)>>,
+    /// tailbus here, when it is (D126).
+    tailbus: Option<telchar_core::tailbus_peer::Here>,
+    /// The agents whose services run.
+    running: Vec<String>,
 }
 
 /// Keys a test may press.
@@ -198,11 +202,19 @@ fn fake() -> Fake {
         _watchdog: watchdog(),
         offer_drafts: false,
         routes: RefCell::new(Vec::new()),
+        tailbus: None,
+        running: Vec::new(),
         _dir: dir,
     }
 }
 
 impl Backend for Fake {
+    fn tailbus(&self) -> Option<telchar_core::tailbus_peer::Here> {
+        self.tailbus.clone()
+    }
+    fn running(&self, name: &str) -> bool {
+        self.running.iter().any(|n| n == name)
+    }
     fn agents(&self) -> Vec<String> {
         self.agents.clone()
     }
@@ -4044,4 +4056,163 @@ fn an_answers_files_consents_are_marked_and_odd_files_refused() {
     std::fs::write(&big, vec![b' '; 1024 * 1024 + 2]).unwrap();
     let e = draft::answers_file(&big, "worker").unwrap_err();
     assert!(e.contains("too big"), "{e}");
+}
+
+/// tailbus running here, with `live` names held by live sessions.
+fn with_tailbus(b: &mut Fake, live: &[&str]) {
+    b.tailbus = Some(telchar_core::tailbus_peer::Here {
+        machine: "this-mac".into(),
+        live: live.iter().map(|n| n.to_string()).collect(),
+    });
+}
+
+/// D126: without tailbus here, no "Also on tailbus" step: Identity goes
+/// straight to the review, which says nothing of tailbus, and the agent
+/// is saved off it.
+#[test]
+fn no_tailbus_step_without_tailbus_here() {
+    let b = fake();
+    let mut w = Wizard::new(&b, None, None);
+    to_review(&mut w, &b, "worker");
+    assert_eq!(w.step(), (8, 8));
+    assert!(!w.review(&b).iter().any(|l| l.starts_with("Tailbus")));
+    let Action::Save(p) = enter(&mut w, &b) else {
+        panic!("{}", w.note)
+    };
+    assert!(!p.answers.tailbus);
+}
+
+/// D126: with tailbus here, a step after Identity offers "Also on tailbus
+/// as NAME@machine?", off by default; turned on it's in the review and
+/// saved. A name a live tailbus session holds here is refused, on the
+/// step and at the review.
+#[test]
+fn the_tailbus_step_appears_with_tailbus_here_and_refuses_a_taken_name() {
+    let mut b = fake();
+    with_tailbus(&mut b, &["taken"]);
+    for (name, taken) in [("worker", false), ("taken", true)] {
+        let mut w = Wizard::new(&b, None, None);
+        let mut walked = Vec::new();
+        // As `to_review`, stopping at the tailbus step.
+        typed(&mut w, &b, name);
+        while w.screen != Screen::Tailbus {
+            walked.push(w.screen);
+            assert!(walked.len() < 40, "{walked:?} {}", w.note);
+            match w.screen {
+                Screen::Repository if w.a.repositories.is_empty() => {
+                    add_repo(&mut w, &b, "~/code/app", None);
+                }
+                Screen::Provider => {
+                    typed(&mut w, &b, "gate");
+                    enter(&mut w, &b);
+                }
+                Screen::Credential => {
+                    typed(&mut w, &b, "sk-pasted-SECRET");
+                    enter(&mut w, &b);
+                }
+                _ => {
+                    enter(&mut w, &b);
+                }
+            }
+        }
+        assert_eq!(walked.last(), Some(&Screen::Identity));
+        assert_eq!(w.step(), (8, 9));
+        let shown = text(&w, &b);
+        assert!(
+            shown.contains(&format!("Also on tailbus as {name}@this-mac?")),
+            "{shown}"
+        );
+        assert!(shown.contains("[ ]"), "off by default: {shown}");
+        assert!(!w.a.tailbus);
+        to_row(&mut w, &b, RowId::Tailbus);
+        press(&mut w, &b, KeyCode::Char(' '));
+        assert!(w.a.tailbus);
+        enter(&mut w, &b);
+        if taken {
+            assert_eq!(w.screen, Screen::Tailbus);
+            assert!(w.note.contains("taken@this-mac is taken"), "{}", w.note);
+            // Left off, it goes on.
+            press(&mut w, &b, KeyCode::Char(' '));
+            enter(&mut w, &b);
+            assert_eq!(w.screen, Screen::Review, "{}", w.note);
+            continue;
+        }
+        assert_eq!(w.screen, Screen::Review, "{}", w.note);
+        assert_eq!(w.step(), (9, 9));
+        let review = w.review(&b);
+        assert!(
+            review
+                .iter()
+                .any(|l| l.starts_with("Tailbus") && l.contains("worker@this-mac")),
+            "{review:?}"
+        );
+        let Action::Save(p) = enter(&mut w, &b) else {
+            panic!("{}", w.note)
+        };
+        assert!(p.answers.tailbus);
+        // Esc goes back to the tailbus step.
+        let mut w2 = Wizard::new(&b, None, None);
+        to_review_tb(&mut w2, &b);
+        press(&mut w2, &b, KeyCode::Esc);
+        assert_eq!(w2.screen, Screen::Tailbus);
+    }
+}
+
+/// `to_review`, through the tailbus step.
+fn to_review_tb(w: &mut Wizard, b: &Fake) {
+    typed(w, b, "other");
+    for _ in 0..40 {
+        match w.screen {
+            Screen::Review => return,
+            Screen::Repository if w.a.repositories.is_empty() => add_repo(w, b, "~/code/app", None),
+            Screen::Provider => {
+                typed(w, b, "gate");
+                enter(w, b);
+            }
+            Screen::Credential => {
+                typed(w, b, "sk-pasted-SECRET");
+                enter(w, b);
+            }
+            _ => {
+                enter(w, b);
+            }
+        }
+    }
+    panic!("never reached the review: {:?} {}", w.screen, w.note);
+}
+
+/// D126: an answers file with `"tailbus": true` is shown as a consent to
+/// check, and a taken name is refused at the review; an agent already on
+/// tailbus may keep the name it holds itself.
+#[test]
+fn an_answers_files_tailbus_is_checked_at_the_review() {
+    let mut b = fake();
+    with_tailbus(&mut b, &["worker"]);
+    let mut given = Answers::new("worker");
+    given.provider = Some("gateway".into());
+    given.model = Some("m".into());
+    given.tailbus = true;
+    let w = Wizard::from_file(&b, given.clone(), None);
+    assert!(
+        w.file_consents()
+            .iter()
+            .any(|c| c.contains("also on tailbus")),
+        "{:?}",
+        w.file_consents()
+    );
+    assert!(w.plan(&b).unwrap_err().contains("worker@this-mac is taken"));
+    // The agent itself holds it while it runs on tailbus: no refusal.
+    b.agents = vec!["worker".into()];
+    let w = Wizard::new(&b, Some("worker"), Some(given.clone()));
+    assert!(
+        w.tailbus_problem(&b).is_some(),
+        "stopped, the live session holding the name isn't it"
+    );
+    b.running = vec!["worker".into()];
+    let w = Wizard::new(&b, Some("worker"), Some(given));
+    assert_eq!(
+        w.tailbus_problem(&b),
+        None,
+        "running, it holds its own name"
+    );
 }

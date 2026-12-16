@@ -1714,31 +1714,84 @@ impl Session {
         // tailbus carries no hop count: the turn is at UNCOUNTED_HOP, and a
         // request it sends on, over any transport, goes on from there
         // (D125).
+        let request = m.kind == crate::tailbus_peer::Kind::Request;
         let turn = crate::relayed::Turn::new(
             &crate::tailbus_peer::Transport,
             &m.id,
             &m.from,
             &crate::tailbus_peer::framed(m),
-            m.kind == crate::tailbus_peer::Kind::Request,
+            request,
             None,
         );
-        let r = self.prompt_relayed(&turn, sink).await;
+        if let Some(why) = self.refused_on_arrival(&turn, sink) {
+            if self.answered.owed(&turn) {
+                self.answer_tailbus(m, &why).await;
+            }
+            return Ok(());
+        }
+        let g = self.relayed(&turn);
+        let mut r =
+            g.0.prompt_from(Origin::Engine, turn.prompt(), vec![], sink)
+                .await;
+        // Claude Code's background agents the turn started keep the request
+        // open until they end, as a local bus request's do (D109): their
+        // asks still reach its sender, the answer is what the turn their
+        // reports start says, and the sender gets progress notes saying
+        // why it waits.
+        if r.is_ok() && request {
+            let client =
+                g.0.tailbus_server
+                    .as_deref()
+                    .and_then(|n| g.0.mcp.client(n));
+            let m2 = m.clone();
+            let mut waiting = move |n: usize| {
+                let Some(c) = client.clone() else { return };
+                let args = crate::tailbus_peer::progress_args(&m2, &crate::bus::waiting_note(n));
+                tokio::spawn(async move {
+                    let _ = c.call_raw("msg_send", args).await;
+                });
+            };
+            r = g.0.settle_claude(sink, &mut waiting).await;
+        }
+        drop(g);
         if self.answered.owed(&turn) {
             let body = match &r {
                 Ok(()) if self.stopped().is_some() => crate::tailbus_peer::STOPPED.to_string(),
-                Ok(()) => {
-                    let a = self.last_answer();
-                    if a.trim().is_empty() {
-                        "(The session finished without an answer.)".to_string()
-                    } else {
-                        a
-                    }
-                }
-                Err(e) => self.request_failed(e),
+                r => self.relayed_answer_body(r),
             };
             self.answer_tailbus(m, &body).await;
         }
         r
+    }
+
+    /// What a request from another agent is answered with when its turn
+    /// didn't answer it, over any transport: the turn's final text, after
+    /// D117's line when a headless agent's turn stopped at the step limit,
+    /// or why the turn failed.
+    fn relayed_answer_body(&self, r: &Result<()>) -> String {
+        match r {
+            Ok(()) => {
+                let a = self.last_answer();
+                // A headless agent's turn stopped at the step limit says
+                // so first, in Telchar's words (D117).
+                let stopped = self.turn.step_limit.filter(|_| self.unattended).map(|n| {
+                    crate::agent_requests::step_limit_line(
+                        n,
+                        self.bus_task.as_deref(),
+                        self.bus_repo.as_deref(),
+                    )
+                });
+                match stopped {
+                    Some(line) if a.trim().is_empty() => line,
+                    Some(line) => format!("{line}\n\n{a}"),
+                    None if a.trim().is_empty() => {
+                        "(The session finished without an answer.)".to_string()
+                    }
+                    None => a,
+                }
+            }
+            Err(e) => self.request_failed(e),
+        }
     }
 
     /// Take tailbus request `id` as answered, so nothing more is sent for
@@ -1834,29 +1887,7 @@ impl Session {
         }
         drop(g);
         if self.answered.owed(&turn) {
-            let body = match &r {
-                Ok(()) => {
-                    let a = self.last_answer();
-                    // A headless agent's turn stopped at the step limit
-                    // says so first, in Telchar's words (D117).
-                    let stopped = self.turn.step_limit.filter(|_| self.unattended).map(|n| {
-                        crate::agent_requests::step_limit_line(
-                            n,
-                            self.bus_task.as_deref(),
-                            self.bus_repo.as_deref(),
-                        )
-                    });
-                    match stopped {
-                        Some(line) if a.trim().is_empty() => line,
-                        Some(line) => format!("{line}\n\n{a}"),
-                        None if a.trim().is_empty() => {
-                            "(The session finished without an answer.)".to_string()
-                        }
-                        None => a,
-                    }
-                }
-                Err(e) => self.request_failed(e),
-            };
+            let body = self.relayed_answer_body(&r);
             if let Some(bus) = &self.bus {
                 let body = cap_body(&body);
                 let _ = bus
@@ -6744,7 +6775,7 @@ impl Session {
             args: &args,
         };
         for (transport, id) in crate::relayed::mcp_sent(self, &call, &raw) {
-            self.relayed_awaited.sent(transport, &id);
+            self.relayed_awaited.sent_by(transport, &id, &self.id);
         }
         // A message sent to another agent: the status it reports is a
         // snapshot, and the model is told where to look again (#408).

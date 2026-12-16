@@ -63,7 +63,8 @@ pub const USER_SERVICE_VAR: &str = "TELCHAR_USER_SERVICE_DIR";
 pub const NAME_VAR: &str = "TELCHAR_AGENT";
 
 /// The environment `telchar __agent` removes, besides what it sets: the
-/// agent never joins tailbus, and finds its config, data and database
+/// agent joins tailbus only when it's on there (D126, [`launch`] then sets
+/// `TAILBUS_AGENT` to its name), and finds its config, data and database
 /// under its own `HOME`.
 pub const REMOVED_VARS: &[&str] = &[
     "TAILBUS_AGENT",
@@ -378,6 +379,13 @@ pub struct Answers {
     pub claude_tools: Option<ClaudeTools>,
     #[serde(default)]
     pub asks: Asks,
+    /// Also on tailbus as `NAME@machine` (D126): its service runs with
+    /// `TAILBUS_AGENT=NAME`, and it takes requests from any peer on the
+    /// tailnet, whose senders answer its asks. Off unless chosen; left out
+    /// of the file when off, and an older Telchar keeps it as an answer it
+    /// doesn't know ([`Answers::extra`]) and stays off tailbus.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tailbus: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<Deny>,
     /// The step limit of the agent it runs as.
@@ -494,6 +502,7 @@ impl Answers {
             read_only: false,
             claude_tools: None,
             asks: Asks::default(),
+            tailbus: false,
             deny: Vec::new(),
             steps: None,
             websearch: None,
@@ -2488,8 +2497,9 @@ pub fn config_json(a: &Answers, layout: &Layout, user: &UserSetup) -> Value {
     if let Some(ag) = &a.agent {
         c.insert("default_agent".into(), json!(ag));
     }
-    // On the local bus only, never on tailbus; no folder warning for its
-    // own folders.
+    // On the local bus; never on tailbus through its config, whatever a
+    // session's environment says: an agent on tailbus (D126) joins it
+    // itself, from its answers. No folder warning for its own folders.
     c.insert("bus".into(), json!(true));
     c.insert("tailbus".into(), json!(false));
     c.insert("repo_warning".into(), json!(false));
@@ -3215,6 +3225,8 @@ pub struct Launch {
     pub auto: bool,
     /// `--permission-mode auto`: auto mode's classifier decides (D113).
     pub auto_mode: bool,
+    /// Also on tailbus under its name (D126): `TAILBUS_AGENT` is set.
+    pub tailbus: bool,
     /// On the local bus whatever config or `TELCHAR_BUS` say (this process
     /// only: the variable is left for its commands). Always.
     pub bus_forced: bool,
@@ -3266,6 +3278,10 @@ pub fn launch(a: &Answers, layout: &Layout, user: &UserDirs) -> Launch {
         set.insert("PATH".into(), p.clone());
     }
     set.insert(NAME_VAR.into(), a.name.clone());
+    // On tailbus under its own name, and only then (D126).
+    if a.tailbus {
+        set.insert(crate::tailbus_peer::AGENT_ENV.into(), a.name.clone());
+    }
     set.insert(USER_DATA_VAR.into(), user.data.display().to_string());
     set.insert(USER_STATE_VAR.into(), user.state.display().to_string());
     set.insert(USER_SERVICE_VAR.into(), user.services.display().to_string());
@@ -3281,6 +3297,7 @@ pub fn launch(a: &Answers, layout: &Layout, user: &UserDirs) -> Launch {
         read_only: a.read_only,
         auto: a.asks == Asks::Auto,
         auto_mode: a.asks == Asks::AutoMode,
+        tailbus: a.tailbus,
         bus_forced: true,
     }
 }

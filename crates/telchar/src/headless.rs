@@ -1,9 +1,22 @@
 //! `telchar --headless --name NAME` (D91, D101): one long-lived session
 //! with no terminal and no UI, on the local bus under `NAME`. `telchar
-//! headless` sets it up and its service runs it. It never joins tailbus:
+//! headless` sets it up and its service runs it. A `telchar headless`
+//! agent whose answers say so is on tailbus too, as `NAME@machine` (D126):
+//! its service sets `TAILBUS_AGENT=NAME`, and it runs tailbus's MCP server
+//! as a foreground session does. Otherwise it never joins tailbus:
 //! `TAILBUS_AGENT` is taken out of its environment at startup, so neither
 //! it nor anything it starts sees it, and tailbus's MCP client isn't
 //! started. (A tailbus MCP server configured by hand is left alone.)
+//!
+//! - On tailbus (D126), it takes requests from any peer on the tailnet,
+//!   each naming one of its repositories in its first lines (`repo:` and
+//!   `task:`, [`telchar_core::tailbus_peer::named`]), checked as a local
+//!   bus request's are; the `tailbus_receive` rule still applies. They
+//!   wait with the local bus's for the limit on turns from other agents
+//!   (D125, uncounted hops), are always answered, and its asks go to the
+//!   tailbus sender as a tailbus `ask` ([`telchar_core::tailbus_asks`]).
+//!   When it stops, tailbus requests still waiting are answered "not
+//!   taken" (#397).
 //!
 //! - It stops (exit 1) if a running session already holds the name,
 //!   saying which.
@@ -61,11 +74,18 @@ use telchar_core::config;
 use telchar_core::permission::{Fixed, Reply, Request};
 use telchar_core::relayed;
 use telchar_core::session::{Options, Session, Sink};
+use telchar_core::tailbus_peer as peer;
+
+use crate::headless_msg::{Asking, Carry, Msg, Tailbus};
 
 /// The session meta key a headless session's name is kept under. Its
 /// value is the name D91 took from tailbus, so an agent keeps its session
 /// when it moves to `--name` with the same name.
 pub(crate) const META: &str = agent_requests::AGENT_META;
+
+/// The context key a tailbus request's place is given under (D110,
+/// D126): its repository, worktree and branch.
+const PLACE_CONTEXT: &str = "telchar-request-place";
 
 /// What a request in progress is told when the agent shuts down.
 const SHUTTING_DOWN: &str =
@@ -96,6 +116,9 @@ pub(crate) struct Opts {
     /// A `telchar headless` agent's repositories (D110), when it has any:
     /// each request then works in a worktree of the one it names.
     pub repos: Option<RepoAgent>,
+    /// A `telchar headless` agent that's on tailbus too (D126): it joins
+    /// under `TAILBUS_AGENT`, which its service sets to its name.
+    pub tailbus: bool,
 }
 
 /// A `telchar headless` agent with repositories (D110), as `telchar
@@ -160,6 +183,52 @@ pub(crate) fn drop_tailbus_agent() {
     }
 }
 
+/// The name the agent joins tailbus under (D126): `TAILBUS_AGENT`, which
+/// its service and `telchar __agent` set to its own name. Anything else
+/// (unset, turned off, another name) keeps it off tailbus, said in the
+/// log.
+fn tailbus_name(name: &str) -> Option<String> {
+    match peer::agent(Some(true)) {
+        Ok(Some(n)) if n == name => Some(n),
+        Ok(Some(n)) => {
+            log(format!(
+                "not on tailbus: {} is {n}, not the agent's name {name}",
+                peer::AGENT_ENV
+            ));
+            None
+        }
+        Ok(None) => {
+            log(format!(
+                "not on tailbus: {} isn't set, or {}=0 turns it off",
+                peer::AGENT_ENV,
+                peer::OFF_ENV
+            ));
+            None
+        }
+        Err(e) => {
+            log(format!("not on tailbus: {e}"));
+            None
+        }
+    }
+}
+
+/// Whether tailbus answers a call from the agent (`msg_inbox`, which takes
+/// nothing): `Err` with what it said when it refuses.
+async fn tailbus_answers(mcp: &telchar_core::mcp::Mcp, server: &str) -> Result<(), String> {
+    let c = mcp
+        .client(server)
+        .ok_or_else(|| "its MCP server isn't running".to_string())?;
+    let r = c
+        .call_raw("msg_inbox", serde_json::json!({}))
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let (text, is_error) = telchar_core::mcp::result_text(&r);
+    if is_error {
+        return Err(text.trim().to_string());
+    }
+    Ok(())
+}
+
 /// Whether `args` (without the program) run `--headless`: the flag before
 /// any `--`.
 fn headless_args(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
@@ -182,7 +251,7 @@ impl Sink for Quiet {
     }
 }
 
-fn log(line: impl AsRef<str>) {
+pub(crate) fn log(line: impl AsRef<str>) {
     eprintln!("telchar: {}", crate::render::safe(line.as_ref()));
 }
 
@@ -194,8 +263,10 @@ struct Opener {
     model: Option<String>,
     auto: bool,
     auto_mode: bool,
-    asks: Arc<bus::ask::Asks>,
+    asks: Asking,
     mcp: Arc<telchar_core::mcp::Mcp>,
+    /// The agent on tailbus (D126): what its sessions share.
+    tailbus: Option<Tailbus>,
 }
 
 impl Opener {
@@ -204,7 +275,7 @@ impl Opener {
     /// `asks` (the agent's, or a request's own).
     fn open(
         &self,
-        asks: &Arc<bus::ask::Asks>,
+        asks: &Asking,
         loaded: &config::Loaded,
         cwd: PathBuf,
         resume: Option<String>,
@@ -221,13 +292,13 @@ impl Opener {
                 title: Some(title),
                 parent: None,
                 id,
-                questioner: Some(asks.clone()),
+                questioner: Some(asks.router()),
                 mcp: Some(self.mcp.clone()),
             },
             if self.auto {
                 Arc::new(Fixed(Reply::Once(None)))
             } else {
-                asks.clone()
+                asks.router()
             },
             Some(crate::cli::open_store()?),
         )?;
@@ -239,14 +310,22 @@ impl Opener {
                 log(auto_mode_refused(&why));
             }
         }
-        // Never on tailbus, whatever `TAILBUS_AGENT` says (D101).
-        s.set_tailbus_server(None);
+        // On tailbus only when the agent is (D126), whatever
+        // `TAILBUS_AGENT` says (D101); its sessions share what was
+        // answered and what they wait on.
+        match &self.tailbus {
+            Some(t) => {
+                s.set_tailbus_server(Some(t.server.clone()));
+                s.set_answers(t.answered.clone());
+                s.set_relayed_awaited(t.awaited.clone());
+            }
+            None => s.set_tailbus_server(None),
+        }
         // Nobody attends it: a missing Claude Code says where to set it up.
         s.set_unattended(true);
         // A grant for the session that a secret's guard covers is kept
         // for no one (see `bus::ask`).
-        let gate = s.gate_for_bus();
-        asks.set_guarded(Box::new(move |a, r| gate.guarded(a, r)));
+        asks.set_guarded(&s.gate_for_bus());
         Ok(s)
     }
 
@@ -280,8 +359,38 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
         ),
     };
     let mcp = crate::cli::connect_mcp(&loaded, false).await;
-    let asks = bus::ask::Asks::new(bus::ask::ask_timeout(), REFUSAL);
-    let opener = Opener {
+    let bus_asks = bus::ask::Asks::new(bus::ask::ask_timeout(), REFUSAL);
+    // On tailbus too (D126): under its own name, through tailbus's MCP
+    // server (the user's own, when the agent's config runs one).
+    let tb_name = if opts.tailbus {
+        tailbus_name(&name)
+    } else {
+        None
+    };
+    let tailbus = tb_name.as_ref().map(|_| {
+        let server = peer::user_server(&loaded.config.mcp.servers)
+            .unwrap_or_else(|| peer::SERVER.to_string());
+        let answered = relayed::Answered::default();
+        Tailbus {
+            mcp: mcp.clone(),
+            asks: telchar_core::tailbus_asks::Asks::new(
+                mcp.clone(),
+                &server,
+                bus::ask::ask_timeout(),
+                REFUSAL,
+                bus_asks.cancels(),
+                answered.clone(),
+            ),
+            server,
+            answered,
+            awaited: relayed::Awaited::default(),
+        }
+    });
+    let asks = Asking {
+        bus: bus_asks.clone(),
+        tb: tailbus.as_ref().map(|t| t.asks.clone()),
+    };
+    let mut opener = Opener {
         name: name.clone(),
         agent: opts.agent.clone(),
         model: opts.model.clone(),
@@ -289,6 +398,7 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
         auto_mode: opts.auto_mode,
         asks: asks.clone(),
         mcp: mcp.clone(),
+        tailbus: tailbus.clone(),
     };
     let continuing = resume.is_some() || fixed.is_some();
     let mut s = opener.open(&asks, &loaded, cwd.clone(), resume, fixed, opener.title())?;
@@ -342,9 +452,53 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
         }
     }
     let local_rx = b.incoming();
-    asks.set_bus(b.clone());
+    bus_asks.set_bus(b.clone());
     s.set_bus(Some(b.clone()));
     let local = Some(b);
+    // Then tailbus (D126): a failure leaves it on the local bus only.
+    let mut tailbus_rx = None;
+    if let (Some(n), Some(t)) = (&tb_name, &tailbus) {
+        match peer::join(
+            &mcp,
+            &loaded.config.mcp.servers,
+            n,
+            &s.tailbus_billing(),
+            &s.model_spec,
+        )
+        .await
+        {
+            Ok(()) => {
+                log(format!("joining tailbus as {n}…"));
+                // Pending until tailbus answers a call as this agent: one
+                // it refuses (another holds the name, say) is said, and it
+                // stays on the local bus only.
+                match tailbus_answers(&mcp, &t.server).await {
+                    Ok(()) => {
+                        let (wtx, wrx) = tokio::sync::mpsc::unbounded_channel();
+                        tokio::spawn(peer::wait_loop(mcp.clone(), t.server.clone(), wtx));
+                        tailbus_rx = Some(wrx);
+                        log(format!(
+                            "on tailbus as {n}: any peer on the tailnet can send it requests, and their senders answer its asks"
+                        ));
+                    }
+                    Err(e) => {
+                        log(format!("not on tailbus: tailbus refused {n}: {e}"));
+                        opener.tailbus = None;
+                        s.set_tailbus_server(None);
+                    }
+                }
+            }
+            Err(e) => {
+                log(format!("not on tailbus: {e}"));
+                opener.tailbus = None;
+                s.set_tailbus_server(None);
+            }
+        }
+    }
+    let carry = Carry {
+        b: local.clone(),
+        tb: opener.tailbus.clone(),
+    };
     log(format!(
         "{} as {name} in {} (session {}, model {})",
         if continuing { "continuing" } else { "started" },
@@ -372,38 +526,67 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
     }
 
     let mut stop = Shutdown::new()?;
-    asks.set_stop(stop.rx.clone(), SHUTTING_DOWN);
+    bus_asks.set_stop(stop.rx.clone(), SHUTTING_DOWN);
+    if let Some(t) = &asks.tb {
+        t.set_stop(stop.rx.clone(), SHUTTING_DOWN);
+    }
     // Cancels are taken as they come, whatever is running; the rest wait
-    // their turn here.
+    // their turn here, from both transports in one line.
     let cancels = asks.cancels();
+    let (work_tx, work_rx) = tokio::sync::mpsc::unbounded_channel();
+    let parallel = repos.is_some();
+    let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
+    let called_off = parallel.then_some(cancel_tx);
+    if let Some(rx) = local_rx {
+        forward_cancels(
+            rx,
+            cancels.clone(),
+            local.clone(),
+            called_off.clone(),
+            work_tx.clone(),
+        );
+    }
+    let route = match (tailbus_rx, &opener.tailbus) {
+        (Some(rx), Some(t)) => Some(crate::headless_msg::route_tailbus(
+            rx,
+            t.asks.clone(),
+            cancels.clone(),
+            called_off,
+            work_tx.clone(),
+        )),
+        _ => None,
+    };
+    drop(work_tx);
+    let mut work_rx = Some(work_rx);
     if let Some(r) = repos {
         // Requests at once, up to the agent's limit (D110, stage 3).
-        let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
-        let work_rx =
-            local_rx.map(|rx| forward_cancels(rx, cancels.clone(), local.clone(), Some(cancel_tx)));
         let sh = Arc::new(Shared {
             name,
-            b: local,
+            c: carry,
             repos: r,
             opener,
             store,
             sessions: Arc::default(),
         });
-        serve_parallel(sh, s, loaded, cwd, work_rx, cancel_rx, stop).await?;
+        let intake = Intake {
+            work: work_rx,
+            called_off: cancel_rx,
+            route,
+        };
+        serve_parallel(sh, s, loaded, cwd, intake, stop).await?;
     } else {
         // One at a time in its workspace, which keeps no two apart.
-        let mut work_rx =
-            local_rx.map(|rx| forward_cancels(rx, cancels.clone(), local.clone(), None));
+        drop(cancel_rx);
         let ctx = Ctx {
             asks: &asks,
-            b: local.as_ref(),
+            c: &carry,
         };
         // Messages that start turns wait here for the limit on turns from
         // other agents (D125), which the session counts as each starts.
         let mut held = Held::default();
         loop {
             let limit = s.relayed_limit();
-            held.purge(local.as_ref(), &cancels).await;
+            held.purge(&carry, &cancels).await;
             let Some(Waiting { m, .. }) = held.next(&limit) else {
                 tokio::select! {
                     m = recv(&mut work_rx) => match m {
@@ -412,9 +595,9 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
                         // is taken waits its turn in `held`.
                         Some(m) => {
                             let gate = s.gate_for_bus();
-                            let screen = |m: &bus::Message| screen(&name, &gate, None, m);
-                            if let Some(m) = held.arrive(local.as_ref(), &cancels, 0, m, &screen).await {
-                                let _ = serve_bus(&mut s, &ctx, m, &mut stop).await;
+                            let screen = |m: &Msg| screen(&name, &gate, None, m);
+                            if let Some(m) = held.arrive(&carry, &cancels, 0, m, &screen).await {
+                                let _ = serve(&mut s, &ctx, m, &mut stop).await;
                             }
                         }
                         None => work_rx = None,
@@ -424,16 +607,16 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
                 }
                 continue;
             };
-            if m.kind == BusKind::Request && cancels.is_cancelled(&m.id) {
-                dropped(local.as_ref(), &cancels, &m).await;
+            if m.is_request() && m.cancelled(&cancels) {
+                dropped(&carry, &cancels, &m).await;
                 continue;
             }
             // One at a time: working while it runs.
-            let request = m.kind == BusKind::Request;
+            let request = m.is_request();
             if request {
                 tell_counts(local.as_ref(), 1, 0).await;
             }
-            let served = serve_bus(&mut s, &ctx, m, &mut stop).await;
+            let served = serve(&mut s, &ctx, m, &mut stop).await;
             if request {
                 tell_counts(local.as_ref(), 0, 0).await;
             }
@@ -453,7 +636,8 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
                 }
             }
         }
-        held.leave();
+        let unread = unread(route, &mut work_rx).await;
+        held.leave(&carry, unread).await;
     }
     log("stopped");
     telchar_core::store::checkpoint(
@@ -478,7 +662,7 @@ struct Held {
 
 /// A message waiting in [`Held`].
 struct Waiting {
-    m: bus::Message,
+    m: Msg,
     /// Where a request runs, as [`screen`] found it when it came.
     target: Option<agent_requests::Target>,
     /// It waited for room: what was checked when it came is checked again
@@ -488,8 +672,7 @@ struct Waiting {
 
 /// What [`Held::arrive`] screens a request with: its target, or the
 /// refusal to answer ([`screen`]).
-type Screen<'a> =
-    &'a dyn Fn(&bus::Message) -> std::result::Result<Option<agent_requests::Target>, String>;
+type Screen<'a> = &'a dyn Fn(&Msg) -> std::result::Result<Option<agent_requests::Target>, String>;
 
 impl Held {
     /// A message from another session. Returned when it needs no turn, for
@@ -502,40 +685,33 @@ impl Held {
     /// (#397).
     async fn arrive(
         &mut self,
-        b: Option<&bus::Bus>,
-        cancels: &bus::ask::Cancels,
+        c: &Carry,
+        cancels: &relayed::Cancels,
         elsewhere: usize,
-        m: bus::Message,
+        m: Msg,
         screen: Screen<'_>,
-    ) -> Option<bus::Message> {
-        if !matches!(m.kind, BusKind::Request | BusKind::Response) {
+    ) -> Option<Msg> {
+        if !m.starts_turn() {
             return Some(m);
         }
-        self.purge(b, cancels).await;
-        if m.kind == BusKind::Request && cancels.is_cancelled(&m.id) {
-            dropped(b, cancels, &m).await;
+        self.purge(c, cancels).await;
+        if m.is_request() && m.cancelled(cancels) {
+            dropped(c, cancels, &m).await;
             return None;
         }
-        if self.q.iter().any(|w| w.m.id == m.id) {
+        if self.q.iter().any(|w| w.m.id() == m.id()) {
             return None;
         }
         // A response to a request this agent sent is never turned away by
-        // the cap: the broker sends one only to the session that asked,
-        // once (#397). It still waits its turn under the rate.
-        let own = m.kind == BusKind::Response
-            && relayed::own_response(&bus::Transport, None, m.reply_to.as_deref());
-        let refusal = relayed::refuse_arrival(
-            &m.from_name,
-            m.kind.as_str(),
-            Some(m.hop),
-            self.q.len() + elsewhere,
-            own,
-        );
-        let target = match (&refusal, m.kind) {
-            (None, BusKind::Request) => match screen(&m) {
+        // the cap (#397): on the bus, the broker sends one only to the
+        // session that asked, once; on tailbus, one naming a request its
+        // sessions sent, once. It still waits its turn under the rate.
+        let refusal = c.arrival(&m, self.q.len() + elsewhere);
+        let target = match &refusal {
+            None if m.is_request() => match screen(&m) {
                 Ok(t) => t,
                 Err(text) => {
-                    refuse(b, cancels, &m, &text).await;
+                    refuse(c, cancels, &m, &text).await;
                     return None;
                 }
             },
@@ -543,14 +719,12 @@ impl Held {
         };
         match refusal {
             Some((why, line)) => {
-                if m.kind == BusKind::Request {
+                if m.is_request() {
                     log(line);
-                    refuse(b, cancels, &m, &why).await;
+                    refuse(c, cancels, &m, &why).await;
                 } else {
-                    log(format!("{line}: {}", m.body.lines().next().unwrap_or("")));
-                    if let Some(b) = b {
-                        let _ = b.ack(&m.id).await;
-                    }
+                    log(format!("{line}: {}", m.first_line()));
+                    c.ack(&m).await;
                 }
             }
             None => self.q.push_back(Waiting {
@@ -565,9 +739,9 @@ impl Held {
     /// Drop the requests waiting here that their senders called off, and
     /// the replies the agent's model read meanwhile with `bus_wait` or
     /// `bus_inbox` (#407): each gives its place back.
-    async fn purge(&mut self, b: Option<&bus::Bus>, cancels: &bus::ask::Cancels) {
+    async fn purge(&mut self, c: &Carry, cancels: &relayed::Cancels) {
         self.q.retain(|w| {
-            let read = taken(b, &w.m);
+            let read = c.taken(&w.m);
             if read {
                 log(read_already(&w.m));
             }
@@ -575,10 +749,10 @@ impl Held {
         });
         let (gone, kept): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut self.q)
             .into_iter()
-            .partition(|w| w.m.kind == BusKind::Request && cancels.is_cancelled(&w.m.id));
+            .partition(|w| w.m.is_request() && w.m.cancelled(cancels));
         self.q = kept.into();
         for w in gone {
-            dropped(b, cancels, &w.m).await;
+            dropped(c, cancels, &w.m).await;
         }
     }
 
@@ -613,68 +787,94 @@ impl Held {
         }
     }
 
-    /// The agent stops: what waits stays in the bus's mailbox, for when
-    /// it's back.
-    fn leave(&self) {
-        for w in &self.q {
-            log(format!(
-                "left waiting {} {} from {} for when the agent is back",
-                w.m.kind.as_str(),
-                w.m.id,
-                w.m.from_name
-            ));
-        }
+    /// The agent stops: what waits on the local bus stays in its
+    /// mailbox, for when it's back; tailbus requests waiting here, and
+    /// those delivered and not read yet (`unread`), are answered "not
+    /// taken" (#397, D126).
+    async fn leave(&mut self, c: &Carry, unread: Vec<Msg>) {
+        let mut waiting: Vec<Msg> = std::mem::take(&mut self.q)
+            .into_iter()
+            .map(|w| w.m)
+            .collect();
+        waiting.extend(unread);
+        closing(c, waiting).await;
     }
 }
 
-/// Whether the agent's model already read reply `m` with `bus_wait` or
-/// `bus_inbox` (#407): it's handled, and starts no turn. A request never
-/// is.
-fn taken(b: Option<&bus::Bus>, m: &bus::Message) -> bool {
-    m.kind != BusKind::Request && b.is_some_and(|b| b.taken(&m.id))
+/// The agent stops: of `waiting`, what came over the local bus stays in
+/// its mailbox, for when it's back; a tailbus request is answered "not
+/// taken" (#397, D126), and anything else from tailbus is dropped.
+async fn closing(c: &Carry, waiting: Vec<Msg>) {
+    for m in &waiting {
+        match m {
+            Msg::Bus(_) => log(format!(
+                "left waiting {} {} from {} for when the agent is back",
+                m.kind(),
+                m.id(),
+                m.from()
+            )),
+            Msg::Tailbus(_) if m.is_request() => log(format!(
+                "answered tailbus request {} from {}: not taken, the agent stopped",
+                m.id(),
+                m.from()
+            )),
+            Msg::Tailbus(_) => {}
+        }
+    }
+    c.answer_closed(waiting).await;
 }
 
-/// The live session other than `own` that sent the request reply `m`
-/// answers, and reads its replies itself (#410), if any.
-fn claimed_elsewhere(b: Option<&bus::Bus>, m: &bus::Message, own: &str) -> Option<String> {
-    let by = b?.claimant(m.reply_to.as_deref()?)?;
-    (by != own).then_some(by)
+/// What waits in `rx`, not read yet, as the agent stops: what tailbus
+/// delivered and `route` hasn't passed on yet included.
+async fn unread(
+    route: Option<crate::headless_msg::TailbusRoute>,
+    rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<Msg>>,
+) -> Vec<Msg> {
+    if let Some(r) = route {
+        r.drain().await;
+    }
+    let mut out = Vec::new();
+    if let Some(rx) = rx {
+        while let Ok(m) = rx.try_recv() {
+            out.push(m);
+        }
+    }
+    out
 }
 
-/// The log's line for a reply [`taken`] skips.
-fn read_already(m: &bus::Message) -> String {
+/// The log's line for a reply the model read already.
+fn read_already(m: &Msg) -> String {
     format!(
         "{} {} from {} was read with bus_wait or bus_inbox: no turn of its own",
-        m.kind.as_str(),
-        m.id,
-        m.from_name
+        m.kind(),
+        m.id(),
+        m.from()
     )
 }
 
 /// A request its sender called off before it started: marked handled and
 /// forgotten, not answered (the cancel answered it).
-async fn dropped(b: Option<&bus::Bus>, cancels: &bus::ask::Cancels, m: &bus::Message) {
+async fn dropped(c: &Carry, cancels: &relayed::Cancels, m: &Msg) {
     log(format!(
         "dropped request {} from {}: its sender called it off",
-        m.id, m.from_name
+        m.id(),
+        m.from()
     ));
-    if let Some(b) = b {
-        let _ = b.ack(&m.id).await;
-    }
-    cancels.forget(&m.id);
+    c.ack(m).await;
+    cancels.forget(m.carrier(), m.id());
 }
 
 /// What serving a message one at a time needs besides the session.
 struct Ctx<'a> {
-    asks: &'a bus::ask::Asks,
-    b: Option<&'a bus::Bus>,
+    asks: &'a Asking,
+    c: &'a Carry,
 }
 
 /// What every request of an agent with repositories shares while several
 /// run at once (D110, stage 3).
 struct Shared {
     name: String,
-    b: Option<bus::Bus>,
+    c: Carry,
     repos: RepoAgent,
     opener: Opener,
     store: telchar_core::store::Store,
@@ -740,7 +940,7 @@ impl Drop for Claimed {
 
 /// A request waiting for, or holding, a place.
 struct Job {
-    m: bus::Message,
+    m: Msg,
     target: agent_requests::Target,
     /// It waited in the queue: its repository is checked again when it
     /// starts.
@@ -750,7 +950,7 @@ struct Job {
 /// What a task of [`serve_parallel`] was doing.
 enum Running {
     /// Serving this request (kept to answer it if its task fails).
-    Request(Box<bus::Message>),
+    Request(Box<Msg>),
     /// A turn of the agent's own session, for a message that isn't a
     /// request.
     Own,
@@ -787,10 +987,14 @@ async fn serve_parallel(
     s: Session,
     loaded: config::Loaded,
     cwd: PathBuf,
-    mut work_rx: Option<tokio::sync::mpsc::UnboundedReceiver<bus::Message>>,
-    mut cancel_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    intake: Intake,
     mut stop: Shutdown,
 ) -> Result<()> {
+    let Intake {
+        work: mut work_rx,
+        called_off: mut cancel_rx,
+        route,
+    } = intake;
     use crate::headless_queue::{queued_note, Arrived, Queue};
     let cancels = sh.opener.asks.cancels();
     let mut q: Queue<Job> = Queue::new(sh.repos.answers.limit() as usize);
@@ -803,25 +1007,25 @@ async fn serve_parallel(
     let receive_gate = s.gate_for_bus().with_own_origin();
     let own_id = s.id.clone();
     let mut own: Option<Session> = Some(s);
-    let mut own_waiting: std::collections::VecDeque<bus::Message> = Default::default();
+    let mut own_waiting: std::collections::VecDeque<Msg> = Default::default();
     // Replies to requests a request's session sent, left for that session
     // to read while it runs (#410); one it didn't read runs in the agent's
     // own session once it's done, as any reply does.
-    let mut parked: Vec<bus::Message> = Vec::new();
+    let mut parked: Vec<Msg> = Vec::new();
     // Requests and responses wait here for the limit on turns from other
     // agents (D125), for the agent as a whole, once screened: a request
     // counts as it leaves the wait (it runs in a session of its own), a
     // reply as its turn starts in the agent's own session.
     let limit = telchar_core::relayed::Limit::default();
     let mut held = Held::default();
-    let screen_repo = |m: &bus::Message| screen(&sh.name, &receive_gate, Some(&sh.repos), m);
+    let screen_repo = |m: &Msg| screen(&sh.name, &receive_gate, Some(&sh.repos), m);
     publish(&sh, &q).await;
     loop {
-        held.purge(sh.b.as_ref(), &cancels).await;
+        held.purge(&sh.c, &cancels).await;
         // Replies a session's model read meanwhile are handled (#407),
         // and a parked one whose session is done runs as any reply does.
-        let read = |m: &bus::Message| {
-            let t = taken(sh.b.as_ref(), m);
+        let read = |m: &Msg| {
+            let t = sh.c.taken(m);
             if t {
                 log(read_already(m));
             }
@@ -831,17 +1035,17 @@ async fn serve_parallel(
         parked.retain(read);
         let (go, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut parked)
             .into_iter()
-            .partition(|m| claimed_elsewhere(sh.b.as_ref(), m, &own_id).is_none());
+            .partition(|m| sh.c.claimed_elsewhere(m, &own_id, &sh.sessions).is_none());
         parked = stay;
         own_waiting.extend(go);
         while let Some(Waiting { m, target, waited }) = held.next(&limit) {
-            if m.kind != BusKind::Request {
-                if let Some(by) = claimed_elsewhere(sh.b.as_ref(), &m, &own_id) {
+            if !m.is_request() {
+                if let Some(by) = sh.c.claimed_elsewhere(&m, &own_id, &sh.sessions) {
                     log(format!(
                         "{} {} from {} is for session {by}, which sent its request",
-                        m.kind.as_str(),
-                        m.id,
-                        m.from_name
+                        m.kind(),
+                        m.id(),
+                        m.from()
                     ));
                     parked.push(m);
                 } else {
@@ -850,18 +1054,18 @@ async fn serve_parallel(
                 continue;
             }
             limit.start();
-            if cancels.is_cancelled(&m.id) {
-                dropped(sh.b.as_ref(), &cancels, &m).await;
+            if m.cancelled(&cancels) {
+                dropped(&sh.c, &cancels, &m).await;
                 continue;
             }
-            if q.is_running(&m.id) || q.is_waiting(&m.id) {
+            if q.is_running(m.id()) || q.is_waiting(m.id()) {
                 continue;
             }
             // Screened as it came; one that waited for room is checked
             // again as it starts.
             let Some(target) = target else { continue };
-            let (id, from) = (m.id.clone(), m.from_name.clone());
-            let hop = m.hop;
+            let (id, from) = (m.id().to_string(), m.from().to_string());
+            let note_on = m.clone();
             let job = Job { m, target, waited };
             match q.arrive(&id, job) {
                 Arrived::Start(job) => spawn_request(&mut tasks, &mut ids, &sh, job, &stop),
@@ -871,10 +1075,8 @@ async fn serve_parallel(
                         q.running(),
                         place
                     ));
-                    if let Some(b) = &sh.b {
-                        let note = queued_note(&sh.name, q.running(), place);
-                        let _ = b.send("", BusKind::Progress, &note, Some(&id), hop).await;
-                    }
+                    let note = queued_note(&sh.name, q.running(), place);
+                    sh.c.progress(&note_on, &note).await;
                 }
             }
             publish(&sh, &q).await;
@@ -895,13 +1097,13 @@ async fn serve_parallel(
                 let h = tasks.spawn(async move {
                     let _claim = claim;
                     log(format!(
-                        "local {} {} from {}",
-                        m.kind.as_str(),
-                        m.id,
-                        m.from_name
+                        "{} {} {} from {}",
+                        m.via(),
+                        m.kind(),
+                        m.id(),
+                        m.from()
                     ));
-                    let ended =
-                        run_turn(&mut s, &sh2.opener.asks, sh2.b.as_ref(), &m, &mut stop2).await;
+                    let ended = run_turn(&mut s, &sh2.opener.asks, &sh2.c, &m, &mut stop2).await;
                     Done::Own(
                         Box::new(s),
                         match ended {
@@ -916,43 +1118,34 @@ async fn serve_parallel(
         tokio::select! {
             m = recv(&mut work_rx) => match m {
                 None => work_rx = None,
-                Some(m) => match m.kind {
-                    BusKind::Request => {
-                        if cancels.is_cancelled(&m.id) {
-                            log(format!("dropped request {} from {}: its sender called it off", m.id, m.from_name));
-                            if let Some(b) = &sh.b {
-                                let _ = b.ack(&m.id).await;
-                            }
-                            cancels.forget(&m.id);
+                Some(m) => {
+                    if m.is_request() {
+                        if m.cancelled(&cancels) {
+                            dropped(&sh.c, &cancels, &m).await;
                             continue;
                         }
-                        if q.is_running(&m.id) || q.is_waiting(&m.id) {
+                        if q.is_running(m.id()) || q.is_waiting(m.id()) {
                             continue;
                         }
-                        held.arrive(sh.b.as_ref(), &cancels, q.queued() + own_waiting.len(), m, &screen_repo).await;
                     }
-                    BusKind::Ask | BusKind::Answer | BusKind::Progress | BusKind::Cancel => {
-                        quick(sh.b.as_ref(), &m).await;
+                    if let Some(m) = held.arrive(&sh.c, &cancels, q.queued() + own_waiting.len(), m, &screen_repo).await {
+                        quick(&sh.c, &m).await;
                     }
-                    BusKind::Response => {
-                        held.arrive(sh.b.as_ref(), &cancels, q.queued() + own_waiting.len(), m, &screen_repo).await;
-                    }
-                },
+                }
             },
             _ = held.room(&limit) => {}
             _ = tokio::time::sleep(own_wait.unwrap_or_default()), if own_wait.is_some() => {}
-            Some(id) = cancel_rx.recv() => {
+            Some((via, id)) = cancel_rx.recv() => {
                 // One waiting for room gives its place back.
-                held.purge(sh.b.as_ref(), &cancels).await;
-                if let Some(job) = q.cancel(&id) {
+                held.purge(&sh.c, &cancels).await;
+                // Only the request that came over the cancel's transport.
+                if let Some(job) = q.cancel_if(&id, |j: &Job| j.m.carrier().name() == via) {
                     log(format!(
                         "dropped queued request {id} from {}: its sender called it off",
-                        job.m.from_name
+                        job.m.from()
                     ));
-                    if let Some(b) = &sh.b {
-                        let _ = b.ack(&id).await;
-                    }
-                    cancels.forget(&id);
+                    sh.c.ack(&job.m).await;
+                    cancels.forget(job.m.carrier(), &id);
                     publish(&sh, &q).await;
                 }
             },
@@ -969,16 +1162,16 @@ async fn serve_parallel(
                     (Some(Running::Request(m)), done) => {
                         if done.is_none() {
                             // It panicked or was aborted before answering.
-                            refuse(sh.b.as_ref(), &cancels, &m, TASK_FAILED).await;
+                            refuse(&sh.c, &cancels, &m, TASK_FAILED).await;
                         }
                         stopping = matches!(done, Some(Done::Request(Served::Stopping)))
                             || stop.stopping();
                         if stopping {
                             // Stopping: its place goes to nobody, and those
                             // waiting are answered below, none started.
-                            q.release(&m.id);
+                            q.release(m.id());
                         } else {
-                            for (_, mut job) in q.finish(&m.id) {
+                            for (_, mut job) in q.finish(m.id()) {
                                 // It waited: checked again as it starts.
                                 job.waited = true;
                                 spawn_request(&mut tasks, &mut ids, &sh, job, &stop);
@@ -1001,7 +1194,7 @@ async fn serve_parallel(
                             sh.opener.title(),
                         ) {
                             Ok(mut s) => {
-                                s.set_bus(sh.b.clone());
+                                s.set_bus(sh.c.b.clone());
                                 own = Some(s);
                             }
                             Err(e) => log(format!("couldn't open the agent's session again: {e:#}")),
@@ -1017,18 +1210,26 @@ async fn serve_parallel(
         }
     }
 
-    // Stopping. Requests still waiting never started: they're left in the
-    // bus's mailbox, not answered nor marked handled, so they're delivered
-    // and run when the agent is back, as Claude Code keeps undelivered
-    // messages for a session until its process starts again
-    // (https://code.claude.com/docs/en/agent-view).
+    // Stopping. Requests still waiting never started: the local bus's are
+    // left in its mailbox, not answered nor marked handled, so they're
+    // delivered and run when the agent is back, as Claude Code keeps
+    // undelivered messages for a session until its process starts again
+    // (https://code.claude.com/docs/en/agent-view); tailbus keeps nothing
+    // for it, so a tailbus request is answered "not taken" (#397, D126).
+    let mut left: Vec<Msg> = Vec::new();
     for (id, job) in q.drain() {
-        log(format!(
-            "left queued request {id} from {} for when the agent is back",
-            job.m.from_name
-        ));
+        match job.m {
+            Msg::Bus(_) => log(format!(
+                "left queued request {id} from {} for when the agent is back",
+                job.m.from()
+            )),
+            m => left.push(m),
+        }
     }
-    held.leave();
+    left.extend(own_waiting);
+    left.extend(parked);
+    left.extend(unread(route, &mut work_rx).await);
+    held.leave(&sh.c, left).await;
     // The running ones see the stop themselves: each answers its sender
     // and tidies its worktree.
     let requests = ids
@@ -1056,6 +1257,14 @@ async fn serve_parallel(
     Ok(())
 }
 
+/// What a parallel agent takes in: messages from both transports, the
+/// requests called off, and tailbus's router to drain as it stops.
+struct Intake {
+    work: Option<tokio::sync::mpsc::UnboundedReceiver<Msg>>,
+    called_off: tokio::sync::mpsc::UnboundedReceiver<crate::headless_msg::CalledOff>,
+    route: Option<crate::headless_msg::TailbusRoute>,
+}
+
 /// Start `job`'s request in a task of its own.
 fn spawn_request(
     tasks: &mut tokio::task::JoinSet<Done>,
@@ -1073,7 +1282,7 @@ fn spawn_request(
 /// Tell the bus how many requests run and wait: a count without the limit
 /// on the agent's peer entry.
 async fn publish(sh: &Shared, q: &crate::headless_queue::Queue<Job>) {
-    tell_counts(sh.b.as_ref(), q.running() as u32, q.queued() as u32).await;
+    tell_counts(sh.c.b.as_ref(), q.running() as u32, q.queued() as u32).await;
 }
 
 /// Put `running` and `queued` on the agent's peer entry, and say it's
@@ -1159,21 +1368,22 @@ fn name_taken(
 /// called off as they come (acknowledged), so a turn serving one stops
 /// and one still waiting is dropped; with `called_off`, each cancelled
 /// request's id goes there too, so a queue can take it out of the line.
+/// The rest go to `work`, the line tailbus's messages join (D126).
 fn forward_cancels(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<bus::Message>,
-    cancels: Arc<bus::ask::Cancels>,
+    cancels: Arc<relayed::Cancels>,
     b: Option<bus::Bus>,
-    called_off: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-) -> tokio::sync::mpsc::UnboundedReceiver<bus::Message> {
-    let (tx, out) = tokio::sync::mpsc::unbounded_channel();
+    called_off: Option<tokio::sync::mpsc::UnboundedSender<crate::headless_msg::CalledOff>>,
+    work: tokio::sync::mpsc::UnboundedSender<Msg>,
+) {
     tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
             if m.kind == BusKind::Cancel {
                 if let Some(r) = &m.reply_to {
                     log(format!("{} called off request {r}", m.from_name));
-                    cancels.cancel(r);
+                    cancels.cancel(&bus::Transport, r);
                     if let Some(c) = &called_off {
-                        let _ = c.send(r.clone());
+                        let _ = c.send((relayed::Transport::name(&bus::Transport), r.clone()));
                     }
                 }
                 if let Some(b) = &b {
@@ -1181,12 +1391,11 @@ fn forward_cancels(
                 }
                 continue;
             }
-            if tx.send(m).is_err() {
+            if work.send(Msg::Bus(m)).is_err() {
                 break;
             }
         }
     });
-    out
 }
 
 /// How serving a message ended.
@@ -1198,52 +1407,35 @@ enum Served {
     CalledOff,
 }
 
-/// The next local bus message, or never when there's no bus.
-async fn recv(
-    rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<bus::Message>>,
-) -> Option<bus::Message> {
+/// The next message from either transport, or never when there's none.
+async fn recv(rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<Msg>>) -> Option<Msg> {
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
 }
 
-/// Answer request `m` with `text` (a refusal: no turn ran) and mark it
-/// handled.
-async fn answer_with(b: Option<&bus::Bus>, m: &bus::Message, text: &str) {
-    if let Some(b) = b {
-        // Below the chain's limit, so the asking session takes it (D125).
-        let _ = b
-            .send(
-                "",
-                BusKind::Response,
-                text,
-                Some(&m.id),
-                relayed::answer_hop(m.hop),
-            )
-            .await;
-        let _ = b.ack(&m.id).await;
-    }
-}
-
 /// Refuse request `m` with `text`, unless its sender called it off
 /// already: then nothing is answered (the cancel answered it), and it's
 /// only marked handled and forgotten.
-async fn refuse(b: Option<&bus::Bus>, cancels: &bus::ask::Cancels, m: &bus::Message, text: &str) {
-    if cancels.is_cancelled(&m.id) {
-        if let Some(b) = b {
-            let _ = b.ack(&m.id).await;
-        }
+async fn refuse(c: &Carry, cancels: &relayed::Cancels, m: &Msg, text: &str) {
+    if m.cancelled(cancels) {
+        c.ack(m).await;
     } else {
-        answer_with(b, m, text).await;
+        c.answer(m, text).await;
     }
-    cancels.forget(&m.id);
+    cancels.forget(m.carrier(), m.id());
 }
 
 /// Deal with a message that needs no turn: an ask (nobody here can answer
 /// it), an answer to an ask no longer waited on, a progress note. False
-/// for anything else.
-async fn quick(b: Option<&bus::Bus>, m: &bus::Message) -> bool {
+/// for anything else. tailbus's are dealt with as they come
+/// ([`crate::headless_msg::route_tailbus`]).
+async fn quick(c: &Carry, m: &Msg) -> bool {
+    let Msg::Bus(m) = m else {
+        return !m.starts_turn();
+    };
+    let b = c.bus();
     match m.kind {
         // An ask from a session this agent sent a request: nobody here
         // can answer it.
@@ -1274,25 +1466,40 @@ async fn quick(b: Option<&bus::Bus>, m: &bus::Message) -> bool {
     }
 }
 
-/// The checks a request passes before it runs or waits: it's from a
-/// foreground session (D101), its repository is one of the agent's
-/// (D110: `Some` target; an agent with no repositories takes none), and
-/// the agent's rules take it from its sender (`bus_receive`). `Err` with
-/// the refusal to answer.
+/// The checks a request passes before it runs or waits: on the local bus
+/// it's from a foreground session (D101; on tailbus any peer may send,
+/// D126), its repository is one of the agent's (D110: `Some` target; an
+/// agent with no repositories takes none), and the agent's rules take it
+/// from its sender (`bus_receive`, or `tailbus_receive` by its address).
+/// `Err` with the refusal to answer.
 fn screen(
     name: &str,
     gate: &telchar_core::permission::Gate,
     repos: Option<&RepoAgent>,
-    m: &bus::Message,
+    m: &Msg,
 ) -> std::result::Result<Option<agent_requests::Target>, String> {
     // Only the user's foreground sessions on this machine (D101).
-    if !serves(m.from_kind) {
+    if let Msg::Bus(b) = m {
+        if !serves(b.from_kind) {
+            log(format!(
+                "refused a request from {} ({})",
+                b.from_name,
+                b.from_kind.map_or("unknown", SessionKind::as_str)
+            ));
+            return Err(refusal(name, &b.from_name, b.from_kind));
+        }
+    }
+    // A tailbus request names its repository in its first lines (D126):
+    // one that can't be read is refused, never taken as the default.
+    if let Err(why) = m.named() {
         log(format!(
-            "refused a request from {} ({})",
-            m.from_name,
-            m.from_kind.map_or("unknown", SessionKind::as_str)
+            "refused request {} from {}: {why}",
+            m.id(),
+            m.from()
         ));
-        return Err(refusal(name, &m.from_name, m.from_kind));
+        return Err(format!(
+            "Refused: {why}. Name a repository on the first line as `repo: NAME` (and a worktree as `task: NAME`), or leave both out for {name}'s default."
+        ));
     }
     // Which repository, before anything else runs (D110).
     let target = match repos {
@@ -1301,15 +1508,17 @@ fn screen(
             Err(text) => {
                 log(format!(
                     "refused request {} from {}: {text}",
-                    m.id, m.from_name
+                    m.id(),
+                    m.from()
                 ));
                 return Err(text);
             }
         },
-        None if m.repo.is_some() || m.task.is_some() => {
+        None if m.repo().is_some() || m.task().is_some() => {
             log(format!(
                 "refused request {} from {}: it named a repository",
-                m.id, m.from_name
+                m.id(),
+                m.from()
             ));
             return Err(format!(
                 "Refused: {name} works in its own workspace and takes no repository or task."
@@ -1317,37 +1526,48 @@ fn screen(
         }
         None => None,
     };
+    let (action, title) = match m {
+        Msg::Bus(_) => ("bus_receive", format!("Take a request from {}", m.from())),
+        Msg::Tailbus(_) => (
+            "tailbus_receive",
+            format!("Take a request from {}: {}", m.from(), m.first_line()),
+        ),
+    };
     let req = Request {
-        action: "bus_receive".into(),
-        resources: vec![m.from_name.clone()],
-        save: vec![m.from_name.clone()],
-        title: format!("Take a request from {}", m.from_name),
+        action: action.into(),
+        resources: vec![m.from().to_string()],
+        save: vec![m.from().to_string()],
+        title,
         access: None,
     };
-    gate.set_origin(Some(m.from_name.clone()));
+    gate.set_origin(Some(m.from().to_string()));
     let allowed = tokio::task::block_in_place(|| gate.assert_receive(&req));
     gate.set_origin(None);
     if let Err(e) = allowed {
-        log(format!("refused a local request from {}: {e}", m.from_name));
+        log(format!(
+            "refused a {} request from {}: {e}",
+            m.via(),
+            m.from()
+        ));
         return Err("Refused by the receiving session.".into());
     }
     Ok(target)
 }
 
-/// Run a local bus message's turn, for an agent with no repositories.
-async fn serve_bus(s: &mut Session, ctx: &Ctx<'_>, m: bus::Message, stop: &mut Shutdown) -> Served {
-    let b = ctx.b;
-    if quick(b, &m).await {
+/// Run a message's turn, for an agent with no repositories.
+async fn serve(s: &mut Session, ctx: &Ctx<'_>, m: Msg, stop: &mut Shutdown) -> Served {
+    if quick(ctx.c, &m).await {
         return Served::Done;
     }
     // A request was screened as it came ([`Held::arrive`]).
     log(format!(
-        "local {} {} from {}",
-        m.kind.as_str(),
-        m.id,
-        m.from_name
+        "{} {} {} from {}",
+        m.via(),
+        m.kind(),
+        m.id(),
+        m.from()
     ));
-    match run_turn(s, ctx.asks, b, &m, stop).await {
+    match run_turn(s, ctx.asks, ctx.c, &m, stop).await {
         Ended::Done(()) => Served::Done,
         Ended::CalledOff => Served::CalledOff,
         Ended::Stopping => Served::Stopping,
@@ -1356,10 +1576,10 @@ async fn serve_bus(s: &mut Session, ctx: &Ctx<'_>, m: bus::Message, stop: &mut S
 
 /// The repository request `m` names, checked (D110); `Err` with the
 /// refusal to answer.
-fn repo_target(r: &RepoAgent, m: &bus::Message) -> Result<agent_requests::Target, String> {
-    let t = agent_requests::resolve(&r.answers, m.repo.as_deref(), &r.root, &r.homes())
+fn repo_target(r: &RepoAgent, m: &Msg) -> Result<agent_requests::Target, String> {
+    let t = agent_requests::resolve(&r.answers, m.repo().as_deref(), &r.root, &r.homes())
         .map_err(|why| agent_requests::refusal(&r.answers, &why))?;
-    if let Some(task) = &m.task {
+    if let Some(task) = &m.task() {
         agent_requests::check_task(task)
             .map_err(|why| agent_requests::refusal(&r.answers, &why))?;
     }
@@ -1373,15 +1593,19 @@ fn repo_target(r: &RepoAgent, m: &bus::Message) -> Result<agent_requests::Target
 /// `.git` to write; the worktree removed afterwards when it's clean.
 async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served {
     let Job { m, target, waited } = job;
-    let (name, b, r) = (sh.name.as_str(), sh.b.as_ref(), &sh.repos);
+    let (name, c, r) = (sh.name.as_str(), &sh.c, &sh.repos);
     let cancels = sh.opener.asks.cancels();
     // The agent is stopping: it never starts (no worktree, no note), and
     // stays in the mailbox for when the agent is back.
     if stop.stopping() {
-        log(format!(
-            "left queued request {} from {} for when the agent is back",
-            m.id, m.from_name
-        ));
+        match &m {
+            Msg::Bus(_) => log(format!(
+                "left queued request {} from {} for when the agent is back",
+                m.id(),
+                m.from()
+            )),
+            Msg::Tailbus(_) => closing(c, vec![m.clone()]).await,
+        }
         return Served::Stopping;
     }
     // One that waited is checked again: its repository may have changed
@@ -1392,9 +1616,10 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
             Err(text) => {
                 log(format!(
                     "refused request {} from {}: {text}",
-                    m.id, m.from_name
+                    m.id(),
+                    m.from()
                 ));
-                refuse(b, &cancels, &m, &text).await;
+                refuse(c, &cancels, &m, &text).await;
                 return Served::Done;
             }
         }
@@ -1404,21 +1629,22 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
     let layout = match telchar_core::agents::Layout::new(&r.root, name) {
         Ok(l) => l,
         Err(e) => {
-            refuse(b, &cancels, &m, &agent_requests::refusal(&r.answers, &e)).await;
+            refuse(c, &cancels, &m, &agent_requests::refusal(&r.answers, &e)).await;
             return Served::Done;
         }
     };
     let git = telchar_core::sign_work::Git::new();
     let wt = match tokio::task::block_in_place(|| {
-        agent_requests::open_worktree(&git, &layout, &t, m.task.as_deref(), &m.body)
+        agent_requests::open_worktree(&git, &layout, &t, m.task().as_deref(), &m.request_text())
     }) {
         Ok(w) => w,
         Err(why) => {
             log(format!(
                 "refused request {} from {}: {why}",
-                m.id, m.from_name
+                m.id(),
+                m.from()
             ));
-            refuse(b, &cancels, &m, &agent_requests::refusal(&r.answers, &why)).await;
+            refuse(c, &cancels, &m, &agent_requests::refusal(&r.answers, &why)).await;
             return Served::Done;
         }
     };
@@ -1438,25 +1664,22 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
         Ok(w) => w,
         Err(why) => {
             finish(wt);
-            refuse(b, &cancels, &m, &agent_requests::refusal(&r.answers, &why)).await;
+            refuse(c, &cancels, &m, &agent_requests::refusal(&r.answers, &why)).await;
             return Served::Done;
         }
     };
     log(format!(
-        "local request {} from {} in {} ({}), worktree {} on {}",
-        m.id,
-        m.from_name,
+        "{} request {} from {} in {} ({}), worktree {} on {}",
+        m.via(),
+        m.id(),
+        m.from(),
         t.repo.name,
         t.repo.path.display(),
         wt.dir.display(),
         wt.branch
     ));
-    if let Some(b) = b {
-        let note = agent_requests::progress_note(&r.answers, &t, &wt, r.home());
-        let _ = b
-            .send("", BusKind::Progress, &note, Some(&m.id), m.hop)
-            .await;
-    }
+    let note = agent_requests::progress_note(&r.answers, &t, &wt, r.home());
+    c.progress(&m, &note).await;
     // Its own asks: what would ask goes to this request's sender, whatever
     // else runs.
     let asks = sh.opener.asks.child();
@@ -1508,10 +1731,10 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
     let (mut s, claim) = match opened {
         Ok(s) => s,
         Err(e) => {
-            log(format!("{} failed: {e:#}", m.id));
+            log(format!("{} failed: {e:#}", m.id()));
             finish(wt);
             refuse(
-                b,
+                c,
                 &cancels,
                 &m,
                 &format!("The agent couldn't start this request: {e:#}"),
@@ -1520,8 +1743,8 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
             return Served::Done;
         }
     };
-    log(format!("request {} runs in session {}", m.id, s.id));
-    s.set_bus(b.cloned());
+    log(format!("request {} runs in session {}", m.id(), s.id));
+    s.set_bus(c.b.clone());
     s.set_bus_place(Some(agent_requests::place_line(&t, &wt)));
     // A turn stopped at the step limit says to follow up in this
     // worktree, naming its repository unless it's the default (D117).
@@ -1530,7 +1753,23 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
         Some(wt.task.clone()),
         not_default.then(|| t.repo.name.clone()),
     );
-    let ended = run_turn(&mut s, &asks, b, &m, &mut stop).await;
+    // A tailbus frame has no place line (D110): the request's place is
+    // context on its session instead, in Telchar's words, outside the
+    // sender's message, and taken off after its turn.
+    let placed = matches!(m, Msg::Tailbus(_))
+        && sh
+            .store
+            .put_context(
+                &s.id,
+                PLACE_CONTEXT,
+                &serde_json::Value::String(agent_requests::place_line(&t, &wt)),
+            )
+            .map_err(|e| log(format!("couldn't give {} its place: {e:#}", m.id())))
+            .is_ok();
+    let ended = run_turn(&mut s, &asks, c, &m, &mut stop).await;
+    if placed {
+        let _ = sh.store.remove_context(&s.id, PLACE_CONTEXT);
+    }
     drop(s);
     drop(claim);
     finish(wt);
@@ -1542,16 +1781,17 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
 
 /// Run request (or other message) `m`'s turn in `s`, answering it, until
 /// it ends, its sender calls it off, or the agent stops. `asks` are the
-/// ones `s` asks with: they go to `m`'s sender while it runs.
+/// ones `s` asks with: they go to `m`'s sender while it runs, over the
+/// transport it came by.
 async fn run_turn(
     s: &mut Session,
-    asks: &bus::ask::Asks,
-    b: Option<&bus::Bus>,
-    m: &bus::Message,
+    asks: &Asking,
+    c: &Carry,
+    m: &Msg,
     stop: &mut Shutdown,
 ) -> Ended<()> {
     // A reply the model read meanwhile is handled: no turn (#407).
-    if taken(b, m) {
+    if c.taken(m) {
         log(read_already(m));
         return Ended::Done(());
     }
@@ -1559,8 +1799,8 @@ async fn run_turn(
     asks.begin(m);
     let cancels = asks.cancels();
     let called_off = async {
-        if m.kind == BusKind::Request {
-            cancels.wait(&m.id).await
+        if m.is_request() {
+            cancels.wait(m.carrier(), m.id()).await
         } else {
             std::future::pending().await
         }
@@ -1569,36 +1809,42 @@ async fn run_turn(
         biased;
         _ = stop.wait() => Ended::Stopping,
         _ = called_off => Ended::CalledOff,
-        r = s.prompt_from_bus(m, &mut sink) => Ended::Done(r),
+        r = async {
+            match m {
+                Msg::Bus(b) => s.prompt_from_bus(b, &mut sink).await,
+                Msg::Tailbus(t) => s.prompt_from_tailbus(t, &mut sink).await,
+            }
+        } => Ended::Done(r),
     };
     asks.end();
     match ended {
         Ended::Done(r) => {
             if let Err(e) = r {
                 let e = crate::claude_setup::without_terminal(e);
-                log(format!("{} failed: {e:#}", m.id));
+                log(format!("{} failed: {e:#}", m.id()));
             }
-            if let Some(b) = b {
-                let _ = b.ack(&m.id).await;
-            }
-            cancels.forget(&m.id);
+            c.ack(m).await;
+            cancels.forget(m.carrier(), m.id());
             Ended::Done(())
         }
-        // Nothing is answered: the cancel answered it.
+        // Nothing is answered: the cancel answered it (tailbus refuses an
+        // answer to a cancelled request).
         Ended::CalledOff => {
             log(format!(
                 "stopped request {}: {} called it off",
-                m.id, m.from_name
+                m.id(),
+                m.from()
             ));
-            if let Some(b) = b {
-                let _ = b.ack(&m.id).await;
+            if let Msg::Tailbus(t) = m {
+                s.mark_tailbus_answered(&t.id);
             }
-            cancels.forget(&m.id);
+            c.ack(m).await;
+            cancels.forget(m.carrier(), m.id());
             Ended::CalledOff
         }
         Ended::Stopping => {
-            if m.kind == BusKind::Request {
-                answer_with(b, m, SHUTTING_DOWN).await;
+            if m.is_request() {
+                c.answer(m, SHUTTING_DOWN).await;
             }
             Ended::Stopping
         }
@@ -1651,8 +1897,8 @@ impl Shutdown {
 mod tests {
     use super::{headless_args, refusal, serves};
 
-    fn message(id: &str, kind: super::BusKind, hop: u32) -> super::bus::Message {
-        super::bus::Message {
+    fn message(id: &str, kind: super::BusKind, hop: u32) -> super::Msg {
+        super::Msg::Bus(super::bus::Message {
             id: id.into(),
             kind,
             from: "ses_a".into(),
@@ -1668,7 +1914,7 @@ mod tests {
             from_kind: None,
             repo: None,
             task: None,
-        }
+        })
     }
 
     /// A clock a test moves by hand, and a limit reading it.
@@ -1684,13 +1930,13 @@ mod tests {
     }
 
     /// Screening that takes every request, with no repository.
-    fn take_all(_: &super::bus::Message) -> Result<Option<super::agent_requests::Target>, String> {
+    fn take_all(_: &super::Msg) -> Result<Option<super::agent_requests::Target>, String> {
         Ok(None)
     }
 
     /// The ids waiting.
     fn waiting(held: &super::Held) -> Vec<String> {
-        held.q.iter().map(|w| w.m.id.clone()).collect()
+        held.q.iter().map(|w| w.m.id().to_string()).collect()
     }
 
     /// D125: messages that start turns wait for the limit on turns from
@@ -1702,20 +1948,26 @@ mod tests {
         use super::relayed::limit::{MAX_TURNS, MAX_WAITING, WINDOW};
         use super::BusKind;
         let (limit, now) = hand_limit();
-        let cancels = super::bus::ask::Cancels::default();
+        let cancels = super::relayed::Cancels::default();
         let mut held = super::Held::default();
         for _ in 0..MAX_TURNS {
             limit.start();
         }
         let progress = message("p", BusKind::Progress, 0);
         assert_eq!(
-            held.arrive(None, &cancels, 0, progress.clone(), &take_all)
-                .await,
+            held.arrive(
+                &super::Carry::default(),
+                &cancels,
+                0,
+                progress.clone(),
+                &take_all
+            )
+            .await,
             Some(progress)
         );
         assert_eq!(
             held.arrive(
-                None,
+                &super::Carry::default(),
                 &cancels,
                 0,
                 message("far", BusKind::Request, 4),
@@ -1732,7 +1984,7 @@ mod tests {
                 BusKind::Response
             };
             held.arrive(
-                None,
+                &super::Carry::default(),
                 &cancels,
                 0,
                 message(&format!("m{i}"), kind, 1),
@@ -1743,7 +1995,7 @@ mod tests {
         assert_eq!(held.q.len(), MAX_WAITING - 1);
         // One waiting elsewhere (the agent's own line) fills it.
         held.arrive(
-            None,
+            &super::Carry::default(),
             &cancels,
             1,
             message("over", BusKind::Request, 1),
@@ -1756,7 +2008,7 @@ mod tests {
             "the 51st waiting isn't taken"
         );
         held.arrive(
-            None,
+            &super::Carry::default(),
             &cancels,
             0,
             message("last", BusKind::Request, 1),
@@ -1765,7 +2017,7 @@ mod tests {
         .await;
         assert_eq!(held.q.len(), MAX_WAITING);
         held.arrive(
-            None,
+            &super::Carry::default(),
             &cancels,
             0,
             message("past", BusKind::Response, 1),
@@ -1784,7 +2036,7 @@ mod tests {
         while let Some(w) = held.next(&limit) {
             assert!(w.waited, "it waited for room: checked again as it starts");
             limit.start();
-            started.push(w.m.id);
+            started.push(w.m.id().to_string());
         }
         assert_eq!(
             started.len(),
@@ -1796,7 +2048,7 @@ mod tests {
         *now.lock().unwrap() += WINDOW;
         while let Some(w) = held.next(&limit) {
             limit.start();
-            started.push(w.m.id);
+            started.push(w.m.id().to_string());
         }
         assert_eq!(started.len(), MAX_WAITING);
         assert_eq!(started.last().map(String::as_str), Some("last"));
@@ -1814,11 +2066,11 @@ mod tests {
         for _ in 0..MAX_TURNS {
             limit.start();
         }
-        let cancels = super::bus::ask::Cancels::default();
+        let cancels = super::relayed::Cancels::default();
         let mut held = super::Held::default();
         for i in 0..MAX_WAITING {
             held.arrive(
-                None,
+                &super::Carry::default(),
                 &cancels,
                 0,
                 message(&format!("r{i}"), BusKind::Request, 0),
@@ -1829,13 +2081,22 @@ mod tests {
         assert_eq!(held.q.len(), MAX_WAITING);
         // Not the agent's own: turned away.
         for (id, kind) in [("forged", BusKind::Response), ("req", BusKind::Request)] {
-            held.arrive(None, &cancels, 0, message(id, kind, 0), &take_all)
-                .await;
+            held.arrive(
+                &super::Carry::default(),
+                &cancels,
+                0,
+                message(id, kind, 0),
+                &take_all,
+            )
+            .await;
         }
         assert_eq!(held.q.len(), MAX_WAITING);
         let mut answer = message("answer", BusKind::Response, 1);
-        answer.reply_to = Some("our_request".into());
-        held.arrive(None, &cancels, 0, answer, &take_all).await;
+        if let super::Msg::Bus(a) = &mut answer {
+            a.reply_to = Some("our_request".into());
+        }
+        held.arrive(&super::Carry::default(), &cancels, 0, answer, &take_all)
+            .await;
         assert_eq!(held.q.len(), MAX_WAITING + 1, "it waits past the cap");
         assert_eq!(waiting(&held).last().map(String::as_str), Some("answer"));
         // It waits its turn under the rate, then starts after those before it.
@@ -1845,7 +2106,7 @@ mod tests {
             *now.lock().unwrap() += WINDOW;
             while let Some(w) = held.next(&limit) {
                 limit.start();
-                started.push(w.m.id);
+                started.push(w.m.id().to_string());
             }
         }
         assert_eq!(started.len(), MAX_WAITING + 1);
@@ -1864,15 +2125,14 @@ mod tests {
         for _ in 0..MAX_TURNS {
             limit.start();
         }
-        let cancels = super::bus::ask::Cancels::default();
+        let cancels = super::relayed::Cancels::default();
         let mut held = super::Held::default();
-        let refuse_all =
-            |_: &super::bus::Message| -> Result<Option<super::agent_requests::Target>, String> {
-                Err("Refused by the receiving session.".into())
-            };
+        let refuse_all = |_: &super::Msg| -> Result<Option<super::agent_requests::Target>, String> {
+            Err("Refused by the receiving session.".into())
+        };
         for i in 0..MAX_WAITING + 5 {
             held.arrive(
-                None,
+                &super::Carry::default(),
                 &cancels,
                 0,
                 message(&format!("r{i}"), BusKind::Request, 0),
@@ -1883,7 +2143,7 @@ mod tests {
         assert!(held.q.is_empty(), "refused on arrival: none waits");
         // A response isn't screened: it waits.
         held.arrive(
-            None,
+            &super::Carry::default(),
             &cancels,
             0,
             message("resp", BusKind::Response, 0),
@@ -1894,7 +2154,7 @@ mod tests {
         // Fill the line, cancel one: its place is free again.
         for i in 1..MAX_WAITING {
             held.arrive(
-                None,
+                &super::Carry::default(),
                 &cancels,
                 0,
                 message(&format!("w{i}"), BusKind::Request, 0),
@@ -1904,7 +2164,7 @@ mod tests {
         }
         assert_eq!(held.q.len(), MAX_WAITING);
         held.arrive(
-            None,
+            &super::Carry::default(),
             &cancels,
             0,
             message("late", BusKind::Request, 0),
@@ -1912,9 +2172,9 @@ mod tests {
         )
         .await;
         assert!(!waiting(&held).contains(&"late".to_string()));
-        cancels.cancel("w3");
+        cancels.cancel(&super::bus::Transport, "w3");
         held.arrive(
-            None,
+            &super::Carry::default(),
             &cancels,
             0,
             message("late2", BusKind::Request, 0),
@@ -1925,7 +2185,10 @@ mod tests {
         assert!(!ids.contains(&"w3".to_string()), "the cancelled one left");
         assert_eq!(ids.last().map(String::as_str), Some("late2"));
         assert_eq!(ids.len(), MAX_WAITING);
-        assert!(!cancels.is_cancelled("w3"), "forgotten once dealt with");
+        assert!(
+            !cancels.is_cancelled(&super::bus::Transport, "w3"),
+            "forgotten once dealt with"
+        );
     }
 
     /// D125: `Held::room` is done when the limit has room for what waits,
@@ -1936,7 +2199,7 @@ mod tests {
         use std::time::Duration;
         let at = std::time::Instant::now();
         let limit = super::relayed::Limit::with_clock(std::sync::Arc::new(move || at));
-        let cancels = super::bus::ask::Cancels::default();
+        let cancels = super::relayed::Cancels::default();
         let mut held = super::Held::default();
         for _ in 0..MAX_TURNS {
             limit.start();
@@ -1946,7 +2209,7 @@ mod tests {
             .await
             .is_err());
         held.arrive(
-            None,
+            &super::Carry::default(),
             &cancels,
             0,
             message("m", super::BusKind::Request, 0),
@@ -2042,5 +2305,100 @@ mod tests {
         assert!(!args(&["run", "hi"]));
         assert!(!args(&["--headless-x"]));
         assert!(!args(&["run", "--", "--headless"]));
+    }
+
+    fn tailbus_msg(id: &str, kind: telchar_core::tailbus_peer::Kind) -> super::Msg {
+        super::Msg::Tailbus(telchar_core::tailbus_peer::Incoming {
+            id: id.into(),
+            kind,
+            from: "coord@far-mac".into(),
+            to: "worker@this-mac".into(),
+            owner: None,
+            body: "go".into(),
+            reply_to: None,
+            expects_reply: true,
+            attachments: vec![],
+            ask: None,
+            answer: None,
+        })
+    }
+
+    /// D126 with D125: tailbus messages wait in the same line as the local
+    /// bus's, so the cap of 50 and the rate count both together; a tailbus
+    /// message carries no hop count, so it's never refused as too far
+    /// along a chain, where a bus one at the limit is.
+    #[tokio::test]
+    async fn both_transports_share_the_line_the_cap_and_the_rate() {
+        use super::relayed::limit::{MAX_TURNS, MAX_WAITING, WINDOW};
+        use super::BusKind;
+        use telchar_core::tailbus_peer::Kind;
+        let (limit, now) = hand_limit();
+        let cancels = super::relayed::Cancels::default();
+        let c = super::Carry::default();
+        let mut held = super::Held::default();
+        // Too far along on the bus: refused; tailbus: no count, it waits.
+        held.arrive(
+            &c,
+            &cancels,
+            0,
+            message("far", BusKind::Request, 4),
+            &take_all,
+        )
+        .await;
+        held.arrive(&c, &cancels, 0, tailbus_msg("t0", Kind::Request), &take_all)
+            .await;
+        assert_eq!(waiting(&held), vec!["t0"]);
+        for i in 1..MAX_WAITING {
+            let m = if i % 2 == 0 {
+                message(&format!("b{i}"), BusKind::Request, 0)
+            } else {
+                tailbus_msg(&format!("t{i}"), Kind::Request)
+            };
+            held.arrive(&c, &cancels, 0, m, &take_all).await;
+        }
+        assert_eq!(held.q.len(), MAX_WAITING);
+        // Full, over both: neither transport's next one waits.
+        held.arrive(
+            &c,
+            &cancels,
+            0,
+            tailbus_msg("t-over", Kind::Request),
+            &take_all,
+        )
+        .await;
+        held.arrive(
+            &c,
+            &cancels,
+            0,
+            message("b-over", BusKind::Request, 0),
+            &take_all,
+        )
+        .await;
+        held.arrive(
+            &c,
+            &cancels,
+            0,
+            tailbus_msg("n-over", Kind::Notice),
+            &take_all,
+        )
+        .await;
+        assert_eq!(held.q.len(), MAX_WAITING);
+        // A message that starts no turn is handed back, not held.
+        let p = tailbus_msg("p", Kind::Progress);
+        assert_eq!(
+            held.arrive(&c, &cancels, 0, p.clone(), &take_all).await,
+            Some(p)
+        );
+        // The rate covers both: 30 start, in arrival order, then none
+        // until the window passes.
+        let mut started = Vec::new();
+        while let Some(w) = held.next(&limit) {
+            limit.start();
+            started.push(w.m.id().to_string());
+        }
+        assert_eq!(started.len(), MAX_TURNS);
+        assert_eq!(&started[..3], ["t0", "t1", "b2"]);
+        *now.lock().unwrap() += WINDOW;
+        assert!(held.next(&limit).is_some());
     }
 }

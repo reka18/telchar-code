@@ -26,7 +26,15 @@ pub const MAX_AWAITED: usize = 1000;
 /// sees what the session recorded, and a front end that shows several
 /// sessions over one transport (the UI on tailbus) gives them one list.
 #[derive(Clone, Default)]
-pub struct Awaited(Arc<Mutex<VecDeque<(&'static str, String)>>>);
+pub struct Awaited(
+    Arc<Mutex<VecDeque<(&'static str, String)>>>,
+    /// Which session sent each request, when it said (D126, #410): kept
+    /// after its response comes, at most [`MAX_AWAITED`].
+    Arc<Mutex<VecDeque<SentBy>>>,
+);
+
+/// A request's transport, id and the session that sent it.
+type SentBy = (&'static str, String, String);
 
 impl std::fmt::Debug for Awaited {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -39,6 +47,29 @@ impl std::fmt::Debug for Awaited {
 impl Awaited {
     fn list(&self) -> std::sync::MutexGuard<'_, VecDeque<(&'static str, String)>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Request `id` went out on `transport`, sent by session `session`
+    /// ([`Awaited::sender`]).
+    pub fn sent_by(&self, transport: &dyn super::Transport, id: &str, session: &str) {
+        self.sent(transport, id);
+        let mut by = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        if by.len() >= MAX_AWAITED {
+            by.pop_front();
+        }
+        by.push_back((transport.name(), id.to_string(), session.to_string()));
+    }
+
+    /// The session that sent request `id` on `transport`, when it was
+    /// recorded with [`Awaited::sent_by`], its response come or not.
+    pub fn sender(&self, transport: &dyn super::Transport, id: &str) -> Option<String> {
+        self.1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|(t, i, _)| *t == transport.name() && i == id)
+            .map(|(_, _, s)| s.clone())
     }
 
     /// Request `id` went out on `transport`.
@@ -103,6 +134,22 @@ mod tests {
             "only once"
         );
         assert!(a.is_empty());
+    }
+
+    /// D126, #410: the session that sent a request is known after its
+    /// response came, on its own transport only.
+    #[test]
+    fn the_sender_of_a_request_is_kept() {
+        let a = Awaited::default();
+        a.sent_by(&crate::tailbus_peer::Transport, "01REQ", "ses_r1");
+        assert!(a.take(&crate::tailbus_peer::Transport, "01REQ"));
+        assert_eq!(
+            a.sender(&crate::tailbus_peer::Transport, "01REQ")
+                .as_deref(),
+            Some("ses_r1")
+        );
+        assert_eq!(a.sender(&crate::bus::Transport, "01REQ"), None);
+        assert_eq!(a.sender(&crate::tailbus_peer::Transport, "01X"), None);
     }
 
     /// The list is bounded: the oldest is forgotten first.

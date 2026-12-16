@@ -95,3 +95,135 @@ fn answers_stay_within_what_the_ask_offers() {
         json!({"reply_to": "q", "dismissed": true})
     );
 }
+
+/// D126: the asking side's permission ask offers once, session and
+/// reject, naming a command as one.
+#[test]
+fn a_permission_ask_offers_once_session_and_reject() {
+    let req = crate::permission::Request {
+        action: "shell".into(),
+        resources: vec!["make deploy".into()],
+        save: vec![],
+        title: "make deploy".into(),
+        access: None,
+    };
+    let a = permission_ask(&req, 42);
+    assert_eq!(
+        a,
+        json!({"expires_at": 42, "permission": {"action": "shell", "command": "make deploy", "offer": ["once", "session", "reject"]}})
+    );
+    assert_eq!(
+        ask_id("Sent to x: stored. Ask id: 01ASK7. The answer…"),
+        Some("01ASK7".into())
+    );
+    assert_eq!(ask_id("no id"), None);
+}
+
+/// D126: only an answer allows; a reject, a dismissal or anything else
+/// refuses, and the model is told why.
+#[test]
+fn only_an_answer_allows_and_the_rest_refuse_saying_why() {
+    assert_eq!(
+        reply_of(&json!({"reply": "once"}), "c@m"),
+        Reply::Once(None)
+    );
+    assert_eq!(
+        reply_of(&json!({"reply": "session"}), "c@m"),
+        Reply::Session(None)
+    );
+    for (a, said) in [
+        (json!({"reply": "reject"}), "declined"),
+        (json!({"dismissed": true}), "dismissed"),
+        (json!({"reply": "yes please"}), "couldn't read"),
+        (json!(null), "couldn't read"),
+    ] {
+        match reply_of(&a, "c@m") {
+            Reply::Reject(Some(why)) => assert!(why.contains(said) && why.contains("c@m"), "{why}"),
+            r => panic!("{a}: {r:?}"),
+        }
+    }
+    assert_eq!(
+        answers_of(&json!({"answers": [["a"], ["b", "c"]]}), 2),
+        Some(vec![
+            vec!["a".to_string()],
+            vec!["b".to_string(), "c".to_string()]
+        ])
+    );
+    assert_eq!(answers_of(&json!({"answers": [["a"]]}), 2), None);
+    assert_eq!(answers_of(&json!({"dismissed": true}), 1), None);
+}
+
+async fn asks() -> (Arc<Asks>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = crate::mcp::Mcp::connect(&crate::mcp::McpConfig::default(), dir.path()).await;
+    let a = Asks::new(
+        mcp,
+        "tailbus",
+        None,
+        "nobody",
+        Arc::default(),
+        crate::relayed::Answered::default(),
+    );
+    (a, dir)
+}
+
+fn answer_msg(id: &str, from: &str, reply_to: &str) -> Incoming {
+    Incoming {
+        id: id.into(),
+        kind: Kind::Answer,
+        from: from.into(),
+        to: "worker@m".into(),
+        owner: None,
+        body: String::new(),
+        reply_to: Some(reply_to.into()),
+        expects_reply: false,
+        attachments: vec![],
+        ask: None,
+        answer: Some(json!({"reply": "once"})),
+    }
+}
+
+/// D126: only the sender asked can answer an ask: another's answer is
+/// ignored, and the ask waits on for the right one.
+#[tokio::test]
+async fn an_answer_from_anyone_but_the_sender_asked_is_ignored() {
+    let (a, _dir) = asks().await;
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    a.waiting
+        .lock()
+        .unwrap()
+        .insert("01ASK1".into(), Slot::Waiting(tx, "coord@far".into()));
+    assert!(matches!(
+        a.deliver(&answer_msg("01A", "evil@near", "01ASK1")),
+        Delivered::Ignored(why) if why.contains("asked of coord@far")
+    ));
+    assert!(rx.try_recv().is_err(), "still waiting");
+    assert_eq!(
+        a.deliver(&answer_msg("01B", "coord@far", "01ASK1")),
+        Delivered::Taken
+    );
+    assert_eq!(rx.try_recv().unwrap(), json!({"reply": "once"}));
+    assert_eq!(a.deliver(&ask_msg(json!({}))), Delivered::NotAnswer);
+}
+
+/// D126: an answer that comes before its ask is registered is kept with
+/// its sender, at most EARLY_MAX, the oldest dropped first.
+#[tokio::test]
+async fn early_answers_keep_their_sender_and_the_newest() {
+    let (a, _dir) = asks().await;
+    for i in 0..EARLY_MAX + 3 {
+        a.deliver(&answer_msg(
+            &format!("01A{i}"),
+            "coord@far",
+            &format!("01ASK{i}"),
+        ));
+    }
+    let w = a.waiting.lock().unwrap();
+    assert_eq!(w.len(), EARLY_MAX);
+    assert!(!w.contains_key("01ASK0"), "the oldest went");
+    assert!(w.contains_key(&format!("01ASK{}", EARLY_MAX + 2)));
+    match w.get("01ASK5") {
+        Some(Slot::Early(_, from, _)) => assert_eq!(from, "coord@far"),
+        _ => panic!("kept"),
+    }
+}

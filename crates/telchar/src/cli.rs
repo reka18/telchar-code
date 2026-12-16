@@ -2018,6 +2018,9 @@ async fn run(cli: Cli) -> Result<()> {
                     },
                     state_home: None,
                     repos: None,
+                    // Only a `telchar headless` agent goes on tailbus
+                    // (D126); this one's `TAILBUS_AGENT` is gone already.
+                    tailbus: false,
                 },
             )
             .await

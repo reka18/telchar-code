@@ -18,6 +18,7 @@ fn spec() -> Spec {
             state: PathBuf::from("/Users/me/.local/state/telchar"),
             services: PathBuf::from("/Users/me/Library/LaunchAgents"),
         },
+        tailbus: None,
     }
 }
 
@@ -293,4 +294,85 @@ fn bad_names_and_settings_never_reach_the_service_manager() {
     assert!(install(&p, &s, &r).is_err());
     assert!(r.ran().is_empty());
     assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+}
+
+/// D126: an agent on tailbus runs with `TAILBUS_AGENT=NAME` in both
+/// service files; off, neither has it.
+#[test]
+fn the_service_sets_tailbus_agent_only_when_the_agent_is_on_tailbus() {
+    let off = spec();
+    for os in [Os::Mac, Os::Linux] {
+        let t = file_text(os, &off);
+        assert!(!t.contains("TAILBUS_AGENT"), "{os:?}:\n{t}");
+    }
+    let mut on = spec();
+    on.tailbus = Some("worker".into());
+    let plist = file_text(Os::Mac, &on);
+    assert!(
+        plist.contains("\t\t<key>TAILBUS_AGENT</key>\n\t\t<string>worker</string>\n"),
+        "{plist}"
+    );
+    let unit = file_text(Os::Linux, &on);
+    assert!(
+        unit.contains("Environment=\"TAILBUS_AGENT=worker\"\n"),
+        "{unit}"
+    );
+    // From the answers: on only when chosen.
+    let mut a = crate::agents::Answers::new("worker");
+    let layout = crate::agents::Layout::new(Path::new("/tmp/agents"), "worker").unwrap();
+    let user = off.user.clone();
+    if let Ok(s) = Spec::for_agent(&a, &layout, user.clone()) {
+        assert_eq!(s.tailbus, None);
+    }
+    a.tailbus = true;
+    if let Ok(s) = Spec::for_agent(&a, &layout, user) {
+        assert_eq!(s.tailbus.as_deref(), Some("worker"));
+    }
+}
+
+/// D126: turning tailbus on or off rewrites the service file; a running
+/// service is restarted to take it (launchd by bootout and bootstrap,
+/// systemd by a restart), a stopped one stays stopped.
+#[test]
+fn rewriting_the_service_restarts_it_only_when_it_runs() {
+    for os in [Os::Mac, Os::Linux] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = places(os, dir.path());
+        let mut s = spec();
+        s.tailbus = Some("worker".into());
+        let r = Rec::default();
+        rewrite(&p, &s, &r, false).unwrap();
+        let text = std::fs::read_to_string(p.file("worker")).unwrap();
+        assert!(text.contains("TAILBUS_AGENT"), "{os:?}");
+        let ran = r.ran();
+        assert!(
+            ran.iter().all(|c| !c.contains("bootstrap")
+                && !c.contains("restart")
+                && !c.contains("enable")),
+            "{os:?} stopped: {ran:?}"
+        );
+        s.tailbus = None;
+        let r = Rec::default();
+        rewrite(&p, &s, &r, true).unwrap();
+        let text = std::fs::read_to_string(p.file("worker")).unwrap();
+        assert!(!text.contains("TAILBUS_AGENT"), "{os:?}");
+        let ran = r.ran();
+        match os {
+            Os::Mac => {
+                assert!(
+                    ran.iter().any(|c| c.starts_with("launchctl bootout")),
+                    "{ran:?}"
+                );
+                assert!(
+                    ran.iter().any(|c| c.starts_with("launchctl bootstrap")),
+                    "{ran:?}"
+                );
+            }
+            Os::Linux => assert_eq!(
+                ran.last().map(String::as_str),
+                Some("systemctl --user restart telchar-agent-worker.service"),
+                "{ran:?}"
+            ),
+        }
+    }
 }

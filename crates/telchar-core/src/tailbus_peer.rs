@@ -858,6 +858,240 @@ pub fn answer_args(m: &Incoming, body: &str) -> Value {
     json!({"to": m.from, "body": body, "reply_to": m.id})
 }
 
+/// The arguments of the `msg_send` that sends `body` as a progress note on
+/// request `m`: shown to its sender, never its answer.
+pub fn progress_args(m: &Incoming, body: &str) -> Value {
+    json!({"to": m.from, "body": body, "reply_to": m.id, "progress": true})
+}
+
+/// Whether message `m`, which starts a turn, is turned away as it arrives
+/// (D125), with `waiting` messages from other agents waiting already over
+/// every transport: `Some((answer, line))`, the answer a request gets at
+/// once and the line the session shows. tailbus carries no hop count, so
+/// only the cap on messages waiting turns one away, and never a response
+/// naming a request this session sent, once (#397, `awaited`).
+pub fn arrival(
+    m: &Incoming,
+    awaited: Option<&crate::relayed::Awaited>,
+    waiting: usize,
+) -> Option<(String, String)> {
+    let own = m.kind == Kind::Response
+        && crate::relayed::own_response(&Transport, awaited, m.reply_to.as_deref());
+    crate::relayed::refuse_arrival(&m.from, m.kind.as_str(), None, waiting, own)
+}
+
+/// The most a front end waits, as it closes, for tailbus to take the
+/// answers to the requests still waiting (#397).
+pub const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A front end on tailbus closes (#397): each request in `waiting` that
+/// nothing answered yet (`answered`, shared by the sessions it ran) is
+/// answered at once with [`crate::relayed::CLOSED`] over `client`, so its
+/// sender isn't left waiting. Anything else waiting (a response, a notice)
+/// is dropped: nothing answers it. The answers go together, and this
+/// waits at most [`CLOSING_WAIT`] for them. The number answered.
+pub async fn answer_closed(
+    client: Option<&crate::mcp::Client>,
+    waiting: impl IntoIterator<Item = Incoming>,
+    answered: &crate::relayed::Answered,
+) -> usize {
+    let owed: Vec<Incoming> = waiting
+        .into_iter()
+        .filter(|m| m.kind == Kind::Request)
+        .filter(|m| answered.insert(&Transport, &m.id))
+        .collect();
+    let Some(c) = client else { return 0 };
+    if owed.is_empty() {
+        return 0;
+    }
+    let answers = futures_util::future::join_all(
+        owed.iter()
+            .map(|m| c.call_raw("msg_send", answer_args(m, crate::relayed::CLOSED))),
+    );
+    let _ = tokio::time::timeout(CLOSING_WAIT, answers).await;
+    owed.len()
+}
+
+/// What a tailbus request to a headless agent with repositories names
+/// (D110, D126): tailbus carries no field for it, so the first lines of
+/// the body may say `repo: NAME|PATH` and `task: NAME` (in any case, after
+/// any blank lines), each at most once, before anything else. A `PATH` is
+/// one on the agent's machine, and absolute. The rest of the body is the
+/// request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Named {
+    pub repo: Option<String>,
+    pub task: Option<String>,
+    /// The body without those lines.
+    pub rest: String,
+}
+
+/// The repository and task the first lines of `body` name ([`Named`]).
+/// The first line that is neither ends them. `Err` says why a line that
+/// looks like one isn't: an empty value, one named twice, or another
+/// spelling (`repository:`, `repo =`), so a mistyped line never quietly
+/// means the default repository.
+pub fn named(body: &str) -> Result<Named, String> {
+    let mut n = Named::default();
+    let mut lines = body.split_inclusive('\n').peekable();
+    let mut seen_any = false;
+    while let Some(raw) = lines.peek() {
+        let line = raw.trim_end_matches(['\n', '\r']);
+        if line.trim().is_empty() && !seen_any {
+            lines.next();
+            continue;
+        }
+        let lower = line.trim_start().to_ascii_lowercase();
+        let (key, value) = if let Some(v) = lower.strip_prefix("repo:") {
+            (
+                "repo",
+                &line.trim_start()[line.trim_start().len() - v.len()..],
+            )
+        } else if let Some(v) = lower.strip_prefix("task:") {
+            (
+                "task",
+                &line.trim_start()[line.trim_start().len() - v.len()..],
+            )
+        } else {
+            if looks_like_a_name_line(&lower) {
+                return Err(format!(
+                    "the line {:?} looks like it names a repository or task, but isn't `repo: NAME` or `task: NAME`",
+                    line.trim()
+                ));
+            }
+            break;
+        };
+        let slot = if key == "repo" {
+            &mut n.repo
+        } else {
+            &mut n.task
+        };
+        let v = value.trim();
+        if v.is_empty() {
+            return Err(format!("`{key}:` names nothing"));
+        }
+        if slot.is_some() {
+            return Err(format!("`{key}:` is given twice"));
+        }
+        *slot = Some(v.to_string());
+        seen_any = true;
+        lines.next();
+    }
+    n.rest = lines.collect();
+    Ok(n)
+}
+
+/// Whether a first line, lowercased, reads like a repository or task line
+/// in another spelling: `repo`, `repository`, `task` or `worktree` then
+/// `:` or `=`.
+fn looks_like_a_name_line(lower: &str) -> bool {
+    let t = lower.trim_start();
+    ["repository", "repo", "task", "worktree"].iter().any(|k| {
+        t.strip_prefix(k)
+            .map(str::trim_start)
+            .is_some_and(|r| r.starts_with(':') || r.starts_with('='))
+    })
+}
+
+/// tailbus on this machine, as `telchar headless` finds it (D126): its
+/// daemon answers, this machine's name on it, and the names live tailbus
+/// sessions hold here now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Here {
+    pub machine: String,
+    pub live: Vec<String>,
+}
+
+impl Here {
+    /// `name`'s address on tailbus: `name@machine`.
+    pub fn address(&self, name: &str) -> String {
+        format!("{name}@{}", self.machine)
+    }
+
+    /// Whether a live tailbus session on this machine holds `name`.
+    pub fn taken(&self, name: &str) -> bool {
+        self.live.iter().any(|n| n == name)
+    }
+}
+
+/// This machine's name from `tailbus status`'s first line, `tailbus
+/// VERSION on MACHINE (…)`.
+pub fn machine_of(status: &str) -> Option<String> {
+    let first = status.lines().next()?;
+    let rest = first.strip_prefix("tailbus ")?;
+    let (_, after) = rest.split_once(" on ")?;
+    let m = after.split_whitespace().next()?;
+    valid_name(m).then(|| m.to_string())
+}
+
+/// The names live sessions hold on this machine, from `tailbus peers
+/// --json`: entries with `this_machine` and `live` both true.
+pub fn live_here(peers: &Value) -> Vec<String> {
+    peers
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p.get("this_machine").and_then(Value::as_bool) == Some(true))
+        .filter(|p| p.get("live").and_then(Value::as_bool) == Some(true))
+        .filter_map(|p| p.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect()
+}
+
+/// How long `telchar headless` waits for each `tailbus` command.
+const LOOK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `bin ARGS`'s standard output when it exits 0 within [`LOOK_WAIT`];
+/// killed past it.
+fn look(bin: &str, args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    let mut c = std::process::Command::new(bin)
+        .args(args)
+        .env_remove(AGENT_ENV)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = c.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let start = std::time::Instant::now();
+    let ok = loop {
+        match c.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) if start.elapsed() < LOOK_WAIT => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            _ => {
+                let _ = c.kill();
+                let _ = c.wait();
+                break false;
+            }
+        }
+    };
+    // Killed, or failed: its output isn't waited for (a child of its own
+    // could hold the pipe open); the reader ends with the pipe.
+    if !ok {
+        return None;
+    }
+    reader.join().ok()
+}
+
+/// tailbus on this machine ([`Here`]), when [`bin`] is installed and its
+/// daemon answers `tailbus status`; `None` otherwise.
+pub fn here() -> Option<Here> {
+    let b = bin();
+    let machine = machine_of(&look(&b, &["status"])?)?;
+    let live = look(&b, &["peers", "--json"])
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .map(|v| live_here(&v))
+        .unwrap_or_default();
+    Some(Here { machine, live })
+}
+
 /// Whether a model's `msg_send` call (its `input`) answers request `id`:
 /// a reply to it that isn't a progress note.
 pub fn answers(input: &Value, id: &str) -> bool {

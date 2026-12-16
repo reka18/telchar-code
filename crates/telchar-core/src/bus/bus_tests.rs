@@ -1406,7 +1406,7 @@ mod asks {
         let asking3 = ask(&c3, shell("rm three"));
         let q3 = next(&mut two_rx).await;
         assert_eq!(q3.reply_to.as_deref(), Some(m3.id.as_str()));
-        a.asks.cancels().cancel(&m3.id);
+        a.asks.cancels().cancel(&crate::bus::Transport, &m3.id);
         let Reply::Reject(Some(why)) = asking3.await.unwrap() else {
             panic!()
         };
@@ -2372,7 +2372,7 @@ mod grants_and_cancels {
             (c.kind, c.reply_to.as_deref()),
             (Kind::Cancel, Some(rid.as_str()))
         );
-        asks.cancels().cancel(&rid);
+        asks.cancels().cancel(&crate::bus::Transport, &rid);
         let Reply::Reject(Some(why)) = asking.await.unwrap() else {
             panic!()
         };

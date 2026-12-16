@@ -6,7 +6,9 @@
 //! the local bus). Enter changes one
 //! (the wizard, with its answers), `r` changes its repositories (the
 //! wizard's repositories screen, then the review), `n` makes one, `s`
-//! starts or stops one, `l` shows its log, `u` removes one (its service;
+//! starts or stops one, `t` puts it on tailbus too or takes it off (D126:
+//! its answers and service file rewritten, the service restarted when it
+//! runs), `l` shows its log, `u` removes one (its service;
 //! its folder too only when the user says so, pruning every listed
 //! repository's worktrees), `R` refreshes.
 //!
@@ -42,6 +44,8 @@ pub struct AgentRow {
     /// Its requests running and waiting now, as its peer entry on the
     /// local bus says (D110): a count without its limit.
     pub requests: (u32, u32),
+    /// Also on tailbus (D126).
+    pub tailbus: bool,
     /// Why its answers couldn't be read.
     pub error: Option<String>,
 }
@@ -56,6 +60,11 @@ pub trait Sys {
     fn log(&self, name: &str) -> String;
     /// Remove its service, and its folder when `folder`.
     fn remove(&mut self, name: &str, folder: bool) -> Result<(), String>;
+    /// Put it on tailbus too, or take it off (D126): its answers saved,
+    /// its service file rewritten, and the service restarted when it
+    /// runs. `Err` says why not: tailbus isn't running here, or a live
+    /// tailbus session holds its name.
+    fn set_tailbus(&mut self, name: &str, on: bool) -> Result<(), String>;
 }
 
 /// The agents in `root`, with their services in `places`.
@@ -69,6 +78,9 @@ pub struct Agents<'a> {
     /// The running agents' requests (running, queued) by name: from the
     /// local bus ([`bus_requests`]), or a test's.
     pub requests: fn() -> std::collections::HashMap<String, (u32, u32)>,
+    /// tailbus on this machine (D126): [`telchar_core::tailbus_peer::here`],
+    /// or a test's.
+    pub tailbus: fn() -> Option<telchar_core::tailbus_peer::Here>,
 }
 
 /// The headless agents' requests running and waiting, by name, from their
@@ -169,12 +181,14 @@ impl Sys for Agents<'_> {
                     warnings: Vec::new(),
                     signing: String::new(),
                     requests: (0, 0),
+                    tailbus: false,
                     error: None,
                 };
                 match agents::load(&self.root, &name) {
                     Ok(a) => {
                         row.model = a.model_spec().unwrap_or_else(|| "Telchar's default".into());
                         row.folder = works_in(&a);
+                        row.tailbus = a.tailbus;
                         row.warnings = a
                             .repositories
                             .iter()
@@ -220,6 +234,33 @@ impl Sys for Agents<'_> {
             Ok(l) => super::save::log_tail(&l.log(), LOG_LINES),
             Err(e) => e,
         }
+    }
+
+    fn set_tailbus(&mut self, name: &str, on: bool) -> Result<(), String> {
+        let layout = Layout::new(&self.root, name)?;
+        let mut a = agents::load(&self.root, name)?;
+        if a.tailbus == on {
+            return Ok(());
+        }
+        if on {
+            let here = (self.tailbus)().ok_or(
+                "tailbus isn't running here: start its daemon (tailbus service), then try again",
+            )?;
+            if here.taken(name) {
+                return Err(format!(
+                    "{} is taken: a live tailbus session on this machine holds that name",
+                    here.address(name)
+                ));
+            }
+        }
+        a.tailbus = on;
+        agents::save_answers(&layout, &a)?;
+        let st = agent_service::status(&self.places, name, self.runner);
+        if st.installed {
+            let spec = agent_service::Spec::for_agent(&a, &layout, self.user_dirs.clone())?;
+            agent_service::rewrite(&self.places, &spec, self.runner, st.running)?;
+        }
+        Ok(())
     }
 
     fn remove(&mut self, name: &str, folder: bool) -> Result<(), String> {
@@ -280,6 +321,9 @@ pub enum Action {
     Edit(String),
     /// The wizard's repositories screen for this agent, then its review.
     Repos(String),
+    /// Put this agent on tailbus or take it off ([`Dash::tailbus`]), once
+    /// "Checking tailbus…" is shown.
+    Tailbus(String),
 }
 
 pub struct Dash {
@@ -383,6 +427,18 @@ impl Dash {
                     self.refresh(sys);
                 }
             }
+            Char('t') => {
+                if let Some(r) = self.current().cloned() {
+                    if let Some(e) = &r.error {
+                        self.note = format!("{} can't be changed: {e}", r.name);
+                    } else {
+                        // Looking for tailbus takes a moment: the loop says
+                        // so first, then calls [`Dash::tailbus`].
+                        self.note = "Checking tailbus…".into();
+                        return Action::Tailbus(r.name);
+                    }
+                }
+            }
             Char('l') => {
                 if let Some(r) = self.current() {
                     self.mode = Mode::Log {
@@ -400,6 +456,29 @@ impl Dash {
             _ => {}
         }
         Action::None
+    }
+
+    /// Put agent `name` on tailbus too, or take it off (D126), and say how
+    /// it went.
+    pub fn tailbus(&mut self, name: &str, sys: &mut dyn Sys) {
+        let Some(r) = self.rows.iter().find(|r| r.name == name).cloned() else {
+            return;
+        };
+        let on = !r.tailbus;
+        self.note = match sys.set_tailbus(&r.name, on) {
+            Ok(()) if on => format!(
+                "{} is on tailbus too{}: any peer on your tailnet can send it work and answer its asks.",
+                r.name,
+                if r.running { ", restarted" } else { "" }
+            ),
+            Ok(()) => format!(
+                "{} is off tailbus{}: the local bus only.",
+                r.name,
+                if r.running { ", restarted" } else { "" }
+            ),
+            Err(e) => format!("Couldn't change {}: {e}", r.name),
+        };
+        self.refresh(sys);
     }
 
     fn removing(&mut self, name: String, k: KeyEvent, sys: &mut dyn Sys) {
@@ -517,6 +596,9 @@ impl Dash {
             if r.running && r.error.is_none() {
                 s.push_str(&format!("  {}", requests_shown(r.requests)));
             }
+            if r.tailbus {
+                s.push_str("  · on tailbus");
+            }
             if !r.warnings.is_empty() {
                 s.push_str(&format!("  ! {}", r.warnings.join("; ")));
             }
@@ -538,7 +620,7 @@ impl Dash {
                 bold,
             )),
             _ => out.push(Line::styled(
-                "↑↓ move  Enter change  r repositories  n new  s start/stop  l log  u remove  R refresh  q quit".to_string(),
+                "↑↓ move  Enter change  r repositories  n new  s start/stop  t tailbus on/off  l log  u remove  R refresh  q quit".to_string(),
                 dim,
             )),
         }

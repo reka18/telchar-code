@@ -126,6 +126,9 @@ pub struct Spec {
     pub lang: String,
     /// The user's folders, passed to `telchar __agent`.
     pub user: crate::agents::UserDirs,
+    /// Its name on tailbus, when it's on there too (D126): the service
+    /// runs with `TAILBUS_AGENT` set to it.
+    pub tailbus: Option<String>,
 }
 
 impl Spec {
@@ -143,11 +146,12 @@ impl Spec {
             path: a.path.clone().unwrap_or(here.path),
             lang: here.lang,
             user,
+            tailbus: a.tailbus.then(|| a.name.clone()),
         })
     }
 
     fn env(&self) -> Vec<(&'static str, String)> {
-        vec![
+        let mut out = vec![
             ("PATH", self.path.clone()),
             ("LANG", self.lang.clone()),
             (
@@ -162,7 +166,13 @@ impl Spec {
                 crate::agents::USER_SERVICE_VAR,
                 self.user.services.display().to_string(),
             ),
-        ]
+        ];
+        // On tailbus under its name (D126); off, there's none, and
+        // `telchar __agent` removes any it inherits.
+        if let Some(n) = &self.tailbus {
+            out.push((crate::tailbus_peer::AGENT_ENV, n.clone()));
+        }
+        out
     }
 }
 
@@ -433,22 +443,7 @@ fn uid() -> u32 {
 /// Write `spec`'s service file (0644, as service managers expect, never
 /// through a symlink) and start the service.
 pub fn install(p: &Places, spec: &Spec, r: &dyn Runner) -> Result<PathBuf, String> {
-    if !crate::agents::valid_name(&spec.name) {
-        return Err(format!("{:?} can't name an agent", spec.name));
-    }
-    for v in [
-        spec.program.display().to_string(),
-        spec.log.display().to_string(),
-        spec.path.clone(),
-        spec.lang.clone(),
-    ] {
-        if v.chars().any(char::is_control) {
-            return Err("the service's settings can't hold control characters".into());
-        }
-    }
-    std::fs::create_dir_all(&p.dir).map_err(|e| format!("{}: {e}", p.dir.display()))?;
-    let file = p.file(&spec.name);
-    write_service_file(&file, file_text(p.os, spec).as_bytes())?;
+    let file = write(p, spec)?;
     for (i, c) in p.install_cmds(&spec.name).iter().enumerate() {
         // Unloading what isn't loaded fails; that's fine.
         let quiet = p.os == Os::Mac && i == 0;
@@ -457,6 +452,52 @@ pub fn install(p: &Places, spec: &Spec, r: &dyn Runner) -> Result<PathBuf, Strin
                 return Err(e);
             }
         }
+    }
+    Ok(file)
+}
+
+/// Write `spec`'s service file, checked first.
+fn write(p: &Places, spec: &Spec) -> Result<PathBuf, String> {
+    if !crate::agents::valid_name(&spec.name) {
+        return Err(format!("{:?} can't name an agent", spec.name));
+    }
+    for v in [
+        spec.program.display().to_string(),
+        spec.log.display().to_string(),
+        spec.path.clone(),
+        spec.lang.clone(),
+        spec.tailbus.clone().unwrap_or_default(),
+    ] {
+        if v.chars().any(char::is_control) {
+            return Err("the service's settings can't hold control characters".into());
+        }
+    }
+    std::fs::create_dir_all(&p.dir).map_err(|e| format!("{}: {e}", p.dir.display()))?;
+    let file = p.file(&spec.name);
+    write_service_file(&file, file_text(p.os, spec).as_bytes())?;
+    Ok(file)
+}
+
+/// Rewrite `spec`'s service file after a change to it (D126: tailbus
+/// turned on or off), and restart the service when `running`, so it runs
+/// with the new file; a stopped one stays stopped.
+pub fn rewrite(p: &Places, spec: &Spec, r: &dyn Runner, running: bool) -> Result<PathBuf, String> {
+    if running {
+        install(p, spec, r)?;
+        // systemd's `enable --now` leaves a running unit as it is.
+        if p.os == Os::Linux {
+            r.run(&cmd(&[
+                "systemctl",
+                "--user",
+                "restart",
+                &unit_name(&spec.name),
+            ]))?;
+        }
+        return Ok(p.file(&spec.name));
+    }
+    let file = write(p, spec)?;
+    if p.os == Os::Linux {
+        let _ = r.run(&cmd(&["systemctl", "--user", "daemon-reload"]));
     }
     Ok(file)
 }

@@ -6,8 +6,11 @@ text, then none (an empty msg_wait waits 0.2 s); with $FAKE_TAILBUS_TEXT_ONLY se
 an older tailbus does.
 
 An ask_send answers "Ask id: 01ASK<n>". Then, by $FAKE_TAILBUS_ON_ASK:
-a JSON answer is delivered as an "answer" message on the next msg_wait;
-"cancel" delivers a cancel of the request the ask was about instead;
+a JSON answer is delivered as an "answer" message on the next msg_wait,
+from the sender of the request the ask is about when the fake handed
+that request out (else helper@m), or from $FAKE_TAILBUS_ANSWER_FROM;
+"cancel" delivers a cancel of the request the ask was about instead,
+from that request's sender;
 unset, nothing comes back.
 
 $FAKE_TAILBUS_LATER (a JSON list) is handed out once, on a wait at least
@@ -33,6 +36,10 @@ ASK_DELAY = float(os.environ.get("FAKE_TAILBUS_ASK_DELAY", "0"))
 LATER = os.environ.get("FAKE_TAILBUS_LATER")
 FAIL = set(filter(None, os.environ.get("FAKE_TAILBUS_FAIL", "").split(",")))
 HOP = bool(os.environ.get("FAKE_TAILBUS_HOP"))
+ANSWER_FROM = os.environ.get("FAKE_TAILBUS_ANSWER_FROM")
+# Who sent each message handed out, by id: an ask's answer comes from
+# its request's sender.
+senders = {}
 taken_at = None
 later_taken = False
 queued = []
@@ -54,6 +61,13 @@ TOOLS = ["msg_send", "peer_list", "msg_inbox", "msg_thread", "msg_ack", "msg_can
 taken = False
 
 def take():
+    out = take_all()
+    for m in out:
+        if m.get("id") and m.get("from"):
+            senders[m["id"]] = m["from"]
+    return out
+
+def take_all():
     global taken, queued, taken_at, later_taken
     out, queued = queued, []
     if taken and LATER and not later_taken and time.time() - taken_at >= 2 and os.path.exists(LATER):
@@ -99,11 +113,12 @@ for line in sys.stdin:
             asks += 1
             ask_id = "01ASK%d" % asks
             if ON_ASK == "cancel":
-                queued.append({"id": "01CANCEL%d" % asks, "kind": "cancel", "from": "helper@m", "to": "api@m",
+                queued.append({"id": "01CANCEL%d" % asks, "kind": "cancel", "from": senders.get(args.get("reply_to"), "helper@m"), "to": "api@m",
                                "body": "", "reply_to": args.get("reply_to"), "expects_reply": False,
                                "ext": {"cancel": args.get("reply_to")}, "owner": None})
             elif ON_ASK:
-                queued.append({"id": "01ANS%d" % asks, "kind": "answer", "from": "helper@m", "to": "api@m",
+                who = ANSWER_FROM or senders.get(args.get("reply_to"), "helper@m")
+                queued.append({"id": "01ANS%d" % asks, "kind": "answer", "from": who, "to": "api@m",
                                "body": "", "reply_to": ask_id, "expects_reply": False,
                                "ext": {"answer": json.loads(ON_ASK)}, "owner": None})
             send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "Sent to helper@m: stored. Ask id: %s. The answer comes back as a message of kind \"answer\"." % ask_id}]}})

@@ -613,3 +613,109 @@ async fn an_attended_limit_of_one_sends_no_text_only_step() {
     close().await;
     check(&e.fake);
 }
+
+/// A fake `tailbus mcp` for one test: the fixture, logging every call to
+/// `log`.
+async fn fake_tailbus(
+    dir: &std::path::Path,
+) -> Option<(Arc<telchar_core::mcp::Mcp>, std::path::PathBuf)> {
+    let py = ["python3", "python"].into_iter().find(|p| {
+        std::process::Command::new(p)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })?;
+    use telchar_core::tailbus_peer as peer;
+    let fixture = format!(
+        "{}/tests/fixtures/tailbus_mcp.py",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bin = dir.join("tailbus");
+    telchar_test_support::write_executable(
+        &bin,
+        format!("#!/bin/sh\nexec {py} {fixture} \"$@\"\n"),
+    );
+    let log = dir.join("tailbus.jsonl");
+    let mut server = peer::server_config(bin.to_str().unwrap(), "worker", "none", "m");
+    if let telchar_core::mcp::ServerConfig::Local { environment, .. } = &mut server {
+        environment.insert("FAKE_TAILBUS_LOG".into(), log.display().to_string());
+    }
+    let mcp = telchar_core::mcp::Mcp::connect(&telchar_core::mcp::McpConfig::default(), dir).await;
+    let st = mcp.add(peer::SERVER, server).await;
+    assert!(
+        !matches!(st, telchar_core::mcp::Status::Failed(_)),
+        "{st:?}"
+    );
+    Some((mcp, log))
+}
+
+fn tailbus_sends(log: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["call"] == "msg_send")
+        .map(|e| e["args"].clone())
+        .collect()
+}
+
+/// D126 with D117: a headless agent's tailbus request whose turn Claude
+/// Code stopped at `--max-turns` is answered with the stop line first, as
+/// a local bus request is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tailbus_sender_sees_the_stop_line_too() {
+    let _serial = serial();
+    let e = start(vec![
+        guarded_startup(),
+        turn_with(vec![init(), text("Read half the files."), max_turns(5)]),
+        expect_interrupt(),
+    ]);
+    let Some((mcp, log)) = fake_tailbus(e.dir.path()).await else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let l = loaded(e.dir.path(), Some(5));
+    let mut o = options();
+    o.mcp = Some(mcp);
+    let mut s = Session::new(
+        &l,
+        e.dir.path().to_path_buf(),
+        o,
+        Arc::new(Fixed(Reply::Once(None))),
+        None,
+    )
+    .unwrap();
+    s.set_unattended(true);
+    s.set_tailbus_server(Some(telchar_core::tailbus_peer::SERVER.into()));
+    s.set_bus_follow_up(Some("fix".into()), Some("lib".into()));
+    let m = telchar_core::tailbus_peer::Incoming {
+        id: "01REQ".into(),
+        kind: telchar_core::tailbus_peer::Kind::Request,
+        from: "coord@far-mac".into(),
+        to: "worker@this-mac".into(),
+        owner: None,
+        body: "Read everything".into(),
+        reply_to: None,
+        expects_reply: true,
+        attachments: vec![],
+        ask: None,
+        answer: None,
+    };
+    let mut sink = Seen::default();
+    tokio::time::timeout(T, s.prompt_from_tailbus(&m, &mut sink))
+        .await
+        .expect("the turn finished")
+        .expect("a stop at the limit is no failure");
+    let answers: Vec<Value> = tailbus_sends(&log)
+        .into_iter()
+        .filter(|a| a["reply_to"] == "01REQ")
+        .collect();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(
+        answers[0]["body"],
+        "Stopped at the step limit (5 steps). Send a follow-up with task fix and repo lib to carry on.\n\nRead half the files."
+    );
+    drop(s);
+    close().await;
+    check(&e.fake);
+}

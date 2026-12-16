@@ -108,6 +108,13 @@ impl Limit {
 pub fn takes(waiting: usize) -> bool;
 pub fn waiting_line(waiting: usize, wait: Duration) -> String; // what the person sees
 
+// crates/telchar-core/src/relayed/asks.rs: where a turn's asks go (D126)
+pub trait Route: Asker + Questioner { fn serving(&self) -> bool; } // serves the running turn
+pub struct Router;                   // the session's asker and questioner over several routes
+impl Router {
+    pub fn new(routes: Vec<Arc<dyn Route>>) -> Arc<Router>; // the first answers when none serves
+}
+
 // crates/telchar-core/src/relayed/turn.rs: the running turn's marker (#336)
 pub struct Turn { /* private: made only by Turn::new */ }
 impl Turn {
@@ -745,14 +752,30 @@ use.
   queue, oldest first: call it wherever the session comes back or a turn
   ends (add your `_next` to it). `Ev::RelayedRoom` calls it when there is
   room, and tries again shortly when nothing could start then.
-- **The headless path** (`crates/telchar/src/headless.rs`), only if
-  headless agents should serve your transport: today they serve the local
-  bus alone. `screen` decides whether a request may run (who sent it, its
-  repository) and `serve_bus` runs it with `prompt_from_bus`; both read
-  the bus's own message (its repository and worktree, D110). A transport
-  headless agents should serve needs the same pair, and its messages go
-  through the agent's `Held` wait for the limit on turns (D125), one for
-  the agent as a whole.
+- **The headless path** (`crates/telchar/src/headless.rs`,
+  `headless_msg.rs`), only if headless agents should serve your
+  transport: they serve the local bus, and tailbus when the agent is on
+  it ([D126](../decisions/d126.md)). Add a variant to `headless_msg::Msg`
+  (its id, sender, kind, the repository and task it names, D110),
+  teach `Carry` to acknowledge, answer and send a progress note over your
+  transport and to say what `arrival` turns away (`relayed::refuse_arrival`
+  with the count it carried), and `run_turn` which `Session::prompt_*`
+  runs it. Its messages then go through the same `screen` (your
+  transport's intake action), the agent's one `Held` wait for the limit
+  on turns (D125), the queue of requests at once, and `closing` when the
+  agent stops (answer what waits if your carrier keeps nothing; tailbus
+  uses `tailbus_peer::answer_closed`, which the UI shares). A turn's asks
+  go to its sender through `relayed::asks::Router`: give your transport
+  a `relayed::asks::Route` (an asker and questioner that says when it
+  serves the running turn, as `bus::ask::Asks` and
+  `tailbus_asks::Asks` do) and add it to `headless_msg::Asking`. `Route`
+  carries no `begin` or `end`, since what a turn serves is the
+  transport's own message type: every transport provides them through
+  `Asking::begin` and `Asking::end`, which `run_turn` calls around each
+  turn, so a route serves exactly its own transport's turns. Only the
+  sender asked may answer an ask, and a cancel calls off a request only
+  on its own transport (`relayed::Cancels`, keyed as `Answered` is) and,
+  where the carrier delivers anyone's messages, only from its sender.
 - **State only your transport has** stays in its own fields, on
   `Session` where a turn needs it: the bus's handle (`bus`) and a headless
   agent's place line (`bus_place`); tailbus's MCP server
