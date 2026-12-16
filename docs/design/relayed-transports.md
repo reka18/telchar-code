@@ -60,6 +60,9 @@ pub trait Transport: Sync {
     // Which responses answer the session's own requests (#397); both default to "no".
     fn vouches_replies(&self) -> bool { false }
     fn mcp_sent(&self, session: &Session, call: &McpCall, result: &Value) -> Vec<String> { vec![] }
+    // Where a sent message is now (#408); both default to "none".
+    fn state_lookup(&self, session: &Session) -> Option<String> { None }
+    fn mcp_sends(&self, session: &Session, call: &McpCall) -> bool { false }
 }
 pub struct McpCall<'a> { pub server: &'a str, pub tool: &'a str, pub args: &'a Value }
 
@@ -461,7 +464,68 @@ names the bus's and tailbus's function that does it.
    Turns from the person are never counted or held up, and none of this
    changes anything for a person using Telchar without other agents.
 
-7. **Tests to copy.**
+7. **A message the model read starts no turn** (#407). If your model
+   can read messages itself (the local bus's `bus_wait`, and the replies
+   `bus_inbox` lists), whatever it read is handled: it must not also wait
+   in your queue for a turn of its own. Copies can be there already: a
+   reply delivered before a wait began went to the queue too. Take a
+   read reply only once the model has it: the bus holds what a read
+   returns provisionally, and the session commits it (`Reads::commit`,
+   then `Bus::taken`) after the step's results are saved, or releases it
+   if they never are (a stopped turn), so it starts its turn as before.
+   Sessions sharing one connection take only replies to their own
+   requests (`Bus::wait_mine`, `read_inbox`'s `mine`), and a headless
+   agent leaves a reply to a running request's session for it
+   (`Bus::claimant`). The TUI's `Runner::bus_purge_taken` (on arrival,
+   on a stop and before the next turn) and a headless agent's
+   `Held::purge`, its own-turn queue and `run_turn` drop the taken
+   ones. If only the runtime takes messages (tailbus's `msg_recv`
+   and `msg_wait`, hidden from the model, `RUNTIME_TOOLS`), and what the
+   model can list doesn't take them (`msg_inbox`), there's nothing to do.
+   Tests: `bus::bus_tests::replies_a_wait_returns_are_taken_though_incoming_has_them`,
+   `an_inbox_read_takes_only_its_own_replies_up_to_the_cap`,
+   `concurrent_waits_on_one_member_take_only_their_own_replies`, and, end
+   to end, `tui::answers_bus_wait_returned_start_no_turn_of_their_own`,
+   `replies_a_stopped_step_read_start_their_own_turns_once`,
+   `a_stop_after_reading_replies_holds_nothing_up`,
+   `headless::a_headless_agents_bus_wait_answers_start_no_turn_of_their_own`
+   and `parallel_requests_each_take_only_their_own_answer` in
+   `crates/telchar/tests/e2e/`.
+
+8. **Say where a sent message is now** (#408). What a send reports
+   ("delivered", tailbus's "stored") is where the message was then; a
+   model once told its user a reply hadn't arrived because its send had
+   said "stored", nearly two hours earlier. Every send's result ends with
+   `relayed::sent_note(lookup)`, the one line every transport shares:
+
+   > That status is a snapshot from sending: before telling your user
+   > whether a message arrived, look up its current state with LOOKUP (a
+   > response gets no reply, but is acknowledged once read).
+
+   Your transport offers the lookup: a tool the model can call to see
+   where one of its messages is now (delivered, read, answered), and
+   `Transport::state_lookup` names it as the model calls it, with how to
+   name the message (`"bus_inbox with its id"`, `"tailbus_msg_thread
+   with its id"`). If your carrier has no such tool, add one, or a
+   parameter to a tool it has, as the local bus added `id` to
+   `bus_inbox` (the broker's `status` request). If your send goes
+   through an MCP server's tool, implement `Transport::mcp_sends` (true
+   for any send, a reply included), and the session adds the note to its
+   result (`relayed::mcp_send_note`); look the tool up among those the
+   model is offered (`Session::permitted_mcp`), so a rule that denies it
+   leaves no pointer to it. If your send is a tool of Telchar's own, add
+   the note in its result yourself (`bus_send`). Don't put it in the
+   frame's instructions: a stored frame must rebuild byte for byte
+   (step 4). Name the lookup only when the model is offered it (the
+   local bus checks `bus_inbox` with `Session::offers`). Tests:
+   `bus::bus_tests::a_sender_looks_up_where_its_message_is_now`,
+   `relayed_turns::a_bus_sends_note_names_bus_inbox_only_when_it_is_offered`,
+   `a_failed_sends_result_gets_no_note`,
+   `a_sends_result_says_its_status_is_a_snapshot_and_where_to_look` in
+   `crates/telchar-core/tests/tailbus_peer.rs`, and the `bus_send` result
+   in `tui::a_run_asks_a_ui_session_over_the_bus_and_waits_for_its_answer`.
+
+9. **Tests to copy.**
    - Round trip: `relayed::tests::each_transport_gives_back_the_origin_it_had_live`
      (`recognise(framed(m))` equals `relayed(m)`), and a case for your
      transport there.

@@ -97,8 +97,12 @@ with its model and who pays for it, and can message it as
   ```
 
 - **The model's tailbus tools** are tailbus's own (`tailbus_msg_send`,
-  `tailbus_peer_list`, `tailbus_msg_inbox`, …). Taking or waiting for
-  messages, setting the model and asks are left to Telchar.
+  `tailbus_peer_list`, `tailbus_msg_inbox`, `tailbus_msg_thread`, …).
+  Taking or waiting for messages, setting the model and asks are left to
+  Telchar. A `tailbus_msg_send` result says where the message was as it
+  was sent ("stored", say); Telchar adds that this is a snapshot, to be
+  looked up again with `tailbus_msg_thread` before the model tells you
+  whether a message arrived.
 - **What peers see:** the model, kept up to date when you switch, and
   who pays: `api_key:<provider>`, `oauth_token:<provider>` for a
   subscription login, `third_party:bifrost` for Bifrost, or `none` for a

@@ -132,6 +132,11 @@ impl Runner {
             // For a session no longer shown: it comes back when that one is.
             return;
         }
+        // Copies of replies the model read don't count toward the cap.
+        self.bus_purge_taken();
+        if self.bus_taken(&m) {
+            return;
+        }
         match m.kind {
             Kind::Progress => {
                 let first = m.body.lines().next().unwrap_or("").to_string();
@@ -239,6 +244,27 @@ impl Runner {
         }
     }
 
+    /// Drop the replies waiting in the queue that the model read meanwhile
+    /// with `bus_wait` or `bus_inbox` (#407): handled already, they start
+    /// no turn, count toward no cap, and hold nothing up.
+    pub(super) fn bus_purge_taken(&mut self) {
+        if self.bus_queue.iter().any(|(_, q)| self.bus_taken(q)) {
+            let queue = std::mem::take(&mut self.bus_queue);
+            self.bus_queue = queue
+                .into_iter()
+                .filter(|(_, q)| !self.bus_taken(q))
+                .collect();
+            self.app.bus_waiting = self.bus_queue.len();
+        }
+    }
+
+    /// Whether the model already read reply `m` with `bus_wait` or
+    /// `bus_inbox` (#407): handled, so it starts no turn and isn't shown
+    /// again. A request is never taken that way.
+    fn bus_taken(&self, m: &Message) -> bool {
+        m.kind != Kind::Request && self.bus.as_ref().is_some_and(|b| b.taken(&m.id))
+    }
+
     /// A headless agent serving a request this session sent asks its user
     /// something (D101): shown with this session's own asker or
     /// questioner (on a phone with control of it too), whatever this
@@ -256,6 +282,7 @@ impl Runner {
 
     /// Start the next waiting message's turn, if the session is free.
     pub(super) fn bus_next(&mut self) {
+        self.bus_purge_taken();
         if self.app.busy
             || self.task.is_some()
             || self.stopping
@@ -381,6 +408,9 @@ impl Runner {
             }
         }
         self.bus_busy(false);
+        // Replies the model read before the stop are handled: they hold
+        // nothing up (#410).
+        self.bus_purge_taken();
         if !self.bus_queue.is_empty() {
             self.bus_paused = true;
             self.app.notice(format!(

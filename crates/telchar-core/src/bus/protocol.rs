@@ -314,6 +314,11 @@ pub enum Request {
     Ack {
         id: String,
     },
+    /// Where a message this session sent, or was sent, is now (#408):
+    /// answered with a [`Status`].
+    Status {
+        id: String,
+    },
     /// Stop or start taking new requests.
     Pause {
         on: bool,
@@ -326,6 +331,23 @@ pub enum Request {
         #[serde(default)]
         version: String,
     },
+}
+
+/// Where a message is now, as the broker's mailbox has it (#408): what a
+/// `status` request answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub id: String,
+    pub kind: Kind,
+    /// The name it was sent to, and the sender's.
+    pub to_name: String,
+    pub from_name: String,
+    /// `queued` (stored until its recipient opens), `delivered` (not yet
+    /// handled), or `acked` (handled: read, or its turn ran).
+    pub state: String,
+    /// For a request or ask: whether it has been answered.
+    #[serde(default)]
+    pub answered: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

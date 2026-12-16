@@ -62,7 +62,7 @@ pub enum State {
 }
 
 impl State {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             State::Queued => "queued",
             State::Delivered => "delivered",

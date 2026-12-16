@@ -39,8 +39,14 @@ pub fn spec(name: &str) -> (String, Value) {
             }),
         ),
         INBOX => (
-            "List the messages other sessions sent this one that haven't been handled yet: requests waiting for this session, and responses or progress notes on requests it sent.".into(),
-            json!({"type": "object", "properties": {}, "required": []}),
+            "List the messages other sessions sent this one that haven't been handled yet: requests waiting for this session, and responses or progress notes on requests it sent. A response or progress note listed is handled once you read it here, and doesn't arrive again. With `id`, show instead where that message (one you sent or got) is now: stored, delivered, or handled, and whether a request is answered.".into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "A message's id (from bus_send or a message you got): its current state, instead of the inbox."}
+                },
+                "required": []
+            }),
         ),
         WAIT => (
             "Wait for a response or progress note from another session, such as the answer to a request you sent with bus_send, instead of checking repeatedly. Returns as soon as one arrives, or after the timeout. A timeout only means nothing came yet: the request goes on, and you can wait again.".into(),
@@ -330,6 +336,90 @@ pub fn describe_inbox(list: &[Message]) -> String {
         .collect::<Vec<_>>()
         .join("\n\n")
 }
+
+/// The message `bus_inbox` is asked about, by `id` (#408).
+pub fn inbox_id(input: &Value) -> Option<&str> {
+    input
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Where a message is now, as `bus_inbox` with an `id` says (#408).
+pub fn describe_status(st: &crate::bus::protocol::Status) -> String {
+    let to = &st.to_name;
+    let state = match st.state.as_str() {
+        "queued" => format!("stored until {to} opens: not delivered yet"),
+        "delivered" => format!("delivered to {to}, not handled yet"),
+        _ => format!("delivered to {to} and handled (acknowledged)"),
+    };
+    let answered = match (&st.kind, st.answered) {
+        (Kind::Request | Kind::Ask, true) => ", and answered",
+        (Kind::Request | Kind::Ask, false) => ", not answered yet",
+        _ => "",
+    };
+    format!(
+        "{} {} from {}: {state}{answered}.",
+        st.kind.as_str(),
+        st.id,
+        st.from_name
+    )
+}
+
+/// The most replies one `bus_inbox` listing takes; the rest wait for the
+/// next (#410).
+pub const INBOX_TAKES: usize = 20;
+
+/// What `bus_inbox` tells the model ([`crate::bus::Bus::read_inbox`]):
+/// [`describe_inbox`], then a line for each thing it should know: a
+/// request listed waits for a turn of its own, so it isn't acted on twice
+/// (#407); replies to requests this session didn't send aren't its to
+/// take; more of its own replies wait for the next listing (#410). Its own
+/// replies listed are handled by being read.
+pub fn describe_read_inbox(read: &crate::bus::client::InboxRead) -> String {
+    let list = &read.list;
+    let mut out = if list.is_empty() && read.more == 0 {
+        describe_inbox(list)
+    } else {
+        list.iter()
+            .map(describe_message)
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let mut add = |line: String| {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&line);
+    };
+    if list.iter().any(|m| m.kind == Kind::Request) {
+        add(INBOX_REQUESTS.into());
+    }
+    if read.others > 0 {
+        add(format!(
+            "{} {} listed answer{} a request this session didn't send: not yours to take, {} still arrive{} where {} sent.",
+            read.others,
+            if read.others == 1 { "reply" } else { "replies" },
+            if read.others == 1 { "s" } else { "" },
+            if read.others == 1 { "it" } else { "they" },
+            if read.others == 1 { "s" } else { "" },
+            if read.others == 1 { "its request was" } else { "their requests were" },
+        ));
+    }
+    if read.more > 0 {
+        add(format!(
+            "{} more {} to your requests wait: call bus_inbox again to read them.",
+            read.more,
+            if read.more == 1 { "reply" } else { "replies" }
+        ));
+    }
+    out
+}
+
+/// The line after an inbox listing a request.
+pub const INBOX_REQUESTS: &str =
+    "Each request listed starts a turn of its own when this session is free: act on it then, not now.";
 
 #[cfg(test)]
 mod tests {

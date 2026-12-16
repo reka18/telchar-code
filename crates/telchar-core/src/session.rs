@@ -606,6 +606,11 @@ pub struct Session {
     bus: Option<crate::bus::Bus>,
     /// The bus tools the agent may use, offered once on the bus.
     bus_tools: Vec<Tool>,
+    /// The bus requests this session sent, whose replies alone its
+    /// model's reads take, and the replies a read took that the model
+    /// doesn't have yet: committed once the step's results are saved,
+    /// released if they never are (#407, #410).
+    bus_reads: crate::bus::client::Reads,
     /// The running turn, when a message from another agent started it,
     /// over any transport ([`crate::relayed::Turn`], #336): whose words
     /// its prompt is for auto mode, who sent it, where a reply goes.
@@ -1383,6 +1388,7 @@ impl Session {
             media_tools: [tool::image_generate::offered(config), false],
             bus: None,
             bus_tools,
+            bus_reads: Default::default(),
             relayed_turn: None,
             answered: Default::default(),
             relayed_limit: Default::default(),
@@ -1415,6 +1421,11 @@ impl Session {
 
     /// Put the session on the local bus (or take it off): its bus tools are
     /// offered from the next step. A subagent never is.
+    /// Whether the model is offered the tool `name` of Telchar's own.
+    pub(crate) fn offers(&self, name: &str) -> bool {
+        self.tools.iter().any(|t| t.name() == name)
+    }
+
     pub fn set_bus(&mut self, bus: Option<crate::bus::Bus>) {
         if self.parent.is_some() {
             return;
@@ -1869,9 +1880,26 @@ impl Session {
                 Ok(p) => (tb::describe_peers(&bus.session(), &p), false),
                 Err(e) => (format!("The bus didn't answer: {e}"), true),
             },
-            Tool::BusInbox => match bus.inbox(None).await {
-                Ok(list) => (tb::describe_inbox(&list), false),
-                Err(e) => (format!("The bus didn't answer: {e}"), true),
+            // Read here, a response or progress note is handled: it
+            // starts no turn of its own (#407).
+            Tool::BusInbox => match tb::inbox_id(input) {
+                // One message's state now (#408).
+                Some(id) => match bus.message_state(id).await {
+                    Ok(st) => (tb::describe_status(&st), false),
+                    Err(e) => (e, true),
+                },
+                None => match bus
+                    .read_inbox(&self.bus_reads.mine(), tb::INBOX_TAKES)
+                    .await
+                {
+                    Ok(read) => {
+                        for id in &read.taken {
+                            self.bus_reads.hold(&bus, &self.id, id);
+                        }
+                        (tb::describe_read_inbox(&read), false)
+                    }
+                    Err(e) => (format!("The bus didn't answer: {e}"), true),
+                },
             },
             Tool::BusWait => {
                 let secs = tb::wait_secs(input);
@@ -1879,8 +1907,14 @@ impl Session {
                     .get("reply_to")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty());
-                match bus.wait(Duration::from_secs(secs), re).await {
-                    Some(m) => (tb::describe_message(&m), false),
+                // Only a reply to a request this session sent, unless it
+                // names one (#410); taken once the model has it.
+                let mine = self.bus_reads.mine();
+                match bus.wait_mine(Duration::from_secs(secs), re, &mine).await {
+                    Some(m) => {
+                        self.bus_reads.hold(&bus, &self.id, &m.id);
+                        (tb::describe_message(&m), false)
+                    }
                     None => (format!("No reply arrived in {secs} seconds."), false),
                 }
             }
@@ -2008,6 +2042,13 @@ impl Session {
                 };
                 match sent {
                     Ok(sent) => {
+                        if s.kind == Kind::Request {
+                            for v in &sent {
+                                if let Some(id) = v["id"].as_str() {
+                                    self.bus_reads.sent(&bus, &self.id, id);
+                                }
+                            }
+                        }
                         if s.kind == Kind::Response {
                             if let Some(r) = &s.reply_to {
                                 self.note_relayed_answer(&crate::bus::Transport, r);
@@ -2032,6 +2073,13 @@ impl Session {
                         let mut out = lines.join("\n");
                         if s.kind == Kind::Request {
                             out.push_str("\nWait for the answer with bus_wait (reply_to the id above), or carry on and it will arrive as a message.");
+                        }
+                        // The status above is a snapshot (#408), when the
+                        // model can look it up.
+                        use crate::relayed::Transport as _;
+                        if let Some(lookup) = crate::bus::Transport.state_lookup(self) {
+                            out.push('\n');
+                            out.push_str(&crate::relayed::sent_note(&lookup));
                         }
                         (out, false)
                     }
@@ -4889,10 +4937,17 @@ impl Session {
                     media: Vec::new(),
                 });
             }
-            self.push_results(Message {
+            let pushed = self.push_results(Message {
                 role: Role::User,
                 parts: results,
-            })?;
+            });
+            // Replies the step's reads took reach the model only now: taken
+            // for good, or, unsaved, unhandled again (#410).
+            match &pushed {
+                Ok(()) => self.bus_reads.commit(),
+                Err(_) => self.bus_reads.release(),
+            }
+            pushed?;
             self.give_nearby_instructions(sink)?;
             if let Some(e) = failure {
                 return Err(e);
@@ -5649,7 +5704,7 @@ impl Session {
     /// MCP tools this agent may use: hidden when its rules deny the tool
     /// outright, by the name it is offered under or, for a tool renamed
     /// after a collision, by the shared name rules were written for.
-    fn permitted_mcp(&self) -> Vec<crate::mcp::McpTool> {
+    pub(crate) fn permitted_mcp(&self) -> Vec<crate::mcp::McpTool> {
         let rules = &self.agent.permissions;
         let denied = |name: &str| {
             crate::permission::evaluate(name, "*", rules) == crate::permission::Effect::Deny
@@ -6676,7 +6731,7 @@ impl Session {
         }
         let title = format!("Run MCP tool {name}");
         self.allowed(name, "*", title)?;
-        let raw = self
+        let mut raw = self
             .mcp
             .call_raw_for(name, args.clone(), self.questioner.clone(), Some(&self.id))
             .await
@@ -6690,6 +6745,15 @@ impl Session {
         };
         for (transport, id) in crate::relayed::mcp_sent(self, &call, &raw) {
             self.relayed_awaited.sent(transport, &id);
+        }
+        // A message sent to another agent: the status it reports is a
+        // snapshot, and the model is told where to look again (#408).
+        if raw.get("isError").and_then(|e| e.as_bool()) != Some(true) {
+            if let Some(note) = crate::relayed::mcp_send_note(self, &call) {
+                if let Some(content) = raw.get_mut("content").and_then(|c| c.as_array_mut()) {
+                    content.push(serde_json::json!({"type": "text", "text": note}));
+                }
+            }
         }
         Ok((raw, t.output_schema.is_some()))
     }

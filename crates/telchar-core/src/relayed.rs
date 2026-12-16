@@ -310,6 +310,52 @@ pub trait Transport: Sync {
         let _ = (session, call, result);
         Vec::new()
     }
+
+    /// The tool, as the model calls it, that looks up where a message this
+    /// session sent over this transport is now (#408), with how to name
+    /// the message: `None` (the default) when there is none. A send's
+    /// result says where the message was then, a snapshot; the model is
+    /// pointed here ([`sent_note`]) so it looks again before telling its
+    /// user whether the message arrived. The local bus: `bus_inbox` with
+    /// its id. Tailbus: its server's `msg_thread`.
+    fn state_lookup(&self, session: &crate::session::Session) -> Option<String> {
+        let _ = session;
+        None
+    }
+
+    /// Whether a model's successful MCP call `call` sent a message, of
+    /// any kind, over this transport (#408): `false` by default. Its
+    /// result gets [`sent_note`], with [`Transport::state_lookup`]. A
+    /// transport whose send is a tool of Telchar's own adds the note to
+    /// that tool's result itself. Tailbus: `msg_send` on its server.
+    fn mcp_sends(&self, session: &crate::session::Session, call: &McpCall<'_>) -> bool {
+        let _ = (session, call);
+        false
+    }
+}
+
+/// What the model is told after it sends a message to another agent
+/// (#408), whatever carried it: the status the send reported is as of
+/// sending, so before telling its user whether the message arrived it
+/// looks up where it is now with `lookup` ([`Transport::state_lookup`]).
+/// A response gets no reply, but is still acknowledged, which a model
+/// waiting for one took as never coming.
+pub fn sent_note(lookup: &str) -> String {
+    format!(
+        "That status is a snapshot from sending: before telling your user whether a message arrived, look up its current state with {lookup} (a response gets no reply, but is acknowledged once read)."
+    )
+}
+
+/// The note for the result of a successful MCP call `call` that sent a
+/// message over a transport in [`TRANSPORTS`] (#408): [`sent_note`] with
+/// that transport's [`Transport::state_lookup`]; `None` for any other
+/// call, or a transport with no lookup.
+pub fn mcp_send_note(session: &crate::session::Session, call: &McpCall<'_>) -> Option<String> {
+    all()
+        .into_iter()
+        .filter(|t| t.mcp_sends(session, call))
+        .find_map(|t| t.state_lookup(session))
+        .map(|l| sent_note(&l))
 }
 
 /// A model's call of an MCP server's tool, as [`Transport::mcp_reply`]

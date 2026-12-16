@@ -566,6 +566,29 @@ impl crate::relayed::Transport for Transport {
         args.as_object_mut()?.insert("hop".into(), hop.into());
         Some(args)
     }
+
+    /// The tailbus server's `msg_thread`, by the name the model calls it
+    /// (#408): the message, what it answers and its answers, each with
+    /// its state now. `None` when the model isn't offered one.
+    fn state_lookup(&self, session: &crate::session::Session) -> Option<String> {
+        let server = session.tailbus_server()?;
+        // As the model is offered it: not when a rule denies it.
+        session
+            .permitted_mcp()
+            .into_iter()
+            .find(|t| t.server == server && t.remote == "msg_thread")
+            .map(|t| format!("{} with its id", t.name))
+    }
+
+    /// Any `msg_send` on the session's tailbus server (#408): a request,
+    /// a response or a progress note.
+    fn mcp_sends(
+        &self,
+        session: &crate::session::Session,
+        call: &crate::relayed::McpCall<'_>,
+    ) -> bool {
+        session.tailbus_server() == Some(call.server) && call.tool == "msg_send"
+    }
 }
 
 /// The id of the request a successful `msg_send` sent, from its result:

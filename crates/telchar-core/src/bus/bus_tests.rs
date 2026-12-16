@@ -201,6 +201,281 @@ async fn a_message_to_a_closed_session_waits_for_it() {
     assert!(b.inbox(None).await.unwrap().is_empty());
 }
 
+/// Regression (#407): a reply delivered before a wait began goes to
+/// `incoming` too. The wait that returns it marks it taken, so whoever
+/// reads `incoming` starts no turn on it; each wait returns another.
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_a_wait_returns_are_taken_though_incoming_has_them() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let w = World::new().await;
+        let a = w.session("ses_a", "Asker", "/p").await;
+        let b = w.session("ses_b", "Helper", "/p").await;
+        let mut a_in = a.incoming().unwrap();
+        let mut b_in = b.incoming().unwrap();
+        let mut ids = Vec::new();
+        for q in ["one", "two", "three"] {
+            let sent = a.send("helper", Kind::Request, q, None, 0).await.unwrap();
+            ids.push(sent[0]["id"].as_str().unwrap().to_string());
+        }
+        for _ in 0..3 {
+            let r = next(&mut b_in).await;
+            b.send(
+                "",
+                Kind::Response,
+                &format!("re {}", r.body),
+                Some(&r.id),
+                0,
+            )
+            .await
+            .unwrap();
+            b.ack(&r.id).await.unwrap();
+        }
+        // All three reach `incoming`: no wait ran.
+        let mut queued = Vec::new();
+        for _ in 0..3 {
+            queued.push(next(&mut a_in).await);
+        }
+        assert!(queued.iter().all(|m| !a.taken(&m.id)));
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let m = a.wait(T, None).await.expect("a reply");
+            assert!(a.taken(&m.id), "{}", m.id);
+            got.push(m.id);
+        }
+        got.sort();
+        let mut want: Vec<String> = queued.iter().map(|m| m.id.clone()).collect();
+        want.sort();
+        assert_eq!(got, want, "each once");
+        assert!(a.wait(Duration::from_millis(200), None).await.is_none());
+        // Acknowledged (on its own, as the commit goes on).
+        let start = std::time::Instant::now();
+        while !a.inbox(None).await.unwrap().is_empty() {
+            assert!(start.elapsed() < T, "acknowledged");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // None comes to `incoming` again, nor any request is taken.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), a_in.recv())
+                .await
+                .is_err()
+        );
+        assert!(ids.iter().all(|id| !a.taken(id)));
+    })
+    .await
+    .expect("in time");
+}
+
+/// #407, #410: what `bus_inbox` lists is read. The replies to the
+/// session's own requests are taken, at most the cap at once, and only
+/// once committed; a reply to another request is listed, not taken; a
+/// request stays for its own turn. Released, they're unhandled again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inbox_read_takes_only_its_own_replies_up_to_the_cap() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let w = World::new().await;
+        let a = w.session("ses_a", "Asker", "/p").await;
+        let b = w.session("ses_b", "Helper", "/p").await;
+        let mut a_in = a.incoming().unwrap();
+        let mut b_in = b.incoming().unwrap();
+        let mut reqs = Vec::new();
+        for q in ["one", "two", "other's"] {
+            a.send("helper", Kind::Request, q, None, 0).await.unwrap();
+            reqs.push(next(&mut b_in).await);
+        }
+        let say = |kind, body: &'static str, r: &super::Message| {
+            let (b, id) = (b.clone(), r.id.clone());
+            async move { b.send("", kind, body, Some(&id), 0).await.unwrap() }
+        };
+        say(Kind::Progress, "halfway", &reqs[0]).await;
+        say(Kind::Response, "done one", &reqs[0]).await;
+        say(Kind::Response, "done two", &reqs[1]).await;
+        say(Kind::Response, "done other", &reqs[2]).await;
+        b.send("asker", Kind::Request, "a request back", None, 0)
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            next(&mut a_in).await;
+        }
+        let mine = vec![reqs[0].id.clone(), reqs[1].id.clone()];
+        let read = a.read_inbox(&mine, 2).await.unwrap();
+        let bodies: Vec<&str> = read.list.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(
+            bodies,
+            ["halfway", "done one", "done other", "a request back"]
+        );
+        assert_eq!((read.taken.len(), read.more, read.others), (2, 1, 1));
+        // Taken only once committed.
+        assert!(read.taken.iter().all(|id| !a.taken(id)));
+        a.commit(&read.taken);
+        assert!(read.taken.iter().all(|id| a.taken(id)));
+        let shown = crate::tool::bus::describe_read_inbox(&read);
+        assert!(shown.contains(crate::tool::bus::INBOX_REQUESTS), "{shown}");
+        assert!(
+            shown.contains("1 reply listed answers a request this session didn't send"),
+            "{shown}"
+        );
+        assert!(
+            shown.ends_with(
+                "1 more reply to your requests wait: call bus_inbox again to read them."
+            ),
+            "{shown}"
+        );
+        // The next read takes the one left; a release leaves it unhandled,
+        // and its copy in `incoming` is the only one.
+        let read = a.read_inbox(&mine, 2).await.unwrap();
+        assert_eq!((read.taken.len(), read.more), (1, 0));
+        a.release(&read.taken);
+        assert!(!a.taken(&read.taken[0]));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), a_in.recv())
+                .await
+                .is_err(),
+            "no second copy"
+        );
+        let again = a.read_inbox(&mine, 2).await.unwrap();
+        assert_eq!(again.taken, read.taken, "read again after the release");
+        assert!(
+            !crate::tool::bus::describe_read_inbox(&super::client::InboxRead::default())
+                .contains(crate::tool::bus::INBOX_REQUESTS)
+        );
+    })
+    .await
+    .expect("in time");
+}
+
+/// #410: two sessions share one member (a headless agent's requests);
+/// each one's wait takes only the replies to its own requests, whichever
+/// comes first. A reply a wait got alone, released, goes to `incoming`.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_waits_on_one_member_take_only_their_own_replies() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let w = World::new().await;
+        let a = w.session("ses_a", "Agent", "/p").await;
+        let b = w.session("ses_b", "Helper", "/p").await;
+        let mut a_in = a.incoming().unwrap();
+        let mut b_in = b.incoming().unwrap();
+        let one = a
+            .send("helper", Kind::Request, "one", None, 0)
+            .await
+            .unwrap();
+        let two = a
+            .send("helper", Kind::Request, "two", None, 0)
+            .await
+            .unwrap();
+        let ids: Vec<String> = [one, two]
+            .iter()
+            .map(|s| s[0]["id"].as_str().unwrap().to_string())
+            .collect();
+        let (r1, r2) = (next(&mut b_in).await, next(&mut b_in).await);
+        let wait = |mine: String| {
+            let a = a.clone();
+            tokio::spawn(async move { a.wait_mine(T, None, &[mine]).await })
+        };
+        let (w1, w2) = (wait(ids[0].clone()), wait(ids[1].clone()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The second's answer first.
+        b.send("", Kind::Response, "for two", Some(&r2.id), 0)
+            .await
+            .unwrap();
+        b.send("", Kind::Response, "for one", Some(&r1.id), 0)
+            .await
+            .unwrap();
+        let (g1, g2) = (w1.await.unwrap().unwrap(), w2.await.unwrap().unwrap());
+        assert_eq!((g1.body.as_str(), g2.body.as_str()), ("for one", "for two"));
+        // Given to the waits alone: nothing in `incoming` until released.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), a_in.recv())
+                .await
+                .is_err()
+        );
+        a.commit(std::slice::from_ref(&g1.id));
+        a.release(std::slice::from_ref(&g2.id));
+        let back = next(&mut a_in).await;
+        assert_eq!(back.id, g2.id);
+        assert!(a.taken(&g1.id) && !a.taken(&g2.id));
+    })
+    .await
+    .expect("in time");
+}
+
+/// #408: a sender looks up where its message is now: stored, delivered,
+/// handled, answered. Only the two sessions it's between can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sender_looks_up_where_its_message_is_now() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let w = World::new().await;
+        let a = w.session("ses_a", "Asker", "/p").await;
+        let b = w.session("ses_b", "Helper", "/p").await;
+        let c = w.session("ses_c", "Other", "/p").await;
+        let mut b_in = b.incoming().unwrap();
+        let sent = a.send("helper", Kind::Request, "q", None, 0).await.unwrap();
+        let id = sent[0]["id"].as_str().unwrap().to_string();
+        let r = next(&mut b_in).await;
+        let st = a.message_state(&id).await.unwrap();
+        assert_eq!((st.state.as_str(), st.answered), ("delivered", false));
+        assert_eq!(
+            (st.to_name.as_str(), st.from_name.as_str()),
+            ("helper", "asker")
+        );
+        let shown = crate::tool::bus::describe_status(&st);
+        assert!(
+            shown.contains("delivered to helper, not handled yet, not answered yet"),
+            "{shown}"
+        );
+        // Answered and handled.
+        let resp = b
+            .send("", Kind::Response, "a", Some(&r.id), 0)
+            .await
+            .unwrap();
+        b.ack(&r.id).await.unwrap();
+        let st = a.message_state(&id).await.unwrap();
+        assert_eq!((st.state.as_str(), st.answered), ("acked", true));
+        assert!(crate::tool::bus::describe_status(&st)
+            .ends_with("handled (acknowledged), and answered."));
+        // The response: the helper sees it delivered, then handled once read.
+        let rid = resp[0]["id"].as_str().unwrap().to_string();
+        let m = a.wait(T, Some(&id)).await.expect("the response");
+        assert_eq!(m.id, rid);
+        // The acknowledgement goes on its own.
+        let start = std::time::Instant::now();
+        let st = loop {
+            let st = b.message_state(&rid).await.unwrap();
+            if st.state == "acked" {
+                break st;
+            }
+            assert!(start.elapsed() < T, "{st:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let shown = crate::tool::bus::describe_status(&st);
+        assert!(
+            shown.starts_with(&format!(
+                "response {rid} from helper: delivered to asker and handled"
+            )),
+            "{shown}"
+        );
+        assert!(!shown.contains("answered"), "{shown}");
+        // A third session can't look, nor anyone at an unknown id.
+        let e = c.message_state(&id).await.unwrap_err();
+        assert!(e.contains("no message"), "{e}");
+        assert!(a.message_state("01NOPE").await.is_err());
+        // One for a closed session: stored, not delivered.
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sent = a
+            .send("other", Kind::Request, "later", None, 0)
+            .await
+            .unwrap();
+        let st = a
+            .message_state(sent[0]["id"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(st.state, "queued");
+        assert!(crate::tool::bus::describe_status(&st).contains("stored until other opens"));
+    })
+    .await
+    .expect("in time");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_gets_replies_but_not_requests() {
     let w = World::new().await;

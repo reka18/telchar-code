@@ -70,7 +70,15 @@ impl Default for Options {
 
 struct Waiter {
     reply_to: Option<String>,
+    /// With no `reply_to`: only replies to these requests ([`Bus::wait_mine`]).
+    mine: Option<Vec<String>>,
     tx: oneshot::Sender<Message>,
+}
+
+impl Waiter {
+    fn takes(&self, m: &Message) -> bool {
+        !self.tx.is_closed() && takes_mine(self.reply_to.as_deref(), self.mine.as_deref(), m)
+    }
 }
 
 struct Inner {
@@ -82,6 +90,18 @@ struct Inner {
     incoming_tx: mpsc::UnboundedSender<Message>,
     incoming_rx: Mutex<Option<mpsc::UnboundedReceiver<Message>>>,
     seen: Mutex<VecDeque<String>>,
+    /// Messages a model's read took ([`Bus::wait`], [`Bus::read_inbox`]),
+    /// most recent last: one may also be in [`Bus::incoming`], or in a
+    /// queue fed by it, and must start no turn there (#407).
+    taken: Mutex<VecDeque<String>>,
+    /// Replies a model's read returned that aren't committed yet
+    /// ([`Bus::commit`], [`Bus::release`]), each with whether a copy went
+    /// to [`Bus::incoming`] (#410).
+    provisional: Mutex<HashMap<String, (Message, bool)>>,
+    /// Requests a live session sent, by the session that sent them
+    /// ([`Bus::claim`]): a headless agent leaves a reply to one for that
+    /// session to read (#410).
+    claims: Mutex<HashMap<String, String>>,
     /// Requests this member sent headless agents, not yet answered, with
     /// the turn each was sent in: a stopped turn cancels its own (D101).
     outstanding: Mutex<HashMap<String, u64>>,
@@ -116,6 +136,9 @@ impl Bus {
             incoming_tx,
             incoming_rx: Mutex::new(Some(incoming_rx)),
             seen: Mutex::new(VecDeque::new()),
+            taken: Mutex::new(VecDeque::new()),
+            provisional: Mutex::new(HashMap::new()),
+            claims: Mutex::new(HashMap::new()),
             outstanding: Mutex::new(Default::default()),
             turn: Default::default(),
         });
@@ -337,12 +360,125 @@ impl Bus {
         done
     }
 
+    /// Whether a model already read message `id` ([`Bus::wait`],
+    /// [`Bus::read_inbox`]): it's handled, and starts no turn, wherever
+    /// else it waits (#407).
+    pub fn taken(&self, id: &str) -> bool {
+        self.inner.taken.lock().unwrap().iter().any(|t| t == id)
+    }
+
+    /// What `bus_inbox` shows the model: the messages to this session not
+    /// yet handled. The responses and progress notes among them that
+    /// answer requests in `mine` (those the reading session sent) are its
+    /// to read now, at most `cap` of them: each is returned in
+    /// [`InboxRead::taken`], taken provisionally, for the session to
+    /// [`Bus::commit`] once the model has them, or [`Bus::release`]
+    /// (#407, #410). The rest of its own replies are left for the next
+    /// read ([`InboxRead::more`]). Replies to other requests are listed
+    /// but not taken; a request stays for its own turn.
+    pub async fn read_inbox(&self, mine: &[String], cap: usize) -> Result<InboxRead, String> {
+        let all = self.inbox(None).await?;
+        let mut out = InboxRead::default();
+        for m in all {
+            let own = takes_mine(None, Some(mine), &m);
+            if own && out.taken.len() >= cap {
+                out.more += 1;
+                continue;
+            }
+            if own {
+                if self.hold(&m) {
+                    out.taken.push(m.id.clone());
+                }
+            } else if takes(None, &m) {
+                out.others += 1;
+            }
+            out.list.push(m);
+        }
+        Ok(out)
+    }
+
+    /// Hold `m`, which a model's read returned, until it is committed or
+    /// released; false if it is held or taken already.
+    fn hold(&self, m: &Message) -> bool {
+        if self.taken(&m.id) {
+            return false;
+        }
+        let mut p = self.inner.provisional.lock().unwrap();
+        if p.contains_key(&m.id) {
+            return false;
+        }
+        // Delivered here before: a copy went to `incoming`. Otherwise one
+        // arriving later is dropped as a repeat.
+        let copied = !remember(&self.inner, &m.id);
+        p.insert(m.id.clone(), (m.clone(), copied));
+        true
+    }
+
+    /// The replies `ids`, which a model read, reached it: handled,
+    /// acknowledged, and marked taken so they start no turn
+    /// ([`Bus::taken`]). The acknowledgement goes on its own, so a turn
+    /// stopped meanwhile can't leave one marked but unacknowledged.
+    pub fn commit(&self, ids: &[String]) {
+        for id in ids {
+            let held = self.inner.provisional.lock().unwrap().remove(id);
+            if let Some((m, _)) = held {
+                settled(&self.inner, &m);
+            }
+            take(&self.inner, id);
+            let b = self.clone();
+            let id = id.clone();
+            tokio::spawn(async move {
+                let _ = b.ack(&id).await;
+            });
+        }
+    }
+
+    /// The replies `ids`, which a model's read returned, never reached it
+    /// (its turn stopped first): each is unhandled again, and starts its
+    /// turn as any reply does. One whose only copy the read had goes to
+    /// [`Bus::incoming`].
+    pub fn release(&self, ids: &[String]) {
+        for id in ids {
+            let held = self.inner.provisional.lock().unwrap().remove(id);
+            if let Some((m, false)) = held {
+                let _ = self.inner.incoming_tx.send(m);
+            }
+        }
+    }
+
+    /// Request `id` was sent by `session`, which reads its replies itself
+    /// while it lives ([`Bus::claimant`]).
+    pub fn claim(&self, id: &str, session: &str) {
+        self.inner
+            .claims
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), session.to_string());
+    }
+
+    /// Request `id`'s sender no longer reads its replies.
+    pub fn unclaim(&self, id: &str) {
+        self.inner.claims.lock().unwrap().remove(id);
+    }
+
+    /// The live session that sent request `id`, when one claimed it.
+    pub fn claimant(&self, id: &str) -> Option<String> {
+        self.inner.claims.lock().unwrap().get(id).cloned()
+    }
+
     pub async fn inbox(&self, session: Option<&str>) -> Result<Vec<Message>, String> {
         let v = self
             .call(Request::Inbox {
                 session: session.map(str::to_string),
             })
             .await?;
+        serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+
+    /// Where message `id`, which this session sent or was sent, is now
+    /// (#408).
+    pub async fn message_state(&self, id: &str) -> Result<super::protocol::Status, String> {
+        let v = self.call(Request::Status { id: id.into() }).await?;
         serde_json::from_value(v).map_err(|e| e.to_string())
     }
 
@@ -416,39 +552,119 @@ impl Bus {
     /// handled once taken: acknowledged, and not also passed to
     /// [`Bus::incoming`].
     pub async fn wait(&self, timeout: Duration, reply_to: Option<&str>) -> Option<Message> {
+        let m = self.wait_for(timeout, reply_to, None).await?;
+        self.commit(std::slice::from_ref(&m.id));
+        Some(m)
+    }
+
+    /// [`Bus::wait`] for a model's `bus_wait`: with no `reply_to`, only a
+    /// reply to a request in `mine` (those its session sent), so sessions
+    /// sharing this member never take each other's (#410). What it returns
+    /// is taken provisionally: the session [`Bus::commit`]s it once the
+    /// model has it, or [`Bus::release`]s it.
+    pub async fn wait_mine(
+        &self,
+        timeout: Duration,
+        reply_to: Option<&str>,
+        mine: &[String],
+    ) -> Option<Message> {
+        self.wait_for(timeout, reply_to, Some(mine)).await
+    }
+
+    async fn wait_for(
+        &self,
+        timeout: Duration,
+        reply_to: Option<&str>,
+        mine: Option<&[String]>,
+    ) -> Option<Message> {
         let (tx, rx) = oneshot::channel();
         self.inner.waiters.lock().unwrap().push(Waiter {
             reply_to: reply_to.map(str::to_string),
+            mine: mine.map(<[String]>::to_vec),
             tx,
         });
-        // One that came before the wait began, and is still unhandled.
+        // A reply given to this wait but not read, because it timed out or
+        // was dropped, isn't lost: it goes to `incoming`.
+        let mut guard = WaitGuard {
+            rx: Some(rx),
+            bus: self.clone(),
+        };
+        // One that came before the wait began, and is still unhandled
+        // (#407): a copy went to `incoming` too.
         if let Ok(pending) = self.inbox(None).await {
-            if let Some(m) = pending.into_iter().find(|m| takes(reply_to, m)) {
-                settled(&self.inner, &m);
-                self.inner
-                    .waiters
-                    .lock()
-                    .unwrap()
-                    .retain(|w| !w.tx.is_closed());
-                let _ = self.ack(&m.id).await;
-                remember(&self.inner, &m.id);
-                return Some(m);
+            for m in pending {
+                if takes_mine(reply_to, mine, &m) && self.hold(&m) {
+                    return Some(m);
+                }
             }
         }
+        let rx = guard.rx.as_mut().expect("set above");
         let r = tokio::time::timeout(timeout, rx)
             .await
             .ok()
             .and_then(Result::ok);
+        guard.rx = None;
         self.inner
             .waiters
             .lock()
             .unwrap()
             .retain(|w| !w.tx.is_closed());
-        if let Some(m) = &r {
-            let _ = self.ack(&m.id).await;
-        }
-        r
+        let m = r?;
+        // Given to this wait alone: no copy in `incoming`.
+        self.inner
+            .provisional
+            .lock()
+            .unwrap()
+            .insert(m.id.clone(), (m.clone(), false));
+        Some(m)
     }
+}
+
+/// A wait's receiver until the wait returns: dropped with a reply in it
+/// (the wait timed out as the reply came, or its turn stopped), the reply
+/// goes to [`Bus::incoming`], unless a read holds or took it.
+struct WaitGuard {
+    rx: Option<oneshot::Receiver<Message>>,
+    bus: Bus,
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        let Some(mut rx) = self.rx.take() else { return };
+        rx.close();
+        if let Ok(m) = rx.try_recv() {
+            let held = self
+                .bus
+                .inner
+                .provisional
+                .lock()
+                .unwrap()
+                .contains_key(&m.id);
+            if !held && !self.bus.taken(&m.id) {
+                let _ = self.bus.inner.incoming_tx.send(m);
+            }
+        }
+        self.bus
+            .inner
+            .waiters
+            .lock()
+            .unwrap()
+            .retain(|w| !w.tx.is_closed());
+    }
+}
+
+/// What [`Bus::read_inbox`] read.
+#[derive(Clone, Debug, Default)]
+pub struct InboxRead {
+    /// What to show the model.
+    pub list: Vec<Message>,
+    /// The replies taken provisionally, to commit or release.
+    pub taken: Vec<String>,
+    /// The reading session's own replies left for the next read.
+    pub more: usize,
+    /// Replies listed that answer requests the session didn't send: not
+    /// taken.
+    pub others: usize,
 }
 
 /// What [`Bus::update`] changes.
@@ -479,6 +695,18 @@ fn remember(inner: &Inner, id: &str) -> bool {
     true
 }
 
+/// Mark `id` taken by a model's read ([`Bus::taken`]).
+fn take(inner: &Inner, id: &str) {
+    let mut taken = inner.taken.lock().unwrap();
+    if taken.iter().any(|t| t == id) {
+        return;
+    }
+    taken.push_back(id.to_string());
+    while taken.len() > SEEN {
+        taken.pop_front();
+    }
+}
+
 /// Whether a wait for replies (to `reply_to` when given) takes `m`: a
 /// response or progress note, or an answer to exactly the ask it waits
 /// on. An ask, and an answer to anything else, go to `incoming`, so a
@@ -491,6 +719,14 @@ fn takes(reply_to: Option<&str>, m: &Message) -> bool {
             reply_to.is_none_or(|r| m.reply_to.as_deref() == Some(r))
         }
     }
+}
+
+/// [`takes`], and with no `reply_to`, `mine` given, only a reply to one of
+/// those requests (#410).
+fn takes_mine(reply_to: Option<&str>, mine: Option<&[String]>, m: &Message) -> bool {
+    takes(reply_to, m)
+        && (reply_to.is_some()
+            || mine.is_none_or(|mine| m.reply_to.as_ref().is_some_and(|r| mine.contains(r))))
 }
 
 /// A response settles the outstanding request it answers.
@@ -510,9 +746,7 @@ fn dispatch(inner: &Inner, m: Message) {
     settled(inner, &m);
     if m.kind != Kind::Request {
         let mut waiters = inner.waiters.lock().unwrap();
-        let i = waiters
-            .iter()
-            .position(|w| !w.tx.is_closed() && takes(w.reply_to.as_deref(), &m));
+        let i = waiters.iter().position(|w| w.takes(&m));
         if let Some(i) = i {
             let w = waiters.remove(i);
             if let Err(m) = w.tx.send(m) {
@@ -853,4 +1087,83 @@ pub fn session_member(
 /// A made-up id for an observer.
 pub fn transient_id(prefix: &str) -> String {
     format!("{prefix}-{}-{}", now_ms(), crate::paths::random_token(6))
+}
+
+/// The most requests a session remembers sending ([`Reads::mine`]).
+const MINE: usize = 512;
+
+/// A session's own side of reading the bus (#407, #410): the requests it
+/// sent, which it claims while it lives ([`Bus::claim`]) and whose
+/// replies alone its model's reads take, and the replies a read took that
+/// aren't committed yet. Dropped, as when its turn is stopped and the
+/// session thrown away, it releases what it holds and its claims.
+#[derive(Default)]
+pub struct Reads {
+    bus: Option<Bus>,
+    session: String,
+    mine: VecDeque<String>,
+    held: Vec<String>,
+}
+
+impl Reads {
+    /// The requests sent, oldest first.
+    pub fn mine(&self) -> Vec<String> {
+        self.mine.iter().cloned().collect()
+    }
+
+    fn use_bus(&mut self, bus: &Bus, session: &str) {
+        if self.bus.is_none() {
+            self.bus = Some(bus.clone());
+        }
+        self.session = session.to_string();
+    }
+
+    /// Request `id` went out from `session` over `bus`.
+    pub fn sent(&mut self, bus: &Bus, session: &str, id: &str) {
+        self.use_bus(bus, session);
+        bus.claim(id, session);
+        self.mine.push_back(id.to_string());
+        while self.mine.len() > MINE {
+            if let Some(old) = self.mine.pop_front() {
+                bus.unclaim(&old);
+            }
+        }
+    }
+
+    /// Reply `id`, taken provisionally by a read over `bus`.
+    pub fn hold(&mut self, bus: &Bus, session: &str, id: &str) {
+        self.use_bus(bus, session);
+        self.held.push(id.to_string());
+    }
+
+    /// What the reads took reached the model: committed ([`Bus::commit`]).
+    pub fn commit(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        if let (Some(b), false) = (&self.bus, held.is_empty()) {
+            b.commit(&held);
+        }
+    }
+
+    /// What the reads took never reached the model: released
+    /// ([`Bus::release`]).
+    pub fn release(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        if let (Some(b), false) = (&self.bus, held.is_empty()) {
+            b.release(&held);
+        }
+    }
+}
+
+impl Drop for Reads {
+    fn drop(&mut self) {
+        self.release();
+        if let Some(b) = &self.bus {
+            for id in &self.mine {
+                // Only this session's claim: a later one may have taken it.
+                if b.claimant(id).as_deref() == Some(self.session.as_str()) {
+                    b.unclaim(id);
+                }
+            }
+        }
+    }
 }

@@ -562,9 +562,17 @@ impl Held {
         None
     }
 
-    /// Drop the requests waiting here that their senders called off: each
-    /// gives its place back.
+    /// Drop the requests waiting here that their senders called off, and
+    /// the replies the agent's model read meanwhile with `bus_wait` or
+    /// `bus_inbox` (#407): each gives its place back.
     async fn purge(&mut self, b: Option<&bus::Bus>, cancels: &bus::ask::Cancels) {
+        self.q.retain(|w| {
+            let read = taken(b, &w.m);
+            if read {
+                log(read_already(&w.m));
+            }
+            !read
+        });
         let (gone, kept): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut self.q)
             .into_iter()
             .partition(|w| w.m.kind == BusKind::Request && cancels.is_cancelled(&w.m.id));
@@ -617,6 +625,30 @@ impl Held {
             ));
         }
     }
+}
+
+/// Whether the agent's model already read reply `m` with `bus_wait` or
+/// `bus_inbox` (#407): it's handled, and starts no turn. A request never
+/// is.
+fn taken(b: Option<&bus::Bus>, m: &bus::Message) -> bool {
+    m.kind != BusKind::Request && b.is_some_and(|b| b.taken(&m.id))
+}
+
+/// The live session other than `own` that sent the request reply `m`
+/// answers, and reads its replies itself (#410), if any.
+fn claimed_elsewhere(b: Option<&bus::Bus>, m: &bus::Message, own: &str) -> Option<String> {
+    let by = b?.claimant(m.reply_to.as_deref()?)?;
+    (by != own).then_some(by)
+}
+
+/// The log's line for a reply [`taken`] skips.
+fn read_already(m: &bus::Message) -> String {
+    format!(
+        "{} {} from {} was read with bus_wait or bus_inbox: no turn of its own",
+        m.kind.as_str(),
+        m.id,
+        m.from_name
+    )
 }
 
 /// A request its sender called off before it started: marked handled and
@@ -772,22 +804,52 @@ async fn serve_parallel(
     let own_id = s.id.clone();
     let mut own: Option<Session> = Some(s);
     let mut own_waiting: std::collections::VecDeque<bus::Message> = Default::default();
+    // Replies to requests a request's session sent, left for that session
+    // to read while it runs (#410); one it didn't read runs in the agent's
+    // own session once it's done, as any reply does.
+    let mut parked: Vec<bus::Message> = Vec::new();
     // Requests and responses wait here for the limit on turns from other
-    // agents (D125), for the agent as a whole, once screened: its
-    // requests run in sessions of their own, so each counts as it leaves
-    // the wait.
+    // agents (D125), for the agent as a whole, once screened: a request
+    // counts as it leaves the wait (it runs in a session of its own), a
+    // reply as its turn starts in the agent's own session.
     let limit = telchar_core::relayed::Limit::default();
     let mut held = Held::default();
     let screen_repo = |m: &bus::Message| screen(&sh.name, &receive_gate, Some(&sh.repos), m);
     publish(&sh, &q).await;
     loop {
         held.purge(sh.b.as_ref(), &cancels).await;
+        // Replies a session's model read meanwhile are handled (#407),
+        // and a parked one whose session is done runs as any reply does.
+        let read = |m: &bus::Message| {
+            let t = taken(sh.b.as_ref(), m);
+            if t {
+                log(read_already(m));
+            }
+            !t
+        };
+        own_waiting.retain(read);
+        parked.retain(read);
+        let (go, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut parked)
+            .into_iter()
+            .partition(|m| claimed_elsewhere(sh.b.as_ref(), m, &own_id).is_none());
+        parked = stay;
+        own_waiting.extend(go);
         while let Some(Waiting { m, target, waited }) = held.next(&limit) {
-            limit.start();
             if m.kind != BusKind::Request {
-                own_waiting.push_back(m);
+                if let Some(by) = claimed_elsewhere(sh.b.as_ref(), &m, &own_id) {
+                    log(format!(
+                        "{} {} from {} is for session {by}, which sent its request",
+                        m.kind.as_str(),
+                        m.id,
+                        m.from_name
+                    ));
+                    parked.push(m);
+                } else {
+                    own_waiting.push_back(m);
+                }
                 continue;
             }
+            limit.start();
             if cancels.is_cancelled(&m.id) {
                 dropped(sh.b.as_ref(), &cancels, &m).await;
                 continue;
@@ -819,9 +881,15 @@ async fn serve_parallel(
         }
         // The agent's own turns, one at a time, when its session is free
         // (a request may run in it: the default repository's, adopted).
-        if own.is_some() && !own_waiting.is_empty() {
+        // Under the limit on turns from other agents (D125).
+        let own_wait = (own.is_some() && !own_waiting.is_empty())
+            .then(|| limit.wait())
+            .flatten();
+        if own.is_some() && !own_waiting.is_empty() && own_wait.is_none() {
             if let Some(claim) = Claimed::take(&sh.sessions, &own_id) {
                 let m = own_waiting.pop_front().expect("not empty");
+                // Its turn starts now: counted now (D125).
+                limit.start();
                 let mut s = own.take().expect("is some");
                 let (sh2, mut stop2) = (sh.clone(), stop.clone());
                 let h = tasks.spawn(async move {
@@ -872,6 +940,7 @@ async fn serve_parallel(
                 },
             },
             _ = held.room(&limit) => {}
+            _ = tokio::time::sleep(own_wait.unwrap_or_default()), if own_wait.is_some() => {}
             Some(id) = cancel_rx.recv() => {
                 // One waiting for room gives its place back.
                 held.purge(sh.b.as_ref(), &cancels).await;
@@ -1481,6 +1550,11 @@ async fn run_turn(
     m: &bus::Message,
     stop: &mut Shutdown,
 ) -> Ended<()> {
+    // A reply the model read meanwhile is handled: no turn (#407).
+    if taken(b, m) {
+        log(read_already(m));
+        return Ended::Done(());
+    }
     let mut sink = Quiet;
     asks.begin(m);
     let cancels = asks.cancels();

@@ -203,8 +203,17 @@ Two sessions could keep sending each other requests. To stop that:
 |---|---|
 | `bus_peers` | Lists live sessions: name, id, project, agent, model, busy or idle |
 | `bus_send` | Sends a request, a progress note or a response (`to`, `kind`, `body`, `reply_to`) |
-| `bus_inbox` | Lists messages that haven't been handled |
-| `bus_wait` | Waits up to a given time for a message, optionally one in reply to a given request |
+| `bus_inbox` | Lists messages that haven't been handled. The responses and progress notes it lists that answer this session's own requests are handled by being read, at most 20 a listing (the rest wait for the next); replies to other requests are listed, not taken. With `id`, shows where one message this session sent or got is now (the broker's `status` request) |
+| `bus_wait` | Waits up to a given time for a reply to one of this session's own requests, or to a given request. What it returns is handled |
+
+A reply `bus_wait` or `bus_inbox` returns is handled only once the
+step's results are saved: the session then marks it taken (it starts no
+turn, and a copy waiting for one is dropped) and acknowledges it. A turn
+stopped before that leaves it unhandled, to start its own turn as any
+reply does. Sessions sharing one member (a headless agent's requests,
+each in a session of its own) take only replies to the requests each
+sent; the agent leaves those for that session while it runs (#407,
+#410).
 
 The tools are native, with no MCP layer. The `plan` and `explore` agents can
 use `bus_peers` and `bus_inbox` but not `bus_send`. Subagents get none of
