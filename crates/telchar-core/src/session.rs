@@ -6775,7 +6775,7 @@ impl Session {
             args: &args,
         };
         for (transport, id) in crate::relayed::mcp_sent(self, &call, &raw) {
-            self.relayed_awaited.sent(transport, &id);
+            self.relayed_awaited.sent_by(transport, &id, &self.id);
         }
         // A message sent to another agent: the status it reports is a
         // snapshot, and the model is told where to look again (#408).

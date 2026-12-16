@@ -220,43 +220,9 @@ struct Turn {
     name: String,
 }
 
-/// Requests their senders called off, and a wake-up for whoever waits on
-/// one.
-#[derive(Default)]
-pub struct Cancels {
-    set: Mutex<std::collections::HashSet<String>>,
-    notify: tokio::sync::Notify,
-}
-
-impl Cancels {
-    /// Request `id` was called off.
-    pub fn cancel(&self, id: &str) {
-        self.set.lock().unwrap().insert(id.to_string());
-        self.notify.notify_waiters();
-    }
-
-    pub fn is_cancelled(&self, id: &str) -> bool {
-        self.set.lock().unwrap().contains(id)
-    }
-
-    /// Forget `id` (its request is dealt with).
-    pub fn forget(&self, id: &str) {
-        self.set.lock().unwrap().remove(id);
-    }
-
-    /// Wait until request `id` is called off.
-    pub async fn wait(&self, id: &str) {
-        loop {
-            let n = self.notify.notified();
-            tokio::pin!(n);
-            n.as_mut().enable();
-            if self.is_cancelled(id) {
-                return;
-            }
-            n.await;
-        }
-    }
-}
+/// Requests their senders called off: shared with every transport, keyed
+/// by it ([`crate::relayed::Cancels`]).
+pub use crate::relayed::Cancels;
 
 /// Whether a request's rules guard against saving an approval (a secret's
 /// guard): the agent's gate answers.
@@ -556,7 +522,7 @@ async fn converse(
         return Err(shutting_down);
     }
     let called_off = || format!("{name} called off its request, so this is refused.");
-    if cancels.is_cancelled(&turn.request) {
+    if cancels.is_cancelled(&super::Transport, &turn.request) {
         return Err(called_off());
     }
     let gone_now = || gone.as_ref().and_then(|g| g());
@@ -612,7 +578,7 @@ async fn converse(
                     }
                 };
             }
-            _ = cancels.wait(&turn.request) => {
+            _ = cancels.wait(&super::Transport, &turn.request) => {
                 withdraw(bus, &id, "the request was called off").await;
                 return Err(called_off());
             }

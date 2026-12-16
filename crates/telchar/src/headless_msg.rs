@@ -45,6 +45,20 @@ impl Msg {
         }
     }
 
+    /// The transport that carried it.
+    pub(crate) fn carrier(&self) -> &'static dyn relayed::Transport {
+        match self {
+            Msg::Bus(_) => &bus::Transport,
+            Msg::Tailbus(_) => &peer::Transport,
+        }
+    }
+
+    /// Whether `cancels` holds this request as called off, on its own
+    /// transport.
+    pub(crate) fn cancelled(&self, cancels: &relayed::Cancels) -> bool {
+        cancels.is_cancelled(self.carrier(), self.id())
+    }
+
     /// Which transport carried it, for the log.
     pub(crate) fn via(&self) -> &'static str {
         match self {
@@ -203,11 +217,31 @@ impl Carry {
     }
 
     /// The live session other than `own` that sent the request reply `m`
-    /// answers, and reads its replies itself (#410), if any: the local
-    /// bus's.
-    pub(crate) fn claimed_elsewhere(&self, m: &Msg, own: &str) -> Option<String> {
-        let Msg::Bus(m) = m else { return None };
-        let by = self.b.as_ref()?.claimant(m.reply_to.as_deref()?)?;
+    /// answers (#410): on the local bus, one that reads its replies
+    /// itself; on tailbus (D126), a request's session still running
+    /// (`live`), whose sessions record the requests they send. Its reply
+    /// waits for it to end, then runs in the agent's own session.
+    pub(crate) fn claimed_elsewhere(
+        &self,
+        m: &Msg,
+        own: &str,
+        live: &std::sync::Mutex<std::collections::HashSet<String>>,
+    ) -> Option<String> {
+        let by = match m {
+            Msg::Bus(m) => self.b.as_ref()?.claimant(m.reply_to.as_deref()?)?,
+            Msg::Tailbus(t) => {
+                let by = self
+                    .tb
+                    .as_ref()?
+                    .awaited
+                    .sender(&peer::Transport, t.reply_to.as_deref()?)?;
+                let running = live.lock().unwrap_or_else(|e| e.into_inner()).contains(&by);
+                if !running {
+                    return None;
+                }
+                by
+            }
+        };
         (by != own).then_some(by)
     }
 
@@ -271,7 +305,7 @@ impl Asking {
     }
 
     /// The requests called off, on either transport.
-    pub(crate) fn cancels(&self) -> Arc<bus::ask::Cancels> {
+    pub(crate) fn cancels(&self) -> Arc<relayed::Cancels> {
         self.bus.cancels()
     }
 
@@ -306,51 +340,124 @@ impl Asking {
     }
 }
 
+/// What a cancel names: its transport and the request's id.
+pub(crate) type CalledOff = (&'static str, String);
+
+/// The most message ids [`route_tailbus`] remembers, to drop a message
+/// tailbus delivers twice, and the requests it remembers the senders of.
+pub(crate) const SEEN_MAX: usize = 4096;
+
+/// The last [`SEEN_MAX`] keys, oldest dropped first.
+#[derive(Default)]
+pub(crate) struct Recent<V> {
+    order: std::collections::VecDeque<String>,
+    map: std::collections::HashMap<String, V>,
+}
+
+impl<V> Recent<V> {
+    /// Remember `k` with `v`: `false` when it was already.
+    pub(crate) fn insert(&mut self, k: &str, v: V) -> bool {
+        if self.map.contains_key(k) {
+            return false;
+        }
+        if self.order.len() >= SEEN_MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.order.push_back(k.to_string());
+        self.map.insert(k.to_string(), v);
+        true
+    }
+
+    pub(crate) fn get(&self, k: &str) -> Option<&V> {
+        self.map.get(k)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// The task taking what tailbus delivers: [`TailbusRoute::drain`] passes
+/// on what it has before the agent answers what waits, as it stops.
+pub(crate) struct TailbusRoute {
+    stop: tokio::sync::oneshot::Sender<()>,
+    done: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl TailbusRoute {
+    /// Pass on every event taken from tailbus and not handled yet, then
+    /// stop: at most a second.
+    pub(crate) async fn drain(self) {
+        let _ = self.stop.send(());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.done).await;
+    }
+}
+
 /// Take what tailbus delivers (D126): an answer goes to the ask waiting
-/// for it, a cancel marks its request called off (and, with `called_off`,
-/// takes it out of the line), an ask is logged (nobody here can answer
-/// it; it lapses), a progress note is logged, and every message that
-/// starts a turn goes to `work`, once each (tailbus delivers at least
-/// once).
+/// for it (only from the sender asked), a cancel marks its request called
+/// off (and, with `called_off`, takes it out of the line) when its sender
+/// sent that request over tailbus, an ask is logged (nobody here can
+/// answer it; it lapses), a progress note is logged, and every message
+/// that starts a turn goes to `work`, once each (tailbus delivers at least
+/// once). The first wait that answers is logged as the agent being on
+/// tailbus as `name`.
 pub(crate) fn route_tailbus(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<peer::Event>,
     asks: Arc<tailbus_asks::Asks>,
-    cancels: Arc<bus::ask::Cancels>,
-    called_off: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    cancels: Arc<relayed::Cancels>,
+    called_off: Option<tokio::sync::mpsc::UnboundedSender<CalledOff>>,
     work: tokio::sync::mpsc::UnboundedSender<Msg>,
-) {
+) -> TailbusRoute {
+    let (stop, mut stopping) = tokio::sync::oneshot::channel::<()>();
+    let (finished, done) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
-        let mut seen = std::collections::HashSet::new();
-        while let Some(e) = rx.recv().await {
+        let mut seen: Recent<()> = Recent::default();
+        // Each tailbus request's sender, by id: only it may cancel it.
+        let mut senders: Recent<String> = Recent::default();
+        let mut handle = |e: peer::Event| -> bool {
             let m = match e {
                 peer::Event::Message(m) => m,
                 peer::Event::Paused(why) => {
                     crate::headless::log(format!("tailbus: {why}"));
-                    continue;
+                    return true;
                 }
                 peer::Event::Refused(why) => {
                     crate::headless::log(why);
-                    continue;
+                    return true;
                 }
                 peer::Event::TooOld => {
                     crate::headless::log(peer::TOO_OLD);
-                    continue;
+                    return true;
                 }
             };
-            if !seen.insert(m.id.clone()) {
-                continue;
+            if !seen.insert(&m.id, ()) {
+                return true;
             }
-            if asks.deliver(&m) {
-                continue;
+            match asks.deliver(&m) {
+                tailbus_asks::Delivered::NotAnswer => {}
+                tailbus_asks::Delivered::Taken => return true,
+                tailbus_asks::Delivered::Ignored(why) => {
+                    crate::headless::log(why);
+                    return true;
+                }
             }
             match m.kind {
                 TbKind::Cancel => {
-                    if let Some(r) = &m.reply_to {
-                        crate::headless::log(format!("{} called off request {r}", m.from));
-                        cancels.cancel(r);
-                        if let Some(c) = &called_off {
-                            let _ = c.send(r.clone());
-                        }
+                    let Some(r) = &m.reply_to else { return true };
+                    if senders.get(r) != Some(&m.from) {
+                        crate::headless::log(format!(
+                            "ignored {}'s cancel of request {r}: it didn't send that request over tailbus",
+                            m.from
+                        ));
+                        return true;
+                    }
+                    crate::headless::log(format!("{} called off request {r}", m.from));
+                    cancels.cancel(&peer::Transport, r);
+                    if let Some(c) = &called_off {
+                        let _ = c.send((relayed::Transport::name(&peer::Transport), r.clone()));
                     }
                 }
                 TbKind::Ask => crate::headless::log(format!(
@@ -363,8 +470,11 @@ pub(crate) fn route_tailbus(
                     m.body.lines().next().unwrap_or("")
                 )),
                 _ if peer::starts_turn(&m.kind) => {
+                    if m.kind == TbKind::Request {
+                        senders.insert(&m.id, m.from.clone());
+                    }
                     if work.send(Msg::Tailbus(*m)).is_err() {
-                        return;
+                        return false;
                     }
                 }
                 _ => crate::headless::log(format!(
@@ -374,6 +484,184 @@ pub(crate) fn route_tailbus(
                     m.body.lines().next().unwrap_or("")
                 )),
             }
+            true
+        };
+        loop {
+            tokio::select! {
+                e = rx.recv() => match e {
+                    Some(e) => {
+                        if !handle(e) {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                _ = &mut stopping => {
+                    // Stopping: what was taken already goes on, so it's
+                    // answered.
+                    while let Ok(e) = rx.try_recv() {
+                        if !handle(e) {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
         }
+        let _ = finished.send(());
     });
+    TailbusRoute { stop, done }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Recent;
+
+    #[test]
+    fn recent_keeps_the_last_few_thousand() {
+        let mut r: Recent<()> = Recent::default();
+        for i in 0..super::SEEN_MAX + 10 {
+            assert!(r.insert(&format!("m{i}"), ()));
+        }
+        assert_eq!(r.len(), super::SEEN_MAX);
+        assert!(r.get("m0").is_none(), "the oldest went");
+        assert!(!r.insert("m20", ()), "a recent one is still seen");
+        assert!(r.insert("m0", ()), "a forgotten one is new again");
+    }
+
+    async fn on_tailbus() -> (super::Carry, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp =
+            telchar_core::mcp::Mcp::connect(&telchar_core::mcp::McpConfig::default(), dir.path())
+                .await;
+        let answered = telchar_core::relayed::Answered::default();
+        let asks = telchar_core::tailbus_asks::Asks::new(
+            mcp.clone(),
+            "tailbus",
+            None,
+            "nobody",
+            std::sync::Arc::default(),
+            answered.clone(),
+        );
+        let c = super::Carry {
+            b: None,
+            tb: Some(super::Tailbus {
+                mcp,
+                server: "tailbus".into(),
+                asks,
+                answered,
+                awaited: Default::default(),
+            }),
+        };
+        (c, dir)
+    }
+
+    fn response(reply_to: &str) -> super::Msg {
+        super::Msg::Tailbus(telchar_core::tailbus_peer::Incoming {
+            id: "01RESP".into(),
+            kind: telchar_core::tailbus_peer::Kind::Response,
+            from: "helper@far-mac".into(),
+            to: "worker@this-mac".into(),
+            owner: None,
+            body: "here".into(),
+            reply_to: Some(reply_to.into()),
+            expects_reply: false,
+            attachments: vec![],
+            ask: None,
+            answer: None,
+        })
+    }
+
+    /// #410 for tailbus (D126): a response to a request a request's
+    /// session sent waits for that session while it runs, then goes to
+    /// the agent's own session; one for the agent's own session, or one
+    /// nobody here recorded, isn't held.
+    #[tokio::test]
+    async fn a_reply_to_a_running_requests_session_is_parked_for_it() {
+        let (c, _dir) = on_tailbus().await;
+        let live = std::sync::Mutex::new(std::collections::HashSet::new());
+        let tb = c.tb.as_ref().unwrap();
+        tb.awaited
+            .sent_by(&telchar_core::tailbus_peer::Transport, "01SENT1", "ses_req");
+        tb.awaited
+            .sent_by(&telchar_core::tailbus_peer::Transport, "01SENT2", "ses_own");
+        let m = response("01SENT1");
+        // Not running: nothing holds it.
+        assert_eq!(c.claimed_elsewhere(&m, "ses_own", &live), None);
+        live.lock().unwrap().insert("ses_req".to_string());
+        assert_eq!(
+            c.claimed_elsewhere(&m, "ses_own", &live).as_deref(),
+            Some("ses_req")
+        );
+        live.lock().unwrap().insert("ses_own".to_string());
+        assert_eq!(
+            c.claimed_elsewhere(&response("01SENT2"), "ses_own", &live),
+            None
+        );
+        assert_eq!(
+            c.claimed_elsewhere(&response("01NOPE"), "ses_own", &live),
+            None
+        );
+    }
+
+    fn tb(
+        id: &str,
+        kind: telchar_core::tailbus_peer::Kind,
+        from: &str,
+        reply_to: Option<&str>,
+    ) -> telchar_core::tailbus_peer::Event {
+        telchar_core::tailbus_peer::Event::Message(Box::new(telchar_core::tailbus_peer::Incoming {
+            id: id.into(),
+            kind,
+            from: from.into(),
+            to: "worker@this-mac".into(),
+            owner: None,
+            body: "go".into(),
+            reply_to: reply_to.map(str::to_string),
+            expects_reply: true,
+            attachments: vec![],
+            ask: None,
+            answer: None,
+        }))
+    }
+
+    /// D126: a tailbus cancel calls off a request only when its sender
+    /// sent that request over tailbus; another peer's cancel, or one
+    /// naming a local bus request's id, calls off nothing. A message
+    /// delivered twice goes on once.
+    #[tokio::test]
+    async fn only_a_requests_own_sender_cancels_it_over_tailbus() {
+        use telchar_core::tailbus_peer::Kind;
+        let (c, _dir) = on_tailbus().await;
+        let cancels = std::sync::Arc::new(telchar_core::relayed::Cancels::default());
+        let (etx, erx) = tokio::sync::mpsc::unbounded_channel();
+        let (wtx, mut wrx) = tokio::sync::mpsc::unbounded_channel();
+        let (ctx, mut crx) = tokio::sync::mpsc::unbounded_channel();
+        let route = super::route_tailbus(
+            erx,
+            c.tb.as_ref().unwrap().asks.clone(),
+            cancels.clone(),
+            Some(ctx),
+            wtx,
+        );
+        etx.send(tb("01R1", Kind::Request, "coord@far", None))
+            .unwrap();
+        etx.send(tb("01R1", Kind::Request, "coord@far", None))
+            .unwrap();
+        etx.send(tb("01C1", Kind::Cancel, "evil@near", Some("01R1")))
+            .unwrap();
+        etx.send(tb("01C2", Kind::Cancel, "coord@far", Some("busreq")))
+            .unwrap();
+        etx.send(tb("01C3", Kind::Cancel, "coord@far", Some("01R1")))
+            .unwrap();
+        route.drain().await;
+        assert_eq!(wrx.try_recv().unwrap().id(), "01R1");
+        assert!(wrx.try_recv().is_err(), "once");
+        let tbt = &telchar_core::tailbus_peer::Transport;
+        assert!(cancels.is_cancelled(tbt, "01R1"));
+        assert!(!cancels.is_cancelled(&telchar_core::bus::Transport, "busreq"));
+        assert!(!cancels.is_cancelled(tbt, "busreq"));
+        assert_eq!(crx.try_recv().unwrap(), ("tailbus", "01R1".to_string()));
+        assert!(crx.try_recv().is_err());
+    }
 }

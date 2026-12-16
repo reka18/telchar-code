@@ -107,8 +107,20 @@ impl<T> Queue<T> {
 
     /// Request `id`, still waiting, is called off: taken out of the line.
     /// `None` when it isn't waiting (running, or not here).
+    #[cfg(test)]
     pub(crate) fn cancel(&mut self, id: &str) -> Option<T> {
         let p = self.waiting.iter().position(|(i, _)| i == id)?;
+        self.waiting.remove(p).map(|(_, item)| item)
+    }
+
+    /// [`Queue::cancel`], only when the request waiting under `id` is one
+    /// `which` takes (D126: a cancel over one transport calls off only its
+    /// own transport's request).
+    pub(crate) fn cancel_if(&mut self, id: &str, which: impl Fn(&T) -> bool) -> Option<T> {
+        let p = self
+            .waiting
+            .iter()
+            .position(|(i, item)| i == id && which(item))?;
         self.waiting.remove(p).map(|(_, item)| item)
     }
 

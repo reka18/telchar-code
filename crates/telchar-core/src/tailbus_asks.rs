@@ -273,10 +273,23 @@ struct Serving {
     from: String,
 }
 
-/// An ask's answer slot: someone waits for it, or it came first.
+/// An ask's answer slot: someone waits for it from the sender asked, or
+/// an answer came first, from its sender, `n`th of those kept.
 enum Slot {
-    Waiting(tokio::sync::oneshot::Sender<Value>),
-    Early(Value),
+    Waiting(tokio::sync::oneshot::Sender<Value>, String),
+    Early(Value, String, u64),
+}
+
+/// What [`Asks::deliver`] did with a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivered {
+    /// Not an answer: someone else's to deal with.
+    NotAnswer,
+    /// An answer, taken (or kept for an ask not registered yet).
+    Taken,
+    /// An answer from someone other than the sender asked: ignored, and
+    /// why, for the log.
+    Ignored(String),
 }
 
 /// Says when an ask is no longer needed: its prompt was settled elsewhere.
@@ -301,11 +314,13 @@ pub struct Asks {
     stop: Mutex<Option<(tokio::sync::watch::Receiver<bool>, String)>>,
     /// What an ask gets in a turn no tailbus request started.
     nobody: String,
-    cancels: Arc<crate::bus::ask::Cancels>,
+    cancels: Arc<crate::relayed::Cancels>,
     /// Answers by ask id, shared by every request's asks
     /// ([`Asks::child`]): the agent hands each `answer` it gets to
     /// [`Asks::deliver`].
     waiting: Arc<Mutex<HashMap<String, Slot>>>,
+    /// The order answers that came before their asks were kept in.
+    early_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Approvals "for this session", by the sender that gave them.
     grants: Arc<Mutex<HashMap<String, Vec<crate::permission::Rule>>>>,
     guarded: Mutex<Option<Guarded>>,
@@ -325,7 +340,7 @@ impl Asks {
         server: &str,
         timeout: Option<Duration>,
         nobody: &str,
-        cancels: Arc<crate::bus::ask::Cancels>,
+        cancels: Arc<crate::relayed::Cancels>,
         answered: crate::relayed::Answered,
     ) -> Arc<Asks> {
         Arc::new(Asks {
@@ -338,6 +353,7 @@ impl Asks {
             nobody: nobody.to_string(),
             cancels,
             waiting: Arc::default(),
+            early_seq: Arc::default(),
             grants: Arc::default(),
             guarded: Mutex::new(None),
             answered,
@@ -358,6 +374,7 @@ impl Asks {
             nobody: self.nobody.clone(),
             cancels: self.cancels.clone(),
             waiting: self.waiting.clone(),
+            early_seq: self.early_seq.clone(),
             grants: self.grants.clone(),
             guarded: Mutex::new(None),
             answered: self.answered.clone(),
@@ -391,28 +408,59 @@ impl Asks {
         *self.turn.lock().unwrap() = None;
     }
 
-    /// Take `m` if it answers an ask: `true` when it's an answer.
-    pub fn deliver(&self, m: &crate::tailbus_peer::Incoming) -> bool {
+    /// Take `m` if it answers an ask. Only the sender the ask went to
+    /// can answer it: an answer from anyone else is ignored
+    /// ([`Delivered::Ignored`]), and the ask waits on.
+    pub fn deliver(&self, m: &crate::tailbus_peer::Incoming) -> Delivered {
         if m.kind != crate::tailbus_peer::Kind::Answer {
-            return false;
+            return Delivered::NotAnswer;
         }
         let Some(id) = m.reply_to.clone() else {
-            return true;
+            return Delivered::Ignored(format!("an answer from {} names no ask", m.from));
         };
         let answer = m.answer.clone().unwrap_or(Value::Null);
         let mut w = self.waiting.lock().unwrap();
         match w.remove(&id) {
-            Some(Slot::Waiting(tx)) => {
+            Some(Slot::Waiting(tx, from)) if from == m.from => {
                 let _ = tx.send(answer);
+                Delivered::Taken
             }
-            _ => {
-                if w.values().filter(|s| matches!(s, Slot::Early(_))).count() >= EARLY_MAX {
-                    w.retain(|_, s| matches!(s, Slot::Waiting(_)));
+            Some(Slot::Waiting(tx, from)) => {
+                w.insert(id.clone(), Slot::Waiting(tx, from.clone()));
+                Delivered::Ignored(format!(
+                    "ignored an answer to ask {id} from {}: it was asked of {from}",
+                    m.from
+                ))
+            }
+            Some(early @ Slot::Early(..)) => {
+                // One answer per ask: the first kept stands.
+                w.insert(id.clone(), early);
+                Delivered::Ignored(format!(
+                    "ignored a second answer to ask {id} from {}",
+                    m.from
+                ))
+            }
+            None => {
+                let early: Vec<(String, u64)> = w
+                    .iter()
+                    .filter_map(|(k, s)| match s {
+                        Slot::Early(_, _, n) => Some((k.clone(), *n)),
+                        Slot::Waiting(..) => None,
+                    })
+                    .collect();
+                if early.len() >= EARLY_MAX {
+                    // The oldest kept goes.
+                    if let Some((k, _)) = early.iter().min_by_key(|(_, n)| *n) {
+                        w.remove(k);
+                    }
                 }
-                w.insert(id, Slot::Early(answer));
+                let n = self
+                    .early_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                w.insert(id, Slot::Early(answer, m.from.clone(), n));
+                Delivered::Taken
             }
         }
-        true
     }
 
     /// Whether `from` granted `req` for the session already.
@@ -532,7 +580,7 @@ struct Exchange {
     turn: Serving,
     timeout: Option<Duration>,
     stop: Option<(tokio::sync::watch::Receiver<bool>, String)>,
-    cancels: Arc<crate::bus::ask::Cancels>,
+    cancels: Arc<crate::relayed::Cancels>,
     waiting: Arc<Mutex<HashMap<String, Slot>>>,
     answered: crate::relayed::Answered,
 }
@@ -567,7 +615,10 @@ impl Exchange {
             return Err(shutting_down);
         }
         let called_off = || format!("{from} called off its request, so this is refused.");
-        if self.cancels.is_cancelled(&self.turn.request) {
+        if self
+            .cancels
+            .is_cancelled(&crate::tailbus_peer::Transport, &self.turn.request)
+        {
             return Err(called_off());
         }
         if gone.as_ref().is_some_and(|g| g()) {
@@ -595,10 +646,13 @@ impl Exchange {
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut w = self.waiting.lock().unwrap();
-            if let Some(Slot::Early(a)) = w.remove(&id) {
-                return Ok(Some(a));
+            match w.remove(&id) {
+                // Only the sender asked answers it; another's early
+                // answer is dropped, and this waits on.
+                Some(Slot::Early(a, by, _)) if by == from => return Ok(Some(a)),
+                _ => {}
             }
-            w.insert(id.clone(), Slot::Waiting(tx));
+            w.insert(id.clone(), Slot::Waiting(tx, from.clone()));
         }
         let forget = |w: &Mutex<HashMap<String, Slot>>| {
             w.lock().unwrap().remove(&id);
@@ -632,7 +686,7 @@ impl Exchange {
                 let t = crate::remote::tap::human_duration(timeout);
                 Err(format!("Nobody at {from} answered within {t}, so it's refused. {CARRY_ON}"))
             }
-            _ = self.cancels.wait(&self.turn.request) => Err(called_off()),
+            _ = self.cancels.wait(&crate::tailbus_peer::Transport, &self.turn.request) => Err(called_off()),
             _ = settled => Ok(None),
             _ = stopping => {
                 self.answer_request(client.as_deref(), &stop_answer).await;

@@ -208,6 +208,23 @@ fn tailbus_name(name: &str) -> Option<String> {
     }
 }
 
+/// Whether tailbus answers a call from the agent (`msg_inbox`, which takes
+/// nothing): `Err` with what it said when it refuses.
+async fn tailbus_answers(mcp: &telchar_core::mcp::Mcp, server: &str) -> Result<(), String> {
+    let c = mcp
+        .client(server)
+        .ok_or_else(|| "its MCP server isn't running".to_string())?;
+    let r = c
+        .call_raw("msg_inbox", serde_json::json!({}))
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let (text, is_error) = telchar_core::mcp::result_text(&r);
+    if is_error {
+        return Err(text.trim().to_string());
+    }
+    Ok(())
+}
+
 /// Whether `args` (without the program) run `--headless`: the flag before
 /// any `--`.
 fn headless_args(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
@@ -447,12 +464,25 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
         .await
         {
             Ok(()) => {
-                let (wtx, wrx) = tokio::sync::mpsc::unbounded_channel();
-                tokio::spawn(peer::wait_loop(mcp.clone(), t.server.clone(), wtx));
-                tailbus_rx = Some(wrx);
-                log(format!(
-                    "on tailbus as {n}: any peer on the tailnet can send it requests, and their senders answer its asks"
-                ));
+                log(format!("joining tailbus as {n}…"));
+                // Pending until tailbus answers a call as this agent: one
+                // it refuses (another holds the name, say) is said, and it
+                // stays on the local bus only.
+                match tailbus_answers(&mcp, &t.server).await {
+                    Ok(()) => {
+                        let (wtx, wrx) = tokio::sync::mpsc::unbounded_channel();
+                        tokio::spawn(peer::wait_loop(mcp.clone(), t.server.clone(), wtx));
+                        tailbus_rx = Some(wrx);
+                        log(format!(
+                            "on tailbus as {n}: any peer on the tailnet can send it requests, and their senders answer its asks"
+                        ));
+                    }
+                    Err(e) => {
+                        log(format!("not on tailbus: tailbus refused {n}: {e}"));
+                        opener.tailbus = None;
+                        s.set_tailbus_server(None);
+                    }
+                }
             }
             Err(e) => {
                 log(format!("not on tailbus: {e}"));
@@ -512,15 +542,16 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
             work_tx.clone(),
         );
     }
-    if let (Some(rx), Some(t)) = (tailbus_rx, &opener.tailbus) {
-        crate::headless_msg::route_tailbus(
+    let route = match (tailbus_rx, &opener.tailbus) {
+        (Some(rx), Some(t)) => Some(crate::headless_msg::route_tailbus(
             rx,
             t.asks.clone(),
             cancels.clone(),
             called_off,
             work_tx.clone(),
-        );
-    }
+        )),
+        _ => None,
+    };
     drop(work_tx);
     let mut work_rx = Some(work_rx);
     if let Some(r) = repos {
@@ -533,7 +564,7 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
             store,
             sessions: Arc::default(),
         });
-        serve_parallel(sh, s, loaded, cwd, work_rx, cancel_rx, stop).await?;
+        serve_parallel(sh, s, loaded, cwd, work_rx, cancel_rx, stop, route).await?;
     } else {
         // One at a time in its workspace, which keeps no two apart.
         drop(cancel_rx);
@@ -567,7 +598,7 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
                 }
                 continue;
             };
-            if m.is_request() && cancels.is_cancelled(m.id()) {
+            if m.is_request() && m.cancelled(&cancels) {
                 dropped(&carry, &cancels, &m).await;
                 continue;
             }
@@ -596,7 +627,7 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
                 }
             }
         }
-        let unread = unread(&mut work_rx);
+        let unread = unread(route, &mut work_rx).await;
         held.leave(&carry, unread).await;
     }
     log("stopped");
@@ -646,7 +677,7 @@ impl Held {
     async fn arrive(
         &mut self,
         c: &Carry,
-        cancels: &bus::ask::Cancels,
+        cancels: &relayed::Cancels,
         elsewhere: usize,
         m: Msg,
         screen: Screen<'_>,
@@ -655,7 +686,7 @@ impl Held {
             return Some(m);
         }
         self.purge(c, cancels).await;
-        if m.is_request() && cancels.is_cancelled(m.id()) {
+        if m.is_request() && m.cancelled(cancels) {
             dropped(c, cancels, &m).await;
             return None;
         }
@@ -699,7 +730,7 @@ impl Held {
     /// Drop the requests waiting here that their senders called off, and
     /// the replies the agent's model read meanwhile with `bus_wait` or
     /// `bus_inbox` (#407): each gives its place back.
-    async fn purge(&mut self, c: &Carry, cancels: &bus::ask::Cancels) {
+    async fn purge(&mut self, c: &Carry, cancels: &relayed::Cancels) {
         self.q.retain(|w| {
             let read = c.taken(&w.m);
             if read {
@@ -709,7 +740,7 @@ impl Held {
         });
         let (gone, kept): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut self.q)
             .into_iter()
-            .partition(|w| w.m.is_request() && cancels.is_cancelled(w.m.id()));
+            .partition(|w| w.m.is_request() && w.m.cancelled(cancels));
         self.q = kept.into();
         for w in gone {
             dropped(c, cancels, &w.m).await;
@@ -784,8 +815,15 @@ async fn closing(c: &Carry, waiting: Vec<Msg>) {
     c.answer_closed(waiting).await;
 }
 
-/// What waits in `rx`, not read yet, as the agent stops.
-fn unread(rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<Msg>>) -> Vec<Msg> {
+/// What waits in `rx`, not read yet, as the agent stops: what tailbus
+/// delivered and `route` hasn't passed on yet included.
+async fn unread(
+    route: Option<crate::headless_msg::TailbusRoute>,
+    rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<Msg>>,
+) -> Vec<Msg> {
+    if let Some(r) = route {
+        r.drain().await;
+    }
     let mut out = Vec::new();
     if let Some(rx) = rx {
         while let Ok(m) = rx.try_recv() {
@@ -807,14 +845,14 @@ fn read_already(m: &Msg) -> String {
 
 /// A request its sender called off before it started: marked handled and
 /// forgotten, not answered (the cancel answered it).
-async fn dropped(c: &Carry, cancels: &bus::ask::Cancels, m: &Msg) {
+async fn dropped(c: &Carry, cancels: &relayed::Cancels, m: &Msg) {
     log(format!(
         "dropped request {} from {}: its sender called it off",
         m.id(),
         m.from()
     ));
     c.ack(m).await;
-    cancels.forget(m.id());
+    cancels.forget(m.carrier(), m.id());
 }
 
 /// What serving a message one at a time needs besides the session.
@@ -941,8 +979,9 @@ async fn serve_parallel(
     loaded: config::Loaded,
     cwd: PathBuf,
     mut work_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Msg>>,
-    mut cancel_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    mut cancel_rx: tokio::sync::mpsc::UnboundedReceiver<crate::headless_msg::CalledOff>,
     mut stop: Shutdown,
+    route: Option<crate::headless_msg::TailbusRoute>,
 ) -> Result<()> {
     use crate::headless_queue::{queued_note, Arrived, Queue};
     let cancels = sh.opener.asks.cancels();
@@ -984,12 +1023,12 @@ async fn serve_parallel(
         parked.retain(read);
         let (go, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut parked)
             .into_iter()
-            .partition(|m| sh.c.claimed_elsewhere(m, &own_id).is_none());
+            .partition(|m| sh.c.claimed_elsewhere(m, &own_id, &sh.sessions).is_none());
         parked = stay;
         own_waiting.extend(go);
         while let Some(Waiting { m, target, waited }) = held.next(&limit) {
             if !m.is_request() {
-                if let Some(by) = sh.c.claimed_elsewhere(&m, &own_id) {
+                if let Some(by) = sh.c.claimed_elsewhere(&m, &own_id, &sh.sessions) {
                     log(format!(
                         "{} {} from {} is for session {by}, which sent its request",
                         m.kind(),
@@ -1003,7 +1042,7 @@ async fn serve_parallel(
                 continue;
             }
             limit.start();
-            if cancels.is_cancelled(m.id()) {
+            if m.cancelled(&cancels) {
                 dropped(&sh.c, &cancels, &m).await;
                 continue;
             }
@@ -1069,7 +1108,7 @@ async fn serve_parallel(
                 None => work_rx = None,
                 Some(m) => {
                     if m.is_request() {
-                        if cancels.is_cancelled(m.id()) {
+                        if m.cancelled(&cancels) {
                             dropped(&sh.c, &cancels, &m).await;
                             continue;
                         }
@@ -1084,16 +1123,17 @@ async fn serve_parallel(
             },
             _ = held.room(&limit) => {}
             _ = tokio::time::sleep(own_wait.unwrap_or_default()), if own_wait.is_some() => {}
-            Some(id) = cancel_rx.recv() => {
+            Some((via, id)) = cancel_rx.recv() => {
                 // One waiting for room gives its place back.
                 held.purge(&sh.c, &cancels).await;
-                if let Some(job) = q.cancel(&id) {
+                // Only the request that came over the cancel's transport.
+                if let Some(job) = q.cancel_if(&id, |j: &Job| j.m.carrier().name() == via) {
                     log(format!(
                         "dropped queued request {id} from {}: its sender called it off",
                         job.m.from()
                     ));
                     sh.c.ack(&job.m).await;
-                    cancels.forget(&id);
+                    cancels.forget(job.m.carrier(), &id);
                     publish(&sh, &q).await;
                 }
             },
@@ -1176,7 +1216,7 @@ async fn serve_parallel(
     }
     left.extend(own_waiting);
     left.extend(parked);
-    left.extend(unread(&mut work_rx));
+    left.extend(unread(route, &mut work_rx).await);
     held.leave(&sh.c, left).await;
     // The running ones see the stop themselves: each answers its sender
     // and tidies its worktree.
@@ -1311,9 +1351,9 @@ fn name_taken(
 /// The rest go to `work`, the line tailbus's messages join (D126).
 fn forward_cancels(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<bus::Message>,
-    cancels: Arc<bus::ask::Cancels>,
+    cancels: Arc<relayed::Cancels>,
     b: Option<bus::Bus>,
-    called_off: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    called_off: Option<tokio::sync::mpsc::UnboundedSender<crate::headless_msg::CalledOff>>,
     work: tokio::sync::mpsc::UnboundedSender<Msg>,
 ) {
     tokio::spawn(async move {
@@ -1321,9 +1361,9 @@ fn forward_cancels(
             if m.kind == BusKind::Cancel {
                 if let Some(r) = &m.reply_to {
                     log(format!("{} called off request {r}", m.from_name));
-                    cancels.cancel(r);
+                    cancels.cancel(&bus::Transport, r);
                     if let Some(c) = &called_off {
-                        let _ = c.send(r.clone());
+                        let _ = c.send((relayed::Transport::name(&bus::Transport), r.clone()));
                     }
                 }
                 if let Some(b) = &b {
@@ -1358,13 +1398,13 @@ async fn recv(rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<Msg>>) -> Opt
 /// Refuse request `m` with `text`, unless its sender called it off
 /// already: then nothing is answered (the cancel answered it), and it's
 /// only marked handled and forgotten.
-async fn refuse(c: &Carry, cancels: &bus::ask::Cancels, m: &Msg, text: &str) {
-    if cancels.is_cancelled(m.id()) {
+async fn refuse(c: &Carry, cancels: &relayed::Cancels, m: &Msg, text: &str) {
+    if m.cancelled(cancels) {
         c.ack(m).await;
     } else {
         c.answer(m, text).await;
     }
-    cancels.forget(m.id());
+    cancels.forget(m.carrier(), m.id());
 }
 
 /// Deal with a message that needs no turn: an ask (nobody here can answer
@@ -1712,7 +1752,7 @@ async fn run_turn(
     let cancels = asks.cancels();
     let called_off = async {
         if m.is_request() {
-            cancels.wait(m.id()).await
+            cancels.wait(m.carrier(), m.id()).await
         } else {
             std::future::pending().await
         }
@@ -1736,7 +1776,7 @@ async fn run_turn(
                 log(format!("{} failed: {e:#}", m.id()));
             }
             c.ack(m).await;
-            cancels.forget(m.id());
+            cancels.forget(m.carrier(), m.id());
             Ended::Done(())
         }
         // Nothing is answered: the cancel answered it (tailbus refuses an
@@ -1751,7 +1791,7 @@ async fn run_turn(
                 s.mark_tailbus_answered(&t.id);
             }
             c.ack(m).await;
-            cancels.forget(m.id());
+            cancels.forget(m.carrier(), m.id());
             Ended::CalledOff
         }
         Ended::Stopping => {
@@ -1860,7 +1900,7 @@ mod tests {
         use super::relayed::limit::{MAX_TURNS, MAX_WAITING, WINDOW};
         use super::BusKind;
         let (limit, now) = hand_limit();
-        let cancels = super::bus::ask::Cancels::default();
+        let cancels = super::relayed::Cancels::default();
         let mut held = super::Held::default();
         for _ in 0..MAX_TURNS {
             limit.start();
@@ -1978,7 +2018,7 @@ mod tests {
         for _ in 0..MAX_TURNS {
             limit.start();
         }
-        let cancels = super::bus::ask::Cancels::default();
+        let cancels = super::relayed::Cancels::default();
         let mut held = super::Held::default();
         for i in 0..MAX_WAITING {
             held.arrive(
@@ -2037,7 +2077,7 @@ mod tests {
         for _ in 0..MAX_TURNS {
             limit.start();
         }
-        let cancels = super::bus::ask::Cancels::default();
+        let cancels = super::relayed::Cancels::default();
         let mut held = super::Held::default();
         let refuse_all = |_: &super::Msg| -> Result<Option<super::agent_requests::Target>, String> {
             Err("Refused by the receiving session.".into())
@@ -2084,7 +2124,7 @@ mod tests {
         )
         .await;
         assert!(!waiting(&held).contains(&"late".to_string()));
-        cancels.cancel("w3");
+        cancels.cancel(&super::bus::Transport, "w3");
         held.arrive(
             &super::Carry::default(),
             &cancels,
@@ -2097,7 +2137,10 @@ mod tests {
         assert!(!ids.contains(&"w3".to_string()), "the cancelled one left");
         assert_eq!(ids.last().map(String::as_str), Some("late2"));
         assert_eq!(ids.len(), MAX_WAITING);
-        assert!(!cancels.is_cancelled("w3"), "forgotten once dealt with");
+        assert!(
+            !cancels.is_cancelled(&super::bus::Transport, "w3"),
+            "forgotten once dealt with"
+        );
     }
 
     /// D125: `Held::room` is done when the limit has room for what waits,
@@ -2108,7 +2151,7 @@ mod tests {
         use std::time::Duration;
         let at = std::time::Instant::now();
         let limit = super::relayed::Limit::with_clock(std::sync::Arc::new(move || at));
-        let cancels = super::bus::ask::Cancels::default();
+        let cancels = super::relayed::Cancels::default();
         let mut held = super::Held::default();
         for _ in 0..MAX_TURNS {
             limit.start();
@@ -2242,7 +2285,7 @@ mod tests {
         use super::BusKind;
         use telchar_core::tailbus_peer::Kind;
         let (limit, now) = hand_limit();
-        let cancels = super::bus::ask::Cancels::default();
+        let cancels = super::relayed::Cancels::default();
         let c = super::Carry::default();
         let mut held = super::Held::default();
         // Too far along on the bus: refused; tailbus: no count, it waits.
