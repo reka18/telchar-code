@@ -165,7 +165,9 @@ const EARLY_MAX: usize = 64;
 
 /// The most senders whose answers are kept for one ask not registered
 /// yet: the first of each, so another's answer can't shadow the one from
-/// the sender asked.
+/// the sender asked. Past this cap an answer is ignored, even the asked
+/// sender's (as the ninth to answer early): only the asked peer is given
+/// the ask's id, so that takes eight others guessing it.
 const EARLY_SENDERS: usize = 8;
 
 /// What follows each refusal, for the model.
@@ -401,9 +403,10 @@ impl Asks {
         *self.stop.lock().unwrap() = Some((rx, answer.to_string()));
     }
 
-    /// Note each answer ignored once its ask is registered with `log`
-    /// (an answer that came before its ask, from someone else): the ones
-    /// [`Asks::deliver`] ignores it returns.
+    /// Note with `log` each early answer from someone other than the
+    /// sender asked, ignored when its ask is registered. The answers
+    /// [`Asks::deliver`] ignores aren't logged here: it returns them to
+    /// its caller as [`Delivered::Ignored`].
     pub fn set_log(&self, log: Log) {
         *self.log.lock().unwrap() = Some(log);
     }
@@ -631,21 +634,30 @@ fn register(
     tx: tokio::sync::oneshot::Sender<Value>,
     log: Option<&Log>,
 ) -> Option<Value> {
-    let mut w = waiting.lock().unwrap();
     let mut found = None;
-    if let Some(Slot::Early(kept, _)) = w.remove(id) {
-        for (by, a) in kept {
-            if by == from {
-                found = Some(a);
-            } else if let Some(log) = log {
-                log(format!(
-                    "ignored an answer to ask {id} from {by}: it was asked of {from}"
-                ));
+    let mut ignored = Vec::new();
+    {
+        let mut w = waiting.lock().unwrap();
+        if let Some(Slot::Early(kept, _)) = w.remove(id) {
+            for (by, a) in kept {
+                if by == from {
+                    found = Some(a);
+                } else {
+                    ignored.push(format!(
+                        "ignored an answer to ask {id} from {by}: it was asked of {from}"
+                    ));
+                }
             }
         }
+        if found.is_none() {
+            w.insert(id.to_string(), Slot::Waiting(tx, from.to_string()));
+        }
     }
-    if found.is_none() {
-        w.insert(id.to_string(), Slot::Waiting(tx, from.to_string()));
+    // Logged with the lock released: a hook may call back into the asks.
+    if let Some(log) = log {
+        for line in ignored {
+            log(line);
+        }
     }
     found
 }

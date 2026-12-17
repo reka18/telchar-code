@@ -285,8 +285,10 @@ async fn an_early_answer_from_the_sender_asked_wins_over_anothers() {
             Some(json!({"reply": "reject"})),
             "evil first: {evil_first}"
         );
-        let lines = lines.lock().unwrap().clone();
-        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(
+            *lines.lock().unwrap(),
+            ["ignored an answer to ask 01ASK1 from evil@near: it was asked of coord@far"]
+        );
         assert!(a.waiting.lock().unwrap().is_empty(), "done with the ask");
     }
 }
@@ -321,4 +323,48 @@ async fn early_answers_keep_one_per_sender_and_a_few_senders() {
         Some(json!({"reply": "once"}))
     );
     assert_eq!(lines.lock().unwrap().len(), EARLY_SENDERS - 1);
+}
+
+/// Past EARLY_SENDERS early senders, even the asked sender's answer is
+/// ignored: the ask then waits for an answer that already came.
+#[tokio::test]
+async fn the_asked_sender_past_the_early_cap_is_ignored() {
+    let (a, _dir) = asks().await;
+    for i in 0..EARLY_SENDERS {
+        a.deliver(&answer_msg(
+            &format!("01A{i}"),
+            &format!("p{i}@m"),
+            "01ASK1",
+        ));
+    }
+    assert!(matches!(
+        a.deliver(&answer_msg("01B", "coord@far", "01ASK1")),
+        Delivered::Ignored(why) if why.contains("from coord@far: too many")
+    ));
+    let (log, lines) = noted();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    assert_eq!(
+        register(&a.waiting, "01ASK1", "coord@far", tx, Some(&log)),
+        None
+    );
+    assert_eq!(lines.lock().unwrap().len(), EARLY_SENDERS);
+    assert!(rx.try_recv().is_err(), "still waiting");
+}
+
+/// With no log hook set, register still ignores another's early answer
+/// and takes the asked sender's.
+#[tokio::test]
+async fn register_without_a_log_hook() {
+    let (a, _dir) = asks().await;
+    a.deliver(&answer_msg("01A", "evil@near", "01ASK1"));
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    assert_eq!(register(&a.waiting, "01ASK1", "coord@far", tx, None), None);
+    assert!(rx.try_recv().is_err(), "still waiting");
+    a.deliver(&answer_msg("01B", "evil@near", "01ASK2"));
+    a.deliver(&answer_msg("01C", "coord@far", "01ASK2"));
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    assert_eq!(
+        register(&a.waiting, "01ASK2", "coord@far", tx, None),
+        Some(json!({"reply": "once"}))
+    );
 }
