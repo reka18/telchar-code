@@ -181,7 +181,10 @@ upgraded, the new version's gateway takes over from the old one.
 gateway starts it takes free UDP ports and saves them in the state folder
 (`remote/ports.json`); every later start, after an upgrade or a reboot
 too, binds the same ones, so a phone's saved routes over your network or
-tailnet still reach it. Only when a port is taken does it pick a new one,
+tailnet still reach it. When a saved port is taken it always waits up to
+5 seconds for it to be let go (the gateway it replaces may still be
+closing), so a start can take that much longer. Only when a port is still
+taken after that does it pick a new one,
 which it saves, reports to phones as usual, and notes in the audit log
 (`port_changed`) and the connection log. `/mobile new-port` (or `telchar
 remote new-port`) moves it to a fresh random port and restarts the
@@ -231,7 +234,7 @@ fields (a value with spaces is quoted):
 
 | Line | Fields |
 |---|---|
-| `started` | `version`, `bound`: the addresses it bound. |
+| `started` | `version`, `files` (how many files and sockets it may have open at once: it raises its own limit to 4096, or its hard limit when that's lower), `bound`: the addresses it bound. |
 | `port_changed` | `detail`: the old and new ports, and why. |
 | `relay` | `home`: its home relay, or `none`. |
 | `connect` | `id` (the device's short id), `alpn` (`remote` or `pair`), `path`: `direct:<address>` or `relay:<url>`. For paired devices, and pairings while a code is live. |
@@ -242,6 +245,8 @@ fields (a value with spaces is quoted):
 | `limited` | `id`, then how many of its requests each limit refused this minute: `read`, `action`, `start`, `at_once` (too many in flight, streams or connections) ([D124](decisions/d124.md)). One a minute per paired device that was refused anything, after the `refusals` lines and within the same 50 lines a minute. |
 | `refusals_more` | `addresses=N`: past 50 `refusals` and `limited` lines in a minute, how many more addresses there were; and `devices=N`, how many more devices were limited, when there were any. |
 | `closed` | `id`, `why=flood`: a paired device sent more than 600 refused requests in a minute, so its connections were closed with code 4, and new ones are for a minute (each with its `refused why=flood` line, one a minute). Counts towards the 50 lines a minute. |
+| `settings_unreadable` | `why`: the settings file couldn't be read for the moment (out of file descriptors or memory, or the read was interrupted). It keeps running on the settings it last read and tries again every 2 seconds. Once until they're read again. A file that's missing, can't be opened for another reason, or reads but won't parse (a syntax error, say) stops the gateway instead (`stopped why="the settings couldn't be read: …"`). |
+| `settings_read` | The settings could be read again after a `settings_unreadable`. |
 | `stopped` | `why`. |
 
 How a connection ended (`end=`): `closed_by_device` (with its `code`),
@@ -270,7 +275,9 @@ older part moves to `gateway.log.1`, so at most 2 MiB). Lines older than
 30 days are deleted from both parts on each rotation, when the gateway
 starts, and once a day while it runs. Writes and deletions take a lock
 (`gateway.log.lock`), so a gateway taking over from another never loses a
-line. `telchar remote log` only reads: it opens your devices read-only for
+line. The gateway keeps the log open, so it can still write it when it has
+run out of file descriptors; if the log is rotated just then, its lines go
+on into `gateway.log.1`, past the 1 MiB, until it can open the new file. `telchar remote log` only reads: it opens your devices read-only for
 their names, and when they can't be read it prints the log without names
 and says so.
 
@@ -293,7 +300,7 @@ relay.
 
 | Key | Default | |
 |---|---|---|
-| `enabled` | `false` | The gateway runs only while this is on. Turning it off stops a running gateway within a few seconds. |
+| `enabled` | `false` | The gateway runs only while this is on. Turning it off stops a running gateway within a few seconds. Settings it can't read for the moment (out of file descriptors, say) don't stop it: it carries on as it was and reads them again. Settings that won't parse do stop it. |
 | `relay` | `"default"` | `"default"` is Skeptic Dog's relays (`relay-us.codesmith.skepticdogsoftware.com`; more regions to come). n0's public relays are never used by default. A URL (`https://…`) uses that one relay. `"none"` uses direct addresses only: your LAN and tailnet. |
 
 | `prompt_timeout` | `"30m"` | In a session a phone has control of, how long a permission request or question waits for an answer from anywhere before it's refused (`"90s"`, `"2h"`, …; `0` waits for ever). In `telchar serve`, it replaces the 30-second refusal of prompts no client sees. |
@@ -432,7 +439,7 @@ never what it said. The gateway's own entries say where and why
 |---|---|
 | `gateway_started` | Its home relay's URL, or `none` until it has one. |
 | `relay_changed` | The new home relay's URL, or `none` when it has none; once per change, not on every reconnect to the same relay. |
-| `gateway_stopped` | Why: `telchar remote stop`, `replaced by Telchar <version>`, `idle: …`, `remote.enabled was turned off`, `the settings couldn't be read: …`, or `the network endpoint closed`. |
+| `gateway_stopped` | Why: `telchar remote stop`, `replaced by Telchar <version>`, `idle: …`, `remote.enabled was turned off`, `the settings couldn't be read: …` (a settings file that won't parse, say), or `the network endpoint closed`. |
 
 The audit log keeps every entry for at most 90 days, and by count
 ([#299](https://github.com/reka18/telchar-code/issues/299)):

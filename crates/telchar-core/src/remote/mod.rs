@@ -51,6 +51,8 @@ pub mod client;
 #[cfg(feature = "remote")]
 pub mod control;
 #[cfg(feature = "remote")]
+pub mod dns;
+#[cfg(feature = "remote")]
 pub mod frames;
 #[cfg(feature = "remote")]
 pub mod gateway;

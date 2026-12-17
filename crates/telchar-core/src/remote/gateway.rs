@@ -178,6 +178,9 @@ pub struct Options {
     /// Where the UDP ports are kept across restarts (D94); `None` takes
     /// fresh ones every start. Never used with `loopback`.
     pub ports: Option<PathBuf>,
+    /// How long to wait for the saved ports to be let go before taking new
+    /// ones ([`PORT_WAIT`]).
+    pub port_wait: Duration,
     /// The connection log ([`super::gwlog`]); `None` logs nothing.
     pub log: Option<PathBuf>,
     /// What protects the port ([`super::guard`]).
@@ -201,6 +204,22 @@ pub struct Options {
 /// How long a pairing dialog waits for the home relay at most (D85): short,
 /// since the code shows only after it.
 pub const ONLINE_WAIT: Duration = Duration::from_secs(3);
+
+/// How often a running gateway reads the settings, to stop when
+/// `remote.enabled` is turned off.
+pub const SETTINGS_EVERY: Duration = Duration::from_secs(2);
+
+/// How long the control socket rests after an accept that failed, before
+/// it tries again.
+pub const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// How long a gateway waits for its saved ports to be let go (by the
+/// gateway it replaces, still closing) before it takes new ones (#413).
+pub const PORT_WAIT: Duration = Duration::from_secs(5);
+
+/// The soft limit on open files a gateway raises its own to, at most
+/// (#413): its hard limit when that's lower.
+pub const FILES_LIMIT: u64 = 4096;
 
 /// Overrides of [`Options`] for tests, in milliseconds.
 pub const IDLE_VAR: &str = "TELCHAR_REMOTE_IDLE_MS";
@@ -247,6 +266,7 @@ impl Options {
             accept_hold_for_tests: None,
             panic_after_hold_for_tests: false,
             ports: Some(super::ports::default_path()),
+            port_wait: PORT_WAIT,
             log: Some(super::gwlog::default_path()),
             guard: Default::default(),
             host_dir: crate::host::dir().ok(),
@@ -300,6 +320,8 @@ pub fn main(args: &[String]) -> ! {
         std::process::exit(2);
     };
     let _ = std::env::set_current_dir("/");
+    // A network outage has it open many sockets at once (#413).
+    let _ = raise_files_limit(FILES_LIMIT);
     let dir = PathBuf::from(dir);
     let code = match super::settings::load()
         .map_err(io::Error::other)
@@ -316,6 +338,44 @@ pub fn main(args: &[String]) -> ! {
         }
     };
     std::process::exit(code)
+}
+
+/// The soft limit on open files a process with limits `soft` and `hard`
+/// raises it to, to have up to `cap`: `None` when it has that already.
+pub fn files_target(soft: u64, hard: u64, cap: u64) -> Option<u64> {
+    let want = cap.min(hard);
+    (want > soft).then_some(want)
+}
+
+/// This process's soft and hard limits on open files.
+pub fn files_limit() -> io::Result<(u64, u64)> {
+    let mut r = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes the struct it's given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((r.rlim_cur, r.rlim_max))
+}
+
+/// Raise this process's soft limit on open files towards `cap` (never past
+/// its hard limit, and never lower it). The soft limit it has after.
+pub fn raise_files_limit(cap: u64) -> io::Result<u64> {
+    let (soft, hard) = files_limit()?;
+    let Some(want) = files_target(soft, hard, cap) else {
+        return Ok(soft);
+    };
+    let r = libc::rlimit {
+        rlim_cur: want as libc::rlim_t,
+        rlim_max: hard as libc::rlim_t,
+    };
+    // SAFETY: setrlimit only reads the struct it's given.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &r) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(want)
 }
 
 /// Run a gateway until it's told to stop or has nothing to do. Returns at
@@ -344,6 +404,9 @@ pub struct Ready {
     /// Tests only: the rate limit's state (D124).
     #[cfg(test)]
     pub limiter_for_tests: LimiterForTests,
+    /// Tests only: how many control connections couldn't be accepted.
+    #[cfg(test)]
+    pub accept_errors_for_tests: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// See [`Ready::limiter_for_tests`].
@@ -414,6 +477,8 @@ async fn bind(opts: &Options, key: SecretKey) -> io::Result<(Endpoint, Option<St
     if saved.is_empty() {
         return Ok((bind_on(opts, key, saved).await?, None));
     }
+    // The gateway this one replaces may still be letting them go.
+    let _ = super::ports::wait_free(saved, opts.port_wait, Duration::from_millis(100)).await;
     let first = match bind_on(opts, key.clone(), saved).await {
         Ok(e) => return Ok((e, None)),
         Err(e) => e,
@@ -449,6 +514,10 @@ async fn bind_on(
         None => Endpoint::builder(presets::N0),
     }
     .secret_key(key)
+    // Lookups bounded, and a failed one not repeated at once: offline, the
+    // relay's dials and the network probes otherwise hold sockets by the
+    // hundred (#413).
+    .dns_resolver(super::dns::resolver())
     .alpns(vec![PAIR_ALPN.to_vec(), REMOTE_ALPN.to_vec()])
     // Never ask the router to forward the port (UPnP, NAT-PMP, PCP): a
     // phone reaches it over the network or tailnet, or through the relay
@@ -659,6 +728,12 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
         &[
             ("version", opts.version.clone()),
             (
+                "files",
+                files_limit()
+                    .map(|(soft, _)| soft.to_string())
+                    .unwrap_or_else(|_| "unknown".into()),
+            ),
+            (
                 "bound",
                 bound
                     .iter()
@@ -730,6 +805,7 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                 }
             }));
     }
+    let accept_errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut relay_logged = logged_relay(&endpoint, &opts);
     {
         let mut st = state.lock().unwrap();
@@ -762,6 +838,8 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                 }))
             },
             #[cfg(test)]
+            accept_errors_for_tests: accept_errors.clone(),
+            #[cfg(test)]
             limiter_for_tests: {
                 let (a, b) = (state.clone(), state.clone());
                 LimiterForTests {
@@ -783,6 +861,8 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
     }
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut last_settings = Instant::now();
+    // Why the settings last couldn't be read, while they can't (#413).
+    let mut settings_failed: Option<String> = None;
     let mut last_grants = Instant::now();
     let mut last_summary = Instant::now();
     let mut last_prune = Instant::now();
@@ -832,12 +912,27 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                     });
                 }
                 if let Some(dir) = &opts.config_dir {
-                    if last_settings.elapsed() >= Duration::from_secs(2) {
+                    if last_settings.elapsed() >= SETTINGS_EVERY {
                         last_settings = Instant::now();
-                        // Turned off (or made unreadable): stop.
-                        match super::settings::load_from(dir) {
-                            Ok(s) if s.enabled => {}
+                        // Turned off, or wrong: stop. A read that fails
+                        // for the moment (#413: out of file descriptors
+                        // while the network was down) leaves the last
+                        // settings read standing, and it's read again at
+                        // the next check.
+                        match super::settings::load_checked(dir) {
+                            Ok(s) if s.enabled => {
+                                if settings_failed.take().is_some() {
+                                    log.line("settings_read", &[]);
+                                }
+                            }
                             Ok(_) => break "remote.enabled was turned off".into(),
+                            Err(e) if e.transient() => {
+                                if settings_failed.is_none() {
+                                    let e = e.to_string();
+                                    log.line("settings_unreadable", &[("why", e.clone())]);
+                                    settings_failed = Some(e);
+                                }
+                            }
                             Err(e) => break format!("the settings couldn't be read: {e}"),
                         }
                     }
@@ -854,7 +949,17 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                 });
             }
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(_) => {
+                        // Out of descriptors (#413), say: the connection
+                        // waits, and the socket stays ready, so trying
+                        // again at once would spin. A pause, then again.
+                        accept_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tokio::time::sleep(ACCEPT_PAUSE).await;
+                        continue;
+                    }
+                };
                 let (state, token, stop_tx, endpoint) =
                     (state.clone(), token.clone(), stop_tx.clone(), endpoint.clone());
                 tokio::spawn(async move {

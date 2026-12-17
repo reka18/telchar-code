@@ -44,13 +44,16 @@ serde_json = { workspace = true, features = ["raw_value"] }
 telchar-ai.workspace = true
 tokio.workspace = true
 iroh = { workspace = true, optional = true }
+n0-error = { workspace = true, optional = true }
+# The TLS config the gateway's DNS resolver shares with iroh (remote/dns.rs).
+rustls = { workspace = true, optional = true }
 httparse = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
 [features]
 default = ["remote"]
 # Remote access from a phone (docs/remote.md): dormant until opted in.
-remote = ["dep:iroh", "dep:httparse", "dep:zstd"]
+remote = ["dep:iroh", "dep:n0-error", "dep:rustls", "dep:httparse", "dep:zstd"]
 # Tests only (#382): the switch that points Telchar's own git at the tests'
 # git config (`git::use_test_config`). Only dev-dependencies turn it on, so
 # Telchar as built for users (`cargo build`, `cargo run`, releases) has no

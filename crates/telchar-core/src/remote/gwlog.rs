@@ -39,9 +39,22 @@ pub fn default_path() -> PathBuf {
 }
 
 /// The log: a file, or nowhere.
+///
+/// It keeps the log file and its lock file open between lines (#413), so a
+/// line, the gateway's `stopped` one above all, is still written when the
+/// process has run out of file descriptors. Each is opened again when the
+/// file at its path is no longer the one held (rotated, pruned or removed),
+/// and when that fails the one held is used.
 pub struct Log {
     path: Option<PathBuf>,
-    lock: Mutex<()>,
+    held: Mutex<Held>,
+}
+
+/// The files a [`Log`] keeps open.
+#[derive(Default)]
+struct Held {
+    file: Option<std::fs::File>,
+    lock: Option<std::fs::File>,
 }
 
 impl Log {
@@ -49,7 +62,7 @@ impl Log {
     pub fn new(path: Option<PathBuf>) -> Log {
         Log {
             path,
-            lock: Mutex::new(()),
+            held: Mutex::new(Held::default()),
         }
     }
 
@@ -63,19 +76,21 @@ impl Log {
     /// [`Log::line`] with the time given (for tests).
     pub fn line_at(&self, time: DateTime<Utc>, event: &str, fields: &[(&str, String)]) {
         let Some(path) = &self.path else { return };
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _f = file_lock(path);
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let held = &mut *held;
+        let _f = file_lock(path, &mut held.lock);
         let mut s = format(time, event, fields);
         s.push('\n');
-        let _ = append(path, &s);
+        let _ = append(path, &s, &mut held.file);
     }
 
     /// Drop the lines older than [`KEEP_DAYS`] days from both parts. A
     /// failure is ignored, as a failed write is.
     pub fn prune(&self) {
         let Some(path) = &self.path else { return };
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _f = file_lock(path);
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let held = &mut *held;
+        let _f = file_lock(path, &mut held.lock);
         prune(path, Utc::now());
     }
 }
@@ -87,11 +102,60 @@ pub fn lock_path(path: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// Whether `held` is the file at `path` now (the same inode on the same
+/// device). Needs no new descriptor.
+fn same_file(held: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (held.metadata(), std::fs::metadata(path)) {
+            (Ok(a), Ok(b)) => a.ino() == b.ino() && a.dev() == b.dev(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (held, path);
+        false
+    }
+}
+
+/// `held` if it's still the file at `path`, else the file `open` opens
+/// there, kept in `held`; the stale one when that fails, so running out of
+/// descriptors never loses a line (#413).
+fn current<'a>(
+    held: &'a mut Option<std::fs::File>,
+    path: &Path,
+    open: impl FnOnce() -> std::io::Result<std::fs::File>,
+) -> std::io::Result<&'a std::fs::File> {
+    if !held.as_ref().is_some_and(|f| same_file(f, path)) {
+        match open() {
+            Ok(f) => *held = Some(f),
+            Err(e) if held.is_none() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(held.as_ref().expect("a file is held"))
+}
+
 /// An advisory lock (`flock`) on the log's lock file, held until it's
 /// dropped, so two gateway processes (one taking over from the other) never
 /// write between a prune's read and its rewrite, and a line is never lost.
 /// `None` when it can't be had: the line is written anyway.
-fn file_lock(path: &Path) -> Option<std::fs::File> {
+struct Locked<'a>(&'a std::fs::File);
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: flock on a descriptor this process owns.
+            unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
+fn file_lock<'a>(path: &Path, held: &'a mut Option<std::fs::File>) -> Option<Locked<'a>> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -99,22 +163,25 @@ fn file_lock(path: &Path) -> Option<std::fs::File> {
         if let Some(dir) = path.parent() {
             crate::daemon::fs::secure_dir(dir).ok()?;
         }
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(lock_path(path))
-            .ok()?;
+        let lock = lock_path(path);
+        let f = current(held, &lock, || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&lock)
+        })
+        .ok()?;
         // SAFETY: flock on a descriptor this process owns.
         let locked = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0;
-        locked.then_some(f)
+        locked.then_some(Locked(f))
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = (path, held);
         None
     }
 }
@@ -161,7 +228,7 @@ pub fn short(id: &str) -> String {
     id.chars().take(10).collect()
 }
 
-fn append(path: &Path, line: &str) -> std::io::Result<()> {
+fn append(path: &Path, line: &str, held: &mut Option<std::fs::File>) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         #[cfg(unix)]
         crate::daemon::fs::secure_dir(dir)?;
@@ -173,14 +240,20 @@ fn append(path: &Path, line: &str) -> std::io::Result<()> {
         // Each rotation drops what's past its time from both parts (D121).
         prune(path, Utc::now());
     }
-    let mut o = std::fs::OpenOptions::new();
-    o.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    o.open(path)?.write_all(line.as_bytes())
+    let f = current(held, path, || {
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        o.open(path)
+    })?;
+    // Opened to append, so each write lands at the end, whoever else
+    // writes the file.
+    let mut f: &std::fs::File = f;
+    f.write_all(line.as_bytes())
 }
 
 /// The rotated part before the log at `path`.

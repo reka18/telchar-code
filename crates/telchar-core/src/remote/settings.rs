@@ -162,19 +162,65 @@ pub fn global_files(dir: &Path) -> Vec<std::path::PathBuf> {
 /// global config turned off (`$TELCHAR_DISABLE_GLOBAL_CONFIG`), remote
 /// access is off.
 pub fn load_from(dir: &Path) -> Result<Settings, String> {
+    load_checked(dir).map_err(|e| e.to_string())
+}
+
+/// Why the settings couldn't be read: the files couldn't be read for the
+/// moment (out of file descriptors, say), or they're wrong.
+#[derive(Debug)]
+pub enum LoadError {
+    /// A file couldn't be read; the error says why.
+    Read(std::path::PathBuf, std::io::Error),
+    /// A file reads but doesn't parse, or its settings aren't valid.
+    Invalid(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Read(p, e) => write!(f, "{}: {e}", p.display()),
+            LoadError::Invalid(why) => f.write_str(why),
+        }
+    }
+}
+
+impl LoadError {
+    /// Whether reading again soon may work (#413): the process or the
+    /// system is out of descriptors or memory, or the read was
+    /// interrupted. A missing or forbidden file, or one that won't parse,
+    /// is not.
+    pub fn transient(&self) -> bool {
+        let LoadError::Read(_, e) = self else {
+            return false;
+        };
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::OutOfMemory
+        ) || matches!(
+            e.raw_os_error(),
+            Some(libc::EMFILE | libc::ENFILE | libc::EINTR | libc::EAGAIN | libc::ENOMEM)
+        )
+    }
+}
+
+/// [`load_from`], saying which kind of failure it was.
+pub fn load_checked(dir: &Path) -> Result<Settings, LoadError> {
     if crate::config::global_disabled() {
         return Ok(Settings::default());
     }
     let mut merged = Value::Object(Default::default());
     for f in global_files(dir) {
-        let text = std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
-        let v = crate::config::parse(&text, dir).map_err(|e| format!("{}: {e:#}", f.display()))?;
+        let text = std::fs::read_to_string(&f).map_err(|e| LoadError::Read(f.clone(), e))?;
+        let v = crate::config::parse(&text, dir)
+            .map_err(|e| LoadError::Invalid(format!("{}: {e:#}", f.display())))?;
         if let Some(r) = v.get("remote") {
             crate::config::merge(&mut merged, r.clone());
         }
     }
     let empty = merged.as_object().is_some_and(|o| o.is_empty());
-    Settings::from_value((!empty).then_some(&merged))
+    Settings::from_value((!empty).then_some(&merged)).map_err(LoadError::Invalid)
 }
 
 /// [`load_from`] the global config folder.

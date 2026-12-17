@@ -2,7 +2,8 @@
 //! direct routes (LAN, tailnet) still reach it after Telchar or the Mac
 //! restarts. The first start takes free ports and saves them; each later
 //! start binds the same ones, and only takes fresh ones (saving those)
-//! when they're taken.
+//! when they're taken, after waiting [`super::gateway::PORT_WAIT`] for
+//! them to be let go.
 
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -67,9 +68,48 @@ pub fn save(path: &Path, ports: Ports) -> std::io::Result<()> {
     )
 }
 
+/// Whether no other socket holds `port` on every address of its family:
+/// only "in use" counts as held, so a family this machine doesn't have
+/// (no IPv6, say) never waits.
+fn free(v6: bool, port: u16) -> bool {
+    if port == 0 {
+        return true;
+    }
+    let addr: SocketAddr = if v6 {
+        (std::net::Ipv6Addr::UNSPECIFIED, port).into()
+    } else {
+        (std::net::Ipv4Addr::UNSPECIFIED, port).into()
+    };
+    !matches!(
+        std::net::UdpSocket::bind(addr),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse
+    )
+}
+
+/// Wait up to `wait`, looking every `every`, for `ports` to be free: a
+/// gateway replacing one that's still closing waits for it to let them go,
+/// rather than move to new ones at once (#413). Whether they are.
+pub async fn wait_free(
+    ports: Ports,
+    wait: std::time::Duration,
+    every: std::time::Duration,
+) -> bool {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        if free(false, ports.v4) && free(true, ports.v6) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn the_ports_of_the_bound_sockets() {
@@ -81,6 +121,46 @@ mod tests {
         let a: Vec<SocketAddr> = vec!["0.0.0.0:5000".parse().unwrap()];
         assert_eq!(Ports::of(&a), Ports { v4: 5000, v6: 0 });
         assert!(Ports::of(&[]).is_empty());
+    }
+
+    /// A free port is free at once; one held for a moment is waited for;
+    /// one held all along is given up on after the wait (#413).
+    #[tokio::test]
+    async fn the_saved_ports_are_waited_for() {
+        let every = Duration::from_millis(20);
+        let held = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let ports = Ports { v4: port, v6: 0 };
+        let t = std::time::Instant::now();
+        assert!(!wait_free(ports, Duration::from_millis(200), every).await);
+        assert!(t.elapsed() >= Duration::from_millis(200));
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let t = std::time::Instant::now();
+        assert!(wait_free(ports, Duration::from_secs(20), every).await);
+        let waited = t.elapsed();
+        let_go.join().unwrap();
+        assert!(waited >= Duration::from_millis(250), "{waited:?}");
+        assert!(waited < Duration::from_secs(20), "{waited:?}");
+        let t = std::time::Instant::now();
+        assert!(wait_free(ports, Duration::from_secs(20), every).await);
+        assert!(wait_free(Ports::default(), Duration::ZERO, every).await);
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    /// An IPv6 port held while the IPv4 one is free is still waited for.
+    #[tokio::test]
+    async fn an_ipv6_port_held_is_waited_for() {
+        let Ok(held) = std::net::UdpSocket::bind("[::]:0") else {
+            return; // No IPv6 here.
+        };
+        let port = held.local_addr().unwrap().port();
+        let ports = Ports { v4: 0, v6: port };
+        assert!(!wait_free(ports, Duration::from_millis(100), Duration::from_millis(20)).await);
+        drop(held);
+        assert!(wait_free(ports, Duration::from_millis(100), Duration::from_millis(20)).await);
     }
 
     #[test]

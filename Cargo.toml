@@ -70,6 +70,8 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["c
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 iroh = { version = "1.5", default-features = false, features = ["tls-ring", "portmapper", "fast-apple-datapath"] }
+# iroh's error type, to build a `DnsError` (remote/dns.rs).
+n0-error = "1"
 qrcode = { version = "0.14", default-features = false }
 httparse = "1"
 telchar-ai = { path = "crates/telchar-ai", version = "1.1.1" }

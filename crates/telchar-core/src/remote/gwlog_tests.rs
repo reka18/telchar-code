@@ -607,3 +607,37 @@ fn following_survives_prunes_and_rotations_without_repeats_or_half_lines() {
     std::fs::remove_file(&path).unwrap();
     assert!(f.poll(&path).is_empty());
 }
+
+/// The log keeps its file open between lines (#413), and opens it again
+/// when the file at its path is another one: removed, or moved away by
+/// another process's rotation.
+#[test]
+fn the_kept_file_follows_the_path() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("remote").join("gateway.log");
+    let log = Log::new(Some(path.clone()));
+    log.line("started", &[]);
+    std::fs::remove_file(&path).unwrap();
+    log.line("relay", &[("home", "none".into())]);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains(" relay home=none") && !text.contains("started"),
+        "{text}"
+    );
+    std::fs::rename(&path, older(&path)).unwrap();
+    log.line("stopped", &[("why", "asked to stop".into())]);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(" stopped why=\"asked to stop\""), "{text}");
+    assert!(!std::fs::read_to_string(older(&path))
+        .unwrap()
+        .contains("stopped"));
+    // Another writer's lines and this one's interleave, none lost.
+    let other = Log::new(Some(path.clone()));
+    for i in 0..5 {
+        log.line("a", &[("n", i.to_string())]);
+        other.line("b", &[("n", i.to_string())]);
+    }
+    let lines = read_all(&path);
+    assert_eq!(lines.iter().filter(|l| l.contains(" a n=")).count(), 5);
+    assert_eq!(lines.iter().filter(|l| l.contains(" b n=")).count(), 5);
+}
