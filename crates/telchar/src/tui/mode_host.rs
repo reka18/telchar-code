@@ -13,6 +13,23 @@ use telchar_core::permission_mode::Route;
 const NOWHERE: &str =
     "No other permission mode here: the plan agent is turned off and auto mode isn't available";
 
+/// Why Claude Code didn't take mode `mode` it was asked for, as the
+/// notice says it, or `None` when it took it (or its process is gone:
+/// the next one starts in it). `result` is
+/// [`claude_agents::set_permission_mode`]'s: a refusal or no answer in
+/// time is its own text; an answer with another mode in effect means it
+/// stays there.
+fn refusal(mode: Mode, result: Option<Result<Mode, String>>) -> Option<String> {
+    match result {
+        Some(Err(why)) => Some(why),
+        Some(Ok(now)) if now != mode => Some(telchar_ai::claude_agent::registry::mode_refused(
+            mode.claude(),
+            &format!("it is in {}", now.claude()),
+        )),
+        Some(Ok(_)) | None => None,
+    }
+}
+
 impl Runner {
     /// Why auto mode isn't available in the shown tab, or `None` when it
     /// is: the one check for the cycle, `--permission-mode auto` and the
@@ -36,7 +53,7 @@ impl Runner {
     /// does; one into or out of Plan changes the agent, so it waits for
     /// the turn to end (D43), shown as pending.
     pub(super) fn cycle_mode(&mut self) -> Result<()> {
-        if self.app.modes.asking {
+        if self.app.modes.asking.is_some() {
             return Ok(());
         }
         let auto = self.auto_unavailable().is_none();
@@ -93,7 +110,7 @@ impl Runner {
         {
             return false;
         }
-        self.app.modes.asking = true;
+        self.app.modes.asking = Some(next);
         let tx = self.tx.clone();
         let id = self.session_id.clone();
         tokio::spawn(async move {
@@ -115,27 +132,18 @@ impl Runner {
         mode: Mode,
         result: Option<Result<Mode, String>>,
     ) {
-        self.app.modes.asking = false;
+        self.app.modes.asking = None;
         if session != self.session_id {
             return;
         }
-        match result {
-            Some(Err(why)) => {
-                self.app.notice(why);
-                self.refused();
-            }
-            // Claude Code answered with another mode in effect: it stays
-            // there, and the label follows it.
-            Some(Ok(now)) if now != mode => {
-                self.app
-                    .notice(telchar_ai::claude_agent::registry::mode_refused(
-                        mode.claude(),
-                        &format!("it is in {}", now.claude()),
-                    ));
+        match refusal(mode, result) {
+            // The terminal's notice, and the phones' the same (#417).
+            Some(why) => {
+                self.notice_everywhere(why);
                 self.refused();
             }
             // Taken (or no process any more: the next one starts in it).
-            Some(Ok(_)) | None => {
+            None => {
                 if let Err(e) = self.apply_mode(mode) {
                     self.app.error(format!("{e:#}"));
                 }
@@ -297,5 +305,128 @@ impl Runner {
             },
             (None, None) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::app::{App, Entry};
+    use super::super::mode::Modes;
+    use super::*;
+    use serde_json::Value;
+    use telchar_ai::claude_agent::registry::mode_refused;
+
+    /// What Claude Code's no-answer refusal reads as in the terminal
+    /// (`set_permission_mode` waits `MODE_WAIT`, 10 seconds).
+    fn timed_out() -> String {
+        mode_refused("auto", "Claude Code didn't answer within 10 seconds")
+    }
+
+    /// A tab in Build asking Claude Code for auto mode, as
+    /// [`Runner::ask_auto_first`] leaves it.
+    fn asking() -> Modes {
+        let mut m = Modes::starting(None);
+        m.claude_route = true;
+        m.auto_ok = true;
+        m.asking = Some(Mode::Auto);
+        m
+    }
+
+    #[test]
+    fn a_refusal_is_claude_codes_own_text() {
+        let why = mode_refused("auto", "auto mode isn't available on this plan");
+        assert_eq!(refusal(Mode::Auto, Some(Err(why.clone()))), Some(why));
+        assert_eq!(
+            refusal(Mode::Auto, Some(Err(timed_out()))),
+            Some(timed_out())
+        );
+        // Another mode in effect: it stays there, and says so.
+        assert_eq!(
+            refusal(Mode::Auto, Some(Ok(Mode::Build))),
+            Some(mode_refused("auto", "it is in default"))
+        );
+        // Taken, or no process any more: nothing to say.
+        assert_eq!(refusal(Mode::Auto, Some(Ok(Mode::Auto))), None);
+        assert_eq!(refusal(Mode::Auto, None), None);
+    }
+
+    #[test]
+    fn asking_shows_auto_pending_until_claude_code_answers() {
+        let mut m = asking();
+        assert_eq!(m.config_pending(), Some(Mode::Auto));
+        // Taken: `mode_asked` clears the ask and the mode follows.
+        m.asking = None;
+        m.set(Mode::Auto);
+        assert_eq!(m.config_pending(), None);
+        // Refused: the ask is cleared and the mode stays.
+        let mut m = asking();
+        m.asking = None;
+        assert_eq!(m.config_pending(), None);
+        assert_eq!(m.mode, Mode::Build);
+        // A mode waiting for the turn still shows when nothing is asked.
+        let mut m = Modes::starting(None);
+        m.pending = Some(Mode::Plan);
+        assert_eq!(m.config_pending(), Some(Mode::Plan));
+        // Never the mode already in effect.
+        let mut m = asking();
+        m.mode = Mode::Auto;
+        assert_eq!(m.config_pending(), None);
+    }
+
+    /// The notices a phone got on `tap`, in order.
+    #[cfg(all(unix, feature = "remote"))]
+    fn phone_notices(
+        hub: &telchar_core::remote::tap::Hub,
+        tap: &telchar_core::remote::tap::Tap,
+    ) -> Vec<Value> {
+        let m = tap.mirror().unwrap();
+        m.flush();
+        m.subscribe(Some((hub.epoch(), 0)))
+            .events
+            .into_iter()
+            .filter(|e| e["type"] == "notice")
+            .collect()
+    }
+
+    /// #417: a refusal, or no answer in time, reaches the phones as a
+    /// `notice` with exactly the terminal's text.
+    #[cfg(all(unix, feature = "remote"))]
+    #[tokio::test]
+    async fn a_refusal_or_timeout_reaches_the_phone_as_the_terminal_shows_it() {
+        use telchar_core::remote::tap::{kind, Hub, Limits};
+        let dir = tempfile::tempdir().unwrap();
+        // A hub that keeps the events (no gateway needed to read them).
+        let hub = Hub::connect_to(
+            kind::TUI,
+            dir.path().join("no-gateway"),
+            Limits {
+                merge_window: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+            std::time::Duration::from_secs(60),
+        );
+        let tap = hub.tap_for("ses_417", Default::default(), 0);
+        let refused = mode_refused("auto", "auto mode isn't available on this plan");
+        let mut app = App::new();
+        for result in [Some(Err(refused.clone())), Some(Err(timed_out()))] {
+            let why = refusal(Mode::Auto, result).expect("a refusal");
+            super::super::notice_to(&tap, &mut app, why);
+        }
+        // Taken: no notice anywhere.
+        assert_eq!(refusal(Mode::Auto, Some(Ok(Mode::Auto))), None);
+        let shown: Vec<String> = app
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Notice(n) => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, vec![refused.clone(), timed_out()]);
+        let sent: Vec<String> = phone_notices(&hub, &tap)
+            .iter()
+            .map(|e| e["message"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(sent, shown);
     }
 }

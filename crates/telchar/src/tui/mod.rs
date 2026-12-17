@@ -929,10 +929,13 @@ impl Runner {
     /// A line about messages from other agents (D125): in the transcript,
     /// and to the phones as a plain `notice` event.
     fn relayed_notice(&mut self, line: String) {
-        self.tap_slot
-            .get()
-            .push(serde_json::json!({"type": "notice", "message": line}));
-        self.app.notice(line);
+        self.notice_everywhere(line);
+    }
+
+    /// A notice in the transcript that the phones get too, as a plain
+    /// `notice` event with the same text.
+    fn notice_everywhere(&mut self, line: String) {
+        notice_to(&self.tap_slot.get(), &mut self.app, line);
     }
 
     /// Keep the status line's background count current and, while idle,
@@ -3121,6 +3124,13 @@ impl Runner {
             other => self.app.on_event(other),
         }
     }
+}
+
+/// Notice `line` in `app`'s transcript and to the phones on `tap`, as a
+/// plain `notice` event whose `message` is the same text.
+fn notice_to(tap: &Tap, app: &mut App, line: String) {
+    tap.push(serde_json::json!({"type": "notice", "message": line}));
+    app.notice(line);
 }
 
 /// How long ago a unix timestamp (seconds or milliseconds) was.

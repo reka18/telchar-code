@@ -40,9 +40,10 @@ pub struct Modes {
     pub awaiting: Option<(Mode, u64)>,
     /// How many turns have ended in this tab.
     pub turns: u64,
-    /// A request to Claude Code to enter auto mode is on its way: the mode
-    /// changes only once Claude Code takes it.
-    pub asking: bool,
+    /// The mode a request to Claude Code is on its way for (auto mode):
+    /// the mode changes only once Claude Code takes it, and meanwhile the
+    /// phones see it as pending (#417).
+    pub asking: Option<Mode>,
     /// The current agent's id, for the label (`⏸ review mode on`).
     pub agent: String,
     /// The session runs Claude Code's own tools (D96): the mode is Claude
@@ -99,6 +100,13 @@ impl Modes {
         } else {
             self.mode.wire()
         }
+    }
+
+    /// The mode a phone's `GET …/config` reports as `pending` (D113,
+    /// #417): the one Claude Code is being asked to enter, else one
+    /// waiting for the turn to end; never the mode already in effect.
+    pub fn config_pending(&self) -> Option<Mode> {
+        self.asking.or(self.pending).filter(|p| *p != self.mode)
     }
 
     /// The status line's label: `⏸ build mode on`, `⏵⏵ auto mode on`,
