@@ -371,16 +371,18 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
         let server = peer::user_server(&loaded.config.mcp.servers)
             .unwrap_or_else(|| peer::SERVER.to_string());
         let answered = relayed::Answered::default();
+        let asks = telchar_core::tailbus_asks::Asks::new(
+            mcp.clone(),
+            &server,
+            bus::ask::ask_timeout(),
+            REFUSAL,
+            bus_asks.cancels(),
+            answered.clone(),
+        );
+        asks.set_log(std::sync::Arc::new(|l: String| log(l)));
         Tailbus {
             mcp: mcp.clone(),
-            asks: telchar_core::tailbus_asks::Asks::new(
-                mcp.clone(),
-                &server,
-                bus::ask::ask_timeout(),
-                REFUSAL,
-                bus_asks.cancels(),
-                answered.clone(),
-            ),
+            asks,
             server,
             answered,
             awaited: relayed::Awaited::default(),
