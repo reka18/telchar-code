@@ -320,13 +320,11 @@ async fn an_ask_goes_to_the_tailbus_sender_and_its_answer_decides() {
             assert!(!r.contains("tailbus-secret"), "{r}");
         }
         if from.is_some() {
-            assert!(
-                agent
-                    .said()
-                    .contains("ignored an answer to ask 01ASK1 from evil@near-mac"),
-                "{}",
-                agent.said()
-            );
+            // The line can land in the log after the request's answer:
+            // wait for it rather than read the log once.
+            agent
+                .wait_for("ignored an answer to ask 01ASK1 from evil@near-mac")
+                .await;
         }
         let asks = f.calls("ask_send");
         assert_eq!(asks.len(), 1, "{asks:?}");
