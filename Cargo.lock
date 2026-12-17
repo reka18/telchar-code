@@ -6077,6 +6077,7 @@ dependencies = [
  "iroh",
  "landlock",
  "libc",
+ "n0-error",
  "notify",
  "rand 0.8.8",
  "regex",

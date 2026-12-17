@@ -2395,3 +2395,174 @@ async fn a_pairing_with_no_claim_made_ends_pairing_failed() {
     assert_eq!(d.get("end"), Some("pairing_failed"), "{d:?}");
     gw.stop().await;
 }
+
+/// A settings read that fails doesn't stop the gateway (#413): it keeps
+/// the settings it last read and reads them again later, saying so once in
+/// its log. A read that works and says remote access is off still stops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_settings_dont_stop_the_gateway() {
+    let cfg = tempfile::tempdir().unwrap();
+    let file = cfg.path().join("telchar.json");
+    std::fs::write(&file, r#"{"remote": {"enabled": true}}"#).unwrap();
+    let dir = cfg.path().to_path_buf();
+    let gw = Gw::start(move |o| o.config_dir = Some(dir)).await;
+    let log = gw.dir.parent().unwrap().join("gateway.log");
+    std::fs::write(&file, r#"{"remote": {"enabled": "#).unwrap();
+    line_where(&log, |e| e.event == "settings_unreadable").await;
+    // Several checks more: it's still up, and said so only once.
+    tokio::time::sleep(gateway::SETTINGS_EVERY * 3).await;
+    assert!(!gw.task.is_finished());
+    assert!(control::status(&gw.dir).await.is_some());
+    let unreadable = entries(&log)
+        .iter()
+        .filter(|e| e.event == "settings_unreadable")
+        .count();
+    assert_eq!(unreadable, 1);
+    std::fs::write(&file, r#"{"remote": {"enabled": true}}"#).unwrap();
+    line_where(&log, |e| e.event == "settings_read").await;
+    assert!(!gw.task.is_finished());
+    std::fs::write(&file, r#"{"remote": {"enabled": false}}"#).unwrap();
+    tokio::time::timeout(WAIT, gw.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let stopped = line_where(&log, |e| e.event == "stopped").await;
+    assert_eq!(stopped.get("why"), Some("remote.enabled was turned off"));
+}
+
+/// The gateway's soft limit on open files is raised towards the cap, never
+/// past its hard limit, and never lowered.
+#[test]
+fn the_files_limit_is_raised_never_lowered() {
+    assert_eq!(gateway::files_target(256, u64::MAX, 4096), Some(4096));
+    assert_eq!(gateway::files_target(256, 1024, 4096), Some(1024));
+    assert_eq!(gateway::files_target(256, 256, 4096), None);
+    assert_eq!(gateway::files_target(4096, 8192, 4096), None);
+    assert_eq!(gateway::files_target(10240, u64::MAX, 4096), None);
+}
+
+/// Out of file descriptors (#413), in a child process of its own so the
+/// tests' own limit is never touched: the settings can't be read, yet the
+/// gateway keeps running; asked to stop while still out of them, it stops
+/// and its `stopped` line is in the log.
+#[test]
+fn out_of_file_descriptors_the_gateway_runs_on_and_logs_its_stop() {
+    const NAME: &str =
+        "remote::remote_tests::out_of_file_descriptors_the_gateway_runs_on_and_logs_its_stop";
+    const CHILD: &str = "TELCHAR_TEST_EMFILE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(out_of_descriptors_child());
+        println!("CHILD-OK");
+        return;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child took too long");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}{err}");
+    assert!(text.contains("CHILD-OK"), "{text}{err}");
+}
+
+async fn out_of_descriptors_child() {
+    // Raised as a gateway raises its own, then brought low to run out soon.
+    let (soft, hard) = gateway::files_limit().unwrap();
+    let raised = gateway::raise_files_limit(gateway::FILES_LIMIT).unwrap();
+    assert_eq!(raised, soft.max(hard.min(gateway::FILES_LIMIT)));
+    let low = libc::rlimit {
+        rlim_cur: 256,
+        rlim_max: hard as libc::rlim_t,
+    };
+    // SAFETY: setrlimit only reads the struct; this is the child process.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+
+    let cfg = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("telchar.json"),
+        r#"{"remote": {"enabled": true}}"#,
+    )
+    .unwrap();
+    let dir = cfg.path().to_path_buf();
+    let gw = Gw::start(move |o| o.config_dir = Some(dir)).await;
+    let log = gw.dir.parent().unwrap().join("gateway.log");
+
+    // Every descriptor left, taken, and each one the gateway lets go taken
+    // too, as soon as it's free (every millisecond), until it has stopped:
+    // as the network's sockets did (#413).
+    let taken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let take_all = |taken: &std::sync::Mutex<Vec<std::fs::File>>| loop {
+        match std::fs::File::open("/dev/null") {
+            Ok(f) => taken.lock().unwrap().push(f),
+            Err(e) => {
+                assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{e}");
+                break;
+            }
+        }
+        assert!(taken.lock().unwrap().len() < 4096, "the limit didn't hold");
+    };
+    take_all(&taken);
+    let taker = std::thread::spawn({
+        let (taken, done) = (taken.clone(), done.clone());
+        move || {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                take_all(&taken);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+    let e = super::settings::load_from(cfg.path()).unwrap_err();
+    assert!(e.contains("Too many open files"), "{e}");
+    // Several settings checks, all failing.
+    tokio::time::sleep(gateway::SETTINGS_EVERY * 3).await;
+    assert!(!gw.task.is_finished(), "the gateway stopped");
+
+    // Stopped while still out of them.
+    let _ = gw.ready.stop.send(true);
+    let stopped = tokio::time::timeout(WAIT, gw.task).await;
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    taker.join().unwrap();
+    taken.lock().unwrap().clear();
+    stopped.unwrap().unwrap().unwrap();
+
+    let lines = entries(&log);
+    let unreadable: Vec<_> = lines
+        .iter()
+        .filter(|e| e.event == "settings_unreadable")
+        .collect();
+    assert_eq!(unreadable.len(), 1, "{lines:?}");
+    assert!(
+        unreadable[0]
+            .get("why")
+            .is_some_and(|w| w.contains("Too many open files")),
+        "{lines:?}"
+    );
+    let stopped = lines.iter().find(|e| e.event == "stopped");
+    assert_eq!(
+        stopped.and_then(|e| e.get("why")),
+        Some("asked to stop"),
+        "{lines:?}"
+    );
+    let started = lines.iter().find(|e| e.event == "started").unwrap();
+    assert_eq!(started.get("files"), Some("256"), "{started:?}");
+}
