@@ -74,21 +74,34 @@ enum Set {
     Taken,
     /// Refused, or no answer in time: this notice, in the terminal and to
     /// the phones, and the tab goes back to `back`, the mode Claude Code
-    /// is really in. `None` when another mode was chosen meanwhile: its
-    /// own answer settles it.
-    Refused { why: String, back: Option<Mode> },
+    /// is really in. `None` when another mode was set here since: its own
+    /// answer settles it.
+    Refused { why: String, back: Option<Back> },
+}
+
+/// The mode a refused change goes back to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Back {
+    mode: Mode,
+    /// Claude Code said it is in it (its answer, or what it reports);
+    /// `false` for the mode before the change, when it said nothing.
+    claude: bool,
 }
 
 /// Claude Code answered `result` to mode `mode`, set from `before` in
-/// session `session` before asking it, with session `shown` in the tab and
-/// `said` the mode Claude Code says it is in now
-/// ([`claude_agents::permission_mode`]): what to do. A refusal goes back
-/// to the mode Claude Code reports, else the one before the change.
+/// session `session` as the `seq`th change ([`mode::Modes::sets`]) before
+/// asking it, with session `shown` in the tab and `said` the mode Claude
+/// Code says it is in now ([`claude_agents::permission_mode`]): what it
+/// means. A refusal goes back to the mode Claude Code is in, else the one
+/// before the change; no answer in time while Claude Code says it is in
+/// the mode asked for is taken.
+#[allow(clippy::too_many_arguments)]
 fn set_answered(
     modes: &mode::Modes,
     shown: &str,
     session: &str,
     mode: Mode,
+    seq: u64,
     before: Mode,
     said: Option<Mode>,
     result: Option<Result<Mode, String>>,
@@ -96,16 +109,56 @@ fn set_answered(
     if session != shown {
         return Set::Elsewhere;
     }
-    let now = match &result {
-        Some(Ok(now)) => Some(*now),
-        _ => said,
+    if matches!(result, Some(Err(_))) && said == Some(mode) {
+        return Set::Taken;
+    }
+    let answered = result.as_ref().and_then(|r| r.as_ref().ok()).copied();
+    let back = match answered.or(said) {
+        Some(now) => Back {
+            mode: now,
+            claude: true,
+        },
+        None => Back {
+            mode: before,
+            claude: false,
+        },
     };
     match refusal(mode, result) {
         None => Set::Taken,
         Some(why) => Set::Refused {
             why,
-            back: (modes.mode == mode).then_some(now.unwrap_or(before)),
+            back: (modes.sets == seq).then_some(back),
         },
+    }
+}
+
+/// What the tab does with an answer ([`settled`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Settled {
+    /// The notice for the terminal and the phones, with the same text.
+    notice: Option<String>,
+    /// The mode the tab goes back to, when it changes.
+    back: Option<Mode>,
+}
+
+/// What answer `answer` does to the tab in `modes` running agent `agent`:
+/// the notice, and the one mode to go back to. Plan Claude Code says it
+/// is in stays, as [`mode::Modes::installed`] keeps it; Plan only from
+/// the mode before the change, without the plan agent, is Build
+/// ([`mode::refused_fallback`]).
+fn settled(modes: &mode::Modes, agent: &str, answer: Set) -> Settled {
+    let Set::Refused { why, back } = answer else {
+        return Settled::default();
+    };
+    let back = back
+        .map(|b| match b.claude {
+            true => b.mode,
+            false => mode::refused_fallback(b.mode, agent).unwrap_or(b.mode),
+        })
+        .filter(|m| *m != modes.mode);
+    Settled {
+        notice: Some(why),
+        back,
     }
 }
 
@@ -234,28 +287,26 @@ impl Runner {
         &mut self,
         session: &str,
         mode: Mode,
+        seq: u64,
         before: Mode,
         result: Option<Result<Mode, String>>,
     ) {
         let said = claude_agents::permission_mode(session);
         let shown = self.session_id.clone();
-        let answer = set_answered(&self.app.modes, &shown, session, mode, before, said, result);
-        let Set::Refused { why, back } = answer else {
-            return;
-        };
-        self.notice_everywhere(why);
-        if let Some(m) = back {
-            if m != self.app.modes.mode {
-                self.app.modes.back_to(m);
-                self.mode_shown();
-            }
-            self.refused();
+        let modes = &self.app.modes;
+        let answer = set_answered(modes, &shown, session, mode, seq, before, said, result);
+        let done = settled(modes, &self.current_agent(), answer);
+        if let Some(why) = done.notice {
+            self.notice_everywhere(why);
+        }
+        if let Some(m) = done.back {
+            self.app.modes.back_to(m);
+            self.mode_shown();
         }
     }
 
-    /// A mode change was refused: the mode stays (or goes back), but
-    /// Plan without the plan agent goes to Build
-    /// ([`mode::refused_fallback`]).
+    /// Auto mode was refused: the mode stays, but Plan without the plan
+    /// agent goes to Build ([`mode::refused_fallback`]).
     fn refused(&mut self) {
         let agent = self.current_agent();
         if let Some(m) = mode::refused_fallback(self.app.modes.mode, &agent) {
@@ -299,6 +350,7 @@ impl Runner {
         }
         let before = self.app.modes.mode;
         self.app.modes.set(m);
+        let seq = self.app.modes.sets;
         self.mode_shown();
         let already = claude_agents::permission_mode(&self.session_id) == Some(m);
         // As at launch: never in a read-only run, which stays in plan.
@@ -311,6 +363,7 @@ impl Runner {
                 let _ = tx.send(Ev::ModeSet {
                     session: id,
                     mode: m,
+                    seq,
                     before,
                     result,
                 });
@@ -553,36 +606,42 @@ mod tests {
         mode_refused("acceptEdits", "not allowed by your settings")
     }
 
-    /// What going back does to the tab, as [`Runner::mode_set`] does it.
-    fn go_back(m: &mut Modes, answer: &Set) {
-        if let Set::Refused { back: Some(b), .. } = answer {
-            m.back_to(*b);
+    /// No answer to accept edits in time, as the terminal shows it.
+    fn edits_timed_out() -> String {
+        mode_refused("acceptEdits", "Claude Code didn't answer within 10 seconds")
+    }
+
+    /// Claude Code's answer `result` to the latest change in `m` (accept
+    /// edits, set from `before`) while [`SES`] is shown and it says `said`.
+    fn answer(
+        m: &Modes,
+        before: Mode,
+        said: Option<Mode>,
+        result: Option<Result<Mode, String>>,
+    ) -> Set {
+        let seq = m.sets;
+        set_answered(m, SES, SES, Mode::AcceptEdits, seq, before, said, result)
+    }
+
+    /// What [`Runner::mode_set`] does with `answer` in tab `m` running
+    /// agent `agent`: the notices it sends, and the tab gone back.
+    fn apply(m: &mut Modes, agent: &str, answer: Set) -> Vec<String> {
+        let done = settled(m, agent, answer);
+        if let Some(b) = done.back {
+            m.back_to(b);
         }
+        done.notice.into_iter().collect()
     }
 
     /// #419: refused, the tab goes back to the mode Claude Code says it
-    /// is in, with the label, GET config and `session_status` (all read
-    /// [`Modes::mode`]) saying so, and nothing left pending.
+    /// is in, once, with the label, GET config and `session_status` (all
+    /// read [`Modes::mode`]) saying so, nothing left pending, and one
+    /// notice.
     #[test]
     fn a_refused_mode_change_goes_back_to_claude_codes_mode() {
         let mut m = set_first();
-        let a = set_answered(
-            &m,
-            SES,
-            SES,
-            Mode::AcceptEdits,
-            Mode::Auto,
-            Some(Mode::Auto),
-            Some(Err(edits_refused())),
-        );
-        assert_eq!(
-            a,
-            Set::Refused {
-                why: edits_refused(),
-                back: Some(Mode::Auto)
-            }
-        );
-        go_back(&mut m, &a);
+        let a = answer(&m, Mode::Auto, Some(Mode::Auto), Some(Err(edits_refused())));
+        assert_eq!(apply(&mut m, "build", a), vec![edits_refused()]);
         assert_eq!(m.mode, Mode::Auto);
         assert_eq!(m.wire(), Mode::Auto.wire());
         assert_eq!(m.told(), Some(Mode::Auto));
@@ -591,40 +650,23 @@ mod tests {
         // Claude Code says the mode it was in: nothing more to adopt.
         assert_eq!(m.heard(Some(Mode::Auto)), None);
         // Claude Code reports a mode other than the one before: that one.
-        let m = set_first();
-        let a = set_answered(
+        let mut m = set_first();
+        let a = answer(
             &m,
-            SES,
-            SES,
-            Mode::AcceptEdits,
             Mode::Auto,
             Some(Mode::Build),
             Some(Err(edits_refused())),
         );
-        assert!(matches!(
-            a,
-            Set::Refused {
-                back: Some(Mode::Build),
-                ..
-            }
-        ));
+        assert_eq!(apply(&mut m, "build", a), vec![edits_refused()]);
+        assert_eq!(m.mode, Mode::Build);
         // It answered with another mode in effect: that one, and says so.
-        let a = set_answered(
-            &m,
-            SES,
-            SES,
-            Mode::AcceptEdits,
-            Mode::Auto,
-            None,
-            Some(Ok(Mode::Plan)),
-        );
+        let mut m = set_first();
+        let a = answer(&m, Mode::Auto, None, Some(Ok(Mode::Build)));
         assert_eq!(
-            a,
-            Set::Refused {
-                why: mode_refused("acceptEdits", "it is in plan"),
-                back: Some(Mode::Plan)
-            }
+            apply(&mut m, "build", a),
+            vec![mode_refused("acceptEdits", "it is in default")]
         );
+        assert_eq!(m.mode, Mode::Build);
     }
 
     /// #419: no answer in time goes back too, to the mode before the
@@ -632,105 +674,140 @@ mod tests {
     /// after all is then adopted as Claude Code's own change.
     #[test]
     fn a_mode_change_with_no_answer_goes_back() {
-        let timeout = mode_refused("acceptEdits", "Claude Code didn't answer within 10 seconds");
         let mut m = set_first();
-        let a = set_answered(
-            &m,
-            SES,
-            SES,
-            Mode::AcceptEdits,
-            Mode::Auto,
-            None,
-            Some(Err(timeout.clone())),
-        );
+        let a = answer(&m, Mode::Auto, None, Some(Err(edits_timed_out())));
         assert_eq!(
             a,
             Set::Refused {
-                why: timeout,
-                back: Some(Mode::Auto)
+                why: edits_timed_out(),
+                back: Some(Back {
+                    mode: Mode::Auto,
+                    claude: false
+                })
             }
         );
-        go_back(&mut m, &a);
+        assert_eq!(apply(&mut m, "build", a), vec![edits_timed_out()]);
         assert_eq!(m.mode, Mode::Auto);
         assert_eq!(m.heard(Some(Mode::AcceptEdits)), Some(Mode::AcceptEdits));
     }
 
-    /// Taken, or no process any more: the mode stays as set.
+    /// No answer in time while Claude Code already says it is in the mode
+    /// asked for: taken, with no notice that it didn't switch.
+    #[test]
+    fn no_answer_but_claude_code_in_the_mode_is_taken() {
+        let mut m = set_first();
+        let a = answer(
+            &m,
+            Mode::Auto,
+            Some(Mode::AcceptEdits),
+            Some(Err(edits_timed_out())),
+        );
+        assert_eq!(a, Set::Taken);
+        assert!(apply(&mut m, "build", a).is_empty());
+        assert_eq!(m.mode, Mode::AcceptEdits);
+    }
+
+    /// Taken, or no process any more: the mode stays as set, no notice.
     #[test]
     fn a_mode_change_claude_code_takes_stays() {
         for result in [Some(Ok(Mode::AcceptEdits)), None] {
-            let m = set_first();
-            assert_eq!(
-                set_answered(
-                    &m,
-                    SES,
-                    SES,
-                    Mode::AcceptEdits,
-                    Mode::Auto,
-                    Some(Mode::AcceptEdits),
-                    result
-                ),
-                Set::Taken
-            );
+            let mut m = set_first();
+            let a = answer(&m, Mode::Auto, Some(Mode::AcceptEdits), result);
+            assert_eq!(a, Set::Taken);
+            assert!(apply(&mut m, "build", a).is_empty());
             assert_eq!(m.mode, Mode::AcceptEdits);
+            assert_eq!(m.config_pending(SES), None);
         }
     }
 
     /// An answer for a session no longer shown changes nothing in the
-    /// shown one; one for a mode since changed again leaves the newer
-    /// mode to its own answer, with only the notice.
+    /// shown one, and sends no notice.
     #[test]
-    fn an_old_mode_answer_changes_nothing() {
-        let m = set_first();
-        assert_eq!(
-            set_answered(
-                &m,
-                OTHER,
-                SES,
-                Mode::AcceptEdits,
-                Mode::Auto,
-                Some(Mode::Auto),
-                Some(Err(edits_refused()))
-            ),
-            Set::Elsewhere
-        );
+    fn an_answer_for_another_session_changes_nothing() {
         let mut m = set_first();
+        let seq = m.sets;
+        let a = set_answered(
+            &m,
+            OTHER,
+            SES,
+            Mode::AcceptEdits,
+            seq,
+            Mode::Auto,
+            Some(Mode::Auto),
+            Some(Err(edits_refused())),
+        );
+        assert_eq!(a, Set::Elsewhere);
+        let before = m.clone();
+        assert!(apply(&mut m, "build", a).is_empty());
+        assert_eq!(m, before);
+    }
+
+    /// A mode set again since the ask (accept edits, build, accept edits
+    /// again): the old ask's refusal only shows its notice, even though
+    /// the mode is the one it asked for; the newest ask's own answer
+    /// still moves the tab.
+    #[test]
+    fn an_old_asks_answer_leaves_a_newer_change() {
+        let mut m = set_first();
+        let first = m.sets;
         m.set(Mode::Build);
+        m.set(Mode::AcceptEdits);
+        let old = set_answered(
+            &m,
+            SES,
+            SES,
+            Mode::AcceptEdits,
+            first,
+            Mode::Auto,
+            Some(Mode::Auto),
+            Some(Err(edits_refused())),
+        );
         assert_eq!(
-            set_answered(
-                &m,
-                SES,
-                SES,
-                Mode::AcceptEdits,
-                Mode::Auto,
-                Some(Mode::Auto),
-                Some(Err(edits_refused()))
-            ),
+            old,
             Set::Refused {
                 why: edits_refused(),
                 back: None
             }
         );
-    }
-
-    /// Going back to Plan without the plan agent is Build, as for auto
-    /// mode's refusal.
-    #[test]
-    fn going_back_to_plan_without_its_agent_is_build() {
-        let mut m = set_first();
-        let a = set_answered(
+        assert_eq!(apply(&mut m, "build", old), vec![edits_refused()]);
+        assert_eq!(m.mode, Mode::AcceptEdits);
+        let newest = answer(
             &m,
-            SES,
-            SES,
-            Mode::AcceptEdits,
-            Mode::Auto,
-            Some(Mode::Plan),
+            Mode::Build,
+            Some(Mode::Build),
             Some(Err(edits_refused())),
         );
-        go_back(&mut m, &a);
+        assert_eq!(apply(&mut m, "build", newest), vec![edits_refused()]);
+        assert_eq!(m.mode, Mode::Build);
+    }
+
+    /// Going back to Plan: Plan Claude Code says it is in stays, even
+    /// without the plan agent (as installing keeps it), in one move; Plan
+    /// only from the mode before the change, without the plan agent, is
+    /// Build, also in one move.
+    #[test]
+    fn going_back_to_plan_follows_claude_code() {
+        let mut m = set_first();
+        let a = answer(&m, Mode::Auto, Some(Mode::Plan), Some(Err(edits_refused())));
+        assert_eq!(
+            settled(&m, "build", a),
+            Settled {
+                notice: Some(edits_refused()),
+                back: Some(Mode::Plan)
+            }
+        );
+        let a = answer(&m, Mode::Auto, Some(Mode::Plan), Some(Err(edits_refused())));
+        assert_eq!(apply(&mut m, "build", a), vec![edits_refused()]);
         assert_eq!(m.mode, Mode::Plan);
-        assert_eq!(mode::refused_fallback(m.mode, "build"), Some(Mode::Build));
-        assert_eq!(mode::refused_fallback(m.mode, PLAN_AGENT), None);
+        // Claude Code said nothing, and the mode before was Plan.
+        let m = set_first();
+        let a = answer(&m, Mode::Plan, None, Some(Err(edits_timed_out())));
+        assert_eq!(settled(&m, "build", a).back, Some(Mode::Build));
+        let a = answer(&m, Mode::Plan, None, Some(Err(edits_timed_out())));
+        assert_eq!(settled(&m, PLAN_AGENT, a).back, Some(Mode::Plan));
+        // Back to build mode from accept edits needs no fallback.
+        let a = answer(&m, Mode::Build, None, Some(Err(edits_timed_out())));
+        assert_eq!(settled(&m, "build", a).back, Some(Mode::Build));
     }
 
     /// The notices a phone got on `tap`, in order.
@@ -807,21 +884,13 @@ mod tests {
             std::time::Duration::from_secs(60),
         );
         let tap = hub.tap_for("ses_419", Default::default(), 0);
-        let timeout = mode_refused("acceptEdits", "Claude Code didn't answer within 10 seconds");
         let mut app = App::new();
-        for result in [Some(Err(edits_refused())), Some(Err(timeout.clone()))] {
-            let Set::Refused { why, .. } = set_answered(
-                &set_first(),
-                SES,
-                SES,
-                Mode::AcceptEdits,
-                Mode::Auto,
-                None,
-                result,
-            ) else {
-                panic!("a refusal");
-            };
-            super::super::notice_to(&tap, &mut app, why);
+        for result in [Some(Err(edits_refused())), Some(Err(edits_timed_out()))] {
+            let mut m = set_first();
+            let a = answer(&m, Mode::Auto, None, result);
+            for why in apply(&mut m, "build", a) {
+                super::super::notice_to(&tap, &mut app, why);
+            }
         }
         let shown: Vec<String> = app
             .entries
@@ -831,7 +900,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(shown, vec![edits_refused(), timeout]);
+        assert_eq!(shown, vec![edits_refused(), edits_timed_out()]);
         let sent: Vec<String> = phone_notices(&hub, &tap)
             .iter()
             .map(|e| e["message"].as_str().unwrap().to_string())

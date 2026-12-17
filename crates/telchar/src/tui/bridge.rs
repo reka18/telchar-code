@@ -169,11 +169,12 @@ pub enum Ev {
     },
     /// Claude Code answered a permission mode change made here first
     /// (D113, #419): `mode` was set in session `session`'s tab from
-    /// `before`, and `result` is the mode now in effect, its reason for
+    /// `before`, as its `seq`th change, and `result` is the mode now in effect, its reason for
     /// refusing (or not answering in time), or `None` with no process.
     ModeSet {
         session: String,
         mode: telchar_core::permission_mode::Mode,
+        seq: u64,
         before: telchar_core::permission_mode::Mode,
         result: Option<Result<telchar_core::permission_mode::Mode, String>>,
     },

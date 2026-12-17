@@ -40,6 +40,10 @@ pub struct Modes {
     pub awaiting: Option<(Mode, u64)>,
     /// How many turns have ended in this tab.
     pub turns: u64,
+    /// How many modes were set here ([`Modes::set`]): an ask to Claude
+    /// Code carries the count it was made at, so its answer only moves
+    /// the tab back while no newer change was made since (#419).
+    pub sets: u64,
     /// The mode a request to Claude Code is on its way for (auto mode),
     /// and the session it asked for: the mode changes only once Claude
     /// Code takes it, and meanwhile that session's phones see it as
@@ -210,6 +214,7 @@ impl Modes {
         self.mode = mode;
         self.chosen = true;
         self.awaiting = Some((mode, self.turns));
+        self.sets += 1;
     }
 
     /// Claude Code refused a mode set here, or didn't answer in time
