@@ -236,7 +236,7 @@ fn noted() -> (Log, Arc<Mutex<Vec<String>>>) {
 }
 
 /// D126: another's answer that comes before the ask is registered is
-/// ignored, and the agent's log says so; the ask waits on (#423).
+/// ignored, and the agent's log says so; the ask waits on (#424).
 #[tokio::test]
 async fn an_early_answer_from_anyone_else_is_ignored_and_logged() {
     let (a, _dir) = asks().await;
