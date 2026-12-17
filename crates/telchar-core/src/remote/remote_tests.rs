@@ -2396,11 +2396,11 @@ async fn a_pairing_with_no_claim_made_ends_pairing_failed() {
     gw.stop().await;
 }
 
-/// A settings read that fails doesn't stop the gateway (#413): it keeps
-/// the settings it last read and reads them again later, saying so once in
-/// its log. A read that works and says remote access is off still stops it.
+/// Settings that read but don't parse still stop the gateway, as before
+/// #413: only a read that fails for the moment leaves it running (that's
+/// the out-of-descriptors test below).
 #[tokio::test(flavor = "multi_thread")]
-async fn unreadable_settings_dont_stop_the_gateway() {
+async fn settings_that_wont_parse_still_stop_the_gateway() {
     let cfg = tempfile::tempdir().unwrap();
     let file = cfg.path().join("telchar.json");
     std::fs::write(&file, r#"{"remote": {"enabled": true}}"#).unwrap();
@@ -2408,27 +2408,39 @@ async fn unreadable_settings_dont_stop_the_gateway() {
     let gw = Gw::start(move |o| o.config_dir = Some(dir)).await;
     let log = gw.dir.parent().unwrap().join("gateway.log");
     std::fs::write(&file, r#"{"remote": {"enabled": "#).unwrap();
-    line_where(&log, |e| e.event == "settings_unreadable").await;
-    // Several checks more: it's still up, and said so only once.
-    tokio::time::sleep(gateway::SETTINGS_EVERY * 3).await;
-    assert!(!gw.task.is_finished());
-    assert!(control::status(&gw.dir).await.is_some());
-    let unreadable = entries(&log)
-        .iter()
-        .filter(|e| e.event == "settings_unreadable")
-        .count();
-    assert_eq!(unreadable, 1);
-    std::fs::write(&file, r#"{"remote": {"enabled": true}}"#).unwrap();
-    line_where(&log, |e| e.event == "settings_read").await;
-    assert!(!gw.task.is_finished());
-    std::fs::write(&file, r#"{"remote": {"enabled": false}}"#).unwrap();
     tokio::time::timeout(WAIT, gw.task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     let stopped = line_where(&log, |e| e.event == "stopped").await;
-    assert_eq!(stopped.get("why"), Some("remote.enabled was turned off"));
+    let why = stopped.get("why").unwrap_or_default();
+    assert!(why.starts_with("the settings couldn't be read: "), "{why}");
+    assert!(!entries(&log)
+        .iter()
+        .any(|e| e.event == "settings_unreadable"));
+}
+
+/// Which failed reads leave the gateway running: out of descriptors or
+/// memory, or interrupted; not a missing, forbidden or wrong file.
+#[test]
+fn only_a_passing_read_failure_is_transient() {
+    use super::settings::LoadError;
+    let read = |e: std::io::Error| LoadError::Read("telchar.json".into(), e).transient();
+    for errno in [
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::EINTR,
+        libc::EAGAIN,
+        libc::ENOMEM,
+    ] {
+        assert!(read(std::io::Error::from_raw_os_error(errno)), "{errno}");
+    }
+    assert!(read(std::io::ErrorKind::Interrupted.into()));
+    for errno in [libc::ENOENT, libc::EACCES, libc::EISDIR, libc::EIO] {
+        assert!(!read(std::io::Error::from_raw_os_error(errno)), "{errno}");
+    }
+    assert!(!LoadError::Invalid("telchar.json: expected a value".into()).transient());
 }
 
 /// The gateway's soft limit on open files is raised towards the cap, never
@@ -2444,8 +2456,10 @@ fn the_files_limit_is_raised_never_lowered() {
 
 /// Out of file descriptors (#413), in a child process of its own so the
 /// tests' own limit is never touched: the settings can't be read, yet the
-/// gateway keeps running; asked to stop while still out of them, it stops
-/// and its `stopped` line is in the log.
+/// gateway keeps running (logging it once), and a control connection it
+/// can't accept doesn't make it spin; once descriptors are back it reads
+/// them again; out of them once more and asked to stop, it stops, and its
+/// `stopped` line is in the log.
 #[test]
 fn out_of_file_descriptors_the_gateway_runs_on_and_logs_its_stop() {
     const NAME: &str =
@@ -2468,20 +2482,88 @@ fn out_of_file_descriptors_the_gateway_runs_on_and_logs_its_stop() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    // Read as it comes, so a chatty child never blocks on a full pipe.
+    let drain = |mut r: Box<dyn std::io::Read + Send>| {
+        std::thread::spawn(move || {
+            let mut out = String::new();
+            let _ = r.read_to_string(&mut out);
+            out
+        })
+    };
+    let stdout = drain(Box::new(child.stdout.take().unwrap()));
+    let stderr = drain(Box::new(child.stderr.take().unwrap()));
     let until = std::time::Instant::now() + Duration::from_secs(120);
-    while child.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
         if std::time::Instant::now() > until {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("the child took too long");
+            panic!(
+                "the child took too long: {}{}",
+                stdout.join().unwrap(),
+                stderr.join().unwrap()
+            );
         }
         std::thread::sleep(Duration::from_millis(100));
-    }
-    let out = child.wait_with_output().unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{text}{err}");
+    };
+    let (text, err) = (stdout.join().unwrap(), stderr.join().unwrap());
+    assert!(status.success(), "{text}{err}");
     assert!(text.contains("CHILD-OK"), "{text}{err}");
+}
+
+/// Takes every descriptor left, and each one let go as soon as it's free
+/// (every millisecond), until it's dropped: as the network's sockets did.
+struct Exhaust {
+    taken: std::sync::Arc<std::sync::Mutex<Vec<std::fs::File>>>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Exhaust {
+    fn take_all(taken: &std::sync::Mutex<Vec<std::fs::File>>) {
+        loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(f) => taken.lock().unwrap().push(f),
+                Err(e) => {
+                    assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{e}");
+                    break;
+                }
+            }
+            assert!(taken.lock().unwrap().len() < 4096, "the limit didn't hold");
+        }
+    }
+
+    fn start() -> Exhaust {
+        let taken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Exhaust::take_all(&taken);
+        let thread = std::thread::spawn({
+            let (taken, done) = (taken.clone(), done.clone());
+            move || {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    Exhaust::take_all(&taken);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        Exhaust {
+            taken,
+            done,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Exhaust {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.taken.lock().unwrap().clear();
+    }
 }
 
 async fn out_of_descriptors_child() {
@@ -2505,44 +2587,64 @@ async fn out_of_descriptors_child() {
     let dir = cfg.path().to_path_buf();
     let gw = Gw::start(move |o| o.config_dir = Some(dir)).await;
     let log = gw.dir.parent().unwrap().join("gateway.log");
+    // A socket made while there are descriptors, to connect with later.
+    // SAFETY: a new socket this process owns, closed below.
+    let client = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    assert!(client >= 0);
 
-    // Every descriptor left, taken, and each one the gateway lets go taken
-    // too, as soon as it's free (every millisecond), until it has stopped:
-    // as the network's sockets did (#413).
-    let taken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let take_all = |taken: &std::sync::Mutex<Vec<std::fs::File>>| loop {
-        match std::fs::File::open("/dev/null") {
-            Ok(f) => taken.lock().unwrap().push(f),
-            Err(e) => {
-                assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{e}");
-                break;
-            }
+    let out = Exhaust::start();
+    let e = super::settings::load_checked(cfg.path()).unwrap_err();
+    assert!(
+        e.transient() && e.to_string().contains("Too many open files"),
+        "{e}"
+    );
+    // A control connection it can't accept: it waits between tries.
+    let errors = gw.ready.accept_errors_for_tests.clone();
+    {
+        let path = gw.dir.join(super::SOCKET);
+        // SAFETY: all zeroes is a valid sockaddr_un.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = path.as_os_str().as_encoded_bytes();
+        assert!(bytes.len() < addr.sun_path.len());
+        for (d, b) in addr.sun_path.iter_mut().zip(bytes) {
+            *d = *b as libc::c_char;
         }
-        assert!(taken.lock().unwrap().len() < 4096, "the limit didn't hold");
-    };
-    take_all(&taken);
-    let taker = std::thread::spawn({
-        let (taken, done) = (taken.clone(), done.clone());
-        move || {
-            while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                take_all(&taken);
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-    });
-    let e = super::settings::load_from(cfg.path()).unwrap_err();
-    assert!(e.contains("Too many open files"), "{e}");
-    // Several settings checks, all failing.
+        // SAFETY: connect with an address of the size given.
+        let r = unsafe {
+            libc::connect(
+                client,
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+    }
+    // Several settings checks, all failing, and a second of failed accepts.
     tokio::time::sleep(gateway::SETTINGS_EVERY * 3).await;
     assert!(!gw.task.is_finished(), "the gateway stopped");
+    let before = errors.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(before >= 1, "the connection was never tried");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let in_a_second = errors.load(std::sync::atomic::Ordering::SeqCst) - before;
+    // One try every ACCEPT_PAUSE (100 ms): about 10, never thousands.
+    assert!(
+        in_a_second <= 15,
+        "{in_a_second} failed accepts in a second"
+    );
+    // SAFETY: the socket made above.
+    unsafe { libc::close(client) };
 
-    // Stopped while still out of them.
+    // Descriptors back: the settings read again.
+    drop(out);
+    line_where(&log, |e| e.event == "settings_read").await;
+    assert!(!gw.task.is_finished(), "the gateway stopped");
+
+    // Out of them again, and stopped while still out of them.
+    let out = Exhaust::start();
     let _ = gw.ready.stop.send(true);
     let stopped = tokio::time::timeout(WAIT, gw.task).await;
-    done.store(true, std::sync::atomic::Ordering::SeqCst);
-    taker.join().unwrap();
-    taken.lock().unwrap().clear();
+    drop(out);
     stopped.unwrap().unwrap().unwrap();
 
     let lines = entries(&log);
@@ -2550,7 +2652,7 @@ async fn out_of_descriptors_child() {
         .iter()
         .filter(|e| e.event == "settings_unreadable")
         .collect();
-    assert_eq!(unreadable.len(), 1, "{lines:?}");
+    assert!(!unreadable.is_empty(), "{lines:?}");
     assert!(
         unreadable[0]
             .get("why")

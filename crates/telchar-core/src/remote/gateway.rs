@@ -209,6 +209,10 @@ pub const ONLINE_WAIT: Duration = Duration::from_secs(3);
 /// `remote.enabled` is turned off.
 pub const SETTINGS_EVERY: Duration = Duration::from_secs(2);
 
+/// How long the control socket rests after an accept that failed, before
+/// it tries again.
+pub const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
 /// How long a gateway waits for its saved ports to be let go (by the
 /// gateway it replaces, still closing) before it takes new ones (#413).
 pub const PORT_WAIT: Duration = Duration::from_secs(5);
@@ -400,6 +404,9 @@ pub struct Ready {
     /// Tests only: the rate limit's state (D124).
     #[cfg(test)]
     pub limiter_for_tests: LimiterForTests,
+    /// Tests only: how many control connections couldn't be accepted.
+    #[cfg(test)]
+    pub accept_errors_for_tests: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// See [`Ready::limiter_for_tests`].
@@ -798,6 +805,7 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                 }
             }));
     }
+    let accept_errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut relay_logged = logged_relay(&endpoint, &opts);
     {
         let mut st = state.lock().unwrap();
@@ -829,6 +837,8 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                     }
                 }))
             },
+            #[cfg(test)]
+            accept_errors_for_tests: accept_errors.clone(),
             #[cfg(test)]
             limiter_for_tests: {
                 let (a, b) = (state.clone(), state.clone());
@@ -904,23 +914,26 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                 if let Some(dir) = &opts.config_dir {
                     if last_settings.elapsed() >= SETTINGS_EVERY {
                         last_settings = Instant::now();
-                        // Turned off: stop. A read that fails is passing
-                        // (#413: out of file descriptors while the network
-                        // was down): the last settings read stand, and it's
-                        // read again at the next check.
-                        match super::settings::load_from(dir) {
+                        // Turned off, or wrong: stop. A read that fails
+                        // for the moment (#413: out of file descriptors
+                        // while the network was down) leaves the last
+                        // settings read standing, and it's read again at
+                        // the next check.
+                        match super::settings::load_checked(dir) {
                             Ok(s) if s.enabled => {
                                 if settings_failed.take().is_some() {
                                     log.line("settings_read", &[]);
                                 }
                             }
                             Ok(_) => break "remote.enabled was turned off".into(),
-                            Err(e) => {
+                            Err(e) if e.transient() => {
                                 if settings_failed.is_none() {
+                                    let e = e.to_string();
                                     log.line("settings_unreadable", &[("why", e.clone())]);
                                     settings_failed = Some(e);
                                 }
                             }
+                            Err(e) => break format!("the settings couldn't be read: {e}"),
                         }
                     }
                 }
@@ -936,7 +949,17 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                 });
             }
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(_) => {
+                        // Out of descriptors (#413), say: the connection
+                        // waits, and the socket stays ready, so trying
+                        // again at once would spin. A pause, then again.
+                        accept_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tokio::time::sleep(ACCEPT_PAUSE).await;
+                        continue;
+                    }
+                };
                 let (state, token, stop_tx, endpoint) =
                     (state.clone(), token.clone(), stop_tx.clone(), endpoint.clone());
                 tokio::spawn(async move {

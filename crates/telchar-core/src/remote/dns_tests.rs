@@ -44,6 +44,10 @@ impl Fake {
             running.fetch_sub(1, Ordering::SeqCst);
             if host.starts_with("down") {
                 Err(failed("no route to host"))
+            } else if host.starts_with("nx") {
+                Err(n0_error::e!(DnsError::NxDomain))
+            } else if host.starts_with("slow") {
+                Err(n0_error::e!(DnsError::Timeout))
             } else {
                 Ok(vec![ok])
             }
@@ -123,21 +127,74 @@ async fn a_failed_name_is_not_looked_up_again_at_once() {
     assert_eq!(fake.started.load(Ordering::SeqCst), 5);
 }
 
-/// A network change resets the resolver underneath, keeping the bound and
-/// what failed: a network that keeps changing while it's down sets no
-/// lookups loose. Clearing the cache forgets what failed.
+/// A network change (as when the network comes back) forgets every
+/// failure, so the name is looked up again at once, and keeps the bound:
+/// lookups still running keep their turns, and one of them that fails
+/// afterwards, from the network before, isn't remembered.
 #[tokio::test]
-async fn a_reset_keeps_the_bound_and_what_failed() {
-    let (fake, _open) = Fake::new(true);
+async fn a_reset_keeps_the_bound_and_forgets_what_failed() {
+    let (fake, open) = Fake::new(true);
     let r = Bounded::new(fake.clone(), 2, Duration::from_secs(60));
     assert!(r.lookup_ipv4("down.example".into()).await.is_err());
+    assert!(r.lookup_ipv4("down.example".into()).await.is_err());
+    assert_eq!(fake.started.load(Ordering::SeqCst), 1);
     let after = r.reset();
     assert_eq!(fake.resets.load(Ordering::SeqCst), 1);
     assert!(after.lookup_ipv4("down.example".into()).await.is_err());
-    assert_eq!(fake.started.load(Ordering::SeqCst), 1);
-    after.clear_cache();
-    assert!(r.lookup_ipv4("down.example".into()).await.is_err());
     assert_eq!(fake.started.load(Ordering::SeqCst), 2);
+
+    // Two running, held; a reset; two more asked for: still two at once.
+    open.send(false).unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    for host in ["down1.example", "down2.example"] {
+        let r = r.clone();
+        tasks.spawn(async move { r.lookup_ipv4(host.into()).await.is_ok() });
+    }
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fake.running.load(Ordering::SeqCst), 2);
+    let after: Arc<dyn Resolver> = Arc::from(r.reset());
+    for host in ["up1.example", "up2.example"] {
+        let a = after.clone();
+        tasks.spawn(async move { a.lookup_ipv4(host.into()).await.is_ok() });
+    }
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fake.running.load(Ordering::SeqCst), 2);
+    open.send(true).unwrap();
+    let mut ok = 0;
+    while let Some(r) = tasks.join_next().await {
+        ok += usize::from(r.unwrap());
+    }
+    assert_eq!(ok, 2);
+    assert_eq!(fake.most.load(Ordering::SeqCst), 2);
+    // The two that failed across the reset weren't remembered.
+    let before = fake.started.load(Ordering::SeqCst);
+    assert!(r.lookup_ipv4("down1.example".into()).await.is_err());
+    assert_eq!(fake.started.load(Ordering::SeqCst), before + 1);
+
+    // Clearing the cache forgets too.
+    r.clear_cache();
+    assert!(r.lookup_ipv4("down1.example".into()).await.is_err());
+    assert_eq!(fake.started.load(Ordering::SeqCst), before + 2);
+}
+
+/// A remembered failure is said again as the same kind of error.
+#[tokio::test]
+async fn a_remembered_failure_keeps_its_kind() {
+    let (fake, _open) = Fake::new(true);
+    let r = Bounded::new(fake.clone(), 4, Duration::from_secs(60));
+    for _ in 0..2 {
+        let e = r.lookup_ipv4("nx.example".into()).await.err().unwrap();
+        assert!(matches!(e, DnsError::NxDomain { .. }), "{e:?}");
+        let e = r.lookup_ipv6("slow.example".into()).await.err().unwrap();
+        assert!(matches!(e, DnsError::Timeout { .. }), "{e:?}");
+        let e = r.lookup_ipv4("down.example".into()).await.err().unwrap();
+        assert!(format!("{e:#}").contains("no route"), "{e:#}");
+    }
+    assert_eq!(fake.started.load(Ordering::SeqCst), 3);
 }
 
 /// A lookup dropped while it waits for its turn, or while it runs, gives

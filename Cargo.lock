@@ -6084,6 +6084,7 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "rusqlite",
+ "rustls",
  "seccompiler",
  "serde",
  "serde_json",
