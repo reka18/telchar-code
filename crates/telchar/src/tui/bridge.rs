@@ -167,6 +167,16 @@ pub enum Ev {
         mode: telchar_core::permission_mode::Mode,
         result: Option<Result<telchar_core::permission_mode::Mode, String>>,
     },
+    /// Claude Code answered a permission mode change made here first
+    /// (D113, #419): `mode` was set in session `session`'s tab from
+    /// `before`, and `result` is the mode now in effect, its reason for
+    /// refusing (or not answering in time), or `None` with no process.
+    ModeSet {
+        session: String,
+        mode: telchar_core::permission_mode::Mode,
+        before: telchar_core::permission_mode::Mode,
+        result: Option<Result<telchar_core::permission_mode::Mode, String>>,
+    },
     /// Close the tab of `session`, confirmed (D109, Q3).
     CloseTab(String),
     /// Leave session `from` for another in the same tab, confirmed (D109,

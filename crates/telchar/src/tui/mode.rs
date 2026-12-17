@@ -212,6 +212,16 @@ impl Modes {
         self.awaiting = Some((mode, self.turns));
     }
 
+    /// Claude Code refused a mode set here, or didn't answer in time
+    /// (#419): back to `mode`, the one it is really in. Nothing is
+    /// awaited any more, so a change Claude Code makes later (a late
+    /// answer taking it after all) is adopted as any of its own is.
+    pub fn back_to(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.chosen = true;
+        self.awaiting = None;
+    }
+
     /// Follow whether Telchar's own auto mode is paused (`state_paused`,
     /// D113), on either route: on Claude Code's, Telchar's judge pauses on
     /// Telchar's own tools beside Claude Code's (#270). `true` when the
