@@ -79,6 +79,25 @@ pub(super) struct FromDevice {
     pub media: Vec<telchar_ai::Media>,
 }
 
+/// GET config's `pending` (C3, D113): the agent, model and effort a
+/// device chose that wait for the turn to end, and `permission_mode`, a
+/// mode waiting for the turn or for Claude Code's answer (#417); `null`
+/// when nothing waits.
+fn pending_json(selection: Option<&(String, String)>, mode: Option<Mode>) -> Value {
+    let mut v = match (selection, mode) {
+        (None, None) => return Value::Null,
+        (None, Some(_)) => json!({}),
+        (Some((a, m)), _) => {
+            let (base, variant) = telchar_core::config::split_variant(m);
+            json!({"agent": a, "model": base, "effort": variant})
+        }
+    };
+    if let Some(p) = mode {
+        v["permission_mode"] = json!(p.wire());
+    }
+    v
+}
+
 fn closed() -> Refusal {
     Refusal::new(
         409,
@@ -303,20 +322,11 @@ impl Runner {
     fn remote_config(&self) -> Value {
         let (agent, model) = self.selected();
         let mut v = telchar_core::selection::choices(&self.loaded.config, &agent, &model);
-        let mode_pending = self.app.modes.pending.filter(|p| *p != self.app.modes.mode);
-        v["pending"] = match (&self.remote_pending, mode_pending) {
-            (None, None) => Value::Null,
-            (None, Some(_)) => json!({}),
-            (Some((a, m)), _) => {
-                let (base, variant) = telchar_core::config::split_variant(m);
-                json!({"agent": a, "model": base, "effort": variant})
-            }
-        };
-        // The permission mode (D113), the modes a phone may choose now,
-        // and one waiting for the turn to end.
-        if let Some(p) = mode_pending {
-            v["pending"]["permission_mode"] = json!(p.wire());
-        }
+        v["pending"] = pending_json(
+            self.remote_pending.as_ref(),
+            self.app.modes.config_pending(&self.session_id),
+        );
+        // The permission mode (D113) and the modes a phone may choose now.
         v["permission_mode"] = json!(self.app.modes.wire());
         v["permission_modes"] = json!(self.remote_modes());
         v
@@ -365,7 +375,7 @@ impl Runner {
                 "plan mode isn't available here: the plan agent is turned off",
             ));
         }
-        if self.app.modes.asking {
+        if self.app.modes.asking_for(&self.session_id).is_some() {
             return Err(Refusal::new(
                 409,
                 "busy",
@@ -514,5 +524,50 @@ impl Runner {
         {
             self.held_agent = Some((self.session_id.clone(), before));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::mode::Modes;
+    use super::*;
+
+    /// #417: while Claude Code decides on auto mode, GET config's
+    /// `pending.permission_mode` is `auto`; once it answers, `null`.
+    #[test]
+    fn get_config_shows_auto_pending_while_claude_code_decides() {
+        let mut m = Modes::starting(None);
+        m.claude_route = true;
+        m.asking = Some((Mode::Auto, "ses_a".into()));
+        assert_eq!(
+            pending_json(None, m.config_pending("ses_a")),
+            json!({"permission_mode": "auto"})
+        );
+        // With a device's agent change waiting too.
+        let chosen = ("review".to_string(), "fake/m".to_string());
+        let v = pending_json(Some(&chosen), m.config_pending("ses_a"));
+        assert_eq!(v["permission_mode"], "auto", "{v}");
+        assert_eq!(v["agent"], "review", "{v}");
+        // Another session shown in the tab before the answer came: it
+        // asked for nothing, so nothing of it is pending.
+        assert_eq!(pending_json(None, m.config_pending("ses_b")), Value::Null);
+        let v = pending_json(Some(&chosen), m.config_pending("ses_b"));
+        assert_eq!(v.get("permission_mode"), None, "{v}");
+        // Taken: nothing pending.
+        assert!(m.answered("ses_a"));
+        m.set(Mode::Auto);
+        assert_eq!(pending_json(None, m.config_pending("ses_a")), Value::Null);
+    }
+
+    /// A mode waiting for the turn is still shown as before.
+    #[test]
+    fn get_config_shows_a_mode_waiting_for_the_turn() {
+        let mut m = Modes::starting(None);
+        m.pending = Some(Mode::Plan);
+        assert_eq!(
+            pending_json(None, m.config_pending("ses_a")),
+            json!({"permission_mode": "plan"})
+        );
+        assert_eq!(pending_json(None, None), Value::Null);
     }
 }
