@@ -1485,7 +1485,7 @@ waits for a running turn to end. An `agent` given with it must agree:
 | 400 `bad_request` | A mode that isn't one, or `bypassPermissions` or `dontAsk`, which only Claude Code's own settings start in: Telchar never sets them. |
 | 409 `mode_unavailable` | `auto` where auto mode isn't available (no classifier model for the session's provider, or for the `model` given with it, a read-only run, or `autoMode.disable`), or `plan` with the plan agent turned off. The `message` says why, as the terminal does; nothing changes. |
 | 409 `unsupported` | The session is held by `telchar serve` or an editor (ACP): only the terminal app's sessions have permission modes. Also when the session's owner is an older Telchar that ignores `permission_mode` (its answer says nothing of the mode): the mode didn't change, though an `agent`, `model` or `effort` given with it may have, so GET the config. |
-| 409 `busy` | A change into auto mode is waiting for Claude Code's answer (meanwhile the GET's `pending.permission_mode` is `auto`). Try again once `pending` is null. |
+| 409 `busy` | A change into auto mode is waiting for Claude Code's answer (meanwhile the GET's `pending.permission_mode` is `auto`). Try again once `pending.permission_mode` is null. |
 
 Everything a PUT asks for is checked before anything changes, and the
 mode changes before the agent, model and effort. Read the answer's
@@ -1495,10 +1495,10 @@ Code's own tools a change into auto mode is asked of Claude Code first,
 and waits up to 10 seconds for its answer: meanwhile `permission_mode`
 is still the old mode and `pending.permission_mode` is `auto`, as for a
 change waiting for a turn (the PUT's answer already says so). When
-Claude Code takes it, `pending` is null again and `session_status` says
-`auto`. Claude Code may still refuse it (its account, model or settings
-don't allow it), or not answer in time: the mode then stays, `pending`
-is null again, `session_status` keeps the mode it has, and a `notice`
+Claude Code takes it, `pending.permission_mode` is null again and
+`session_status` says `auto`. Claude Code may still refuse it (its account, model or settings
+don't allow it), or not answer in time: the mode then stays,
+`pending.permission_mode` is null again, `session_status` keeps the mode it has, and a `notice`
 event comes whose `message` is the same text the terminal shows,
 Claude Code's reason (`Claude Code didn't switch to auto mode: …`).
 That notice comes for any such refusal the terminal shows, whoever

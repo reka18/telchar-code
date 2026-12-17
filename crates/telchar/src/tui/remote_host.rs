@@ -324,7 +324,7 @@ impl Runner {
         let mut v = telchar_core::selection::choices(&self.loaded.config, &agent, &model);
         v["pending"] = pending_json(
             self.remote_pending.as_ref(),
-            self.app.modes.config_pending(),
+            self.app.modes.config_pending(&self.session_id),
         );
         // The permission mode (D113) and the modes a phone may choose now.
         v["permission_mode"] = json!(self.app.modes.wire());
@@ -375,7 +375,7 @@ impl Runner {
                 "plan mode isn't available here: the plan agent is turned off",
             ));
         }
-        if self.app.modes.asking.is_some() {
+        if self.app.modes.asking_for(&self.session_id).is_some() {
             return Err(Refusal::new(
                 409,
                 "busy",
@@ -538,26 +538,25 @@ mod tests {
     fn get_config_shows_auto_pending_while_claude_code_decides() {
         let mut m = Modes::starting(None);
         m.claude_route = true;
-        m.asking = Some(Mode::Auto);
+        m.asking = Some((Mode::Auto, "ses_a".into()));
         assert_eq!(
-            pending_json(None, m.config_pending()),
+            pending_json(None, m.config_pending("ses_a")),
             json!({"permission_mode": "auto"})
         );
         // With a device's agent change waiting too.
         let chosen = ("review".to_string(), "fake/m".to_string());
-        let v = pending_json(Some(&chosen), m.config_pending());
+        let v = pending_json(Some(&chosen), m.config_pending("ses_a"));
         assert_eq!(v["permission_mode"], "auto", "{v}");
         assert_eq!(v["agent"], "review", "{v}");
+        // Another session shown in the tab before the answer came: it
+        // asked for nothing, so nothing of it is pending.
+        assert_eq!(pending_json(None, m.config_pending("ses_b")), Value::Null);
+        let v = pending_json(Some(&chosen), m.config_pending("ses_b"));
+        assert_eq!(v.get("permission_mode"), None, "{v}");
         // Taken: nothing pending.
-        m.asking = None;
+        assert!(m.answered("ses_a"));
         m.set(Mode::Auto);
-        assert_eq!(pending_json(None, m.config_pending()), Value::Null);
-        // Refused: nothing pending either, in the old mode.
-        let mut m = Modes::starting(None);
-        m.asking = Some(Mode::Auto);
-        m.asking = None;
-        assert_eq!(pending_json(None, m.config_pending()), Value::Null);
-        assert_eq!(m.mode, Mode::Build);
+        assert_eq!(pending_json(None, m.config_pending("ses_a")), Value::Null);
     }
 
     /// A mode waiting for the turn is still shown as before.
@@ -566,7 +565,7 @@ mod tests {
         let mut m = Modes::starting(None);
         m.pending = Some(Mode::Plan);
         assert_eq!(
-            pending_json(None, m.config_pending()),
+            pending_json(None, m.config_pending("ses_a")),
             json!({"permission_mode": "plan"})
         );
         assert_eq!(pending_json(None, None), Value::Null);

@@ -30,6 +30,39 @@ fn refusal(mode: Mode, result: Option<Result<Mode, String>>) -> Option<String> {
     }
 }
 
+/// What Claude Code's answer to an ask means for the tab
+/// ([`Runner::mode_asked`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    /// For a session not shown now: nothing changes here.
+    Elsewhere,
+    /// Refused, or no answer in time: this notice, in the terminal and to
+    /// the phones, and the mode stays.
+    Refused(String),
+    /// Taken: switch to this mode.
+    Take(Mode),
+}
+
+/// Claude Code answered `result` to the ask for `mode` in session
+/// `session`, with session `shown` in the tab: the ask is over if it was
+/// that session's ([`mode::Modes::answered`]), and what to do now.
+fn asked(
+    modes: &mut mode::Modes,
+    shown: &str,
+    session: &str,
+    mode: Mode,
+    result: Option<Result<Mode, String>>,
+) -> Asked {
+    modes.answered(session);
+    if session != shown {
+        return Asked::Elsewhere;
+    }
+    match refusal(mode, result) {
+        Some(why) => Asked::Refused(why),
+        None => Asked::Take(mode),
+    }
+}
+
 impl Runner {
     /// Why auto mode isn't available in the shown tab, or `None` when it
     /// is: the one check for the cycle, `--permission-mode auto` and the
@@ -53,7 +86,7 @@ impl Runner {
     /// does; one into or out of Plan changes the agent, so it waits for
     /// the turn to end (D43), shown as pending.
     pub(super) fn cycle_mode(&mut self) -> Result<()> {
-        if self.app.modes.asking.is_some() {
+        if self.app.modes.asking_for(&self.session_id).is_some() {
             return Ok(());
         }
         let auto = self.auto_unavailable().is_none();
@@ -110,7 +143,7 @@ impl Runner {
         {
             return false;
         }
-        self.app.modes.asking = Some(next);
+        self.app.modes.asking = Some((next, self.session_id.clone()));
         let tx = self.tx.clone();
         let id = self.session_id.clone();
         tokio::spawn(async move {
@@ -132,19 +165,15 @@ impl Runner {
         mode: Mode,
         result: Option<Result<Mode, String>>,
     ) {
-        self.app.modes.asking = None;
-        if session != self.session_id {
-            return;
-        }
-        match refusal(mode, result) {
+        match asked(&mut self.app.modes, &self.session_id, session, mode, result) {
+            Asked::Elsewhere => {}
             // The terminal's notice, and the phones' the same (#417).
-            Some(why) => {
+            Asked::Refused(why) => {
                 self.notice_everywhere(why);
                 self.refused();
             }
-            // Taken (or no process any more: the next one starts in it).
-            None => {
-                if let Err(e) = self.apply_mode(mode) {
+            Asked::Take(m) => {
+                if let Err(e) = self.apply_mode(m) {
                     self.app.error(format!("{e:#}"));
                 }
             }
@@ -322,13 +351,16 @@ mod tests {
         mode_refused("auto", "Claude Code didn't answer within 10 seconds")
     }
 
-    /// A tab in Build asking Claude Code for auto mode, as
+    const SES: &str = "ses_asked";
+    const OTHER: &str = "ses_other";
+
+    /// A tab in Build asking Claude Code for auto mode in [`SES`], as
     /// [`Runner::ask_auto_first`] leaves it.
     fn asking() -> Modes {
         let mut m = Modes::starting(None);
         m.claude_route = true;
         m.auto_ok = true;
-        m.asking = Some(Mode::Auto);
+        m.asking = Some((Mode::Auto, SES.into()));
         m
     }
 
@@ -353,24 +385,71 @@ mod tests {
     #[test]
     fn asking_shows_auto_pending_until_claude_code_answers() {
         let mut m = asking();
-        assert_eq!(m.config_pending(), Some(Mode::Auto));
-        // Taken: `mode_asked` clears the ask and the mode follows.
-        m.asking = None;
+        assert_eq!(m.config_pending(SES), Some(Mode::Auto));
+        // Taken: the ask is over, and the mode to switch to is auto.
+        assert_eq!(
+            asked(&mut m, SES, SES, Mode::Auto, Some(Ok(Mode::Auto))),
+            Asked::Take(Mode::Auto)
+        );
+        assert_eq!(m.asking, None);
         m.set(Mode::Auto);
-        assert_eq!(m.config_pending(), None);
-        // Refused: the ask is cleared and the mode stays.
+        assert_eq!(m.config_pending(SES), None);
+        // No process any more: taken too (the next one starts in it).
         let mut m = asking();
-        m.asking = None;
-        assert_eq!(m.config_pending(), None);
-        assert_eq!(m.mode, Mode::Build);
+        assert_eq!(
+            asked(&mut m, SES, SES, Mode::Auto, None),
+            Asked::Take(Mode::Auto)
+        );
         // A mode waiting for the turn still shows when nothing is asked.
         let mut m = Modes::starting(None);
         m.pending = Some(Mode::Plan);
-        assert_eq!(m.config_pending(), Some(Mode::Plan));
+        assert_eq!(m.config_pending(SES), Some(Mode::Plan));
         // Never the mode already in effect.
         let mut m = asking();
         m.mode = Mode::Auto;
-        assert_eq!(m.config_pending(), None);
+        assert_eq!(m.config_pending(SES), None);
+    }
+
+    /// The refusal and the timeout are the notice to show, and the ask is
+    /// over with the mode where it was.
+    #[test]
+    fn a_refusal_or_timeout_is_the_notice_and_clears_the_ask() {
+        let refused = mode_refused("auto", "auto mode isn't available on this plan");
+        for why in [refused, timed_out()] {
+            let mut m = asking();
+            assert_eq!(
+                asked(&mut m, SES, SES, Mode::Auto, Some(Err(why.clone()))),
+                Asked::Refused(why)
+            );
+            assert_eq!(m.asking, None);
+            assert_eq!(m.config_pending(SES), None);
+            assert_eq!(m.mode, Mode::Build);
+        }
+    }
+
+    /// Another session shown in the tab while the ask is out never sees
+    /// it as pending, nor as busy; the old session's answer changes
+    /// nothing in it, and ends only its own ask.
+    #[test]
+    fn another_session_shown_meanwhile_asked_for_nothing() {
+        let mut m = asking();
+        assert_eq!(m.asking_for(OTHER), None);
+        assert_eq!(m.config_pending(OTHER), None);
+        // The old session's answer comes while the other is shown.
+        assert_eq!(
+            asked(&mut m, OTHER, SES, Mode::Auto, Some(Err(timed_out()))),
+            Asked::Elsewhere
+        );
+        assert_eq!(m.asking, None);
+        // The other session asked meanwhile: an old answer leaves its ask.
+        let mut m = asking();
+        m.asking = Some((Mode::Auto, OTHER.into()));
+        assert_eq!(
+            asked(&mut m, OTHER, SES, Mode::Auto, Some(Ok(Mode::Auto))),
+            Asked::Elsewhere
+        );
+        assert_eq!(m.asking_for(OTHER), Some(Mode::Auto));
+        assert_eq!(m.config_pending(OTHER), Some(Mode::Auto));
     }
 
     /// The notices a phone got on `tap`, in order.
@@ -409,11 +488,11 @@ mod tests {
         let refused = mode_refused("auto", "auto mode isn't available on this plan");
         let mut app = App::new();
         for result in [Some(Err(refused.clone())), Some(Err(timed_out()))] {
-            let why = refusal(Mode::Auto, result).expect("a refusal");
+            let Asked::Refused(why) = asked(&mut asking(), SES, SES, Mode::Auto, result) else {
+                panic!("a refusal");
+            };
             super::super::notice_to(&tap, &mut app, why);
         }
-        // Taken: no notice anywhere.
-        assert_eq!(refusal(Mode::Auto, Some(Ok(Mode::Auto))), None);
         let shown: Vec<String> = app
             .entries
             .iter()
