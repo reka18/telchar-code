@@ -339,9 +339,11 @@ impl Runner {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(unix, feature = "remote"))]
     use super::super::app::{App, Entry};
     use super::super::mode::Modes;
     use super::*;
+    #[cfg(all(unix, feature = "remote"))]
     use serde_json::Value;
     use telchar_ai::claude_agent::registry::mode_refused;
 
