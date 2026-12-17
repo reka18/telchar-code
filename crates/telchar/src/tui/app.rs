@@ -2278,6 +2278,7 @@ impl App {
             | Ev::StopAgent { .. }
             | Ev::Restart(_)
             | Ev::ModeAsked { .. }
+            | Ev::ModeSet { .. }
             | Ev::CloseTab(_)
             | Ev::LeaveSession { .. }
             | Ev::Select { .. }

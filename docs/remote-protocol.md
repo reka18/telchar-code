@@ -1501,6 +1501,15 @@ don't allow it), or not answer in time: the mode then stays,
 `pending.permission_mode` is null again, `session_status` keeps the mode it has, and a `notice`
 event comes whose `message` is the same text the terminal shows,
 Claude Code's reason (`Claude Code didn't switch to auto mode: …`).
+Any other mode change on Claude Code's own tools (to build mode or
+accept edits, say) takes effect at once and is then asked of Claude
+Code. If Claude Code refuses it, or doesn't answer within 10 seconds,
+the mode goes back to the one Claude Code is really in (the one before
+the change, when Claude Code hasn't said): `permission_mode`, the label
+and `session_status` say that mode again, and the same `notice` comes
+with the terminal's text (`Claude Code didn't switch to accept edits:
+…`). An answer that comes after the tab moved on to another session
+changes nothing in it.
 That notice comes for any such refusal the terminal shows, whoever
 asked for the change. No event marks `pending` itself appearing or
 going: GET the config to read it.

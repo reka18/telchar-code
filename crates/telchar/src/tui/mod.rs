@@ -2931,6 +2931,13 @@ impl Runner {
                 mode,
                 result,
             } => self.mode_asked(&session, mode, result),
+            Ev::ModeSet {
+                session,
+                mode,
+                seq,
+                before,
+                result,
+            } => self.mode_set(&session, mode, seq, before, result),
             Ev::CloseTab(session) => self.close_tab_confirmed(&session),
             Ev::LeaveSession { from, away } => {
                 if let Err(e) = self.leave_session_confirmed(from, away) {
