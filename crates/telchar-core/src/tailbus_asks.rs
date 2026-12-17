@@ -163,6 +163,11 @@ const GONE_POLL: Duration = Duration::from_millis(50);
 /// the list without end.
 const EARLY_MAX: usize = 64;
 
+/// The most senders whose answers are kept for one ask not registered
+/// yet: the first of each, so another's answer can't shadow the one from
+/// the sender asked.
+const EARLY_SENDERS: usize = 8;
+
 /// What follows each refusal, for the model.
 const CARRY_ON: &str = "Carry on without it, or say in your answer what couldn't be done and why.";
 
@@ -274,10 +279,11 @@ struct Serving {
 }
 
 /// An ask's answer slot: someone waits for it from the sender asked, or
-/// an answer came first, from its sender, `n`th of those kept.
+/// answers came first: the first from each sender, at most
+/// [`EARLY_SENDERS`], `n`th of those kept.
 enum Slot {
     Waiting(tokio::sync::oneshot::Sender<Value>, String),
-    Early(Value, String, u64),
+    Early(Vec<(String, Value)>, u64),
 }
 
 /// What [`Asks::deliver`] did with a message.
@@ -298,6 +304,9 @@ type Gone = Box<dyn Fn() -> bool + Send + Sync>;
 /// Whether a request's approval mustn't be kept (a secret's guard): the
 /// agent's gate answers.
 pub type Guarded = Box<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
+
+/// Where an ask notes an answer it ignored: the agent's log.
+pub type Log = Arc<dyn Fn(String) + Send + Sync>;
 
 /// A headless agent's asks over tailbus (D126): its gate's
 /// [`crate::permission::Asker`] and its [`crate::question::Questioner`],
@@ -327,6 +336,9 @@ pub struct Asks {
     /// The messages the agent answered: a request cut short by a shutdown
     /// while it asks is answered once.
     answered: crate::relayed::Answered,
+    /// Where an answer ignored when its ask is registered is noted
+    /// ([`Asks::set_log`]), shared by every request's asks.
+    log: Arc<Mutex<Option<Log>>>,
 }
 
 impl Asks {
@@ -357,6 +369,7 @@ impl Asks {
             grants: Arc::default(),
             guarded: Mutex::new(None),
             answered,
+            log: Arc::default(),
         })
     }
 
@@ -378,6 +391,7 @@ impl Asks {
             grants: self.grants.clone(),
             guarded: Mutex::new(None),
             answered: self.answered.clone(),
+            log: self.log.clone(),
         })
     }
 
@@ -385,6 +399,13 @@ impl Asks {
     /// ask's request is answered with `answer` first.
     pub fn set_stop(&self, rx: tokio::sync::watch::Receiver<bool>, answer: &str) {
         *self.stop.lock().unwrap() = Some((rx, answer.to_string()));
+    }
+
+    /// Note each answer ignored once its ask is registered with `log`
+    /// (an answer that came before its ask, from someone else): the ones
+    /// [`Asks::deliver`] ignores it returns.
+    pub fn set_log(&self, log: Log) {
+        *self.log.lock().unwrap() = Some(log);
     }
 
     /// What says a request's approval mustn't be kept: such a grant is
@@ -432,19 +453,31 @@ impl Asks {
                     m.from
                 ))
             }
-            Some(early @ Slot::Early(..)) => {
-                // One answer per ask: the first kept stands.
-                w.insert(id.clone(), early);
-                Delivered::Ignored(format!(
-                    "ignored a second answer to ask {id} from {}",
-                    m.from
-                ))
+            Some(Slot::Early(mut kept, n)) => {
+                // The first answer from each sender stands; which one
+                // counts is settled when the ask is registered.
+                let why = if kept.iter().any(|(by, _)| *by == m.from) {
+                    Some(format!(
+                        "ignored a second answer to ask {id} from {}",
+                        m.from
+                    ))
+                } else if kept.len() >= EARLY_SENDERS {
+                    Some(format!(
+                        "ignored an answer to ask {id} from {}: too many answered it before it was asked",
+                        m.from
+                    ))
+                } else {
+                    kept.push((m.from.clone(), answer));
+                    None
+                };
+                w.insert(id, Slot::Early(kept, n));
+                why.map_or(Delivered::Taken, Delivered::Ignored)
             }
             None => {
                 let early: Vec<(String, u64)> = w
                     .iter()
                     .filter_map(|(k, s)| match s {
-                        Slot::Early(_, _, n) => Some((k.clone(), *n)),
+                        Slot::Early(_, n) => Some((k.clone(), *n)),
                         Slot::Waiting(..) => None,
                     })
                     .collect();
@@ -457,7 +490,7 @@ impl Asks {
                 let n = self
                     .early_seq
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                w.insert(id, Slot::Early(answer, m.from.clone(), n));
+                w.insert(id, Slot::Early(vec![(m.from.clone(), answer)], n));
                 Delivered::Taken
             }
         }
@@ -516,6 +549,7 @@ impl Asks {
             cancels: self.cancels.clone(),
             waiting: self.waiting.clone(),
             answered: self.answered.clone(),
+            log: self.log.lock().unwrap().clone(),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         self.handle.spawn(async move {
@@ -583,6 +617,37 @@ struct Exchange {
     cancels: Arc<crate::relayed::Cancels>,
     waiting: Arc<Mutex<HashMap<String, Slot>>>,
     answered: crate::relayed::Answered,
+    log: Option<Log>,
+}
+
+/// Register ask `id`, asked of `from`, in `waiting`: the answer `from`
+/// sent before it was registered, if one came (the ask is then done), else
+/// `tx` waits for it. Every early answer from anyone else is ignored, and
+/// noted with `log`.
+fn register(
+    waiting: &Mutex<HashMap<String, Slot>>,
+    id: &str,
+    from: &str,
+    tx: tokio::sync::oneshot::Sender<Value>,
+    log: Option<&Log>,
+) -> Option<Value> {
+    let mut w = waiting.lock().unwrap();
+    let mut found = None;
+    if let Some(Slot::Early(kept, _)) = w.remove(id) {
+        for (by, a) in kept {
+            if by == from {
+                found = Some(a);
+            } else if let Some(log) = log {
+                log(format!(
+                    "ignored an answer to ask {id} from {by}: it was asked of {from}"
+                ));
+            }
+        }
+    }
+    if found.is_none() {
+        w.insert(id.to_string(), Slot::Waiting(tx, from.to_string()));
+    }
+    found
 }
 
 impl Exchange {
@@ -644,15 +709,10 @@ impl Exchange {
             ));
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let mut w = self.waiting.lock().unwrap();
-            match w.remove(&id) {
-                // Only the sender asked answers it; another's early
-                // answer is dropped, and this waits on.
-                Some(Slot::Early(a, by, _)) if by == from => return Ok(Some(a)),
-                _ => {}
-            }
-            w.insert(id.clone(), Slot::Waiting(tx, from.clone()));
+        // Only the sender asked answers it; another's early answer is
+        // ignored, and this waits on.
+        if let Some(a) = register(&self.waiting, &id, &from, tx, self.log.as_ref()) {
+            return Ok(Some(a));
         }
         let forget = |w: &Mutex<HashMap<String, Slot>>| {
             w.lock().unwrap().remove(&id);

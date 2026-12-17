@@ -223,7 +223,102 @@ async fn early_answers_keep_their_sender_and_the_newest() {
     assert!(!w.contains_key("01ASK0"), "the oldest went");
     assert!(w.contains_key(&format!("01ASK{}", EARLY_MAX + 2)));
     match w.get("01ASK5") {
-        Some(Slot::Early(_, from, _)) => assert_eq!(from, "coord@far"),
+        Some(Slot::Early(kept, _)) => assert_eq!(kept[0].0, "coord@far"),
         _ => panic!("kept"),
     }
+}
+
+/// The lines a test's [`Log`] noted.
+fn noted() -> (Log, Arc<Mutex<Vec<String>>>) {
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let l = lines.clone();
+    (Arc::new(move |s| l.lock().unwrap().push(s)), lines)
+}
+
+/// D126: another's answer that comes before the ask is registered is
+/// ignored, and the agent's log says so; the ask waits on (#423).
+#[tokio::test]
+async fn an_early_answer_from_anyone_else_is_ignored_and_logged() {
+    let (a, _dir) = asks().await;
+    assert_eq!(
+        a.deliver(&answer_msg("01A", "evil@near", "01ASK1")),
+        Delivered::Taken
+    );
+    let (log, lines) = noted();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    assert_eq!(
+        register(&a.waiting, "01ASK1", "coord@far", tx, Some(&log)),
+        None
+    );
+    assert_eq!(
+        *lines.lock().unwrap(),
+        ["ignored an answer to ask 01ASK1 from evil@near: it was asked of coord@far"]
+    );
+    assert!(rx.try_recv().is_err(), "still waiting");
+    assert_eq!(
+        a.deliver(&answer_msg("01B", "coord@far", "01ASK1")),
+        Delivered::Taken
+    );
+    assert_eq!(rx.try_recv().unwrap(), json!({"reply": "once"}));
+}
+
+/// D126: another's early answer doesn't shadow the early answer of the
+/// sender asked, in either order; the other is logged.
+#[tokio::test]
+async fn an_early_answer_from_the_sender_asked_wins_over_anothers() {
+    for evil_first in [true, false] {
+        let (a, _dir) = asks().await;
+        let evil = answer_msg("01A", "evil@near", "01ASK1");
+        let mut right = answer_msg("01B", "coord@far", "01ASK1");
+        right.answer = Some(json!({"reply": "reject"}));
+        let (first, second) = if evil_first {
+            (&evil, &right)
+        } else {
+            (&right, &evil)
+        };
+        assert_eq!(a.deliver(first), Delivered::Taken);
+        assert_eq!(a.deliver(second), Delivered::Taken);
+        let (log, lines) = noted();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            register(&a.waiting, "01ASK1", "coord@far", tx, Some(&log)),
+            Some(json!({"reply": "reject"})),
+            "evil first: {evil_first}"
+        );
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(a.waiting.lock().unwrap().is_empty(), "done with the ask");
+    }
+}
+
+/// An early answer per sender: a second from the same sender, and any
+/// past EARLY_SENDERS senders, are ignored with a reason.
+#[tokio::test]
+async fn early_answers_keep_one_per_sender_and_a_few_senders() {
+    let (a, _dir) = asks().await;
+    for i in 0..EARLY_SENDERS {
+        assert_eq!(
+            a.deliver(&answer_msg(
+                &format!("01A{i}"),
+                &format!("p{i}@m"),
+                "01ASK1"
+            )),
+            Delivered::Taken
+        );
+    }
+    assert!(matches!(
+        a.deliver(&answer_msg("01X", "p0@m", "01ASK1")),
+        Delivered::Ignored(why) if why.contains("second answer")
+    ));
+    assert!(matches!(
+        a.deliver(&answer_msg("01Y", "late@m", "01ASK1")),
+        Delivered::Ignored(why) if why.contains("too many")
+    ));
+    let (log, lines) = noted();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    assert_eq!(
+        register(&a.waiting, "01ASK1", "p3@m", tx, Some(&log)),
+        Some(json!({"reply": "once"}))
+    );
+    assert_eq!(lines.lock().unwrap().len(), EARLY_SENDERS - 1);
 }

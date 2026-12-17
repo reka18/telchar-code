@@ -320,8 +320,9 @@ async fn an_ask_goes_to_the_tailbus_sender_and_its_answer_decides() {
             assert!(!r.contains("tailbus-secret"), "{r}");
         }
         if from.is_some() {
-            // The line can land in the log after the request's answer:
-            // wait for it rather than read the log once.
+            // The answer can come before the agent registers its ask or
+            // after: the line is logged either way, and can land in the
+            // log after the request's answer, so wait for it.
             agent
                 .wait_for("ignored an answer to ask 01ASK1 from evil@near-mac")
                 .await;
