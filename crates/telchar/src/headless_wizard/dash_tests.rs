@@ -509,7 +509,8 @@ fn t_turns_tailbus_on_and_off_rewriting_and_restarting_the_service() {
     m.cmds.lock().unwrap().clear();
     press_t(&mut d, &mut sys);
     assert!(
-        d.note.contains("worker is on tailbus too, restarted"),
+        d.note
+            .contains("worker joins tailbus too, restarted: its row shows whether it got on"),
         "{}",
         d.note
     );
@@ -522,7 +523,9 @@ fn t_turns_tailbus_on_and_off_rewriting_and_restarting_the_service() {
         Os::Linux => ran.iter().any(|c| c.contains("systemctl --user restart")),
     };
     assert!(restarted, "{ran:?}");
-    assert!(text(&d).contains("on tailbus"), "{}", text(&d));
+    // Until it says, it's joining: never "on tailbus" on the toggle's say-so.
+    assert!(text(&d).contains("· joining tailbus…"), "{}", text(&d));
+    assert!(!text(&d).contains("· on tailbus"), "{}", text(&d));
 
     press_t(&mut d, &mut sys);
     assert!(d.note.contains("worker is off tailbus"), "{}", d.note);
@@ -537,13 +540,139 @@ fn t_turns_tailbus_on_and_off_rewriting_and_restarting_the_service() {
     assert!(!agents::load(&w.root, "taken").unwrap().tailbus);
 }
 
-/// `t`, as the terminal loop runs it: "Checking tailbus…", then the change.
+/// `t`, as the terminal loop runs it: turning it on asks first and is
+/// answered yes; then "Checking tailbus…", then the change.
 fn press_t(d: &mut Dash, sys: &mut Agents) {
-    match d.key(key(KeyCode::Char('t')), sys) {
-        Action::Tailbus(name) => {
+    let mut a = d.key(key(KeyCode::Char('t')), sys);
+    if let Mode::TailbusOn(_) = d.mode {
+        assert_eq!(a, Action::None);
+        a = d.key(key(KeyCode::Char('y')), sys);
+    }
+    match a {
+        Action::Tailbus(name, on) => {
             assert_eq!(d.note, "Checking tailbus…");
-            d.tailbus(&name, sys);
+            d.tailbus(&name, on, sys);
         }
         a => panic!("{a:?}"),
     }
+}
+
+/// #426: `t` on an agent off tailbus asks first, saying who may then send
+/// it work and who answers its asks, as the wizard's step does; no is the
+/// default (`n`, Esc, Enter), other keys keep asking, and nothing changes
+/// until `y`. Turning it off asks nothing.
+#[test]
+fn t_asks_before_turning_tailbus_on_and_no_leaves_it_off() {
+    let w = world();
+    let m = Manager::default();
+    saved(&w, "worker");
+    let mut sys = agents_in(&w, &m);
+    sys.tailbus = tailbus_here;
+    let mut d = Dash::new(&sys);
+    d.select("worker");
+    for no in [KeyCode::Char('n'), KeyCode::Esc, KeyCode::Enter] {
+        assert_eq!(d.key(key(KeyCode::Char('t')), &mut sys), Action::None);
+        assert_eq!(d.mode, Mode::TailbusOn("worker".into()));
+        let shown = text(&d);
+        assert!(shown.contains("Put worker on tailbus too?"), "{shown}");
+        assert!(
+            shown.contains(super::super::wizard::TAILBUS_RISK),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(
+                "any peer on your tailnet can send it work, and that sender answers its asks"
+            ),
+            "{shown}"
+        );
+        assert!(shown.contains("n: no (the default)"), "{shown}");
+        // Another key keeps asking.
+        assert_eq!(d.key(key(KeyCode::Char('x')), &mut sys), Action::None);
+        assert_eq!(d.mode, Mode::TailbusOn("worker".into()));
+        assert_eq!(d.key(key(no), &mut sys), Action::None);
+        assert_eq!(d.mode, Mode::Normal);
+        assert_eq!(d.note, "worker stays off tailbus.");
+        assert!(!agents::load(&w.root, "worker").unwrap().tailbus);
+    }
+    // y: on.
+    press_t(&mut d, &mut sys);
+    assert!(agents::load(&w.root, "worker").unwrap().tailbus);
+    // Applied again (the row already on), it's still what was asked for:
+    // on, never flipped off.
+    d.tailbus("worker", true, &mut sys);
+    assert!(agents::load(&w.root, "worker").unwrap().tailbus);
+    // Off: no question.
+    match d.key(key(KeyCode::Char('t')), &mut sys) {
+        Action::Tailbus(name, on) => {
+            assert!(!on);
+            d.tailbus(&name, on, &mut sys)
+        }
+        a => panic!("{a:?}"),
+    }
+    assert!(!agents::load(&w.root, "worker").unwrap().tailbus);
+    assert!(d.note.contains("worker is off tailbus"), "{}", d.note);
+}
+
+/// #426: a running agent on tailbus shows what it said when it started:
+/// on, or not on and why (its control characters made safe); nothing said
+/// yet is "joining"; a stopped one's old status isn't shown; turning it on
+/// or starting it forgets the old one.
+#[test]
+fn rows_show_whether_an_agent_got_on_tailbus_and_why_not() {
+    let w = world();
+    let m = Manager::default();
+    let mut a = answers(&w, "worker");
+    a.tailbus = true;
+    agents::save(&w.root, &a, SaveMode::New, &user(&w)).unwrap();
+    let layout = Layout::new(&w.root, "worker").unwrap();
+    let spec = agent_service::Spec::for_agent(&a, &layout, dirs(&w)).unwrap();
+    agent_service::install(&w.places, &spec, &m).unwrap();
+    let sys = agents_in(&w, &m);
+    let status = layout.tailbus_status();
+    let why = "tailbus refused worker: the tailbus daemon isn't running (No such file or directory (os error 2) at /x/bus.sock)\n\x1b[31m";
+    agents::write_tailbus_status(&status, &agents::TailbusStatus::Off { reason: why.into() })
+        .unwrap();
+    // Stopped: what it said last time is old news.
+    let d = Dash::new(&sys);
+    assert!(text(&d).contains("· tailbus when it runs"), "{}", text(&d));
+    assert!(!text(&d).contains("not on tailbus"), "{}", text(&d));
+    m.running.lock().unwrap().push("worker".into());
+    let d = Dash::new(&sys);
+    let shown = text(&d);
+    assert!(
+        shown
+            .contains("· not on tailbus: tailbus refused worker: the tailbus daemon isn't running"),
+        "{shown}"
+    );
+    assert!(!shown.contains("· on tailbus"), "{shown}");
+    assert!(!shown.contains('\x1b'), "{shown}");
+    // A long reason is cut short on the row; the log has all of it.
+    agents::write_tailbus_status(
+        &status,
+        &agents::TailbusStatus::Off {
+            reason: format!("tailbus refused worker: {}", "x".repeat(500)),
+        },
+    )
+    .unwrap();
+    let d = Dash::new(&sys);
+    let row = text(&d)
+        .lines()
+        .find(|l| l.contains("not on tailbus:"))
+        .unwrap()
+        .to_string();
+    let reason = row.split("not on tailbus: ").nth(1).unwrap();
+    assert!(reason.ends_with('…'), "{row}");
+    assert_eq!(reason.chars().count(), REASON_CHARS + 1, "{row}");
+    agents::write_tailbus_status(&status, &agents::TailbusStatus::On).unwrap();
+    let d = Dash::new(&sys);
+    assert!(text(&d).contains("· on tailbus"), "{}", text(&d));
+    agents::clear_tailbus_status(&status);
+    let d = Dash::new(&sys);
+    assert!(text(&d).contains("· joining tailbus…"), "{}", text(&d));
+    // Starting it forgets what it said.
+    agents::write_tailbus_status(&status, &agents::TailbusStatus::On).unwrap();
+    m.running.lock().unwrap().clear();
+    let mut sys = agents_in(&w, &m);
+    sys.start("worker").unwrap();
+    assert_eq!(agents::read_tailbus_status(&status), None);
 }

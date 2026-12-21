@@ -118,6 +118,74 @@ fn the_server_runs_tailbus_mcp_with_the_name_billing_and_model() {
     assert!(!environment.contains_key("TAILBUS_MODEL"));
 }
 
+/// #426: a headless agent's tailbus server is given the user's tailbus
+/// folder as `TAILBUS_HOME`, so tailbus doesn't look for its daemon in the
+/// agent's own home; with none given, it has none, as before.
+#[test]
+fn the_server_gets_tailbus_home_when_given_one() {
+    let home = std::path::Path::new("/Users/someone/.local/state/tailbus");
+    let ServerConfig::Local { environment, .. } =
+        server_config_in("tailbus", "worker", "none", "m", Some(home))
+    else {
+        panic!("not local");
+    };
+    assert_eq!(
+        environment["TAILBUS_HOME"],
+        "/Users/someone/.local/state/tailbus"
+    );
+    assert_eq!(environment["TAILBUS_AGENT"], "worker");
+    let ServerConfig::Local { environment, .. } =
+        server_config_in("tailbus", "worker", "none", "m", None)
+    else {
+        panic!("not local");
+    };
+    assert!(!environment.contains_key("TAILBUS_HOME"));
+}
+
+/// #426: a headless agent's own copy of the user's tailbus server gets the
+/// user's tailbus folder too, unless it names one itself; other servers,
+/// and a remote one, are left as they are.
+#[test]
+fn the_users_own_tailbus_server_gets_tailbus_home_unless_it_names_one() {
+    let home = std::path::Path::new("/Users/someone/.local/state/tailbus");
+    let env = |s: &ServerConfig| match s {
+        ServerConfig::Local { environment, .. } => environment.clone(),
+        _ => panic!("not local"),
+    };
+    // Named `tailbus`.
+    let mut servers = BTreeMap::from([
+        ("tailbus".to_string(), local(&["tailbus", "mcp"], false)),
+        ("other".to_string(), local(&["other", "mcp"], false)),
+    ]);
+    give_home(&mut servers, home);
+    assert_eq!(
+        env(&servers["tailbus"])["TAILBUS_HOME"],
+        "/Users/someone/.local/state/tailbus"
+    );
+    assert!(!env(&servers["other"]).contains_key("TAILBUS_HOME"));
+    // Running `tailbus mcp` under another name.
+    let mut servers =
+        BTreeMap::from([("tb".to_string(), local(&["/opt/bin/tailbus", "mcp"], false))]);
+    give_home(&mut servers, home);
+    assert!(env(&servers["tb"]).contains_key("TAILBUS_HOME"));
+    // One that names its own folder keeps it.
+    for k in ["TAILBUS_HOME", "ACRBUS_HOME"] {
+        let mut s = local(&["tailbus", "mcp"], false);
+        if let ServerConfig::Local { environment, .. } = &mut s {
+            environment.insert(k.to_string(), "/srv/own".to_string());
+        }
+        let mut servers = BTreeMap::from([("tailbus".to_string(), s)]);
+        give_home(&mut servers, home);
+        let e = env(&servers["tailbus"]);
+        assert_eq!(e[k], "/srv/own");
+        assert_eq!(e.len(), 1, "{e:?}");
+    }
+    // None: nothing.
+    let mut servers = BTreeMap::from([("other".to_string(), local(&["other"], false))]);
+    give_home(&mut servers, home);
+    assert!(env(&servers["other"]).is_empty());
+}
+
 fn local(cmd: &[&str], disabled: bool) -> ServerConfig {
     ServerConfig::Local {
         command: cmd.iter().map(|s| s.to_string()).collect(),

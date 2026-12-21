@@ -56,7 +56,7 @@ passes the [checks](#its-repositories), is shown on the row as a warning
 | `r` | Opens the wizard on its repositories (step 3), then goes straight to the review. |
 | `n` | Makes a new agent. |
 | `s` | Starts it, or stops it (it stays stopped until started again). An agent with no service gets one. |
-| `t` | Puts it [on tailbus too](#on-tailbus-too), or takes it off: its answers are saved, its service file is rewritten with or without `TAILBUS_AGENT`, and a running service is restarted to take it. Turning it on refuses when tailbus isn't running here, or a live tailbus session on this machine holds its name. Its row says `· on tailbus`. |
+| `t` | Puts it [on tailbus too](#on-tailbus-too), or takes it off: its answers are saved, its service file is rewritten with or without `TAILBUS_AGENT`, and a running service is restarted to take it. Turning it on asks first, saying that any peer on your tailnet can then send it work and that sender answers its asks (`y` turns it on; `n`, Esc or Enter leaves it off); turning it off asks nothing. Turning it on refuses when tailbus isn't running here, or a live tailbus session on this machine holds its name. Its row says whether it got on, as the agent says when it starts: `· on tailbus`, `· not on tailbus: REASON` (its daemon isn't running, say), `· joining tailbus…` until it says, or `· tailbus when it runs` while it's stopped. |
 | `l` | Its log (`agent.log`): ↑↓ and PgUp/PgDn scroll, `g` and `G` go to the top and the end, `r` reloads, Esc goes back. |
 | `u` | Removes it, after asking: `y` removes its service and keeps its folder (`telchar headless NAME` sets it up again); `d` removes its folder too, with its keys, sessions and worktrees (each of its repositories forgets them); `n` keeps it. |
 | `R`, `q` | Refresh (it also refreshes every two seconds); close. |
@@ -751,7 +751,8 @@ The service runs `telchar __agent NAME`, a hidden subcommand. It reads
   has a key (and never passes yours on otherwise), and `PATH` to the one
   saved with it;
 - sets `TAILBUS_AGENT` to its name when it's [on tailbus
-  too](#on-tailbus-too), and clears it otherwise; clears the variables
+  too](#on-tailbus-too), and clears it otherwise; passes on where your
+  tailbus folder is (`TELCHAR_USER_TAILBUS_HOME`); clears the variables
   that would point it at your config, data or session database
   (`XDG_*_HOME`, `TELCHAR_CONFIG_DIR`, `TELCHAR_DB`), so it finds its own
   under its `HOME`;
@@ -782,8 +783,9 @@ Each agent has its own login service, as the
 It starts at login, restarts when it fails, and writes to the agent's
 `agent.log`. It passes on the saved `PATH`, a UTF-8 `LANG`, and where your
 data, state and service folders are, so `telchar __agent` finds the agent
-whatever environment the service manager gives it, and, for an agent
-[on tailbus too](#on-tailbus-too), `TAILBUS_AGENT=NAME`. `telchar
+whatever environment the service manager gives it, your tailbus folder
+(`TELCHAR_USER_TAILBUS_HOME`, [On tailbus too](#on-tailbus-too)), and, for
+an agent [on tailbus too](#on-tailbus-too), `TAILBUS_AGENT=NAME`. `telchar
 headless` installs, starts, stops and removes it, and rewrites it when
 tailbus is turned on or off.
 
@@ -848,8 +850,27 @@ you choose it, per agent.
   tailbus's own MCP server (`tailbus mcp`) and holds the name for as long
   as it runs, as a foreground session does. tailbus keeps no headless
   service of its own: Telchar's is the only one. If joining fails (the
-  daemon is down, say), its log says why and it serves the local bus
-  only.
+  daemon is down, say), its log and its dashboard row say why, and it
+  serves the local bus only.
+- **Your tailbus, not one in its home:** the agent's `HOME` is its own,
+  so tailbus would look for its daemon's socket inside it. Its service
+  names your tailbus folder instead, found as tailbus finds it when the
+  wizard or `t` writes the service, from your environment:
+  `$TAILBUS_HOME` (or `$ACRBUS_HOME`, which tailbus still reads), else
+  `$XDG_STATE_HOME/tailbus`, else `~/.local/state/tailbus` (a relative
+  path, which a service can't carry, is passed over). The tailbus server
+  the agent starts gets it as `TAILBUS_HOME`, and so does a tailbus server
+  in the agent's own config that doesn't name a folder itself. With
+  `TAILBUS_HOME` set, tailbus reads its `config.toml` from that folder too,
+  not `~/.config/tailbus/config.toml`: if you keep one there, move it,
+  or set `TAILBUS_HOME` in your own environment so both agree. An agent
+  whose service names none (set up by 1.2.0) uses tailbus's rules over
+  the service's own environment in your account's home, usually
+  `~/.local/state/tailbus`, so it works after an upgrade without running
+  the wizard again; one that keeps tailbus elsewhere is set right by
+  running the wizard, or `t` off and on. The folder stays guarded from the agent as tailbus's store: its
+  database and files ask, and only its socket is reachable, as for any
+  session.
 - **Who may send it work:** any peer on the tailnet that tailbus
   delivers from. The tailnet is the boundary. Its `tailbus_receive`
   rules still apply, by the sender's address. Local bus requests still

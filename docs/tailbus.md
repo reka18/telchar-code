@@ -132,10 +132,12 @@ can still send but takes no requests.
 A [`telchar headless`](headless-agents.md#setting-one-up-telchar-headless)
 agent can be on tailbus too, as `NAME@machine`
 ([D126](decisions/d126.md)): the wizard offers it when `tailbus` is
-installed and its daemon answers, and `t` on the dashboard turns it on or
-off. Its login service then runs with `TAILBUS_AGENT=NAME`, and the agent
-runs `tailbus mcp` as a session does. tailbus keeps no headless service of
-its own.
+installed and its daemon answers, and `t` on the dashboard turns it on
+(asking first) or off. Its login service then runs with
+`TAILBUS_AGENT=NAME` and names your tailbus folder, and the agent runs
+`tailbus mcp` as a session does, with `TAILBUS_HOME` set to that folder,
+since its own `HOME` is the agent's. The dashboard shows whether it got on,
+and why not. tailbus keeps no headless service of its own.
 
 - Any peer on the tailnet may send it requests; its `tailbus_receive`
   rules still apply.

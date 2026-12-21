@@ -405,3 +405,81 @@ fn the_guards_and_the_sandbox_are_given_the_store() {
     ));
     assert!(protected.contains(&want), "{want}: {protected:?}");
 }
+
+/// #426: the user's tailbus folder, by tailbus's own rules, for a headless
+/// agent's service to carry: `TAILBUS_HOME` first (then `ACRBUS_HOME`,
+/// unless `TAILBUS_HOME` is set but empty), else `XDG_STATE_HOME/tailbus`,
+/// else `~/.local/state/tailbus`. Empty values are passed over, as tailbus
+/// passes them over; relative ones and ones with `..`, which a service
+/// can't carry, too.
+#[test]
+fn the_users_tailbus_folder_follows_tailbuss_rules() {
+    let home = Path::new("/Users/someone");
+    let at = |pairs: &[(&str, &str)]| {
+        let v = vars(pairs);
+        home_for(&|k| v.get(k).cloned(), home)
+    };
+    assert_eq!(
+        at(&[("TAILBUS_HOME", "/srv/tb"), ("XDG_STATE_HOME", "/x/state")]),
+        PathBuf::from("/srv/tb")
+    );
+    assert_eq!(
+        at(&[("ACRBUS_HOME", "/old/acr")]),
+        PathBuf::from("/old/acr")
+    );
+    assert_eq!(
+        at(&[("XDG_STATE_HOME", "/x/state")]),
+        PathBuf::from("/x/state/tailbus")
+    );
+    assert_eq!(at(&[]), home.join(".local/state/tailbus"));
+    assert_eq!(
+        at(&[
+            ("TAILBUS_HOME", ""),
+            ("ACRBUS_HOME", "rel"),
+            ("XDG_STATE_HOME", "state")
+        ]),
+        home.join(".local/state/tailbus")
+    );
+    // Set but empty, TAILBUS_HOME skips ACRBUS_HOME, as tailbus does.
+    assert_eq!(
+        at(&[
+            ("TAILBUS_HOME", ""),
+            ("ACRBUS_HOME", "/old/acr"),
+            ("XDG_STATE_HOME", "/x/state")
+        ]),
+        PathBuf::from("/x/state/tailbus")
+    );
+    // `..` is passed over, as `telchar __agent` wouldn't read it back.
+    assert_eq!(
+        at(&[
+            ("TAILBUS_HOME", "/srv/../tb"),
+            ("XDG_STATE_HOME", "/x/s/../state")
+        ]),
+        home.join(".local/state/tailbus")
+    );
+}
+
+/// #426: in a headless agent's own Telchar, the user's tailbus folder its
+/// service names is the store, guarded like any other place it may be,
+/// while its socket's path is left to the sandbox's socket rules.
+#[test]
+fn the_users_folder_a_headless_agent_is_given_is_guarded() {
+    let st = find_with(
+        &[(crate::agents::USER_TAILBUS_VAR, "/srv/users-tailbus")],
+        &[PathBuf::from("/agents/worker/home")],
+        None,
+    );
+    assert!(
+        st.dirs.contains(&PathBuf::from("/srv/users-tailbus")),
+        "{:?}",
+        st.dirs
+    );
+    let rules = rules_for(&st);
+    for p in [
+        "/srv/users-tailbus/bus.db",
+        "/srv/users-tailbus/attachments/x",
+    ] {
+        assert_eq!(evaluate("read", p, &rules), Effect::Ask, "{p}");
+        assert_eq!(evaluate("edit", p, &rules), Effect::Ask, "{p}");
+    }
+}

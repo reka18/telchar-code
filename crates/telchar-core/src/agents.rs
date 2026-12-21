@@ -59,6 +59,12 @@ pub const USER_DATA_VAR: &str = "TELCHAR_USER_DATA_DIR";
 pub const USER_STATE_VAR: &str = "TELCHAR_USER_STATE_DIR";
 /// The same for the folder the login services are in.
 pub const USER_SERVICE_VAR: &str = "TELCHAR_USER_SERVICE_DIR";
+/// The same for the user's tailbus folder (#426): where the tailbus
+/// daemon's socket and store are, resolved as the user when the agent's
+/// service is written ([`UserDirs::here`]). The tailbus MCP server the
+/// agent starts gets it as `TAILBUS_HOME`, as its own `HOME` is the
+/// agent's; the agent's sandbox guards it as tailbus's store.
+pub const USER_TAILBUS_VAR: &str = "TELCHAR_USER_TAILBUS_HOME";
 /// Set by `telchar __agent` to the agent's name.
 pub const NAME_VAR: &str = "TELCHAR_AGENT";
 
@@ -151,6 +157,10 @@ impl Layout {
     }
     pub fn log(&self) -> PathBuf {
         self.dir().join("agent.log")
+    }
+    /// Whether it's on tailbus, as the agent last said ([`TailbusStatus`]).
+    pub fn tailbus_status(&self) -> PathBuf {
+        self.dir().join(TAILBUS_STATUS)
     }
     /// The agent's GPG home, when it has a key.
     pub fn gnupg(&self) -> PathBuf {
@@ -3193,16 +3203,87 @@ pub struct UserDirs {
     pub data: PathBuf,
     pub state: PathBuf,
     pub services: PathBuf,
+    /// The user's tailbus folder (#426, [`USER_TAILBUS_VAR`]).
+    pub tailbus: PathBuf,
 }
 
 impl UserDirs {
-    /// This process's.
+    /// This process's: the user's, as the wizard and the dashboard run.
+    /// The tailbus folder is [`USER_TAILBUS_VAR`] when set, else where
+    /// tailbus itself looks from this environment
+    /// ([`crate::tailbus_store::home_for`]).
     pub fn here() -> Option<UserDirs> {
+        let home = dirs::home_dir().or_else(crate::paths::account_home)?;
         Some(UserDirs {
             data: user_data_dir(),
             state: user_state_dir(),
             services: crate::agent_service::user_dir()?,
+            tailbus: env_dir(USER_TAILBUS_VAR)
+                .unwrap_or_else(|| crate::tailbus_store::home_for(&|k| std::env::var_os(k), &home)),
         })
+    }
+
+    /// As `telchar __agent` finds them in its service's environment,
+    /// before it becomes the agent's. A service written before #426 names
+    /// no tailbus folder: tailbus's rules over the service's own variables
+    /// and the account's own home ([`agent_tailbus_home`]).
+    pub fn for_agent() -> Option<UserDirs> {
+        let mut u = UserDirs::here()?;
+        u.tailbus = agent_tailbus_home(
+            env_dir(USER_TAILBUS_VAR),
+            &|k| std::env::var_os(k),
+            crate::bus::user_home(),
+        );
+        Some(u)
+    }
+}
+
+/// The user's tailbus folder for `telchar __agent`: the one its service
+/// names (`named`), else where tailbus looks by the service's own
+/// variables (`var`) in the account's own home (`account`), never in the
+/// agent's.
+pub fn agent_tailbus_home(
+    named: Option<PathBuf>,
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    account: Option<PathBuf>,
+) -> PathBuf {
+    named.unwrap_or_else(|| {
+        crate::tailbus_store::home_for(var, &account.unwrap_or_else(|| PathBuf::from("/")))
+    })
+}
+
+/// Where an agent's status on tailbus is kept, in its folder.
+pub const TAILBUS_STATUS: &str = "tailbus-status.json";
+
+/// Whether an agent on tailbus got on it (#426), as the agent says when it
+/// starts, for the dashboard to show. Written by the agent's runtime,
+/// never by its tools (its folder is protected from them).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum TailbusStatus {
+    /// On tailbus: tailbus answered a call as the agent.
+    On,
+    /// Not on it, and why.
+    Off { reason: String },
+}
+
+/// Say `st` at `path` (an agent's [`Layout::tailbus_status`]).
+pub fn write_tailbus_status(path: &Path, st: &TailbusStatus) -> Result<(), String> {
+    let bytes = serde_json::to_vec(st).map_err(|e| e.to_string())?;
+    write_file(path, &bytes)
+}
+
+/// What the agent last said at `path`; `None` when nothing (yet), or
+/// what's there can't be read.
+pub fn read_tailbus_status(path: &Path) -> Option<TailbusStatus> {
+    let bytes = read_nofollow(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Forget what the agent said at `path`: it's starting again.
+pub fn clear_tailbus_status(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir()) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -3227,6 +3308,11 @@ pub struct Launch {
     pub auto_mode: bool,
     /// Also on tailbus under its name (D126): `TAILBUS_AGENT` is set.
     pub tailbus: bool,
+    /// The user's tailbus folder (#426), `TAILBUS_HOME` for the tailbus
+    /// MCP server it starts.
+    pub tailbus_home: PathBuf,
+    /// Where it says whether it got on tailbus ([`TailbusStatus`]).
+    pub tailbus_status: PathBuf,
     /// On the local bus whatever config or `TELCHAR_BUS` say (this process
     /// only: the variable is left for its commands). Always.
     pub bus_forced: bool,
@@ -3285,6 +3371,7 @@ pub fn launch(a: &Answers, layout: &Layout, user: &UserDirs) -> Launch {
     set.insert(USER_DATA_VAR.into(), user.data.display().to_string());
     set.insert(USER_STATE_VAR.into(), user.state.display().to_string());
     set.insert(USER_SERVICE_VAR.into(), user.services.display().to_string());
+    set.insert(USER_TAILBUS_VAR.into(), user.tailbus.display().to_string());
     remove.retain(|r| !set.contains_key(r));
     Launch {
         name: a.name.clone(),
@@ -3298,6 +3385,8 @@ pub fn launch(a: &Answers, layout: &Layout, user: &UserDirs) -> Launch {
         auto: a.asks == Asks::Auto,
         auto_mode: a.asks == Asks::AutoMode,
         tailbus: a.tailbus,
+        tailbus_home: user.tailbus.clone(),
+        tailbus_status: layout.tailbus_status(),
         bus_forced: true,
     }
 }
@@ -3518,8 +3607,8 @@ pub fn running() -> Option<Layout> {
 ///   one per agent: Telchar's hook keeps D101's carve-outs for every
 ///   agent, one made later included, as Telchar's own tools do;
 /// - for agent `me`, the one running, if any: its own carve-outs by name,
-///   and its own `agent.json`, `agent.log`, `home` and `secrets` whether
-///   they're there yet or not.
+///   and its own `agent.json`, `agent.log`, `tailbus-status.json`, `home`
+///   and `secrets` whether they're there yet or not.
 ///
 /// Claude Code's rules (`telchar_ai::claude_agent::query::Own::rules`)
 /// read only the carve-outs by name, since Claude Code has no exception
@@ -3551,7 +3640,7 @@ pub fn for_claude(entries: Vec<String>, roots: &[PathBuf], me: Option<&Layout>) 
         for open in [me.workspace(), me.worktrees()] {
             push(format!("!{}/*", open.display()));
         }
-        for file in [me.answers(), me.log()] {
+        for file in [me.answers(), me.log(), me.tailbus_status()] {
             push(file.display().to_string());
         }
         for dir in [me.home(), me.secrets()] {

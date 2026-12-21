@@ -75,6 +75,7 @@ pub(crate) fn dirs(w: &World) -> UserDirs {
         data: w.base.clone(),
         state: w.base.join("state"),
         services: w.places.dir.clone(),
+        tailbus: w.home.join(".local/state/tailbus"),
     }
 }
 

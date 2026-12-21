@@ -39,7 +39,10 @@
 //! session, which isn't the run: the run's attachments aren't open to it.
 //! And the variables are this process's own: a store `tailbus setup` moved
 //! with `TAILBUS_HOME`, which it writes only into tailbus's service, is
-//! found only inside a bridge run (from its `TMPDIR`).
+//! found only inside a bridge run (from its `TMPDIR`). A headless agent's
+//! own Telchar, whose `HOME` and variables are the agent's, is also given
+//! the user's folder by its service
+//! ([`crate::agents::USER_TAILBUS_VAR`], #426).
 //!
 //! [D70]: ../../../DECISIONLOG.md#d70
 
@@ -112,6 +115,9 @@ pub fn find_in(
     for k in HOME_VARS {
         written.extend(abs(k));
     }
+    // A headless agent's own Telchar: the user's store, which its
+    // service names (#426), since its `HOME` and variables are its own.
+    written.extend(abs(crate::agents::USER_TAILBUS_VAR));
     if let Some(x) = abs("XDG_STATE_HOME") {
         written.extend(NAMES.iter().map(|n| x.join(n)));
     }
@@ -141,6 +147,42 @@ pub fn find_in(
         readable,
         editable,
     }
+}
+
+/// The folder tailbus keeps its state in (`bus.sock`, `bus.db`, and its
+/// `config.toml` when `TAILBUS_HOME` names it) for a process with
+/// variables `var` and home folder `home`, by tailbus's own rules:
+/// `$TAILBUS_HOME` when set and not empty; else, when `TAILBUS_HOME` isn't
+/// set at all, `$ACRBUS_HOME` when not empty (a set but empty
+/// `TAILBUS_HOME` skips it, as tailbus does); else `$XDG_STATE_HOME/tailbus`
+/// when not empty; else `~/.local/state/tailbus`.
+///
+/// One difference: tailbus would take a relative value from where it runs,
+/// which a service file can't carry, so a relative value, or one with
+/// `..` (which [`crate::agents`] refuses to read back), is passed over as
+/// if it weren't set.
+///
+/// A headless agent's `HOME` and variables are its own, so its service
+/// carries the user's folder, resolved by this as the user (#426).
+pub fn home_for(var: &dyn Fn(&str) -> Option<OsString>, home: &Path) -> PathBuf {
+    let usable = |v: OsString| -> Option<PathBuf> {
+        let p = PathBuf::from(v);
+        (p.is_absolute() && !p.components().any(|c| c == std::path::Component::ParentDir))
+            .then_some(p)
+    };
+    let set = |k: &str| var(k).filter(|v| !v.is_empty());
+    let named = match var(HOME_VARS[0]) {
+        Some(v) if v.is_empty() => None,
+        Some(v) => usable(v),
+        None => set(HOME_VARS[1]).and_then(usable),
+    };
+    named
+        .or_else(|| {
+            set("XDG_STATE_HOME")
+                .and_then(usable)
+                .map(|x| x.join(NAMES[0]))
+        })
+        .unwrap_or_else(|| home.join(".local").join("state").join(NAMES[0]))
 }
 
 /// When `tmp` is a tailbus bridge run's `TMPDIR`

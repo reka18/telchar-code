@@ -24,7 +24,13 @@ A msg_send with no reply_to (a new request) answers as tailbus does,
 answers "ok NAME".
 
 With $FAKE_TAILBUS_HOP set, msg_send's input schema lists a `hop`
-argument, as a tailbus that carries a chain's hop count would (D125)."""
+argument, as a tailbus that carries a chain's hop count would (D125).
+
+With $FAKE_TAILBUS_NEED_DAEMON set, it looks for the daemon as tailbus
+does (#426): `bus.sock` in $TAILBUS_HOME (or $ACRBUS_HOME), else
+$XDG_STATE_HOME/tailbus, else ~/.local/state/tailbus, by its own
+environment. With none there, every call fails as tailbus's does when its
+daemon isn't running."""
 import json, os, sys, time
 
 LOG = os.environ.get("FAKE_TAILBUS_LOG")
@@ -37,6 +43,19 @@ LATER = os.environ.get("FAKE_TAILBUS_LATER")
 FAIL = set(filter(None, os.environ.get("FAKE_TAILBUS_FAIL", "").split(",")))
 HOP = bool(os.environ.get("FAKE_TAILBUS_HOP"))
 ANSWER_FROM = os.environ.get("FAKE_TAILBUS_ANSWER_FROM")
+NEED_DAEMON = bool(os.environ.get("FAKE_TAILBUS_NEED_DAEMON"))
+
+def tailbus_home():
+    for k in ("TAILBUS_HOME", "ACRBUS_HOME"):
+        v = os.environ.get(k)
+        if v and os.path.isabs(v):
+            return v
+    x = os.environ.get("XDG_STATE_HOME")
+    if x and os.path.isabs(x):
+        return os.path.join(x, "tailbus")
+    return os.path.join(os.path.expanduser("~"), ".local", "state", "tailbus")
+
+SOCK = os.path.join(tailbus_home(), "bus.sock")
 # Who sent each message handed out, by id: an ask's answer comes from
 # its request's sender.
 senders = {}
@@ -54,7 +73,8 @@ def log(entry):
 def send(m):
     sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
 
-log({"started": {k: os.environ.get(k) for k in ("TAILBUS_AGENT", "TAILBUS_BILLING", "TAILBUS_MODEL")}, "argv": sys.argv[1:]})
+log({"started": {k: os.environ.get(k) for k in ("TAILBUS_AGENT", "TAILBUS_BILLING", "TAILBUS_MODEL")}, "argv": sys.argv[1:],
+     "home": {k: os.environ.get(k) for k in ("TAILBUS_HOME", "HOME")}})
 
 TOOLS = ["msg_send", "peer_list", "msg_inbox", "msg_thread", "msg_ack", "msg_cancel",
          "msg_recv", "msg_wait", "model_set", "ask_send", "ask_answer"]
@@ -96,7 +116,10 @@ for line in sys.stdin:
     elif method == "tools/call":
         name, args = m["params"]["name"], m["params"].get("arguments", {})
         log({"call": name, "args": args})
-        if name in FAIL:
+        if NEED_DAEMON and not os.path.exists(SOCK):
+            text = "the tailbus daemon isn't running (No such file or directory (os error 2) at %s). Start it with `tailbus service install`, or run `tailbus daemon`." % SOCK
+            send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": text}]}})
+        elif name in FAIL:
             send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": "failed " + name}]}})
         elif name in ("msg_wait", "msg_recv"):
             msgs = take()

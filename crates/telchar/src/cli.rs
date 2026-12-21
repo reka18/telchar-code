@@ -2021,6 +2021,8 @@ async fn run(cli: Cli) -> Result<()> {
                     // Only a `telchar headless` agent goes on tailbus
                     // (D126); this one's `TAILBUS_AGENT` is gone already.
                     tailbus: false,
+                    tailbus_home: None,
+                    tailbus_status: None,
                 },
             )
             .await

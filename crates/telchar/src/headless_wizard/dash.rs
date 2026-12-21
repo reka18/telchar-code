@@ -6,8 +6,9 @@
 //! the local bus). Enter changes one
 //! (the wizard, with its answers), `r` changes its repositories (the
 //! wizard's repositories screen, then the review), `n` makes one, `s`
-//! starts or stops one, `t` puts it on tailbus too or takes it off (D126:
-//! its answers and service file rewritten, the service restarted when it
+//! starts or stops one, `t` puts it on tailbus too, once the user says
+//! yes to who may then send it work (#426), or takes it off (D126: its
+//! answers and service file rewritten, the service restarted when it
 //! runs), `l` shows its log, `u` removes one (its service;
 //! its folder too only when the user says so, pruning every listed
 //! repository's worktrees), `R` refreshes.
@@ -46,6 +47,9 @@ pub struct AgentRow {
     pub requests: (u32, u32),
     /// Also on tailbus (D126).
     pub tailbus: bool,
+    /// Whether a running agent on tailbus got on it, as it said (#426):
+    /// `None` until it says.
+    pub tailbus_status: Option<agents::TailbusStatus>,
     /// Why its answers couldn't be read.
     pub error: Option<String>,
 }
@@ -151,6 +155,28 @@ pub fn requests_shown((running, queued): (u32, u32)) -> String {
     parts.join(" · ")
 }
 
+/// The most of an agent's reason for not being on tailbus its row shows;
+/// its log has all of it.
+pub const REASON_CHARS: usize = 200;
+
+/// An agent on tailbus as its row shows it (#426): whether a running one
+/// got on, as it said, and why not; a stopped one joins when it starts.
+pub fn tailbus_shown(r: &AgentRow) -> String {
+    match (&r.tailbus_status, r.running) {
+        (_, false) => "tailbus when it runs".into(),
+        (None, true) => "joining tailbus…".into(),
+        (Some(agents::TailbusStatus::On), true) => "on tailbus".into(),
+        (Some(agents::TailbusStatus::Off { reason }), true) => {
+            let one_line = reason.replace(['\n', '\t'], " ");
+            let mut shown: String = one_line.chars().take(REASON_CHARS).collect();
+            if one_line.chars().count() > REASON_CHARS {
+                shown.push('…');
+            }
+            format!("not on tailbus: {}", crate::render::safe(&shown))
+        }
+    }
+}
+
 /// Where agent `a` works, as its row shows it: its default repository and
 /// how many more, or `workspace`.
 pub fn works_in(a: &agents::Answers) -> String {
@@ -182,6 +208,7 @@ impl Sys for Agents<'_> {
                     signing: String::new(),
                     requests: (0, 0),
                     tailbus: false,
+                    tailbus_status: None,
                     error: None,
                 };
                 match agents::load(&self.root, &name) {
@@ -189,6 +216,13 @@ impl Sys for Agents<'_> {
                         row.model = a.model_spec().unwrap_or_else(|| "Telchar's default".into());
                         row.folder = works_in(&a);
                         row.tailbus = a.tailbus;
+                        // What it said when it started; a stopped one's
+                        // is old news.
+                        if a.tailbus && st.running {
+                            row.tailbus_status = Layout::new(&self.root, &name)
+                                .ok()
+                                .and_then(|l| agents::read_tailbus_status(&l.tailbus_status()));
+                        }
                         row.warnings = a
                             .repositories
                             .iter()
@@ -216,6 +250,10 @@ impl Sys for Agents<'_> {
     }
 
     fn start(&mut self, name: &str) -> Result<(), String> {
+        // It says again whether it got on tailbus (#426).
+        if let Ok(l) = Layout::new(&self.root, name) {
+            agents::clear_tailbus_status(&l.tailbus_status());
+        }
         if self.places.file(name).is_file() {
             return agent_service::start(&self.places, name, self.runner);
         }
@@ -255,6 +293,8 @@ impl Sys for Agents<'_> {
         }
         a.tailbus = on;
         agents::save_answers(&layout, &a)?;
+        // It says again whether it got on (#426).
+        agents::clear_tailbus_status(&layout.tailbus_status());
         let st = agent_service::status(&self.places, name, self.runner);
         if st.installed {
             let spec = agent_service::Spec::for_agent(&a, &layout, self.user_dirs.clone())?;
@@ -302,6 +342,8 @@ pub enum Mode {
     Normal,
     /// Asking whether to remove this agent.
     Remove(String),
+    /// Asking whether to put this agent on tailbus (#426).
+    TailbusOn(String),
     /// Its log, scrolled up this many lines from the end.
     Log {
         name: String,
@@ -321,9 +363,9 @@ pub enum Action {
     Edit(String),
     /// The wizard's repositories screen for this agent, then its review.
     Repos(String),
-    /// Put this agent on tailbus or take it off ([`Dash::tailbus`]), once
-    /// "Checking tailbus…" is shown.
-    Tailbus(String),
+    /// Put this agent on tailbus (`true`) or take it off
+    /// ([`Dash::tailbus`]), once "Checking tailbus…" is shown.
+    Tailbus(String, bool),
 }
 
 pub struct Dash {
@@ -375,6 +417,7 @@ impl Dash {
                 self.removing(name, k, sys);
                 Action::None
             }
+            Mode::TailbusOn(name) => self.tailbus_on(name, k),
             Mode::Log { name, text, scroll } => {
                 self.log_key(name, text, scroll, k, sys);
                 Action::None
@@ -431,11 +474,17 @@ impl Dash {
                 if let Some(r) = self.current().cloned() {
                     if let Some(e) = &r.error {
                         self.note = format!("{} can't be changed: {e}", r.name);
+                    } else if !r.tailbus {
+                        // On widens who may send it work: asked first,
+                        // no by default (#426).
+                        self.note.clear();
+                        self.mode = Mode::TailbusOn(r.name);
                     } else {
-                        // Looking for tailbus takes a moment: the loop says
-                        // so first, then calls [`Dash::tailbus`].
+                        // Off needs no asking. Looking for tailbus takes a
+                        // moment: the loop says so first, then calls
+                        // [`Dash::tailbus`].
                         self.note = "Checking tailbus…".into();
-                        return Action::Tailbus(r.name);
+                        return Action::Tailbus(r.name, false);
                     }
                 }
             }
@@ -458,18 +507,41 @@ impl Dash {
         Action::None
     }
 
-    /// Put agent `name` on tailbus too, or take it off (D126), and say how
-    /// it went.
-    pub fn tailbus(&mut self, name: &str, sys: &mut dyn Sys) {
+    /// The answer to "Put NAME on tailbus?": `y` goes on, anything else
+    /// (`n`, Esc, Enter) leaves it off.
+    fn tailbus_on(&mut self, name: String, k: KeyEvent) -> Action {
+        match k.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.note = "Checking tailbus…".into();
+                Action::Tailbus(name, true)
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => {
+                self.note = format!("{name} stays off tailbus.");
+                Action::None
+            }
+            _ => {
+                self.mode = Mode::TailbusOn(name);
+                Action::None
+            }
+        }
+    }
+
+    /// Put agent `name` on tailbus too (`on`), or take it off (D126), and
+    /// say how it went: what was asked for, whatever its row says by now.
+    pub fn tailbus(&mut self, name: &str, on: bool, sys: &mut dyn Sys) {
         let Some(r) = self.rows.iter().find(|r| r.name == name).cloned() else {
             return;
         };
-        let on = !r.tailbus;
         self.note = match sys.set_tailbus(&r.name, on) {
+            // Whether it got on, it says when it starts: its row shows it
+            // (#426).
+            Ok(()) if on && r.running => format!(
+                "{} joins tailbus too, restarted: its row shows whether it got on.",
+                r.name
+            ),
             Ok(()) if on => format!(
-                "{} is on tailbus too{}: any peer on your tailnet can send it work and answer its asks.",
-                r.name,
-                if r.running { ", restarted" } else { "" }
+                "{} joins tailbus too when it starts: its row shows whether it got on.",
+                r.name
             ),
             Ok(()) => format!(
                 "{} is off tailbus{}: the local bus only.",
@@ -597,7 +669,7 @@ impl Dash {
                 s.push_str(&format!("  {}", requests_shown(r.requests)));
             }
             if r.tailbus {
-                s.push_str("  · on tailbus");
+                s.push_str(&format!("  · {}", tailbus_shown(r)));
             }
             if !r.warnings.is_empty() {
                 s.push_str(&format!("  ! {}", r.warnings.join("; ")));
@@ -613,6 +685,13 @@ impl Dash {
             out.push(Line::from(self.note.clone()));
         }
         match &self.mode {
+            Mode::TailbusOn(name) => out.push(Line::styled(
+                format!(
+                    "Put {name} on tailbus too? Then {}  y: yes  n: no (the default)",
+                    super::wizard::TAILBUS_RISK
+                ),
+                bold,
+            )),
             Mode::Remove(name) => out.push(Line::styled(
                 format!(
                     "Remove {name}? y: remove its service, keep its folder  d: remove its folder too (its keys, sessions and worktrees)  n: no"

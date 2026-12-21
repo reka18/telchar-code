@@ -174,9 +174,9 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                                 }
                                 Err(e) => d.note = e,
                             },
-                            dash::Action::Tailbus(name) => {
+                            dash::Action::Tailbus(name, on) => {
                                 term.draw(|f| d.draw(f))?;
-                                d.tailbus(&name, &mut sys);
+                                d.tailbus(&name, on, &mut sys);
                             }
                             dash::Action::Repos(name) => match agents::load(&real.root, &name) {
                                 Ok(a) => {
@@ -219,6 +219,9 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                         }
                         wizard::Action::StartService => {
                             let name = w.a.name.clone();
+                            if let Ok(l) = agents::Layout::new(&real.root, &name) {
+                                agents::clear_tailbus_status(&l.tailbus_status());
+                            }
                             w.service_started(agent_service::start(&places, &name, &runner));
                         }
                         wizard::Action::SetupToken => {

@@ -51,7 +51,7 @@ pub fn prepare() -> Option<Launch> {
 fn prepare_named(name: Option<&str>) -> Result<Launch, String> {
     let name = name.ok_or("usage: telchar __agent NAME")?;
     // The user's folders first, before HOME becomes the agent's.
-    let user = agents::UserDirs::here().ok_or("can't find your home folder")?;
+    let user = agents::UserDirs::for_agent().ok_or("can't find your home folder")?;
     let homes = telchar_core::folder::homes();
     let root = user.data.join("agents");
     let a = agents::load(&root, name)?;
@@ -106,12 +106,18 @@ pub async fn run(l: Launch) -> i32 {
         // On tailbus too, when its answers say so (D126): `prepare` set
         // `TAILBUS_AGENT` to its name.
         tailbus: l.tailbus,
+        // The user's tailbus folder, not one in the agent's own home
+        // (#426), and where it says whether it got on.
+        tailbus_home: Some(l.tailbus_home.clone()),
+        tailbus_status: Some(l.tailbus_status.clone()),
     };
     // `prepare` went to the folder; its read-only setting is set already.
     let cwd = match l.cwd.canonicalize() {
         Ok(c) => c,
         Err(e) => {
-            log(format!("{}: {e}", l.cwd.display()));
+            let why = format!("{}: {e}", l.cwd.display());
+            log(&why);
+            stopped_off_tailbus(&l, &why);
             return 1;
         }
     };
@@ -119,7 +125,23 @@ pub async fn run(l: Launch) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             log(format!("{e:#}"));
+            stopped_off_tailbus(&l, &format!("{e:#}"));
             1
         }
+    }
+}
+
+/// An agent on tailbus that stops on a failure says so where the
+/// dashboard looks (#426), so one its service keeps restarting shows why,
+/// not "joining" for ever.
+fn stopped_off_tailbus(l: &Launch, why: &str) {
+    if !l.tailbus {
+        return;
+    }
+    let st = agents::TailbusStatus::Off {
+        reason: format!("it stopped: {why}"),
+    };
+    if let Err(e) = agents::write_tailbus_status(&l.tailbus_status, &st) {
+        log(format!("couldn't note that it's off tailbus: {e}"));
     }
 }
