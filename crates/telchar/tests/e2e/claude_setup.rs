@@ -700,6 +700,11 @@ async fn a_headless_agent_answers_with_where_to_set_claude_up() {
         "{answer}"
     );
     assert!(!answer.contains("At its terminal"), "{answer}");
+    // The line can land in the log after the answer: wait for it before
+    // stopping the agent.
+    agent
+        .wait_for("At a terminal, run `telchar auth login claude-agent`")
+        .await;
     let (_, said) = agent.stop().await;
     assert!(
         said.contains("At a terminal, run `telchar auth login claude-agent`"),
