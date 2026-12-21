@@ -20,7 +20,7 @@ pub mod release;
 
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use telchar_ai::claude_agent::Found;
 
 /// Anthropic's Claude Code release key, from
@@ -278,7 +278,8 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 }
 
 /// How many [`Interrupts`] live: while any does, a Ctrl-C sets [`STOP`].
-static CATCHING: AtomicUsize = AtomicUsize::new(0);
+#[cfg(unix)]
+static CATCHING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Ctrl-C stops the install, not Telchar: while this lives, an interrupt
 /// only sets [`STOP`] (and breaks a prompt's read).
@@ -1322,12 +1323,14 @@ const INTERRUPT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Ctrl-C ended looks like a failed one ("did not report its version"),
 /// and [`STOP`], set late, ends the "Press Enter to go back" that follows
 /// at once (#423). So, while Ctrl-C is caught, a check ended by SIGINT
-/// waits (at most `limit`, for a SIGINT sent to the check alone) until the
-/// handler has run.
+/// (or exiting 130, as one that caught the Ctrl-C itself does) waits, at
+/// most `limit` (for a SIGINT sent to the check alone), until the handler
+/// has run.
 #[cfg(unix)]
 fn await_interrupt(status: &std::process::ExitStatus, limit: std::time::Duration) {
     use std::os::unix::process::ExitStatusExt;
-    if status.signal() != Some(libc::SIGINT) || CATCHING.load(Ordering::SeqCst) == 0 {
+    let interrupted = status.signal() == Some(libc::SIGINT) || status.code() == Some(130);
+    if !interrupted || CATCHING.load(Ordering::SeqCst) == 0 {
         return;
     }
     let until = std::time::Instant::now() + limit;
