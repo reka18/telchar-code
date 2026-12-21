@@ -2668,3 +2668,200 @@ async fn out_of_descriptors_child() {
     let started = lines.iter().find(|e| e.event == "started").unwrap();
     assert_eq!(started.get("files"), Some("256"), "{started:?}");
 }
+
+// #427: macOS deletes files in the per-user temporary folder nothing has
+// used for 3 days, a running gateway's included.
+
+/// Set `path`'s access and modification times to `t`, by path (a socket
+/// can't be opened).
+fn set_times(path: &std::path::Path, t: std::time::SystemTime) {
+    use std::os::unix::ffi::OsStrExt;
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let ts = libc::timespec {
+        tv_sec: d.as_secs() as libc::time_t,
+        tv_nsec: 0,
+    };
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid path and two timespecs.
+    let r = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [ts, ts].as_ptr(), 0) };
+    assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// Wait until `ok` holds, or fail saying `what`.
+async fn until_true(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + WAIT;
+    while !ok() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn log_has(gw: &Gw, event: &str) -> usize {
+    let log = gw.dir.parent().unwrap().join("gateway.log");
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.split(' ').nth(1) == Some(event))
+        .count()
+}
+
+/// The gateway writes its pid into its lock, and keeps its files' times
+/// fresh (the lock's through the descriptor it holds), so they never look
+/// unused for 3 days.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_gateway_keeps_its_files_fresh() {
+    use std::time::SystemTime;
+    let gw = Gw::start(|o| o.fresh_every = Duration::from_millis(100)).await;
+    assert_eq!(
+        std::fs::read_to_string(gw.dir.join(super::LOCK))
+            .unwrap()
+            .trim(),
+        std::process::id().to_string()
+    );
+    assert_eq!(super::holder::lock_pid(&gw.dir), Some(std::process::id()));
+    let old = SystemTime::now() - Duration::from_secs(4 * 24 * 3600);
+    let names = [super::LOCK, super::REGISTRATION, super::SOCKET];
+    for n in names {
+        set_times(&gw.dir.join(n), old);
+    }
+    let reg = control::read_registration(&gw.dir).unwrap();
+    let recent = old + Duration::from_secs(3600);
+    let fresh = |n: &str| {
+        let m = std::fs::symlink_metadata(gw.dir.join(n)).unwrap();
+        m.accessed().unwrap() > recent && m.modified().unwrap() > recent
+    };
+    until_true("refreshed", || names.iter().all(|n| fresh(n))).await;
+    // Only touched: the same registration, nothing restored.
+    assert_eq!(control::read_registration(&gw.dir).unwrap(), reg);
+    assert_eq!(log_has(&gw, "registration_restored"), 0);
+    assert!(control::status(&gw.dir).await.is_some());
+}
+
+/// A gateway whose registration was deleted, or replaced by one that isn't
+/// its own, while it still holds the lock writes its own again within a
+/// tick, and says so in its log; `status` finds it again. A control socket
+/// that was deleted is bound again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_registration_or_socket_is_put_back() {
+    use std::os::unix::fs::MetadataExt;
+    let gw = Gw::start(|o| o.fresh_every = Duration::from_millis(100)).await;
+    let reg = control::read_registration(&gw.dir).unwrap();
+    std::fs::remove_file(gw.dir.join(super::REGISTRATION)).unwrap();
+    assert!(control::status(&gw.dir).await.is_none());
+    until_true("restored", || control::read_registration(&gw.dir).is_ok()).await;
+    assert_eq!(control::read_registration(&gw.dir).unwrap(), reg);
+    let m = std::fs::metadata(gw.dir.join(super::REGISTRATION)).unwrap();
+    assert_eq!(m.mode() & 0o777, 0o600);
+    assert_eq!(control::status(&gw.dir).await.unwrap().pid, reg.pid);
+    assert_eq!(log_has(&gw, "registration_restored"), 1);
+    // Another token in its place: this gateway holds the lock, so its own
+    // goes back.
+    let other = control::Registration {
+        token: "someone-else".into(),
+        ..reg.clone()
+    };
+    crate::paths::write_private(
+        &gw.dir.join(super::REGISTRATION),
+        &serde_json::to_vec(&other).unwrap(),
+    )
+    .unwrap();
+    until_true("its own again", || {
+        control::read_registration(&gw.dir).is_ok_and(|r| r.token == reg.token)
+    })
+    .await;
+    assert_eq!(log_has(&gw, "registration_restored"), 2);
+    // The socket.
+    std::fs::remove_file(gw.dir.join(super::SOCKET)).unwrap();
+    until_true("socket back", || gw.dir.join(super::SOCKET).exists()).await;
+    let deadline = std::time::Instant::now() + WAIT;
+    while control::status(&gw.dir).await.is_none() {
+        assert!(std::time::Instant::now() < deadline, "no answer");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(log_has(&gw, "socket_restored"), 1);
+    // The lock file: a new one, taken, with its pid.
+    std::fs::remove_file(gw.dir.join(super::LOCK)).unwrap();
+    until_true("lock back", || {
+        super::holder::lock_pid(&gw.dir) == Some(std::process::id())
+    })
+    .await;
+    assert_eq!(log_has(&gw, "lock_restored"), 1);
+    let f = std::fs::File::open(gw.dir.join(super::LOCK)).unwrap();
+    assert!(!crate::daemon::fs::try_lock(&f), "the new lock is held");
+}
+
+/// A process holding the gateway's lock (here a child that isn't a
+/// gateway) with no registration: `ensure` doesn't say "still shutting
+/// down", and doesn't touch it, since it isn't verifiably this folder's
+/// gateway: it names its pid and how to stop it.
+#[tokio::test(flavor = "multi_thread")]
+async fn ensure_names_a_lock_holder_it_cant_verify_and_leaves_it_alone() {
+    use std::io::BufRead;
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tmp.path().canonicalize().unwrap().join("run");
+    crate::daemon::fs::secure_dir(&dir).unwrap();
+    let lock = dir.join(super::LOCK);
+    crate::paths::write_private(&lock, b"").unwrap();
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    // Holds the lock as a gateway would, writing its pid, then waits.
+    let mut child = Kill(
+        std::process::Command::new("perl")
+            .args([
+                "-e",
+                r#"use Fcntl qw(:flock); open(my $f, "+<", $ARGV[0]) or die; flock($f, LOCK_EX) or die; truncate($f, 0); syswrite($f, "$$\n"); syswrite(STDOUT, "locked\n"); sleep 60;"#,
+            ])
+            .arg(&lock)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    std::io::BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "locked\n");
+    let pid = child.0.id();
+    let launch = control::Launch {
+        program: PathBuf::from("/nonexistent/telchar"),
+        version: "9.9.9".into(),
+        log: Some(dir.parent().unwrap().join("gateway.log")),
+    };
+    let e = control::ensure(&dir, &launch)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!e.contains("shutting down"), "{e}");
+    for want in [
+        format!("pid {pid}"),
+        format!("`kill {pid}`"),
+        "registration (remote.json) is gone".into(),
+        "can't be verified as a Telchar gateway".into(),
+    ] {
+        assert!(e.contains(&want), "{want}: {e}");
+    }
+    // Left alone, and nothing noted as replaced.
+    assert!(child.0.try_wait().unwrap().is_none(), "it was signalled");
+    let log =
+        std::fs::read_to_string(dir.parent().unwrap().join("gateway.log")).unwrap_or_default();
+    assert!(!log.contains("replaced_unreachable"), "{log}");
+}
+
+#[test]
+fn the_stuck_message_says_what_to_do() {
+    let dir = std::path::Path::new("/tmp/x/telchar-remote-501");
+    let m = control::stuck_message(dir, false, None, false);
+    assert!(
+        m.contains("lsof /tmp/x/telchar-remote-501/remote.lock"),
+        "{m}"
+    );
+    assert!(m.contains("registration (remote.json) is gone"), "{m}");
+    let m = control::stuck_message(dir, true, Some(7), true);
+    assert!(m.contains("`kill -9 7`"), "{m}");
+    assert!(!m.contains("remote.json"), "{m}");
+}

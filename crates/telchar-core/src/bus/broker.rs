@@ -47,6 +47,9 @@ pub struct Options {
     pub idle: Duration,
     pub limits: Limits,
     pub version: String,
+    /// How often it refreshes its files' times and puts back its
+    /// registration if it's gone (#427): [`fs::FRESH_EVERY`].
+    pub fresh_every: Duration,
 }
 
 impl Options {
@@ -57,6 +60,7 @@ impl Options {
             idle: super::idle(),
             limits: Limits::default(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            fresh_every: fs::FRESH_EVERY,
         }
     }
 }
@@ -196,13 +200,7 @@ pub fn read_registration(dir: &Path) -> io::Result<Registration> {
 
 pub async fn serve(opts: Options) -> io::Result<()> {
     fs::secure_dir(&opts.dir)?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags_private()
-        .open(opts.dir.join(super::LOCK))?;
+    let mut lock = open_lock(&opts.dir)?;
     if !fs::try_lock(&lock) {
         // Another broker runs; it serves.
         return Ok(());
@@ -214,12 +212,7 @@ pub async fn serve(opts: Options) -> io::Result<()> {
     );
     let _ = mailbox.prune(now_ms());
     let socket = opts.dir.join(super::SOCKET);
-    let _ = std::fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    }
+    let mut listener = bind(&socket)?;
     let token = crate::paths::random_token(32);
     let reg = Registration {
         pid: std::process::id(),
@@ -229,10 +222,8 @@ pub async fn serve(opts: Options) -> io::Result<()> {
         token: token.clone(),
         started: now_ms(),
     };
-    crate::paths::write_private(
-        &opts.dir.join(super::REGISTRATION),
-        &serde_json::to_vec(&reg).map_err(io::Error::other)?,
-    )?;
+    let reg_body = serde_json::to_vec(&reg).map_err(io::Error::other)?;
+    crate::paths::write_private(&opts.dir.join(super::REGISTRATION), &reg_body)?;
     let (stop_tx, mut stop) = watch::channel(false);
     let state: Shared = Arc::new(Mutex::new(State {
         mailbox,
@@ -245,10 +236,28 @@ pub async fn serve(opts: Options) -> io::Result<()> {
     let mut tick =
         tokio::time::interval(Duration::from_millis(250).min(idle.max(Duration::from_millis(10))));
     let mut last_prune = Instant::now();
+    let mut last_fresh = Instant::now();
     loop {
         tokio::select! {
             _ = stop.changed() => break,
             _ = tick.tick() => {
+                if last_fresh.elapsed() >= opts.fresh_every {
+                    last_fresh = Instant::now();
+                    // The lock first: only while it's still this broker's
+                    // may it put its files back.
+                    if !fs::same_file(&lock, &opts.dir.join(super::LOCK)) {
+                        match open_lock(&opts.dir) {
+                            Ok(l) if fs::try_lock(&l) => lock = l,
+                            _ => break,
+                        }
+                    }
+                    if keep_fresh(&opts.dir, &lock, &token, &reg_body, &opts.mailbox) {
+                        match bind(&socket) {
+                            Ok(l) => listener = l,
+                            Err(_) => break,
+                        }
+                    }
+                }
                 let idle_now = {
                     let st = state.lock().unwrap();
                     if last_prune.elapsed() >= Duration::from_secs(3600) {
@@ -289,6 +298,66 @@ pub async fn serve(opts: Options) -> io::Result<()> {
     tokio::time::sleep(Duration::from_millis(50)).await;
     drop(lock);
     Ok(())
+}
+
+/// Open (creating) the broker's lock file in `dir`, refusing a symlink.
+fn open_lock(dir: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags_private()
+        .open(dir.join(super::LOCK))
+}
+
+/// Bind the broker's socket at `path` (any file there goes first), 0600.
+fn bind(path: &Path) -> io::Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Keep the broker's files in `dir` from looking unused (#427): macOS
+/// deletes files in the per-user temporary folder nothing has touched for
+/// 3 days, and a broker serving a long-lived member (a headless agent's)
+/// runs for longer. Their times are set to now (the lock's through the
+/// descriptor held); the registration (`body`, with `token`) and the
+/// mailbox pointer are written again if they're gone or aren't this
+/// broker's. True when the socket is gone and must be bound again.
+pub(crate) fn keep_fresh(
+    dir: &Path,
+    lock: &std::fs::File,
+    token: &str,
+    body: &[u8],
+    mailbox: &Path,
+) -> bool {
+    let _ = fs::touch_file(lock);
+    let _ = fs::touch(dir);
+    let registration = dir.join(super::REGISTRATION);
+    if read_registration(dir).is_ok_and(|r| r.token == token) {
+        let _ = fs::touch(&registration);
+    } else {
+        let _ = crate::paths::write_private(&registration, body);
+    }
+    let pointer = dir.join(MAILBOX_POINTER);
+    if mailbox_pointer(dir).as_deref() == Some(mailbox) {
+        let _ = fs::touch(&pointer);
+    } else {
+        let _ = crate::paths::write_private(&pointer, mailbox.display().to_string().as_bytes());
+    }
+    let _ = fs::touch(&dir.join(super::START_LOCK));
+    let socket = dir.join(super::SOCKET);
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::symlink_metadata(&socket) {
+        Ok(m) if m.file_type().is_socket() => {
+            let _ = fs::touch(&socket);
+            false
+        }
+        _ => true,
+    }
 }
 
 trait PrivateOpen {

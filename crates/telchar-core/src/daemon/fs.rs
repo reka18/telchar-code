@@ -241,6 +241,56 @@ pub fn open_lock(dir: &Path) -> io::Result<std::fs::File> {
         .open(dir.join(LOCK))
 }
 
+/// How often a long-lived daemon (the gateway, the bus broker) refreshes
+/// its files' times. macOS deletes files in the per-user temporary folder
+/// that nothing has used for 3 days (`dirhelper`), even while a daemon
+/// still runs on them (#427); an hourly touch keeps them well inside that.
+pub const FRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Set `path`'s access and modification times to now, not following a
+/// symlink. A file that isn't there is no error: nothing to keep.
+pub fn touch(path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+    // SAFETY: `c` is a valid C string; a null `times` means now.
+    let r = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            std::ptr::null(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        e if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        e => Err(e),
+    }
+}
+
+/// Set the times of the file `f` has open to now: no new descriptor.
+pub fn touch_file(f: &std::fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a descriptor this process owns; a null `times` means now.
+    if unsafe { libc::futimens(f.as_raw_fd(), std::ptr::null()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether `path` still names the file `f` has open (same device and
+/// inode): a lock file removed or replaced under its holder doesn't.
+pub fn same_file(f: &std::fs::File, path: &Path) -> bool {
+    match (f.metadata(), std::fs::symlink_metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
 /// Whether process `pid` exists.
 pub fn alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {

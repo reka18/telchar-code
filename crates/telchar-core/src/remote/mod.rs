@@ -19,6 +19,8 @@
 //! - [`control`]: the gateway's local socket, which `telchar remote …`
 //!   and `/mobile` use.
 //! - [`watchdog`]: when a session starts a gateway that's gone (D85).
+//! - [`holder`]: who holds the gateway's lock when no gateway answers
+//!   (#427).
 //! - [`photo`] and [`uploads`]: photos a device uploads for a message,
 //!   checked, cleaned and kept until it's sent.
 //! - [`session_files`]: opening one of a session's files (D105).
@@ -60,6 +62,8 @@ pub mod gateway;
 pub mod guard;
 #[cfg(feature = "remote")]
 pub mod gwlog;
+#[cfg(all(unix, feature = "remote"))]
+pub mod holder;
 #[cfg(feature = "remote")]
 pub mod hosting;
 #[cfg(feature = "remote")]

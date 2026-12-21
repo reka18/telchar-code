@@ -246,6 +246,7 @@ fn launch() -> Result<control::Launch> {
     Ok(control::Launch {
         program: std::env::current_exe().context("finding this program")?,
         version: env!("CARGO_PKG_VERSION").to_string(),
+        log: Some(telchar_core::remote::gwlog::default_path()),
     })
 }
 
@@ -277,6 +278,11 @@ fn opt_in() -> Result<settings::Settings> {
 async fn ensure() -> Result<(PathBuf, control::Registration)> {
     let dir = remote::dir()?;
     let _ = std::fs::remove_file(dir.join(remote::STOPPED));
+    // Starting can take a while (one that nothing can reach is replaced
+    // first, #427): said, so the wait isn't silent.
+    if control::status(&dir).await.is_none() {
+        eprintln!("Starting the remote-access gateway…");
+    }
     let reg = control::ensure(&dir, &launch()?)
         .await
         .map_err(|e| anyhow!(cant_start(&e.to_string())))?;
@@ -417,7 +423,16 @@ async fn status(json: bool) -> Result<()> {
                 println!("A pairing dialog is open.");
             }
         }
-        None => println!("Gateway: not running"),
+        None => match remote::holder::lock_pid(&dir)
+            .filter(|&p| remote::holder::is_gateway_for(p, &dir))
+        {
+            // Running, but nothing can reach it: its registration is gone
+            // (#427).
+            Some(p) => println!(
+                "Gateway: not answering (pid {p} runs, but its registration is gone). /mobile or `telchar remote start` replaces it."
+            ),
+            None => println!("Gateway: not running"),
+        },
     }
     println!("Paired devices: {devices}");
     for l in last_lines(&paired, &log, &chrono::Local::now()) {

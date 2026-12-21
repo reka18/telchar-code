@@ -2327,6 +2327,7 @@ mod link {
         (program.file_stem()? == "telchar").then(|| control::Launch {
             program,
             version: OURS.to_string(),
+            log: Some(super::super::gwlog::default_path()),
         })
     }
 
