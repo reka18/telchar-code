@@ -20,7 +20,7 @@ pub mod release;
 
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use telchar_ai::claude_agent::Found;
 
 /// Anthropic's Claude Code release key, from
@@ -277,6 +277,9 @@ extern "C" fn on_interrupt(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+/// How many [`Interrupts`] live: while any does, a Ctrl-C sets [`STOP`].
+static CATCHING: AtomicUsize = AtomicUsize::new(0);
+
 /// Ctrl-C stops the install, not Telchar: while this lives, an interrupt
 /// only sets [`STOP`] (and breaks a prompt's read).
 struct Interrupts {
@@ -297,6 +300,7 @@ impl Interrupts {
             sa.sa_flags = 0;
             let mut before: libc::sigaction = std::mem::zeroed();
             libc::sigaction(libc::SIGINT, &sa, &mut before);
+            CATCHING.fetch_add(1, Ordering::SeqCst);
             Interrupts { before }
         }
         #[cfg(not(unix))]
@@ -311,6 +315,8 @@ impl Drop for Interrupts {
         unsafe {
             libc::sigaction(libc::SIGINT, &self.before, std::ptr::null_mut());
         }
+        #[cfg(unix)]
+        CATCHING.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1289,6 +1295,8 @@ fn output_within(
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
+    #[cfg(unix)]
+    await_interrupt(&status, INTERRUPT_LIMIT);
     // What the pipes held, waiting at most a second in all for them to
     // close.
     let closed_by = std::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -1301,6 +1309,31 @@ fn output_within(
         stdout: collect(out),
         stderr: collect(err),
     })
+}
+
+/// How long [`await_interrupt`] waits for this process to see a Ctrl-C
+/// that ended a child.
+const INTERRUPT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A Ctrl-C reaches a check (it runs in Telchar's process group) and
+/// Telchar together, but Telchar's handler can run a moment after the
+/// check is seen gone: the kernel hands the signal to one of Telchar's
+/// threads, which may not be scheduled yet. Read before then, a check the
+/// Ctrl-C ended looks like a failed one ("did not report its version"),
+/// and [`STOP`], set late, ends the "Press Enter to go back" that follows
+/// at once (#423). So, while Ctrl-C is caught, a check ended by SIGINT
+/// waits (at most `limit`, for a SIGINT sent to the check alone) until the
+/// handler has run.
+#[cfg(unix)]
+fn await_interrupt(status: &std::process::ExitStatus, limit: std::time::Duration) {
+    use std::os::unix::process::ExitStatusExt;
+    if status.signal() != Some(libc::SIGINT) || CATCHING.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let until = std::time::Instant::now() + limit;
+    while !stopped() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// `codesign --verify --strict`, requiring Anthropic's Apple team.

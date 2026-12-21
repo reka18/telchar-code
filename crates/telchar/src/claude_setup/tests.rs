@@ -1033,6 +1033,56 @@ fn a_hung_check_is_killed_at_its_limit() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
 }
 
+/// A check a Ctrl-C ended is handed back only once this process has seen
+/// that Ctrl-C, even when its handler runs after the check is gone (#423);
+/// a check ended by a SIGINT this process never gets, or ended otherwise,
+/// isn't held up. (The only test touching the real Ctrl-C flag: the rest
+/// use the stop file.)
+#[cfg(unix)]
+#[test]
+fn a_check_a_ctrl_c_ended_waits_until_the_ctrl_c_is_seen_here() {
+    use std::os::unix::process::ExitStatusExt;
+    let interrupted = || {
+        let mut c = std::process::Command::new("/bin/sh");
+        c.args(["-c", "kill -INT $$"]);
+        c
+    };
+    let caught = Interrupts::catch();
+    // The handler running late: 300 ms after the check is gone.
+    let late = std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        on_interrupt(libc::SIGINT);
+    });
+    let out = output_within(&mut interrupted(), CHECK_LIMIT).unwrap();
+    assert_eq!(out.status.signal(), Some(libc::SIGINT));
+    assert!(stopped(), "handed back before the Ctrl-C was seen here");
+    late.join().unwrap();
+    clear_stop();
+    // A SIGINT sent to the check alone: handed back after the limit.
+    let started = std::time::Instant::now();
+    let out = output_within(&mut interrupted(), CHECK_LIMIT).unwrap();
+    assert_eq!(out.status.signal(), Some(libc::SIGINT));
+    assert!(!stopped());
+    let waited = started.elapsed();
+    assert!(waited >= INTERRUPT_LIMIT, "{waited:?}");
+    assert!(waited < INTERRUPT_LIMIT * 3, "{waited:?}");
+    // Any other end isn't waited on.
+    let started = std::time::Instant::now();
+    let out = output_within(
+        std::process::Command::new("/bin/sh").args(["-c", "exit 1"]),
+        CHECK_LIMIT,
+    )
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(started.elapsed() < INTERRUPT_LIMIT);
+    drop(caught);
+    // Nor a SIGINT while Ctrl-C isn't caught here.
+    let started = std::time::Instant::now();
+    let out = output_within(&mut interrupted(), CHECK_LIMIT).unwrap();
+    assert_eq!(out.status.signal(), Some(libc::SIGINT));
+    assert!(started.elapsed() < INTERRUPT_LIMIT);
+}
+
 /// The test's stand-in for a pending Ctrl-C.
 fn stop_file(w: &World) -> PathBuf {
     w.setup.hooks.stop_file.clone().unwrap()
