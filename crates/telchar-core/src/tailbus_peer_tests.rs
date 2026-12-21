@@ -118,6 +118,30 @@ fn the_server_runs_tailbus_mcp_with_the_name_billing_and_model() {
     assert!(!environment.contains_key("TAILBUS_MODEL"));
 }
 
+/// #426: a headless agent's tailbus server is given the user's tailbus
+/// folder as `TAILBUS_HOME`, so tailbus doesn't look for its daemon in the
+/// agent's own home; with none given, it has none, as before.
+#[test]
+fn the_server_gets_tailbus_home_when_given_one() {
+    let home = std::path::Path::new("/Users/someone/.local/state/tailbus");
+    let ServerConfig::Local { environment, .. } =
+        server_config_in("tailbus", "worker", "none", "m", Some(home))
+    else {
+        panic!("not local");
+    };
+    assert_eq!(
+        environment["TAILBUS_HOME"],
+        "/Users/someone/.local/state/tailbus"
+    );
+    assert_eq!(environment["TAILBUS_AGENT"], "worker");
+    let ServerConfig::Local { environment, .. } =
+        server_config_in("tailbus", "worker", "none", "m", None)
+    else {
+        panic!("not local");
+    };
+    assert!(!environment.contains_key("TAILBUS_HOME"));
+}
+
 fn local(cmd: &[&str], disabled: bool) -> ServerConfig {
     ServerConfig::Local {
         command: cmd.iter().map(|s| s.to_string()).collect(),

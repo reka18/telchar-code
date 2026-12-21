@@ -601,6 +601,7 @@ fn user_dirs() -> UserDirs {
         data: PathBuf::from("/u/data"),
         state: PathBuf::from("/u/state"),
         services: PathBuf::from("/u/services"),
+        tailbus: PathBuf::from("/u/tailbus"),
     }
 }
 
@@ -3381,6 +3382,72 @@ fn the_launch_sets_tailbus_agent_only_when_on_tailbus() {
     assert_eq!(on.set["TAILBUS_AGENT"], "plain");
     assert!(!on.remove.contains(&"TAILBUS_AGENT".to_string()));
     assert!(on.tailbus);
+}
+
+/// #426: the launch carries the user's tailbus folder, never one in the
+/// agent's own home, for the tailbus server the agent starts, and where
+/// the agent says whether it got on tailbus.
+#[test]
+fn the_launch_carries_the_users_tailbus_folder() {
+    let w = world();
+    let mut a = Answers::new("plain");
+    a.tailbus = true;
+    let l = Layout::new(&w.root, "plain").unwrap();
+    let r = launch(&a, &l, &user_dirs());
+    assert_eq!(r.set[USER_TAILBUS_VAR], "/u/tailbus");
+    assert_eq!(r.tailbus_home, PathBuf::from("/u/tailbus"));
+    assert!(!r.tailbus_home.starts_with(l.home()));
+    assert_eq!(r.tailbus_status, l.dir().join(TAILBUS_STATUS));
+}
+
+/// #426: `telchar __agent` uses the tailbus folder its service names; a
+/// service from before it names none, and the account's own home's
+/// default folder serves, never the agent's.
+#[test]
+fn an_agent_whose_service_names_no_tailbus_folder_uses_the_accounts() {
+    assert_eq!(
+        agent_tailbus_home(
+            Some(PathBuf::from("/srv/tb")),
+            Some(PathBuf::from("/Users/someone"))
+        ),
+        PathBuf::from("/srv/tb")
+    );
+    assert_eq!(
+        agent_tailbus_home(None, Some(PathBuf::from("/Users/someone"))),
+        PathBuf::from("/Users/someone/.local/state/tailbus")
+    );
+}
+
+/// #426: what the agent says about tailbus is read back; nothing, or a
+/// file that isn't one, reads as nothing, and clearing it forgets it.
+#[test]
+fn the_tailbus_status_round_trips() {
+    let w = world();
+    let l = Layout::new(&w.root, "plain").unwrap();
+    std::fs::create_dir_all(l.dir()).unwrap();
+    let p = l.tailbus_status();
+    assert_eq!(read_tailbus_status(&p), None);
+    for st in [
+        TailbusStatus::On,
+        TailbusStatus::Off {
+            reason: "the tailbus daemon isn't running".into(),
+        },
+    ] {
+        write_tailbus_status(&p, &st).unwrap();
+        assert_eq!(read_tailbus_status(&p), Some(st));
+    }
+    clear_tailbus_status(&p);
+    assert_eq!(read_tailbus_status(&p), None);
+    std::fs::write(&p, "not json").unwrap();
+    assert_eq!(read_tailbus_status(&p), None);
+    #[cfg(unix)]
+    {
+        let target = w.root.join("elsewhere.json");
+        std::fs::write(&target, br#"{"state":"on"}"#).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(&target, &p).unwrap();
+        assert_eq!(read_tailbus_status(&p), None, "never through a symlink");
+    }
 }
 
 /// D126: `tailbus` is left out of agent.json when off, written when on,

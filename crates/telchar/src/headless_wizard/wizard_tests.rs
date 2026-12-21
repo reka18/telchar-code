@@ -304,6 +304,7 @@ impl Backend for Fake {
             data: self.root.parent().unwrap().to_path_buf(),
             state: self.home.join(".local/state/telchar"),
             services: self.home.join("Library/LaunchAgents"),
+            tailbus: self.home.join(".local/state/tailbus"),
         }
     }
     fn path(&self) -> String {

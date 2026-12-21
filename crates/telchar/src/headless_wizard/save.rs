@@ -692,6 +692,8 @@ pub async fn save(ctx: &Ctx<'_>, plan: &Plan) -> Result<Saved, String> {
     if plan.mode == Mode::Update {
         let _ = agent_service::stop(&ctx.places, &a.name, ctx.runner);
     }
+    // What it said about tailbus last time is gone (#426): it says again.
+    agents::clear_tailbus_status(&layout.tailbus_status());
     let service = agent_service::install(&ctx.places, &spec, ctx.runner)?;
     Ok(Saved {
         layout,

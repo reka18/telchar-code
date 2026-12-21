@@ -6,6 +6,12 @@
 //! have, asks the sender as a tailbus ask, and answers waiting requests
 //! "not taken" when it stops. No real tailbus, network, launchd or
 //! systemd.
+//!
+//! The fake finds its "daemon" as tailbus does (#426): a `bus.sock` in the
+//! tailbus folder its own environment names. The agent runs with its own
+//! `HOME`, so it's found only through the user's folder, which the agent's
+//! service names (`TELCHAR_USER_TAILBUS_HOME`), never through the agent's
+//! home or the test's environment.
 
 use crate::harness::{python, Env};
 use crate::headless::{start_command, Agent};
@@ -34,7 +40,8 @@ fn fake(e: &Env, py: &str, inbox: &Value, vars: &[(&str, &str)]) -> Fake {
         e.root.join("tailbus"),
     );
     std::fs::write(&inbox_file, serde_json::to_vec(inbox).unwrap()).unwrap();
-    let extra: String = vars.iter().map(|(k, v)| format!("{k}='{v}' ")).collect();
+    let mut extra: String = vars.iter().map(|(k, v)| format!("{k}='{v}' ")).collect();
+    extra.push_str("FAKE_TAILBUS_NEED_DAEMON=1 ");
     telchar_test_support::write_executable(
         &bin,
         format!(
@@ -116,9 +123,45 @@ fn repo_in(e: &Env, rel: &str) -> PathBuf {
     p.canonicalize().unwrap()
 }
 
+/// The user's tailbus folder, as the wizard resolves it from the user's
+/// environment (the test world's: `XDG_STATE_HOME` is set), with the
+/// stand-in daemon's socket in it.
+fn users_tailbus(e: &Env) -> PathBuf {
+    let vars: std::collections::HashMap<String, String> = e.vars().into_iter().collect();
+    let dir = telchar::core::tailbus_store::home_for(
+        &|k| vars.get(k).map(std::ffi::OsString::from),
+        &e.home,
+    );
+    assert!(!dir.starts_with(e.data.join("telchar/agents")), "{dir:?}");
+    daemon_in(&dir);
+    dir
+}
+
+/// A stand-in for tailbus's daemon in folder `dir`: its socket's name.
+fn daemon_in(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("bus.sock"), "").unwrap();
+}
+
+/// How the agent's service names the user's tailbus folder.
+enum Service {
+    /// As the wizard writes it now (#426): the user's folder, resolved
+    /// as the user, with the daemon in it.
+    Named,
+    /// As 1.2.0 wrote it: none named. The account's own home is
+    /// `TELCHAR_RELAY_HOME`'s (the test's stand-in for it).
+    Unnamed { account_home: PathBuf },
+    /// A folder with no daemon in it.
+    NoDaemon(PathBuf),
+}
+
 /// Agent `worker` saved with `a`'s answers (on tailbus), its own config
 /// given `remote`, then run as its service runs it with the fake tailbus.
-fn run_agent(e: &Env, mut a: Answers, remote: Value, f: &Fake) -> Agent {
+fn run_agent(e: &Env, a: Answers, remote: Value, f: &Fake) -> Agent {
+    run_agent_as(e, a, remote, f, Service::Named)
+}
+
+fn run_agent_as(e: &Env, mut a: Answers, remote: Value, f: &Fake, svc: Service) -> Agent {
     let root = e.data.join("telchar/agents");
     let text = std::fs::read_to_string(e.config_dir.join("telchar.json")).unwrap();
     let user = UserSetup::from_config_text(&text, &e.config_dir, vec![e.home.clone()]);
@@ -136,7 +179,157 @@ fn run_agent(e: &Env, mut a: Answers, remote: Value, f: &Fake) -> Agent {
     c.env("TAILBUS_BIN", &f.bin)
         // Whatever the service's caller had, the agent holds its own name.
         .env("TAILBUS_AGENT", "someone-else");
+    match svc {
+        Service::Named => {
+            c.env(agents::USER_TAILBUS_VAR, users_tailbus(e));
+        }
+        Service::Unnamed { account_home } => {
+            c.env("TELCHAR_RELAY_HOME", account_home);
+        }
+        Service::NoDaemon(dir) => {
+            c.env(agents::USER_TAILBUS_VAR, dir);
+            // A daemon in the agent's own home, where tailbus would look
+            // with the agent's `HOME`: never the one it reaches.
+            daemon_in(&layout.home().join(".local/state/tailbus"));
+        }
+    }
     start_command(e, "worker", c)
+}
+
+fn status(e: &Env) -> Option<agents::TailbusStatus> {
+    let l = agents::Layout::new(&e.data.join("telchar/agents"), "worker").unwrap();
+    agents::read_tailbus_status(&l.tailbus_status())
+}
+
+/// #426: the agent's tailbus server is given the user's tailbus folder as
+/// `TAILBUS_HOME`, never one in the agent's own home, and reaches the
+/// daemon there; the agent says it's on tailbus where the dashboard looks.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tailbus_server_finds_the_daemon_in_the_users_folder() {
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("Worker").always(
+        "any",
+        M::prompt("Look"),
+        Reply::text("Looked."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let f = fake(&e, py, &json!([request("01R1", "Look around")]), &[]);
+    let agent = run_agent(&e, Answers::new("worker"), json!({}), &f);
+    assert_eq!(f.answer(&agent, "01R1").await, "Looked.");
+    let started = f
+        .entries()
+        .into_iter()
+        .find_map(|e| e.get("home").cloned())
+        .unwrap();
+    let users = users_tailbus(&e);
+    assert_eq!(started["TAILBUS_HOME"], users.display().to_string());
+    // Its own HOME is the agent's: without TAILBUS_HOME it'd look there.
+    assert!(
+        started["HOME"]
+            .as_str()
+            .unwrap()
+            .contains("telchar/agents/worker/home"),
+        "{started}"
+    );
+    agent.wait_for("on tailbus as worker").await;
+    assert_eq!(status(&e), Some(agents::TailbusStatus::On));
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+}
+
+/// #426: an agent whose service names no tailbus folder (set up by 1.2.0)
+/// uses the account's own home's, by tailbus's default rule, and gets on
+/// without the wizard being run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_set_up_before_426_uses_the_accounts_tailbus_folder() {
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("Worker").always(
+        "any",
+        M::prompt("Look"),
+        Reply::text("Looked."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let f = fake(&e, py, &json!([request("01R1", "Look around")]), &[]);
+    let account = e.root.join("account");
+    daemon_in(&account.join(".local/state/tailbus"));
+    let agent = run_agent_as(
+        &e,
+        Answers::new("worker"),
+        json!({}),
+        &f,
+        Service::Unnamed {
+            account_home: account.clone(),
+        },
+    );
+    assert_eq!(f.answer(&agent, "01R1").await, "Looked.");
+    let started = f
+        .entries()
+        .into_iter()
+        .find_map(|e| e.get("home").cloned())
+        .unwrap();
+    assert_eq!(
+        started["TAILBUS_HOME"],
+        account.join(".local/state/tailbus").display().to_string()
+    );
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+}
+
+/// #426: with no daemon in the user's folder (only in the agent's own
+/// home, where tailbus must not look), the agent isn't on tailbus: it
+/// says why in its log and where the dashboard looks, and stays on the
+/// local bus.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_daemon_in_the_users_folder_is_said_not_on_tailbus() {
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("Worker")).await;
+    e.config(&m.url, json!({}));
+    let f = fake(&e, py, &json!([]), &[]);
+    let empty = e.root.join("no-daemon/tailbus");
+    std::fs::create_dir_all(&empty).unwrap();
+    let agent = run_agent_as(
+        &e,
+        Answers::new("worker"),
+        json!({}),
+        &f,
+        Service::NoDaemon(empty.clone()),
+    );
+    agent
+        .wait_for("not on tailbus: tailbus refused worker: the tailbus daemon isn't running")
+        .await;
+    let start = Instant::now();
+    let st = loop {
+        if let Some(st) = status(&e) {
+            break st;
+        }
+        assert!(start.elapsed() < T, "no status:\n{}", agent.said());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let agents::TailbusStatus::Off { reason } = st else {
+        panic!("{st:?}");
+    };
+    assert!(
+        reason.contains("the tailbus daemon isn't running")
+            && reason.contains(&empty.display().to_string()),
+        "{reason}"
+    );
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+    assert!(!said.contains("on tailbus as worker"), "{said}");
 }
 
 fn started_as(f: &Fake) -> Option<String> {

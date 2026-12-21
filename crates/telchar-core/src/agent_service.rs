@@ -166,6 +166,12 @@ impl Spec {
                 crate::agents::USER_SERVICE_VAR,
                 self.user.services.display().to_string(),
             ),
+            // The user's tailbus folder (#426), resolved as the user: the
+            // agent's own `HOME` would put tailbus's socket inside it.
+            (
+                crate::agents::USER_TAILBUS_VAR,
+                self.user.tailbus.display().to_string(),
+            ),
         ];
         // On tailbus under its name (D126); off, there's none, and
         // `telchar __agent` removes any it inherits.
@@ -467,6 +473,7 @@ fn write(p: &Places, spec: &Spec) -> Result<PathBuf, String> {
         spec.path.clone(),
         spec.lang.clone(),
         spec.tailbus.clone().unwrap_or_default(),
+        spec.user.tailbus.display().to_string(),
     ] {
         if v.chars().any(char::is_control) {
             return Err("the service's settings can't hold control characters".into());

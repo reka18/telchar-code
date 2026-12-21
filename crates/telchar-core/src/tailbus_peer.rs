@@ -154,6 +154,26 @@ pub fn server_config(bin: &str, agent: &str, billing: &str, model: &str) -> Serv
     }
 }
 
+/// [`server_config`] with tailbus's folder set to `home` (`TAILBUS_HOME`),
+/// when given: a headless agent's (#426), whose own `HOME` would put the
+/// daemon's socket inside the agent's home, passes the user's.
+pub fn server_config_in(
+    bin: &str,
+    agent: &str,
+    billing: &str,
+    model: &str,
+    home: Option<&std::path::Path>,
+) -> ServerConfig {
+    let mut cfg = server_config(bin, agent, billing, model);
+    if let (Some(h), ServerConfig::Local { environment, .. }) = (home, &mut cfg) {
+        environment.insert(
+            crate::tailbus_store::HOME_VARS[0].to_string(),
+            h.display().to_string(),
+        );
+    }
+    cfg
+}
+
 /// The tailbus binary: `$TAILBUS_BIN` when set, else `tailbus`.
 pub fn bin() -> String {
     std::env::var(BIN_ENV)
@@ -1126,7 +1146,8 @@ pub enum Event {
 pub const TOO_OLD: &str = "tailbus: this tailbus doesn't send messages Telchar can act on; update tailbus to take requests here.";
 
 /// Start tailbus's MCP server as `server` for `agent`, unless the user's
-/// own config already runs one ([`user_has_server`]). `Err` says why it
+/// own config already runs one ([`user_has_server`]), with tailbus's
+/// folder `home` when given ([`server_config_in`]). `Err` says why it
 /// didn't start.
 pub async fn join(
     mcp: &crate::mcp::Mcp,
@@ -1134,11 +1155,12 @@ pub async fn join(
     agent: &str,
     billing: &str,
     model: &str,
+    home: Option<&std::path::Path>,
 ) -> Result<(), String> {
     if user_has_server(servers) {
         return Ok(());
     }
-    let cfg = server_config(&bin(), agent, billing, model);
+    let cfg = server_config_in(&bin(), agent, billing, model, home);
     match mcp.add(SERVER, cfg).await {
         crate::mcp::Status::Failed(e) => {
             Err(format!("couldn't start `tailbus mcp` for {agent}: {e}"))

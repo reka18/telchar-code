@@ -219,6 +219,9 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                         }
                         wizard::Action::StartService => {
                             let name = w.a.name.clone();
+                            if let Ok(l) = agents::Layout::new(&real.root, &name) {
+                                agents::clear_tailbus_status(&l.tailbus_status());
+                            }
                             w.service_started(agent_service::start(&places, &name, &runner));
                         }
                         wizard::Action::SetupToken => {

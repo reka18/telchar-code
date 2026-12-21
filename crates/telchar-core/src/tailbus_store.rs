@@ -39,7 +39,10 @@
 //! session, which isn't the run: the run's attachments aren't open to it.
 //! And the variables are this process's own: a store `tailbus setup` moved
 //! with `TAILBUS_HOME`, which it writes only into tailbus's service, is
-//! found only inside a bridge run (from its `TMPDIR`).
+//! found only inside a bridge run (from its `TMPDIR`). A headless agent's
+//! own Telchar, whose `HOME` and variables are the agent's, is also given
+//! the user's folder by its service
+//! ([`crate::agents::USER_TAILBUS_VAR`], #426).
 //!
 //! [D70]: ../../../DECISIONLOG.md#d70
 
@@ -112,6 +115,9 @@ pub fn find_in(
     for k in HOME_VARS {
         written.extend(abs(k));
     }
+    // A headless agent's own Telchar: the user's store, which its
+    // service names (#426), since its `HOME` and variables are its own.
+    written.extend(abs(crate::agents::USER_TAILBUS_VAR));
     if let Some(x) = abs("XDG_STATE_HOME") {
         written.extend(NAMES.iter().map(|n| x.join(n)));
     }
@@ -141,6 +147,29 @@ pub fn find_in(
         readable,
         editable,
     }
+}
+
+/// The folder tailbus keeps its state in (`bus.sock`, `bus.db`) for a
+/// process with variables `var` and home folder `home`, by tailbus's own
+/// rules: `$TAILBUS_HOME` (or `$ACRBUS_HOME`), else
+/// `$XDG_STATE_HOME/tailbus`, else `~/.local/state/tailbus`. A variable
+/// that is empty or not an absolute path is passed over, as tailbus can't
+/// use it either.
+///
+/// A headless agent's `HOME` and variables are its own, so its service
+/// carries the user's folder, resolved by this as the user (#426).
+pub fn home_for(var: &dyn Fn(&str) -> Option<OsString>, home: &Path) -> PathBuf {
+    let abs = |k: &str| -> Option<PathBuf> {
+        var(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    HOME_VARS
+        .iter()
+        .find_map(|k| abs(k))
+        .or_else(|| abs("XDG_STATE_HOME").map(|x| x.join(NAMES[0])))
+        .unwrap_or_else(|| home.join(".local").join("state").join(NAMES[0]))
 }
 
 /// When `tmp` is a tailbus bridge run's `TMPDIR`

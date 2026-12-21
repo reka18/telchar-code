@@ -66,7 +66,7 @@
 //!   waiting stays in the bus's mailbox and runs when it's back.
 
 use anyhow::Result;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use telchar_core::agent_requests;
 use telchar_core::bus::{self, client, Kind as BusKind, SessionKind};
@@ -119,6 +119,13 @@ pub(crate) struct Opts {
     /// A `telchar headless` agent that's on tailbus too (D126): it joins
     /// under `TAILBUS_AGENT`, which its service sets to its name.
     pub tailbus: bool,
+    /// The user's tailbus folder, `TAILBUS_HOME` for the tailbus MCP
+    /// server it starts (#426): the agent's own `HOME` would put the
+    /// daemon's socket inside the agent's home.
+    pub tailbus_home: Option<PathBuf>,
+    /// Where it says whether it got on tailbus, for the dashboard (#426,
+    /// [`telchar_core::agents::TailbusStatus`]).
+    pub tailbus_status: Option<PathBuf>,
 }
 
 /// A `telchar headless` agent with repositories (D110), as `telchar
@@ -185,29 +192,41 @@ pub(crate) fn drop_tailbus_agent() {
 
 /// The name the agent joins tailbus under (D126): `TAILBUS_AGENT`, which
 /// its service and `telchar __agent` set to its own name. Anything else
-/// (unset, turned off, another name) keeps it off tailbus, said in the
-/// log.
-fn tailbus_name(name: &str) -> Option<String> {
+/// (unset, turned off, another name) keeps it off tailbus: `Err` says why.
+fn tailbus_name(name: &str) -> Result<String, String> {
     match peer::agent(Some(true)) {
-        Ok(Some(n)) if n == name => Some(n),
-        Ok(Some(n)) => {
-            log(format!(
-                "not on tailbus: {} is {n}, not the agent's name {name}",
-                peer::AGENT_ENV
-            ));
-            None
-        }
-        Ok(None) => {
-            log(format!(
-                "not on tailbus: {} isn't set, or {}=0 turns it off",
-                peer::AGENT_ENV,
-                peer::OFF_ENV
-            ));
-            None
-        }
-        Err(e) => {
-            log(format!("not on tailbus: {e}"));
-            None
+        Ok(Some(n)) if n == name => Ok(n),
+        Ok(Some(n)) => Err(format!(
+            "{} is {n}, not the agent's name {name}",
+            peer::AGENT_ENV
+        )),
+        Ok(None) => Err(format!(
+            "{} isn't set, or {}=0 turns it off",
+            peer::AGENT_ENV,
+            peer::OFF_ENV
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// Say "not on tailbus" and why: in the log, and where the dashboard
+/// looks (#426).
+fn not_on_tailbus(status: Option<&Path>, why: &str) {
+    log(format!("not on tailbus: {why}"));
+    said_tailbus(
+        status,
+        &telchar_core::agents::TailbusStatus::Off {
+            reason: why.to_string(),
+        },
+    );
+}
+
+/// Write the agent's status on tailbus at `status` (#426), when it has
+/// one; a failure is logged, never fatal.
+fn said_tailbus(status: Option<&Path>, st: &telchar_core::agents::TailbusStatus) {
+    if let Some(p) = status {
+        if let Err(e) = telchar_core::agents::write_tailbus_status(p, st) {
+            log(format!("couldn't note whether it's on tailbus: {e}"));
         }
     }
 }
@@ -362,8 +381,19 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
     let bus_asks = bus::ask::Asks::new(bus::ask::ask_timeout(), REFUSAL);
     // On tailbus too (D126): under its own name, through tailbus's MCP
     // server (the user's own, when the agent's config runs one).
+    // What it said last time is gone: it's starting again (#426).
+    let tb_status = opts.tailbus_status.as_deref();
+    if let Some(p) = tb_status {
+        telchar_core::agents::clear_tailbus_status(p);
+    }
     let tb_name = if opts.tailbus {
-        tailbus_name(&name)
+        match tailbus_name(&name) {
+            Ok(n) => Some(n),
+            Err(why) => {
+                not_on_tailbus(tb_status, &why);
+                None
+            }
+        }
     } else {
         None
     };
@@ -466,6 +496,7 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
             n,
             &s.tailbus_billing(),
             &s.model_spec,
+            opts.tailbus_home.as_deref(),
         )
         .await
         {
@@ -482,16 +513,17 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
                         log(format!(
                             "on tailbus as {n}: any peer on the tailnet can send it requests, and their senders answer its asks"
                         ));
+                        said_tailbus(tb_status, &telchar_core::agents::TailbusStatus::On);
                     }
                     Err(e) => {
-                        log(format!("not on tailbus: tailbus refused {n}: {e}"));
+                        not_on_tailbus(tb_status, &format!("tailbus refused {n}: {e}"));
                         opener.tailbus = None;
                         s.set_tailbus_server(None);
                     }
                 }
             }
             Err(e) => {
-                log(format!("not on tailbus: {e}"));
+                not_on_tailbus(tb_status, &e);
                 opener.tailbus = None;
                 s.set_tailbus_server(None);
             }

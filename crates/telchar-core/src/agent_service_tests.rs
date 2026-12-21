@@ -17,6 +17,7 @@ fn spec() -> Spec {
             data: PathBuf::from("/Users/me/.local/share/telchar"),
             state: PathBuf::from("/Users/me/.local/state/telchar"),
             services: PathBuf::from("/Users/me/Library/LaunchAgents"),
+            tailbus: PathBuf::from("/Users/me/.local/state/tailbus"),
         },
         tailbus: None,
     }
@@ -103,8 +104,11 @@ fn the_launchd_agent_runs_telchar_agent_name_and_restarts_it_on_failure() {
     // A stopping agent gets longer than its minute for running requests.
     assert!(p.contains("<key>ExitTimeOut</key>\n\t<integer>75</integer>"));
     const { assert!(STOP_TIMEOUT_SECS > 60) };
-    // Never anything tailbus.
-    assert!(!p.contains("TAILBUS"));
+    // Not on tailbus: no name on it, only where the user's tailbus is.
+    assert!(!p.contains("TAILBUS_AGENT"));
+    assert!(p.contains(
+        "<key>TELCHAR_USER_TAILBUS_HOME</key>\n\t\t<string>/Users/me/.local/state/tailbus</string>"
+    ));
     assert_eq!(file_text(Os::Mac, &spec()), p);
 }
 
@@ -292,6 +296,9 @@ fn bad_names_and_settings_never_reach_the_service_manager() {
     let mut s = spec();
     s.path = "/bin\n/evil".into();
     assert!(install(&p, &s, &r).is_err());
+    let mut s = spec();
+    s.user.tailbus = PathBuf::from("/srv/tb\n/evil");
+    assert!(install(&p, &s, &r).is_err());
     assert!(r.ran().is_empty());
     assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
 }
@@ -375,4 +382,26 @@ fn rewriting_the_service_restarts_it_only_when_it_runs() {
             ),
         }
     }
+}
+
+/// #426: both service files carry the user's tailbus folder, resolved as
+/// the user, for the agent's tailbus server: never one in the agent's own
+/// home.
+#[test]
+fn the_service_names_the_users_tailbus_folder() {
+    let mut on = spec();
+    on.tailbus = Some("worker".into());
+    on.user.tailbus = PathBuf::from("/srv/users tailbus");
+    let plist = file_text(Os::Mac, &on);
+    assert!(
+        plist.contains(
+            "\t\t<key>TELCHAR_USER_TAILBUS_HOME</key>\n\t\t<string>/srv/users tailbus</string>\n"
+        ),
+        "{plist}"
+    );
+    let unit = file_text(Os::Linux, &on);
+    assert!(
+        unit.contains("TELCHAR_USER_TAILBUS_HOME=/srv/users tailbus"),
+        "{unit}"
+    );
 }

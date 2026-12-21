@@ -439,9 +439,21 @@ pub const RESERVED: &[&str] = &["sign"];
 /// The warning shown with "approve everything no rule denies".
 pub const AUTO_WARNING: &str = "Warning: it then does whatever no deny rule forbids, without asking anyone, for any request a session sends it.";
 
+/// Who may send an agent on tailbus work, where its asks go, the risk
+/// (D126): said by the wizard's step and the dashboard's `t` (#426).
+macro_rules! tailbus_risk {
+    () => {
+        "any peer on your tailnet can send it work, and that sender answers its asks, with nobody watching here. Deny rules are never asked, and it works only in its own repositories."
+    };
+}
+
 /// Said beside the "Also on tailbus" choice (D126): who may send, where
 /// asks go, the risk.
-pub const TAILBUS_HINT: &str = "Off by default. On: any peer on your tailnet can send it work, and that sender answers its asks, with nobody watching here. Deny rules are never asked, and it works only in its own repositories.";
+pub const TAILBUS_HINT: &str = concat!("Off by default. On: ", tailbus_risk!());
+
+/// What the dashboard's `t` asks before putting an agent on tailbus
+/// (#426): the same words as the wizard's step.
+pub const TAILBUS_RISK: &str = tailbus_risk!();
 
 /// The asks choices, as the Asks row cycles them.
 pub const ASKS: [Asks; 3] = [Asks::Sender, Asks::Auto, Asks::AutoMode];
