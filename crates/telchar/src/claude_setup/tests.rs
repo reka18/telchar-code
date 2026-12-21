@@ -1033,6 +1033,77 @@ fn a_hung_check_is_killed_at_its_limit() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
 }
 
+/// A check a Ctrl-C ended (killed by SIGINT, or exiting 130 as one that
+/// caught it does) is handed back only once this process has seen that
+/// Ctrl-C, even when its handler runs after the check is gone (#423); one
+/// ended by a SIGINT this process never gets waits only up to the limit,
+/// and one ended otherwise isn't held up. (The only test touching the real Ctrl-C flag: the rest
+/// use the stop file.)
+#[cfg(unix)]
+#[test]
+fn a_check_a_ctrl_c_ended_waits_until_the_ctrl_c_is_seen_here() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let sh = |script: &'static str| {
+        let mut c = std::process::Command::new("/bin/sh");
+        c.args(["-c", script]);
+        // SIGINT's default back, even when this test process was started
+        // with it ignored (nohup, `&` in a script), which the child would
+        // inherit and `kill -INT $$` then do nothing.
+        // SAFETY: only an async-signal-safe call between fork and exec.
+        unsafe {
+            c.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        c
+    };
+    let interrupted = || sh("kill -INT $$");
+    let caught = Interrupts::catch();
+    for (check, why) in [(interrupted(), "killed by SIGINT"), (sh("exit 130"), "130")] {
+        let mut check = check;
+        // The handler running late: 300 ms after the check is gone.
+        let late = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            on_interrupt(libc::SIGINT);
+        });
+        let out = output_within(&mut check, CHECK_LIMIT).unwrap();
+        assert!(!out.status.success(), "{why}");
+        assert!(
+            stopped(),
+            "{why}: handed back before the Ctrl-C was seen here"
+        );
+        late.join().unwrap();
+        clear_stop();
+    }
+    // A SIGINT (or 130) the check alone got: handed back after the limit.
+    for (check, why) in [(interrupted(), "killed by SIGINT"), (sh("exit 130"), "130")] {
+        let mut check = check;
+        let started = std::time::Instant::now();
+        let out = output_within(&mut check, CHECK_LIMIT).unwrap();
+        assert!(!out.status.success(), "{why}");
+        assert!(!stopped(), "{why}");
+        let waited = started.elapsed();
+        assert!(waited >= INTERRUPT_LIMIT, "{why}: {waited:?}");
+        assert!(waited < INTERRUPT_LIMIT * 3, "{why}: {waited:?}");
+    }
+    // Any other end isn't waited on.
+    let started = std::time::Instant::now();
+    let out = output_within(
+        std::process::Command::new("/bin/sh").args(["-c", "exit 1"]),
+        CHECK_LIMIT,
+    )
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(started.elapsed() < INTERRUPT_LIMIT);
+    drop(caught);
+    // Nor a SIGINT while Ctrl-C isn't caught here.
+    let started = std::time::Instant::now();
+    let out = output_within(&mut interrupted(), CHECK_LIMIT).unwrap();
+    assert_eq!(out.status.signal(), Some(libc::SIGINT));
+    assert!(started.elapsed() < INTERRUPT_LIMIT);
+}
+
 /// The test's stand-in for a pending Ctrl-C.
 fn stop_file(w: &World) -> PathBuf {
     w.setup.hooks.stop_file.clone().unwrap()
