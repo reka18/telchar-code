@@ -2770,6 +2770,9 @@ async fn a_deleted_registration_or_socket_is_put_back() {
     })
     .await;
     assert_eq!(log_has(&gw, "registration_restored"), 2);
+    // The socket at its path may have been the other gateway's: bound
+    // again too.
+    until_true("socket rebound", || log_has(&gw, "socket_restored") == 1).await;
     // The socket.
     std::fs::remove_file(gw.dir.join(super::SOCKET)).unwrap();
     until_true("socket back", || gw.dir.join(super::SOCKET).exists()).await;
@@ -2778,7 +2781,7 @@ async fn a_deleted_registration_or_socket_is_put_back() {
         assert!(std::time::Instant::now() < deadline, "no answer");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(log_has(&gw, "socket_restored"), 1);
+    assert_eq!(log_has(&gw, "socket_restored"), 2);
     // The lock file: a new one, taken, with its pid.
     std::fs::remove_file(gw.dir.join(super::LOCK)).unwrap();
     until_true("lock back", || {
@@ -2831,6 +2834,7 @@ async fn ensure_names_a_lock_holder_it_cant_verify_and_leaves_it_alone() {
         program: PathBuf::from("/nonexistent/telchar"),
         version: "9.9.9".into(),
         log: Some(dir.parent().unwrap().join("gateway.log")),
+        replace_age: Duration::ZERO,
     };
     let e = control::ensure(&dir, &launch)
         .await
@@ -2838,13 +2842,16 @@ async fn ensure_names_a_lock_holder_it_cant_verify_and_leaves_it_alone() {
         .to_string();
     assert!(!e.contains("shutting down"), "{e}");
     for want in [
-        format!("pid {pid}"),
-        format!("`kill {pid}`"),
+        format!("The lock names pid {pid}, which may be stale"),
+        format!("`lsof {}`", lock.display()),
         "registration (remote.json) is gone".into(),
         "can't be verified as a Telchar gateway".into(),
+        "nothing was stopped".into(),
     ] {
         assert!(e.contains(&want), "{want}: {e}");
     }
+    // No kill command for a pid nobody verified.
+    assert!(!e.contains("`kill"), "{e}");
     // Left alone, and nothing noted as replaced.
     assert!(child.0.try_wait().unwrap().is_none(), "it was signalled");
     let log =
@@ -2854,14 +2861,70 @@ async fn ensure_names_a_lock_holder_it_cant_verify_and_leaves_it_alone() {
 
 #[test]
 fn the_stuck_message_says_what_to_do() {
+    use control::{stuck_message, Stuck};
     let dir = std::path::Path::new("/tmp/x/telchar-remote-501");
-    let m = control::stuck_message(dir, false, None, false);
+    let m = stuck_message(dir, false, Stuck::Unverified(None));
     assert!(
         m.contains("lsof /tmp/x/telchar-remote-501/remote.lock"),
         "{m}"
     );
     assert!(m.contains("registration (remote.json) is gone"), "{m}");
-    let m = control::stuck_message(dir, true, Some(7), true);
+    let m = stuck_message(dir, false, Stuck::Unverified(Some(7)));
+    assert!(m.contains("may be stale") && !m.contains("`kill"), "{m}");
+    let m = stuck_message(dir, true, Stuck::Unstoppable(7));
     assert!(m.contains("`kill -9 7`"), "{m}");
     assert!(!m.contains("remote.json"), "{m}");
+    let m = stuck_message(dir, false, Stuck::Starting(7));
+    assert!(
+        m.contains("may still be starting") && !m.contains("`kill"),
+        "{m}"
+    );
+    let m = stuck_message(dir, true, Stuck::Registered(7));
+    assert!(m.contains("is registered") && m.contains("`kill 7`"), "{m}");
+}
+
+/// A gateway that holds the lock but doesn't answer is stopped only when
+/// nothing can reach it (no registration, or one naming another process)
+/// or it's older than this Telchar; never one registered at this version
+/// or a newer one (no war between versions, and a busy gateway isn't
+/// killed), and never one that may still be starting.
+#[test]
+fn only_a_gateway_nothing_can_reach_or_an_older_one_is_replaced() {
+    use control::{verdict, Registration, Verdict};
+    let reg = |pid: u32, version: &str| Registration {
+        pid,
+        protocol: control::PROTOCOL,
+        version: version.into(),
+        token: "t".into(),
+        node_id: "n".into(),
+        started: 0,
+    };
+    let old = Some(Duration::from_secs(3600));
+    let age = Duration::from_secs(30);
+    let v = "1.2.0";
+    assert_eq!(verdict(None, &[(7, old)], v, age), Verdict::Replace);
+    assert_eq!(
+        verdict(Some(&reg(8, v)), &[(7, old)], v, age),
+        Verdict::Replace
+    );
+    assert_eq!(
+        verdict(Some(&reg(7, "1.1.0")), &[(7, old)], v, age),
+        Verdict::Replace
+    );
+    for same_or_newer in ["1.2.0", "1.3.0", "2.0.0"] {
+        assert_eq!(
+            verdict(Some(&reg(7, same_or_newer)), &[(7, old)], v, age),
+            Verdict::Registered(7),
+            "{same_or_newer}"
+        );
+    }
+    // Younger than the age: left to finish starting, registered or not.
+    let young = Some(Duration::from_secs(5));
+    assert_eq!(verdict(None, &[(7, young)], v, age), Verdict::Starting(7));
+    assert_eq!(
+        verdict(Some(&reg(8, "0.1.0")), &[(9, old), (7, young)], v, age),
+        Verdict::Starting(7)
+    );
+    // An age that can't be read counts as old.
+    assert_eq!(verdict(None, &[(7, None)], v, age), Verdict::Replace);
 }

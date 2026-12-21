@@ -659,12 +659,9 @@ fn open_lock(dir: &Path) -> io::Result<std::fs::File> {
 }
 
 /// Write this process's pid into the lock it holds (best effort): what
-/// [`control::lock_pid`] reads.
+/// [`super::holder::lock_pid`] reads.
 fn write_lock_pid(lock: &std::fs::File) {
-    use std::os::unix::fs::FileExt;
-    let _ = lock
-        .set_len(0)
-        .and_then(|_| lock.write_all_at(format!("{}\n", std::process::id()).as_bytes(), 0));
+    fs::write_pid(lock);
 }
 
 /// Bind the control socket at `path` (any file there goes first), 0600.
@@ -681,8 +678,9 @@ fn bind_control(path: &Path) -> io::Result<UnixListener> {
 /// 3 days, a running gateway's included. Their times are set to now (the
 /// lock's through the descriptor held); a registration that's gone, or
 /// isn't this gateway's (`token`), is written again (`body`, as at start),
-/// since this gateway holds the lock. True when the control socket is gone
-/// and must be bound again.
+/// since this gateway holds the lock. True when the control socket must be
+/// bound again: it's gone, or another gateway's registration stood there,
+/// so the socket at its path may be that gateway's.
 pub(crate) fn keep_fresh(
     dir: &Path,
     lock: &std::fs::File,
@@ -693,14 +691,12 @@ pub(crate) fn keep_fresh(
     let _ = fs::touch_file(lock);
     let _ = fs::touch(dir);
     let registration = dir.join(super::REGISTRATION);
+    let mut foreign = false;
     if control::read_registration(dir).is_ok_and(|r| r.token == token) {
         let _ = fs::touch(&registration);
     } else {
-        let why = if std::fs::symlink_metadata(&registration).is_ok() {
-            "not_ours"
-        } else {
-            "missing"
-        };
+        foreign = std::fs::symlink_metadata(&registration).is_ok();
+        let why = if foreign { "not_ours" } else { "missing" };
         match crate::paths::write_private(&registration, body) {
             Ok(()) => log.line("registration_restored", &[("was", why.into())]),
             Err(e) => log.line(
@@ -715,7 +711,7 @@ pub(crate) fn keep_fresh(
     let socket = dir.join(super::SOCKET);
     use std::os::unix::fs::FileTypeExt;
     match std::fs::symlink_metadata(&socket) {
-        Ok(m) if m.file_type().is_socket() => {
+        Ok(m) if m.file_type().is_socket() && !foreign => {
             let _ = fs::touch(&socket);
             false
         }
@@ -935,6 +931,9 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
     let mut last_summary = Instant::now();
     let mut last_prune = Instant::now();
     let mut last_fresh = Instant::now();
+    // Why the lock file couldn't be put back, while it can't: tried again
+    // at every tick, and logged once.
+    let mut relock_failed: Option<String> = None;
     // Why it stopped, for the audit log (D85): a gateway that stops on its
     // own says why, so a phone that finds nothing can be explained.
     let why: String = loop {
@@ -971,21 +970,31 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                     let log = log.clone();
                     tokio::task::spawn_blocking(move || log.prune());
                 }
-                if last_fresh.elapsed() >= opts.fresh_every {
+                if last_fresh.elapsed() >= opts.fresh_every || relock_failed.is_some() {
                     last_fresh = Instant::now();
                     // The lock first: only while it's still this gateway's
                     // may it put its registration back.
-                    if !fs::same_file(&lock, &opts.dir.join(super::LOCK)) {
-                        match open_lock(&opts.dir) {
-                            Ok(l) if fs::try_lock(&l) => {
-                                write_lock_pid(&l);
+                    let path = opts.dir.join(super::LOCK);
+                    let held = fs::same_file(&lock, &path)
+                        || match fs::relock(&path) {
+                            fs::Relock::Taken(l) => {
                                 lock = l;
+                                relock_failed = None;
                                 log.line("lock_restored", &[]);
+                                true
                             }
-                            _ => break "its lock file was removed, and another process holds the new one".into(),
-                        }
-                    }
-                    if keep_fresh(&opts.dir, &lock, &token, &reg_body, &log) {
+                            fs::Relock::TakenOver(p) => {
+                                break format!("its lock file was removed, and another gateway (pid {p}) holds the new one");
+                            }
+                            fs::Relock::Retry(why) => {
+                                if relock_failed.is_none() {
+                                    log.line("lock_restore_failed", &[("why", why.clone())]);
+                                }
+                                relock_failed = Some(why);
+                                false
+                            }
+                        };
+                    if held && keep_fresh(&opts.dir, &lock, &token, &reg_body, &log) {
                         match bind_control(&socket) {
                             Ok(l) => {
                                 listener = l;

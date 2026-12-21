@@ -165,15 +165,26 @@ registration, socket or lock file is gone anyway, it puts it back
 
 A gateway nothing can reach, its registration gone (one from before this
 fix, say), still holds its lock, so no other can start.
-`telchar remote status` says `not answering` with its pid, and `/mobile`,
-`telchar remote start` and the sessions keeping an eye on it (below)
-replace it: after waiting up to 10 seconds for the lock, they stop that
-gateway (SIGTERM, then SIGKILL if it still holds the lock 10 seconds
-later) and start a new one. Only a process that is yours and runs
-`telchar __remoted --dir` with this same folder is stopped, found by the
-pid in its lock or, for an older gateway that left its lock empty, by its
-command line. Any other process holding the lock is left alone: `/mobile`
-names its pid and says how to stop it.
+`telchar remote status` says `not answering (pid N runs, but its
+registration is gone)`, and `/mobile`, `telchar remote start` and the
+sessions keeping an eye on it (below) replace it: after waiting up to 10
+seconds for the lock, they stop that gateway (SIGTERM, then SIGKILL if it
+still holds the lock 10 seconds later) and start a new one.
+
+Only a process that is yours and runs `telchar __remoted --dir` with this
+same folder is stopped, found by the pid in its lock or, for an older
+gateway that left its lock empty, by its command line. Even then it's
+left alone, and `/mobile` says why, when:
+
+- it started less than 30 seconds ago: it may still be starting;
+- its registration is there, names it, and is at your Telchar's version or
+  a newer one: it's only slow to answer (`status` says `not answering
+  (pid N runs, but it doesn't answer)`), or yours is the older Telchar.
+  One registered at an older version makes way, as any older gateway does.
+
+Any other process holding the lock is left alone too: `/mobile` names the
+pid the lock holds, which may be stale, and `lsof` on the lock shows which
+process it really is.
 
 **It comes back on its own** ([D85](../DECISIONLOG.md#d85)). While remote
 access is on and a phone is paired, every Telchar you have open (the TUI,
@@ -274,8 +285,9 @@ fields (a value with spaces is quoted):
 | `settings_read` | The settings could be read again after a `settings_unreadable`. |
 | `registration_restored` | `was` (`missing`, or `not_ours`: another gateway's): the gateway put its registration back ([#427](https://github.com/reka18/telchar-code/issues/427)). |
 | `registration_unwritable` | `was`, `why`: it couldn't. |
-| `socket_restored` | Its control socket was gone, and it bound it again. |
-| `lock_restored` | Its lock file was gone, and it made and took a new one. If another process held the new one, it stops instead (`stopped`). |
+| `socket_restored` | Its control socket was gone, or another gateway's registration stood in its place, and it bound it again. |
+| `lock_restored` | Its lock file was gone, and it made and took a new one. If another gateway took the new one (its pid in it), it stops instead (`stopped`). |
+| `lock_restore_failed` | `why`: its lock file was gone and couldn't be put back yet (out of file descriptors, say, or another process checking it for a moment). It tries again every tick, logged once until it works. |
 | `replaced_unreachable` | `pid`, `registration` (`missing`, or `unanswered` when it was there but nothing answered): a `/mobile` or `telchar remote start` told a gateway nothing could reach to stop (SIGTERM), to start a new one. |
 | `killed_unreachable` | `pid`, `registration`: that gateway still held its lock 10 seconds later, so it was killed (SIGKILL). |
 | `stopped` | `why`. |

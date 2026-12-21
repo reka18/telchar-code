@@ -205,6 +205,7 @@ pub async fn serve(opts: Options) -> io::Result<()> {
         // Another broker runs; it serves.
         return Ok(());
     }
+    fs::write_pid(&lock);
     let mailbox = Mailbox::open(&opts.mailbox).map_err(|e| io::Error::other(format!("{e:#}")))?;
     let _ = crate::paths::write_private(
         &opts.dir.join(MAILBOX_POINTER),
@@ -237,24 +238,45 @@ pub async fn serve(opts: Options) -> io::Result<()> {
         tokio::time::interval(Duration::from_millis(250).min(idle.max(Duration::from_millis(10))));
     let mut last_prune = Instant::now();
     let mut last_fresh = Instant::now();
+    // Why the lock file couldn't be put back, while it can't: tried again
+    // at every tick, and said once.
+    let mut relock_failed: Option<String> = None;
     loop {
         tokio::select! {
             _ = stop.changed() => break,
             _ = tick.tick() => {
-                if last_fresh.elapsed() >= opts.fresh_every {
+                if last_fresh.elapsed() >= opts.fresh_every || relock_failed.is_some() {
                     last_fresh = Instant::now();
                     // The lock first: only while it's still this broker's
                     // may it put its files back.
-                    if !fs::same_file(&lock, &opts.dir.join(super::LOCK)) {
-                        match open_lock(&opts.dir) {
-                            Ok(l) if fs::try_lock(&l) => lock = l,
-                            _ => break,
-                        }
-                    }
-                    if keep_fresh(&opts.dir, &lock, &token, &reg_body, &opts.mailbox) {
+                    let path = opts.dir.join(super::LOCK);
+                    let held = fs::same_file(&lock, &path)
+                        || match fs::relock(&path) {
+                            fs::Relock::Taken(l) => {
+                                lock = l;
+                                relock_failed = None;
+                                eprintln!("telchar __busd: its lock file was removed; put back");
+                                true
+                            }
+                            fs::Relock::TakenOver(p) => {
+                                eprintln!("telchar __busd: its lock file was removed, and another broker (pid {p}) holds the new one; stopping");
+                                break;
+                            }
+                            fs::Relock::Retry(why) => {
+                                if relock_failed.is_none() {
+                                    eprintln!("telchar __busd: its lock file was removed and couldn't be put back yet: {why}");
+                                }
+                                relock_failed = Some(why);
+                                false
+                            }
+                        };
+                    if held && keep_fresh(&opts.dir, &lock, &token, &reg_body, &opts.mailbox) {
                         match bind(&socket) {
                             Ok(l) => listener = l,
-                            Err(_) => break,
+                            Err(e) => {
+                                eprintln!("telchar __busd: its socket was removed and couldn't be made again: {e}; stopping");
+                                break;
+                            }
                         }
                     }
                 }
@@ -337,9 +359,13 @@ pub(crate) fn keep_fresh(
     let _ = fs::touch_file(lock);
     let _ = fs::touch(dir);
     let registration = dir.join(super::REGISTRATION);
+    let mut foreign = false;
     if read_registration(dir).is_ok_and(|r| r.token == token) {
         let _ = fs::touch(&registration);
     } else {
+        // Another broker's stood there: the socket at its path may be
+        // that broker's, so it's bound again too.
+        foreign = std::fs::symlink_metadata(&registration).is_ok();
         let _ = crate::paths::write_private(&registration, body);
     }
     let pointer = dir.join(MAILBOX_POINTER);
@@ -352,7 +378,7 @@ pub(crate) fn keep_fresh(
     let socket = dir.join(super::SOCKET);
     use std::os::unix::fs::FileTypeExt;
     match std::fs::symlink_metadata(&socket) {
-        Ok(m) if m.file_type().is_socket() => {
+        Ok(m) if m.file_type().is_socket() && !foreign => {
             let _ = fs::touch(&socket);
             false
         }

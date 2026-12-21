@@ -2328,6 +2328,7 @@ mod link {
             program,
             version: OURS.to_string(),
             log: Some(super::super::gwlog::default_path()),
+            replace_age: control::replace_age(),
         })
     }
 

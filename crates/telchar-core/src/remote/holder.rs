@@ -16,6 +16,9 @@
 use crate::daemon::fs;
 use std::ffi::OsString;
 use std::path::Path;
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::SystemTime;
 
 /// The pid a gateway wrote into its lock in `dir`; `None` for an older
 /// gateway's empty lock, or a lock file that isn't this user's.
@@ -60,13 +63,105 @@ pub fn is_gateway_for(pid: u32, dir: &Path) -> bool {
     process(pid).is_some_and(|(uid, args)| uid == fs::euid() && gateway_args(&args, dir))
 }
 
+/// How long ago process `pid` started; `None` when that can't be read.
+#[cfg(target_os = "macos")]
+pub fn age(pid: u32) -> Option<Duration> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the buffer is a zeroed `proc_bsdinfo` of `size` bytes.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    if got != size {
+        return None;
+    }
+    let started = std::time::UNIX_EPOCH
+        + Duration::from_secs(info.pbi_start_tvsec)
+        + Duration::from_micros(info.pbi_start_tvusec);
+    Some(
+        SystemTime::now()
+            .duration_since(started)
+            .unwrap_or_default(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn age(pid: u32) -> Option<Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // After the command, which may hold spaces and parentheses; field 22
+    // (starttime, clock ticks after boot), with `rest` starting at field 3.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let ticks: f64 = rest.split_whitespace().nth(19)?.parse().ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let uptime: f64 = std::fs::read_to_string("/proc/uptime")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    (hz > 0).then(|| Duration::from_secs_f64((uptime - ticks / hz as f64).max(0.0)))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn age(_pid: u32) -> Option<Duration> {
+    None
+}
+
+/// Send `sig` to `pid` only if it's this user's gateway for `dir`: true
+/// when sent. On Linux a pidfd is opened before the check, so a pid
+/// reused between the check and the signal isn't signalled.
+#[cfg(target_os = "linux")]
+pub fn signal(pid: u32, dir: &Path, sig: libc::c_int) -> bool {
+    // SAFETY: pidfd_open takes a pid and flags, and returns a descriptor
+    // this function owns.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        // A kernel before 5.3: check, then signal (a small window).
+        // SAFETY: a signal to this user's own gateway process.
+        return is_gateway_for(pid, dir) && unsafe { libc::kill(pid as libc::pid_t, sig) } == 0;
+    }
+    let fd = fd as libc::c_int;
+    let sent = is_gateway_for(pid, dir)
+        // SAFETY: a descriptor opened above; no siginfo.
+        && unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd,
+                sig,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        } == 0;
+    // SAFETY: closing the descriptor opened above.
+    unsafe { libc::close(fd) };
+    sent
+}
+
+/// Send `sig` to `pid` only if it's this user's gateway for `dir`: true
+/// when sent. macOS has no pidfd: the pid is checked just before the
+/// signal, so only a pid reused in that instant, by another of this
+/// user's gateways for the same folder, could be signalled instead.
+#[cfg(not(target_os = "linux"))]
+pub fn signal(pid: u32, dir: &Path, sig: libc::c_int) -> bool {
+    // SAFETY: a signal to this user's own gateway process.
+    is_gateway_for(pid, dir) && unsafe { libc::kill(pid as libc::pid_t, sig) } == 0
+}
+
 /// Who holds the gateway's lock in `dir`, as far as can be told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Holder {
     /// This user's gateways for `dir` (one, unless another is just
     /// starting and about to find the lock taken).
     Gateways(Vec<u32>),
-    /// Not one that can be verified: the pid in the lock, if any.
+    /// Not one that can be verified: the live pid the lock names, if any
+    /// (which may be stale: a pid reused since).
     Unknown(Option<u32>),
 }
 
@@ -106,6 +201,10 @@ fn process(pid: u32) -> Option<(u32, Vec<OsString>)> {
     };
     if got != size {
         return None;
+    }
+    // Another user's: its arguments don't matter, so they aren't read.
+    if info.pbi_uid != fs::euid() {
+        return Some((info.pbi_uid, vec![]));
     }
     let mut argmax: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>();
@@ -160,6 +259,9 @@ fn process(pid: u32) -> Option<(u32, Vec<OsString>)> {
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::MetadataExt;
     let uid = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
+    if uid != fs::euid() {
+        return Some((uid, vec![]));
+    }
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let raw = raw.strip_suffix(&[0]).unwrap_or(&raw);
     let args = raw
@@ -280,10 +382,21 @@ mod tests {
             .spawn()
             .unwrap();
         let (uid, args) = process(c.id()).expect("its process");
+        let young = age(c.id()).expect("its age");
+        // Not a gateway: never signalled.
+        let signalled = signal(c.id(), Path::new("/tmp"), libc::SIGTERM);
         let _ = c.kill();
         let _ = c.wait();
+        assert!(young < Duration::from_secs(30), "{young:?}");
+        assert!(!signalled);
         assert_eq!(uid, fs::euid());
         assert_eq!(args, os(&["/bin/sleep", "30"]));
+        assert!(age(std::process::id()).unwrap() < Duration::from_secs(24 * 3600));
+        // Another user's (init's): its arguments aren't read.
+        // (macOS doesn't let it be read at all, which is as good.)
+        if let Some((u, a)) = process(1) {
+            assert!(u == fs::euid() || a.is_empty(), "{u} {a:?}");
+        }
         assert!(!is_gateway_for(std::process::id(), Path::new("/tmp")));
         assert!(pids().contains(&std::process::id()));
     }

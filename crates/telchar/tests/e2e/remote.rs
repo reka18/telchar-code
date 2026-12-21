@@ -2653,12 +2653,44 @@ fn alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
+/// `run`, with `extra` environment variables.
+async fn run_with(e: &Env, args: &[&str], extra: &[(&str, &str)]) -> crate::harness::Out {
+    let mut c = e.command(args);
+    c.env_clear().envs(vars(e)).envs(extra.iter().copied());
+    crate::harness::finish(c.spawn().unwrap()).await
+}
+
+/// Replace a gateway nothing can reach however young it is: the gateways
+/// in these tests started moments ago.
+const ANY_AGE: (&str, &str) = ("TELCHAR_REMOTE_REPLACE_AGE_MS", "0");
+
+/// The gateway log's lines for `event` naming `pid`.
+fn logged(e: &Env, event: &str, pid: u32) -> Vec<String> {
+    let log = e.home.join(".state/telchar/remote/gateway.log");
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(&format!(" {event} ")) && l.contains(&format!("pid={pid} ")))
+        .map(String::from)
+        .collect()
+}
+
+/// Wait until process `pid` is gone.
+async fn gone(pid: u32) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while alive(pid) {
+        assert!(tokio::time::Instant::now() < deadline, "{pid} still runs");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// #427: a gateway whose registration macOS deleted runs on, holding its
-/// lock, and nothing can reach it. `telchar remote start` (and so /mobile
-/// and the sessions' watchdog) stops it, since it's this user's gateway
-/// for this folder, and starts a new one: found by the pid in its lock, or
-/// by its command line when the lock names none (a gateway from before
-/// this change). Each replacement is in the gateway log.
+/// lock, and nothing can reach it. `telchar remote status` says so, and
+/// `telchar remote start` (and so /mobile and the sessions' watchdog)
+/// stops it, since it's this user's gateway for this folder, and starts a
+/// new one: found by the pid in its lock, or by its command line when the
+/// lock names none (a gateway from before this change). Each replacement
+/// is in the gateway log.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gateway_whose_registration_was_deleted_is_replaced() {
     let e = Env::new();
@@ -2676,7 +2708,6 @@ async fn a_gateway_whose_registration_was_deleted_is_replaced() {
         old.to_string(),
         "the gateway's pid is in its lock"
     );
-    let log = e.home.join(".state/telchar/remote/gateway.log");
     for older in [false, true] {
         std::fs::remove_file(dir.join("remote.json")).unwrap();
         if older {
@@ -2690,29 +2721,92 @@ async fn a_gateway_whose_registration_was_deleted_is_replaced() {
         }
         assert!(telchar::core::remote::control::status(&dir).await.is_none());
         assert!(alive(old));
+        // Found either way: by the lock's pid, or by its command line.
         let st = run(&e, &["remote", "status"]).await;
         let said = format!("not answering (pid {old} runs, but its registration is gone)");
-        // The lock names it; an older gateway's empty lock doesn't.
-        assert_eq!(st.stdout.contains(&said), !older, "{}", st.both());
-        let out = run(&e, &["remote", "start"]).await;
+        assert!(st.stdout.contains(&said), "older={older}: {}", st.both());
+        let out = run_with(&e, &["remote", "start"], &[ANY_AGE]).await;
         assert_eq!(out.code, Some(0), "older={older}: {}", out.both());
+        assert!(
+            out.stderr.contains("Starting the remote-access gateway"),
+            "{}",
+            out.both()
+        );
         let new = registration(&e).unwrap().pid;
         assert_ne!(new, old);
         assert!(telchar::core::remote::control::status(&dir).await.is_some());
-        let deadline = tokio::time::Instant::now() + WAIT;
-        while alive(old) {
-            assert!(tokio::time::Instant::now() < deadline, "{old} still runs");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let text = std::fs::read_to_string(&log).unwrap();
+        gone(old).await;
+        let lines = logged(&e, "replaced_unreachable", old);
         assert!(
-            text.lines().any(|l| l.contains("replaced_unreachable")
-                && l.contains(&format!("pid={old}"))
-                && l.contains("registration=missing")),
-            "{text}"
+            lines.len() == 1 && lines[0].contains("registration=missing"),
+            "{lines:?}"
         );
-        assert!(!text.contains("killed_unreachable"), "{text}");
+        assert!(logged(&e, "killed_unreachable", old).is_empty());
         old = new;
     }
+    let _ = run(&e, &["remote", "stop"]).await;
+}
+
+/// #427, and never a war between versions: a gateway that holds its lock
+/// but doesn't answer is left alone while it may still be starting, and
+/// while its registration names it at this version or a newer one (only
+/// slow, or this Telchar is the older one); `telchar remote start` says
+/// why. Registered at an older version, it's replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_young_or_registered_gateway_that_doesnt_answer_is_left_alone() {
+    use telchar::core::remote::control;
+    let e = Env::new();
+    remote_config(&e, true, "none");
+    let p = phone::Phone::new().await.unwrap();
+    paired_in_db(&e, &p.id());
+    let dir = e.root.join("rm");
+    let out = run(&e, &["remote", "start"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.both());
+    let reg = registration(&e).unwrap();
+    let pid = reg.pid;
+    // Just started, its registration gone: it may still be starting.
+    std::fs::remove_file(dir.join("remote.json")).unwrap();
+    let out = run(&e, &["remote", "start"]).await;
+    assert_ne!(out.code, Some(0), "{}", out.both());
+    assert!(
+        out.stderr.contains("may still be starting"),
+        "{}",
+        out.both()
+    );
+    assert!(alive(pid));
+    // Registered at this version, but not answering (a token that isn't
+    // its own stands for a gateway too busy to answer).
+    let unanswered = |version: &str| control::Registration {
+        token: "not-its-own".into(),
+        version: version.into(),
+        ..reg.clone()
+    };
+    let write = |r: &control::Registration| {
+        telchar::core::paths::write_private(
+            &dir.join("remote.json"),
+            &serde_json::to_vec(r).unwrap(),
+        )
+        .unwrap()
+    };
+    write(&unanswered(env!("CARGO_PKG_VERSION")));
+    let st = run(&e, &["remote", "status"]).await;
+    let said = format!("not answering (pid {pid} runs, but it doesn't answer)");
+    assert!(st.stdout.contains(&said), "{}", st.both());
+    let out = run_with(&e, &["remote", "start"], &[ANY_AGE]).await;
+    assert_ne!(out.code, Some(0), "{}", out.both());
+    assert!(out.stderr.contains("is registered"), "{}", out.both());
+    assert!(alive(pid));
+    assert!(logged(&e, "replaced_unreachable", pid).is_empty());
+    // Registered at an older version: replaced.
+    write(&unanswered("0.0.1"));
+    let out = run_with(&e, &["remote", "start"], &[ANY_AGE]).await;
+    assert_eq!(out.code, Some(0), "{}", out.both());
+    assert_ne!(registration(&e).unwrap().pid, pid);
+    gone(pid).await;
+    let lines = logged(&e, "replaced_unreachable", pid);
+    assert!(
+        lines.len() == 1 && lines[0].contains("registration=unanswered"),
+        "{lines:?}"
+    );
     let _ = run(&e, &["remote", "stop"]).await;
 }
