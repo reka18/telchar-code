@@ -12,6 +12,27 @@ each, until the release puts them here
 ([D102](docs/decisions/d102.md)); `scripts/changelog.py preview` lists
 them.
 
+## 1.2.1 — 2026-12-21
+
+- **macOS no longer strands the phone gateway after 3 days, and a stranded one is replaced on its own.** macOS deletes files in the per-user temporary folder that nothing has used for 3 days, and the gateway wrote its registration only once, at start, so a gateway running longer lost it: `telchar remote status` said it wasn't running, and `/mobile` failed every time with "the previous gateway is still shutting down", since that gateway still held its lock and nothing could reach it to ask it to stop. The gateway, and the local bus's broker, now refresh their files every hour and put back any that are gone. The gateway writes its pid into its lock, and `/mobile`, `telchar remote start` and the sessions' watchdog replace a gateway nothing can reach (an older one included): only your own `telchar __remoted` for that same folder, at least 30 seconds old, and never one registered at your version or a newer one; told to stop and, after 10 seconds, killed, each noted in the connection log (`replaced_unreachable`). Another process holding the lock is left alone, and `/mobile` says which pid the lock names and how to check it. `telchar remote status` says `not answering` for such a gateway, and `/mobile` says it's starting the gateway while it waits ([#427](https://github.com/reka18/telchar-code/issues/427))
+
+- **A headless agent on tailbus reaches your tailbus daemon.** Its tailbus
+  server looked for the daemon's socket in the agent's own home, so it
+  never got on. The agent's service now names your tailbus folder, found
+  from your environment as tailbus finds it (`$TAILBUS_HOME` or
+  `$ACRBUS_HOME`, else `$XDG_STATE_HOME/tailbus`, else
+  `~/.local/state/tailbus`), and its tailbus server, or one in its own
+  config, gets it as `TAILBUS_HOME` (where tailbus then also reads its
+  `config.toml`); an agent set up by 1.2.0 uses the folder in your
+  account's home. The folder stays guarded from
+  the agent as tailbus's store. The dashboard now shows whether an agent
+  got on tailbus, and why not, instead of saying "on tailbus" after a
+  failed join, and `t` asks before turning tailbus on, saying who may then
+  send the agent work and answer its asks; no is the default
+  (#426, [D126](docs/decisions/d126.md)).
+
+- **A Ctrl-C during one of Claude Code's checks in its setup is always taken as a Ctrl-C.** On a busy machine, Telchar could see a check end before it saw the Ctrl-C that ended it: the version check after an install then said Claude Code "did not report its version", and "Press Enter to go back" returned at once without waiting. Telchar now waits until it has seen its own Ctrl-C before it reads a check that one ended, so it says the check was stopped and waits for Enter ([#423](https://github.com/reka18/telchar-code/issues/423))
+
 ## 1.2.0 — 2026-12-17
 
 - **A headless agent no longer drops a wrong sender's early answer to a tailbus ask without a word, and that answer can't shadow the right one.** An answer that arrived before the agent had registered its ask was kept alone, so one from another peer was later dropped silently, and the asked sender's own early answer was then ignored, leaving the ask to time out. Now the first early answer from each sender is kept, up to 8 senders per ask (past that, an answer is ignored and logged, even the asked sender's). The asked sender's answer decides, and every other is logged as `ignored an answer to ask ID from SENDER: it was asked of SENDER` ([D126](docs/decisions/d126.md))

@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/reka18/telchar-code"
@@ -74,8 +74,8 @@ iroh = { version = "1.5", default-features = false, features = ["tls-ring", "por
 n0-error = "1"
 qrcode = { version = "0.14", default-features = false }
 httparse = "1"
-telchar-ai = { path = "crates/telchar-ai", version = "1.2.0" }
-telchar-core = { path = "crates/telchar-core", version = "1.2.0", default-features = false }
+telchar-ai = { path = "crates/telchar-ai", version = "1.2.1" }
+telchar-core = { path = "crates/telchar-core", version = "1.2.1", default-features = false }
 
 [profile.release]
 lto = true
