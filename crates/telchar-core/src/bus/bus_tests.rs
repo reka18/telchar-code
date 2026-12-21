@@ -15,6 +15,8 @@ struct World {
     dir: PathBuf,
     mailbox: PathBuf,
     broker: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    /// How often the broker refreshes its files.
+    fresh: Duration,
 }
 
 fn short_tmp() -> tempfile::TempDir {
@@ -31,6 +33,10 @@ impl World {
     }
 
     async fn with(limits: Limits, idle: Duration) -> World {
+        Self::fresh_every(limits, idle, crate::daemon::fs::FRESH_EVERY).await
+    }
+
+    async fn fresh_every(limits: Limits, idle: Duration, fresh: Duration) -> World {
         let tmp = short_tmp();
         let dir = tmp.path().join("bus");
         let mailbox = tmp.path().join("state").join("mailbox.db");
@@ -39,6 +45,7 @@ impl World {
             dir,
             mailbox,
             broker: None,
+            fresh,
         };
         w.start(limits, idle).await;
         w
@@ -51,6 +58,7 @@ impl World {
             idle,
             limits,
             version: "1.0.0".into(),
+            fresh_every: self.fresh,
         };
         self.broker = Some(tokio::spawn(broker::serve(opts)));
         let deadline = std::time::Instant::now() + T;
@@ -890,6 +898,7 @@ async fn only_one_broker_runs_per_directory() {
         idle: Duration::from_secs(60),
         limits: Limits::default(),
         version: "1.0.0".into(),
+        fresh_every: crate::daemon::fs::FRESH_EVERY,
     });
     tokio::time::timeout(T, second).await.unwrap().unwrap();
     assert_eq!(broker::read_registration(&w.dir).unwrap().token, reg.token);
@@ -2863,4 +2872,92 @@ async fn a_raw_member_cant_take_a_name_that_isnt_plain() {
         .unwrap()
         .unwrap();
     assert!(l.contains("isn't a session name"), "{l}");
+}
+
+/// #427: macOS deletes files in the per-user temporary folder that
+/// nothing has used for 3 days, a running broker's included. The broker
+/// keeps its files' times fresh, and puts back its registration, its
+/// mailbox pointer and its socket when they're gone, so members still find
+/// it and a later broker still uses the same mailbox.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_running_broker_keeps_its_files_and_puts_back_what_was_deleted() {
+    use std::time::SystemTime;
+    let w = World::fresh_every(
+        Limits::default(),
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+    )
+    .await;
+    let reg = broker::read_registration(&w.dir).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(4 * 24 * 3600);
+    let names = [
+        super::LOCK,
+        super::REGISTRATION,
+        super::SOCKET,
+        broker::MAILBOX_POINTER,
+    ];
+    for n in names {
+        let f = std::fs::File::open(w.dir.join(n));
+        // A socket can't be opened: its times are set by path.
+        match f {
+            Ok(f) => f
+                .set_times(
+                    std::fs::FileTimes::new()
+                        .set_accessed(old)
+                        .set_modified(old),
+                )
+                .unwrap(),
+            Err(_) => set_times_by_path(&w.dir.join(n), old),
+        }
+    }
+    let was = |n: &str| {
+        std::fs::symlink_metadata(w.dir.join(n))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    assert!(was(super::REGISTRATION) <= old + Duration::from_secs(1));
+    let deadline = std::time::Instant::now() + T;
+    while names.iter().any(|n| was(n) <= old + Duration::from_secs(1)) {
+        assert!(std::time::Instant::now() < deadline, "not refreshed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for n in names {
+        let m = std::fs::symlink_metadata(w.dir.join(n)).unwrap();
+        assert!(
+            m.accessed().unwrap() > old + Duration::from_secs(3600),
+            "{n}"
+        );
+    }
+    // Deleted, as dirhelper does: put back, the same registration.
+    for n in [super::REGISTRATION, broker::MAILBOX_POINTER, super::SOCKET] {
+        std::fs::remove_file(w.dir.join(n)).unwrap();
+    }
+    let deadline = std::time::Instant::now() + T;
+    while broker::read_registration(&w.dir).is_err()
+        || broker::mailbox_pointer(&w.dir).is_none()
+        || !w.dir.join(super::SOCKET).exists()
+    {
+        assert!(std::time::Instant::now() < deadline, "not put back");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(broker::read_registration(&w.dir).unwrap(), reg);
+    assert_eq!(broker::mailbox_pointer(&w.dir).unwrap(), w.mailbox);
+    // And the broker answers on its new socket.
+    let s = w.session("ses_a", "a", "/p").await;
+    drop(s);
+}
+
+/// Set `path`'s times to `t` without opening it (a socket).
+fn set_times_by_path(path: &Path, t: std::time::SystemTime) {
+    use std::os::unix::ffi::OsStrExt;
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let ts = libc::timespec {
+        tv_sec: d.as_secs() as libc::time_t,
+        tv_nsec: 0,
+    };
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid path and two timespecs.
+    let r = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [ts, ts].as_ptr(), 0) };
+    assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
 }

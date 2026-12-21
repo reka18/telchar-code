@@ -241,6 +241,105 @@ pub fn open_lock(dir: &Path) -> io::Result<std::fs::File> {
         .open(dir.join(LOCK))
 }
 
+/// How often a long-lived daemon (the gateway, the bus broker) refreshes
+/// its files' times. macOS deletes files in the per-user temporary folder
+/// that nothing has used for 3 days (`dirhelper`), even while a daemon
+/// still runs on them (#427); an hourly touch keeps them well inside that.
+pub const FRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Set `path`'s access and modification times to now, not following a
+/// symlink. A file that isn't there is no error: nothing to keep.
+pub fn touch(path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+    // SAFETY: `c` is a valid C string; a null `times` means now.
+    let r = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            std::ptr::null(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        e if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        e => Err(e),
+    }
+}
+
+/// Set the times of the file `f` has open to now: no new descriptor.
+pub fn touch_file(f: &std::fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a descriptor this process owns; a null `times` means now.
+    if unsafe { libc::futimens(f.as_raw_fd(), std::ptr::null()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether `path` still names the file `f` has open (same device and
+/// inode): a lock file removed or replaced under its holder doesn't.
+pub fn same_file(f: &std::fs::File, path: &Path) -> bool {
+    match (f.metadata(), std::fs::symlink_metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Write this process's pid into the lock file `f` it holds (best
+/// effort), so a daemon nothing can reach can still be found by it.
+pub fn write_pid(f: &std::fs::File) {
+    use std::os::unix::fs::FileExt;
+    let _ = f
+        .set_len(0)
+        .and_then(|_| f.write_all_at(format!("{}\n", std::process::id()).as_bytes(), 0));
+}
+
+/// What putting back a daemon's removed lock file came to ([`relock`]).
+#[derive(Debug)]
+pub enum Relock {
+    /// Made (or opened) and taken, with this process's pid written in it.
+    Taken(std::fs::File),
+    /// Another live process holds it and wrote its pid there: another
+    /// daemon took over, so this one should stop.
+    TakenOver(u32),
+    /// Not taken this time, and why (out of descriptors, say, or a client
+    /// checking it for a moment): try again soon.
+    Retry(String),
+}
+
+/// Put back the lock file at `path` that a running daemon found removed
+/// (#427): open (creating, 0600, no symlink) and take it.
+pub fn relock(path: &Path) -> Relock {
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) => return Relock::Retry(e.to_string()),
+    };
+    if try_lock(&f) {
+        write_pid(&f);
+        return Relock::Taken(f);
+    }
+    let mut s = String::new();
+    let _ = (&f).take(32).read_to_string(&mut s);
+    match s.trim().parse::<u32>() {
+        Ok(p) if p != std::process::id() && alive(p) => Relock::TakenOver(p),
+        _ => Relock::Retry("another process holds the new lock for the moment".into()),
+    }
+}
+
 /// Whether process `pid` exists.
 pub fn alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {

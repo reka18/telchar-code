@@ -196,6 +196,9 @@ pub struct Options {
     /// How long a file's transfer may send nothing before it's reset
     /// ([`super::session_files::STALL`]).
     pub stall: Duration,
+    /// How often it refreshes its files' times and checks its
+    /// registration is still there (#427): [`fs::FRESH_EVERY`].
+    pub fresh_every: Duration,
     /// Tests only: the rate limit's clock runs this far ahead (D124);
     /// `None` is the real clock.
     pub clock_for_tests: Option<TestClock>,
@@ -273,6 +276,7 @@ impl Options {
             start_wait: Duration::from_secs(20),
             buckets: None,
             stall: super::session_files::STALL,
+            fresh_every: fs::FRESH_EVERY,
             clock_for_tests: None,
         }
     }
@@ -641,25 +645,92 @@ const SUMMARY_LINES: usize = 50;
 
 type Shared = Arc<Mutex<State>>;
 
+/// Open (creating) the gateway's lock file in `dir`, refusing a symlink.
+fn open_lock(dir: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir.join(super::LOCK))
+}
+
+/// Write this process's pid into the lock it holds (best effort): what
+/// [`super::holder::lock_pid`] reads.
+fn write_lock_pid(lock: &std::fs::File) {
+    fs::write_pid(lock);
+}
+
+/// Bind the control socket at `path` (any file there goes first), 0600.
+fn bind_control(path: &Path) -> io::Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Keep the gateway's files in `dir` from looking unused (#427): macOS
+/// deletes files in the per-user temporary folder nothing has touched for
+/// 3 days, a running gateway's included. Their times are set to now (the
+/// lock's through the descriptor held); a registration that's gone, or
+/// isn't this gateway's (`token`), is written again (`body`, as at start),
+/// since this gateway holds the lock. True when the control socket must be
+/// bound again: it's gone, or another gateway's registration stood there,
+/// so the socket at its path may be that gateway's.
+pub(crate) fn keep_fresh(
+    dir: &Path,
+    lock: &std::fs::File,
+    token: &str,
+    body: &[u8],
+    log: &super::gwlog::Log,
+) -> bool {
+    let _ = fs::touch_file(lock);
+    let _ = fs::touch(dir);
+    let registration = dir.join(super::REGISTRATION);
+    let mut foreign = false;
+    if control::read_registration(dir).is_ok_and(|r| r.token == token) {
+        let _ = fs::touch(&registration);
+    } else {
+        foreign = std::fs::symlink_metadata(&registration).is_ok();
+        let why = if foreign { "not_ours" } else { "missing" };
+        match crate::paths::write_private(&registration, body) {
+            Ok(()) => log.line("registration_restored", &[("was", why.into())]),
+            Err(e) => log.line(
+                "registration_unwritable",
+                &[("was", why.into()), ("why", e.to_string())],
+            ),
+        }
+    }
+    for f in [super::START_LOCK, control::ERROR_FILE] {
+        let _ = fs::touch(&dir.join(f));
+    }
+    let socket = dir.join(super::SOCKET);
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::symlink_metadata(&socket) {
+        Ok(m) if m.file_type().is_socket() && !foreign => {
+            let _ = fs::touch(&socket);
+            false
+        }
+        _ => true,
+    }
+}
+
 /// Run a gateway: see [`run`]. `ready` gets its node id and addresses once
 /// it serves.
 pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::Result<()> {
     fs::secure_dir(&opts.dir)?;
-    let lock = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(opts.dir.join(super::LOCK))?
-    };
+    let mut lock = open_lock(&opts.dir)?;
     if !fs::try_lock(&lock) {
         // Another gateway runs; it serves.
         return Ok(());
     }
+    // Its pid in the lock, so a gateway nothing can reach any more (its
+    // registration gone) can still be found and replaced (#427).
+    write_lock_pid(&lock);
     let _ = std::fs::remove_file(opts.dir.join(control::ERROR_FILE));
     let key =
         super::key::load_or_create(&opts.key).map_err(|e| io::Error::other(format!("{e:#}")))?;
@@ -744,12 +815,7 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
         ],
     );
     let socket = opts.dir.join(super::SOCKET);
-    let _ = std::fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    }
+    let mut listener = bind_control(&socket)?;
     let token = crate::paths::random_token(32);
     let reg = Registration {
         pid: std::process::id(),
@@ -759,10 +825,8 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
         node_id: node_id.clone(),
         started: store::now_ms(),
     };
-    crate::paths::write_private(
-        &opts.dir.join(super::REGISTRATION),
-        &serde_json::to_vec(&reg).map_err(io::Error::other)?,
-    )?;
+    let reg_body = serde_json::to_vec(&reg).map_err(io::Error::other)?;
+    crate::paths::write_private(&opts.dir.join(super::REGISTRATION), &reg_body)?;
     let (stop_tx, mut stop) = watch::channel(false);
     let places = super::light::Places::default();
     let state: Shared = Arc::new(Mutex::new(State {
@@ -866,6 +930,10 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
     let mut last_grants = Instant::now();
     let mut last_summary = Instant::now();
     let mut last_prune = Instant::now();
+    let mut last_fresh = Instant::now();
+    // Why the lock file couldn't be put back, while it can't: tried again
+    // at every tick, and logged once.
+    let mut relock_failed: Option<String> = None;
     // Why it stopped, for the audit log (D85): a gateway that stops on its
     // own says why, so a phone that finds nothing can be explained.
     let why: String = loop {
@@ -901,6 +969,42 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                     last_prune = Instant::now();
                     let log = log.clone();
                     tokio::task::spawn_blocking(move || log.prune());
+                }
+                if last_fresh.elapsed() >= opts.fresh_every || relock_failed.is_some() {
+                    last_fresh = Instant::now();
+                    // The lock first: only while it's still this gateway's
+                    // may it put its registration back.
+                    let path = opts.dir.join(super::LOCK);
+                    let held = fs::same_file(&lock, &path)
+                        || match fs::relock(&path) {
+                            fs::Relock::Taken(l) => {
+                                lock = l;
+                                relock_failed = None;
+                                log.line("lock_restored", &[]);
+                                true
+                            }
+                            fs::Relock::TakenOver(p) => {
+                                break format!("its lock file was removed, and another gateway (pid {p}) holds the new one");
+                            }
+                            fs::Relock::Retry(why) => {
+                                if relock_failed.is_none() {
+                                    log.line("lock_restore_failed", &[("why", why.clone())]);
+                                }
+                                relock_failed = Some(why);
+                                false
+                            }
+                        };
+                    if held && keep_fresh(&opts.dir, &lock, &token, &reg_body, &log) {
+                        match bind_control(&socket) {
+                            Ok(l) => {
+                                listener = l;
+                                log.line("socket_restored", &[]);
+                            }
+                            Err(e) => {
+                                break format!("its control socket was removed and couldn't be made again: {e}");
+                            }
+                        }
+                    }
                 }
                 if last_grants.elapsed() >= Duration::from_secs(1) {
                     last_grants = Instant::now();

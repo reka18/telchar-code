@@ -335,6 +335,7 @@ impl World {
             idle: Duration::from_secs(60),
             limits: broker::Limits::default(),
             version: env!("CARGO_PKG_VERSION").into(),
+            fresh_every: telchar_core::daemon::fs::FRESH_EVERY,
         };
         let broker = tokio::spawn(broker::serve(opts));
         let start = std::time::Instant::now();

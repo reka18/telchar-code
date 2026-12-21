@@ -342,6 +342,12 @@ pub struct Launch {
     pub program: PathBuf,
     /// This program's version: an older gateway makes way for it.
     pub version: String,
+    /// The gateway's log ([`super::gwlog::default_path`]), where replacing
+    /// a gateway nothing could reach is noted; `None` notes nothing.
+    pub log: Option<PathBuf>,
+    /// How old a gateway nothing can reach must be to be replaced
+    /// ([`replace_age`]).
+    pub replace_age: Duration,
 }
 
 /// Make sure a gateway runs in `dir`, starting one when none answers, and
@@ -383,12 +389,12 @@ pub async fn ensure(dir: &Path, launch: &Launch) -> io::Result<Registration> {
     start(dir, launch).await
 }
 
-/// Wait, up to [`START_TIMEOUT`], until no process holds the gateway's lock
-/// in `dir`: taking it and letting it go at once (closing the file releases
-/// it) proves a gateway started now can take it.
-async fn wait_gateway_lock_free(dir: &Path) -> io::Result<()> {
+/// Wait, up to `wait`, until no process holds the gateway's lock in `dir`:
+/// taking it and letting it go at once (closing the file releases it)
+/// proves a gateway started now can take it. False when it's still held.
+async fn wait_gateway_lock_free(dir: &Path, wait: Duration) -> io::Result<bool> {
     let path = dir.join(super::LOCK);
-    tokio::task::spawn_blocking(move || -> io::Result<()> {
+    tokio::task::spawn_blocking(move || -> io::Result<bool> {
         use std::os::unix::fs::OpenOptionsExt;
         let f = std::fs::OpenOptions::new()
             .read(true)
@@ -398,20 +404,197 @@ async fn wait_gateway_lock_free(dir: &Path) -> io::Result<()> {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&path)?;
-        let deadline = std::time::Instant::now() + START_TIMEOUT;
+        let deadline = std::time::Instant::now() + wait;
         while !fs::try_lock(&f) {
             if std::time::Instant::now() >= deadline {
-                return Err(io::Error::other(
-                    "the previous gateway is still shutting down; try again in a moment",
-                ));
+                return Ok(false);
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         drop(f);
-        Ok(())
+        Ok(true)
     })
     .await
     .map_err(io::Error::other)?
+}
+
+/// How old a gateway holding the lock must be before it's replaced when
+/// no gateway answers: three times [`START_TIMEOUT`], so one still starting
+/// (slowly, on a machine just woken) is left to finish.
+/// `TELCHAR_REMOTE_REPLACE_AGE_MS` changes it (tests).
+pub fn replace_age() -> Duration {
+    std::env::var("TELCHAR_REMOTE_REPLACE_AGE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(START_TIMEOUT * 3)
+}
+
+/// What to do about this user's gateways holding the lock in a folder
+/// where none answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Stop them: nothing can reach them (no registration, or one that
+    /// names another process), or they're older than this Telchar.
+    Replace,
+    /// This one started less than [`Launch::replace_age`] ago: it may
+    /// still be starting.
+    Starting(u32),
+    /// The registration names this one, at this Telchar's version or a
+    /// newer one: it's only slow to answer, or this Telchar is the older
+    /// one, so it's left alone (never a war between versions).
+    Registered(u32),
+}
+
+/// The [`Verdict`] on `holders` (each with how long ago it started, when
+/// known), given the registration there is (`reg`) and this Telchar's
+/// `version`.
+pub(crate) fn verdict(
+    reg: Option<&Registration>,
+    holders: &[(u32, Option<Duration>)],
+    version: &str,
+    replace_age: Duration,
+) -> Verdict {
+    if let Some(&(p, _)) = holders
+        .iter()
+        .find(|(_, age)| age.is_some_and(|a| a < replace_age))
+    {
+        return Verdict::Starting(p);
+    }
+    if let Some(r) = reg {
+        if holders.iter().any(|&(p, _)| p == r.pid)
+            && !crate::bus::protocol::newer(version, &r.version)
+        {
+            return Verdict::Registered(r.pid);
+        }
+    }
+    Verdict::Replace
+}
+
+/// Why the lock in a folder where no gateway answers wasn't freed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Stuck {
+    /// Not a process that's verifiably this user's gateway for the
+    /// folder: the live pid the lock names, if any (maybe stale).
+    Unverified(Option<u32>),
+    /// This gateway was told to stop, then killed, and still holds it.
+    Unstoppable(u32),
+    /// See [`Verdict::Starting`].
+    Starting(u32),
+    /// See [`Verdict::Registered`].
+    Registered(u32),
+}
+
+/// Stop the process holding the gateway's lock in `dir` while no gateway
+/// answers there (#427): a gateway whose registration macOS deleted, an
+/// older one included, which nothing can reach to ask to stop. Only this
+/// user's `telchar __remoted --dir <dir>` is stopped, and only as
+/// [`verdict`] says: SIGTERM, then SIGKILL if it still holds the lock after
+/// [`START_TIMEOUT`], each noted in the gateway's log. Any other holder is
+/// left alone and named.
+async fn replace_unreachable(dir: &Path, launch: &Launch) -> io::Result<()> {
+    use super::holder::{self, Holder};
+    let log = super::gwlog::Log::new(launch.log.clone());
+    let reg = read_registration(dir).ok();
+    let d = dir.to_path_buf();
+    let found = tokio::task::spawn_blocking(move || match holder::find(&d) {
+        Holder::Gateways(p) => Ok(p.into_iter().map(|p| (p, holder::age(p))).collect()),
+        Holder::Unknown(p) => Err(p),
+    })
+    .await
+    .map_err(io::Error::other)?;
+    let registered = reg.is_some();
+    let holders: Vec<(u32, Option<Duration>)> = match found {
+        Ok(h) => h,
+        Err(pid) => {
+            return Err(io::Error::other(stuck_message(
+                dir,
+                registered,
+                Stuck::Unverified(pid),
+            )))
+        }
+    };
+    match verdict(reg.as_ref(), &holders, &launch.version, launch.replace_age) {
+        Verdict::Replace => {}
+        Verdict::Starting(p) => {
+            return Err(io::Error::other(stuck_message(
+                dir,
+                registered,
+                Stuck::Starting(p),
+            )))
+        }
+        Verdict::Registered(p) => {
+            return Err(io::Error::other(stuck_message(
+                dir,
+                registered,
+                Stuck::Registered(p),
+            )))
+        }
+    }
+    let registration = match &reg {
+        None => "missing",
+        Some(_) => "unanswered",
+    };
+    let signal = |sig: libc::c_int, event: &str| {
+        for &(p, _) in &holders {
+            // Checked again as it's signalled: a pid isn't signalled once
+            // it's no longer this folder's gateway.
+            if holder::signal(p, dir, sig) {
+                log.line(
+                    event,
+                    &[
+                        ("pid", p.to_string()),
+                        ("registration", registration.into()),
+                    ],
+                );
+            }
+        }
+    };
+    signal(libc::SIGTERM, "replaced_unreachable");
+    if wait_gateway_lock_free(dir, START_TIMEOUT).await? {
+        return Ok(());
+    }
+    signal(libc::SIGKILL, "killed_unreachable");
+    if wait_gateway_lock_free(dir, START_TIMEOUT).await? {
+        return Ok(());
+    }
+    Err(io::Error::other(stuck_message(
+        dir,
+        registered,
+        Stuck::Unstoppable(holders[0].0),
+    )))
+}
+
+/// What to say when a process holds the gateway's lock in `dir`, no
+/// gateway answers, and it wasn't freed (`why`): which process, and what
+/// to do. A bare kill command only for a pid verified as this folder's
+/// gateway.
+pub(crate) fn stuck_message(dir: &Path, registered: bool, why: Stuck) -> String {
+    let lock = dir.join(super::LOCK);
+    let lock = lock.display();
+    let gone = if registered {
+        ""
+    } else {
+        ", and its registration (remote.json) is gone"
+    };
+    let start = format!("a process holds the gateway's lock ({lock}) but no gateway answers{gone}");
+    match why {
+        Stuck::Unstoppable(p) => format!(
+            "{start}: pid {p}, a Telchar gateway for this folder, didn't stop when told to. Stop it with `kill -9 {p}`, then try again"
+        ),
+        Stuck::Unverified(Some(p)) => format!(
+            "{start}. The lock names pid {p}, which may be stale (`lsof {lock}` shows the process that holds it); it can't be verified as a Telchar gateway for this folder, so nothing was stopped. Stop the process that holds it, then try again"
+        ),
+        Stuck::Unverified(None) => format!(
+            "{start}, and which process it is couldn't be told, so nothing was stopped. `lsof {lock}` names it; stop it, then try again"
+        ),
+        Stuck::Starting(p) => format!(
+            "the gateway (pid {p}) holds its lock ({lock}) but doesn't answer yet: it started moments ago and may still be starting, so it was left alone. Try again in a moment"
+        ),
+        Stuck::Registered(p) => format!(
+            "the gateway (pid {p}) holds its lock ({lock}) and is registered, at this Telchar's version or a newer one, but doesn't answer, so it was left alone. Try again in a moment; if it stays like this, stop it with `kill {p}`"
+        ),
+    }
 }
 
 /// Start a gateway in `dir` unless one starts meanwhile, and wait until it
@@ -446,8 +629,14 @@ async fn start(dir: &Path, launch: &Launch) -> io::Result<Registration> {
     // A gateway that was just told to stop (`telchar remote stop`, or an
     // older one making way) can still hold its lock while it shuts down; a
     // new one started then finds the lock taken and exits at once. Wait for
-    // the lock to be free first.
-    if let Err(e) = wait_gateway_lock_free(dir).await {
+    // the lock to be free first. Held past that, the holder is a gateway
+    // nothing can reach (#427): replaced when it's verifiably ours.
+    let free = match wait_gateway_lock_free(dir, START_TIMEOUT).await {
+        Ok(true) => Ok(()),
+        Ok(false) => replace_unreachable(dir, launch).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = free {
         drop(lock);
         return Err(e);
     }

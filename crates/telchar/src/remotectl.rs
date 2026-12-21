@@ -246,6 +246,8 @@ fn launch() -> Result<control::Launch> {
     Ok(control::Launch {
         program: std::env::current_exe().context("finding this program")?,
         version: env!("CARGO_PKG_VERSION").to_string(),
+        log: Some(telchar_core::remote::gwlog::default_path()),
+        replace_age: control::replace_age(),
     })
 }
 
@@ -277,9 +279,21 @@ fn opt_in() -> Result<settings::Settings> {
 async fn ensure() -> Result<(PathBuf, control::Registration)> {
     let dir = remote::dir()?;
     let _ = std::fs::remove_file(dir.join(remote::STOPPED));
-    let reg = control::ensure(&dir, &launch()?)
-        .await
-        .map_err(|e| anyhow!(cant_start(&e.to_string())))?;
+    // Starting can take a while (one that nothing can reach is replaced
+    // first, #427): said after a second, so the wait isn't silent.
+    let launch = launch()?;
+    let r = {
+        let ensure = control::ensure(&dir, &launch);
+        tokio::pin!(ensure);
+        tokio::select! {
+            r = &mut ensure => r,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                eprintln!("Starting the remote-access gateway…");
+                ensure.await
+            }
+        }
+    };
+    let reg = r.map_err(|e| anyhow!(cant_start(&e.to_string())))?;
     Ok((dir, reg))
 }
 
@@ -417,7 +431,24 @@ async fn status(json: bool) -> Result<()> {
                 println!("A pairing dialog is open.");
             }
         }
-        None => println!("Gateway: not running"),
+        // Running, but not answering (#427): its registration gone, so
+        // nothing can reach it, or only slow.
+        None => match remote::holder::find(&dir) {
+            remote::holder::Holder::Gateways(p) if !p.is_empty() => {
+                if control::read_registration(&dir).is_ok() {
+                    println!(
+                        "Gateway: not answering (pid {} runs, but it doesn't answer).",
+                        p[0]
+                    );
+                } else {
+                    println!(
+                        "Gateway: not answering (pid {} runs, but its registration is gone). /mobile or `telchar remote start` replaces it.",
+                        p[0]
+                    );
+                }
+            }
+            _ => println!("Gateway: not running"),
+        },
     }
     println!("Paired devices: {devices}");
     for l in last_lines(&paired, &log, &chrono::Local::now()) {

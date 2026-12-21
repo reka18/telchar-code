@@ -363,6 +363,12 @@ ends check the other's user id on every connection, and the first line of
 each connection must carry the broker's random 256-bit token, which only
 you can read.
 
+macOS deletes files in its per-user temporary folder that nothing has
+used for 3 days. A broker can run that long (one serving a headless
+agent), so it refreshes its files' times every hour, and puts back its
+registration, socket and mailbox pointer if they're gone anyway
+([#427](https://github.com/reka18/telchar-code/issues/427)).
+
 "Telchar sessions only" is a product boundary, not a security one: a
 program running as you can read that token, just as it can already read
 your sessions and keys. The boundary is your user account.
