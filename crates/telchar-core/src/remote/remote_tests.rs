@@ -2753,7 +2753,10 @@ async fn a_deleted_registration_or_socket_is_put_back() {
     let m = std::fs::metadata(gw.dir.join(super::REGISTRATION)).unwrap();
     assert_eq!(m.mode() & 0o777, 0o600);
     assert_eq!(control::status(&gw.dir).await.unwrap().pid, reg.pid);
-    assert_eq!(log_has(&gw, "registration_restored"), 1);
+    until_true("registration_restored logged", || {
+        log_has(&gw, "registration_restored") == 1
+    })
+    .await;
     // Another token in its place: this gateway holds the lock, so its own
     // goes back.
     let other = control::Registration {
@@ -2769,7 +2772,10 @@ async fn a_deleted_registration_or_socket_is_put_back() {
         control::read_registration(&gw.dir).is_ok_and(|r| r.token == reg.token)
     })
     .await;
-    assert_eq!(log_has(&gw, "registration_restored"), 2);
+    until_true("registration_restored logged", || {
+        log_has(&gw, "registration_restored") == 2
+    })
+    .await;
     // The socket at its path may have been the other gateway's: bound
     // again too.
     until_true("socket rebound", || log_has(&gw, "socket_restored") == 1).await;
@@ -2788,7 +2794,11 @@ async fn a_deleted_registration_or_socket_is_put_back() {
         super::holder::lock_pid(&gw.dir) == Some(std::process::id())
     })
     .await;
-    assert_eq!(log_has(&gw, "lock_restored"), 1);
+    // The pid goes into the new lock before the log line is written.
+    until_true("lock_restored logged", || {
+        log_has(&gw, "lock_restored") == 1
+    })
+    .await;
     let f = std::fs::File::open(gw.dir.join(super::LOCK)).unwrap();
     assert!(!crate::daemon::fs::try_lock(&f), "the new lock is held");
 }
