@@ -381,7 +381,16 @@ mod tests {
             .arg("30")
             .spawn()
             .unwrap();
-        let (uid, args) = process(c.id()).expect("its process");
+        // Right after spawn, Linux can show the child before its exec
+        // finished (an empty command line): wait until it's `sleep`.
+        let started = std::time::Instant::now();
+        let (uid, args) = loop {
+            let (uid, args) = process(c.id()).expect("its process");
+            if args.len() > 1 || started.elapsed() > Duration::from_secs(10) {
+                break (uid, args);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         let young = age(c.id()).expect("its age");
         // Not a gateway: never signalled.
         let signalled = signal(c.id(), Path::new("/tmp"), libc::SIGTERM);
