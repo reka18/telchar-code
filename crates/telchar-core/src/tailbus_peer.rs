@@ -174,6 +174,29 @@ pub fn server_config_in(
     cfg
 }
 
+/// Give the user's own tailbus server among `servers` ([`user_server`]),
+/// when it's a local one, tailbus's folder `home` (`TAILBUS_HOME`), unless
+/// it names one itself (`TAILBUS_HOME` or `ACRBUS_HOME`): a headless
+/// agent's copy of it (#426) would otherwise look for the daemon inside the
+/// agent's own home. Only the servers this process starts change, never
+/// the config file.
+pub fn give_home(servers: &mut BTreeMap<String, ServerConfig>, home: &std::path::Path) {
+    let Some(name) = user_server(servers) else {
+        return;
+    };
+    if let Some(ServerConfig::Local { environment, .. }) = servers.get_mut(&name) {
+        if !crate::tailbus_store::HOME_VARS
+            .iter()
+            .any(|k| environment.contains_key(*k))
+        {
+            environment.insert(
+                crate::tailbus_store::HOME_VARS[0].to_string(),
+                home.display().to_string(),
+            );
+        }
+    }
+}
+
 /// The tailbus binary: `$TAILBUS_BIN` when set, else `tailbus`.
 pub fn bin() -> String {
     std::env::var(BIN_ENV)

@@ -3223,22 +3223,32 @@ impl UserDirs {
         })
     }
 
-    /// As `telchar __agent` finds them in its service's environment. A
-    /// service written before #426 names no tailbus folder: the account's
-    /// own home's, by tailbus's default rule ([`agent_tailbus_home`]).
+    /// As `telchar __agent` finds them in its service's environment,
+    /// before it becomes the agent's. A service written before #426 names
+    /// no tailbus folder: tailbus's rules over the service's own variables
+    /// and the account's own home ([`agent_tailbus_home`]).
     pub fn for_agent() -> Option<UserDirs> {
         let mut u = UserDirs::here()?;
-        u.tailbus = agent_tailbus_home(env_dir(USER_TAILBUS_VAR), crate::bus::user_home());
+        u.tailbus = agent_tailbus_home(
+            env_dir(USER_TAILBUS_VAR),
+            &|k| std::env::var_os(k),
+            crate::bus::user_home(),
+        );
         Some(u)
     }
 }
 
 /// The user's tailbus folder for `telchar __agent`: the one its service
-/// names (`named`), else `~/.local/state/tailbus` in the account's own home
-/// (`account`), never in the agent's.
-pub fn agent_tailbus_home(named: Option<PathBuf>, account: Option<PathBuf>) -> PathBuf {
+/// names (`named`), else where tailbus looks by the service's own
+/// variables (`var`) in the account's own home (`account`), never in the
+/// agent's.
+pub fn agent_tailbus_home(
+    named: Option<PathBuf>,
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    account: Option<PathBuf>,
+) -> PathBuf {
     named.unwrap_or_else(|| {
-        crate::tailbus_store::home_for(&|_| None, &account.unwrap_or_else(|| PathBuf::from("/")))
+        crate::tailbus_store::home_for(var, &account.unwrap_or_else(|| PathBuf::from("/")))
     })
 }
 
@@ -3597,8 +3607,8 @@ pub fn running() -> Option<Layout> {
 ///   one per agent: Telchar's hook keeps D101's carve-outs for every
 ///   agent, one made later included, as Telchar's own tools do;
 /// - for agent `me`, the one running, if any: its own carve-outs by name,
-///   and its own `agent.json`, `agent.log`, `home` and `secrets` whether
-///   they're there yet or not.
+///   and its own `agent.json`, `agent.log`, `tailbus-status.json`, `home`
+///   and `secrets` whether they're there yet or not.
 ///
 /// Claude Code's rules (`telchar_ai::claude_agent::query::Own::rules`)
 /// read only the carve-outs by name, since Claude Code has no exception
@@ -3630,7 +3640,7 @@ pub fn for_claude(entries: Vec<String>, roots: &[PathBuf], me: Option<&Layout>) 
         for open in [me.workspace(), me.worktrees()] {
             push(format!("!{}/*", open.display()));
         }
-        for file in [me.answers(), me.log()] {
+        for file in [me.answers(), me.log(), me.tailbus_status()] {
             push(file.display().to_string());
         }
         for dir in [me.home(), me.secrets()] {

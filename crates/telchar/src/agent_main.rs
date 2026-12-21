@@ -115,7 +115,9 @@ pub async fn run(l: Launch) -> i32 {
     let cwd = match l.cwd.canonicalize() {
         Ok(c) => c,
         Err(e) => {
-            log(format!("{}: {e}", l.cwd.display()));
+            let why = format!("{}: {e}", l.cwd.display());
+            log(&why);
+            stopped_off_tailbus(&l, &why);
             return 1;
         }
     };
@@ -123,7 +125,23 @@ pub async fn run(l: Launch) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             log(format!("{e:#}"));
+            stopped_off_tailbus(&l, &format!("{e:#}"));
             1
         }
+    }
+}
+
+/// An agent on tailbus that stops on a failure says so where the
+/// dashboard looks (#426), so one its service keeps restarting shows why,
+/// not "joining" for ever.
+fn stopped_off_tailbus(l: &Launch, why: &str) {
+    if !l.tailbus {
+        return;
+    }
+    let st = agents::TailbusStatus::Off {
+        reason: format!("it stopped: {why}"),
+    };
+    if let Err(e) = agents::write_tailbus_status(&l.tailbus_status, &st) {
+        log(format!("couldn't note that it's off tailbus: {e}"));
     }
 }

@@ -549,9 +549,9 @@ fn press_t(d: &mut Dash, sys: &mut Agents) {
         a = d.key(key(KeyCode::Char('y')), sys);
     }
     match a {
-        Action::Tailbus(name) => {
+        Action::Tailbus(name, on) => {
             assert_eq!(d.note, "Checking tailbus…");
-            d.tailbus(&name, sys);
+            d.tailbus(&name, on, sys);
         }
         a => panic!("{a:?}"),
     }
@@ -597,9 +597,16 @@ fn t_asks_before_turning_tailbus_on_and_no_leaves_it_off() {
     // y: on.
     press_t(&mut d, &mut sys);
     assert!(agents::load(&w.root, "worker").unwrap().tailbus);
+    // Applied again (the row already on), it's still what was asked for:
+    // on, never flipped off.
+    d.tailbus("worker", true, &mut sys);
+    assert!(agents::load(&w.root, "worker").unwrap().tailbus);
     // Off: no question.
     match d.key(key(KeyCode::Char('t')), &mut sys) {
-        Action::Tailbus(name) => d.tailbus(&name, &mut sys),
+        Action::Tailbus(name, on) => {
+            assert!(!on);
+            d.tailbus(&name, on, &mut sys)
+        }
         a => panic!("{a:?}"),
     }
     assert!(!agents::load(&w.root, "worker").unwrap().tailbus);
@@ -639,6 +646,23 @@ fn rows_show_whether_an_agent_got_on_tailbus_and_why_not() {
     );
     assert!(!shown.contains("· on tailbus"), "{shown}");
     assert!(!shown.contains('\x1b'), "{shown}");
+    // A long reason is cut short on the row; the log has all of it.
+    agents::write_tailbus_status(
+        &status,
+        &agents::TailbusStatus::Off {
+            reason: format!("tailbus refused worker: {}", "x".repeat(500)),
+        },
+    )
+    .unwrap();
+    let d = Dash::new(&sys);
+    let row = text(&d)
+        .lines()
+        .find(|l| l.contains("not on tailbus:"))
+        .unwrap()
+        .to_string();
+    let reason = row.split("not on tailbus: ").nth(1).unwrap();
+    assert!(reason.ends_with('…'), "{row}");
+    assert_eq!(reason.chars().count(), REASON_CHARS + 1, "{row}");
     agents::write_tailbus_status(&status, &agents::TailbusStatus::On).unwrap();
     let d = Dash::new(&sys);
     assert!(text(&d).contains("· on tailbus"), "{}", text(&d));

@@ -856,13 +856,19 @@ you choose it, per agent.
   so tailbus would look for its daemon's socket inside it. Its service
   names your tailbus folder instead, found as tailbus finds it when the
   wizard or `t` writes the service, from your environment:
-  `$TAILBUS_HOME`, else `$XDG_STATE_HOME/tailbus`, else
-  `~/.local/state/tailbus`. The tailbus server the agent starts gets it
-  as `TAILBUS_HOME`. An agent whose service names none (set up by 1.2.0)
-  uses `~/.local/state/tailbus` in your account's home, so it works
-  after an upgrade without running the wizard again; one that keeps
-  tailbus elsewhere is set right by running the wizard, or `t` off and
-  on. The folder stays guarded from the agent as tailbus's store: its
+  `$TAILBUS_HOME` (or `$ACRBUS_HOME`, which tailbus still reads), else
+  `$XDG_STATE_HOME/tailbus`, else `~/.local/state/tailbus` (a relative
+  path, which a service can't carry, is passed over). The tailbus server
+  the agent starts gets it as `TAILBUS_HOME`, and so does a tailbus server
+  in the agent's own config that doesn't name a folder itself. With
+  `TAILBUS_HOME` set, tailbus reads its `config.toml` from that folder too,
+  not `~/.config/tailbus/config.toml`: if you keep one there, move it,
+  or set `TAILBUS_HOME` in your own environment so both agree. An agent
+  whose service names none (set up by 1.2.0) uses tailbus's rules over
+  the service's own environment in your account's home, usually
+  `~/.local/state/tailbus`, so it works after an upgrade without running
+  the wizard again; one that keeps tailbus elsewhere is set right by
+  running the wizard, or `t` off and on. The folder stays guarded from the agent as tailbus's store: its
   database and files ask, and only its socket is reachable, as for any
   session.
 - **Who may send it work:** any peer on the tailnet that tailbus

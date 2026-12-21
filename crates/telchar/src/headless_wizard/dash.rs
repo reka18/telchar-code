@@ -155,6 +155,10 @@ pub fn requests_shown((running, queued): (u32, u32)) -> String {
     parts.join(" · ")
 }
 
+/// The most of an agent's reason for not being on tailbus its row shows;
+/// its log has all of it.
+pub const REASON_CHARS: usize = 200;
+
 /// An agent on tailbus as its row shows it (#426): whether a running one
 /// got on, as it said, and why not; a stopped one joins when it starts.
 pub fn tailbus_shown(r: &AgentRow) -> String {
@@ -163,10 +167,12 @@ pub fn tailbus_shown(r: &AgentRow) -> String {
         (None, true) => "joining tailbus…".into(),
         (Some(agents::TailbusStatus::On), true) => "on tailbus".into(),
         (Some(agents::TailbusStatus::Off { reason }), true) => {
-            format!(
-                "not on tailbus: {}",
-                crate::render::safe(&reason.replace(['\n', '\t'], " "))
-            )
+            let one_line = reason.replace(['\n', '\t'], " ");
+            let mut shown: String = one_line.chars().take(REASON_CHARS).collect();
+            if one_line.chars().count() > REASON_CHARS {
+                shown.push('…');
+            }
+            format!("not on tailbus: {}", crate::render::safe(&shown))
         }
     }
 }
@@ -357,9 +363,9 @@ pub enum Action {
     Edit(String),
     /// The wizard's repositories screen for this agent, then its review.
     Repos(String),
-    /// Put this agent on tailbus or take it off ([`Dash::tailbus`]), once
-    /// "Checking tailbus…" is shown.
-    Tailbus(String),
+    /// Put this agent on tailbus (`true`) or take it off
+    /// ([`Dash::tailbus`]), once "Checking tailbus…" is shown.
+    Tailbus(String, bool),
 }
 
 pub struct Dash {
@@ -478,7 +484,7 @@ impl Dash {
                         // moment: the loop says so first, then calls
                         // [`Dash::tailbus`].
                         self.note = "Checking tailbus…".into();
-                        return Action::Tailbus(r.name);
+                        return Action::Tailbus(r.name, false);
                     }
                 }
             }
@@ -507,7 +513,7 @@ impl Dash {
         match k.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 self.note = "Checking tailbus…".into();
-                Action::Tailbus(name)
+                Action::Tailbus(name, true)
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => {
                 self.note = format!("{name} stays off tailbus.");
@@ -520,13 +526,12 @@ impl Dash {
         }
     }
 
-    /// Put agent `name` on tailbus too, or take it off (D126), and say how
-    /// it went.
-    pub fn tailbus(&mut self, name: &str, sys: &mut dyn Sys) {
+    /// Put agent `name` on tailbus too (`on`), or take it off (D126), and
+    /// say how it went: what was asked for, whatever its row says by now.
+    pub fn tailbus(&mut self, name: &str, on: bool, sys: &mut dyn Sys) {
         let Some(r) = self.rows.iter().find(|r| r.name == name).cloned() else {
             return;
         };
-        let on = !r.tailbus;
         self.note = match sys.set_tailbus(&r.name, on) {
             // Whether it got on, it says when it starts: its row shows it
             // (#426).

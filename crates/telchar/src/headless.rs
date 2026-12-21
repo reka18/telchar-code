@@ -359,7 +359,14 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
     // (D101).
     telchar_core::sign_work::set_headless_process();
     crate::cli::folder_check(&cwd, opts.any_folder)?;
-    let loaded = config::load(&cwd)?;
+    let mut loaded = config::load(&cwd)?;
+    // The user's own tailbus server, when its config runs one, finds the
+    // daemon in the user's tailbus folder too, not in the agent's home
+    // (#426); the one Telchar adds is given it in `peer::join`.
+    if let Some(h) = &opts.tailbus_home {
+        peer::give_home(&mut loaded.config.mcp.servers, h);
+    }
+    let loaded = loaded;
     let name = opts.name;
     let store = crate::cli::open_store()?;
     let repos = opts.repos.filter(|r| !r.answers.repositories.is_empty());

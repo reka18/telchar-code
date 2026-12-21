@@ -149,26 +149,39 @@ pub fn find_in(
     }
 }
 
-/// The folder tailbus keeps its state in (`bus.sock`, `bus.db`) for a
-/// process with variables `var` and home folder `home`, by tailbus's own
-/// rules: `$TAILBUS_HOME` (or `$ACRBUS_HOME`), else
-/// `$XDG_STATE_HOME/tailbus`, else `~/.local/state/tailbus`. A variable
-/// that is empty or not an absolute path is passed over, as tailbus can't
-/// use it either.
+/// The folder tailbus keeps its state in (`bus.sock`, `bus.db`, and its
+/// `config.toml` when `TAILBUS_HOME` names it) for a process with
+/// variables `var` and home folder `home`, by tailbus's own rules:
+/// `$TAILBUS_HOME` when set and not empty; else, when `TAILBUS_HOME` isn't
+/// set at all, `$ACRBUS_HOME` when not empty (a set but empty
+/// `TAILBUS_HOME` skips it, as tailbus does); else `$XDG_STATE_HOME/tailbus`
+/// when not empty; else `~/.local/state/tailbus`.
+///
+/// One difference: tailbus would take a relative value from where it runs,
+/// which a service file can't carry, so a relative value, or one with
+/// `..` (which [`crate::agents`] refuses to read back), is passed over as
+/// if it weren't set.
 ///
 /// A headless agent's `HOME` and variables are its own, so its service
 /// carries the user's folder, resolved by this as the user (#426).
 pub fn home_for(var: &dyn Fn(&str) -> Option<OsString>, home: &Path) -> PathBuf {
-    let abs = |k: &str| -> Option<PathBuf> {
-        var(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
+    let usable = |v: OsString| -> Option<PathBuf> {
+        let p = PathBuf::from(v);
+        (p.is_absolute() && !p.components().any(|c| c == std::path::Component::ParentDir))
+            .then_some(p)
     };
-    HOME_VARS
-        .iter()
-        .find_map(|k| abs(k))
-        .or_else(|| abs("XDG_STATE_HOME").map(|x| x.join(NAMES[0])))
+    let set = |k: &str| var(k).filter(|v| !v.is_empty());
+    let named = match var(HOME_VARS[0]) {
+        Some(v) if v.is_empty() => None,
+        Some(v) => usable(v),
+        None => set(HOME_VARS[1]).and_then(usable),
+    };
+    named
+        .or_else(|| {
+            set("XDG_STATE_HOME")
+                .and_then(usable)
+                .map(|x| x.join(NAMES[0]))
+        })
         .unwrap_or_else(|| home.join(".local").join("state").join(NAMES[0]))
 }
 

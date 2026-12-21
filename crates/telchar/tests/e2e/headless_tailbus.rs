@@ -148,7 +148,12 @@ enum Service {
     /// As the wizard writes it now (#426): the user's folder, resolved
     /// as the user, with the daemon in it.
     Named,
-    /// As 1.2.0 wrote it: none named. The account's own home is
+    /// As the wizard writes it now, for an agent whose own config runs
+    /// the user's tailbus server (one named `tailbus`, running `tailbus
+    /// mcp`), so Telchar adds none.
+    NamedOwnServer,
+    /// As 1.2.0 wrote it: none named, and no `XDG_STATE_HOME`, which a
+    /// login service doesn't have. The account's own home is
     /// `TELCHAR_RELAY_HOME`'s (the test's stand-in for it).
     Unnamed { account_home: PathBuf },
     /// A folder with no daemon in it.
@@ -174,17 +179,27 @@ fn run_agent_as(e: &Env, mut a: Answers, remote: Value, f: &Fake, svc: Service) 
     let cfg = layout.config_dir().join("telchar.json");
     let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
     v["remote"] = remote;
+    if matches!(svc, Service::NamedOwnServer) {
+        v["mcp"] = json!({"servers": {"tailbus": {
+            "type": "local",
+            "command": [f.bin.display().to_string(), "mcp"],
+        }}});
+    }
     std::fs::write(&cfg, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
     let mut c = e.command(&["__agent", "worker"]);
     c.env("TAILBUS_BIN", &f.bin)
         // Whatever the service's caller had, the agent holds its own name.
         .env("TAILBUS_AGENT", "someone-else");
     match svc {
-        Service::Named => {
+        Service::Named | Service::NamedOwnServer => {
             c.env(agents::USER_TAILBUS_VAR, users_tailbus(e));
         }
         Service::Unnamed { account_home } => {
             c.env("TELCHAR_RELAY_HOME", account_home);
+            // A login service has no XDG_STATE_HOME: it names the user's
+            // state folder instead.
+            c.env_remove("XDG_STATE_HOME")
+                .env(agents::USER_STATE_VAR, e.home.join(".state/telchar"));
         }
         Service::NoDaemon(dir) => {
             c.env(agents::USER_TAILBUS_VAR, dir);
@@ -238,6 +253,48 @@ async fn the_tailbus_server_finds_the_daemon_in_the_users_folder() {
     );
     agent.wait_for("on tailbus as worker").await;
     assert_eq!(status(&e), Some(agents::TailbusStatus::On));
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+}
+
+/// #426: an agent whose own config runs the user's tailbus server gets
+/// the user's tailbus folder for it too, and gets on through it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agents_own_tailbus_server_finds_the_daemon_in_the_users_folder() {
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("Worker").always(
+        "any",
+        M::prompt("Look"),
+        Reply::text("Looked."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let f = fake(&e, py, &json!([request("01R1", "Look around")]), &[]);
+    let agent = run_agent_as(
+        &e,
+        Answers::new("worker"),
+        json!({}),
+        &f,
+        Service::NamedOwnServer,
+    );
+    assert_eq!(f.answer(&agent, "01R1").await, "Looked.");
+    let started: Vec<Value> = f
+        .entries()
+        .into_iter()
+        .filter_map(|e| e.get("home").cloned())
+        .collect();
+    // Its own server only: Telchar added none.
+    assert_eq!(started.len(), 1, "{started:?}");
+    assert_eq!(
+        started[0]["TAILBUS_HOME"],
+        users_tailbus(&e).display().to_string()
+    );
+    assert_eq!(started_as(&f).as_deref(), Some("worker"));
+    agent.wait_for("on tailbus as worker").await;
     let (out, said) = agent.stop().await;
     assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
 }

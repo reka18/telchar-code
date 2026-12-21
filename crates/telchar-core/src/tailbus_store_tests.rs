@@ -407,9 +407,11 @@ fn the_guards_and_the_sandbox_are_given_the_store() {
 }
 
 /// #426: the user's tailbus folder, by tailbus's own rules, for a headless
-/// agent's service to carry: `TAILBUS_HOME` first (then `ACRBUS_HOME`),
-/// else `XDG_STATE_HOME/tailbus`, else `~/.local/state/tailbus`; empty or
-/// relative values are passed over, as tailbus passes them over.
+/// agent's service to carry: `TAILBUS_HOME` first (then `ACRBUS_HOME`,
+/// unless `TAILBUS_HOME` is set but empty), else `XDG_STATE_HOME/tailbus`,
+/// else `~/.local/state/tailbus`. Empty values are passed over, as tailbus
+/// passes them over; relative ones and ones with `..`, which a service
+/// can't carry, too.
 #[test]
 fn the_users_tailbus_folder_follows_tailbuss_rules() {
     let home = Path::new("/Users/someone");
@@ -435,6 +437,23 @@ fn the_users_tailbus_folder_follows_tailbuss_rules() {
             ("TAILBUS_HOME", ""),
             ("ACRBUS_HOME", "rel"),
             ("XDG_STATE_HOME", "state")
+        ]),
+        home.join(".local/state/tailbus")
+    );
+    // Set but empty, TAILBUS_HOME skips ACRBUS_HOME, as tailbus does.
+    assert_eq!(
+        at(&[
+            ("TAILBUS_HOME", ""),
+            ("ACRBUS_HOME", "/old/acr"),
+            ("XDG_STATE_HOME", "/x/state")
+        ]),
+        PathBuf::from("/x/state/tailbus")
+    );
+    // `..` is passed over, as `telchar __agent` wouldn't read it back.
+    assert_eq!(
+        at(&[
+            ("TAILBUS_HOME", "/srv/../tb"),
+            ("XDG_STATE_HOME", "/x/s/../state")
         ]),
         home.join(".local/state/tailbus")
     );

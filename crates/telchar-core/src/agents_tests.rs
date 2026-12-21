@@ -737,6 +737,8 @@ fn claude_codes_entries_are_the_same_whatever_agents_there_are() {
         format!("{r}/*"),
         format!("{r}/me/agent.json"),
         format!("{r}/me/agent.log"),
+        // What it says about tailbus, which the dashboard shows (#426).
+        format!("{r}/me/tailbus-status.json"),
         format!("{r}/me/home"),
         format!("{r}/me/home/*"),
         format!("{r}/me/secrets"),
@@ -3401,20 +3403,25 @@ fn the_launch_carries_the_users_tailbus_folder() {
 }
 
 /// #426: `telchar __agent` uses the tailbus folder its service names; a
-/// service from before it names none, and the account's own home's
-/// default folder serves, never the agent's.
+/// service from before it names none, and tailbus's rules over the
+/// service's own variables and the account's own home serve, never the
+/// agent's home.
 #[test]
 fn an_agent_whose_service_names_no_tailbus_folder_uses_the_accounts() {
+    let none = |_: &str| None;
+    let account = Some(PathBuf::from("/Users/someone"));
     assert_eq!(
-        agent_tailbus_home(
-            Some(PathBuf::from("/srv/tb")),
-            Some(PathBuf::from("/Users/someone"))
-        ),
+        agent_tailbus_home(Some(PathBuf::from("/srv/tb")), &none, account.clone()),
         PathBuf::from("/srv/tb")
     );
     assert_eq!(
-        agent_tailbus_home(None, Some(PathBuf::from("/Users/someone"))),
+        agent_tailbus_home(None, &none, account.clone()),
         PathBuf::from("/Users/someone/.local/state/tailbus")
+    );
+    let tb = |k: &str| (k == "TAILBUS_HOME").then(|| std::ffi::OsString::from("/srv/svc-tb"));
+    assert_eq!(
+        agent_tailbus_home(None, &tb, account),
+        PathBuf::from("/srv/svc-tb")
     );
 }
 
