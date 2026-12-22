@@ -1542,6 +1542,17 @@ fn screen(
             "Refused: {why}. Name a repository on the first line as `repo: NAME` (and a worktree as `task: NAME`), or leave both out for {name}'s default."
         ));
     }
+    // A `repo:` or `task:` line below the first lines names nothing: one
+    // there was meant, so it's refused before any worktree, not run in
+    // the default repository (#436).
+    if let Some(text) = late_name_refusal(name, repos, m) {
+        log(format!(
+            "refused request {} from {}: a repo or task line after its first lines",
+            m.id(),
+            m.from()
+        ));
+        return Err(text);
+    }
     // Which repository, before anything else runs (D110).
     let target = match repos {
         Some(r) => match repo_target(r, m) {
@@ -1613,6 +1624,47 @@ async fn serve(s: &mut Session, ctx: &Ctx<'_>, m: Msg, stop: &mut Shutdown) -> S
         Ended::CalledOff => Served::CalledOff,
         Ended::Stopping => Served::Stopping,
     }
+}
+
+/// The refusal of a tailbus request that names no repository in its first
+/// lines but has a `repo:` or `task:` line further down
+/// ([`peer::late_name_line`], #436). With repositories: `Refused:`, the
+/// reason and the agent's repositories, as for one it doesn't have, then
+/// an example of the right form; with none, the refusal of a request that
+/// names one at the top. `None` when it isn't one (a local bus request
+/// names its repository in a field, so its body is only the request).
+fn late_name_refusal(name: &str, repos: Option<&RepoAgent>, m: &Msg) -> Option<String> {
+    let Msg::Tailbus(t) = m else {
+        return None;
+    };
+    if t.kind != peer::Kind::Request {
+        return None;
+    }
+    let named = m.named().ok()?;
+    if named.repo.is_some() {
+        return None;
+    }
+    let line = peer::late_name_line(&named.rest)?;
+    let Some(r) = repos else {
+        return Some(format!(
+            "Refused: {name} works in its own workspace and takes no repository or task."
+        ));
+    };
+    let why = format!(
+        "`repo:` and `task:` must be the first lines of the request, and {:?} comes after other text",
+        peer::clipped(&line, 80)
+    );
+    let example = r
+        .answers
+        .default_repository
+        .clone()
+        .or_else(|| r.answers.repositories.first().map(|x| x.name.clone()))
+        .unwrap_or_else(|| "NAME".into());
+    Some(format!(
+        "{} To name one, {}, for example:\n\nrepo: {example}\nFix the date test.",
+        agent_requests::refusal(&r.answers, &why),
+        peer::HOW_TO_NAME,
+    ))
 }
 
 /// The repository request `m` names, checked (D110); `Err` with the
@@ -1719,7 +1771,8 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
         wt.dir.display(),
         wt.branch
     ));
-    let note = agent_requests::progress_note(&r.answers, &t, &wt, r.home());
+    let note =
+        agent_requests::progress_note(&r.answers, &t, &wt, r.home(), matches!(m, Msg::Tailbus(_)));
     c.progress(&m, &note).await;
     // Its own asks: what would ask goes to this request's sender, whatever
     // else runs.
@@ -2362,6 +2415,104 @@ mod tests {
             ask: None,
             answer: None,
         })
+    }
+
+    /// #436: a `repo:` or `task:` line below a tailbus request's first
+    /// lines is refused: with the list and an example (the default, else
+    /// the first repository, else `NAME`) and the offending line cut to 80
+    /// characters, or, for an agent with no repositories, as a first-line
+    /// `repo:` is. A local bus request's body is only the request, and
+    /// another kind of tailbus message isn't screened for it.
+    #[test]
+    fn a_late_repo_line_is_refused_on_tailbus_only() {
+        use telchar_core::agents::{Answers, Repository};
+        use telchar_core::tailbus_peer::Kind;
+        let with = |body: &str| {
+            let mut m = tailbus_msg("t1", Kind::Request);
+            if let super::Msg::Tailbus(t) = &mut m {
+                t.body = body.into();
+            }
+            m
+        };
+        let agent = |default: Option<&str>, names: &[&str]| {
+            let mut a = Answers::new("worker");
+            for n in names {
+                a.add_repository(Repository::named_from(format!("/w/{n}").into()));
+            }
+            a.default_repository = default.map(str::to_string);
+            super::RepoAgent {
+                answers: a,
+                root: "/w/agents".into(),
+                homes: vec![],
+            }
+        };
+        let late = "Hi.\nrepo: beta\nLook";
+        let r = agent(Some("beta"), &["alpha", "beta"]);
+        let text = super::late_name_refusal("worker", Some(&r), &with(late)).unwrap();
+        assert!(
+            text.starts_with(
+                "Refused: `repo:` and `task:` must be the first lines of the request, and \"repo: beta\" comes after other text. worker works in: alpha, beta (default). To name one, put `repo: NAME` on the request's first line"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("\n\nrepo: beta\nFix the date test."),
+            "{text}"
+        );
+        // No default: the first repository; none at all: `NAME`.
+        let r = agent(None, &["alpha", "beta"]);
+        let text = super::late_name_refusal("worker", Some(&r), &with(late)).unwrap();
+        assert!(
+            text.ends_with("\n\nrepo: alpha\nFix the date test."),
+            "{text}"
+        );
+        let r = agent(None, &[]);
+        let text = super::late_name_refusal("worker", Some(&r), &with(late)).unwrap();
+        assert!(
+            text.ends_with("\n\nrepo: NAME\nFix the date test."),
+            "{text}"
+        );
+        // A long line is cut, on a character boundary.
+        let r = agent(Some("alpha"), &["alpha"]);
+        let long = format!("Hi.\nrepo: {}\nLook", "é".repeat(200));
+        let text = super::late_name_refusal("worker", Some(&r), &with(&long)).unwrap();
+        let quoted = format!("\"repo: {}…\"", "é".repeat(73));
+        assert!(text.contains(&quoted), "{text}");
+        assert!(!text.contains(&"é".repeat(74)), "{text}");
+        // No repositories: refused as a first-line `repo:` is.
+        assert_eq!(
+            super::late_name_refusal("worker", None, &with(late)).as_deref(),
+            Some("Refused: worker works in its own workspace and takes no repository or task.")
+        );
+        assert_eq!(
+            super::late_name_refusal("worker", None, &with("Look around")),
+            None
+        );
+        // Named at the top, or prose: not refused here.
+        for body in [
+            "repo: alpha\nHi.\nrepo: beta",
+            "Look around",
+            "Hi.\nTask: fix the flaky date test in utils.rs",
+            "Hi.\n```\nrepo: beta\n```",
+        ] {
+            assert_eq!(
+                super::late_name_refusal("worker", Some(&r), &with(body)),
+                None,
+                "{body:?}"
+            );
+        }
+        // A local bus request, or a tailbus message that isn't a request.
+        let mut bus = message("b1", super::BusKind::Request, 0);
+        if let super::Msg::Bus(b) = &mut bus {
+            b.body = late.into();
+        }
+        assert_eq!(super::late_name_refusal("worker", Some(&r), &bus), None);
+        assert_eq!(super::late_name_refusal("worker", None, &bus), None);
+        let mut notice = with(late);
+        if let super::Msg::Tailbus(t) = &mut notice {
+            t.kind = Kind::Notice;
+        }
+        assert_eq!(super::late_name_refusal("worker", Some(&r), &notice), None);
     }
 
     /// D126 with D125: tailbus messages wait in the same line as the local

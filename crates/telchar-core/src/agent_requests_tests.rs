@@ -971,10 +971,22 @@ fn the_note_and_the_frame_say_where_the_request_runs() {
     let w = world();
     let t = w.resolve(None).unwrap();
     let wt = w.open(None, None, "fix it").unwrap();
-    let note = progress_note(&w.answers, &t, &wt, Some(&w.base));
+    let note = progress_note(&w.answers, &t, &wt, Some(&w.base), false);
     assert!(
         note.starts_with(
             "Working in repo-a (~/work/repo-a), worker's default; name another with repo"
+        ),
+        "{note}"
+    );
+    assert!(
+        note.contains("worktree ~/data/agents/worker/worktrees/repo-a/fix-it on worker/fix-it"),
+        "{note}"
+    );
+    // On tailbus, with no `repo` field, it says how to name one (#436).
+    let note = progress_note(&w.answers, &t, &wt, Some(&w.base), true);
+    assert!(
+        note.starts_with(
+            "Working in repo-a (~/work/repo-a), worker's default; to name another, put `repo: NAME` on the request's first line"
         ),
         "{note}"
     );
@@ -988,7 +1000,7 @@ fn the_note_and_the_frame_say_where_the_request_runs() {
     let wt = w
         .open(Some(&w.b.join("src/deep").display().to_string()), None, "x")
         .unwrap();
-    let note = progress_note(&w.answers, &t, &wt, None);
+    let note = progress_note(&w.answers, &t, &wt, None, false);
     assert!(
         note.starts_with(&format!("Working in repo-b ({})", w.b.display())),
         "{note}"

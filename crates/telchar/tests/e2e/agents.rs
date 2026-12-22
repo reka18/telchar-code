@@ -320,6 +320,16 @@ async fn an_agent_with_repositories_works_in_a_worktree_of_the_one_named() {
         notes[0].starts_with("Working in alpha (~/code/alpha), worker's default"),
         "{notes:?}"
     );
+    // A local bus request names its repository in its field, so a
+    // `repo:` line in its body is only text (#436): the default, as before.
+    let (notes, r) = send(None, None, "Please.\nrepo: beta\nLook around").await;
+    assert_eq!(r, "Looked in alpha.");
+    assert!(
+        notes[0].starts_with(
+            "Working in alpha (~/code/alpha), worker's default; name another with repo,"
+        ),
+        "{notes:?}"
+    );
     // By name.
     let (notes, r) = send(Some("beta".into()), None, "Look here").await;
     assert_eq!(r, "Looked in beta.");

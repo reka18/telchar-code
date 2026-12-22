@@ -1337,6 +1337,115 @@ fn a_request_names_its_repository_and_task_in_its_first_lines() {
     assert_eq!(named("tasks: a list").unwrap().task, None);
 }
 
+/// #436: a `repo:` or `task:` line after the first lines names nothing,
+/// and is found (trimmed, in any case) so the request can be refused
+/// rather than run in the default repository; one in a fenced code block
+/// is the request's own text.
+#[test]
+fn a_repo_line_below_the_first_lines_is_found_outside_code_blocks() {
+    let late = |body: &str| late_name_line(&named(body).unwrap().rest);
+    // The issue's case: an introduction, then the repository.
+    assert_eq!(
+        late("Hi, a request for you.\nrepo: other\nFix it.").as_deref(),
+        Some("repo: other")
+    );
+    // Trimmed, any case, `task:` too, and after a `task:` header.
+    assert_eq!(
+        late("Please\n   REPO:  other  \ngo").as_deref(),
+        Some("REPO:  other")
+    );
+    assert_eq!(late("Please\n\tTask: t1\ngo").as_deref(), Some("Task: t1"));
+    assert_eq!(
+        late("task: t1\nPlease\nrepo: other").as_deref(),
+        Some("repo: other")
+    );
+    assert_eq!(late("Please\r\nrepo: x\r\n").as_deref(), Some("repo: x"));
+    // The first of several.
+    assert_eq!(late("a\ntask: t\nrepo: r").as_deref(), Some("task: t"));
+    // At the top it's a header, not a late line.
+    assert_eq!(late("repo: other\nFix it."), None);
+    assert_eq!(late("\n\nrepo: other\ntask: t\nFix it."), None);
+    assert_eq!(late("Fix it."), None);
+    assert_eq!(late(""), None);
+    // In a fenced code block, of backticks or tildes, it's ignored; after
+    // the block closes it counts again.
+    assert_eq!(late("Here:\n```\nrepo: other\n```\nFix it."), None);
+    assert_eq!(late("Here:\n```yaml\n  task: t\n```"), None);
+    assert_eq!(late("Here:\n~~~\nrepo: other\n~~~\nFix it."), None);
+    assert_eq!(
+        late("Here:\n```\nx\n```\nrepo: other").as_deref(),
+        Some("repo: other")
+    );
+    // A shorter or other fence doesn't close it; an unclosed one runs to
+    // the end.
+    assert_eq!(late("Here:\n````\n```\nrepo: a\n````\ngo"), None);
+    assert_eq!(late("Here:\n```\n~~~\nrepo: a\n```\ngo"), None);
+    assert_eq!(late("Here:\n```\nrepo: a"), None);
+    // Words that merely start the same, or mention it mid-line, are the
+    // request.
+    for body in [
+        "Fix it.\nrepository: other",
+        "Fix it.\nrepos: a, b",
+        "Fix it.\ntasks: a list",
+        "Fix it.\nthe repo: other one",
+        "Fix it.\n`repo: other`",
+        "Fix it.\n> repo: other",
+        "Fix it.\nrepo other",
+    ] {
+        assert_eq!(late(body), None, "{body:?}");
+    }
+    // A late `task:` counts only when it's one word, a task's name; prose
+    // after `Task:` is the request. A late `repo:` always counts.
+    for (body, found) in [
+        ("Hi.\ntask: fix-it", Some("task: fix-it")),
+        ("Hi.\nTASK:fix_it.2", Some("TASK:fix_it.2")),
+        ("Hi.\nTask: fix the flaky date test in utils.rs", None),
+        ("Hi.\nTask:\tfix\tit", None),
+        ("Hi.\nTask:", None),
+        ("Hi.\ntask:   ", None),
+        (
+            "Hi.\nTask: fix the date test\nrepo: beta",
+            Some("repo: beta"),
+        ),
+        (
+            "Hi.\nrepo: the beta one please",
+            Some("repo: the beta one please"),
+        ),
+        ("Hi.\nrepo:", Some("repo:")),
+    ] {
+        assert_eq!(late(body).as_deref(), found, "{body:?}");
+    }
+    // A backtick line with more backticks after its opening run is inline
+    // code, not a fence (CommonMark), so what follows still counts; a
+    // tilde fence may have backticks in its info string.
+    assert_eq!(
+        late("Hi.\n```make test``` then\nrepo: beta").as_deref(),
+        Some("repo: beta")
+    );
+    assert_eq!(
+        late("Hi.\n```sh `x`\nrepo: beta\n```").as_deref(),
+        Some("repo: beta")
+    );
+    assert_eq!(late("Hi.\n~~~ `x`\nrepo: beta\n~~~"), None);
+}
+
+/// #436: a sender's line echoed in a refusal is cut to `max` characters,
+/// on a character boundary, ending in `…`.
+#[test]
+fn a_line_echoed_back_is_clipped_on_a_character_boundary() {
+    assert_eq!(clipped("short", 80), "short");
+    let exact = "x".repeat(80);
+    assert_eq!(clipped(&exact, 80), exact);
+    let cut = clipped(&"x".repeat(81), 80);
+    assert_eq!(cut.chars().count(), 80);
+    assert!(cut.ends_with("x…"), "{cut}");
+    let wide = clipped(&"é🦀".repeat(100), 80);
+    assert_eq!(wide.chars().count(), 80);
+    assert!(wide.ends_with('…'), "{wide}");
+    assert_eq!(clipped("abc", 0), "…");
+    assert_eq!(clipped("", 0), "");
+}
+
 /// D126: what `telchar headless` reads of tailbus on this machine: its
 /// name from `tailbus status`, and the names live sessions hold here from
 /// `tailbus peers --json`.
