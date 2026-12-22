@@ -422,7 +422,10 @@ fn a_disconnected_mirror_keeps_its_events_and_says_hold_on_connect() {
     ));
     assert_eq!(m.subscribe(Some(("e1", 0))).events.len(), 2);
     m.release();
-    assert_eq!(seen.lock().unwrap().last(), Some(&Out::Release));
+    assert_eq!(
+        seen.lock().unwrap().last(),
+        Some(&Out::Release { stored: None })
+    );
     m.connect(Some(Arc::new(|_: &str, _| panic!("released"))));
 }
 

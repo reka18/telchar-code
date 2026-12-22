@@ -86,10 +86,44 @@ This session now shows on "My iPhone".
 With several phones paired, the session goes to all of them, and the line
 names each. The phone sees the new session straight away.
 
+**The phone follows the tab.** Once `/mobile` (or `/mobile pair`) has shown
+a tab's session on a phone, the phone follows that tab
+([D127](decisions/d127.md)): whatever session the tab shows next, with
+`/new`, a session picked in `/sessions`, `/fork`, or a session that gets a
+new id because it was deleted elsewhere, shows on the phone at once, and
+the terminal says so:
+
+```
+📱 now on My iPhone
+```
+
+The sessions the tab showed before stay on the phone, so it keeps the
+history. `/model`, an agent change and the other rebuilds keep the
+session's id, so they change nothing on the phone. `/mobile` follows only
+the phones it showed the session on: plain `/mobile` every paired phone,
+`/mobile pair` only the one it pairs.
+
+Following stops when the tab closes, when Telchar exits, or when the phone
+is revoked. With tabs on, `/new`, `/fork` and a session picked in
+`/sessions` open in a tab of their own: one opened from a tab a phone
+follows is followed too, so its session shows on the phone at once, with
+the same `📱 now on` line. A tab opened any other way (the one that takes
+the place of the last tab you close, a reopened tab) isn't followed until
+you type `/mobile` in it, and switching between open tabs shows nothing
+new on the phone. A new Telchar follows nothing until `/mobile` runs in it.
+
+A session shown on a phone that was never saved (nothing was sent in it)
+leaves the phone when the Telchar that has it open lets it go (the tab
+moves to another session, or closes), so an empty session from `/new`
+doesn't linger in the phone's list. Only that Telchar can say a session
+was never saved, since it knows its own session store: a Telchar that
+exits, or a gateway stopped or replaced, takes nothing away.
+
 Nothing else shows on the phone: not your other open sessions, and not a
-session you start later, until you type `/mobile` in it. A phone stays
-paired when every session is closed: it shows its sessions as closed, and
-one comes alive on the phone when you open it again.
+session you start in another tab or another Telchar, until you type
+`/mobile` there. A phone stays paired when every session is closed: it
+shows its sessions as closed, and one comes alive on the phone when you
+open it again.
 
 There's no watch-only pairing and no all-sessions pairing: a paired phone
 controls the sessions you showed it ([D62](../DECISIONLOG.md#d62),
@@ -357,7 +391,8 @@ The design's other settings (`notify`, `push_endpoint`, `terminal`,
 ## What a phone can and can't do yet
 
 **It can follow sessions.** A paired phone sees the sessions you showed it
-(the one you paired it from, and each one you typed `/mobile` in since) and
+(the one you paired it from, each one you typed `/mobile` in since, and
+each one a tab it follows showed next) and
 follows them live: your
 prompts, as you type them in the terminal, the model's answer as it
 streams, each tool call and its output, permission requests and questions
@@ -496,7 +531,10 @@ The audit log keeps every entry for at most 90 days, and by count
   ([D124](decisions/d124.md)), so one phone that floods can push out only
   its own record, never another's. A session a phone started is recorded
   as `grant_started`, the phone's own act, in this class; `grant_added`
-  is a grant you made at the terminal.
+  is a grant you made at the terminal. So are the automatic entries of a
+  phone following a tab ([D127](decisions/d127.md)): `grant_followed`, a
+  session the tab showed next, and `grant_dropped_unsaved`, the grants on
+  a session that was let go never saved.
 - **The gateway's own entries** (no device) keep the newest 10,000.
 
 A phone over a request limit adds one `rate_limited` entry (its detail

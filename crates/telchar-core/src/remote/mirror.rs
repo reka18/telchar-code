@@ -147,8 +147,9 @@ pub enum Out {
     Info { info: Value, busy: bool },
     /// An event, enveloped.
     Event(Value),
-    /// The process no longer holds it.
-    Release,
+    /// The process no longer holds it; with whether it's in the owner's
+    /// own session store, when the owner said (#448).
+    Release { stored: Option<bool> },
 }
 
 /// Where a connected mirror's [`Out`]s go.
@@ -269,6 +270,9 @@ struct State {
     /// The session's permission mode as `session_status` names it (D113),
     /// once the owner said.
     permission_mode: Option<String>,
+    /// Whether the session is in its owner's session store, once the
+    /// owner said (#448): only an owner knows its own store.
+    stored: Option<bool>,
 }
 
 pub struct Mirror {
@@ -397,6 +401,7 @@ impl Mirror {
                 released: false,
                 agents: 0,
                 permission_mode: None,
+                stored: None,
             }),
         }
     }
@@ -437,9 +442,27 @@ impl Mirror {
     pub fn release(&self) {
         let mut st = self.state.lock().unwrap();
         if let Some(o) = st.out.take() {
-            o(&self.session, Out::Release);
+            o(&self.session, Out::Release { stored: st.stored });
         }
         st.released = true;
+    }
+
+    /// Whether the session is in its owner's session store (#448): sent in
+    /// its info, and with its release, so the gateway can drop the grants
+    /// on one that was never saved.
+    pub fn stored(&self, stored: bool) {
+        let mut st = self.state.lock().unwrap();
+        if st.stored == Some(stored) {
+            return;
+        }
+        st.stored = Some(stored);
+        self.send(
+            &st,
+            Out::Info {
+                info: info_json(&st),
+                busy: st.busy,
+            },
+        );
     }
 
     /// Whether a turn is running.
@@ -1077,6 +1100,9 @@ fn info_json(st: &State) -> Value {
     v["agents"] = json!(st.agents);
     if let Some(m) = &st.permission_mode {
         v["permission_mode"] = json!(m);
+    }
+    if let Some(s) = st.stored {
+        v["stored"] = json!(s);
     }
     v
 }

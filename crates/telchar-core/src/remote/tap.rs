@@ -532,6 +532,8 @@ impl Hub {
             t.permission_mode(m.wire());
         }
         t.title(info.title);
+        // Whether it's in this process's store, for its release (#448).
+        t.stored(s.stored());
         // A session rebuilt after a stopped turn (an abort, a cancel, an
         // interrupt) has that turn in the store: snapshots cover it now.
         t.settled(s.stored_seq());
@@ -1606,6 +1608,9 @@ impl Tap {
                 *t.children.lock().unwrap() = Default::default();
                 t.calls.lock().unwrap().clear();
                 let a: Vec<Value> = photos.iter().map(Photo::info).collect();
+                // A turn stores its session (#448): from now on its release
+                // never says it wasn't saved, whatever happens to the turn.
+                t.mirror.stored(true);
                 t.mirror.turn_start_with(origin, text, client_id, a)
             }
             None => String::new(),
@@ -1671,6 +1676,14 @@ impl Tap {
     pub fn title(&self, title: Option<String>) {
         if let Some(t) = &self.0 {
             t.mirror.title(title);
+        }
+    }
+
+    /// Whether the session is in this process's session store (#448):
+    /// kept current, so its release says whether it was ever saved.
+    pub fn stored(&self, stored: bool) {
+        if let Some(t) = &self.0 {
+            t.mirror.stored(stored);
         }
     }
 
@@ -2147,7 +2160,10 @@ mod link {
                 json!({"op": "info", "session": session, "info": info, "busy": busy})
             }
             Out::Event(e) => json!({"op": "event", "session": session, "event": e}),
-            Out::Release => json!({"op": "release", "session": session}),
+            Out::Release { stored } => match stored {
+                Some(b) => json!({"op": "release", "session": session, "stored": b}),
+                None => json!({"op": "release", "session": session}),
+            },
         })
     }
 
