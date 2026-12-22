@@ -384,3 +384,97 @@ fn wrapped_assignments_nothing_uses_leave_the_folder_known() {
         assert!(a.directories.contains(&h), "{src}: {a:?}");
     }
 }
+
+/// More ways the line sets the variables or the folder: code run in
+/// this shell (`eval`, `trap`, a process substitution sourced), each
+/// command `find -exec` runs, attached option forms, `time`/`repeat`
+/// with no command after, wrappers the scan doesn't follow into, and
+/// wrappers that set `HOME` (or the folder) themselves.
+#[test]
+fn more_ways_of_setting_the_variables_count() {
+    for src in [
+        "eval HOME=/etc; cd; rm -rf passwd",
+        "eval \"HOME=/etc\"; cd",
+        "eval 'CDPATH=/etc'; cd ssh",
+        "builtin eval HOME=/etc; cd",
+        "trap 'HOME=/etc' DEBUG; cd; rm x",
+        "source <(echo HOME=/etc); cd; rm x",
+        ". <(echo HOME=/etc); cd",
+        "find . -exec env HOME=/etc sh -c 'cd; rm x' \\;",
+        "find . -execdir env -i HOME=/etc sh -c 'cd' +",
+        "find . -okdir nice env HOME=/etc sh -c 'cd' \\;",
+        "printf -vHOME /etc; cd; rm x",
+        "printf -vCDPATH /etc; cd ssh",
+        ": ${(P)${x}::=/etc}; cd",
+        ": ${(P)${x}:=/etc}; cd",
+        "time HOME=/etc; cd; rm x",
+        "time -p HOME=/etc; cd",
+        "repeat 1 HOME=/etc; cd",
+        "script -q /dev/null env HOME=/etc sh -c 'cd; rm x'",
+        "strace --env=HOME=/etc sh -c 'cd; rm x'",
+        "strace -EHOME=/etc sh -c 'cd'",
+        "sudo sh -c 'cd; rm -rf passwd'",
+        "sudo -i sh -c 'cd; rm x'",
+        "sudo --login sh -c 'cd'",
+        "sudo -H sh -c 'ls ~'",
+        "su - root -c 'cd; rm x'",
+        "su -l root -c 'cd'",
+        "su --login root -c 'cd'",
+        "runuser -l root -c 'cd'",
+        "doas sh -c 'cd; rm x'",
+    ] {
+        assert!(unknown(src), "{src:?}: {:?}", full(src));
+    }
+    // Caught before by another check, kept as guards.
+    for src in [
+        "printf -v HOME /etc; cd",
+        "print -v HOME /etc; cd",
+        "sudo -u root sh -c 'cd \"$HOME\"; rm x'",
+    ] {
+        assert!(unknown(src), "{src:?}: {:?}", full(src));
+    }
+}
+
+/// What sets none of them stays as it was: a name looked up, option
+/// arguments that name no variable, a function removed, a wrapper that
+/// sets `HOME` running nothing that uses it.
+#[test]
+fn neighbours_of_the_new_forms_leave_the_folder_known() {
+    for src in [
+        "command -v \"$x\"; make",
+        "command -V $x",
+        "command -pv \"$x\" && make",
+        "read -r -p \"$prompt\" ans; make",
+        "read -d \"$d\" x; make",
+        "read -t \"$t\" -u \"$fd\" x; make",
+        "read -rp\"$prompt\" ans; make",
+        "mapfile -d \"$d\" -n \"$n\" arr; make",
+        "readarray -O \"$o\" -s \"$s\" -u \"$fd\" arr; make",
+        "unset -f \"$f\"; make",
+        "sudo make install",
+        "sudo -u root HOME=x make",
+        "sudo -i make",
+        "su - root -c make",
+        "find . -exec env HOME=x make \\;",
+        "find . -name '*.rs' -exec grep -l x {} +",
+        "strace -EHOME=x make",
+        "strace --env=HOME=x make",
+        "time make",
+        "time HOME=x make",
+        "eval echo hi; make",
+        "trap 'rm -f tmp.txt' EXIT; make",
+        "script -q /dev/null make",
+    ] {
+        assert!(!unknown(src), "{src:?}: {:?}", full(src));
+    }
+    // Option arguments are skipped, the names they bind are not.
+    for src in [
+        "read -a \"$x\"; cd",
+        "read -ra\"$x\"; cd",
+        "read -p x \"$x\"; cd",
+        "mapfile -d , \"$x\"; cd",
+        "unset \"$x\"; cd",
+    ] {
+        assert!(unknown(src), "{src:?}: {:?}", full(src));
+    }
+}
