@@ -376,6 +376,12 @@ impl Runner {
     }
 
     fn make(&self, resume: Option<String>) -> Result<Session> {
+        self.make_as(resume, None)
+    }
+
+    /// [`Runner::make`], for a session not stored yet that keeps `id`
+    /// (#447). `None` gives a new one.
+    fn make_as(&self, resume: Option<String>, id: Option<String>) -> Result<Session> {
         self.fetch_bifrost_models();
         let mut s = Session::new(
             &self.loaded,
@@ -386,7 +392,7 @@ impl Runner {
                 resume,
                 title: None,
                 parent: None,
-                id: None,
+                id,
                 questioner: self.questioner.clone(),
                 mcp: Some(self.mcp.clone()),
             },
@@ -491,8 +497,9 @@ impl Runner {
         }
     }
 
-    /// Reload the current session from the store (or start fresh if it was
-    /// never saved), with this tab's agent and model. A rebuild for any
+    /// Reload the current session from the store (or, if it was never
+    /// saved, start it afresh under the same id), with this tab's agent
+    /// and model. A rebuild for any
     /// other reason than a choice (a stop, an undo) records nothing: the
     /// stored selection stays what was last chosen, here or in another
     /// process on the same session (#370).
@@ -513,7 +520,14 @@ impl Runner {
             .as_ref()
             .and_then(|db| db.get(&self.session_id).ok().flatten())
             .is_some();
-        let s = self.make(stored.then(|| self.session_id.clone()))?;
+        // One not stored yet (nothing sent) keeps its id, as Claude Code
+        // keeps its across `/model`: the phones it was shown on, its bus
+        // registration and whatever else is keyed on it follow it (#447).
+        let s = if stored {
+            self.make(Some(self.session_id.clone()))?
+        } else {
+            self.make_as(None, kept_id(&self.session_id))?
+        };
         if let Some(db) = db.filter(|_| stored && chosen) {
             let _ = db.set_selection(&s.id, &s.agent.id, &s.model_spec);
         }
@@ -4330,6 +4344,12 @@ fn first(bus: Option<u64>, tailbus: Option<u64>) -> Option<First> {
     }
 }
 
+/// The id a rebuilt session that isn't stored yet keeps: its own, unless
+/// there is none (before the first session is made).
+fn kept_id(current: &str) -> Option<String> {
+    (!current.is_empty()).then(|| current.to_string())
+}
+
 /// The limit on turns from other agents for session `id`, being installed
 /// with `fresh` (D125): the one kept for it when it is the same session
 /// rebuilt, else `fresh`, kept from now on.
@@ -4376,6 +4396,14 @@ mod relayed_limit_tests {
         }
         let other = carried_limit(&mut kept, "ses_b", fixed());
         assert_eq!(other.count(), 0);
+    }
+
+    /// #447: a rebuild of a session not stored yet keeps its id; with no
+    /// session yet there is none to keep.
+    #[test]
+    fn an_unstored_rebuild_keeps_the_id() {
+        assert_eq!(super::kept_id("ses_a").as_deref(), Some("ses_a"));
+        assert_eq!(super::kept_id(""), None);
     }
 
     /// D125: messages from other agents start in the order they came,
