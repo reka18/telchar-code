@@ -1033,7 +1033,8 @@ pub const HOW_TO_NAME: &str =
 /// A `repo:` or `task:` line that comes after the request's first lines,
 /// so names nothing (#436): the first line of `rest` (the body after the
 /// lines [`named`] read) that starts, trimmed and in any case, with
-/// `repo:` or `task:`, outside fenced code blocks (```` ``` ```` or
+/// `repo:`, or with `task:` and then one word (`fix-it`; "Task: fix the
+/// flaky test" is prose), outside fenced code blocks (```` ``` ```` or
 /// `~~~`). A sender that put one there meant it, so the request is
 /// refused rather than run in the default repository.
 pub fn late_name_line(rest: &str) -> Option<String> {
@@ -1051,18 +1052,39 @@ pub fn late_name_line(rest: &str) -> Option<String> {
                 continue;
             }
             None => {
-                if let Some(c) = ['`', '~'].into_iter().find(|&c| run(c) >= 3) {
+                // A backtick opener's info string has no backtick
+                // ("```make test``` then" is inline code, not a fence).
+                let opens = |c: char| {
+                    let n = run(c);
+                    n >= 3 && (c != '`' || !t[n..].contains('`'))
+                };
+                if let Some(c) = ['`', '~'].into_iter().find(|&c| opens(c)) {
                     fence = Some((c, run(c)));
                     continue;
                 }
             }
         }
         let lower = t.to_ascii_lowercase();
-        if lower.starts_with("repo:") || lower.starts_with("task:") {
+        let task_name = lower.strip_prefix("task:").is_some_and(|v| {
+            let v = v.trim();
+            !v.is_empty() && !v.contains(char::is_whitespace)
+        });
+        if lower.starts_with("repo:") || task_name {
             return Some(t.to_string());
         }
     }
     None
+}
+
+/// `s` cut to at most `max` characters (on a character boundary), ending
+/// in `…` when cut: a sender's line echoed back in a refusal.
+pub fn clipped(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// Whether a first line, lowercased, reads like a repository or task line

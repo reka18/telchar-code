@@ -1394,6 +1394,56 @@ fn a_repo_line_below_the_first_lines_is_found_outside_code_blocks() {
     ] {
         assert_eq!(late(body), None, "{body:?}");
     }
+    // A late `task:` counts only when it's one word, a task's name; prose
+    // after `Task:` is the request. A late `repo:` always counts.
+    for (body, found) in [
+        ("Hi.\ntask: fix-it", Some("task: fix-it")),
+        ("Hi.\nTASK:fix_it.2", Some("TASK:fix_it.2")),
+        ("Hi.\nTask: fix the flaky date test in utils.rs", None),
+        ("Hi.\nTask:\tfix\tit", None),
+        ("Hi.\nTask:", None),
+        ("Hi.\ntask:   ", None),
+        (
+            "Hi.\nTask: fix the date test\nrepo: beta",
+            Some("repo: beta"),
+        ),
+        (
+            "Hi.\nrepo: the beta one please",
+            Some("repo: the beta one please"),
+        ),
+        ("Hi.\nrepo:", Some("repo:")),
+    ] {
+        assert_eq!(late(body).as_deref(), found, "{body:?}");
+    }
+    // A backtick line with more backticks after its opening run is inline
+    // code, not a fence (CommonMark), so what follows still counts; a
+    // tilde fence may have backticks in its info string.
+    assert_eq!(
+        late("Hi.\n```make test``` then\nrepo: beta").as_deref(),
+        Some("repo: beta")
+    );
+    assert_eq!(
+        late("Hi.\n```sh `x`\nrepo: beta\n```").as_deref(),
+        Some("repo: beta")
+    );
+    assert_eq!(late("Hi.\n~~~ `x`\nrepo: beta\n~~~"), None);
+}
+
+/// #436: a sender's line echoed in a refusal is cut to `max` characters,
+/// on a character boundary, ending in `…`.
+#[test]
+fn a_line_echoed_back_is_clipped_on_a_character_boundary() {
+    assert_eq!(clipped("short", 80), "short");
+    let exact = "x".repeat(80);
+    assert_eq!(clipped(&exact, 80), exact);
+    let cut = clipped(&"x".repeat(81), 80);
+    assert_eq!(cut.chars().count(), 80);
+    assert!(cut.ends_with("x…"), "{cut}");
+    let wide = clipped(&"é🦀".repeat(100), 80);
+    assert_eq!(wide.chars().count(), 80);
+    assert!(wide.ends_with('…'), "{wide}");
+    assert_eq!(clipped("abc", 0), "…");
+    assert_eq!(clipped("", 0), "");
 }
 
 /// D126: what `telchar headless` reads of tailbus on this machine: its

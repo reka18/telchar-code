@@ -896,11 +896,14 @@ you choose it, per agent.
   nothing after it, a second `repo:`, `repository: app`, `repo = app`):
   it never quietly means the default. So is a request that names no
   repository in its first lines but has a line further down starting with
-  `repo:` or `task:` (in any case, after spaces), such as one after an
-  introduction: it's refused before any worktree is made, with the
-  reason, the list and an example of the right form. A line in a fenced
-  code block (```` ``` ```` or `~~~`) is the request's own text and
-  doesn't count. A request run in the default is told so in its progress
+  `repo:`, or with `task:` and a single word (`task: fix-it`), in any
+  case and after spaces, such as one after an introduction: it's refused
+  before any worktree is made, with the reason (the line, cut to 80
+  characters), the list and an example of the right form. `Task:`
+  followed by several words ("Task: fix the flaky date test") is prose,
+  and a line in a fenced code block (```` ``` ```` or `~~~`) is the
+  request's own text; neither counts. An agent with no repositories
+  refuses such a request as it does one naming a repository at the top. A request run in the default is told so in its progress
   note, with how to name another (`repo: NAME` as its first line). An agent with no repositories
   refuses a request that names a repository or a task, as on the local
   bus ([D110](decisions/d110.md)). Its sender is told where it works in a

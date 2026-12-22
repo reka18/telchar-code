@@ -607,6 +607,53 @@ async fn a_repo_line_below_the_first_lines_is_refused_not_run_in_the_default() {
     }
 }
 
+/// #436 for an agent with no repositories: a `repo:` line below the first
+/// lines is refused as a first-line one is, with no turn; prose after
+/// `Task:` (more than one word) is the request, and runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_repositories_a_late_repo_line_is_refused_and_task_prose_runs() {
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("Worker")
+            .always("prose", M::prompt("flaky date test"), Reply::text("Fixed."))
+            .always("late", M::prompt("Look there"), Reply::text("Looked.")),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let f = fake(
+        &e,
+        py,
+        &json!([
+            request("01N1", "Hi, a request for you.\nrepo: beta\nLook there"),
+            request("01N2", "Hi.\nTask: fix the flaky date test in utils.rs"),
+        ]),
+        &[],
+    );
+    let mut a = Answers::new("worker");
+    a.asks = agents::Asks::Auto;
+    let agent = run_agent(&e, a, json!({}), &f);
+    assert_eq!(
+        f.answer(&agent, "01N1").await,
+        "Refused: worker works in its own workspace and takes no repository or task."
+    );
+    assert_eq!(f.answer(&agent, "01N2").await, "Fixed.");
+    assert_eq!(m.by("late").len(), 0, "no turn for the refused one");
+    assert_eq!(m.by("prose").len(), 1, "{:?}", m.unmatched());
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+    assert!(
+        said.contains(
+            "refused request 01N1 from coord@far-mac: a repo or task line after its first lines"
+        ),
+        "{said}"
+    );
+}
+
 /// The agent's own config with no `remote`: a file outside the project to
 /// read, which asks.
 fn outside(e: &Env, text: &str) -> String {

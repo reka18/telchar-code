@@ -145,8 +145,9 @@ and why not. tailbus keeps no headless service of its own.
   `repo: NAME` and `task: NAME`, since tailbus has no field for them; none
   means its default ([On tailbus
   too](headless-agents.md#on-tailbus-too)). They must come first, before
-  any other text: a request with a `repo:` or `task:` line further down
-  (after an introduction, say) is refused, never run in the default, and
+  any other text: a request with a `repo:` line, or a one-word `task:`
+  line, further down (after an introduction, say) is refused, never run
+  in the default, and
   both that refusal and the progress note of a request run in the default
   say how to name one.
 - What would ask goes back to the request's sender as a tailbus `ask`, and
