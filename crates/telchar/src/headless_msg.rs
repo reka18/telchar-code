@@ -176,10 +176,12 @@ impl Carry {
         }
     }
 
-    /// A turn ended well: what failed before is old news (#451).
-    pub(crate) fn went_well(&self) {
+    /// A turn that started at `started` ended well: a failure said
+    /// before it started is old news (#451); one a request running beside
+    /// it said since stays.
+    pub(crate) fn went_well(&self, started: std::time::SystemTime) {
         if let Some(p) = &self.failures {
-            telchar_core::agents::clear_failure(p);
+            telchar_core::agents::clear_failure_before(p, started);
         }
     }
 
@@ -576,7 +578,12 @@ mod tests {
             read_failure(&file),
             Some(Failure::Request { reason: why.into() })
         );
-        c.went_well();
+        // A turn that started before the failure was said (one running
+        // beside it) leaves it.
+        c.went_well(std::time::SystemTime::UNIX_EPOCH);
+        assert!(read_failure(&file).is_some(), "said since that turn began");
+        // One that started after: cleared.
+        c.went_well(std::time::SystemTime::now());
         assert_eq!(read_failure(&file), None);
         let none = super::Carry {
             b: None,
@@ -584,7 +591,7 @@ mod tests {
             failures: None,
         };
         none.failed(why);
-        none.went_well();
+        none.went_well(std::time::SystemTime::now());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 

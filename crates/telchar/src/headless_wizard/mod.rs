@@ -221,6 +221,7 @@ async fn run_here(cwd: &Path, args: HeadlessArgs) -> Result<()> {
                             let name = w.a.name.clone();
                             if let Ok(l) = agents::Layout::new(&real.root, &name) {
                                 agents::clear_tailbus_status(&l.tailbus_status());
+                                agents::clear_failure(&l.last_failure());
                             }
                             w.service_started(agent_service::start(&places, &name, &runner));
                         }
@@ -449,6 +450,35 @@ pub(crate) struct Real {
     tailbus: Probe,
 }
 
+#[cfg(test)]
+impl Real {
+    /// A `Real` over the agents' folder `root` and home `home`, for the
+    /// user setup `user`, reading no one's config and asking no tailbus.
+    pub(crate) fn for_test(root: &Path, home: &Path, user: UserSetup) -> Real {
+        let scratch = home.join(format!(".scratch-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        Real {
+            root: root.to_path_buf(),
+            home: home.to_path_buf(),
+            cwd: home.to_path_buf(),
+            config_dir: home.join(".config/telchar"),
+            user,
+            user_dirs: UserDirs {
+                data: root.parent().unwrap_or(root).to_path_buf(),
+                state: home.join(".local/state/telchar"),
+                services: home.join("services"),
+                tailbus: home.join(".local/state/tailbus"),
+            },
+            scratch,
+            bifrost: RefCell::new(Vec::new()),
+            tailbus: Probe {
+                rx: std::sync::Mutex::new(None),
+                got: std::sync::Mutex::new(Some(None)),
+            },
+        }
+    }
+}
+
 impl Drop for Real {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.scratch);
@@ -644,11 +674,12 @@ pub(crate) fn saved_key(root: &Path, name: &str, provider: &str) -> Option<Strin
 /// Whether the Bifrost gateway of the agent's config `cfg` takes `model`
 /// with `key` (#451), when its list can't be fetched: the wizard's one
 /// small request ([`probe_body`], one token), sent where the agent's
-/// requests go. Refused when the gateway answers with an API error that
-/// refuses the key or the model (401, 403, 404); not checked when it
-/// can't say (the route itself refused, a 400 about the request, a 429,
-/// a 5xx, no answer), or for a model the gateway's OpenAI surface doesn't
-/// carry.
+/// requests for `model` go (its own `api` honoured). Refused when the
+/// gateway answers with an API error that refuses the model (403, 404);
+/// the key refused (a 401, or a 403 about the key alone) is its own
+/// outcome; not checked when it can't say (the route itself refused, a
+/// 400 about the request, a 429, a 5xx, no answer), or for a model the
+/// gateway's OpenAI surface doesn't carry.
 pub(crate) async fn probe_model(
     cfg: &config::Config,
     key: &str,
@@ -656,30 +687,27 @@ pub(crate) async fn probe_model(
 ) -> wizard::ModelCheck {
     use telchar_core::providers::bifrost;
     use wizard::ModelCheck;
-    let Some(urls) = cfg
-        .provider(bifrost::ID)
-        .and_then(|p| bifrost::urls(&p.settings, &cli_env()).ok().flatten())
-    else {
-        return ModelCheck::Unchecked("the gateway's URL isn't set".into());
+    // As the agent will send it: the model's own route, protocol and
+    // headers.
+    let mut m = match cfg.resolve_model(&format!("{}/{model}", bifrost::ID)) {
+        Ok(m) => m,
+        Err(e) => {
+            return ModelCheck::Unchecked(format!(
+                "couldn't work out where its requests go: {}",
+                crate::render::safe(&format!("{e:#}"))
+            ))
+        }
     };
-    let protocol = cfg
-        .resolve_model(&format!("{}/{model}", bifrost::ID))
-        .map(|m| m.provider.protocol)
-        .unwrap_or_else(|_| bifrost::protocol_for(model, None));
-    if protocol != telchar_ai::Protocol::OpenaiChat {
+    if m.provider.protocol != telchar_ai::Protocol::OpenaiChat {
         return ModelCheck::Unchecked(
             "the gateway sends it on its Anthropic surface, and Telchar checks an id there only against the gateway's list, which it couldn't fetch".into(),
         );
     }
-    let Ok(mut m) = cfg.resolve_model(&format!("{}/_", bifrost::ID)) else {
-        return ModelCheck::Unchecked("couldn't read the gateway's settings".into());
-    };
     m.provider.api_key = Some(key.to_string());
-    let root = match &urls.openai_override {
-        Some(r) => r.url.clone(),
-        None => urls.api.root(&urls.root),
-    };
-    let url = format!("{root}/chat/completions");
+    let url = format!(
+        "{}/chat/completions",
+        m.provider.base_url.trim_end_matches('/')
+    );
     let said =
         |body: &str| crate::render::safe(&telchar_ai::bifrost::gateway_message(body, Some(key)));
     match telchar_ai::bifrost::post_json(
@@ -701,8 +729,11 @@ pub(crate) async fn probe_model(
                 said(&body)
             ))
         }
+        Err(telchar_ai::Error::Status { status, body }) if key_refusal(status, &body) => {
+            ModelCheck::KeyRefused(format!("HTTP {status}: {}", said(&body)))
+        }
         Err(telchar_ai::Error::Status {
-            status: status @ (401 | 403 | 404),
+            status: status @ (403 | 404),
             body,
         }) => ModelCheck::Refused(format!("HTTP {status}: {}", said(&body))),
         Err(telchar_ai::Error::Status { status, body }) => ModelCheck::Unchecked(format!(
@@ -715,6 +746,14 @@ pub(crate) async fn probe_model(
             crate::render::safe(&telchar_ai::bifrost::redact(&e.to_string(), Some(key)))
         )),
     }
+}
+
+/// Whether a gateway's API error `status` with `body` refuses the key, not
+/// the model (#451): a 401, or a 403 whose message is about the key and
+/// doesn't name a model.
+pub(crate) fn key_refusal(status: u16, body: &str) -> bool {
+    let said = telchar_ai::bifrost::gateway_message(body, None).to_lowercase();
+    status == 401 || (status == 403 && said.contains("key") && !said.contains("model"))
 }
 
 /// The body of the wizard's one small request on each route (#405): one
@@ -950,12 +989,19 @@ impl Backend for Real {
             return ModelCheck::Unchecked("no model given".into());
         };
         if pid != bifrost::ID {
-            // The models the step offers for it, when there are any.
+            // The model the agent runs now, or one the step offers for it.
+            // The list is Telchar's own catalog, not the provider's answer,
+            // so an id it lacks (a new model, an alias) isn't refused: it's
+            // not checked, and the review says so.
+            let saved = agents::load(&self.root, &a.name).ok();
+            if saved.is_some_and(|s| s.provider == a.provider && s.model == a.model) {
+                return ModelCheck::Listed;
+            }
             return match self.models(a, cred) {
                 Ok(rows) if rows.iter().any(|r| &r.id == model) => ModelCheck::Listed,
-                Ok(rows) if !rows.is_empty() => {
-                    ModelCheck::Refused(format!("{pid} doesn't list {model}"))
-                }
+                Ok(rows) if !rows.is_empty() => ModelCheck::Unchecked(format!(
+                    "Telchar's list of {pid}'s models doesn't have it, and Telchar can't ask {pid} before saving"
+                )),
                 _ => ModelCheck::Unchecked(format!(
                     "Telchar has no list of {pid}'s models to check it against"
                 )),

@@ -74,6 +74,9 @@ pub enum ModelCheck {
     Answered,
     /// The provider refused it: what it said. The step doesn't take it.
     Refused(String),
+    /// The provider refused the key, not the model: what it said. The
+    /// step doesn't take it, and points to re-entering the key.
+    KeyRefused(String),
     /// It couldn't be checked: why. The step takes it, and the review
     /// says so.
     Unchecked(String),
@@ -1509,6 +1512,10 @@ impl Wizard {
         w.start = self.start.clone();
         w.draft_answered = true;
         w.drafted = Some(d.answers.name.clone());
+        w.model_check = d
+            .unchecked
+            .clone()
+            .map(|(m, why)| (m, ModelCheck::Unchecked(why)));
         if self.to_review {
             w.open_repositories(b);
         }
@@ -1565,12 +1572,17 @@ impl Wizard {
             self.drafted = None;
         }
         let (step, _) = self.step();
-        let d = Draft::new(
+        let mut d = Draft::new(
             self.mode == Mode::Update,
             step,
             self.screen.title(),
             &self.a,
         );
+        // A model id that couldn't be checked stays said (#451).
+        d.unchecked = match &self.model_check {
+            Some((m, ModelCheck::Unchecked(why))) => Some((m.clone(), why.clone())),
+            _ => None,
+        };
         if b.keep_draft(&d).is_ok() {
             self.drafted = Some(name);
         }
@@ -1713,16 +1725,12 @@ impl Wizard {
                     // checked, the review says so.
                     let check = b.check_model(&self.a, &self.main_cred(b).0);
                     let model = self.a.model.clone().unwrap_or_default();
-                    if let ModelCheck::Refused(why) = &check {
+                    if let Some(said) = refusal(&check, &model, true) {
                         self.quick = false;
                         self.history.push(self.screen);
                         self.enter(b, Screen::Model);
                         self.keep_draft(b);
-                        self.note = format!(
-                            "The provider refused the answers file's model {}: {}. Choose or type another.",
-                            crate::render::safe(&model),
-                            shown_error(why)
-                        );
+                        self.note = said;
                         return;
                     }
                     self.model_check = Some((model, check));
@@ -2623,12 +2631,8 @@ impl Wizard {
                     a.model = Some(chosen.clone());
                     b.check_model(&a, &self.main_cred(b).0)
                 };
-                if let ModelCheck::Refused(why) = &check {
-                    self.note = format!(
-                        "The provider refused {}: {}. Check the id; typing replaces it.",
-                        crate::render::safe(&chosen),
-                        shown_error(why)
-                    );
+                if let Some(said) = refusal(&check, &chosen, false) {
+                    self.note = said;
                     self.selected = true;
                     return Action::None;
                 }
@@ -4527,6 +4531,27 @@ impl Wizard {
     pub fn draw(&self, f: &mut Frame, b: &dyn Backend) {
         let p = Paragraph::new(self.lines(b)).wrap(ratatui::widgets::Wrap { trim: false });
         f.render_widget(p, f.area());
+    }
+}
+
+/// What the model step says when `check` refuses `model` (#451), from an
+/// answers file (`from_file`) or typed; `None` when it doesn't.
+pub fn refusal(check: &ModelCheck, model: &str, from_file: bool) -> Option<String> {
+    let model = crate::render::safe(model);
+    match check {
+        ModelCheck::Refused(why) if from_file => Some(format!(
+            "The provider refused the answers file's model {model}: {}. Choose or type another.",
+            shown_error(why)
+        )),
+        ModelCheck::Refused(why) => Some(format!(
+            "The provider refused {model}: {}. Check the id; typing replaces it.",
+            shown_error(why)
+        )),
+        ModelCheck::KeyRefused(why) => Some(format!(
+            "The provider refused the key, not the model ({}): re-enter the key (Esc back to the key step), then choose the model again.",
+            shown_error(why)
+        )),
+        _ => None,
     }
 }
 

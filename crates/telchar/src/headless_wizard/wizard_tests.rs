@@ -4557,3 +4557,68 @@ fn an_answers_files_model_is_checked_before_the_review() {
     assert_eq!(w.screen, Screen::Review, "{}", w.note);
     assert!(!w.review(&b).iter().any(|l| l.contains("NOT CHECKED")));
 }
+
+/// #451: the key refused (not the model) stops the model step too, typed
+/// or from an answers file, pointing to re-entering the key.
+#[test]
+fn a_refused_key_stops_the_model_step_and_points_to_the_key() {
+    let mut b = fake();
+    let a = gateway_agent(&mut b, "fireworks/glm-5.3");
+    let mut w = to_failed_list(&b, &a);
+    while w.list_choices()[w.cursor] != ListChoice::TypeId {
+        press(&mut w, &b, KeyCode::Down);
+    }
+    enter(&mut w, &b);
+    *b.check.borrow_mut() = ModelCheck::KeyRefused("HTTP 401: invalid virtual key".into());
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Model);
+    assert!(
+        w.note.contains("refused the key, not the model") && w.note.contains("re-enter the key"),
+        "{}",
+        w.note
+    );
+    // From an answers file: the same.
+    let b = fake();
+    *b.check.borrow_mut() = ModelCheck::KeyRefused("HTTP 401: invalid virtual key".into());
+    let mut given = Answers::new("worker");
+    given.provider = Some("gateway".into());
+    given.model = Some("m-old".into());
+    let mut w = Wizard::from_file(&b, given, None);
+    typed(&mut w, &b, "sk-SECRET");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+    assert!(w.note.contains("re-enter the key"), "{}", w.note);
+}
+
+/// #451: a model id that couldn't be checked stays said in the draft: a
+/// resumed draft's review still says NOT CHECKED.
+#[test]
+fn a_resumed_draft_keeps_the_not_checked_line() {
+    let mut b = fake();
+    b.offer_drafts = true;
+    let a = gateway_agent(&mut b, "fireworks/glm-5.3");
+    let mut w = to_failed_list(&b, &a);
+    while w.list_choices()[w.cursor] != ListChoice::TypeId {
+        press(&mut w, &b, KeyCode::Down);
+    }
+    enter(&mut w, &b);
+    *b.check.borrow_mut() = ModelCheck::Unchecked("the gateway answered HTTP 503: down".into());
+    typed(&mut w, &b, "fireworks/glm-5.4");
+    enter(&mut w, &b);
+    assert_ne!(w.screen, Screen::Model, "{}", w.note);
+    assert!(draft_text(&b, "worker").contains("uncheckedModel"));
+    // Left, then resumed.
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    assert!(w.offer.is_some());
+    press(&mut w, &b, KeyCode::Char('y'));
+    assert_eq!(w.a.model.as_deref(), Some("fireworks/glm-5.4"));
+    let review = w.review(&b);
+    let line = review
+        .iter()
+        .find(|l| l.contains("NOT CHECKED"))
+        .unwrap_or_else(|| panic!("{review:?}"));
+    assert!(
+        line.contains("fireworks/glm-5.4") && line.contains("HTTP 503: down"),
+        "{line}"
+    );
+}

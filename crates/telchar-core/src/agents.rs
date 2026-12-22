@@ -3332,6 +3332,18 @@ pub fn clear_failure(path: &Path) {
     }
 }
 
+/// Forget what went wrong at `path` only when it was said before `t`
+/// (#451): a request that ends well clears a failure from before it
+/// started, never one a request running beside it said since.
+pub fn clear_failure_before(path: &Path, t: std::time::SystemTime) {
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !m.is_dir() && m.modified().is_ok_and(|w| w <= t) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// How `telchar __agent` runs an agent: the environment it sets and
 /// removes, the folder, and the headless session's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -54,7 +54,8 @@ failure, its row says so too, cut short, as the agent says it:
 `! a request failed: REQUEST from SENDER: WHY (l shows its log)` or
 `! it stopped: WHY`. The request's sender was answered with the same
 reason (*The session couldn't finish this request: …*). It's gone once a
-request's turn ends well, and when the agent starts again. The keys:
+request that started after it ends well, and when the agent is saved
+or starts again. The keys:
 
 | Key | What it does |
 |---|---|
@@ -215,18 +216,24 @@ asked as usual.
      offers *re-enter the key*, *try again* and *type the model's id*;
      nothing typed or pasted goes in as the model until you choose the
      last, which shows the current id selected (typing replaces it,
-     Enter keeps it). A typed id is checked before it's taken: against
-     the provider's list when it can be fetched, else, on a gateway,
-     with one small request (one token) where the agent's requests go.
-     An id the provider refuses (its key may not use the model, or it
-     has no such model) isn't taken: the step says what the provider
-     answered, and the id is selected to type over. When it can't be
-     checked (another provider with no list, the gateway busy or
-     unreachable, a 400 about the request itself), it's taken, and the
-     step and the review say plainly that it wasn't checked, with the id
-     in full. A model given in an `--answers` file is checked the same
-     way before the review: one the provider refuses stops at the model
-     step with what it said;
+     Enter keeps it). A typed id is checked before it's taken. On a
+     gateway: against its list when it can be fetched, else with one
+     small request (one token) where the agent's requests for that model
+     go (its own `api` honoured). An id the gateway refuses (its key may
+     not use the model, or it has no such model) isn't taken: the step
+     says what the gateway answered, and the id is selected to type
+     over. A refused key (a 401, or a 403 about the key) isn't taken
+     either, and the step says to re-enter the key. Another provider's
+     id is checked against Telchar's own list of its models, which is
+     no answer from the provider: an id on it, or the model the agent
+     runs now, is taken as checked, and any other is taken unchecked.
+     When an id can't be checked (an id that list lacks, no list, the
+     gateway busy or unreachable, a 400 about the request itself), it's
+     taken, and the step and the review say plainly that it wasn't
+     checked, with the id in full; a resumed draft keeps saying so. A
+     model given in an `--answers` file is checked the same way before
+     the review: one refused stops at the model step with what the
+     provider said;
    - for Bifrost, with a key (given here, or the one it has) and no
      `openaiBaseURL` set, its
      API route: the wizard sends the chosen model one small request (one
@@ -404,7 +411,7 @@ Each agent lives in `agents/NAME` in Telchar's data folder
 | `workspace/` | Where it works when it has no repositories. |
 | `worktrees/` | Git worktrees of its repositories, one per task, each on a branch of its own: `worktrees/REPO/TASK`, `REPO` being the repository's name in its list. (An agent saved by an older Telchar made them directly in `worktrees/`; `telchar headless sign` finds both.) |
 | `agent.log` | Its service's output. |
-| `last-failure.json` | Why its last request's turn failed, or why it stopped, for the dashboard; removed once a turn ends well, and when it starts. |
+| `last-failure.json` | Why its last request's turn failed, or why it stopped, for the dashboard; removed once a request that started after it ends well, and when it is saved or starts. |
 
 Every folder is readable only by you (0700) and every file too (0600).
 Telchar never writes any of it through a symlink: each folder must be a

@@ -1898,6 +1898,7 @@ async fn run_turn(
         log(read_already(m));
         return Ended::Done(());
     }
+    let started = std::time::SystemTime::now();
     let mut sink = Quiet;
     asks.begin(m);
     let cancels = asks.cancels();
@@ -1930,7 +1931,7 @@ async fn run_turn(
                     // `request_failed`); the dashboard says so too (#451).
                     c.failed(&format!("{} from {}: {e:#}", m.id(), m.from()));
                 }
-                Ok(()) => c.went_well(),
+                Ok(()) => c.went_well(started),
             }
             c.ack(m).await;
             cancels.forget(m.carrier(), m.id());

@@ -316,8 +316,10 @@ impl Sys for Agents<'_> {
         }
         a.tailbus = on;
         agents::save_answers(&layout, &a)?;
-        // It says again whether it got on (#426).
+        // It says again whether it got on (#426), and what goes wrong
+        // once it restarts (#451).
         agents::clear_tailbus_status(&layout.tailbus_status());
+        agents::clear_failure(&layout.last_failure());
         let st = agent_service::status(&self.places, name, self.runner);
         if st.installed {
             let spec = agent_service::Spec::for_agent(&a, &layout, self.user_dirs.clone())?;
