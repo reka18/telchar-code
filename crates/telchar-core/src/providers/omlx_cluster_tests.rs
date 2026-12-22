@@ -1000,12 +1000,13 @@ fn a_listener_is_known_by_its_pid() {
 /// A fake `lsof` in `dir` that does what the file `lsof-mode` there says,
 /// counting its calls in `calls`: `fail` (an error, always), `fail N` (an
 /// error for the first N calls), `slow` (never answers, nor does the child
-/// it starts; both pids go to `slow-pids`), `nonzero` (the answer, exit
+/// it starts; both pids go to `slow-pids`, as `lsof <pid>` and
+/// `child <pid>`), `nonzero` (the answer, exit
 /// 1), `extra` (the answer and pid 1), `extra N` (that for the first N
 /// calls), `flood` (the answer, 20000 times). The answer is the file
-/// `answer` there if there is one (see [`lsof_answer`]), else the last
-/// line of the file `answer-last-of` names if there is one (see
-/// [`lsof_answer_last_line`]), else the real lsof's.
+/// `answer` there if there is one (see [`lsof_answer`]), else the fake
+/// ssh's started last if the file `answer-ssh` is there (see
+/// [`lsof_answer_last_ssh`]), else the real lsof's.
 ///
 /// Issue #442: a call is recorded first, and a slow one's pids next, with
 /// shell builtins only, so a fake stopped at a short timeout has already
@@ -1022,11 +1023,16 @@ here=${0%/*}
 echo x >> "$here/calls"
 mode=
 if [ -f "$here/lsof-mode" ]; then read -r mode < "$here/lsof-mode"; fi
-if [ "$mode" = slow ]; then echo $$ >> "$here/slow-pids"; /bin/sleep 30 & echo $! >> "$here/slow-pids"; wait; exit 0; fi
+if [ "$mode" = slow ]; then echo "lsof $$" >> "$here/slow-pids"; /bin/sleep 30 & echo "child $!" >> "$here/slow-pids"; wait; exit 0; fi
 n=$(wc -l < "$here/calls" | tr -d ' ')
 answer() {
   if [ -f "$here/answer" ]; then cat "$here/answer"
-  elif [ -f "$here/answer-last-of" ]; then tail -n 1 "$(cat "$here/answer-last-of")"
+  elif [ -f "$here/answer-ssh" ]; then
+    ssh=$(cat "$here/answer-ssh")
+    port=$(tail -n 1 "$ssh/spawns" | cut -d: -f2)
+    for a in "$@"; do
+      if [ "$a" = "-iTCP@127.0.0.1:$port" ]; then tail -n 1 "$ssh/pids"; fi
+    done
   else /usr/sbin/lsof "$@"; fi
 }
 case "$mode" in
@@ -1063,13 +1069,14 @@ fn lsof_answer(dir: &Path, pids: &[u32]) {
     std::fs::write(dir.join("answer"), out).unwrap();
 }
 
-/// Makes the fake lsof in `dir` answer the last line of `file`, whatever
-/// listens on the port: [`lsof_answer`] for a pid known only once a test's
-/// code has started it (the fake ssh writes its pid to a file before it
-/// listens).
+/// Makes the fake lsof in `dir` answer, about the port of the fake ssh in
+/// `ssh_dir` started last, that ssh's pid, whatever listens there, and
+/// nothing about any other port: [`lsof_answer`] for a pid known only once
+/// a test's code has started it (the fake ssh writes its forward and pid
+/// before it listens).
 #[cfg(target_os = "macos")]
-fn lsof_answer_last_line(dir: &Path, file: &Path) {
-    std::fs::write(dir.join("answer-last-of"), file.to_str().unwrap()).unwrap();
+fn lsof_answer_last_ssh(dir: &Path, ssh_dir: &Path) {
+    std::fs::write(dir.join("answer-ssh"), ssh_dir.to_str().unwrap()).unwrap();
 }
 
 #[cfg(target_os = "macos")]
@@ -1210,12 +1217,21 @@ fn a_slow_lsof_is_stopped_and_cant_tell() {
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
     assert_eq!(lsof_calls(d.path()), 2, "asked once more");
-    let pids: Vec<u32> = std::fs::read_to_string(d.path().join("slow-pids"))
-        .unwrap()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    assert_eq!(pids.len(), 4, "two lsofs, each with a child");
+    // Each lsof records itself first, then its child: one stopped between
+    // starting the child and recording it leaves the child unrecorded, but
+    // stopped all the same (its process group is).
+    let recorded = std::fs::read_to_string(d.path().join("slow-pids")).unwrap();
+    let pid_of = |kind: &str| -> Vec<u32> {
+        recorded
+            .lines()
+            .filter_map(|l| l.strip_prefix(kind))
+            .filter_map(|p| p.trim().parse().ok())
+            .collect()
+    };
+    let (lsofs, children) = (pid_of("lsof "), pid_of("child "));
+    assert_eq!(lsofs.len(), 2, "two lsofs: {recorded}");
+    assert!(children.len() <= 2, "{recorded}");
+    let pids: Vec<u32> = lsofs.into_iter().chain(children).collect();
     let mut left = pids.clone();
     for _ in 0..40 {
         left.retain(|p| runs(*p));
@@ -1261,11 +1277,11 @@ async fn a_tunnel_lsof_cant_check_never_gets_the_key_or_a_second_ssh() {
     let head = peer("node-h", "head-mac", 8000, &["192.0.2.10"]);
     let c = config_with(&[]);
     let pids = d.path().join("pids");
-    // Issue #441: the fake answers the fake ssh started last, whatever the
-    // real lsof would name (a child of another test, between its fork and
+    // Issue #441: the fake answers the fake ssh started last, about its
+    // port, whatever the real lsof would name (a child of another test, between its fork and
     // exec, can hold the listener too), so only the fake's mode tells the
     // cases below apart.
-    lsof_answer_last_line(&lsof_dir, &pids);
+    lsof_answer_last_ssh(&lsof_dir, d.path());
     // The fake ssh that run, once a stopped one had a moment to go.
     let live = |want: usize| {
         let pids = pids.clone();
