@@ -283,8 +283,6 @@ fields (a value with spaces is quoted):
 | `closed` | `id`, `why=flood`: a paired device sent more than 600 refused requests in a minute, so its connections were closed with code 4, and new ones are for a minute (each with its `refused why=flood` line, one a minute). Counts towards the 50 lines a minute. |
 | `settings_unreadable` | `why`: the settings file couldn't be read for the moment (out of file descriptors or memory, or the read was interrupted). It keeps running on the settings it last read and tries again every 2 seconds. Once until they're read again. A file that's missing, can't be opened for another reason, or reads but won't parse (a syntax error, say) stops the gateway instead (`stopped why="the settings couldn't be read: …"`). |
 | `settings_read` | The settings could be read again after a `settings_unreadable`. |
-| `fd_reserve_released` | `why`: the gateway ran out of file descriptors (a control connection it couldn't accept, a settings read, a DNS lookup), so it let go of the few it keeps in reserve, for whatever needs one next ([#438](https://github.com/reka18/telchar-code/issues/438)). Once until it takes them back. |
-| `fd_reserve_retaken` | Descriptors were to be had again (at least 5 seconds later), and it took its reserve back. |
 | `registration_restored` | `was` (`missing`, or `not_ours`: another gateway's): the gateway put its registration back ([#427](https://github.com/reka18/telchar-code/issues/427)). |
 | `registration_unwritable` | `was`, `why`: it couldn't. |
 | `socket_restored` | Its control socket was gone, or another gateway's registration stood in its place, and it bound it again. |

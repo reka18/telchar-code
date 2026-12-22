@@ -749,9 +749,6 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
     // Its pid in the lock, so a gateway nothing can reach any more (its
     // registration gone) can still be found and replaced (#427).
     write_lock_pid(&lock);
-    // Out of descriptors, it lets a few go, and the network monitor's
-    // fallback is warmed up so it doesn't crash then (#438).
-    let _ = tokio::task::spawn_blocking(super::fds::start).await;
     let _ = std::fs::remove_file(opts.dir.join(control::ERROR_FILE));
     let key =
         super::key::load_or_create(&opts.key).map_err(|e| io::Error::other(format!("{e:#}")))?;
@@ -986,20 +983,6 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                     last_summary = Instant::now();
                     summarise(&state);
                 }
-                // The descriptor reserve (#438): taken back once
-                // descriptors are to be had, and each change logged once.
-                let reserve = super::fds::reserve();
-                if reserve.released() {
-                    reserve.retake();
-                }
-                for e in reserve.events() {
-                    match e {
-                        super::fds::Event::Released(why) => {
-                            log.line("fd_reserve_released", &[("why", why)]);
-                        }
-                        super::fds::Event::Retaken => log.line("fd_reserve_retaken", &[]),
-                    }
-                }
                 if last_prune.elapsed() >= Duration::from_secs(24 * 60 * 60) {
                     last_prune = Instant::now();
                     let log = log.clone();
@@ -1066,9 +1049,6 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                             }
                             Ok(_) => break "remote.enabled was turned off".into(),
                             Err(e) if e.transient() => {
-                                if let super::settings::LoadError::Read(_, e) = &e {
-                                    super::fds::saw(e);
-                                }
                                 if settings_failed.is_none() {
                                     let e = e.to_string();
                                     log.line("settings_unreadable", &[("why", e.clone())]);
@@ -1093,12 +1073,10 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
             accepted = listener.accept() => {
                 let stream = match accepted {
                     Ok((stream, _)) => stream,
-                    Err(e) => {
+                    Err(_) => {
                         // Out of descriptors (#413), say: the connection
                         // waits, and the socket stays ready, so trying
                         // again at once would spin. A pause, then again.
-                        // The reserve goes, if it was that (#438).
-                        super::fds::saw(&e);
                         accept_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tokio::time::sleep(ACCEPT_PAUSE).await;
                         continue;

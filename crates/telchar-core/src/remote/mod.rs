@@ -16,8 +16,6 @@
 //!   claim's answer gives.
 //! - [`store`]: `remote.db`, the devices, their grants and the audit log.
 //! - [`gateway`]: the gateway process and its endpoint.
-//! - [`fds`]: the gateway's guard for when it runs out of file descriptors
-//!   (#438).
 //! - [`control`]: the gateway's local socket, which `telchar remote …`
 //!   and `/mobile` use.
 //! - [`watchdog`]: when a session starts a gateway that's gone (D85).
@@ -56,8 +54,6 @@ pub mod client;
 pub mod control;
 #[cfg(feature = "remote")]
 pub mod dns;
-#[cfg(feature = "remote")]
-pub mod fds;
 #[cfg(feature = "remote")]
 pub mod frames;
 #[cfg(feature = "remote")]

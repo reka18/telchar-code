@@ -2472,10 +2472,9 @@ fn the_files_limit_is_raised_never_lowered() {
 /// Out of file descriptors (#413), in a child process of its own so the
 /// tests' own limit is never touched: the settings can't be read, yet the
 /// gateway keeps running (logging it once), and a control connection it
-/// can't accept doesn't make it spin; it lets its descriptor reserve go,
-/// and takes it back once descriptors are back (#438); it reads the
-/// settings again then; out of them once more and asked to stop, it
-/// stops, and its `stopped` line is in the log.
+/// can't accept doesn't make it spin; once descriptors are back it reads
+/// them again; out of them once more and asked to stop, it stops, and its
+/// `stopped` line is in the log.
 #[test]
 fn out_of_file_descriptors_the_gateway_runs_on_and_logs_its_stop() {
     const NAME: &str =
@@ -2494,19 +2493,19 @@ fn out_of_file_descriptors_the_gateway_runs_on_and_logs_its_stop() {
     in_child(NAME, CHILD);
 }
 
-/// Out of file descriptors on macOS, the interfaces' localized names (what
-/// netdev falls back to when it can't open the SystemConfiguration file,
-/// as iroh's network monitor has it do) are read without a crash once a
-/// gateway has started (#438). Without the warm-up at its start, this
-/// child dies of SIGSEGV.
+/// Out of file descriptors on macOS, listing the network interfaces (as
+/// iroh's network monitor does on every network change) returns instead of
+/// crashing (#438): netdev before 0.48.1 couldn't open the
+/// SystemConfiguration file then and fell back to an Apple call that
+/// dereferences null (SIGSEGV); 0.48.1 skips that fallback when out of
+/// descriptors (shellrow/netdev#202). In a child process of its own.
 #[cfg(target_os = "macos")]
 #[test]
-fn out_of_file_descriptors_the_interface_names_dont_crash() {
+fn out_of_file_descriptors_listing_the_interfaces_doesnt_crash() {
     const NAME: &str =
-        "remote::remote_tests::out_of_file_descriptors_the_interface_names_dont_crash";
-    const CHILD: &str = "TELCHAR_TEST_EMFILE_SC_CHILD";
+        "remote::remote_tests::out_of_file_descriptors_listing_the_interfaces_doesnt_crash";
+    const CHILD: &str = "TELCHAR_TEST_EMFILE_NETDEV_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        super::fds::start();
         let (_, hard) = gateway::files_limit().unwrap();
         let low = libc::rlimit {
             rlim_cur: 128,
@@ -2516,13 +2515,9 @@ fn out_of_file_descriptors_the_interface_names_dont_crash() {
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
         let taken = std::sync::Mutex::new(Vec::new());
         Exhaust::take_all(&taken);
-        // The reserve's descriptors let go, and taken too, as anything
-        // else out of them would.
-        assert!(super::fds::reserve().release("test"));
-        Exhaust::take_all(&taken);
         assert!(std::fs::File::open("/dev/null").is_err());
         for _ in 0..3 {
-            assert!(super::fds::sc::interface_names() > 0);
+            assert!(!netdev::get_interfaces().is_empty());
         }
         drop(taken);
         println!("CHILD-OK");
@@ -2682,13 +2677,6 @@ async fn out_of_descriptors_child() {
     // Several settings checks, all failing, and a second of failed accepts.
     tokio::time::sleep(gateway::SETTINGS_EVERY * 3).await;
     assert!(!gw.task.is_finished(), "the gateway stopped");
-    // It let its reserve go (#438). (The log can't be read till there
-    // are descriptors again.)
-    until_true("the reserve was let go", || {
-        super::fds::reserve().released()
-    })
-    .await;
-    assert_eq!(super::fds::reserve().held(), 0);
     let before = errors.load(std::sync::atomic::Ordering::SeqCst);
     assert!(before >= 1, "the connection was never tried");
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2701,11 +2689,8 @@ async fn out_of_descriptors_child() {
     // SAFETY: the socket made above.
     unsafe { libc::close(client) };
 
-    // Descriptors back: the reserve taken back, and the settings read
-    // again.
+    // Descriptors back: the settings read again.
     drop(out);
-    line_where(&log, |e| e.event == "fd_reserve_retaken").await;
-    assert_eq!(super::fds::reserve().held(), super::fds::RESERVE);
     line_where(&log, |e| e.event == "settings_read").await;
     assert!(!gw.task.is_finished(), "the gateway stopped");
 
@@ -2717,28 +2702,6 @@ async fn out_of_descriptors_child() {
     stopped.unwrap().unwrap().unwrap();
 
     let lines = entries(&log);
-    // Each change of the reserve logged once: let go before it was taken
-    // back.
-    let changes: Vec<_> = lines
-        .iter()
-        .filter(|e| e.event.starts_with("fd_reserve_"))
-        .map(|e| e.event.as_str())
-        .collect();
-    assert_eq!(
-        changes[..2],
-        ["fd_reserve_released", "fd_reserve_retaken"],
-        "{lines:?}"
-    );
-    let released = lines
-        .iter()
-        .find(|e| e.event == "fd_reserve_released")
-        .unwrap();
-    assert!(
-        released
-            .get("why")
-            .is_some_and(|w| w.contains("Too many open files")),
-        "{released:?}"
-    );
     let unreadable: Vec<_> = lines
         .iter()
         .filter(|e| e.event == "settings_unreadable")

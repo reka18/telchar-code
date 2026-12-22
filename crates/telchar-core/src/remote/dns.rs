@@ -219,8 +219,6 @@ impl Bounded {
                     Ok(Box::new(list.into_iter()) as BoxIter<T>)
                 }
                 Err(e) => {
-                    // Out of descriptors: the gateway's reserve goes (#438).
-                    super::fds::saw_error(&e);
                     if f.resets == resets {
                         let now = Instant::now();
                         f.names
