@@ -839,7 +839,13 @@ config` what yours make of them ([CLI](cli.md#telchar-auto-mode)).
 mode · Destructive git`, and the model is told why and not to work
 around it. A check that fails (the provider errs, no answer within 30
 seconds, an answer that isn't the expected JSON) blocks too: `Not run ·
-auto mode's check had no usable answer`.
+auto mode's check had no usable answer`. The next line says why: the error, the output
+limit the answer stopped at, or the answer quoted (cut to 500
+characters, secret-shaped text redacted). A check asks for up to 8192
+output tokens (the model's own limit when lower), so a reasoning model
+has room to think before its verdict, and a verdict after reasoning the
+model wrote into its answer (`<think>…</think>`) is read; a `block` in
+that reasoning still wins.
 
 **Too many blocks pause it:** after 3 blocks in a row, or 20 in the
 session, auto mode asks you instead, and the status line says `⏸ auto
@@ -850,8 +856,11 @@ minutes, the call is blocked; any arrow key stops the countdown. After
 
 **Taking in a request** from another session (`bus_receive`,
 `tailbus_receive`) is no model's call: it is judged as in Build, by your
-rules, before any turn. A tool call is never judged that way, whatever
-its name.
+rules, before any turn. So is the model's own reply to the request its
+turn serves, back to that request's sender, with nothing attached:
+Telchar sends that sender the turn's final text anyway ([headless
+agents](headless-agents.md#its-asks)). Any other tool call goes through
+auto mode, whatever its name.
 
 **With nobody watching:** `telchar run --permission-mode auto`,
 `telchar --headless --permission-mode auto` and a [headless

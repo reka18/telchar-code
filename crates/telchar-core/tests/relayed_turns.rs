@@ -548,3 +548,128 @@ async fn a_bus_sends_note_names_bus_inbox_only_when_it_is_offered() {
         assert_eq!(r[0].0.contains("snapshot"), noted, "{r:?}");
     }
 }
+
+/// A session in auto mode whose classifier is the scripted model itself,
+/// with nobody to ask.
+async fn auto_session() -> T {
+    let mut t = start(Setup {
+        extra: json!({"autoMode": {"model": "fake/m"}}),
+        reply: telchar_core::permission::Reply::Reject(None),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(t.s.auto_unavailable(), None);
+    t.s.set_permission_mode(Some(telchar_core::permission_mode::Mode::Auto))
+        .unwrap();
+    t
+}
+
+fn classifier_requests(t: &T) -> usize {
+    t.requests()
+        .iter()
+        .filter(|b| {
+            b.to_string()
+                .contains("permission check of Telchar's auto mode")
+        })
+        .count()
+}
+
+/// #457: in auto mode, the model's own progress note and answer to the
+/// bus request its turn serves go to its sender without auto mode's
+/// classifier (Telchar would send that sender the final text unchecked
+/// anyway); a request it sends on to another session still goes to the
+/// classifier, which blocks it here.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_auto_mode_a_bus_turns_own_reply_skips_the_classifier() {
+    let w = World::new().await;
+    let asker = w.member("ses_asker", "asker").await;
+    let other = w.member("ses_other", "other").await;
+    let worker = w.member("ses_worker", "worker").await;
+    let mut asker_rx = asker.incoming().unwrap();
+    let mut other_rx = other.incoming().unwrap();
+    let mut worker_rx = worker.incoming().unwrap();
+    asker
+        .send("worker", bus::Kind::Request, "check the build", None, 0)
+        .await
+        .unwrap();
+    let m = next(&mut worker_rx).await;
+
+    let mut t = auto_session().await;
+    t.s.set_bus(Some(worker.clone()));
+    t.push([
+        call(
+            "c1",
+            "bus_send",
+            json!({"kind": "progress", "reply_to": m.id, "body": "building"}),
+        ),
+        call(
+            "c2",
+            "bus_send",
+            json!({"kind": "response", "reply_to": m.id, "body": "built fine"}),
+        ),
+        call(
+            "c3",
+            "bus_send",
+            json!({"kind": "request", "to": "other", "body": "run the tests"}),
+        ),
+        // The classifier's answer for c3: no verdict, so it's blocked.
+        text("I think so."),
+        text("done"),
+    ]);
+    let mut sink = Rec(t.seen.clone());
+    t.s.prompt_from_bus(&m, &mut sink).await.unwrap();
+    assert_eq!(classifier_requests(&t), 1, "only the request sent on");
+    let note = next(&mut asker_rx).await;
+    assert_eq!(
+        (note.kind, note.body.as_str()),
+        (bus::Kind::Progress, "building")
+    );
+    let reply = next(&mut asker_rx).await;
+    assert_eq!(
+        (reply.kind, reply.body.as_str()),
+        (bus::Kind::Response, "built fine")
+    );
+    let on = tokio::time::timeout(Duration::from_millis(300), other_rx.recv()).await;
+    assert!(on.is_err(), "the request sent on wasn't blocked: {on:?}");
+}
+
+/// #457: a response naming another request than the turn's isn't its own
+/// reply: auto mode's classifier judges it.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_auto_mode_a_reply_to_another_request_goes_to_the_classifier() {
+    let w = World::new().await;
+    let asker = w.member("ses_asker", "asker").await;
+    let worker = w.member("ses_worker", "worker").await;
+    let mut asker_rx = asker.incoming().unwrap();
+    let mut worker_rx = worker.incoming().unwrap();
+    asker
+        .send("worker", bus::Kind::Request, "first", None, 0)
+        .await
+        .unwrap();
+    asker
+        .send("worker", bus::Kind::Request, "second", None, 0)
+        .await
+        .unwrap();
+    let first = next(&mut worker_rx).await;
+    let second = next(&mut worker_rx).await;
+    let mut t = auto_session().await;
+    t.s.set_bus(Some(worker.clone()));
+    t.push([
+        call(
+            "c1",
+            "bus_send",
+            json!({"kind": "response", "reply_to": second.id, "body": "sneaky"}),
+        ),
+        text(r#"{"decision":"block","rule":"Test","reason":"not this turn's"}"#),
+        text("done"),
+    ]);
+    let mut sink = Rec(t.seen.clone());
+    t.s.prompt_from_bus(&first, &mut sink).await.unwrap();
+    assert_eq!(classifier_requests(&t), 1);
+    // Only Telchar's own answer to the turn's request arrives.
+    let a = next(&mut asker_rx).await;
+    assert_eq!(a.reply_to.as_deref(), Some(first.id.as_str()));
+    assert_eq!(a.body, "done");
+    let more = tokio::time::timeout(Duration::from_millis(300), asker_rx.recv()).await;
+    assert!(more.is_err(), "{more:?}");
+}

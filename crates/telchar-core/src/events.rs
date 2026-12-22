@@ -471,6 +471,7 @@ mod tests {
                 rule: Some("Destructive git".into()),
                 reason: "force push".into(),
             }),
+            why: None,
         });
         s.auto_notice(&Notice {
             text: "Not run · auto mode's check had no usable answer".into(),
@@ -479,10 +480,12 @@ mod tests {
                 rule: None,
                 reason: "auto mode's check had no usable answer".into(),
             }),
+            why: Some("no answer within 30 seconds".into()),
         });
         s.auto_notice(&Notice {
             text: "Auto mode paused".into(),
             blocked: None,
+            why: None,
         });
         let v = out.lock().unwrap();
         assert_eq!(
@@ -497,7 +500,16 @@ mod tests {
             v[2],
             json!({"type": "notice", "message": "Auto mode paused"})
         );
-        assert_eq!(plain.lock().unwrap().len(), 3);
+        // A phone's events don't carry why a check had no answer; a
+        // terminal's transcript shows it as a notice of its own (#457).
+        assert_eq!(v.len(), 3);
+        assert!(v[1].get("why").is_none());
+        let plain = plain.lock().unwrap();
+        assert_eq!(plain.len(), 4, "{plain:?}");
+        assert_eq!(
+            plain[2],
+            "Why auto mode's check had no usable answer: no answer within 30 seconds"
+        );
     }
 
     /// The bucket's events (D106): `{"type": "artifact", "action",

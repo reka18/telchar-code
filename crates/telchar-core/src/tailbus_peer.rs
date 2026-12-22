@@ -1198,6 +1198,29 @@ pub fn here() -> Option<Here> {
     Some(Here { machine, live })
 }
 
+/// Whether a model's `msg_send` call (its `input`) is its own reply to
+/// request `id` from `from` (#457): an answer or a progress note on it
+/// (`reply_to` is `id`) going back to `from` (`to` is `from`, or it's a
+/// progress note, whose `to` tailbus ignores), that asks nothing back
+/// (`expects_reply` isn't true: that would be a request of its own) and
+/// carries no files (`attachments` is absent or empty). Telchar answers
+/// the request with the turn's final text itself, and such a reply
+/// carries no more than that could, so auto mode's classifier never
+/// judges it.
+pub fn own_reply(id: &str, from: &str, input: &Value) -> bool {
+    let progress = input.get("progress").and_then(Value::as_bool) == Some(true);
+    let to = input.get("to").and_then(Value::as_str).map(str::trim);
+    let attached = match input.get("attachments") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(_) => true,
+    };
+    input.get("reply_to").and_then(Value::as_str) == Some(id)
+        && (progress || to == Some(from))
+        && input.get("expects_reply").and_then(Value::as_bool) != Some(true)
+        && !attached
+}
+
 /// Whether a model's `msg_send` call (its `input`) answers request `id`:
 /// a reply to it that isn't a progress note.
 pub fn answers(input: &Value, id: &str) -> bool {

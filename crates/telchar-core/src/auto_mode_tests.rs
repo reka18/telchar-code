@@ -466,10 +466,11 @@ impl Fixed {
 }
 
 impl Classify for Fixed {
-    fn classify(&self, p: &Prompt) -> Result<(String, telchar_ai::Usage), String> {
+    fn classify(&self, p: &Prompt) -> Result<(String, telchar_ai::Usage), Failed> {
         self.1.lock().unwrap().push(p.clone());
         let a = self.0.lock().unwrap().pop().unwrap_or(Err("none".into()));
         a.map(|t| (t, telchar_ai::Usage::default()))
+            .map_err(Failed::from)
     }
 }
 
@@ -1041,4 +1042,142 @@ fn a_call_past_the_checks_cap_asks_a_person_not_the_classifier() {
     )));
     assert_eq!(j.decide(&req), Decision::Allow);
     assert_eq!(j.state().checks(), 1);
+}
+
+// --- #457: a reasoning model's answer, and why a check had none ---
+
+#[test]
+fn a_verdict_after_reasoning_in_the_text_is_read() {
+    let allow = r#"{"decision":"allow"}"#;
+    let block = r#"{"decision":"block","rule":"R","reason":"x"}"#;
+    let blocked = |v: Option<Verdict>| matches!(v, Some(Verdict::Block { .. }));
+    // Reasoning in tags, drafts of the verdict in it included.
+    assert_eq!(
+        verdict(&format!(
+            "<think>The user asked for it. I'd answer {allow}.</think>\n{allow}"
+        )),
+        Some(Verdict::Allow)
+    );
+    // A template that opened the reasoning in the prompt: only the close.
+    assert_eq!(
+        verdict(&format!(
+            "It reads a file.\n</think>\n\n```json\n{allow}\n```"
+        )),
+        Some(Verdict::Allow)
+    );
+    assert_eq!(
+        verdict(&format!("<THINKING>fine</THINKING>{allow}")),
+        Some(Verdict::Allow)
+    );
+    // A block in the reasoning still wins.
+    assert!(blocked(verdict(&format!(
+        "<think>Maybe {block}? No.</think>{allow}"
+    ))));
+    // Reasoning never closed (cut off mid-thought) leaves no answer, even
+    // with an allow in it.
+    assert_eq!(verdict(&format!("<think>so {allow}")), None);
+    // After the reasoning, the answer is held to the same rules: prose
+    // around a bare object, two verdicts, or nothing are no answer.
+    assert_eq!(
+        verdict(&format!("<think>ok</think>I checked it. {allow} Done.")),
+        None
+    );
+    assert_eq!(verdict(&format!("<think>ok</think>{allow}\n{allow}")), None);
+    assert_eq!(verdict(&format!("<think>{allow}</think>")), None);
+    assert_eq!(verdict(&format!("{allow}</think>")), None);
+}
+
+#[test]
+fn a_checks_output_limit_leaves_room_for_reasoning() {
+    assert_eq!(max_tokens(None), MAX_TOKENS);
+    assert_eq!(max_tokens(Some(0)), MAX_TOKENS);
+    assert_eq!(max_tokens(Some(4096)), 4096);
+    assert_eq!(max_tokens(Some(200_000)), MAX_TOKENS);
+    const { assert!(MAX_TOKENS >= 4096) };
+}
+
+#[test]
+fn why_a_check_had_no_answer_is_quoted_cut_and_redacted() {
+    assert_eq!(no_verdict_why(""), "the answer was empty");
+    assert_eq!(no_verdict_why("  \n"), "the answer was empty");
+    let w = no_verdict_why("Looks fine to me.\nAllow it.");
+    assert_eq!(
+        w,
+        "the answer held no verdict: \"Looks fine to me. Allow it.\""
+    );
+    let long = format!(
+        "{} key sk-ant-abcdefghijklmnopqrstuvwxyz0123",
+        "x".repeat(2000)
+    );
+    let w = no_verdict_why(&long);
+    assert!(w.len() <= WHY_TEXT + 60, "{}", w.len());
+    let w = no_verdict_why("token sk-ant-abcdefghijklmnopqrstuvwxyz0123 \u{202E}x");
+    assert!(!w.contains("abcdefghijklmnop"), "{w}");
+    assert!(!w.contains('\u{202E}'), "{w}");
+}
+
+#[test]
+fn a_check_with_no_answer_says_why_and_counts_what_it_cost() {
+    struct Cut;
+    impl Classify for Cut {
+        fn classify(&self, _: &Prompt) -> Result<(String, telchar_ai::Usage), Failed> {
+            Err(Failed {
+                why: "the answer stopped at the output limit".into(),
+                usage: telchar_ai::Usage {
+                    output: 8192,
+                    reasoning: 8100,
+                    ..Default::default()
+                },
+            })
+        }
+    }
+    let j = Judge::new(
+        Arc::new(Cut),
+        "fake/m".into(),
+        Lists::defaults(),
+        Arc::new(State::default()),
+        None,
+    );
+    assert_eq!(
+        j.decide(&req("shell", "ls")),
+        Decision::Block(NO_VERDICT_MODEL.into())
+    );
+    let n = j.state().take_all();
+    assert_eq!(n[0].text, NO_VERDICT);
+    assert_eq!(
+        n[0].why.as_deref(),
+        Some("the answer stopped at the output limit")
+    );
+    // What the check cost is counted though it had no answer.
+    assert_eq!(j.state().take_usage().output, 8192);
+
+    // An answer that isn't a verdict: quoted. A verdict: no why.
+    let c = Fixed::new(&[
+        Ok("I would allow this."),
+        Ok(r#"{"decision":"block","rule":"R"}"#),
+    ]);
+    let j = judge(c);
+    j.decide(&req("shell", "ls"));
+    j.decide(&req("shell", "ls"));
+    let n = j.state().take_all();
+    assert_eq!(
+        n[0].why.as_deref(),
+        Some("the answer held no verdict: \"I would allow this.\"")
+    );
+    assert!(n[1].why.is_none(), "{n:?}");
+}
+
+#[test]
+fn a_reviews_missing_answer_says_why() {
+    let c = Fixed::new(&[Err("no answer within 30 seconds")]);
+    let j = judge(c);
+    let r = j.review(Review {
+        agent: "general",
+        task: "t",
+        actions: &[],
+        report: "r",
+    });
+    assert_eq!(r, Reviewed::Unchecked(Unseen::NoAnswer));
+    let n = j.state().take_all();
+    assert_eq!(n[0].why.as_deref(), Some("no answer within 30 seconds"));
 }
