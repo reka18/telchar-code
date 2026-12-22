@@ -44,6 +44,7 @@ pub fn body(m: &Modal, width: usize) -> Vec<Line<'static>> {
         by,
         relayed,
         step_limit,
+        as_written,
         ..
     } = m
     else {
@@ -66,6 +67,7 @@ pub fn body(m: &Modal, width: usize) -> Vec<Line<'static>> {
         req,
         relayed: *relayed,
         peer: by.is_some(),
+        as_written: *as_written,
     };
     let w = width.max(8);
     let mut out = vec![Line::default()];
@@ -203,6 +205,7 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
         fits,
         countdown,
         step_limit,
+        as_written,
         ..
     } = m
     else {
@@ -216,6 +219,7 @@ pub fn choice(app: &App, m: &Modal, width: usize, avail: usize, scrolled: bool) 
         req,
         relayed: *relayed,
         peer: by.is_some(),
+        as_written: *as_written,
     };
     let w = width.max(10);
     let held = app.ask_held();

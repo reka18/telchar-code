@@ -3200,3 +3200,59 @@ async fn at_the_step_limit_the_ui_asks_to_keep_going() {
     assert!(m.by("no-summary").is_empty(), "a summary step was sent");
     ui.quit().await;
 }
+
+/// #453: in a session with no bus, Telchar's own prompt for a fully
+/// literal command whose folder is only known when it runs ("always"
+/// saves nothing for it) offers "Yes, for this session" for the command
+/// itself. Chosen, the identical command later in the session isn't
+/// asked again (the turn runs it twice and ends); a different command is
+/// asked; and the next session, started afresh, asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_terminal_allows_the_identical_command_for_the_session() {
+    use crate::agent_asks::{runs_twice, session_command, shell_allowed, RUN_OTHER, RUN_TWICE};
+    let e = Env::new();
+    let command = session_command(&e);
+    let m = Model::start(runs_twice(&command)).await;
+    e.config(&m.url, shell_allowed());
+    let Some(ui) = Ui::start(&e, &format!("--prompt '{RUN_TWICE}'")) else {
+        return;
+    };
+    let mut ui = ui.traced();
+    ui.wait_for("Yes, for this session: external_directory: HOME=")
+        .await;
+    ui.send(b"2").await;
+    // Run twice in the turn, asked once: the turn ends.
+    ui.wait_for("Built.").await;
+    ui.wait_idle().await;
+    ui.send(format!("{RUN_OTHER}\r").as_bytes()).await;
+    ui.wait_on_screen("Do you want to proceed?").await;
+    // Past the typing hold (D112) before answering.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    ui.send(b"2").await;
+    ui.wait_idle().await;
+    ui.quit().await;
+    // Both turns ran their command twice and ended.
+    assert_eq!(turns_built(&m), 2);
+
+    // A new session (Telchar restarted): nothing was saved, so it asks.
+    let Some(ui) = Ui::start(&e, &format!("--prompt '{RUN_TWICE}'")) else {
+        return;
+    };
+    let mut ui = ui.traced();
+    ui.wait_for("Yes, for this session: external_directory: HOME=")
+        .await;
+    ui.send(b"2").await;
+    ui.wait_for("Built.").await;
+    ui.wait_idle().await;
+    ui.quit().await;
+    assert_eq!(turns_built(&m), 3);
+}
+
+/// How many of [`runs_twice`]'s turns ran their command twice and ended
+/// ("Built.").
+fn turns_built(m: &Model) -> usize {
+    ["first-built", "other-built"]
+        .iter()
+        .map(|l| m.by(l).len())
+        .sum()
+}

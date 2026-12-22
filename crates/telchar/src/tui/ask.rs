@@ -146,6 +146,11 @@ pub struct Shape<'a> {
     /// Another session's turn, or a headless agent's ask: "don't ask
     /// again" is "for this session", never saved (D24).
     pub peer: bool,
+    /// "Always" would save no rule, but the asking site marked the
+    /// request as fully decided by its text (#453,
+    /// [`telchar_core::relayed::grants::offers_itself`]): option 2 is
+    /// "Yes, for this session" for the identical request, saving nothing.
+    pub as_written: bool,
 }
 
 impl Shape<'_> {
@@ -155,7 +160,31 @@ impl Shape<'_> {
     /// Claude Code prompt it suggests nothing for, D112): then only Yes
     /// and No are offered.
     pub fn remember(&self) -> Option<(String, Vec<String>)> {
-        telchar_core::permission::remember_option(self.req, self.relayed, self.peer)
+        telchar_core::permission::remember_option(self.req, self.relayed, self.peer).or_else(|| {
+            self.itself().then(|| {
+                (
+                    telchar_core::permission::as_written_option(self.req),
+                    Vec::new(),
+                )
+            })
+        })
+    }
+
+    /// Whether option 2 allows the request itself, as written, for the
+    /// session (#453): nothing to save, and marked so by its asker.
+    fn itself(&self) -> bool {
+        self.as_written
+            && !self.relayed
+            && self.plan().is_none()
+            && telchar_core::permission::remember_option(self.req, self.relayed, self.peer)
+                .is_none()
+    }
+
+    /// Whether option 2 answers "for this session" (never saving a rule):
+    /// in another session's turn (D24), or for a request allowed as
+    /// written (#453).
+    pub fn session_only(&self) -> bool {
+        self.peer || self.itself()
     }
 
     /// The plan, when it is Claude Code's plan approval (D112).

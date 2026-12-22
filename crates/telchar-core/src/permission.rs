@@ -747,9 +747,45 @@ pub trait Granted: Send + Sync {
 /// matched literally, so a grant whose action is a pattern is ignored.
 pub const GRANTABLE: [&str; 2] = ["browser", "skill"];
 
-/// Approvals saved by "always" answers. Shared, so a session rebuilt from
-/// the store (after an interrupt, undo or agent switch) keeps them.
-pub type Approvals = Arc<Mutex<Vec<Rule>>>;
+/// Approvals saved by "always" and "for this session" answers. Shared, so
+/// a session rebuilt from the store (after an interrupt, undo or agent
+/// switch) keeps them. A clone shares them.
+#[derive(Clone, Default)]
+pub struct Approvals {
+    /// The rules the answers saved.
+    rules: Arc<Mutex<Vec<Rule>>>,
+    /// The requests allowed "for this session" as written (#453): what a
+    /// person's answer grants when it can save no rule, kept only while
+    /// the session runs ([`crate::relayed::Grants`], as a headless agent
+    /// keeps its senders', #450).
+    as_written: Arc<crate::relayed::Grants>,
+}
+
+impl Approvals {
+    /// The rules saved so far.
+    pub fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Vec<Rule>>> {
+        self.rules.lock()
+    }
+
+    /// Whether `other` is these approvals, shared.
+    pub fn same(&self, other: &Approvals) -> bool {
+        Arc::ptr_eq(&self.rules, &other.rules)
+    }
+}
+
+impl From<Vec<Rule>> for Approvals {
+    /// Approvals holding `rules` as saved.
+    fn from(rules: Vec<Rule>) -> Approvals {
+        Approvals {
+            rules: Arc::new(Mutex::new(rules)),
+            as_written: Arc::default(),
+        }
+    }
+}
+
+/// Who [`Approvals::as_written`] holds grants for: the session's own
+/// person, whatever the device (the terminal, a phone, an editor).
+const OWN: &str = "";
 
 /// The rules in force for a session plus approvals saved during it. A
 /// clone shares the saved approvals and the asker.
@@ -1151,7 +1187,7 @@ impl Gate {
     /// Use `saved` (another gate's approvals) from now on. Approvals saved
     /// here before are kept in it.
     pub fn share_approvals(&mut self, saved: Approvals) {
-        if Arc::ptr_eq(&self.saved, &saved) {
+        if self.saved.same(&saved) {
             return;
         }
         let mine = std::mem::take(&mut *self.saved.lock().unwrap());
@@ -1163,6 +1199,7 @@ impl Gate {
                 }
             }
         }
+        saved.as_written.adopt(&self.saved.as_written);
         self.saved = saved;
     }
 
@@ -1362,6 +1399,7 @@ impl Gate {
                 action: req.action.clone(),
                 resource: req.resources.join(", "),
             }),
+            Effect::Ask if self.allowed_as_written(req) => Ok(()),
             Effect::Ask if self.accepts_edit(req, &[&self.rules, &granted, &durable]) => Ok(()),
             Effect::Ask => self.keep(req, self.ask(req)),
         }
@@ -1395,6 +1433,9 @@ impl Gate {
                 })
             }
             Effect::Allow if !protected => return Ok(()),
+            // Allowed as written for the session (#453), as a rule an
+            // answer saved would be.
+            _ if !protected && self.allowed_as_written(req) => return Ok(()),
             _ => {}
         }
         if self.guarded(&req.action, &req.resources)
@@ -1444,6 +1485,7 @@ impl Gate {
         let by = self.origin();
         let mine = {
             let _shown = Counting::set(Some(cd.clone()));
+            let _plain = self.unmarked_if_guarded(req);
             match crate::plugin::active().permission(req) {
                 Some(r) => Some(r),
                 None => self.asker.ask_racing(req, by.as_deref(), &race),
@@ -1476,6 +1518,8 @@ impl Gate {
                         for s in safe_saves(req) {
                             saved.push(Rule::new(&req.action, &s, Effect::Allow));
                         }
+                        drop(saved);
+                        self.allow_as_written(req);
                     }
                     Ok(())
                 }
@@ -1493,6 +1537,11 @@ impl Gate {
                         Some((b, p)) => b.add(p, &req.action, &saves).is_ok(),
                         None => false,
                     };
+                    // Nothing to save (#453): the request as written is
+                    // allowed for the session, as "for this session" would.
+                    if saves.is_empty() && !self.guarded(&req.action, &req.resources) {
+                        self.allow_as_written(req);
+                    }
                     if !kept {
                         let mut saved = self.saved.lock().unwrap();
                         for s in saves {
@@ -1546,6 +1595,53 @@ impl Gate {
         })
     }
 
+    /// Ask a person about `req`, which no rule can decide (a command whose
+    /// folder or target is only known when it runs, asked about its own
+    /// text): a plugin first, then the asker, as [`Gate::assert`] asks.
+    /// Allowed for the session as written already (#453), it isn't asked
+    /// (`Once`); answered "for this session", or "always", which can save
+    /// no rule for it, it is allowed so from now on, when its asking site
+    /// marked it ([`exact_session_grant`]) and no secret's guard covers it.
+    pub fn ask_unruled(&self, req: &Request) -> Reply {
+        if self.allowed_as_written(req) {
+            return Reply::Once(None);
+        }
+        let reply = self.ask(req);
+        if matches!(reply, Reply::Session(_) | Reply::Always(_))
+            && !self.guarded(&req.action, &req.resources)
+        {
+            self.allow_as_written(req);
+        }
+        reply
+    }
+
+    /// Whether a person allowed `req` for the session as written already
+    /// (#453): only a request its asking site marked as fully decided by
+    /// its text ([`crate::relayed::grants::grants_itself`]), and never one
+    /// a secret's guard covers.
+    fn allowed_as_written(&self, req: &Request) -> bool {
+        crate::relayed::grants::grants_itself(req)
+            && !self.guarded(&req.action, &req.resources)
+            && self.saved.as_written.covers(OWN, req)
+    }
+
+    /// Allow `req` as written for the rest of the session, when its
+    /// asking site marked it so ([`crate::relayed::Grants::grant`]); no
+    /// rule is saved. The caller checked the secret guards.
+    fn allow_as_written(&self, req: &Request) {
+        if crate::relayed::grants::grants_itself(req) {
+            self.saved.as_written.grant(OWN, req, None);
+        }
+    }
+
+    /// While the result lives, a request a secret's guard covers is not
+    /// marked as grantable as written on this thread, so no prompt offers
+    /// what its answer could never keep.
+    fn unmarked_if_guarded(&self, req: &Request) -> Option<ExactGrant> {
+        (exact_grant_marked() && self.guarded(&req.action, &req.resources))
+            .then(|| exact_session_grant(false))
+    }
+
     /// Ask about `req`: a plugin first, then the asker, saying who asked
     /// when another session's request started the turn. Another session
     /// can never be why a rule is saved, so "always" counts as "for this
@@ -1558,9 +1654,12 @@ impl Gate {
         } else {
             crate::plugin::active().permission(req)
         };
-        let reply = plugin.unwrap_or_else(|| match &by {
-            Some(b) => self.asker.ask_for(req, b),
-            None => self.asker.ask(req),
+        let reply = plugin.unwrap_or_else(|| {
+            let _plain = self.unmarked_if_guarded(req);
+            match &by {
+                Some(b) => self.asker.ask_for(req, b),
+                None => self.asker.ask(req),
+            }
         });
         match (reply, by.is_some()) {
             (Reply::Always(c), true) => Reply::Session(c),
@@ -1981,12 +2080,28 @@ pub fn remember_option(req: &Request, relayed: bool, peer: bool) -> Option<(Stri
     })
 }
 
+/// The option that allows `req` for the rest of the session as written
+/// (#453), offered where "always" would save no rule and the asking site
+/// marked the request as fully decided by its text
+/// ([`crate::relayed::grants::offers_itself`]): the identical request is
+/// not asked again while the session runs, and nothing is saved. Worded
+/// as a headless agent's sender sees it (#450).
+pub fn as_written_option(req: &Request) -> String {
+    format!(
+        "Yes, for this session: {}: {}",
+        req.action,
+        req.resources.join(", ")
+    )
+}
+
 /// The options of a permission ask a phone may answer (D112,
 /// `ask_comment`), as the terminal words them, first first, each with the
 /// reply that answers it. Telchar's own prompt's "don't ask again" saves
 /// a rule, which only the terminal gives (D42), so it isn't listed; nor
 /// is "always" where the hub would refuse it (`always`: the event offers
-/// it). A plan approval has only its Yes and No.
+/// it). A plan approval has only its Yes and No. A request "for this
+/// session" allows as written ([`as_written_option`], #453) offers that,
+/// answered "session": it saves no rule. Call on the thread asking.
 pub fn phone_options(
     req: &Request,
     relayed: bool,
@@ -2003,6 +2118,9 @@ pub fn phone_options(
         } else if relayed && always {
             out.push((label, "always"));
         }
+    } else if !relayed && crate::relayed::grants::offers_itself(req) {
+        // It saves no rule (#453): a phone may give it too.
+        out.push((as_written_option(req), "session"));
     }
     out.push(("No".into(), "reject"));
     out
@@ -2249,7 +2367,13 @@ pub fn always_summary(req: &Request) -> String {
 /// what "for this session" allows until the session closes (#236).
 pub fn summary(req: &Request, claude: bool, peer: bool) -> String {
     let saves = always_saves(req);
+    // Allowed again as written for the session, saving nothing (#453).
+    let itself = !claude && crate::relayed::grants::offers_itself(req);
     if peer {
+        if itself {
+            return "for this session: this exact request is not asked again, nothing is saved"
+                .into();
+        }
         if saves.is_empty() {
             return "for this session: saves nothing (same as once)".into();
         }
@@ -2263,7 +2387,9 @@ pub fn summary(req: &Request, claude: bool, peer: bool) -> String {
             )
         };
     }
-    if saves.is_empty() {
+    if itself {
+        "always: saves nothing, but this exact request is not asked again this session".into()
+    } else if saves.is_empty() {
         "always: saves nothing (same as once)".into()
     } else if claude {
         format!("always, {}", saves.join("; "))
@@ -2992,7 +3118,7 @@ mod tests {
         screen.set_origin(Some("sender".into()));
         assert_eq!(g.origin(), None);
         // The rest is shared: an approval saved through one is the other's.
-        assert!(Arc::ptr_eq(&g.saved, &screen.saved));
+        assert!(g.saved.same(&screen.saved));
     }
 
     #[test]
@@ -4708,3 +4834,7 @@ mod between_turns_tests {
 #[cfg(test)]
 #[path = "auto_gate_tests.rs"]
 mod auto_gate_tests;
+
+#[cfg(test)]
+#[path = "as_written_tests.rs"]
+mod as_written_tests;

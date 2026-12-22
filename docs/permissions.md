@@ -959,7 +959,8 @@ drawn in the transcript with its options pinned above the input box
 Option 2, where there is one, says what it remembers: `Yes, and don't
 ask again for: shell: cargo test * (this project)` saves a rule for the
 project ([saved approvals](#saved-approvals)). A request with nothing to
-remember offers only Yes and No. Letters answer nothing; you can bind
+remember offers only Yes and No, unless it may be allowed as written for
+the session (see below). Letters answer nothing; you can bind
 `permission.allow.once`, `permission.allow.always` and
 `permission.reject` in `tui.keybinds` to answer with one key.
 
@@ -967,6 +968,33 @@ In a turn that another session's request started over the
 [local bus](bus.md#permissions), the ask says who asked, and option 2 is
 `Yes, for this session: …`: allow until the session closes, saving
 nothing. Another session can never be the reason a rule is saved.
+
+**The identical request, for this session.** Some requests have no rule
+"always" could save: a shell command whose folder is only known when it
+runs (one that sets `HOME` or `CDPATH` in front of a `cd`, say) is asked
+about as `external_directory` on the command's own text. For such a
+request that is a **fully literal shell command** (the same text always
+does the same: no `$` expansion but `$?`, no command substitution,
+backticks, process substitution, globs or `~`, no `eval`, `source` or
+`.`, nothing written or reached only known when it runs; literal
+`VAR=value` assignments in front are fine), option 2 is `Yes, for this
+session: external_directory: <the command>`, as Claude Code offers
+"Yes, and don't ask again this session". It allows that identical
+request (same action, the same text matched as written, never as a
+pattern, and the same or narrower access: a write grant covers a read)
+until the session closes, saving no rule; the session reloaded after an
+interrupt or an agent switch keeps it, its subagents share it, and a new
+session (or Telchar restarted) asks again. A phone answering the
+session's prompt is offered the same option
+([remote protocol](remote-protocol.md#answering-prompts)), and
+`telchar run`'s `a` (always) on such a request does the same, as its
+prompt says. Nothing else is ever allowed as written: a dynamic shell
+command, an automation, a watch event, a plugin's ask, a secret file,
+`telchar headless sign`, the step limit ask and a relayed Claude Code
+prompt keep offering only Yes and No when "always" saves nothing
+([#453](https://github.com/reka18/telchar-code/issues/453)). A headless
+agent's senders get the same, each for themselves
+([headless agents](headless-agents.md)).
 
 A comment on No goes to the model as the reason; a comment on Yes goes
 to it beside the tool's result ("The user approved this and said: …").

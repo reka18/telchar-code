@@ -394,6 +394,10 @@ pub enum Modal {
         /// The step limit ask (D120): "Keep going?", its Yes another block
         /// of steps, its No the summary step; Esc stops the turn.
         step_limit: bool,
+        /// "Always" would save no rule, but the request may be allowed
+        /// for the session as written (#453): option 2 is "Yes, for this
+        /// session" for the identical request.
+        as_written: bool,
     },
     /// A question form (the question tool's, or an MCP server's).
     Question {
@@ -709,6 +713,9 @@ pub struct App {
     /// The countdown of the prompt being shown now, while its event is
     /// applied ([`Ev::Counting`], D113).
     counting: Option<telchar_core::permission::Countdown>,
+    /// The prompt being shown now may be allowed for the session as
+    /// written, while its event is applied ([`Ev::AsWritten`], #453).
+    as_written: bool,
     /// Paste chips (`[Pasted ~4 lines]`) and what each stands for, sent
     /// in their place while the chip is whole in the prompt.
     pub pasted: Vec<(String, String)>,
@@ -1236,6 +1243,7 @@ impl App {
             tag: self.tag,
             countdown,
             step_limit: true,
+            as_written: false,
         });
     }
 
@@ -1284,6 +1292,7 @@ impl App {
             (None, f) => f,
         };
         let countdown = self.counting.take();
+        let as_written = std::mem::take(&mut self.as_written);
         self.prompt(Modal::Permission {
             req,
             reply: Some(reply),
@@ -1300,6 +1309,7 @@ impl App {
             tag: self.tag,
             countdown,
             step_limit: false,
+            as_written,
         });
     }
 
@@ -1529,6 +1539,7 @@ impl App {
                 relayed,
                 by: b,
                 step_limit: s,
+                as_written,
                 ..
             }) => {
                 step_limit = *s;
@@ -1536,6 +1547,7 @@ impl App {
                     req,
                     relayed: *relayed,
                     peer: b.is_some(),
+                    as_written: *as_written,
                 };
                 (
                     Some(super::view::display_safe(shape.what())),
@@ -2243,6 +2255,11 @@ impl App {
                 self.counting = Some(countdown);
                 self.on_event(*ev);
                 self.counting = None;
+            }
+            Ev::AsWritten(ev) => {
+                self.as_written = true;
+                self.on_event(*ev);
+                self.as_written = false;
             }
             Ev::Question(prompts, reply) => {
                 let form = super::form::Form::questions(&prompts);
@@ -3874,6 +3891,7 @@ impl App {
             relayed,
             fits,
             step_limit,
+            as_written,
             ..
         }) = self.slot.get_mut()
         else {
@@ -3884,6 +3902,7 @@ impl App {
             req,
             relayed: *relayed,
             peer: by.is_some(),
+            as_written: *as_written,
         };
         let opts = if step_limit {
             super::ask::step_limit_opts(req)
@@ -3899,7 +3918,7 @@ impl App {
         let said = comment
             .take()
             .filter(|_| pick == *cursor && comments.on(pick));
-        let answer = super::ask::reply(pick, shape.peer, said.as_deref());
+        let answer = super::ask::reply(pick, shape.session_only(), said.as_deref());
         let what = super::view::display_safe(shape.what());
         let record = if step_limit {
             super::ask::step_limit_record(&answer, req)
@@ -3989,6 +4008,7 @@ impl App {
                 fits,
                 countdown,
                 step_limit,
+                as_written,
                 ..
             } => {
                 use super::ask::Pick;
@@ -4006,6 +4026,7 @@ impl App {
                     req,
                     relayed: *relayed,
                     peer: by.is_some(),
+                    as_written: *as_written,
                 };
                 let opts = if *step_limit {
                     super::ask::step_limit_opts(req)

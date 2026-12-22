@@ -856,3 +856,123 @@ fn a_phone_answer_to_the_step_limit_is_recorded() {
         notices(&a)
     );
 }
+
+/// An `external_directory` ask about a command whose folder is only known
+/// when it runs: "always" saves nothing for it (#453).
+fn unknown_folder_ask(cmd: &str) -> Request {
+    Request {
+        action: "external_directory".into(),
+        resources: vec![cmd.into()],
+        save: vec![],
+        title: format!("$ {cmd} (changes to a directory only known when it runs)"),
+        access: Some(telchar_core::permission::Access::Write),
+    }
+}
+
+/// #453: an ask its asker marked as allowed as written for the session
+/// offers "Yes, for this session" for the request itself; choosing it
+/// answers "for this session" and the record says so. Unmarked, the same
+/// ask offers only Yes and No.
+#[test]
+fn a_marked_ask_offers_for_this_session_as_written() {
+    let cmd = "HOME=/w CDPATH=/w cd sub && make";
+    let mut a = App::new();
+    let (tx, mut rx) = oneshot::channel();
+    a.on_event(Ev::AsWritten(Box::new(Ev::Permission(
+        unknown_folder_ask(cmd),
+        tx,
+    ))));
+    let s = screen(&a, 120, 30).join("\n");
+    assert!(
+        s.contains(&format!(
+            "2. Yes, for this session: external_directory: {cmd}"
+        )),
+        "{s}"
+    );
+    assert!(s.contains("3. No"), "{s}");
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Char('2')));
+    assert_eq!(rx.try_recv().unwrap(), Reply::Session(None));
+    assert!(
+        notices(&a)
+            .iter()
+            .any(|n| n.starts_with("✓ Allowed for this session")),
+        "{:?}",
+        notices(&a)
+    );
+
+    let mut a = App::new();
+    let (tx, mut rx) = oneshot::channel();
+    a.on_event(Ev::Permission(unknown_folder_ask(cmd), tx));
+    let s = screen(&a, 120, 30).join("\n");
+    assert!(!s.contains("for this session"), "{s}");
+    assert!(s.contains("2. No"), "{s}");
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Char('2')));
+    assert!(matches!(rx.try_recv().unwrap(), Reply::Reject(_)));
+}
+
+/// #453: the mark is the asker's, for one ask: the next ask, unmarked,
+/// doesn't inherit it, and a step limit ask never offers it.
+#[test]
+fn the_mark_goes_with_its_own_ask_only() {
+    let cmd = "CDPATH=/w cd sub && make";
+    let mut a = App::new();
+    let (tx1, _rx1) = oneshot::channel();
+    let (tx2, _rx2) = oneshot::channel();
+    a.on_event(Ev::AsWritten(Box::new(Ev::Permission(
+        unknown_folder_ask(cmd),
+        tx1,
+    ))));
+    // Held behind the first.
+    a.on_event(Ev::Permission(unknown_folder_ask("make b"), tx2));
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Char('1')));
+    let s = screen(&a, 120, 30).join("\n");
+    assert!(s.contains("make b"), "{s}");
+    assert!(!s.contains("for this session"), "{s}");
+}
+
+/// #453 end to end at the terminal: the gate asks through the terminal's
+/// prompter on a thread whose asking site marked the request; "Yes, for
+/// this session" there covers the identical request later in the
+/// session (nothing reaches the UI), and a different one is asked.
+#[test]
+fn the_terminals_session_answer_covers_the_identical_request() {
+    use telchar_core::permission::{exact_session_grant, Gate};
+    let cmd = "HOME=/w CDPATH=/w cd sub && make";
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let prompter = std::sync::Arc::new(super::super::bridge::ChanPrompter::new(tx));
+    let gate = Gate::new(vec![], prompter);
+    let ask = |gate: &Gate, cmd: &str| {
+        let (gate, req) = (gate.clone(), unknown_folder_ask(cmd));
+        std::thread::spawn(move || {
+            let _mark = exact_session_grant(true);
+            gate.assert(&req).is_ok()
+        })
+    };
+    let mut a = App::new();
+    let asking = ask(&gate, cmd);
+    a.on_event(rx.blocking_recv().expect("asked"));
+    assert!(screen(&a, 120, 30)
+        .join("\n")
+        .contains("2. Yes, for this session"));
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Char('2')));
+    assert!(asking.join().unwrap());
+    // The identical request: allowed, never shown.
+    assert!(ask(&gate, cmd).join().unwrap());
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(ev.untagged(), Ev::Permission(..)), "asked again");
+    }
+    // A different one is asked.
+    let asking = ask(&gate, "CDPATH=/w cd sub && make all");
+    let ev = rx.blocking_recv().expect("asked");
+    assert!(
+        matches!(ev.untagged(), Ev::Permission(r, _) if r.resources == ["CDPATH=/w cd sub && make all"])
+    );
+    a.on_event(ev);
+    a.guard_until = None;
+    a.on_key(key(KeyCode::Char('1')));
+    assert!(asking.join().unwrap());
+}

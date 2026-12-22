@@ -131,6 +131,38 @@ impl Grants {
     }
 }
 
+impl Grants {
+    /// Take in `other`'s grants (a session's, before it was reloaded):
+    /// they hold here too from now on.
+    pub fn adopt(&self, other: &Grants) {
+        if std::ptr::eq(self, other) {
+            return;
+        }
+        let theirs = std::mem::take(&mut *other.by.lock().unwrap());
+        let mut by = self.by.lock().unwrap();
+        for (sender, grants) in theirs {
+            let kept = by.entry(sender).or_default();
+            for g in grants {
+                if g.1.is_some() || !kept.iter().any(|(k, r)| *k == g.0 && r.is_none()) {
+                    kept.push(g);
+                }
+            }
+        }
+    }
+}
+
+/// Whether "for this session" is all a prompt for `req` can offer to
+/// remember, and it remembers the request itself (#450, #453): "always"
+/// would save no rule for it, and it may be granted as written
+/// ([`grants_itself`]). The prompt then offers "Yes, for this session"
+/// for the identical request, wherever it shows: the terminal, a phone,
+/// a headless agent's sender. Call on the thread asking.
+pub fn offers_itself(req: &Request) -> bool {
+    !req.resources.is_empty()
+        && crate::permission::always_saves(req).is_empty()
+        && grants_itself(req)
+}
+
 /// Whether an answer "for this session" to `req` grants the request
 /// itself, as written, besides the rules "always" would save: only when
 /// the asking site marked it as fully decided by its text

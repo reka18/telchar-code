@@ -1883,16 +1883,8 @@ fn authorize_unknown(
         title: title.to_string(),
         access: access.filter(|_| action == "external_directory"),
     };
-    let asker = ctx.gate.asker();
-    let by = ctx.gate.origin();
-    let reply = tokio::task::block_in_place(|| {
-        crate::plugin::active()
-            .permission(&req)
-            .unwrap_or_else(|| match &by {
-                Some(b) => asker.ask_for(&req, b),
-                None => asker.ask(&req),
-            })
-    });
+    // Asked unless allowed as written for the session already (#453).
+    let reply = tokio::task::block_in_place(|| ctx.gate.ask_unruled(&req));
     match reply {
         Reply::Once(_) | Reply::Always(_) | Reply::Session(_) => Ok(()),
         Reply::Reject(feedback) => Err(Denied::Declined { feedback }.to_string()),
@@ -4922,6 +4914,94 @@ mod tests {
                 .filter(|r| r.action == "external_directory" && r.resources == [command.clone()])
                 .collect();
             assert_eq!(mine.len(), 2, "{command}: {asked:?}");
+        }
+    }
+
+    /// The session's own person (#453): answers "for this session", and
+    /// records each ask with whether its prompt offered "for this
+    /// session" for the request as written.
+    #[derive(Default)]
+    struct OwnPerson {
+        asked: Mutex<Vec<(PermRequest, bool)>>,
+    }
+
+    impl Asker for OwnPerson {
+        fn ask(&self, req: &PermRequest) -> Reply {
+            let offered = crate::relayed::grants::offers_itself(req);
+            self.asked.lock().unwrap().push((req.clone(), offered));
+            Reply::Session(None)
+        }
+    }
+
+    fn own_env() -> (Env, Arc<OwnPerson>) {
+        let asker = Arc::new(OwnPerson::default());
+        let rules = vec![Rule::new("edit", "*", Effect::Allow), allow("*")];
+        let env = Env {
+            dir: tempfile::tempdir().unwrap(),
+            gate: Gate::new(rules, asker.clone()),
+        };
+        (env, asker)
+    }
+
+    fn unknown_asks(p: &OwnPerson, command: &str) -> Vec<(PermRequest, bool)> {
+        std::mem::take(&mut *p.asked.lock().unwrap())
+            .into_iter()
+            .filter(|(r, _)| r.action == "external_directory" && r.resources == [command])
+            .collect()
+    }
+
+    /// #453: the terminal's (or a phone's) "Yes, for this session" for a
+    /// fully literal command whose folder is only known when it runs
+    /// covers the identical command for the rest of the session, and
+    /// only it; a restarted session asks again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_answer_covers_the_identical_literal_command_without_a_bus() {
+        let (_o, out) = outside();
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        let command = format!(
+            "HOME={o} CDPATH={o} cd sub && make docs 2>&1; echo \"exit: $?\"",
+            o = out.display()
+        );
+        let (env, person) = own_env();
+        sh(&env.ctx(), &command).await.unwrap();
+        sh(&env.ctx(), &command).await.unwrap();
+        let asked = unknown_asks(&person, &command);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].1, "the prompt offered it");
+        assert!(crate::permission::always_saves(&asked[0].0).is_empty());
+        let other = command.replace("docs", "all");
+        sh(&env.ctx(), &other).await.unwrap();
+        assert_eq!(unknown_asks(&person, &other).len(), 1);
+        // Restarted: nothing was saved.
+        let restarted = Env {
+            dir: tempfile::tempdir().unwrap(),
+            gate: Gate::new(env.gate.configured().to_vec(), person.clone()),
+        };
+        sh(&restarted.ctx(), &command).await.unwrap();
+        assert_eq!(unknown_asks(&person, &command).len(), 1);
+    }
+
+    /// #453: a command whose text doesn't fully decide what it runs is
+    /// never offered "for this session" as written, and is asked each
+    /// time after a "for this session" answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dynamic_command_is_asked_each_time_without_a_bus() {
+        let (_o, out) = outside();
+        let (env, person) = own_env();
+        let o = out.display();
+        for command in [
+            format!("CDPATH={o} cd sub && bash -c \"$(cat step.sh)\""),
+            format!("CDPATH={o} cd sub && eval \"$STEP\""),
+            format!("CDPATH={o} cd sub && cat {o}/*"),
+            format!("CDPATH={o} cd sub && . ./step.sh"),
+        ] {
+            for i in 0..2 {
+                std::fs::write(env.root().join("step.sh"), format!("echo {i}")).unwrap();
+                let _ = sh(&env.ctx(), &command).await;
+            }
+            let asked = unknown_asks(&person, &command);
+            assert_eq!(asked.len(), 2, "{command}: {asked:?}");
+            assert!(asked.iter().all(|(_, offered)| !offered), "{command}");
         }
     }
 
