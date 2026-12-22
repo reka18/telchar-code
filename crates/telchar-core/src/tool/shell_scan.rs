@@ -274,6 +274,10 @@ pub struct Command {
     /// which names no command (substitutions in it are commands of their
     /// own, and text it evaluates is flagged as [`Scanned::dynamic`]).
     pub arithmetic: bool,
+    /// One of [`CD_CONTEXT`] is assigned in front of it (`HOME=/etc sh -c
+    /// …`, `env HOME=/etc …`): a `cd` it runs, in a string too, goes
+    /// where only the run knows (#456).
+    pub cd_prefixed: bool,
 }
 
 /// What `scan_all` found: the commands, and whether the input can run code
@@ -288,6 +292,11 @@ pub struct Scanned {
     /// Set when the script changes what `cd` resolves against (`CDPATH`,
     /// `HOME`, `PWD`, `OLDPWD`, physical mode): see [`Analysis::unknown_cwd`].
     pub cd_context: bool,
+    /// Set when the script sets one of [`CD_CONTEXT`] for the rest of the
+    /// shell, however little it uses it: with [`Analysis::cd_seen`], the
+    /// folder is unknown. (One in front of a command is
+    /// [`Command::cd_prefixed`].)
+    pub cd_assigned: bool,
 }
 
 /// Why a command could not be analyzed.
@@ -326,10 +335,12 @@ fn scan_shared(input: &str, shared: &Shared) -> Result<Scanned, Opaque> {
     }
     let flags = s.flags;
     let cd_context = s.cd_context();
+    let cd_assigned = s.cd.assigned;
     Ok(Scanned {
         commands: s.finish(),
         dynamic: (flags.payload && flags.sink).then_some("dynamic-execution"),
         cd_context,
+        cd_assigned,
     })
 }
 
@@ -477,6 +488,12 @@ struct CdVars {
     prefixed: bool,
     /// The script defines a function.
     functions: bool,
+    /// One is set for the rest of the shell (bare, or by a builtin such as
+    /// `export` or `read`): then any `cd` the analysis finds, in strings
+    /// the line runs too, makes the folder unknown ([`Analysis::cd_seen`]).
+    assigned: bool,
+    /// A command's name is computed (`${x}d`): it may be `cd`.
+    dynamic_name: bool,
     /// The command being read is `env` with one of them among its
     /// assignments (`env HOME=/etc go build`).
     env: bool,
@@ -582,8 +599,9 @@ const HIDDEN_CODE: [&str; 9] = [
 ];
 
 /// Whether shell text may use what a [`CD_CONTEXT`] variable holds (#456):
-/// a `cd`, `chdir`, `pushd` or `popd` anywhere in it, with quotes and
-/// backslashes removed (`c\d`, `'c'd`, a `sh -c 'cd'` string); a `~`; an
+/// a `cd`, `chdir`, `pushd` or `popd` anywhere in it, with quotes,
+/// backslashes and line continuations removed (`c\d`, `'c'd`, a `sh -c
+/// 'cd'` string, `'c\<newline>d'`); a `~`; an
 /// ANSI-C or locale string (`$'\x63d'` can spell either); or an expansion
 /// of one of the variables, or an indirect one (`$HOME`, `${PWD}`,
 /// `${#OLDPWD}`, Zsh's `$~home`, `${!x}`, Zsh's `${(P)x}`).
@@ -591,9 +609,18 @@ fn cd_sensitive(text: &str) -> bool {
     if text.contains('~') || text.contains("$'") || text.contains("$\"") {
         return true;
     }
+    // A backslash-newline inside a string a shell runs is a line
+    // continuation there (`sh -c 'c\<newline>d'` runs `cd`): drop each
+    // newline after a backslash, whatever escaping wraps it, then the
+    // quotes and backslashes.
+    let mut prev = None;
     let plain: Vec<char> = text
         .chars()
-        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .filter(|&c| {
+            let joined = c == '\n' && prev == Some('\\');
+            prev = Some(c);
+            !joined && !matches!(c, '\'' | '"' | '\\')
+        })
         .collect();
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let joined: String = plain.iter().collect();
@@ -1895,6 +1922,8 @@ impl<'a> Scanner<'a> {
         self.cd.prefixed |= sub.cd.prefixed;
         self.cd.functions |= sub.cd.functions;
         self.cd.hidden |= sub.cd.hidden;
+        self.cd.assigned |= sub.cd.assigned;
+        self.cd.dynamic_name |= sub.cd.dynamic_name;
         let items: Vec<Item> = sub
             .finish()
             .into_iter()
@@ -2552,19 +2581,22 @@ impl<'a> Scanner<'a> {
         if HIDDEN_CODE.contains(&first) {
             self.cd.hidden = true;
         }
+        let dynamic_name = !static_command_name(&words[0].raw);
+        self.cd.dynamic_name |= dynamic_name;
         if !cd_var {
             return;
         }
         if HIDDEN_CODE.contains(&first) || SPECIAL_BUILTINS.contains(&first) {
             // `HOME=/etc :` keeps it in sh; `HOME=/etc eval cd`.
             self.cd.bare = true;
+            self.cd.assigned = true;
             return;
         }
         self.cd.prefixed = true;
         let text = self.text(span.0, span.1);
         self.charge(text.len());
         if heredoc
-            || !static_command_name(&words[0].raw)
+            || dynamic_name
             || words
                 .iter()
                 .any(|w| CWD.contains(&w.value.rsplit('/').next().unwrap_or(&w.value)))
@@ -2582,7 +2614,7 @@ impl<'a> Scanner<'a> {
         let cd = self.cd;
         let unseen = cd.functions || cd.hidden;
         self.flags.cd_context
-            || (cd.bare && (unseen || cd_sensitive(&self.text(0, self.s.len()))))
+            || (cd.bare && (unseen || cd.dynamic_name || cd_sensitive(&self.text(0, self.s.len()))))
             || (cd.prefixed && unseen)
     }
 
@@ -2669,6 +2701,7 @@ impl<'a> Scanner<'a> {
                         if name != "env" && self.assignment_flags(&w.value) {
                             // `export HOME=/etc`, `local CDPATH=…`.
                             self.flags.cd_context = true;
+                            self.cd.assigned = true;
                         }
                         self.bind_assignment(&w.raw);
                         self.note_command_var(&w.raw, &w.value);
@@ -2737,6 +2770,7 @@ impl<'a> Scanner<'a> {
         {
             // `set -P` makes `cd ..` physical; `read CDPATH` sets the path.
             self.flags.cd_context = true;
+            self.cd.assigned = true;
         }
         let operand_evaluates = |w: &Word| w.value.contains('[') || w.raw.contains(['$', '`']);
         match name {
@@ -2904,6 +2938,7 @@ impl<'a> Scanner<'a> {
         if words.is_empty() {
             // `HOME=/etc` alone sets it for the rest of the shell.
             self.cd.bare |= cd_var;
+            self.cd.assigned |= cd_var;
             if named_fd {
                 self.flags.eval();
             }
@@ -2950,6 +2985,7 @@ impl<'a> Scanner<'a> {
             writes,
             alternate: false,
             arithmetic: false,
+            cd_prefixed: cd_var,
         };
         self.push(cmd, start, end, heredoc);
         self.out.extend(nested);
@@ -2980,6 +3016,11 @@ pub struct Analysis {
     /// a computed or `-` target, `popd`, `cd -P`, `CDPATH`...), so any
     /// relative path written afterwards is only known at run time.
     pub unknown_cwd: bool,
+    /// A `cd`, `chdir`, `pushd` or `popd` runs somewhere in the command,
+    /// strings it runs (`sh -c`, `eval`, `find -exec sh -c`) included.
+    /// With one of [`CD_CONTEXT`] assigned in the line, where it goes is
+    /// only known at run time (#456), however the text spells it.
+    pub cd_seen: bool,
     /// Readings only some shell gives (see [`Command::alternate`]): checked
     /// only against deny rules, so they never add a question.
     pub deny_only: Vec<(String, String)>,
@@ -3225,6 +3266,7 @@ fn analyze_shared(command: &str, cwd: &Path, shared: &Shared) -> Result<Analysis
                 out.dynamic.get_or_insert(d);
             }
             out.unknown_cwd |= alt.unknown_cwd;
+            out.cd_seen |= alt.cd_seen;
             out.mutating |= alt.mutating;
             for t in alt.unknown_targets {
                 if !out.unknown_targets.contains(&t) {
@@ -3315,6 +3357,9 @@ fn analyze_into(
                 .is_some_and(|w| w == "cd" || w == "pushd");
         let item_words = item.words.clone();
         let item_raw = item.raw_words.clone();
+        // Whether this command (strings it runs included) runs a `cd`.
+        let cd_seen_before = std::mem::take(&mut out.cd_seen);
+        let cd_prefixed = item.cd_prefixed;
         'item: {
             for (raw, value) in &item.writes {
                 push_write(out, raw, value, cwd);
@@ -3404,6 +3449,7 @@ fn analyze_into(
                 None => item.raw_words.clone(),
             };
             if let Some(index) = directory_command(&item.words) {
+                out.cd_seen = true;
                 let (dirs, complete) =
                     directory_args(&item.raw_words[index..], &item.words[index..], cwd);
                 out.unknown_cwd |= !complete;
@@ -3429,6 +3475,12 @@ fn analyze_into(
                 delegate(&item.raw_words, &item.words, cwd, shared, depth, out)?;
             }
         }
+        if cd_prefixed && out.cd_seen {
+            // `HOME=/etc sh -c 'c\<newline>d'`: whatever the text check
+            // missed, the `cd` was found.
+            out.unknown_cwd = true;
+        }
+        out.cd_seen |= cd_seen_before;
         chain.after_item(
             out,
             writes_before,
@@ -3438,6 +3490,10 @@ fn analyze_into(
             &item_words,
             cwd,
         );
+    }
+    if scanned.cd_assigned && out.cd_seen {
+        // `HOME=/etc; sh -c 'c\<newline>d'`: as in front of a command.
+        out.unknown_cwd = true;
     }
     Ok(())
 }
@@ -3963,6 +4019,7 @@ fn run_string(
     out.writes.extend(inner.writes);
     out.reached.extend(inner.reached);
     out.unknown_cwd |= inner.unknown_cwd;
+    out.cd_seen |= inner.cd_seen;
     out.mutating |= inner.mutating;
     out.unknown_targets.extend(inner.unknown_targets);
     out.gnupg_homes.extend(inner.gnupg_homes);

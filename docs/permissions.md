@@ -354,7 +354,10 @@ Beyond the commands as written, Telchar also checks:
   `~`, `$HOME` and the like, a function or sourced file the scan can't
   follow. `HOME=/x go build` is checked path by path as `go build` is;
   `HOME=/x cd`, `HOME=/x; ls ~` and `CDPATH=/x cd ssh` ask. In front of
-  a command, the assignment reaches that command only.
+  a command, the assignment reaches that command only. Checked path by
+  path, such a command isn't asked about where `HOME` points: programs
+  that write under it (`npm`, `git config --global`) write there, as they
+  would into your real home folder.
 - **Where a relative write lands.** In one `&&` list of simple commands
   (no `;`, `||`, pipes, `&`, subshells or substitutions), a relative
   write is checked from the folder the `cd`s before it led to: `cd

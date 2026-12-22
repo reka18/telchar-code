@@ -127,6 +127,60 @@ fn an_assignment_something_uses_keeps_the_folder_unknown() {
 
 /// Every variable, with what it may change and with what it can't.
 /// Bounded: a few hundred short lines.
+/// A line continuation inside a string a shell runs joins `c\<newline>d`
+/// into `cd` there (sh, Bash and Zsh): the text check drops it, and any
+/// `cd` the analysis finds in a string the assignment reaches counts,
+/// however it is spelled.
+#[test]
+fn a_cd_split_by_a_line_continuation_is_seen() {
+    for src in [
+        "CDPATH=/etc sh -c 'c\\\nd ssh && echo x > moduli'",
+        "HOME=/etc sh -c 'c\\\nd && rm -rf passwd'",
+        "HOME=/etc bash -c 'pu\\\nshd'",
+        "HOME=/etc zsh -c 'c\\\nd; rm x'",
+        "HOME=/etc; sh -c 'c\\\nd && rm -rf passwd'",
+        "CDPATH=/etc; sh -c 'c\\\nd ssh'",
+        "sh -c 'HOME=/etc; c\\\nd && rm -rf passwd'",
+        "sh -c 'HOME=/etc c\\\nd && rm -rf passwd'",
+        "HOME=/etc eval 'c\\\nd && rm -rf passwd'",
+        "HOME=/etc; eval 'c\\\nd && rm -rf passwd'",
+        "HOME=/etc find . -exec sh -c 'c\\\nd && rm -rf passwd' \\;",
+        "HOME=/etc; find . -exec sh -c 'c\\\nd' \\;",
+        "HOME=/etc command c\\\nd",
+        "HOME=/etc sh -c \"c\\\\\nd && rm -rf passwd\"",
+        "HOME=/etc env sh -c 'c\\\nd'",
+        "env HOME=/etc sh -c 'c\\\nd'",
+    ] {
+        assert!(unknown(src), "{src:?}: {:?}", full(src));
+    }
+    // What the assignment check rests on beyond the text: the analysis
+    // finds the `cd` in the string.
+    for src in [
+        "sh -c 'c\\\nd sub'",
+        "eval 'c\\\nd sub'",
+        "find . -exec sh -c 'c\\\nd' \\;",
+    ] {
+        assert!(full(src).cd_seen, "{src:?}");
+    }
+    assert!(!full("sh -c 'ls sub'").cd_seen);
+    // In front of a command, still that command's only.
+    assert!(!unknown("HOME=/etc go build; sh -c 'c\\\nd sub'"));
+}
+
+/// After `HOME=…` for the rest of the shell, a computed command name may
+/// be `cd`.
+#[test]
+fn a_computed_command_name_after_a_bare_assignment_counts() {
+    for src in [
+        "HOME=/etc; x=c; ${x}d; rm -rf passwd",
+        "HOME=/etc; $cmd",
+        "CDPATH=/etc; \"$c\" ssh",
+    ] {
+        assert!(unknown(src), "{src}: {:?}", full(src));
+    }
+    assert!(!unknown("x=c; ${x}d sub"), "{:?}", full("x=c; ${x}d sub"));
+}
+
 #[test]
 fn every_variable_with_every_use() {
     let uses = [
