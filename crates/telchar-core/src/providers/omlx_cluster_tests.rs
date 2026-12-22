@@ -998,12 +998,13 @@ fn a_listener_is_known_by_its_pid() {
 }
 
 /// A fake `lsof` in `dir` that does what the file `lsof-mode` there says,
-/// then runs the real one, counting its calls in `calls`: `fail` (an
-/// error, always), `fail N` (an error for the first N calls), `slow`
-/// (never answers, nor does the child it starts; both pids go to
-/// `slow-pids`), `nonzero` (the real answer, exit 1), `extra` (the real
-/// answer and pid 1), `extra N` (that for the first N calls), `flood`
-/// (the real answer, 20000 times).
+/// counting its calls in `calls`: `fail` (an error, always), `fail N` (an
+/// error for the first N calls), `slow` (never answers, nor does the child
+/// it starts; both pids go to `slow-pids`), `nonzero` (the answer, exit
+/// 1), `extra` (the answer and pid 1), `extra N` (that for the first N
+/// calls), `flood` (the answer, 20000 times). The answer is the file
+/// `answer` there if there is one (see [`lsof_answer`]), else the real
+/// lsof's.
 #[cfg(target_os = "macos")]
 fn fake_lsof(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
@@ -1015,16 +1016,17 @@ here=$(dirname "$0")
 echo x >> "$here/calls"
 n=$(wc -l < "$here/calls" | tr -d ' ')
 mode=$(cat "$here/lsof-mode" 2>/dev/null)
+answer() { if [ -f "$here/answer" ]; then cat "$here/answer"; else /usr/sbin/lsof "$@"; fi; }
 case "$mode" in
   fail) echo "lsof: something failed" >&2; exit 2;;
   "fail "*) if [ "$n" -le "${mode#fail }" ]; then echo "lsof: something failed" >&2; exit 2; fi;;
   slow) echo $$ >> "$here/slow-pids"; /bin/sleep 30 & echo $! >> "$here/slow-pids"; wait; exit 0;;
-  nonzero) /usr/sbin/lsof "$@"; echo "lsof: WARNING: something else" >&2; exit 1;;
-  extra) /usr/sbin/lsof "$@"; echo 1; exit 0;;
-  "extra "*) if [ "$n" -le "${mode#extra }" ]; then /usr/sbin/lsof "$@"; echo 1; exit 0; fi;;
-  flood) out=$(/usr/sbin/lsof "$@"); awk -v o="$out" 'BEGIN { for (i = 0; i < 20000; i++) print o }'; exit 0;;
+  nonzero) answer "$@"; echo "lsof: WARNING: something else" >&2; exit 1;;
+  extra) answer "$@"; echo 1; exit 0;;
+  "extra "*) if [ "$n" -le "${mode#extra }" ]; then answer "$@"; echo 1; exit 0; fi;;
+  flood) answer "$@" > "$here/flood-one"; awk '{ l[NR] = $0 } END { for (i = 0; i < 20000; i++) for (j = 1; j <= NR; j++) print l[j] }' "$here/flood-one"; exit 0;;
 esac
-exec /usr/sbin/lsof "$@"
+answer "$@"
 "#,
     )
     .unwrap();
@@ -1038,6 +1040,16 @@ exec /usr/sbin/lsof "$@"
 fn lsof_mode(dir: &Path, mode: &str) {
     std::fs::write(dir.join("lsof-mode"), mode).unwrap();
     let _ = std::fs::remove_file(dir.join("calls"));
+}
+
+/// Makes the fake lsof in `dir` answer `pids`, one per line, whatever
+/// listens on the port: what the real one names can include another
+/// process that holds the listener for a moment (a child of another test,
+/// between its fork and exec).
+#[cfg(target_os = "macos")]
+fn lsof_answer(dir: &Path, pids: &[u32]) {
+    let out: String = pids.iter().map(|p| format!("{p}\n")).collect();
+    std::fs::write(dir.join("answer"), out).unwrap();
 }
 
 #[cfg(target_os = "macos")]
@@ -1089,19 +1101,14 @@ fn lsof_failing_once_is_asked_again_and_another_pid_never() {
     let fake = fake_lsof(d.path());
     let _f = FakeLsof::set(&fake, std::time::Duration::from_secs(5));
     let me = std::process::id();
-    // A listener lsof names alone (see the test above for why one may be
-    // shared), so the cases below are told apart from that race.
+    // Issue #403: the fake answers this process alone, whatever the real
+    // lsof would name (see the test above for why that can include
+    // another pid), so only the fake's mode tells the cases below apart.
+    lsof_answer(d.path(), &[me]);
+    let port = 1;
     lsof_mode(d.path(), "");
-    let mut found = None;
-    for _ in 0..3 {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        if listener(port, me) == Listener::Is {
-            found = Some((l, port));
-            break;
-        }
-    }
-    let (_l, port) = found.expect("a listener lsof names alone");
+    assert_eq!(listener(port, me), Listener::Is);
+    assert_eq!(lsof_calls(d.path()), 1);
 
     lsof_mode(d.path(), "fail 1");
     assert_eq!(listener(port, me), Listener::Is, "asked again");
