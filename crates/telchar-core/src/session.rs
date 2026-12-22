@@ -2731,6 +2731,12 @@ impl Session {
             .or_else(|| self.window_sources.get(i).copied().flatten())
     }
 
+    /// Whether this session has been in the store: it has once something
+    /// was sent, even if it was deleted since.
+    pub fn stored(&self) -> bool {
+        self.stored
+    }
+
     /// The newest record this session has in its store (0 with none):
     /// its stored history up to here is what a remote snapshot shows.
     pub fn stored_seq(&self) -> i64 {
@@ -8620,7 +8626,7 @@ mod tests {
         let again = make("fake/free", Some(first.id.clone()));
         assert_eq!(again.id, first.id);
         assert_eq!(again.model_spec, "fake/free");
-        assert!(!again.stored);
+        assert!(!again.stored());
         assert!(again.messages.is_empty());
         // And once more, as a second `/model` would: no collision.
         let third = make("fake/priced", Some(first.id.clone()));

@@ -499,10 +499,9 @@ impl Runner {
 
     /// Reload the current session from the store (or, if it was never
     /// saved, start it afresh under the same id), with this tab's agent
-    /// and model. A rebuild for any
-    /// other reason than a choice (a stop, an undo) records nothing: the
-    /// stored selection stays what was last chosen, here or in another
-    /// process on the same session (#370).
+    /// and model. A rebuild for any other reason than a choice (a stop,
+    /// an undo) records nothing: the stored selection stays what was last
+    /// chosen, here or in another process on the same session (#370).
     fn reload(&mut self) -> Result<()> {
         self.rebuild(false)
     }
@@ -523,10 +522,12 @@ impl Runner {
         // One not stored yet (nothing sent) keeps its id, as Claude Code
         // keeps its across `/model`: the phones it was shown on, its bus
         // registration and whatever else is keyed on it follow it (#447).
-        let s = if stored {
-            self.make(Some(self.session_id.clone()))?
-        } else {
-            self.make_as(None, kept_id(&self.session_id))?
+        // One deleted elsewhere since it was stored doesn't come back.
+        let was_stored = self.session.as_ref().is_none_or(|s| s.stored());
+        let s = match rebuilt_as(stored, &self.session_id, was_stored) {
+            Rebuilt::Resume(id) => self.make(Some(id))?,
+            Rebuilt::Keep(id) => self.make_as(None, Some(id))?,
+            Rebuilt::New => self.make(None)?,
         };
         if let Some(db) = db.filter(|_| stored && chosen) {
             let _ = db.set_selection(&s.id, &s.agent.id, &s.model_spec);
@@ -4344,10 +4345,29 @@ fn first(bus: Option<u64>, tailbus: Option<u64>) -> Option<First> {
     }
 }
 
-/// The id a rebuilt session that isn't stored yet keeps: its own, unless
-/// there is none (before the first session is made).
-fn kept_id(current: &str) -> Option<String> {
-    (!current.is_empty()).then(|| current.to_string())
+/// How a rebuild makes the session again.
+#[derive(Debug, PartialEq, Eq)]
+enum Rebuilt {
+    /// Continued from the store.
+    Resume(String),
+    /// Made afresh under the same id: it was never stored (#447).
+    Keep(String),
+    /// Made with a new id.
+    New,
+}
+
+/// How session `current` is made again: continued when `in_store`, kept
+/// under its id when it was never stored (`was_stored` false), and
+/// otherwise (deleted elsewhere since it was stored, or no session yet)
+/// a new one.
+fn rebuilt_as(in_store: bool, current: &str, was_stored: bool) -> Rebuilt {
+    if in_store {
+        Rebuilt::Resume(current.to_string())
+    } else if !was_stored && !current.is_empty() {
+        Rebuilt::Keep(current.to_string())
+    } else {
+        Rebuilt::New
+    }
 }
 
 /// The limit on turns from other agents for session `id`, being installed
@@ -4398,12 +4418,19 @@ mod relayed_limit_tests {
         assert_eq!(other.count(), 0);
     }
 
-    /// #447: a rebuild of a session not stored yet keeps its id; with no
-    /// session yet there is none to keep.
+    /// #447: a rebuild of a session never stored keeps its id; a stored
+    /// one is continued; one deleted elsewhere since it was stored, or no
+    /// session yet, gets a new one.
     #[test]
-    fn an_unstored_rebuild_keeps_the_id() {
-        assert_eq!(super::kept_id("ses_a").as_deref(), Some("ses_a"));
-        assert_eq!(super::kept_id(""), None);
+    fn a_rebuild_keeps_the_id_only_of_a_session_never_stored() {
+        use super::{rebuilt_as, Rebuilt};
+        let a = || "ses_a".to_string();
+        assert_eq!(rebuilt_as(false, "ses_a", false), Rebuilt::Keep(a()));
+        assert_eq!(rebuilt_as(true, "ses_a", true), Rebuilt::Resume(a()));
+        // Stored by another process since it was made here.
+        assert_eq!(rebuilt_as(true, "ses_a", false), Rebuilt::Resume(a()));
+        assert_eq!(rebuilt_as(false, "ses_a", true), Rebuilt::New, "deleted");
+        assert_eq!(rebuilt_as(false, "", false), Rebuilt::New);
     }
 
     /// D125: messages from other agents start in the order they came,

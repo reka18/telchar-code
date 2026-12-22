@@ -1176,14 +1176,14 @@ async fn model_keeps_the_session_on_the_phone_before_and_after_a_message() {
     // Tabs off (as under herdr): `/new` leaves this session in this tab.
     let (mut ui, c, sid, mut ev, _keep) = watched_app(&e, "say hello", &[("HERDR_ENV", "1")]).await;
     assert!(e.store().get(&sid).unwrap().is_none(), "nothing sent yet");
-    let mut model = async |ui: &mut Pairing, spec: &str| {
+    let model = async |ui: &mut Pairing, ev: &mut phone::Events, spec: &str| {
         let typed = format!("/model {spec}");
         let from = ui.screen.lock().unwrap().len();
         ui.keys(&typed);
-        let from = ui.until(from, &typed).await;
+        ui.until(from, &typed).await;
         ui.keys("\r");
-        ui.until(from, &format!("model: {spec}")).await;
-        let cfg = next_of(&mut ev, "config").await;
+        // The screen is redrawn by differences: the phone's `config` says.
+        let cfg = next_of(ev, "config").await;
         assert_eq!(cfg["model"], spec, "{cfg}");
         let (item, held) = listed_when(&c, &sid, |s| s["model"] == spec).await;
         assert_eq!(item["owner"], "tui", "{item}");
@@ -1196,12 +1196,28 @@ async fn model_keeps_the_session_on_the_phone_before_and_after_a_message() {
         assert_eq!(got["model"], spec, "{got}");
     };
     // Not stored yet: the id is kept, and nothing is stored early.
-    model(&mut ui, "fake/other").await;
+    model(&mut ui, &mut ev, "fake/other").await;
+    assert!(e.store().get(&sid).unwrap().is_none(), "still nothing sent");
+    // An agent change rebuilds it too, on the same id.
+    for agent in ["plan", "build"] {
+        let typed = format!("/agent {agent}");
+        let from = ui.screen.lock().unwrap().len();
+        ui.keys(&typed);
+        // Drawn by differences: only the part not on screen yet shows.
+        ui.until(from, agent).await;
+        ui.keys("\r");
+        let cfg = next_of(&mut ev, "config").await;
+        assert_eq!(cfg["agent"], agent, "{cfg}");
+        let (item, held) = listed_when(&c, &sid, |s| s["agent"] == agent).await;
+        assert_eq!(item["owner"], "tui", "{item}");
+        assert_eq!(held, std::slice::from_ref(&sid), "the same session");
+    }
     assert!(e.store().get(&sid).unwrap().is_none(), "still nothing sent");
     // Stored: kept as before, and the message sent goes on the same id.
     let from = ui.screen.lock().unwrap().len();
     ui.keys("say hello");
-    let from = ui.until(from, "say hello").await;
+    // Drawn by differences: "s" may stay from "/agent build".
+    let from = ui.until(from, "hello").await;
     ui.keys("\r");
     ui.until(from, "Done.").await;
     let stored = e.store().get(&sid).unwrap().expect("stored under its id");
@@ -1213,7 +1229,7 @@ async fn model_keeps_the_session_on_the_phone_before_and_after_a_message() {
     }
     // Let the turn end before switching again.
     listed_when(&c, &sid, |s| s["busy"] == false).await;
-    model(&mut ui, "fake/m").await;
+    model(&mut ui, &mut ev, "fake/m").await;
     assert_eq!(e.store().get(&sid).unwrap().unwrap().model, "fake/m");
     // `/new` is a new session: a new id, and the phone's is let go.
     let from = ui.screen.lock().unwrap().len();
@@ -1222,6 +1238,50 @@ async fn model_keeps_the_session_on_the_phone_before_and_after_a_message() {
     ui.keys("\r");
     ui.until(from, "new session").await;
     listed_when(&c, &sid, |s| s["owner"] != "tui").await;
+    drop(ui);
+    let _ = run(&e, &["remote", "stop"]).await;
+}
+
+/// #447: a session deleted elsewhere after it was stored doesn't come
+/// back under its id when `/model` rebuilds it: it gets a new one, and the
+/// phone's is let go.
+#[tokio::test(flavor = "multi_thread")]
+async fn model_after_a_delete_elsewhere_starts_a_new_session() {
+    if !have_pty() {
+        eprintln!("skipped: no pseudo-terminals");
+        return;
+    }
+    let e = Env::new();
+    let (mut ui, c, sid, _ev, _keep) = watched_app(&e, "say hello", &[]).await;
+    let from = ui.screen.lock().unwrap().len();
+    ui.keys("say hello");
+    let from = ui.until(from, "say hello").await;
+    ui.keys("\r");
+    ui.until(from, "Done.").await;
+    listed_when(&c, &sid, |s| s["busy"] == false).await;
+    assert!(e.store().get(&sid).unwrap().is_some());
+    let out = run(&e, &["session", "delete", &sid]).await;
+    assert!(out.stdout.contains("Deleted"), "{}", out.both());
+    let from = ui.screen.lock().unwrap().len();
+    ui.keys("/model fake/other");
+    let from = ui.until(from, "/model fake/other").await;
+    ui.keys("\r");
+    ui.until(from, "model: fake/other").await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let list = phone_get(&c, "/v1/sessions").await;
+        let held = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|s| s["id"] == sid.as_str() && s["owner"] == "tui");
+        if !held {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "still held: {list}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(e.store().get(&sid).unwrap().is_none(), "not brought back");
     drop(ui);
     let _ = run(&e, &["remote", "stop"]).await;
 }
