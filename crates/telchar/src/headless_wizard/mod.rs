@@ -950,9 +950,16 @@ impl Backend for Real {
             return ModelCheck::Unchecked("no model given".into());
         };
         if pid != bifrost::ID {
-            return ModelCheck::Unchecked(format!(
-                "Telchar has no list of {pid}'s models to check it against"
-            ));
+            // The models the step offers for it, when there are any.
+            return match self.models(a, cred) {
+                Ok(rows) if rows.iter().any(|r| &r.id == model) => ModelCheck::Listed,
+                Ok(rows) if !rows.is_empty() => {
+                    ModelCheck::Refused(format!("{pid} doesn't list {model}"))
+                }
+                _ => ModelCheck::Unchecked(format!(
+                    "Telchar has no list of {pid}'s models to check it against"
+                )),
+            };
         }
         let key = match gateway_key(cred, || saved_key(&self.root, &a.name, bifrost::ID)) {
             Ok(k) => k,

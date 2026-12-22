@@ -4495,3 +4495,65 @@ fn every_prefilled_field_is_replaced_by_typing_not_appended_to() {
     typed(&mut w, &b, "-2");
     assert_eq!(w.a.git.name.as_deref(), Some("Bot-2"));
 }
+
+/// #451: a model given in an answers file is checked as a typed one is,
+/// before the review: one the provider refuses stops at the model step,
+/// saying what the provider said; one that can't be checked reaches the
+/// review with its NOT CHECKED line; one it takes, with none.
+#[test]
+fn an_answers_files_model_is_checked_before_the_review() {
+    let b = fake();
+    let given = |model: &str| {
+        let mut a = Answers::new("worker");
+        a.provider = Some("gateway".into());
+        a.model = Some(model.into());
+        let file = b.home.join("answers.json");
+        std::fs::write(&file, serde_json::to_vec(&a).unwrap()).unwrap();
+        draft::answers_file(&file, "worker").unwrap()
+    };
+    // Refused: the model step, with why; the review isn't reached.
+    *b.check.borrow_mut() =
+        ModelCheck::Refused("HTTP 403: Model 'fireworks/nope' is not allowed".into());
+    let mut w = Wizard::from_file(&b, given("fireworks/nope"), None);
+    typed(&mut w, &b, "sk-SECRET");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+    assert!(
+        w.note
+            .contains("refused the answers file's model fireworks/nope")
+            && w.note.contains("is not allowed"),
+        "{}",
+        w.note
+    );
+    assert!(!w.quick, "every screen from here");
+    assert_eq!(
+        b.checked.borrow().last().map(|(m, _)| m.as_str()),
+        Some("fireworks/nope")
+    );
+    // Another model chosen from the list goes on.
+    enter(&mut w, &b);
+    assert_ne!(w.screen, Screen::Model, "{}", w.note);
+    assert_eq!(w.a.model.as_deref(), Some("m-new"));
+    // Not checkable: the review says so, the id in full.
+    *b.check.borrow_mut() = ModelCheck::Unchecked("the gateway answered HTTP 503: down".into());
+    let mut w = Wizard::from_file(&b, given("fireworks/glm-5.3"), None);
+    typed(&mut w, &b, "sk-SECRET");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review, "{}", w.note);
+    let review = w.review(&b);
+    let line = review
+        .iter()
+        .find(|l| l.contains("NOT CHECKED"))
+        .unwrap_or_else(|| panic!("{review:?}"));
+    assert!(
+        line.contains("fireworks/glm-5.3") && line.contains("HTTP 503: down"),
+        "{line}"
+    );
+    // Taken by the provider: no such line.
+    *b.check.borrow_mut() = ModelCheck::Listed;
+    let mut w = Wizard::from_file(&b, given("m-old"), None);
+    typed(&mut w, &b, "sk-SECRET");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review, "{}", w.note);
+    assert!(!w.review(&b).iter().any(|l| l.contains("NOT CHECKED")));
+}

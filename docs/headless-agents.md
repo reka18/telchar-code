@@ -224,7 +224,9 @@ asked as usual.
      checked (another provider with no list, the gateway busy or
      unreachable, a 400 about the request itself), it's taken, and the
      step and the review say plainly that it wasn't checked, with the id
-     in full;
+     in full. A model given in an `--answers` file is checked the same
+     way before the review: one the provider refuses stops at the model
+     step with what it said;
    - for Bifrost, with a key (given here, or the one it has) and no
      `openaiBaseURL` set, its
      API route: the wizard sends the chosen model one small request (one

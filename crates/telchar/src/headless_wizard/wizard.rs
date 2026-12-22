@@ -1707,7 +1707,27 @@ impl Wizard {
         // From an answers file: past the sign-in, straight on (#404).
         if self.quick {
             match s {
-                Screen::Model if self.a.model.is_some() => return self.after_permissions(b),
+                Screen::Model if self.a.model.is_some() => {
+                    // The file's model id is checked as a typed one is
+                    // (#451): refused, the model step says why; not
+                    // checked, the review says so.
+                    let check = b.check_model(&self.a, &self.main_cred(b).0);
+                    let model = self.a.model.clone().unwrap_or_default();
+                    if let ModelCheck::Refused(why) = &check {
+                        self.quick = false;
+                        self.history.push(self.screen);
+                        self.enter(b, Screen::Model);
+                        self.keep_draft(b);
+                        self.note = format!(
+                            "The provider refused the answers file's model {}: {}. Choose or type another.",
+                            crate::render::safe(&model),
+                            shown_error(why)
+                        );
+                        return;
+                    }
+                    self.model_check = Some((model, check));
+                    return self.after_permissions(b);
+                }
                 Screen::Mode => return self.after_permissions(b),
                 Screen::Identity => return self.go(b, Screen::Review),
                 _ => {}
