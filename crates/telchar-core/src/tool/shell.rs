@@ -2280,19 +2280,18 @@ pub fn authorize_grants(ctx: &Ctx<'_>, command: &str, dir: &Path) -> Result<Gran
     }
     let (targets, unknown_write) =
         write_targets(ctx, &dirs, &analysis.writes, analysis.unknown_cwd);
-    // A headless agent's sender may allow a fully literal command for the
-    // session as written (#450); any other keeps asking each time.
-    let _exact = crate::permission::exact_session_grant(literal_command(
-        command,
-        &analysis,
-        unknown_write.is_some(),
-    ));
+    // A fully literal command's own text may be allowed for the session
+    // as written (#450, #453), and only where it is asked about: the asks
+    // about where it runs. Its folders' asks never are (a folder "always"
+    // refused to save must not be granted as written).
+    let literal = literal_command(command, &analysis, unknown_write.is_some());
     let access = line_access(
         &analysis,
         unknown_write.is_some() || analysis.unknown_target.is_some(),
     );
     ctx.authorize_external_dirs(&dirs, access)?;
     if analysis.unknown_cwd {
+        let _exact = crate::permission::exact_session_grant(literal);
         authorize_unknown(
             ctx,
             &["external_directory"],
@@ -2306,6 +2305,7 @@ pub fn authorize_grants(ctx: &Ctx<'_>, command: &str, dir: &Path) -> Result<Gran
     }
     if let Some(raw) = &analysis.unknown_target {
         // Checked like a `cd` to a computed folder: it may be outside.
+        let _exact = crate::permission::exact_session_grant(literal);
         authorize_unknown(
             ctx,
             &["external_directory"],
@@ -5002,6 +5002,38 @@ mod tests {
             let asked = unknown_asks(&person, &command);
             assert_eq!(asked.len(), 2, "{command}: {asked:?}");
             assert!(asked.iter().all(|(_, offered)| !offered), "{command}");
+        }
+    }
+
+    /// #453: a fully literal command that goes into a folder "always"
+    /// refuses to save (`/`, the home folder) asks about the folder: that
+    /// ask is never offered nor granted as written, at the terminal or by
+    /// a headless agent's sender, so one answer can't allow every later
+    /// command there. Each run asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_literal_command_in_a_broad_folder_is_asked_each_time() {
+        let home = dirs::home_dir().unwrap();
+        for dir in [std::path::PathBuf::from("/"), home] {
+            let command = format!("cd '{}' && true", dir.display());
+            let (env, person) = own_env();
+            for _ in 0..2 {
+                let _ = sh(&env.ctx(), &command).await;
+            }
+            let asked: Vec<_> = std::mem::take(&mut *person.asked.lock().unwrap())
+                .into_iter()
+                .filter(|(r, _)| r.action == "external_directory")
+                .collect();
+            assert_eq!(asked.len(), 2, "{command}: {asked:?}");
+            assert!(asked.iter().all(|(_, offered)| !offered), "{command}");
+            let (env, sender) = sender_env();
+            for _ in 0..2 {
+                let _ = sh(&env.ctx(), &command).await;
+            }
+            let asked: Vec<_> = std::mem::take(&mut *sender.asked.lock().unwrap())
+                .into_iter()
+                .filter(|r| r.action == "external_directory")
+                .collect();
+            assert_eq!(asked.len(), 2, "{command}: {asked:?}");
         }
     }
 

@@ -1199,8 +1199,8 @@ agent did, with its options pinned above the input box
   on No. The footer then doesn't offer **Tab**.
 - **Option 2** says exactly what it remembers and where: a rule for this
   project, or, in a turn another session started, `Yes, for this
-  session: …`, never saved. A fully literal shell command that "always"
-  can save no rule for (one whose folder is only known when it runs)
+  session: …`, never saved. A fully literal shell command whose folder
+  is only known when it runs (so "always" can save no rule for it)
   offers `Yes, for this session: external_directory: <the command>`: the
   identical request isn't asked again until the session closes, and
   nothing is saved, as Claude Code's "don't ask again this session"

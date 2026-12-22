@@ -162,3 +162,29 @@ fn an_unmarked_request_is_never_granted_as_itself() {
     assert!(!g.covers("a", &dynamic));
     assert!(!g.covers("a", &create("Every hour: say hi")));
 }
+
+/// #453: a folder or folder pattern is never granted as written, marked
+/// or not, for any sender: neither transport's grant can allow every
+/// later command in home, `/` or `/tmp`.
+#[test]
+fn a_folder_is_never_granted_as_itself() {
+    let _exact = crate::permission::exact_session_grant(true);
+    let home = dirs::home_dir().unwrap().display().to_string();
+    for dir in [
+        format!("{home}/*"),
+        "/*".into(),
+        "/tmp/*".into(),
+        home,
+        "/tmp/".into(),
+    ] {
+        let g = Grants::new();
+        let req = unknown(&dir, Access::Write);
+        assert!(!super::offers_itself(&req), "{dir}");
+        g.grant("coord@far-mac", &req, None);
+        g.grant("ses_one", &req, None);
+        assert!(!g.covers("coord@far-mac", &req), "{dir}");
+        assert!(!g.covers("ses_one", &unknown(&dir, Access::Read)), "{dir}");
+    }
+    // The #450 command still is.
+    assert!(super::offers_itself(&unknown(CMD, Access::Write)));
+}

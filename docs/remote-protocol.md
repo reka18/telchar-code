@@ -1370,8 +1370,8 @@ An option the hub would refuse isn't listed: Telchar's own prompt's
 "don't ask again" saves a rule, which only the terminal does
 ([D42](../DECISIONLOG.md#d42)), and `always` is listed only when the
 event says `"always": true`. In a turn another session started, the
-middle option is `session`. A fully literal shell command that "always"
-can save no rule for lists `Yes, for this session: external_directory:
+middle option is `session`. A fully literal shell command whose folder
+is only known when it runs (so "always" can save no rule for it) lists `Yes, for this session: external_directory:
 <the command>` as `session`, in any turn: it allows the identical
 request for the rest of the session and saves nothing
 ([answering a request](permissions.md#answering-a-request),

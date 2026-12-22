@@ -247,3 +247,45 @@ fn a_phone_is_offered_it_for_a_marked_request_only() {
     let _m = exact_session_grant(true);
     assert_eq!(phone_options(&req, true, false, false).len(), 2);
 }
+
+/// Folders a grant as written must never name: patterns "always" refused
+/// to save (home, `/`, `/tmp`), and folder paths.
+fn folders() -> Vec<String> {
+    let home = dirs::home_dir().unwrap().display().to_string();
+    vec![
+        format!("{home}/*"),
+        "/*".into(),
+        "/tmp/*".into(),
+        home.clone(),
+        "/tmp".into(),
+        "/tmp/".into(),
+        "*".into(),
+    ]
+}
+
+/// A folder (or folder pattern) is never offered nor kept as written,
+/// even marked: not at the terminal ("for this session"), nor on a phone,
+/// nor by `telchar run`'s "always".
+#[test]
+fn a_folder_is_never_allowed_as_written() {
+    for reply in [Reply::Session(None), Reply::Always(None)] {
+        for dir in folders() {
+            let person = Person::answering(reply.clone());
+            let g = Gate::new(vec![], person.clone());
+            // Read: writing to the home folder is refused before any ask.
+            let req = unknown_folder(&dir, Access::Read);
+            assert_marked(&g, &req, true).unwrap();
+            assert_marked(&g, &req, true).unwrap();
+            let asked = person.take();
+            assert_eq!(asked.len(), 2, "{dir} {reply:?}");
+            assert!(asked.iter().all(|(_, offered)| !offered), "{dir}");
+            let _m = exact_session_grant(true);
+            assert_eq!(
+                phone_options(&req, false, false, false).len(),
+                2,
+                "{dir}: Yes and No only"
+            );
+            assert!(!always_summary(&req).contains("exact request"), "{dir}");
+        }
+    }
+}

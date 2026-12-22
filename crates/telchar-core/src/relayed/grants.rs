@@ -169,13 +169,31 @@ pub fn offers_itself(req: &Request) -> bool {
 /// ([`crate::permission::exact_session_grant`]: a fully literal shell
 /// command), and never for a request only a person may approve, the step
 /// limit ask (D120), or a prompt Claude Code relays (D96, its own
-/// suggestions decide). Call on the thread asking.
+/// suggestions decide), nor for a resource that isn't a command's own
+/// text ([`command_text`]: a folder or folder pattern). Call on the
+/// thread asking.
 pub fn grants_itself(req: &Request) -> bool {
     crate::permission::exact_grant_marked()
+        && !req.resources.is_empty()
+        && req.resources.iter().all(|r| command_text(r))
         && !crate::permission::person_only(&req.action, &req.resources)
         && req.action != crate::permission::STEP_LIMIT
         && !crate::permission::step_limit_asked()
         && !crate::permission::relayed()
+}
+
+/// Whether `resource` can be granted as written: a command's own text,
+/// never a folder. A folder pattern (`<dir>/*`, anything ending in `*`),
+/// a path ending in `/`, or a folder that exists is refused, so a grant
+/// as written can never allow every later command in a folder (home,
+/// `/tmp`, an ancestor of home) that "always" refused to save.
+fn command_text(resource: &str) -> bool {
+    let r = resource.trim();
+    !r.is_empty()
+        && !r.ends_with('*')
+        && !r.ends_with('/')
+        && !r.ends_with('\\')
+        && !std::path::Path::new(r).is_dir()
 }
 
 /// Whether a grant for `granted` access covers a request for `asked`:

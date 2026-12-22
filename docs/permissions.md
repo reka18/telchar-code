@@ -973,7 +973,8 @@ nothing. Another session can never be the reason a rule is saved.
 "always" could save: a shell command whose folder is only known when it
 runs (one that sets `HOME` or `CDPATH` in front of a `cd`, say) is asked
 about as `external_directory` on the command's own text. For such a
-request that is a **fully literal shell command** (the same text always
+request, asked about the command's own text because where it runs is
+only known when it runs, that is a **fully literal shell command** (the same text always
 does the same: no `$` expansion but `$?`, no command substitution,
 backticks, process substitution, globs or `~`, no `eval`, `source` or
 `.`, nothing written or reached only known when it runs; literal
@@ -991,7 +992,10 @@ session's prompt is offered the same option
 prompt says. Nothing else is ever allowed as written: a dynamic shell
 command, an automation, a watch event, a plugin's ask, a secret file,
 `telchar headless sign`, the step limit ask and a relayed Claude Code
-prompt keep offering only Yes and No when "always" saves nothing
+prompt keep offering only Yes and No when "always" saves nothing, and
+so does a folder: a command going into a folder "always" won't save
+(`/`, your home folder or above it) asks about that folder each time,
+since granting it would allow every later command there
 ([#453](https://github.com/reka18/telchar-code/issues/453)). A headless
 agent's senders get the same, each for themselves
 ([headless agents](headless-agents.md)).
