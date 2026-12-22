@@ -221,8 +221,18 @@ pub const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 pub const PORT_WAIT: Duration = Duration::from_secs(5);
 
 /// The soft limit on open files a gateway raises its own to, at most
-/// (#413): its hard limit when that's lower.
+/// (#413): its hard limit when that's lower. On macOS that's `OPEN_MAX`
+/// (10240): the hard limit is often unlimited there, which macOS refuses as
+/// a soft limit, and 10240 is plenty (#438).
+#[cfg(target_os = "macos")]
+pub const FILES_LIMIT: u64 = 10240;
+/// See the macOS one.
+#[cfg(not(target_os = "macos"))]
 pub const FILES_LIMIT: u64 = 4096;
+
+/// What [`raise_files_limit`] tries when the system refuses its first
+/// choice: the limit before #438.
+const FILES_FALLBACK: u64 = 4096;
 
 /// Overrides of [`Options`] for tests, in milliseconds.
 pub const IDLE_VAR: &str = "TELCHAR_REMOTE_IDLE_MS";
@@ -324,7 +334,7 @@ pub fn main(args: &[String]) -> ! {
         std::process::exit(2);
     };
     let _ = std::env::set_current_dir("/");
-    // A network outage has it open many sockets at once (#413).
+    // A network outage has it open many sockets at once (#413, #438).
     let _ = raise_files_limit(FILES_LIMIT);
     let dir = PathBuf::from(dir);
     let code = match super::settings::load()
@@ -365,21 +375,29 @@ pub fn files_limit() -> io::Result<(u64, u64)> {
 }
 
 /// Raise this process's soft limit on open files towards `cap` (never past
-/// its hard limit, and never lower it). The soft limit it has after.
+/// its hard limit, and never lower it). The soft limit it has after. When
+/// the system refuses `cap` (a lower per-process maximum, say), it tries
+/// [`FILES_FALLBACK`].
 pub fn raise_files_limit(cap: u64) -> io::Result<u64> {
     let (soft, hard) = files_limit()?;
-    let Some(want) = files_target(soft, hard, cap) else {
-        return Ok(soft);
-    };
-    let r = libc::rlimit {
-        rlim_cur: want as libc::rlim_t,
-        rlim_max: hard as libc::rlim_t,
-    };
-    // SAFETY: setrlimit only reads the struct it's given.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &r) } != 0 {
-        return Err(io::Error::last_os_error());
+    let mut last = None;
+    for cap in [cap, FILES_FALLBACK.min(cap)] {
+        let Some(want) = files_target(soft, hard, cap) else {
+            return Ok(soft);
+        };
+        let r = libc::rlimit {
+            rlim_cur: want as libc::rlim_t,
+            rlim_max: hard as libc::rlim_t,
+        };
+        // SAFETY: setrlimit only reads the struct it's given.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &r) } == 0 {
+            // The system may have set less than asked (macOS caps it at
+            // kern.maxfilesperproc).
+            return Ok(files_limit().map(|(s, _)| s).unwrap_or(want));
+        }
+        last = Some(io::Error::last_os_error());
     }
-    Ok(want)
+    Err(last.unwrap_or_else(|| io::Error::other("the limit couldn't be raised")))
 }
 
 /// Run a gateway until it's told to stop or has nothing to do. Returns at
@@ -731,6 +749,9 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
     // Its pid in the lock, so a gateway nothing can reach any more (its
     // registration gone) can still be found and replaced (#427).
     write_lock_pid(&lock);
+    // Out of descriptors, it lets a few go, and the network monitor's
+    // fallback is warmed up so it doesn't crash then (#438).
+    let _ = tokio::task::spawn_blocking(super::fds::start).await;
     let _ = std::fs::remove_file(opts.dir.join(control::ERROR_FILE));
     let key =
         super::key::load_or_create(&opts.key).map_err(|e| io::Error::other(format!("{e:#}")))?;
@@ -965,6 +986,20 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                     last_summary = Instant::now();
                     summarise(&state);
                 }
+                // The descriptor reserve (#438): taken back once
+                // descriptors are to be had, and each change logged once.
+                let reserve = super::fds::reserve();
+                if reserve.released() {
+                    reserve.retake();
+                }
+                for e in reserve.events() {
+                    match e {
+                        super::fds::Event::Released(why) => {
+                            log.line("fd_reserve_released", &[("why", why)]);
+                        }
+                        super::fds::Event::Retaken => log.line("fd_reserve_retaken", &[]),
+                    }
+                }
                 if last_prune.elapsed() >= Duration::from_secs(24 * 60 * 60) {
                     last_prune = Instant::now();
                     let log = log.clone();
@@ -1031,6 +1066,9 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
                             }
                             Ok(_) => break "remote.enabled was turned off".into(),
                             Err(e) if e.transient() => {
+                                if let super::settings::LoadError::Read(_, e) = &e {
+                                    super::fds::saw(e);
+                                }
                                 if settings_failed.is_none() {
                                     let e = e.to_string();
                                     log.line("settings_unreadable", &[("why", e.clone())]);
@@ -1055,10 +1093,12 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
             accepted = listener.accept() => {
                 let stream = match accepted {
                     Ok((stream, _)) => stream,
-                    Err(_) => {
+                    Err(e) => {
                         // Out of descriptors (#413), say: the connection
                         // waits, and the socket stays ready, so trying
                         // again at once would spin. A pause, then again.
+                        // The reserve goes, if it was that (#438).
+                        super::fds::saw(&e);
                         accept_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tokio::time::sleep(ACCEPT_PAUSE).await;
                         continue;
