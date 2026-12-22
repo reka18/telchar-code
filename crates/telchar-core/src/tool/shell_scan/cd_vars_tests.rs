@@ -478,3 +478,29 @@ fn neighbours_of_the_new_forms_leave_the_folder_known() {
         assert!(unknown(src), "{src:?}: {:?}", full(src));
     }
 }
+
+/// The test command `[` is no computed command name: a line that only
+/// tests and loops leaves the folder known, with and without a variable
+/// set in front. A bracket that is a pattern still counts.
+#[test]
+fn the_test_command_is_no_computed_name() {
+    for src in [
+        "[ -f /tmp/x ]",
+        "[ -f '/tmp/x/answers-sent' ] && break",
+        "for i in $(seq 300); do [ -f '/tmp/x/answers-sent' ] && break; sleep 0.1; done",
+        "while true; do [ -f x ] && break; done",
+        "command [ -f x ]",
+        "HOME=/x [ -d sub ]",
+        "if [ -n \"$CI\" ]; then echo ci; fi",
+    ] {
+        assert!(!unknown(src), "{src}: {:?}", full(src));
+    }
+    for src in [
+        "HOME=/etc; [c]d",
+        "HOME=/etc; [a-d]d sub",
+        "x=c; ${x}d sub",
+        "HOME=/etc; [ -d x ] && cd",
+    ] {
+        assert!(unknown(src), "{src}: {:?}", full(src));
+    }
+}
