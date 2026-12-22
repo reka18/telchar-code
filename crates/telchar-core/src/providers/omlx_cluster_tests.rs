@@ -654,8 +654,9 @@ fn only_a_confirmed_route_is_used() {
         owner_pid: std::process::id(),
         owner_start: 1,
     };
-    // Issue #444: even an lsof that names the gone ssh as the listener
-    // (the fake's answer, never the real one's) doesn't make it the tunnel.
+    // Issue #444: the ssh check refuses the gone ssh before any lsof runs;
+    // the fake (which would even name the gone ssh) only keeps the real
+    // lsof out, and is never called.
     #[cfg(target_os = "macos")]
     let lsof_dir = tempfile::tempdir().unwrap();
     #[cfg(target_os = "macos")]
@@ -670,6 +671,8 @@ fn only_a_confirmed_route_is_used() {
     };
     assert!(use_route(&config_with(&[]), &own).is_ok());
     assert!(!check_current(), "its ssh isn't running");
+    #[cfg(target_os = "macos")]
+    assert_eq!(lsof_calls(lsof_dir.path()), 0, "refused before lsof");
     assert_eq!(current_base(), None, "so it is forgotten");
     forget_route();
     assert_eq!(current_base(), None);
@@ -1472,8 +1475,11 @@ async fn own_tunnel_starts_is_reused_and_never_trusts_a_squatter() {
     }
     bound.expect("the squatter takes the port");
     let squatter = sock.listen(16).unwrap();
-    // The squatter is this process, and lsof says so about its port.
+    // The ssh check refuses the dead ssh before any lsof runs; the fake
+    // only keeps the real lsof out. Were it asked, it would name the
+    // squatter (this process) for its port.
     lsof_answer_port(&lsof_dir, reg.local_port, &[std::process::id()]);
+    lsof_mode(&lsof_dir, "");
     let seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
     let log = seen.clone();
     tokio::spawn(async move {
@@ -1497,6 +1503,7 @@ async fn own_tunnel_starts_is_reused_and_never_trusts_a_squatter() {
         }
     });
     assert!(!check_current(), "a dead ssh's port is not the tunnel");
+    assert_eq!(lsof_calls(&lsof_dir), 0, "refused before lsof");
     assert_eq!(current_base(), None, "the route is forgotten");
     // Neither reused nor sent anything with a key.
     let fresh = own_tunnel(&c, &places, &head).await.unwrap();
