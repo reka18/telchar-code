@@ -2226,6 +2226,43 @@ fn plain_command(text: &str) -> bool {
     quote.is_none()
 }
 
+/// Whether `command`'s text fully decides what it runs and where (#450),
+/// so that the same text again does the same: nothing computed (no
+/// dynamic execution, unknown write or target), no expansion of any kind
+/// (`$`, backticks, process substitution, globs, `~`) but `$?`, and no
+/// `eval`, `source` or `.` reading code from elsewhere. Literal `VAR=value`
+/// assignments in front are fine.
+pub(crate) fn literal_command(
+    command: &str,
+    analysis: &shell_scan::Analysis,
+    unknown_write: bool,
+) -> bool {
+    if analysis.dynamic.is_some()
+        || unknown_write
+        || analysis.unknown_target.is_some()
+        || !analysis.unknown_targets.is_empty()
+    {
+        return false;
+    }
+    let text = command.replace("$?", "");
+    if text.contains(['$', '`', '*', '?', '[', '~']) || text.contains("<(") || text.contains(">(") {
+        return false;
+    }
+    !analysis
+        .commands
+        .iter()
+        .chain(&analysis.delegated)
+        .any(|(r, _)| {
+            shell_words(r)
+                .iter()
+                .find(|w| !w.contains('=') || w.starts_with('-'))
+                .is_some_and(|w| {
+                    let name = w.rsplit('/').next().unwrap_or(w);
+                    matches!(name, "eval" | "source" | ".")
+                })
+        })
+}
+
 /// [`authorize`], returning what it approved (see [`Grants`]).
 pub fn authorize_grants(ctx: &Ctx<'_>, command: &str, dir: &Path) -> Result<Grants, String> {
     // Another session's shared files (D105): refused whatever the rules.
@@ -2251,6 +2288,13 @@ pub fn authorize_grants(ctx: &Ctx<'_>, command: &str, dir: &Path) -> Result<Gran
     }
     let (targets, unknown_write) =
         write_targets(ctx, &dirs, &analysis.writes, analysis.unknown_cwd);
+    // A headless agent's sender may allow a fully literal command for the
+    // session as written (#450); any other keeps asking each time.
+    let _exact = crate::permission::exact_session_grant(literal_command(
+        command,
+        &analysis,
+        unknown_write.is_some(),
+    ));
     let access = line_access(
         &analysis,
         unknown_write.is_some() || analysis.unknown_target.is_some(),
@@ -4789,36 +4833,129 @@ mod tests {
         }
     }
 
-    /// #450: a command that sets `HOME` in front (where a `cd` would go is
-    /// only known when it runs) asks `external_directory` about the
-    /// command itself, with nothing "always" could save. A sender's grant
-    /// "for this session" covers it as written, so the same command isn't
-    /// asked again; a plain asker (no grants) is asked each time.
+    /// A headless agent's sender as its asks see it (#450): what it
+    /// granted for the session isn't asked again ([`crate::relayed::Grants`],
+    /// on the asking thread, as the agent's asks keep them); anything else
+    /// is asked, recorded, and answered "for this session".
+    #[derive(Default)]
+    struct Sender {
+        grants: Arc<crate::relayed::Grants>,
+        asked: Mutex<Vec<PermRequest>>,
+    }
+
+    impl Asker for Sender {
+        fn ask(&self, req: &PermRequest) -> Reply {
+            if self.grants.covers("coord@far-mac", req) {
+                return Reply::Once(None);
+            }
+            self.asked.lock().unwrap().push(req.clone());
+            self.grants.grant("coord@far-mac", req, None);
+            Reply::Once(None)
+        }
+    }
+
+    fn sender_env() -> (Env, Arc<Sender>) {
+        let asker = Arc::new(Sender::default());
+        let rules = vec![Rule::new("edit", "*", Effect::Allow), allow("*")];
+        let env = Env {
+            dir: tempfile::tempdir().unwrap(),
+            gate: Gate::new(rules, asker.clone()),
+        };
+        (env, asker)
+    }
+
+    /// #450: a command shaped like the issue's, assignments in front, with
+    /// a `CDPATH=… cd` (where it goes is only known when it runs), asks
+    /// `external_directory` about the command itself, with nothing
+    /// "always" could save. Fully literal, the shell marks it as granted
+    /// as written: the sender's "for this session" covers the same command
+    /// again, and only it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_command_setting_home_is_granted_for_the_session_as_written() {
+    async fn a_literal_unknown_folder_command_is_granted_for_the_session_as_written() {
         let (_o, out) = outside();
+        std::fs::create_dir_all(out.join("sub")).unwrap();
         let command = format!(
-            "HOME={o} PATH=/usr/bin:/bin GOPATH={o}/go GOCACHE={o}/cache go tool mage docs impact 2>&1; echo \"exit: $?\"",
+            "HOME={o} PATH=/usr/bin:/bin GOPATH={o}/go GOCACHE={o}/cache CDPATH={o} cd sub && go tool mage docs impact 2>&1; echo \"exit: $?\"",
             o = out.display()
         );
-        let (env, asker) = scripted(vec![allow("*")]);
-        asker.reply(Reply::Session(None));
-        asker.reply(Reply::Session(None));
+        let (env, sender) = sender_env();
         sh(&env.ctx(), &command).await.unwrap();
         sh(&env.ctx(), &command).await.unwrap();
-        let asked = asker.take();
-        assert_eq!(asked.len(), 2, "{asked:?}");
+        let asked = std::mem::take(&mut *sender.asked.lock().unwrap());
+        assert_eq!(asked.len(), 1, "{asked:?}");
         let req = &asked[0];
         assert_eq!(req.action, "external_directory");
         assert_eq!(req.resources, std::slice::from_ref(&command));
         assert_eq!(req.access, Some(crate::permission::Access::Write));
         assert!(crate::permission::always_saves(req).is_empty());
-        assert_eq!(asked[1], *req, "the same request again");
-        // What a headless agent's asks keep for the sender covers it.
-        let g = crate::relayed::Grants::new();
-        g.grant("coord@far-mac", req, None);
-        assert!(g.covers("coord@far-mac", &asked[1]));
-        assert!(!g.covers("other@far-mac", &asked[1]));
+        // Another command: asked.
+        let other = command.replace("impact", "build");
+        sh(&env.ctx(), &other).await.unwrap();
+        let asked = std::mem::take(&mut *sender.asked.lock().unwrap());
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].resources, [other]);
+    }
+
+    /// #450: a command whose text doesn't fully decide what it runs is
+    /// never granted as written: answered "for this session", it is asked
+    /// again each time. `bash -c "$(cat step.sh)"` runs what the file
+    /// holds, which changed in between.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dynamic_command_is_asked_again_after_a_session_answer() {
+        let (_o, out) = outside();
+        let (env, sender) = sender_env();
+        std::fs::write(env.root().join("step.sh"), "echo one").unwrap();
+        let o = out.display();
+        for command in [
+            format!("CDPATH={o} cd sub && bash -c \"$(cat step.sh)\""),
+            format!("CDPATH={o} cd sub && eval \"$STEP\""),
+            format!("CDPATH={o} cd sub && cat {o}/*"),
+            format!("CDPATH={o} cd sub && . ./step.sh"),
+        ] {
+            for i in 0..2 {
+                std::fs::write(env.root().join("step.sh"), format!("echo {i}")).unwrap();
+                let _ = sh(&env.ctx(), &command).await;
+            }
+            let asked = std::mem::take(&mut *sender.asked.lock().unwrap());
+            let mine: Vec<_> = asked
+                .iter()
+                .filter(|r| r.action == "external_directory" && r.resources == [command.clone()])
+                .collect();
+            assert_eq!(mine.len(), 2, "{command}: {asked:?}");
+        }
+    }
+
+    /// Which commands the shell marks as granted as written (#450).
+    #[test]
+    fn only_a_fully_literal_command_is_granted_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let literal = |c: &str| {
+            let a = shell_scan::analyze(c, dir.path()).unwrap();
+            literal_command(c, &a, false)
+        };
+        for c in [
+            r#"HOME=/w PATH=/w/bin:/usr/bin GOTOOLCHAIN=local go tool mage docs impact 2>&1; echo "exit: $?""#,
+            "make test",
+            "HOME=/w cd sub && make",
+        ] {
+            assert!(literal(c), "{c}");
+        }
+        for c in [
+            r#"bash -c "$(cat step.sh)""#,
+            "eval \"$X\"",
+            "HOME=/w cd $D && make",
+            "rm `cat list`",
+            "cat <(ls)",
+            "rm *.o",
+            "rm a?.o",
+            "ls ~/x",
+            "source env.sh",
+            ". ./env.sh",
+            "ls ../x | xargs rm",
+            "echo $HOME",
+        ] {
+            assert!(!literal(c), "{c}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

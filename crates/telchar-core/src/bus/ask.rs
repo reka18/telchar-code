@@ -97,14 +97,29 @@ impl AskBody {
 
 /// What allowing `req` for the session allows, for the sender's prompt:
 /// the rules "always" would save, or, when it saves none, the request
-/// itself, which the agent's grant covers as written (#450), unless it
-/// grants nothing as itself ([`crate::relayed::grants::grants_itself`]).
+/// itself when the agent's grant covers it as written (#450,
+/// [`crate::relayed::grants::grants_itself`]), else nothing (so the
+/// prompt offers no "for this session"). Within what a shown ask keeps
+/// ([`SHOWN_SAVES`] lines of [`SHOWN_SAVE_CHARS`]), so a long command
+/// can't push the ask over the bus's limit.
 fn session_saves(req: &Request) -> Vec<String> {
-    let saves = crate::permission::always_saves(req);
+    let mut saves = crate::permission::always_saves(req);
     if saves.is_empty() && crate::relayed::grants::grants_itself(req) {
-        return req.resources.clone();
+        saves = req.resources.clone();
     }
     saves
+        .into_iter()
+        .take(SHOWN_SAVES)
+        .map(shown_save)
+        .collect()
+}
+
+/// A `save` line as a shown ask keeps it: cut to [`SHOWN_SAVE_CHARS`].
+fn shown_save(l: String) -> String {
+    match l.char_indices().nth(SHOWN_SAVE_CHARS) {
+        Some((at, _)) => format!("{}…", &l[..at]),
+        None => l,
+    }
 }
 
 /// What ends a title cut to fit the bus.
@@ -785,14 +800,7 @@ pub fn shown(m: &Message) -> Option<AskBody> {
             claude,
         } => AskBody::Permission {
             claude,
-            save: save
-                .into_iter()
-                .take(SHOWN_SAVES)
-                .map(|l| match l.char_indices().nth(SHOWN_SAVE_CHARS) {
-                    Some((at, _)) => format!("{}…", &l[..at]),
-                    None => l,
-                })
-                .collect(),
+            save: save.into_iter().take(SHOWN_SAVES).map(shown_save).collect(),
             title: format!(
                 "{} (asked by {}, working on your request)",
                 if title.is_empty() { &action } else { &title },

@@ -3,18 +3,21 @@
 //! shared by every request's asks whatever the transport (#450).
 //!
 //! An answer "for this session" works as Claude Code's own "don't ask
-//! again this session": nothing is saved as a rule, and the same request
-//! is never asked again. A grant covers the rules answering "always"
-//! would save ([`crate::permission::always_saves`]) and, besides them,
-//! the request itself: the identical action on the identical resources,
-//! matched as written, not as a pattern. A request "always" saves nothing
-//! for (a shell command whose folder is only known when it runs, say) is
-//! so still not asked twice. It covers only that sender's requests.
+//! again this session": nothing is saved as a rule. A grant covers the
+//! rules answering "always" would save
+//! ([`crate::permission::always_saves`]) and, when the asking site marked
+//! the request as fully decided by its text (a fully literal shell
+//! command, [`crate::permission::exact_session_grant`]), the request
+//! itself: the identical action on the identical resources, matched as
+//! written, not as a pattern. Such a command "always" saves nothing for
+//! (one whose folder is only known when it runs, say) is so still not
+//! asked twice. It covers only that sender's requests.
 //!
-//! Some asks are never granted as themselves ([`grants_itself`]): one
-//! only a person may approve, the step limit ask, and a prompt Claude
-//! Code relays, which keeps Claude Code's own suggestions. A secret's
-//! guard is the caller's to check.
+//! Every other ask is never granted as itself ([`grants_itself`]): a
+//! dynamic shell command, an automation, a watch event or a plugin's ask
+//! keeps asking each time, as does one only a person may approve, the
+//! step limit ask, and a prompt Claude Code relays. A secret's guard is
+//! the caller's to check.
 
 use crate::permission::{Access, Effect, Reply, Request, Rule};
 use crate::race::Race;
@@ -129,12 +132,15 @@ impl Grants {
 }
 
 /// Whether an answer "for this session" to `req` grants the request
-/// itself, as written, besides the rules "always" would save: not for a
-/// request only a person may approve, the step limit ask (D120), or a
-/// prompt Claude Code relays (D96, its own suggestions decide). Call on
-/// the thread asking.
+/// itself, as written, besides the rules "always" would save: only when
+/// the asking site marked it as fully decided by its text
+/// ([`crate::permission::exact_session_grant`]: a fully literal shell
+/// command), and never for a request only a person may approve, the step
+/// limit ask (D120), or a prompt Claude Code relays (D96, its own
+/// suggestions decide). Call on the thread asking.
 pub fn grants_itself(req: &Request) -> bool {
-    !crate::permission::person_only(&req.action, &req.resources)
+    crate::permission::exact_grant_marked()
+        && !crate::permission::person_only(&req.action, &req.resources)
         && req.action != crate::permission::STEP_LIMIT
         && !crate::permission::step_limit_asked()
         && !crate::permission::relayed()

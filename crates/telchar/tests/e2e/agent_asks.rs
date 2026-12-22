@@ -638,39 +638,53 @@ async fn a_session_grant_covers_only_its_sender() {
 }
 
 /// #450, shared by the local bus's test and tailbus's
-/// (`headless_tailbus.rs`): the command from the issue, with assignments
-/// in front (a `HOME` that makes where a `cd` goes only known when it
-/// runs), asking `external_directory` about the command itself, which
-/// "always" can't save as a rule.
+/// (`headless_tailbus.rs`): a command shaped like the issue's, literal
+/// assignments in front and a `CDPATH=… cd` (so where it goes is only
+/// known when it runs), asking `external_directory` about the command
+/// itself, which "always" can't save as a rule.
 pub(crate) fn session_command(e: &Env) -> String {
     let o = e.root.join("outside-450");
-    std::fs::create_dir_all(&o).unwrap();
+    std::fs::create_dir_all(o.join("sub")).unwrap();
     let o = o.display();
     format!(
-        "HOME={o} PATH=/usr/bin:/bin GOTOOLCHAIN=local GOPATH={o}/go GOCACHE={o}/cache mage-450 docs impact 2>&1; echo \"exit: $?\""
+        "HOME={o} PATH=/usr/bin:/bin GOTOOLCHAIN=local GOPATH={o}/go GOCACHE={o}/cache CDPATH={o} cd sub && mage-450 docs impact 2>&1; echo \"exit: $?\""
     )
 }
 
-/// The prompt [`runs_twice`] answers.
+/// The prompt [`runs_twice`] answers with the first command.
 pub(crate) const RUN_TWICE: &str = "Build the docs";
+/// The prompt [`runs_twice`] answers with the other command.
+pub(crate) const RUN_OTHER: &str = "Build the other docs";
+
+/// The other command: [`session_command`]'s with another target.
+pub(crate) fn other_command(command: &str) -> String {
+    command.replace("docs impact", "docs build")
+}
 
 /// #450: given [`RUN_TWICE`], the agent runs `command` twice in one turn,
-/// then says "Built.". Shell commands are allowed, so the only asks are
+/// then says "Built."; given [`RUN_OTHER`], [`other_command`] the same
+/// way. Shell commands are allowed, so the only asks are
 /// `external_directory`'s.
 pub(crate) fn runs_twice(command: &str) -> Script {
     let mut s = Script::new().titled("Headless");
-    for i in 0..2 {
+    for (label, prompt, cmd) in [
+        ("first", RUN_TWICE, command.to_string()),
+        ("other", RUN_OTHER, other_command(command)),
+    ] {
+        for i in 0..2 {
+            s = s.always(
+                &format!("{label}-{i}"),
+                M::tools().and(M::prompt(prompt)).and(M::step(i)),
+                Reply::call("shell", json!({"command": cmd, "description": "Build"})),
+            );
+        }
         s = s.always(
-            &format!("run-{i}"),
-            M::tools().and(M::prompt(RUN_TWICE)).and(M::step(i)),
-            Reply::call("shell", json!({"command": command, "description": "Build"})),
+            &format!("{label}-built"),
+            M::tools().and(M::prompt(prompt)).and(M::step(2)),
+            Reply::text("Built."),
         );
     }
-    s.always(
-        "built",
-        M::tools().and(M::prompt(RUN_TWICE)).and(M::step(2)),
-        Reply::text("Built."),
-    )
+    s
 }
 
 /// The config [`runs_twice`] runs with: shell commands allowed.
@@ -722,6 +736,18 @@ async fn a_session_grant_covers_the_identical_request_on_the_local_bus() {
     }
     while let Ok(x) = r1.try_recv() {
         assert!(x.kind != Kind::Ask, "asked again: {x:?}");
+    }
+    // The same sender, another command: asked, once.
+    let id = send(&one, "api", RUN_OTHER).await;
+    let ask = next(&mut r1, Kind::Ask).await;
+    let Ok(AskBody::Permission { resources, .. }) = serde_json::from_str(&ask.body) else {
+        panic!("{}", ask.body)
+    };
+    assert_eq!(resources, vec![other_command(&command)]);
+    reply(&one, &ask, &AnswerBody::of_reply(&Answer::Session(None))).await;
+    tokio::select! {
+        r = response(&one, &id) => assert_eq!(r, "Built."),
+        x = next(&mut r1, Kind::Ask) => panic!("asked again: {}", x.body),
     }
     // Another sender: asked, and, answering once, asked again.
     let id = send(&two, "api", RUN_TWICE).await;

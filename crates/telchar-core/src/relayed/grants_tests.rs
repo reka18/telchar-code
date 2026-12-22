@@ -28,11 +28,13 @@ fn shell(cmd: &str, save: &[&str]) -> Request {
     }
 }
 
-/// #450: a request "always" saves nothing for is granted as itself: the
-/// identical request from the same sender is covered, for as long as the
-/// grants live; another sender's isn't.
+/// #450: a request "always" saves nothing for, marked by its asking site
+/// as fully decided by its text, is granted as itself: the identical
+/// request from the same sender is covered, for as long as the grants
+/// live; another sender's isn't.
 #[test]
 fn a_request_that_saves_nothing_is_granted_as_itself_for_its_sender() {
+    let _exact = crate::permission::exact_session_grant(true);
     let g = Grants::new();
     let req = unknown(CMD, Access::Write);
     assert!(crate::permission::always_saves(&req).is_empty());
@@ -51,6 +53,7 @@ fn a_request_that_saves_nothing_is_granted_as_itself_for_its_sender() {
 /// reading was granted. Writing covers reading.
 #[test]
 fn an_exact_grant_is_matched_as_written() {
+    let _exact = crate::permission::exact_session_grant(true);
     let g = Grants::new();
     let star = "HOME=/w cd * && rm -rf ?";
     g.grant("a", &unknown(CMD, Access::Read), None);
@@ -73,6 +76,7 @@ fn an_exact_grant_is_matched_as_written() {
 /// A request with several resources is covered only when each is.
 #[test]
 fn every_resource_must_be_granted() {
+    let _exact = crate::permission::exact_session_grant(true);
     let g = Grants::new();
     g.grant("a", &shell("make", &[]), None);
     let mut two = shell("make", &[]);
@@ -94,10 +98,11 @@ fn the_rules_always_saves_cover_what_they_match() {
     assert!(!g.covers("a", &shell("git push", &[])));
 }
 
-/// The asks never granted as themselves: one only a person may approve,
-/// the step limit ask, and a prompt Claude Code relays.
+/// The asks never granted as themselves, even marked: one only a person
+/// may approve, the step limit ask, and a prompt Claude Code relays.
 #[test]
 fn some_asks_are_never_granted_as_themselves() {
+    let _exact = crate::permission::exact_session_grant(true);
     let g = Grants::new();
     let sign = shell("telchar headless sign --all", &[]);
     assert!(!grants_itself(&sign));
@@ -120,6 +125,7 @@ fn some_asks_are_never_granted_as_themselves() {
 /// A grant whose answer was taken back (#238, #245) covers nothing.
 #[test]
 fn a_grant_taken_back_covers_nothing() {
+    let _exact = crate::permission::exact_session_grant(true);
     let g = Grants::new();
     let race: Race<Reply> = Race::new(false);
     assert!(race.settle(Reply::Session(None), crate::race::Answerer::terminal()));
@@ -128,4 +134,31 @@ fn a_grant_taken_back_covers_nothing() {
     assert!(g.covers("a", &req));
     race.revoke(crate::race::Answerer::terminal());
     assert!(!g.covers("a", &req));
+}
+
+/// Off by default: a request its asking site didn't mark (a dynamic shell
+/// command, an automation, a watch event, a plugin's ask) is never
+/// granted as itself, and keeps asking each time. One "session" on an
+/// automation create covers no later create, whatever its title says.
+#[test]
+fn an_unmarked_request_is_never_granted_as_itself() {
+    let g = Grants::new();
+    let create = |title: &str| Request {
+        action: crate::automation::TOOL.into(),
+        resources: vec!["create".into()],
+        save: Vec::new(),
+        title: title.into(),
+        access: None,
+    };
+    assert!(!grants_itself(&create("Every hour: say hi")));
+    g.grant("a", &create("Every hour: say hi"), None);
+    assert!(!g.covers("a", &create("Every hour: say hi")));
+    assert!(!g.covers("a", &create("Every minute: delete the repo")));
+    let dynamic = unknown(r#"bash -c "$(cat step.sh)""#, Access::Write);
+    g.grant("a", &dynamic, None);
+    assert!(!g.covers("a", &dynamic));
+    // Marked after the grant changes nothing: nothing was kept.
+    let _exact = crate::permission::exact_session_grant(true);
+    assert!(!g.covers("a", &dynamic));
+    assert!(!g.covers("a", &create("Every hour: say hi")));
 }
