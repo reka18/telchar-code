@@ -181,18 +181,29 @@ mod io {
     }
 
     /// Grant `session` to `followers` through the gateway, as `/mobile`
-    /// does; with no gateway to ask, in remote.db itself, so the phones
-    /// have it once one runs. The names of the devices it shows on.
+    /// does. The names of the devices it shows on.
+    ///
+    /// With no gateway to ask (stopped on purpose, or not answering for a
+    /// moment), or an older one that doesn't know `follow`, the grant goes
+    /// in remote.db itself, as the gateway would write it: a gateway reads
+    /// grants from there on every request, so the phones have it once one
+    /// answers; only the live `session_granted` is missed.
     pub async fn grant(session: String, followers: Vec<Follower>) -> Result<Vec<String>, String> {
         use remote::control::{self, Frame, Request};
-        let ids: Vec<String> = followers.iter().map(|f| f.id.clone()).collect();
+        let devices: Vec<control::Follower> = followers
+            .iter()
+            .map(|f| control::Follower {
+                id: f.id.clone(),
+                paired: f.paired,
+            })
+            .collect();
         let asked = match remote::dir_path() {
             Ok(dir) => Some(
                 control::call(
                     &dir,
                     Request::Follow {
                         session: session.clone(),
-                        devices: ids.clone(),
+                        devices,
                     },
                 )
                 .await,
@@ -201,32 +212,45 @@ mod io {
         };
         match asked {
             Some(Ok(Frame::Shared { devices })) => Ok(devices),
-            Some(Ok(Frame::Error { message })) => Err(message),
-            Some(Ok(f)) => Err(format!("the gateway said {f:?}")),
-            // None runs: remote.db, as the gateway would.
-            Some(Err(_)) | None => {
+            Some(Ok(Frame::Error { message })) if message != OLDER_GATEWAY => Err(message),
+            Some(Ok(Frame::Error { .. })) | Some(Err(_)) | None => {
                 tokio::task::spawn_blocking(move || stored(&session, &followers))
                     .await
                     .map_err(|e| e.to_string())?
             }
+            Some(Ok(f)) => Err(format!("the gateway said {f:?}")),
         }
     }
 
-    fn stored(session: &str, followers: &[Follower]) -> Result<Vec<String>, String> {
+    /// What a gateway that can't read a request (one older than `follow`)
+    /// answers.
+    const OLDER_GATEWAY: &str = "bad request";
+
+    /// [`grant`] in remote.db itself: only to a follower still paired as it
+    /// was when it started following.
+    pub(super) fn stored(session: &str, followers: &[Follower]) -> Result<Vec<String>, String> {
         use remote::store::{Control, GrantResult};
         let p = remote::db_path();
         if !p.exists() {
             return Ok(vec![]);
         }
-        let s = Store::open(&p).map_err(|e| e.to_string())?;
+        let s = Store::open_unpruned(&p).map_err(|e| e.to_string())?;
         let mut names = Vec::new();
         for f in followers {
+            let same = s
+                .device(&f.id)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.revoked.is_none() && d.paired == f.paired);
+            if !same {
+                continue;
+            }
             match s.grant(&f.id, session).map_err(|e| e.to_string())? {
                 GrantResult::NotPaired => continue,
                 GrantResult::Already => {}
                 GrantResult::Added => {
-                    let detail = format!("{} {session} followed", Control::NAME);
-                    let _ = s.audit(Some(&f.id), "grant_added", Some(session), Some(&detail));
+                    let detail = format!("{} {session}", Control::NAME);
+                    let _ = s.audit(Some(&f.id), "grant_followed", Some(session), Some(&detail));
                 }
             }
             names.push(f.name.clone());

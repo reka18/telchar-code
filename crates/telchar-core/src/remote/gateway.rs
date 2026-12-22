@@ -627,7 +627,14 @@ struct State {
     minute_lines: usize,
     /// Each paired device's request limits (D124).
     limiter: super::ratelimit::Limiter,
+    /// Sessions their owner let go saying they were never saved (#448): a
+    /// late follow of one is refused. At most [`MAX_UNSAVED`].
+    unsaved: HashSet<String>,
 }
+
+/// The most [`State::unsaved`] sessions remembered; past it, all are
+/// forgotten.
+const MAX_UNSAVED: usize = 4096;
 
 impl State {
     /// The time for the rate limit (D124): the real clock, or a test's.
@@ -855,6 +862,7 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
         refused_at: HashMap::new(),
         minute_lines: 0,
         limiter: super::ratelimit::Limiter::new(opts.limits.requests.clone()),
+        unsaved: HashSet::new(),
     }));
     {
         // A session no process holds any more takes its photos with it,
@@ -865,12 +873,12 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
             .lock()
             .unwrap()
             .owners
-            .on_release(Box::new(move |session: &str| {
+            .on_release(Box::new(move |session: &str, how| {
                 if let Some(u) = u.upgrade() {
                     u.drop_session(session);
                 }
                 if let Some(s) = s.upgrade() {
-                    drop_unsaved_grants(&s, session);
+                    drop_unsaved_grants(&s, session, how);
                 }
             }));
     }
@@ -1336,7 +1344,7 @@ async fn control_conn(
             Ok(devices) => Frame::Shared { devices },
             Err(e) => Frame::Error { message: e },
         },
-        Request::Follow { session, devices } => match share(&state, &session, Some(&devices)) {
+        Request::Follow { session, devices } => match follow(&state, &session, &devices) {
             Ok(devices) => Frame::Shared { devices },
             Err(e) => Frame::Error { message: e },
         },
@@ -1417,27 +1425,38 @@ async fn owner_conn(
 /// of the devices it shows on.
 ///
 /// With `only`, just those devices (#448: the ones following the terminal
-/// tab that now shows `session`); an id that names no paired, unrevoked
-/// device is passed over.
-fn share(state: &Shared, session: &str, only: Option<&[String]>) -> Result<Vec<String>, String> {
+/// tab that now shows `session`); one that isn't paired and unrevoked, or
+/// was paired again since it started following, is passed over.
+fn share(
+    state: &Shared,
+    session: &str,
+    only: Option<&[control::Follower]>,
+) -> Result<Vec<String>, String> {
     if !super::owners::valid_id(session) || session == store::ALL_SESSIONS {
         return Err("a bad session id".into());
     }
     let mut st = state.lock().unwrap();
     let devices = st.store.devices(false).map_err(|e| e.to_string())?;
     let mut names = Vec::new();
-    let chosen = |d: &store::Device| only.is_none_or(|o| o.contains(&d.id));
+    let chosen = |d: &store::Device| {
+        only.is_none_or(|o| o.iter().any(|f| f.id == d.id && f.paired == d.paired))
+    };
     for d in devices.iter().filter(|d| d.revoked.is_none() && chosen(d)) {
         match st.store.grant(&d.id, session).map_err(|e| e.to_string())? {
             store::GrantResult::NotPaired => continue,
             // Shown there already: nothing to audit or announce.
             store::GrantResult::Already => {}
             store::GrantResult::Added => {
-                let how = if only.is_some() { " followed" } else { "" };
-                let detail = format!("{} {session}{how}", store::Control::NAME);
+                // A follow is automatic, not typed at the terminal (#448).
+                let action = if only.is_some() {
+                    "grant_followed"
+                } else {
+                    "grant_added"
+                };
+                let detail = format!("{} {session}", store::Control::NAME);
                 let _ = st
                     .store
-                    .audit(Some(&d.id), "grant_added", Some(session), Some(&detail));
+                    .audit(Some(&d.id), action, Some(session), Some(&detail));
                 st.owners.granted(&d.id, session);
             }
         }
@@ -1478,40 +1497,81 @@ fn grant_started(state: &Shared, device: &str, session: &str) -> bool {
     ok
 }
 
-/// `session` was let go by the process that held it: if it was never
-/// saved (nothing was sent in it), its grants go from every device, so it
-/// doesn't linger on a phone it was shown on (#448: a following tab's
-/// `/new` grants a session before anything is in it). Nothing goes when
-/// the session store can't be read, or another process holds it again.
-fn drop_unsaved_grants(state: &Shared, session: &str) {
-    let path = state.lock().unwrap().opts.sessions_db.clone();
-    let Some(path) = path.filter(|p| p.exists()) else {
-        return;
+/// The terminal tab `devices` follow now shows `session` (#448): granted
+/// to them as [`share`] does, while some process holds the session or it
+/// was saved. One its owner let go unsaved (a follow that came late) is
+/// refused.
+fn follow(
+    state: &Shared,
+    session: &str,
+    devices: &[control::Follower],
+) -> Result<Vec<String>, String> {
+    let (held, unsaved, db) = {
+        let st = state.lock().unwrap();
+        (
+            st.owners.held(session).is_some(),
+            st.unsaved.contains(session),
+            st.opts.sessions_db.clone(),
+        )
     };
-    let saved = crate::store::Store::open(&path)
-        .ok()
-        .and_then(|db| db.get(session).ok())
-        .map(|info| info.is_some());
-    if saved != Some(false) {
-        return;
+    if !held {
+        let saved = !unsaved
+            && db.filter(|p| p.exists()).is_some_and(|p| {
+                crate::store::Store::open(&p)
+                    .ok()
+                    .and_then(|s| s.get(session).ok().flatten())
+                    .is_some()
+            });
+        if !saved {
+            return Err("that session isn't open anywhere, and was never saved".into());
+        }
     }
+    share(state, session, Some(devices))
+}
+
+/// `session` was let go by the process that held it, which said it was
+/// never saved (nothing was sent in it): its grants go from every device,
+/// so it doesn't linger on a phone it was shown on (#448: a following
+/// tab's `/new` grants a session before anything is in it). Nothing goes
+/// while the gateway stops, or once another process holds it again.
+fn drop_unsaved_grants(state: &Shared, session: &str, how: super::owners::Released) {
     let mut st = state.lock().unwrap();
-    if st.owners.held(session).is_some() {
+    let stopping = st.stopping || st.stop_reason.is_some();
+    if !drops_grants(how, stopping, st.owners.held(session).is_some()) {
         return;
     }
+    // A late follow of it is refused.
+    if st.unsaved.len() >= MAX_UNSAVED {
+        st.unsaved.clear();
+    }
+    st.unsaved.insert(session.to_string());
     let Ok(devices) = st.store.drop_grants_on(session) else {
         return;
     };
     if devices.is_empty() {
         return;
     }
-    let detail = format!("{} {session} unsaved", store::Control::NAME);
+    let detail = format!("{} {session}", store::Control::NAME);
     for d in &devices {
-        let _ = st
-            .store
-            .audit(Some(d), "grant_removed", Some(session), Some(&detail));
+        let _ = st.store.audit(
+            Some(d),
+            "grant_dropped_unsaved",
+            Some(session),
+            Some(&detail),
+        );
     }
     control_grants(&mut st);
+}
+
+/// Whether a session let go `how` loses its grants (#448): only when its
+/// owner let it go saying it isn't in its session store; never on a
+/// disconnect (the owner gone, the link or the gateway down), while the
+/// gateway stops, or once another process holds it again.
+fn drops_grants(how: super::owners::Released, stopping: bool, held_again: bool) -> bool {
+    how == (super::owners::Released::ByOwner {
+        stored: Some(false),
+    }) && !stopping
+        && !held_again
 }
 
 /// Revoke the device `query` names and close its connections.
@@ -3133,6 +3193,27 @@ async fn frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #448: only the owner letting a session go, saying it isn't saved,
+    // takes its grants away; never a disconnect or a release that doesn't
+    // say, while the gateway stops, or once another process holds it again.
+    #[test]
+    fn only_an_owners_unsaved_release_drops_grants() {
+        use super::super::owners::Released::{ByOwner, Disconnected};
+        let unsaved = ByOwner {
+            stored: Some(false),
+        };
+        assert!(drops_grants(unsaved, false, false));
+        assert!(!drops_grants(unsaved, true, false), "stopping");
+        assert!(!drops_grants(unsaved, false, true), "held again");
+        for how in [
+            Disconnected,
+            ByOwner { stored: None },
+            ByOwner { stored: Some(true) },
+        ] {
+            assert!(!drops_grants(how, false, false), "{how:?}");
+        }
+    }
 
     #[test]
     fn only_a_p256_spki_is_an_unlock_key() {

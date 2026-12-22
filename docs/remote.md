@@ -113,8 +113,11 @@ you type `/mobile` in it, and switching between open tabs shows nothing
 new on the phone. A new Telchar follows nothing until `/mobile` runs in it.
 
 A session shown on a phone that was never saved (nothing was sent in it)
-leaves the phone once no Telchar has it open, so an empty session from
-`/new` doesn't linger in the phone's list.
+leaves the phone when the Telchar that has it open lets it go (the tab
+moves to another session, or closes), so an empty session from `/new`
+doesn't linger in the phone's list. Only that Telchar can say a session
+was never saved, since it knows its own session store: a Telchar that
+exits, or a gateway stopped or replaced, takes nothing away.
 
 Nothing else shows on the phone: not your other open sessions, and not a
 session you start in another tab or another Telchar, until you type
@@ -521,17 +524,17 @@ The audit log keeps every entry for at most 90 days, and by count
 
 - **Your own decisions** (`paired`, `grant_added`, `grant_removed`,
   `revoked`, `pairing_refused`) are never removed by count, only after 90
-  days, so no amount of other entries can push them out. A grant a tab
-  the phone follows made has `followed` in its detail, and a grant taken
-  away because its session was never saved is a `grant_removed` with
-  `unsaved` in its detail.
+  days, so no amount of other entries can push them out.
 - **Failed pairing claims** (`claim_failed`, `claim_locked`) keep the
   newest 10,000 of their own.
 - **Every other entry of a device** keeps that device's newest 5,000
   ([D124](decisions/d124.md)), so one phone that floods can push out only
   its own record, never another's. A session a phone started is recorded
   as `grant_started`, the phone's own act, in this class; `grant_added`
-  is a grant you made at the terminal.
+  is a grant you made at the terminal. So are the automatic entries of a
+  phone following a tab ([D127](decisions/d127.md)): `grant_followed`, a
+  session the tab showed next, and `grant_dropped_unsaved`, the grants on
+  a session that was let go never saved.
 - **The gateway's own entries** (no device) keep the newest 10,000.
 
 A phone over a request limit adds one `rate_limited` entry (its detail

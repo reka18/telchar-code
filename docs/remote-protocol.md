@@ -306,7 +306,8 @@ session at once, with nothing asked on the phone: the device's
 `/mobile` showed it,** so a device also gets a grant, and a
 `session_granted`, each time that tab shows another session (`/new`, a
 picked session), with nothing asked on the phone. A grant on a session that
-was never saved goes once no process holds the session: it leaves
+was never saved goes when the process holding it lets it go saying so
+(never when that process's connection ends, or the gateway stops): it leaves
 `GET /v1/sessions`, and its routes answer 404 as for any session without
 a grant. No event says so: the next `GET /v1/sessions` doesn't list it.
 

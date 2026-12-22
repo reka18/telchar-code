@@ -12,6 +12,11 @@
 //! and `sync`. Lines to it: `snapshot`, `subscribe`, `control` (a
 //! device's request, Phase B), `control_grants` (which sessions devices
 //! have control of) and `synced`.
+//!
+//! A `hold`'s and an `info`'s `info`, and a `release`, may carry `stored`:
+//! whether the session is in the owner's own session store (#448). A
+//! `release` with `stored: false` is the only thing that takes grants on
+//! a session away.
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -148,8 +153,20 @@ struct Inner {
     grants: Value,
 }
 
-/// Told the id of each session no process holds any more.
-pub type OnRelease = Box<dyn Fn(&str) + Send + Sync>;
+/// Told the id of each session no process holds any more, and how it
+/// went ([`Released`]).
+pub type OnRelease = Box<dyn Fn(&str, Released) + Send + Sync>;
+
+/// How a session stopped being held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Released {
+    /// Its owner let it go with a `release` line, saying whether the
+    /// session is in its own session store (`None` when it didn't say).
+    ByOwner { stored: Option<bool> },
+    /// Its owner's connection ended (the process exited, or the link or
+    /// the gateway went): nothing is known about the session.
+    Disconnected,
+}
 
 pub struct Owners {
     inner: Mutex<Inner>,
@@ -266,10 +283,10 @@ impl Owners {
         *self.released.lock().unwrap() = Some(f);
     }
 
-    fn tell_released(&self, sessions: &[String]) {
+    fn tell_released(&self, sessions: &[String], how: Released) {
         if let Some(f) = &*self.released.lock().unwrap() {
             for s in sessions {
-                f(s);
+                f(s, how);
             }
         }
     }
@@ -278,7 +295,7 @@ impl Owners {
     /// their streams end (a client resuming gets `reset` `epoch`).
     pub fn disconnect(&self, owner: u64) {
         let gone = self.disconnect_locked(owner);
-        self.tell_released(&gone);
+        self.tell_released(&gone, Released::Disconnected);
     }
 
     fn disconnect_locked(&self, owner: u64) -> Vec<String> {
@@ -303,8 +320,11 @@ impl Owners {
     /// The gateway is stopping: every owner connection and event stream
     /// ends.
     pub fn close(&self) {
-        self.closing.send_replace(true);
+        // Nothing is held from here on, before any owner connection learns
+        // the gateway is closing.
         let mut g = self.inner.lock().unwrap();
+        g.held.clear();
+        self.closing.send_replace(true);
         for (_, subs) in g.subs.drain() {
             for s in subs {
                 let _ = s.tx.try_send(Item::End);
@@ -332,7 +352,8 @@ impl Owners {
     pub fn handle(&self, owner: u64, v: &Value) {
         if self.handle_locked(owner, v) {
             let s = v["session"].as_str().unwrap_or("").to_string();
-            self.tell_released(&[s]);
+            let stored = v["stored"].as_bool();
+            self.tell_released(&[s], Released::ByOwner { stored });
         }
     }
 

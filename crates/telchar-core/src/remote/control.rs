@@ -69,13 +69,21 @@ pub enum Request {
     /// [`Frame::Shared`].
     Follow {
         session: String,
-        devices: Vec<String>,
+        devices: Vec<Follower>,
     },
     /// An owning process (the TUI, `telchar serve`, ACP) registering
     /// the sessions it holds (I9). After the gateway's `ok`, the
     /// connection carries the owner protocol's JSON lines both ways (see
     /// [`super::tap`] and the gateway).
     Owner { kind: String, pid: u32 },
+}
+
+/// A device following a terminal tab (#448): its id, and when it was
+/// paired. One paired again since (after a revoke) isn't granted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Follower {
+    pub id: String,
+    pub paired: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
