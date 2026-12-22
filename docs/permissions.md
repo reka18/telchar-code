@@ -347,7 +347,14 @@ Beyond the commands as written, Telchar also checks:
   and symlinks are resolved, so a link in the project that points
   outside counts as outside. Each `cd` is checked from the working
   directory and from where the one before it went (`cd .. && cd ../x`
-  from a subfolder leaves the project).
+  from a subfolder leaves the project). Setting what `cd` resolves
+  against (`HOME`, `CDPATH`, `PWD`, `OLDPWD`) makes where the command
+  runs known only at run time, so the whole command asks, but only when
+  something the assignment reaches uses it: a `cd`, `pushd` or `popd`, a
+  `~`, `$HOME` and the like, a function or sourced file the scan can't
+  follow. `HOME=/x go build` is checked path by path as `go build` is;
+  `HOME=/x cd`, `HOME=/x; ls ~` and `CDPATH=/x cd ssh` ask. In front of
+  a command, the assignment reaches that command only.
 - **Where a relative write lands.** In one `&&` list of simple commands
   (no `;`, `||`, pipes, `&`, subshells or substitutions), a relative
   write is checked from the folder the `cd`s before it led to: `cd

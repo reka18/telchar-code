@@ -78,6 +78,10 @@ mod targets;
 #[path = "shell_scan/gnupg_tests.rs"]
 mod gnupg_tests;
 
+#[cfg(test)]
+#[path = "shell_scan/cd_vars_tests.rs"]
+mod cd_vars_tests;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -321,10 +325,11 @@ fn scan_shared(input: &str, shared: &Shared) -> Result<Scanned, Opaque> {
         return Err("heredoc");
     }
     let flags = s.flags;
+    let cd_context = s.cd_context();
     Ok(Scanned {
         commands: s.finish(),
         dynamic: (flags.payload && flags.sink).then_some("dynamic-execution"),
-        cd_context: flags.cd_context,
+        cd_context,
     })
 }
 
@@ -450,6 +455,35 @@ struct Scanner<'a> {
     in_dquote: usize,
     /// Reading as Dash, which has no `((` command.
     dash: bool,
+    /// What `HOME=…` and the other [`CD_CONTEXT`] assignments may reach;
+    /// see [`CdVars`].
+    cd: CdVars,
+}
+
+/// Assignments to [`CD_CONTEXT`] variables, and what decides whether the
+/// script can use them, for [`Scanned::cd_context`] (#456): an
+/// assignment only matters when something it reaches resolves against
+/// the variable (see [`cd_sensitive`]).
+#[derive(Debug, Default, Clone, Copy)]
+struct CdVars {
+    /// One that lasts in the shell: `HOME=/etc; …`, `HOME=/etc :` (a
+    /// special builtin keeps it in sh), or in front of no command. It
+    /// reaches the whole script: loops and functions may run any part of
+    /// it after the assignment.
+    bare: bool,
+    /// One in front of a command, in its environment only (`HOME=/etc go
+    /// build`), whose own text uses none: a function the script defines
+    /// or loads could still run under that name.
+    prefixed: bool,
+    /// The script defines a function.
+    functions: bool,
+    /// The command being read is `env` with one of them among its
+    /// assignments (`env HOME=/etc go build`).
+    env: bool,
+    /// The script runs code it doesn't show, or that may define functions
+    /// it doesn't show (`source`, `.`, `eval`, `autoload`, `exec`,
+    /// `command`...).
+    hidden: bool,
 }
 
 /// Variables a shell evaluates as code or expands as prompts when they are
@@ -514,6 +548,80 @@ const INTEGER_SPECIALS: [&str; 28] = [
 
 /// Variables `cd` resolves against: `CDPATH=/etc cd ssh` leaves the project.
 const CD_CONTEXT: [&str; 6] = ["CDPATH", "cdpath", "HOME", "PWD", "OLDPWD", "home"];
+
+/// Builtins an assignment in front of lasts after (POSIX's special
+/// builtins, in sh), or that bind variables themselves: `HOME=/etc :`
+/// is `HOME=/etc` there.
+const SPECIAL_BUILTINS: [&str; 18] = [
+    ":",
+    "break",
+    "continue",
+    "exit",
+    "export",
+    "readonly",
+    "return",
+    "set",
+    "shift",
+    "times",
+    "unset",
+    "typeset",
+    "declare",
+    "local",
+    "integer",
+    "float",
+    "noglob",
+    "nocorrect",
+];
+
+/// Commands that run code the scan doesn't see as the script's own, or
+/// that may define functions it doesn't show: a sourced file, an
+/// `eval`ed string, a Zsh autoloaded function, or a command run through
+/// a precommand modifier.
+const HIDDEN_CODE: [&str; 9] = [
+    "source", ".", "eval", "autoload", "exec", "command", "builtin", "trap", "-",
+];
+
+/// Whether shell text may use what a [`CD_CONTEXT`] variable holds (#456):
+/// a `cd`, `chdir`, `pushd` or `popd` anywhere in it, with quotes and
+/// backslashes removed (`c\d`, `'c'd`, a `sh -c 'cd'` string); a `~`; an
+/// ANSI-C or locale string (`$'\x63d'` can spell either); or an expansion
+/// of one of the variables, or an indirect one (`$HOME`, `${PWD}`,
+/// `${#OLDPWD}`, Zsh's `$~home`, `${!x}`, Zsh's `${(P)x}`).
+fn cd_sensitive(text: &str) -> bool {
+    if text.contains('~') || text.contains("$'") || text.contains("$\"") {
+        return true;
+    }
+    let plain: Vec<char> = text
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let joined: String = plain.iter().collect();
+    if joined.split(|c: char| !word(c)).any(|t| CWD.contains(&t)) {
+        return true;
+    }
+    for (i, _) in plain.iter().enumerate().filter(|(_, c)| **c == '$') {
+        let mut j = i + 1;
+        let brace = plain.get(j) == Some(&'{');
+        if brace {
+            j += 1;
+        }
+        while plain.get(j).is_some_and(|c| "~=^+#".contains(*c)) {
+            j += 1;
+        }
+        if brace && plain.get(j).is_some_and(|c| matches!(c, '!' | '(')) {
+            return true;
+        }
+        let name: String = plain[j.min(plain.len())..]
+            .iter()
+            .take_while(|c| word(**c))
+            .collect();
+        if CD_CONTEXT.contains(&name.as_str()) {
+            return true;
+        }
+    }
+    false
+}
 
 /// Variables that are the shell's own tables of what names run: Bash's
 /// command hash and aliases, Zsh's `zsh/parameter` arrays and hook lists.
@@ -648,6 +756,7 @@ impl<'a> Scanner<'a> {
             flags: Flags::default(),
             in_dquote: 0,
             dash: false,
+            cd: CdVars::default(),
         }
     }
 
@@ -1779,6 +1888,13 @@ impl<'a> Scanner<'a> {
         }
         self.flags.payload |= sub.flags.payload;
         self.flags.sink |= sub.flags.sink;
+        self.flags.cd_context |= sub.flags.cd_context;
+        // The outer text holds the inner, and its functions are the
+        // inner's too: weighed with the outer script's.
+        self.cd.bare |= sub.cd.bare;
+        self.cd.prefixed |= sub.cd.prefixed;
+        self.cd.functions |= sub.cd.functions;
+        self.cd.hidden |= sub.cd.hidden;
         let items: Vec<Item> = sub
             .finish()
             .into_iter()
@@ -1937,6 +2053,7 @@ impl<'a> Scanner<'a> {
             }
             Some("function") => {
                 self.next()?;
+                self.cd.functions = true;
                 match self.next()? {
                     Tok::Word(_) => {}
                     _ => return Err("compound-command"),
@@ -2427,8 +2544,51 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// Flags for an assignment word `name[sub]=value`.
-    fn assignment_flags(&mut self, raw: &str) {
+    /// [`CdVars`] for a simple command with words, `cd_var` when one of
+    /// [`CD_CONTEXT`] is assigned in front of it (or by `env`), the command
+    /// spanning `span` and owning a here-document when `heredoc`.
+    fn cd_command(&mut self, words: &[Word], cd_var: bool, span: (usize, usize), heredoc: bool) {
+        let first = words[0].value.as_str();
+        if HIDDEN_CODE.contains(&first) {
+            self.cd.hidden = true;
+        }
+        if !cd_var {
+            return;
+        }
+        if HIDDEN_CODE.contains(&first) || SPECIAL_BUILTINS.contains(&first) {
+            // `HOME=/etc :` keeps it in sh; `HOME=/etc eval cd`.
+            self.cd.bare = true;
+            return;
+        }
+        self.cd.prefixed = true;
+        let text = self.text(span.0, span.1);
+        self.charge(text.len());
+        if heredoc
+            || !static_command_name(&words[0].raw)
+            || words
+                .iter()
+                .any(|w| CWD.contains(&w.value.rsplit('/').next().unwrap_or(&w.value)))
+            || cd_sensitive(&text)
+        {
+            // `HOME=/etc cd`, `HOME=/etc ls ~`, `HOME=/etc sh -c 'cd'`, a
+            // here-document whose body comes after.
+            self.flags.cd_context = true;
+        }
+    }
+
+    /// Whether the script may resolve something against a [`CD_CONTEXT`]
+    /// variable it sets: [`Scanned::cd_context`].
+    fn cd_context(&self) -> bool {
+        let cd = self.cd;
+        let unseen = cd.functions || cd.hidden;
+        self.flags.cd_context
+            || (cd.bare && (unseen || cd_sensitive(&self.text(0, self.s.len()))))
+            || (cd.prefixed && unseen)
+    }
+
+    /// Flags for an assignment word `name[sub]=value`. Whether it assigns
+    /// one of [`CD_CONTEXT`], which the caller weighs: see [`CdVars`].
+    fn assignment_flags(&mut self, raw: &str) -> bool {
         let (name, value) = raw.split_once('=').unwrap_or((raw, ""));
         if let Some((_, sub)) = name.split_once('[') {
             if sub
@@ -2439,9 +2599,7 @@ impl<'a> Scanner<'a> {
             }
         }
         let name = name.trim_end_matches('+');
-        if CD_CONTEXT.contains(&name.split('[').next().unwrap_or(name)) {
-            self.flags.cd_context = true;
-        }
+        let cd_var = CD_CONTEXT.contains(&name.split('[').next().unwrap_or(name));
         if SHELL_EVALUATED.contains(&name)
             || (INTEGER_SPECIALS.contains(&name) && !numeric_operand(value))
         {
@@ -2468,6 +2626,7 @@ impl<'a> Scanner<'a> {
                 self.flags.payload = true;
             }
         }
+        cd_var
     }
 
     /// Flags for builtins that bind, read or evaluate text.
@@ -2507,8 +2666,9 @@ impl<'a> Scanner<'a> {
                     if w.value.contains('=') {
                         // As a plain assignment does: `export NULLCMD=rm`.
                         // (`env`'s own words are flagged below.)
-                        if name != "env" {
-                            self.assignment_flags(&w.value);
+                        if name != "env" && self.assignment_flags(&w.value) {
+                            // `export HOME=/etc`, `local CDPATH=…`.
+                            self.flags.cd_context = true;
                         }
                         self.bind_assignment(&w.raw);
                         self.note_command_var(&w.raw, &w.value);
@@ -2636,8 +2796,9 @@ impl<'a> Scanner<'a> {
                     .iter()
                     .take_while(|w| !w.value.starts_with('-') || w.value.contains('='))
                 {
-                    if env_assignment(&w.value) {
-                        self.assignment_flags(&w.value);
+                    if env_assignment(&w.value) && self.assignment_flags(&w.value) {
+                        // `env HOME=/etc cmd`: as `HOME=/etc cmd` is.
+                        self.cd.env = true;
                     }
                 }
             }
@@ -2681,6 +2842,8 @@ impl<'a> Scanner<'a> {
         // A command starting `{name}>`: with no words, Zsh reads `{name}` as
         // the group `{ name }` and runs `name`.
         let mut named_fd = false;
+        // `HOME=…` or another of `CD_CONTEXT` in front.
+        let mut cd_var = false;
         loop {
             match self.peek()? {
                 Tok::Word(_) => {
@@ -2691,7 +2854,7 @@ impl<'a> Scanner<'a> {
                     end = w.end;
                     nested.append(&mut w.nested);
                     if words.is_empty() && w.assignment {
-                        self.assignment_flags(&w.raw);
+                        cd_var |= self.assignment_flags(&w.raw);
                         self.bind_assignment(&w.raw);
                         self.note_command_var(&w.raw, &w.value);
                         assignments += 1;
@@ -2710,6 +2873,7 @@ impl<'a> Scanner<'a> {
                             }
                             if self.at(j) == Some(')') {
                                 self.pos = j + 1;
+                                self.cd.functions = true;
                                 self.out.extend(nested);
                                 return self.function_body();
                             }
@@ -2738,6 +2902,8 @@ impl<'a> Scanner<'a> {
             return Err("invalid-structure");
         };
         if words.is_empty() {
+            // `HOME=/etc` alone sets it for the rest of the shell.
+            self.cd.bare |= cd_var;
             if named_fd {
                 self.flags.eval();
             }
@@ -2757,6 +2923,8 @@ impl<'a> Scanner<'a> {
             return Ok(());
         }
         self.builtin_flags(&words);
+        let cd_var = cd_var || std::mem::take(&mut self.cd.env);
+        self.cd_command(&words, cd_var, (start, end), heredoc);
         let first = &words[0];
         // A declaration binds variables and nothing else only when every
         // operand is a plain name or `name=value` with a static value: a

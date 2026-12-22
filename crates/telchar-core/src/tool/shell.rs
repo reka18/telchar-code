@@ -4896,6 +4896,55 @@ mod tests {
         assert_eq!(asked[0].resources, [other]);
     }
 
+    /// #456: a `HOME=…` in front of a command with no `cd`, `~` or `$HOME`
+    /// for it to change doesn't make the folder "only known when it runs":
+    /// the line asks nothing as a whole, and the paths it writes are
+    /// checked one by one, as without the assignment. With a `cd` it still asks
+    /// about the whole line.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_home_assignment_nothing_uses_is_checked_path_by_path() {
+        let (_o, out) = outside();
+        let o = out.display().to_string();
+        let (env, sender) = sender_env();
+        let plain = format!(
+            "HOME={o} PATH=/usr/bin:/bin GOPATH={o}/go GOCACHE={o}/cache true 2>&1; echo \"exit: $?\""
+        );
+        sh(&env.ctx(), &plain).await.unwrap();
+        let asked = std::mem::take(&mut *sender.asked.lock().unwrap());
+        assert!(asked.is_empty(), "{asked:?}");
+
+        let writes = format!("HOME={o} touch {o}/g");
+        sh(&env.ctx(), &writes).await.unwrap();
+        let asked = std::mem::take(&mut *sender.asked.lock().unwrap());
+        assert!(
+            asked
+                .iter()
+                .all(|r| !r.title.contains("only known when it runs")
+                    && r.resources != [writes.clone()]),
+            "{asked:?}"
+        );
+        assert!(
+            asked.iter().any(|r| r.action == "external_directory"
+                && r.resources.iter().any(|p| p.starts_with(&o))),
+            "{asked:?}"
+        );
+
+        for cd in [
+            format!("HOME={o} cd"),
+            format!("HOME={o}; cd"),
+            format!("HOME={o}; ls ~"),
+        ] {
+            let _ = sh(&env.ctx(), &cd).await;
+            let asked = std::mem::take(&mut *sender.asked.lock().unwrap());
+            assert!(
+                asked
+                    .iter()
+                    .any(|r| r.action == "external_directory" && r.resources == [cd.clone()]),
+                "{cd}: {asked:?}"
+            );
+        }
+    }
+
     /// #450: a command whose text doesn't fully decide what it runs is
     /// never granted as written: answered "for this session", it is asked
     /// again each time. `bash -c "$(cat step.sh)"` runs what the file
