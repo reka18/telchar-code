@@ -74,7 +74,7 @@ impl AskBody {
             resources: req.resources.clone(),
             title: req.title.clone(),
             access: req.access.map(|a| a.as_str().to_string()),
-            save: crate::permission::always_saves(req),
+            save: session_saves(req),
             claude: crate::permission::relayed(),
         };
         let size = |b: &AskBody| serde_json::to_string(b).map_or(0, |t| t.len());
@@ -93,6 +93,18 @@ impl AskBody {
         }
         body
     }
+}
+
+/// What allowing `req` for the session allows, for the sender's prompt:
+/// the rules "always" would save, or, when it saves none, the request
+/// itself, which the agent's grant covers as written (#450), unless it
+/// grants nothing as itself ([`crate::relayed::grants::grants_itself`]).
+fn session_saves(req: &Request) -> Vec<String> {
+    let saves = crate::permission::always_saves(req);
+    if saves.is_empty() && crate::relayed::grants::grants_itself(req) {
+        return req.resources.clone();
+    }
+    saves
 }
 
 /// What ends a title cut to fit the bus.
@@ -243,14 +255,11 @@ pub struct Asks {
     cancels: Arc<Cancels>,
     /// Approvals "for this session", by the session that gave them: one
     /// set for the agent, shared by every request's asks ([`Asks::child`]).
-    grants: Arc<Mutex<HashMap<String, Vec<Grant>>>>,
+    /// An answer taken back (#238, #245) grants nothing, as a withdrawn
+    /// answer on the local route saves nothing.
+    grants: Arc<crate::relayed::Grants>,
     guarded: Mutex<Option<Guarded>>,
 }
-
-/// A rule a sender's "for this session" answer granted, with the race
-/// that answer settled, if any: an answer taken back (#238, #245) grants
-/// nothing, as a withdrawn answer on the local route saves nothing.
-type Grant = (crate::permission::Rule, Option<Race<Reply>>);
 
 impl Asks {
     /// Asks that wait up to `timeout` (`None`: until answered, cancelled
@@ -265,7 +274,7 @@ impl Asks {
             handle: tokio::runtime::Handle::current(),
             nobody: nobody.to_string(),
             cancels: Arc::default(),
-            grants: Arc::default(),
+            grants: crate::relayed::Grants::new(),
             guarded: Mutex::new(None),
         })
     }
@@ -313,16 +322,7 @@ impl Asks {
 
     /// Whether `session` granted `req` for the session already.
     fn granted(&self, session: &str, req: &Request) -> bool {
-        let grants = self.grants.lock().unwrap();
-        grants.get(session).is_some_and(|granted| {
-            let rules: Vec<crate::permission::Rule> = granted
-                .iter()
-                .filter(|(_, race)| race.as_ref().is_none_or(|r| r.revoked().is_none()))
-                .map(|(rule, _)| rule.clone())
-                .collect();
-            crate::permission::evaluate_all(&req.action, &req.resources, &rules)
-                == crate::permission::Effect::Allow
-        })
+        self.grants.covers(session, req)
     }
 
     /// Keep `session`'s grant of `req` for its later requests, given by
@@ -335,27 +335,8 @@ impl Asks {
             .unwrap()
             .as_ref()
             .is_some_and(|g| g(&req.action, &req.resources));
-        if guarded {
-            return;
-        }
-        {
-            let mut grants = self.grants.lock().unwrap();
-            let rules = grants.entry(session.to_string()).or_default();
-            for s in crate::permission::always_saves(req) {
-                rules.push((
-                    crate::permission::Rule::new(&req.action, &s, crate::permission::Effect::Allow),
-                    race.cloned(),
-                ));
-            }
-        }
-        // Dropped once taken back ([`Asks::granted`] already skips it).
-        if let Some(r) = race {
-            let grants = self.grants.clone();
-            r.on_revoked(move |_| {
-                for rules in grants.lock().unwrap().values_mut() {
-                    rules.retain(|(_, race)| race.as_ref().is_none_or(|r| r.revoked().is_none()));
-                }
-            });
+        if !guarded {
+            self.grants.grant(session, req, race);
         }
     }
 

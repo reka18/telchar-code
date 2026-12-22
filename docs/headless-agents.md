@@ -956,7 +956,15 @@ the request**, over the local bus, and its user answers it:
   session is never saved as a rule. A session approval is **that
   sender's**: it covers that session's later requests to the agent, as
   long as the agent runs, and no other session's. Another session's
-  identical request still asks that session.
+  identical request still asks that session. As with Claude Code's own
+  "don't ask again this session", it covers what "always" would allow
+  and, besides that, the identical request: the same action on the same
+  resource, exactly as written. So a shell command "always" can save
+  nothing for (one that sets `HOME` in front, say, so where it goes is
+  only known when it runs) isn't asked again either, later in the same
+  request or in that session's later ones, and the prompt offers "for
+  this session" for the command itself
+  ([#450](https://github.com/reka18/telchar-code/issues/450)).
 - A sender started with `--auto` answers the agent's asks the way it
   answers its own: it approves every permission no rule of the agent's
   denies, without showing a prompt. (It can't answer questions, so they
@@ -1077,7 +1085,10 @@ permission prompt or question carousel, a Claude Code session with its
 question UI), and the answer that comes back (kind `answer`) decides it.
 A permission offers allow once, allow for the rest of that session, or
 reject; "always" counts as "for this session", for that sender only, and
-nothing is saved as a rule. Only the sender asked can answer: an answer
+nothing is saved as a rule. A session answer covers what it does over the
+local bus: that sender's later asks for the identical request (or what
+"always" would allow), in the same request and its later ones, as long as
+the agent runs ([#450](https://github.com/reka18/telchar-code/issues/450)). Only the sender asked can answer: an answer
 from any other peer is ignored, and logged. `remote.prompt_timeout`
 applies (30 minutes unless set), and the ask lapses then. For a
 permission, anything but an answer refuses, with the model told why: a

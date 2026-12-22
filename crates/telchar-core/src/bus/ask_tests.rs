@@ -52,11 +52,56 @@ fn a_permission_ask_carries_what_it_would_allow() {
         panic!()
     };
     assert!(save.is_empty());
-    // Nothing to save, nothing sent.
+    // Nothing "always" saves: the request itself, which the agent's
+    // grant covers as written (#450).
     let mut none = r.clone();
     none.save.clear();
     let text = serde_json::to_string(&AskBody::permission(&none)).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["save"], serde_json::json!(["rm -rf x"]));
+    // Nothing for a request never granted as itself: sent without it.
+    let limit = crate::permission::step_limit_request(50);
+    let text = serde_json::to_string(&AskBody::permission(&limit)).unwrap();
     assert!(!text.contains("save"), "{text}");
+}
+
+/// #450: a command whose folder is only known when it runs, which
+/// "always" saves nothing for, is shown to the sender with "for this
+/// session" offered for the command itself, as its prompt words it.
+#[test]
+fn a_request_that_saves_nothing_offers_the_session_for_itself() {
+    let cmd = r#"HOME=/w PATH=/usr/bin go tool mage docs impact 2>&1; echo "exit: $?""#;
+    let r = Request {
+        action: "external_directory".into(),
+        resources: vec![cmd.into()],
+        save: vec![],
+        title: format!("$ {cmd}"),
+        access: Some(Access::Write),
+    };
+    let text = serde_json::to_string(&AskBody::permission(&r)).unwrap();
+    let Some(AskBody::Permission {
+        action,
+        resources,
+        save,
+        access,
+        ..
+    }) = shown(&msg(Kind::Ask, &text, None))
+    else {
+        panic!("{text}")
+    };
+    assert_eq!(save, vec![cmd.to_string()]);
+    let back = Request {
+        action,
+        resources,
+        save,
+        title: String::new(),
+        access: access.as_deref().map(|_| Access::Write),
+    };
+    let (label, _) = crate::permission::remember_option(&back, false, true).unwrap();
+    assert_eq!(
+        label,
+        format!("Yes, for this session: external_directory: {cmd}")
+    );
 }
 
 /// A Claude Code prompt asked over the bus shows the sender the rule, so

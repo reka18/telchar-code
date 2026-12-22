@@ -4789,6 +4789,38 @@ mod tests {
         }
     }
 
+    /// #450: a command that sets `HOME` in front (where a `cd` would go is
+    /// only known when it runs) asks `external_directory` about the
+    /// command itself, with nothing "always" could save. A sender's grant
+    /// "for this session" covers it as written, so the same command isn't
+    /// asked again; a plain asker (no grants) is asked each time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_setting_home_is_granted_for_the_session_as_written() {
+        let (_o, out) = outside();
+        let command = format!(
+            "HOME={o} PATH=/usr/bin:/bin GOPATH={o}/go GOCACHE={o}/cache go tool mage docs impact 2>&1; echo \"exit: $?\"",
+            o = out.display()
+        );
+        let (env, asker) = scripted(vec![allow("*")]);
+        asker.reply(Reply::Session(None));
+        asker.reply(Reply::Session(None));
+        sh(&env.ctx(), &command).await.unwrap();
+        sh(&env.ctx(), &command).await.unwrap();
+        let asked = asker.take();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        let req = &asked[0];
+        assert_eq!(req.action, "external_directory");
+        assert_eq!(req.resources, std::slice::from_ref(&command));
+        assert_eq!(req.access, Some(crate::permission::Access::Write));
+        assert!(crate::permission::always_saves(req).is_empty());
+        assert_eq!(asked[1], *req, "the same request again");
+        // What a headless agent's asks keep for the sender covers it.
+        let g = crate::relayed::Grants::new();
+        g.grant("coord@far-mac", req, None);
+        assert!(g.covers("coord@far-mac", &asked[1]));
+        assert!(!g.covers("other@far-mac", &asked[1]));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn oc_shell_numeric_symlink_operand_enforces_external_deny() {
         // OpenCode checks `cd` targets lexically and lets a symlink inside

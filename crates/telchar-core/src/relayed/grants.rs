@@ -1,0 +1,151 @@
+//! Approvals "for this session" that a request's sender gave a headless
+//! agent (D101, D126), kept by sender for as long as the agent runs, and
+//! shared by every request's asks whatever the transport (#450).
+//!
+//! An answer "for this session" works as Claude Code's own "don't ask
+//! again this session": nothing is saved as a rule, and the same request
+//! is never asked again. A grant covers the rules answering "always"
+//! would save ([`crate::permission::always_saves`]) and, besides them,
+//! the request itself: the identical action on the identical resources,
+//! matched as written, not as a pattern. A request "always" saves nothing
+//! for (a shell command whose folder is only known when it runs, say) is
+//! so still not asked twice. It covers only that sender's requests.
+//!
+//! Some asks are never granted as themselves ([`grants_itself`]): one
+//! only a person may approve, the step limit ask, and a prompt Claude
+//! Code relays, which keeps Claude Code's own suggestions. A secret's
+//! guard is the caller's to check.
+
+use crate::permission::{Access, Effect, Reply, Request, Rule};
+use crate::race::Race;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// What one grant allows.
+#[derive(Debug, Clone, PartialEq)]
+enum Kept {
+    /// A rule "always" would have saved.
+    Rule(Rule),
+    /// One resource of the request, as written, for its action and
+    /// access.
+    Exact {
+        action: String,
+        resource: String,
+        access: Option<Access>,
+    },
+}
+
+/// A grant, with the race the answer that gave it settled, if any: an
+/// answer taken back (#238, #245) grants nothing.
+type Grant = (Kept, Option<Race<Reply>>);
+
+/// The grants by sender: the local bus's session id, a tailbus sender's
+/// `name@machine`.
+#[derive(Default)]
+pub struct Grants {
+    by: Mutex<HashMap<String, Vec<Grant>>>,
+}
+
+impl Grants {
+    pub fn new() -> Arc<Grants> {
+        Arc::default()
+    }
+
+    /// Whether `sender` granted `req` for the session already: each of
+    /// its resources is allowed by a rule that sender's grants saved, or
+    /// was granted as itself, for the same action and an access at least
+    /// as wide.
+    pub fn covers(&self, sender: &str, req: &Request) -> bool {
+        let by = self.by.lock().unwrap();
+        let Some(granted) = by.get(sender) else {
+            return false;
+        };
+        let live = granted
+            .iter()
+            .filter(|(_, race)| race.as_ref().is_none_or(|r| r.revoked().is_none()));
+        let rules: Vec<Rule> = live
+            .clone()
+            .filter_map(|(k, _)| match k {
+                Kept::Rule(r) => Some(r.clone()),
+                Kept::Exact { .. } => None,
+            })
+            .collect();
+        let itself = grants_itself(req);
+        !req.resources.is_empty()
+            && req.resources.iter().all(|r| {
+                crate::permission::evaluate(&req.action, r, &rules) == Effect::Allow
+                    || (itself
+                        && live.clone().any(|(k, _)| match k {
+                            Kept::Exact {
+                                action,
+                                resource,
+                                access,
+                            } => {
+                                *action == req.action
+                                    && resource == r
+                                    && wide_enough(*access, req.access)
+                            }
+                            Kept::Rule(_) => false,
+                        }))
+            })
+    }
+
+    /// Keep `sender`'s grant of `req`, given by the answer that settled
+    /// `race`: if that answer is taken back, so is the grant.
+    pub fn grant(self: &Arc<Self>, sender: &str, req: &Request, race: Option<&Race<Reply>>) {
+        {
+            let mut by = self.by.lock().unwrap();
+            let kept = by.entry(sender.to_string()).or_default();
+            let mut add = |k: Kept| {
+                // The same grant again adds nothing, unless an answer
+                // that can be taken back gives it.
+                if race.is_some() || !kept.iter().any(|(had, r)| *had == k && r.is_none()) {
+                    kept.push((k, race.cloned()));
+                }
+            };
+            for s in crate::permission::always_saves(req) {
+                add(Kept::Rule(Rule::new(&req.action, &s, Effect::Allow)));
+            }
+            if grants_itself(req) {
+                for r in &req.resources {
+                    add(Kept::Exact {
+                        action: req.action.clone(),
+                        resource: r.clone(),
+                        access: req.access,
+                    });
+                }
+            }
+        }
+        // Dropped once taken back ([`Grants::covers`] already skips it).
+        if let Some(r) = race {
+            let me = self.clone();
+            r.on_revoked(move |_| {
+                for kept in me.by.lock().unwrap().values_mut() {
+                    kept.retain(|(_, race)| race.as_ref().is_none_or(|r| r.revoked().is_none()));
+                }
+            });
+        }
+    }
+}
+
+/// Whether an answer "for this session" to `req` grants the request
+/// itself, as written, besides the rules "always" would save: not for a
+/// request only a person may approve, the step limit ask (D120), or a
+/// prompt Claude Code relays (D96, its own suggestions decide). Call on
+/// the thread asking.
+pub fn grants_itself(req: &Request) -> bool {
+    !crate::permission::person_only(&req.action, &req.resources)
+        && req.action != crate::permission::STEP_LIMIT
+        && !crate::permission::step_limit_asked()
+        && !crate::permission::relayed()
+}
+
+/// Whether a grant for `granted` access covers a request for `asked`:
+/// writing covers reading.
+fn wide_enough(granted: Option<Access>, asked: Option<Access>) -> bool {
+    granted == asked || (granted == Some(Access::Write) && asked == Some(Access::Read))
+}
+
+#[cfg(test)]
+#[path = "grants_tests.rs"]
+mod tests;

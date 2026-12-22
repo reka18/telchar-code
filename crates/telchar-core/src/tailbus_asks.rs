@@ -333,7 +333,7 @@ pub struct Asks {
     /// The order answers that came before their asks were kept in.
     early_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Approvals "for this session", by the sender that gave them.
-    grants: Arc<Mutex<HashMap<String, Vec<crate::permission::Rule>>>>,
+    grants: Arc<crate::relayed::Grants>,
     guarded: Mutex<Option<Guarded>>,
     /// The messages the agent answered: a request cut short by a shutdown
     /// while it asks is answered once.
@@ -368,7 +368,7 @@ impl Asks {
             cancels,
             waiting: Arc::default(),
             early_seq: Arc::default(),
-            grants: Arc::default(),
+            grants: crate::relayed::Grants::new(),
             guarded: Mutex::new(None),
             answered,
             log: Arc::default(),
@@ -501,10 +501,7 @@ impl Asks {
 
     /// Whether `from` granted `req` for the session already.
     fn granted(&self, from: &str, req: &Request) -> bool {
-        self.grants.lock().unwrap().get(from).is_some_and(|rules| {
-            crate::permission::evaluate_all(&req.action, &req.resources, rules)
-                == crate::permission::Effect::Allow
-        })
+        self.grants.covers(from, req)
     }
 
     /// Keep `from`'s grant of `req` for its later requests, unless a
@@ -519,15 +516,7 @@ impl Asks {
         {
             return;
         }
-        let mut grants = self.grants.lock().unwrap();
-        let rules = grants.entry(from.to_string()).or_default();
-        for s in crate::permission::always_saves(req) {
-            rules.push(crate::permission::Rule::new(
-                &req.action,
-                &s,
-                crate::permission::Effect::Allow,
-            ));
-        }
+        self.grants.grant(from, req, None);
     }
 
     /// Ask the sender, and wait for its answer: `Ok(None)` when `gone`
