@@ -499,7 +499,9 @@ fn the_test_command_is_no_computed_name() {
         "HOME=/etc; [c]d",
         "HOME=/etc; [a-d]d sub",
         "x=c; ${x}d sub",
-        "HOME=/etc; [ -d x ] && cd",
+        // A `[` redefined to change folder is still caught.
+        "function [ { cd \"$1\"; }; [ /etc",
+        "[ () { cd; }; HOME=/etc [",
     ] {
         assert!(unknown(src), "{src}: {:?}", full(src));
     }
