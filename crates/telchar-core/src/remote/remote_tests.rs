@@ -2517,39 +2517,60 @@ fn out_of_file_descriptors_the_gateway_runs_on_and_logs_its_stop() {
         std::thread::sleep(Duration::from_millis(100));
     };
     let (text, err) = (stdout.join().unwrap(), stderr.join().unwrap());
-    assert!(status.success(), "{text}{err}");
+    assert!(status.success(), "{status}: {text}{err}");
     assert!(text.contains("CHILD-OK"), "{text}{err}");
 }
 
-/// Out of descriptors until it's dropped, as the network's sockets left the
-/// gateway (#413): the soft limit on open files is 0, so no descriptor can
-/// be had by anyone in the process, not even one another thread let go of
-/// a moment before (#438); dropped, the limit is what it was.
-struct OutOfDescriptors(libc::rlimit);
+/// Takes every descriptor left, and each one let go as soon as it's free
+/// (every millisecond), until it's dropped: as the network's sockets did.
+struct Exhaust {
+    taken: std::sync::Arc<std::sync::Mutex<Vec<std::fs::File>>>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
 
-impl OutOfDescriptors {
-    fn start() -> OutOfDescriptors {
-        // SAFETY: all zeroes is a valid rlimit, filled in by getrlimit.
-        let mut was: libc::rlimit = unsafe { std::mem::zeroed() };
-        // SAFETY: getrlimit writes the struct given.
-        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut was) }, 0);
-        let none = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: was.rlim_max,
-        };
-        // SAFETY: setrlimit only reads the struct; this is the child process.
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &none) }, 0);
-        let e = std::fs::File::open("/dev/null").unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{e}");
-        OutOfDescriptors(was)
+impl Exhaust {
+    fn take_all(taken: &std::sync::Mutex<Vec<std::fs::File>>) {
+        loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(f) => taken.lock().unwrap().push(f),
+                Err(e) => {
+                    assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{e}");
+                    break;
+                }
+            }
+            assert!(taken.lock().unwrap().len() < 4096, "the limit didn't hold");
+        }
+    }
+
+    fn start() -> Exhaust {
+        let taken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Exhaust::take_all(&taken);
+        let thread = std::thread::spawn({
+            let (taken, done) = (taken.clone(), done.clone());
+            move || {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    Exhaust::take_all(&taken);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        Exhaust {
+            taken,
+            done,
+            thread: Some(thread),
+        }
     }
 }
 
-impl Drop for OutOfDescriptors {
+impl Drop for Exhaust {
     fn drop(&mut self) {
-        // SAFETY: setrlimit only reads the struct; this is the child process.
-        let r = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.0) };
-        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.taken.lock().unwrap().clear();
     }
 }
 
@@ -2579,7 +2600,7 @@ async fn out_of_descriptors_child() {
     let client = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     assert!(client >= 0);
 
-    let out = OutOfDescriptors::start();
+    let out = Exhaust::start();
     let e = super::settings::load_checked(cfg.path()).unwrap_err();
     assert!(
         e.transient() && e.to_string().contains("Too many open files"),
@@ -2628,7 +2649,7 @@ async fn out_of_descriptors_child() {
     assert!(!gw.task.is_finished(), "the gateway stopped");
 
     // Out of them again, and stopped while still out of them.
-    let out = OutOfDescriptors::start();
+    let out = Exhaust::start();
     let _ = gw.ready.stop.send(true);
     let stopped = tokio::time::timeout(WAIT, gw.task).await;
     drop(out);
