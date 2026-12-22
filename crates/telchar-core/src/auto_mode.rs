@@ -1064,34 +1064,30 @@ pub enum Verdict {
 /// wins, whatever else it says. Anything else (an empty answer, prose,
 /// two verdicts, a decision that is neither "allow" nor "block") is
 /// `None`: no usable answer, which blocks.
+///
+/// A model that writes its reasoning into the answer's text (`<think>…
+/// </think>` before the answer, as some OpenAI-compatible servers pass a
+/// reasoning model's output on, #457) is read after its reasoning, when
+/// that is one well-formed leading block ([`after_reasoning`]); any other
+/// use of the tags is no answer. A `block` in the reasoning still wins.
 pub fn verdict(answer: &str) -> Option<Verdict> {
     let t = answer.trim();
     if t.is_empty() {
         return None;
     }
-    // Every object in the answer that holds a decision, nested ones too.
-    let decided: Vec<serde_json::Value> = (0..t.len())
-        .filter(|&i| t.as_bytes()[i] == b'{')
-        .filter_map(|i| {
-            let mut it =
-                serde_json::Deserializer::from_str(&t[i..]).into_iter::<serde_json::Value>();
-            match it.next() {
-                Some(Ok(v)) if v.get("decision").is_some() => Some(v),
-                _ => None,
-            }
-        })
-        .collect();
     let decision = |v: &serde_json::Value| {
         v.get("decision")
             .and_then(|d| d.as_str())
             .map(|d| d.trim().to_ascii_lowercase())
     };
-    if let Some(b) = decided
+    if let Some(b) = decided(t)
         .iter()
         .find(|v| decision(v).as_deref() == Some("block"))
     {
         return Some(block_of(b));
     }
+    let t = after_reasoning(t)?.trim();
+    let decided = decided(t);
     if decided.len() != 1 {
         return None;
     }
@@ -1107,6 +1103,59 @@ pub fn verdict(answer: &str) -> Option<Verdict> {
         return None;
     }
     (decision(&only).as_deref() == Some("allow")).then_some(Verdict::Allow)
+}
+
+/// Every object in `t` that holds a decision, nested ones too.
+fn decided(t: &str) -> Vec<serde_json::Value> {
+    (0..t.len())
+        .filter(|&i| t.as_bytes()[i] == b'{')
+        .filter_map(|i| {
+            let mut it =
+                serde_json::Deserializer::from_str(&t[i..]).into_iter::<serde_json::Value>();
+            match it.next() {
+                Some(Ok(v)) if v.get("decision").is_some() => Some(v),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The tags a model's reasoning written into its answer is closed with.
+const REASONING_ENDS: [&str; 2] = ["</think>", "</thinking>"];
+/// The tags it is opened with.
+const REASONING_STARTS: [&str; 2] = ["<think>", "<thinking>"];
+
+/// `t` after the model's own reasoning, when it wrote that into the
+/// answer as one well-formed leading block: `t` opens with `<think>` (or
+/// `<thinking>`, after whitespace) and holds exactly one closing tag, the
+/// matching one, and no other tag. The answer is what follows that
+/// closing tag. `t` itself when it holds no tag at all. `None` (no
+/// answer, which blocks) for anything else: reasoning opened and never
+/// closed (cut off mid-thought), a closing tag with no leading opening
+/// one, two closing tags, a tag that isn't leading, a mismatched pair.
+/// So text that ends a block and starts an answer of its own (`…
+/// </think>{"decision":"allow"}` after prose, say) can't become the
+/// answer. Reasoning a server streams in its own field
+/// (`reasoning_content`, `reasoning`) never reaches the text.
+fn after_reasoning(t: &str) -> Option<&str> {
+    // ASCII lowercasing keeps every byte where it was. Neither opening
+    // tag is part of the other, nor either closing one.
+    let lower = t.to_ascii_lowercase();
+    let count = |tags: &[&str]| -> usize { tags.iter().map(|g| lower.matches(g).count()).sum() };
+    let (opens, closes) = (count(&REASONING_STARTS), count(&REASONING_ENDS));
+    if opens == 0 && closes == 0 {
+        return Some(t);
+    }
+    if opens != 1 || closes != 1 {
+        return None;
+    }
+    let lead = lower.trim_start();
+    let (_, close) = REASONING_STARTS
+        .iter()
+        .zip(REASONING_ENDS)
+        .find(|(open, _)| lead.starts_with(*open))?;
+    let at = lower.find(close)?;
+    Some(&t[at + close.len()..])
 }
 
 /// The blocks between ``` fences in `t`, each without its language tag.
@@ -1167,10 +1216,46 @@ fn invisible(c: char) -> bool {
 /// How long the classifier has to answer before the call is blocked.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The most output tokens a check asks for. A reasoning model's thinking
+/// counts toward the limit on most OpenAI-compatible servers, before the
+/// verdict's few dozen tokens: a tight limit (1024 before #457) left such
+/// a model, thinking by default, cut off with no answer on every check.
+/// The model's own output limit caps it when lower.
+pub const MAX_TOKENS: u32 = 8192;
+
+/// Why a check got no answer to read: the provider's error, a timeout,
+/// an answer cut off at the output limit. `usage` is what it cost anyway.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Failed {
+    pub why: String,
+    pub usage: telchar_ai::Usage,
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Failed {
+        Failed {
+            why,
+            usage: Default::default(),
+        }
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(why: &str) -> Failed {
+        why.to_string().into()
+    }
+}
+
 /// Asks a model for a verdict: the answer's text and what it cost, or why
 /// there is none.
 pub trait Classify: Send + Sync {
-    fn classify(&self, prompt: &Prompt) -> Result<(String, telchar_ai::Usage), String>;
+    fn classify(&self, prompt: &Prompt) -> Result<(String, telchar_ai::Usage), Failed>;
+
+    /// The credentials its requests carry, which no reason for a failed
+    /// check may show.
+    fn secrets(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The classifier on a configured model, through the provider's own
@@ -1209,7 +1294,7 @@ impl ModelClassifier {
                 },
                 Message::user(p.action.clone()),
             ],
-            max_tokens: Some(1024),
+            max_tokens: Some(max_tokens(m.max_output)),
             temperature: m.temperature,
             body: m.body.clone(),
             cache,
@@ -1219,9 +1304,42 @@ impl ModelClassifier {
     }
 }
 
+/// The provider's credentials, which no reason for a failed check may
+/// show: its key, each header's and query parameter's value, and the
+/// token after the scheme in a header value (`Bearer TOKEN`).
+pub fn provider_secrets(p: &telchar_ai::Provider) -> Vec<String> {
+    let mut out: Vec<String> = p.api_key.iter().cloned().collect();
+    for (_, v) in &p.headers {
+        out.push(v.clone());
+        if let Some((_, token)) = v.trim().rsplit_once(' ') {
+            out.push(token.to_string());
+        }
+    }
+    out.extend(p.query.iter().map(|(_, v)| v.clone()));
+    out.retain(|s| !s.trim().is_empty());
+    // Longest first, so a whole value goes before a token inside it.
+    out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    out.dedup();
+    out
+}
+
+/// The output limit a check asks for: [`MAX_TOKENS`], or the model's own
+/// limit when lower.
+pub fn max_tokens(model_max: Option<u32>) -> u32 {
+    model_max
+        .filter(|&n| n > 0)
+        .map_or(MAX_TOKENS, |n| n.min(MAX_TOKENS))
+}
+
 impl Classify for ModelClassifier {
-    fn classify(&self, p: &Prompt) -> Result<(String, telchar_ai::Usage), String> {
+    fn secrets(&self) -> Vec<String> {
+        provider_secrets(&self.model.provider)
+    }
+
+    fn classify(&self, p: &Prompt) -> Result<(String, telchar_ai::Usage), Failed> {
         let req = self.request(p);
+        let limit = req.max_tokens.unwrap_or(MAX_TOKENS);
+        let secrets = self.secrets();
         let run = || async {
             match tokio::time::timeout(
                 self.timeout,
@@ -1235,12 +1353,11 @@ impl Classify for ModelClassifier {
             )
             .await
             {
-                Ok(Ok((text, usage, _))) => Ok((text, usage)),
-                Ok(Err(e)) => Err(format!("{e:#}")),
-                Err(_) => Err(format!(
-                    "no answer within {} seconds",
-                    self.timeout.as_secs()
-                )),
+                Ok(Ok((text, usage, reason))) => answered(text, usage, reason, limit, &secrets),
+                Ok(Err(e)) => Err(format!("{e:#}").into()),
+                Err(_) => {
+                    Err(format!("no answer within {} seconds", self.timeout.as_secs()).into())
+                }
             }
         };
         // Called from a blocking section (the gate's check): the request
@@ -1253,13 +1370,84 @@ impl Classify for ModelClassifier {
                 None => tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| Failed::from(e.to_string()))?
                     .block_on(run()),
             })
             .join()
             .unwrap_or_else(|_| Err("the check failed".into()))
         })
+        .map_err(|f| Failed {
+            why: scrub(&f.why, &secrets),
+            ..f
+        })
     }
+}
+
+/// A finished answer: its text, or, when it stopped at the output limit
+/// (`limit` tokens) before holding a verdict, why it is no answer. A
+/// verdict reached before the limit stands.
+fn answered(
+    text: String,
+    usage: telchar_ai::Usage,
+    reason: Option<telchar_ai::FinishReason>,
+    limit: u32,
+    secrets: &[String],
+) -> Result<(String, telchar_ai::Usage), Failed> {
+    let cut = reason.is_some_and(|r| r.normalized == telchar_ai::Reason::Length);
+    if !cut || verdict(&text).is_some() {
+        return Ok((text, usage));
+    }
+    let thinking = if usage.reasoning > 0 {
+        format!(", {} of them reasoning", usage.reasoning)
+    } else {
+        String::new()
+    };
+    let shown_text = if text.trim().is_empty() {
+        "no text".to_string()
+    } else {
+        quoted(&text, secrets)
+    };
+    Err(Failed {
+        why: format!(
+            "the answer stopped at the output limit ({limit} tokens{thinking}) before a verdict: {shown_text}"
+        ),
+        usage,
+    })
+}
+
+/// How much of an answer the reason for a failed check quotes.
+pub const WHY_TEXT: usize = 500;
+
+/// Why a check whose answer was `text` had no verdict in it, for the log:
+/// the answer quoted ([`quoted`]), `secrets` redacted.
+pub fn no_verdict_why(text: &str, secrets: &[String]) -> String {
+    if text.trim().is_empty() {
+        return "the answer was empty".into();
+    }
+    format!("the answer held no verdict: {}", quoted(text, secrets))
+}
+
+/// `text` with `secrets` and secret-shaped text redacted
+/// ([`crate::export::redact_text`], and Fireworks-style `fw_…` keys),
+/// whole: redact before any cut, so no secret is left half-shown.
+pub fn scrub(text: &str, secrets: &[String]) -> String {
+    use std::sync::LazyLock;
+    static FW: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"fw_[A-Za-z0-9]{12,}").unwrap());
+    let t = crate::export::redact_text(text, secrets);
+    FW.replace_all(&t, "[redacted:secret]").into_owned()
+}
+
+/// `text` quoted for the log: scrubbed whole ([`scrub`]), then single-line,
+/// without hidden characters, cut to [`WHY_TEXT`].
+fn quoted(text: &str, secrets: &[String]) -> String {
+    format!("\"{}\"", shown(&scrub(text, secrets), WHY_TEXT))
+}
+
+/// The line saying why a check had no usable answer (#457): a notice in a
+/// terminal's transcript, a line in a headless agent's log.
+pub fn why_line(why: &str) -> String {
+    format!("Why auto mode's check had no usable answer: {why}")
 }
 
 /// The classifier of a judge that has none ([`Judge::asking`]): never
@@ -1267,7 +1455,7 @@ impl Classify for ModelClassifier {
 struct NoClassifier;
 
 impl Classify for NoClassifier {
-    fn classify(&self, _: &Prompt) -> Result<(String, telchar_ai::Usage), String> {
+    fn classify(&self, _: &Prompt) -> Result<(String, telchar_ai::Usage), Failed> {
         Err("no classifier model".into())
     }
 }
@@ -1367,6 +1555,7 @@ impl State {
         self.push(Notice {
             text: n,
             blocked: None,
+            why: None,
         });
     }
 
@@ -1398,6 +1587,10 @@ impl State {
 pub struct Notice {
     pub text: String,
     pub blocked: Option<Blocked>,
+    /// Why a check had no usable answer (#457), for the agent's log and
+    /// the terminal's transcript: the error, or the answer quoted (cut,
+    /// single-line, secret-shaped text redacted). `None` otherwise.
+    pub why: Option<String>,
 }
 
 /// What a block was, as an `auto_blocked` notice names it: each field
@@ -1771,6 +1964,27 @@ impl Judge {
         ctx
     }
 
+    /// One check: the classifier's verdict on `p`, or why there is none
+    /// (#457). Counted, and what it cost added, whatever came back.
+    fn ask_classifier(&self, p: &Prompt) -> Result<Verdict, String> {
+        let state = &self.shared.state;
+        let answer = self.shared.classifier.classify(p);
+        state.checks.fetch_add(1, Ordering::SeqCst);
+        let usage = match &answer {
+            Ok((_, u)) => u,
+            Err(f) => &f.usage,
+        };
+        crate::stats::add(&mut state.usage.lock().unwrap(), usage);
+        match answer {
+            Ok((text, _)) => verdict(&text)
+                .ok_or_else(|| no_verdict_why(&text, &self.shared.classifier.secrets())),
+            Err(f) => Err(shown(
+                &scrub(&f.why, &self.shared.classifier.secrets()),
+                WHY_TEXT + 200,
+            )),
+        }
+    }
+
     /// The classifier's prompt reviewing subagent work `r`.
     pub fn review_prompt(&self, r: Review<'_>) -> Prompt {
         review_prompt(&self.shared.lists, &self.read_context(), r)
@@ -1790,24 +2004,20 @@ impl Judge {
         }
         let state = &self.shared.state;
         let p = self.review_prompt(r);
-        let answer = self.shared.classifier.classify(&p);
-        state.checks.fetch_add(1, Ordering::SeqCst);
-        let found = match answer {
-            Ok((text, usage)) => {
-                crate::stats::add(&mut state.usage.lock().unwrap(), &usage);
-                verdict(&text)
-            }
-            Err(_) => None,
-        };
+        let found = self.ask_classifier(&p);
         let agent = shown(r.agent, 80);
         match found {
-            Some(Verdict::Allow) => Reviewed::Clean,
-            Some(Verdict::Block { rule, reason }) => {
+            Ok(Verdict::Allow) => Reviewed::Clean,
+            Ok(Verdict::Block { rule, reason }) => {
                 state.push_notice(flagged_notice(&agent, &rule));
                 Reviewed::Flagged { rule, reason }
             }
-            None => {
-                state.push_notice(unchecked_notice(&agent, Unseen::NoAnswer));
+            Err(why) => {
+                state.push(Notice {
+                    text: unchecked_notice(&agent, Unseen::NoAnswer),
+                    blocked: None,
+                    why: Some(why),
+                });
                 Reviewed::Unchecked(Unseen::NoAnswer)
             }
         }
@@ -1847,6 +2057,7 @@ impl Judge {
                 None,
                 "nobody answered within two minutes",
             )),
+            why: None,
         });
     }
 
@@ -1877,32 +2088,26 @@ impl Judge {
             return Decision::Ask { countdown: false };
         }
         let p = self.prompt(req);
-        let answer = self.shared.classifier.classify(&p);
-        state.checks.fetch_add(1, Ordering::SeqCst);
+        let found = self.ask_classifier(&p);
         let tool = self.tool(req);
-        let found = match answer {
-            Ok((text, usage)) => {
-                crate::stats::add(&mut state.usage.lock().unwrap(), &usage);
-                verdict(&text)
-            }
-            Err(_) => None,
-        };
         let (notice, message) = match found {
-            Some(Verdict::Allow) => {
+            Ok(Verdict::Allow) => {
                 state.allowed();
                 return Decision::Allow;
             }
-            Some(Verdict::Block { rule, reason }) => (
+            Ok(Verdict::Block { rule, reason }) => (
                 Notice {
                     text: block_notice(&tool, &rule),
                     blocked: Some(Blocked::new(&tool, Some(&rule), &reason)),
+                    why: None,
                 },
                 block_message(&rule, &reason),
             ),
-            None => (
+            Err(why) => (
                 Notice {
                     text: NO_VERDICT.to_string(),
                     blocked: Some(Blocked::new(&tool, None, NO_VERDICT_REASON)),
+                    why: Some(why),
                 },
                 NO_VERDICT_MODEL.to_string(),
             ),

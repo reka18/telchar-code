@@ -839,7 +839,17 @@ config` what yours make of them ([CLI](cli.md#telchar-auto-mode)).
 mode · Destructive git`, and the model is told why and not to work
 around it. A check that fails (the provider errs, no answer within 30
 seconds, an answer that isn't the expected JSON) blocks too: `Not run ·
-auto mode's check had no usable answer`.
+auto mode's check had no usable answer`. The next line says why: the
+error, the output limit the answer stopped at, or the answer quoted (the
+provider's key and header values and secret-shaped text redacted, then
+cut to 500 characters). A check asks for up to 8192
+output tokens (the model's own limit when lower), so a reasoning model
+has room to think before its verdict, and a verdict after reasoning the
+model wrote into its answer is read when it is one leading
+`<think>…</think>` block; a `block` in that reasoning still wins, and
+the tags used any other way (a closing tag with no leading opening one
+included) are no answer. Reasoning a server sends in its own field is
+never read as the answer.
 
 **Too many blocks pause it:** after 3 blocks in a row, or 20 in the
 session, auto mode asks you instead, and the status line says `⏸ auto
@@ -850,8 +860,13 @@ minutes, the call is blocked; any arrow key stops the countdown. After
 
 **Taking in a request** from another session (`bus_receive`,
 `tailbus_receive`) is no model's call: it is judged as in Build, by your
-rules, before any turn. A tool call is never judged that way, whatever
-its name.
+rules, before any turn. So is the model's own reply to the request its
+turn serves: to that request's sender (a progress note too), with
+nothing attached, asking nothing back and with no other argument, since
+Telchar sends that sender the turn's final text anyway ([headless
+agents](headless-agents.md#its-asks),
+[D113, amended](decisions/d113.md#amendment-2026-12-22-a-relayed-turns-own-reply-isnt-classified)). Any other tool call goes through
+auto mode, whatever its name.
 
 **With nobody watching:** `telchar run --permission-mode auto`,
 `telchar --headless --permission-mode auto` and a [headless

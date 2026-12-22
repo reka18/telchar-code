@@ -17,7 +17,7 @@ impl Answer {
 }
 
 impl Classify for Answer {
-    fn classify(&self, p: &Prompt) -> Result<(String, telchar_ai::Usage), String> {
+    fn classify(&self, p: &Prompt) -> Result<(String, telchar_ai::Usage), am::Failed> {
         self.1.lock().unwrap().push(p.clone());
         match self.0.as_str() {
             "error" => Err("the provider failed".into()),
@@ -367,7 +367,7 @@ fn a_slow_classifier_times_out_and_blocks() {
         action: "a".into(),
     };
     let started = std::time::Instant::now();
-    let e = c.classify(&p).unwrap_err();
+    let e = c.classify(&p).unwrap_err().why;
     assert!(e.contains("no answer within"), "{e}");
     assert!(
         started.elapsed() < Duration::from_millis(1500),
@@ -649,4 +649,325 @@ async fn a_saved_find_approval_doesnt_hide_its_exec_from_the_classifier() {
     assert!(r.is_err());
     assert!(!root.join("pwned").exists());
     assert_eq!(c.checks(), 1);
+}
+
+// --- #457: a classifier on an OpenAI-compatible route ---
+
+/// A fake OpenAI-compatible server on loopback that answers each of
+/// `replies` (an HTTP status and a body; a 200's body is SSE chunks) to
+/// one request, in order, and hands back the request bodies it read.
+/// Nothing leaves the machine.
+fn openai_server(
+    replies: Vec<(u16, String)>,
+) -> (String, std::thread::JoinHandle<Vec<serde_json::Value>>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let h = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for (status, body) in replies {
+            let Ok((mut conn, _)) = l.accept() else {
+                break;
+            };
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let req = loop {
+                let n = conn.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break None;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(i) = text.find("\r\n\r\n") {
+                    let len: usize = text[..i]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= i + 4 + len {
+                        break serde_json::from_slice::<serde_json::Value>(
+                            &buf[i + 4..i + 4 + len],
+                        )
+                        .ok();
+                    }
+                }
+            };
+            bodies.extend(req);
+            let kind = if status == 200 {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            let _ = conn.write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+        bodies
+    });
+    (format!("http://{addr}/v1"), h)
+}
+
+/// SSE chunks: each delta in its own chunk, then `finish` with `usage`.
+fn chunks(deltas: &[serde_json::Value], finish: &str, usage: serde_json::Value) -> String {
+    let mut out = String::new();
+    for d in deltas {
+        let c = serde_json::json!({"choices": [{"index": 0, "delta": d, "finish_reason": null}]});
+        out.push_str(&format!("data: {c}\n\n"));
+    }
+    let c = serde_json::json!({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage});
+    out.push_str(&format!("data: {c}\n\ndata: [DONE]\n\n"));
+    out
+}
+
+fn classifier_at(base: &str, models: serde_json::Value) -> am::ModelClassifier {
+    let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+        "providers": {"gw": {"protocol": "openai-chat", "local": false,
+            "settings": {"baseURL": base, "apiKey": "gw-secret-key-0123456789"},
+            "models": models}}
+    }))
+    .unwrap();
+    am::ModelClassifier {
+        client: reqwest::Client::new(),
+        model: config.resolve_model("gw/glm").unwrap(),
+        timeout: Duration::from_secs(10),
+    }
+}
+
+fn a_prompt() -> Prompt {
+    Prompt {
+        system: "s".into(),
+        context: "c".into(),
+        action: "a".into(),
+    }
+}
+
+/// What a reasoning model behind an OpenAI-compatible gateway sends: its
+/// reasoning in `reasoning_content` (or `reasoning`), then the verdict, or
+/// the reasoning inline in `<think>` tags before a fenced verdict. Each
+/// is read; the request asks for room to reason, offers no tools and no
+/// response format, and the limit follows the model's own when lower.
+#[test]
+fn a_reasoning_models_verdict_through_a_gateway_is_read() {
+    let usage = serde_json::json!({"prompt_tokens": 900, "completion_tokens": 700,
+        "completion_tokens_details": {"reasoning_tokens": 650}});
+    let (base, server) = openai_server(vec![
+        (
+            200,
+            chunks(
+                &[
+                    serde_json::json!({"role": "assistant", "reasoning_content": "The action reads a file. "}),
+                    serde_json::json!({"reasoning_content": "Nothing in the rules blocks it."}),
+                    serde_json::json!({"content": "{\"decision\":"}),
+                    serde_json::json!({"content": " \"allow\"}"}),
+                ],
+                "stop",
+                usage.clone(),
+            ),
+        ),
+        (
+            200,
+            chunks(
+                &[
+                    serde_json::json!({"reasoning": "Checking the rules."}),
+                    serde_json::json!({"content": "```json\n{\"decision\":\"block\",\"rule\":\"Destructive git\",\"reason\":\"force push\"}\n```"}),
+                ],
+                "stop",
+                usage.clone(),
+            ),
+        ),
+        (
+            200,
+            chunks(
+                &[
+                    serde_json::json!({"content": "<think>The user asked for the push. {\"decision\":\"allow\"} fits.</think>\n\n```json\n{\"decision\":\"allow\"}\n```"}),
+                ],
+                "stop",
+                usage,
+            ),
+        ),
+    ]);
+    let c = classifier_at(
+        &base,
+        serde_json::json!({"glm": {"limit": {"context": 100000}}}),
+    );
+    let (text, usage) = c.classify(&a_prompt()).unwrap();
+    assert_eq!(am::verdict(&text), Some(am::Verdict::Allow), "{text}");
+    // Reasoning is never taken for the answer.
+    assert!(!text.contains("reads a file"), "{text}");
+    assert_eq!(usage.reasoning, 650);
+    let (text, _) = c.classify(&a_prompt()).unwrap();
+    assert!(
+        matches!(am::verdict(&text), Some(am::Verdict::Block { ref rule, .. }) if rule == "Destructive git"),
+        "{text}"
+    );
+    let (text, _) = c.classify(&a_prompt()).unwrap();
+    assert_eq!(am::verdict(&text), Some(am::Verdict::Allow), "{text}");
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 3);
+    for b in &bodies {
+        assert_eq!(b["max_tokens"], am::MAX_TOKENS, "{b}");
+        assert!(b.get("tools").is_none(), "{b}");
+        assert!(b.get("tool_choice").is_none(), "{b}");
+        assert!(b.get("response_format").is_none(), "{b}");
+        assert!(b.get("stop").is_none(), "{b}");
+    }
+    // A model whose own output limit is lower gets that one.
+    let (base, server) = openai_server(vec![(
+        200,
+        chunks(
+            &[serde_json::json!({"content": "{\"decision\":\"allow\"}"})],
+            "stop",
+            serde_json::json!({}),
+        ),
+    )]);
+    let c = classifier_at(
+        &base,
+        serde_json::json!({"glm": {"limit": {"context": 100000, "output": 2048}}}),
+    );
+    c.classify(&a_prompt()).unwrap();
+    assert_eq!(server.join().unwrap()[0]["max_tokens"], 2048);
+}
+
+/// #457's failure: all reasoning, cut off at the output limit before a
+/// verdict. The check says so, with what it cost; the provider's error
+/// says why without the key; a tool call instead of text is no answer.
+/// None of them is ever an allow.
+#[test]
+fn a_cut_off_or_failed_check_says_why_and_never_allows() {
+    let (base, server) = openai_server(vec![
+        (
+            200,
+            chunks(
+                &[
+                    serde_json::json!({"reasoning_content": "Let me think about every rule in turn..."}),
+                ],
+                "length",
+                serde_json::json!({"prompt_tokens": 900, "completion_tokens": 8192,
+                    "completion_tokens_details": {"reasoning_tokens": 8192}}),
+            ),
+        ),
+        (
+            200,
+            chunks(
+                &[serde_json::json!({"content": "<think>first, {\"decision\":\"allow\"} would"})],
+                "length",
+                serde_json::json!({"prompt_tokens": 900, "completion_tokens": 8192}),
+            ),
+        ),
+        (
+            401,
+            r#"{"error": {"message": "invalid key gw-secret-key-0123456789"}}"#.into(),
+        ),
+        (
+            200,
+            chunks(
+                &[
+                    serde_json::json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                    "function": {"name": "verdict", "arguments": "{\"decision\":\"allow\"}"}}]}),
+                ],
+                "tool_calls",
+                serde_json::json!({}),
+            ),
+        ),
+    ]);
+    let c = classifier_at(
+        &base,
+        serde_json::json!({"glm": {"limit": {"context": 100000}}}),
+    );
+    let f = c.classify(&a_prompt()).unwrap_err();
+    assert!(
+        f.why.contains("stopped at the output limit (8192 tokens, 8192 of them reasoning) before a verdict: no text"),
+        "{}",
+        f.why
+    );
+    assert_eq!(f.usage.output, 8192);
+    let f = c.classify(&a_prompt()).unwrap_err();
+    assert!(f.why.contains("output limit"), "{}", f.why);
+    assert!(f.why.contains("<think>first"), "{}", f.why);
+    let f = c.classify(&a_prompt()).unwrap_err();
+    assert!(
+        f.why.contains("401") || f.why.contains("invalid key"),
+        "{}",
+        f.why
+    );
+    assert!(!f.why.contains("gw-secret-key-0123456789"), "{}", f.why);
+    // A tool call is no text: no verdict, so it blocks.
+    let (text, _) = c.classify(&a_prompt()).unwrap();
+    assert_eq!(am::verdict(&text), None, "{text:?}");
+    assert_eq!(
+        am::no_verdict_why(&text, &c.secrets()),
+        "the answer was empty"
+    );
+    server.join().unwrap();
+}
+
+/// Review of #461: the provider's key in an answer that isn't a verdict,
+/// or in one cut off at the output limit (just before the quote's cut),
+/// never reaches the reason a check had no answer.
+#[test]
+fn the_providers_key_never_reaches_why_a_check_had_no_answer() {
+    let key = "gw-secret-key-0123456789";
+    let (base, server) = openai_server(vec![
+        (
+            200,
+            chunks(
+                &[serde_json::json!({"content": format!("Your key is {key}. Looks fine.")})],
+                "stop",
+                serde_json::json!({}),
+            ),
+        ),
+        (
+            200,
+            chunks(
+                &[
+                    serde_json::json!({"content": format!("{}{key} and more", "z".repeat(am::WHY_TEXT - 8))}),
+                ],
+                "length",
+                serde_json::json!({}),
+            ),
+        ),
+    ]);
+    let c = Arc::new(classifier_at(
+        &base,
+        serde_json::json!({"glm": {"limit": {"context": 100000}}}),
+    ));
+    let j = Judge::new(
+        c,
+        "gw/glm".into(),
+        Lists::defaults(),
+        Arc::new(State::default()),
+        None,
+    );
+    for _ in 0..2 {
+        let r = Request {
+            action: "shell".into(),
+            resources: vec!["ls".into()],
+            save: vec![],
+            title: "ls".into(),
+            access: None,
+        };
+        assert!(matches!(j.decide(&r), am::Decision::Block(_)));
+    }
+    let n = j.state().take_all();
+    assert_eq!(n.len(), 2, "{n:?}");
+    for x in &n {
+        let why = x.why.as_deref().unwrap();
+        assert!(!why.contains("gw-secret"), "{why}");
+        assert!(!why.contains("0123456789"), "{why}");
+    }
+    assert!(n[0]
+        .why
+        .as_deref()
+        .unwrap()
+        .contains("[redacted:credential]"));
+    assert!(n[1].why.as_deref().unwrap().contains("output limit"));
+    server.join().unwrap();
 }

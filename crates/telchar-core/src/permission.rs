@@ -1305,6 +1305,20 @@ impl Gate {
         self.assert_as(req, false)
     }
 
+    /// Whether to send a relayed turn's reply to its own request's sender
+    /// (#457): a `bus_send` response or progress note, or a tailbus
+    /// `msg_send` with no attachments, whose `reply_to` is the request
+    /// the turn serves and whose recipient is its sender. Telchar sends
+    /// that sender the turn's answer itself when the model doesn't, with
+    /// no check, so the model's own reply is judged as in Build mode, as
+    /// taking the request in was ([`Gate::assert_receive`]): refusals and
+    /// deny rules still refuse it and ask rules ask, but auto mode's
+    /// classifier never sees it. Only the session's reply sites call
+    /// this, after checking it is such a reply.
+    pub fn assert_own_reply(&self, req: &Request) -> Result<(), Denied> {
+        self.assert_as(req, false)
+    }
+
     fn assert_as(&self, req: &Request, judged: bool) -> Result<(), Denied> {
         if let Some(d) = self.protected_refusal(&req.action, &req.resources, req.access) {
             return Err(d);

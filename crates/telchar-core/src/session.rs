@@ -116,8 +116,14 @@ pub trait Sink: Send {
     /// views that show blocks apart (a phone's `auto_blocked` notice).
     /// Views without that show its text as a notice. A subagent's reach
     /// its parent's sink.
+    ///
+    /// Why a check had no usable answer (#457) follows as a notice of its
+    /// own, so a terminal's transcript says it.
     fn auto_notice(&mut self, n: &crate::auto_mode::Notice) {
         self.notice(&n.text);
+        if let Some(why) = &n.why {
+            self.notice(&crate::auto_mode::why_line(why));
+        }
     }
     /// A background task's report Telchar records in the history (D109):
     /// `heading` is how views show it, `text` what the model gets. Views
@@ -2061,7 +2067,25 @@ impl Session {
                 } else {
                     to.clone()
                 };
-                if let Err(e) = self.allowed(tb::SEND, &resource, title) {
+                // A response or progress note on the request this turn
+                // serves, to its sender (naming no one else), goes where
+                // the turn's answer goes with no check anyway: judged as in
+                // Build mode, never by auto mode's classifier (#457, D113
+                // amended).
+                let own_reply = s.kind != Kind::Request
+                    && s.repo.is_none()
+                    && s.task.is_none()
+                    && self.bus_turn().is_some_and(|t| {
+                        t.reply_owed()
+                            && t.reply_target(s.reply_to.as_deref()).is_some()
+                            && (s.to.is_empty() || s.to == t.from())
+                    });
+                let checked = if own_reply {
+                    self.allowed_own_reply(tb::SEND, &resource, title)
+                } else {
+                    self.allowed(tb::SEND, &resource, title)
+                };
+                if let Err(e) = checked {
                     return (e, true);
                 }
                 let sent = if repo_wire.is_some() || s.task.is_some() {
@@ -5645,6 +5669,21 @@ impl Session {
         self.allowed_with(action, vec![resource.into()], vec![resource.into()], title)
     }
 
+    /// [`Session::allowed`] for a relayed turn's reply to its own
+    /// request's sender ([`crate::permission::Gate::assert_own_reply`]):
+    /// never sent to auto mode's classifier (#457).
+    fn allowed_own_reply(&self, action: &str, resource: &str, title: String) -> Result<(), String> {
+        let req = crate::permission::Request {
+            action: action.into(),
+            resources: vec![resource.into()],
+            save: vec![resource.into()],
+            title,
+            access: None,
+        };
+        let gate = &self.gate;
+        tokio::task::block_in_place(|| gate.assert_own_reply(&req)).map_err(|e| e.to_string())
+    }
+
     /// A permission check whose remembered ("always") answer covers `save`.
     fn allowed_with(
         &self,
@@ -6767,7 +6806,21 @@ impl Session {
             args = stamped;
         }
         let title = format!("Run MCP tool {name}");
-        self.allowed(name, "*", title)?;
+        // The model's own answer (or progress note) to the tailbus request
+        // this turn serves, to its sender, with nothing attached: judged
+        // as in Build mode, never by auto mode's classifier (#457).
+        let own_reply = self.relayed_turn.as_ref().is_some_and(|turn| {
+            turn.by(&crate::tailbus_peer::Transport)
+                && turn.reply_owed()
+                && self.tailbus_server() == Some(t.server.as_str())
+                && t.remote == "msg_send"
+                && crate::tailbus_peer::own_reply(turn.id(), turn.from(), &args)
+        });
+        if own_reply {
+            self.allowed_own_reply(name, "*", title)?;
+        } else {
+            self.allowed(name, "*", title)?;
+        }
         let mut raw = self
             .mcp
             .call_raw_for(name, args.clone(), self.questioner.clone(), Some(&self.id))

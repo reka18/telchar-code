@@ -1502,3 +1502,59 @@ fn a_progress_note_replies_to_the_request_and_says_progress() {
         json!({"to": "coordinator@other-mac", "body": "queued", "reply_to": "01R", "progress": true})
     );
 }
+
+/// #457: the model's own reply to the request its turn serves, which auto
+/// mode's classifier doesn't judge: to the request's sender (a progress
+/// note too), asking nothing back, with nothing attached, and no other
+/// argument.
+#[test]
+fn only_a_plain_reply_to_the_turns_sender_is_its_own() {
+    let own = |v: serde_json::Value| own_reply("01R", "coord@far", &v);
+    assert!(own(
+        json!({"to": "coord@far", "body": "x", "reply_to": "01R"})
+    ));
+    assert!(own(
+        json!({"to": " coord@far ", "body": "x", "reply_to": "01R", "attachments": []})
+    ));
+    assert!(own(
+        json!({"to": "coord@far", "body": "x", "reply_to": "01R", "attachments": null, "expects_reply": false})
+    ));
+    assert!(own(
+        json!({"to": "coord@far", "body": "x", "reply_to": "01R", "progress": true})
+    ));
+    // A progress note to someone else, or to no one.
+    assert!(!own(
+        json!({"to": "anyone@else", "body": "x", "reply_to": "01R", "progress": true})
+    ));
+    assert!(!own(
+        json!({"body": "x", "reply_to": "01R", "progress": true})
+    ));
+    // Any other argument.
+    assert!(!own(
+        json!({"to": "coord@far", "body": "x", "reply_to": "01R", "cc": "other@far"})
+    ));
+    assert!(!own(
+        json!({"to": "coord@far", "body": "x", "reply_to": "01R", "hop": 1})
+    ));
+    assert!(!own(json!("01R")));
+    assert!(!own(json!({"to": "coord@far", "body": "x"})));
+    assert!(!own(
+        json!({"to": "coord@far", "body": "x", "reply_to": "01Q"})
+    ));
+    assert!(!own(
+        json!({"to": "other@far", "body": "x", "reply_to": "01R"})
+    ));
+    assert!(!own(json!({"body": "x", "reply_to": "01R"})));
+    assert!(!own(
+        json!({"to": "coord@far", "body": "x", "reply_to": "01R", "expects_reply": true})
+    ));
+    assert!(!own(
+        json!({"to": "coord@far", "body": "x", "reply_to": "01R", "attachments": ["/etc/hosts"]})
+    ));
+    assert!(!own(
+        json!({"to": "coord@far", "body": "x", "reply_to": "01R", "attachments": "/etc/hosts"})
+    ));
+    assert!(!own(
+        json!({"to": "anyone@else", "body": "x", "reply_to": "01R", "progress": true, "attachments": ["a"]})
+    ));
+}

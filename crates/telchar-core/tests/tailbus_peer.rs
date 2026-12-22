@@ -755,3 +755,122 @@ async fn the_model_never_sees_the_hop_argument() {
         &listed.schema
     )));
 }
+
+/// The rig's session in auto mode, its classifier the rig's model, which
+/// never answers a check with a verdict: anything sent to it is blocked.
+fn auto_session(r: &Rig) -> Session {
+    let mut c = r.config.clone();
+    c["autoMode"] = json!({"model": "fake/m"});
+    let loaded = Loaded {
+        config: serde_json::from_value(c).unwrap(),
+        files: vec![],
+        root: r.root.clone(),
+        ..Default::default()
+    };
+    let mut s = Session::new(
+        &loaded,
+        r.root.clone(),
+        Options {
+            agent: None,
+            model: None,
+            resume: None,
+            title: Some("t".into()),
+            parent: None,
+            id: None,
+            questioner: None,
+            mcp: Some(r.mcp.clone()),
+        },
+        Arc::new(Fixed(Reply::Reject(None))),
+        None,
+    )
+    .unwrap();
+    s.set_tailbus_server(Some(peer::SERVER.into()));
+    assert_eq!(s.auto_unavailable(), None);
+    s.set_permission_mode(Some(telchar_core::permission_mode::Mode::Auto))
+        .unwrap();
+    s
+}
+
+fn checks(r: &Rig) -> usize {
+    r.requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| {
+            b.to_string()
+                .contains("permission check of Telchar's auto mode")
+        })
+        .count()
+}
+
+/// #457: in auto mode, the model's own answer to the tailbus request its
+/// turn serves, to that request's sender, goes without auto mode's
+/// classifier, and Telchar doesn't answer again.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_auto_mode_the_turns_own_tailbus_answer_skips_the_classifier() {
+    let Some(py) = python() else { return };
+    let r = rig(py, false).await;
+    let mut s = auto_session(&r);
+    let m = request(
+        "01A",
+        "call tailbus_msg_send {\"to\": \"helper@m\", \"body\": \"here it is\", \"reply_to\": \"01A\"}",
+    );
+    s.prompt_from_tailbus(&m, &mut Collect(String::new()))
+        .await
+        .unwrap();
+    assert_eq!(checks(&r), 0);
+    let sent = r.calls("msg_send");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["body"], "here it is");
+}
+
+/// #457: what isn't the turn's own plain reply still goes to the
+/// classifier (blocked here), and Telchar answers with the final text: a
+/// reply with files attached, one to someone else (a progress note too),
+/// one that asks back, one naming another request, one with an argument
+/// an own reply doesn't have.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_auto_mode_other_tailbus_sends_go_to_the_classifier() {
+    let Some(py) = python() else { return };
+    let r = rig(py, false).await;
+    let cases = [
+        (
+            "01B",
+            r#"{"to": "helper@m", "body": "x", "reply_to": "01B", "attachments": ["/etc/hosts"]}"#,
+        ),
+        (
+            "01C",
+            r#"{"to": "other@m", "body": "x", "reply_to": "01C"}"#,
+        ),
+        (
+            "01D",
+            r#"{"to": "helper@m", "body": "x", "reply_to": "01D", "expects_reply": true}"#,
+        ),
+        (
+            "01E",
+            r#"{"to": "helper@m", "body": "x", "reply_to": "01Z"}"#,
+        ),
+        (
+            "01F",
+            r#"{"to": "other@m", "body": "x", "reply_to": "01F", "progress": true}"#,
+        ),
+        (
+            "01G",
+            r#"{"to": "helper@m", "body": "x", "reply_to": "01G", "cc": "other@m"}"#,
+        ),
+    ];
+    for (i, (id, args)) in cases.iter().enumerate() {
+        // A session each: three blocks in a row would pause auto mode.
+        let mut s = auto_session(&r);
+        let m = request(id, &format!("call tailbus_msg_send {args}"));
+        s.prompt_from_tailbus(&m, &mut Collect(String::new()))
+            .await
+            .unwrap();
+        assert_eq!(checks(&r), i + 1, "{id}");
+        let sent = r.calls("msg_send");
+        assert_eq!(sent.len(), i + 1, "{id}: only Telchar's answer: {sent:?}");
+        assert_eq!(sent[i]["reply_to"], *id, "{sent:?}");
+        assert_eq!(sent[i]["body"], "done", "{sent:?}");
+        assert!(sent[i].get("attachments").is_none(), "{sent:?}");
+    }
+}

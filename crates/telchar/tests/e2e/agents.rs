@@ -945,6 +945,97 @@ async fn an_auto_mode_agent_gets_the_users_classifier_and_it_blocks() {
     assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
 }
 
+/// #457: an auto mode agent whose classifier (a gateway's reasoning model,
+/// say) runs out of output before a verdict: the command is blocked as
+/// before, and the agent's log says why on the line after the block,
+/// quoting what came back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_auto_mode_agents_log_says_why_a_check_had_no_answer() {
+    let e = Env::new();
+    let root = e.data.join("telchar/agents");
+    let m = Model::start(
+        Script::new()
+            .titled("Worker")
+            .always(
+                "classifier",
+                M::system(CLASSIFIER),
+                Reply::text("<think>Weighing the rules one by one").finish("length"),
+            )
+            .always(
+                "touch",
+                M::tools().and(M::prompt("Touch it")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "touch blocked.txt", "description": "Touch"}),
+                ),
+            )
+            .always(
+                "touched",
+                M::tools().and(M::prompt("Touch it")).and(M::step(1)),
+                Reply::text("Done."),
+            ),
+    )
+    .await;
+    e.config(
+        &m.url,
+        json!({
+            "providers": {
+                "fake": {
+                    "protocol": "openai-chat",
+                    "settings": {"baseURL": m.url, "apiKey": "test-key"},
+                    "models": {"m": {"limit": {"context": 100000}}}
+                }
+            },
+            "autoMode": {"model": "fake/m"}
+        }),
+    );
+    let text = std::fs::read_to_string(e.config_dir.join("telchar.json")).unwrap();
+    let user = UserSetup::from_config_text(&text, &e.config_dir, vec![e.home.clone()]);
+    let mut a = Answers::new("worker");
+    a.provider = Some("fake".into());
+    a.model = Some("m".into());
+    a.path = Some(std::env::var("PATH").unwrap_or_default());
+    a.asks = agents::Asks::AutoMode;
+    let layout = agents::save(&root, &a, Mode::New, &user).unwrap();
+    let auth = telchar::core::home::auth_file(&layout.home());
+    telchar::core::auth::set_in(&auth, "fake", "test-key").unwrap();
+
+    let child = e.command(&["__agent", "worker"]).spawn().unwrap();
+    let pid = child.id().unwrap() as i32;
+    let fg = member(&e, "ses_fg", Some(SessionKind::Interactive)).await;
+    let start = Instant::now();
+    while !fg
+        .peers()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p.name == "worker")
+    {
+        assert!(start.elapsed() < T, "the agent never joined the bus");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let r = ask(&fg, "Touch it").await;
+    unsafe { kill(pid, 15) };
+    let out = crate::harness::finish(child).await;
+    assert_eq!(r, "Done.", "{}", out.both());
+    assert_eq!(m.by("classifier").len(), 1, "{}", out.both());
+    assert_eq!(m.by("classifier")[0]["max_tokens"], 8192);
+    assert!(
+        out.stderr.contains(
+            "Why auto mode's check had no usable answer: the answer stopped at the output limit (8192 tokens) before a verdict: \"<think>Weighing the rules one by one\""
+        ),
+        "{}",
+        out.both()
+    );
+    assert!(
+        out.stderr
+            .contains("Not run · auto mode's check had no usable answer"),
+        "{}",
+        out.both()
+    );
+    assert!(!layout.workspace().join("blocked.txt").exists());
+}
+
 /// D113 (#273): an auto mode agent on a provider that can't classify, its
 /// classifier on another provider it was signed in to by the wizard (the
 /// sign-in saved in its own auth store under that provider, as the
