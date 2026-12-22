@@ -2731,6 +2731,12 @@ impl Session {
             .or_else(|| self.window_sources.get(i).copied().flatten())
     }
 
+    /// Whether this session has been in the store: it has once something
+    /// was sent, even if it was deleted since.
+    pub fn stored(&self) -> bool {
+        self.stored
+    }
+
     /// The newest record this session has in its store (0 with none):
     /// its stored history up to here is what a remote snapshot shows.
     pub fn stored_seq(&self) -> i64 {
@@ -8576,6 +8582,60 @@ mod tests {
         let e = record_side_call(&st, "ses_gone", &c, "fake/priced", used(1, 1)).unwrap_err();
         assert!(e.to_string().contains("no session ses_gone"), "{e}");
         assert!(st.entries("ses_gone").unwrap_or_default().is_empty());
+    }
+
+    /// #447: a session not stored yet, made again under its own id (a
+    /// `/model` before anything was sent), keeps that id with the new
+    /// model, and making it writes nothing to the store: it is stored
+    /// only once something is sent, as a session with a new id is.
+    #[test]
+    fn a_given_id_for_an_unstored_session_is_kept_and_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = side_store(dir.path());
+        let loaded = Loaded {
+            config: side_config(),
+            files: vec![],
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let path = dir.path().join("db.sqlite");
+        let make = |model: &str, id: Option<String>| {
+            Session::new(
+                &loaded,
+                dir.path().to_path_buf(),
+                Options {
+                    agent: None,
+                    model: Some(model.into()),
+                    resume: None,
+                    title: None,
+                    parent: None,
+                    id,
+                    questioner: None,
+                    mcp: None,
+                },
+                Arc::new(crate::permission::Fixed(crate::permission::Reply::Reject(
+                    None,
+                ))),
+                Some(Store::open(&path).unwrap()),
+            )
+            .unwrap()
+        };
+        let before = st.list(None, true).unwrap().len();
+        let first = make("fake/priced", None);
+        assert!(!first.stored);
+        let again = make("fake/free", Some(first.id.clone()));
+        assert_eq!(again.id, first.id);
+        assert_eq!(again.model_spec, "fake/free");
+        assert!(!again.stored());
+        assert!(again.messages.is_empty());
+        // And once more, as a second `/model` would: no collision.
+        let third = make("fake/priced", Some(first.id.clone()));
+        assert_eq!(third.id, first.id);
+        assert!(st.get(&first.id).unwrap().is_none(), "no row made early");
+        assert!(st.permissions(&first.id).unwrap().is_none());
+        assert_eq!(st.list(None, true).unwrap().len(), before);
+        // Without an id, a new one, as `/new` makes.
+        assert_ne!(make("fake/priced", None).id, first.id);
     }
 
     #[test]

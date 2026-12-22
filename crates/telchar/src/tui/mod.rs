@@ -376,6 +376,12 @@ impl Runner {
     }
 
     fn make(&self, resume: Option<String>) -> Result<Session> {
+        self.make_as(resume, None)
+    }
+
+    /// [`Runner::make`], for a session not stored yet that keeps `id`
+    /// (#447). `None` gives a new one.
+    fn make_as(&self, resume: Option<String>, id: Option<String>) -> Result<Session> {
         self.fetch_bifrost_models();
         let mut s = Session::new(
             &self.loaded,
@@ -386,7 +392,7 @@ impl Runner {
                 resume,
                 title: None,
                 parent: None,
-                id: None,
+                id,
                 questioner: self.questioner.clone(),
                 mcp: Some(self.mcp.clone()),
             },
@@ -491,11 +497,11 @@ impl Runner {
         }
     }
 
-    /// Reload the current session from the store (or start fresh if it was
-    /// never saved), with this tab's agent and model. A rebuild for any
-    /// other reason than a choice (a stop, an undo) records nothing: the
-    /// stored selection stays what was last chosen, here or in another
-    /// process on the same session (#370).
+    /// Reload the current session from the store (or, if it was never
+    /// saved, start it afresh under the same id), with this tab's agent
+    /// and model. A rebuild for any other reason than a choice (a stop,
+    /// an undo) records nothing: the stored selection stays what was last
+    /// chosen, here or in another process on the same session (#370).
     fn reload(&mut self) -> Result<()> {
         self.rebuild(false)
     }
@@ -513,7 +519,16 @@ impl Runner {
             .as_ref()
             .and_then(|db| db.get(&self.session_id).ok().flatten())
             .is_some();
-        let s = self.make(stored.then(|| self.session_id.clone()))?;
+        // One not stored yet (nothing sent) keeps its id, as Claude Code
+        // keeps its across `/model`: the phones it was shown on, its bus
+        // registration and whatever else is keyed on it follow it (#447).
+        // One deleted elsewhere since it was stored doesn't come back.
+        let was_stored = self.session.as_ref().is_none_or(|s| s.stored());
+        let s = match rebuilt_as(stored, &self.session_id, was_stored) {
+            Rebuilt::Resume(id) => self.make(Some(id))?,
+            Rebuilt::Keep(id) => self.make_as(None, Some(id))?,
+            Rebuilt::New => self.make(None)?,
+        };
         if let Some(db) = db.filter(|_| stored && chosen) {
             let _ = db.set_selection(&s.id, &s.agent.id, &s.model_spec);
         }
@@ -4330,6 +4345,31 @@ fn first(bus: Option<u64>, tailbus: Option<u64>) -> Option<First> {
     }
 }
 
+/// How a rebuild makes the session again.
+#[derive(Debug, PartialEq, Eq)]
+enum Rebuilt {
+    /// Continued from the store.
+    Resume(String),
+    /// Made afresh under the same id: it was never stored (#447).
+    Keep(String),
+    /// Made with a new id.
+    New,
+}
+
+/// How session `current` is made again: continued when `in_store`, kept
+/// under its id when it was never stored (`was_stored` false), and
+/// otherwise (deleted elsewhere since it was stored, or no session yet)
+/// a new one.
+fn rebuilt_as(in_store: bool, current: &str, was_stored: bool) -> Rebuilt {
+    if in_store {
+        Rebuilt::Resume(current.to_string())
+    } else if !was_stored && !current.is_empty() {
+        Rebuilt::Keep(current.to_string())
+    } else {
+        Rebuilt::New
+    }
+}
+
 /// The limit on turns from other agents for session `id`, being installed
 /// with `fresh` (D125): the one kept for it when it is the same session
 /// rebuilt, else `fresh`, kept from now on.
@@ -4376,6 +4416,21 @@ mod relayed_limit_tests {
         }
         let other = carried_limit(&mut kept, "ses_b", fixed());
         assert_eq!(other.count(), 0);
+    }
+
+    /// #447: a rebuild of a session never stored keeps its id; a stored
+    /// one is continued; one deleted elsewhere since it was stored, or no
+    /// session yet, gets a new one.
+    #[test]
+    fn a_rebuild_keeps_the_id_only_of_a_session_never_stored() {
+        use super::{rebuilt_as, Rebuilt};
+        let a = || "ses_a".to_string();
+        assert_eq!(rebuilt_as(false, "ses_a", false), Rebuilt::Keep(a()));
+        assert_eq!(rebuilt_as(true, "ses_a", true), Rebuilt::Resume(a()));
+        // Stored by another process since it was made here.
+        assert_eq!(rebuilt_as(true, "ses_a", false), Rebuilt::Resume(a()));
+        assert_eq!(rebuilt_as(false, "ses_a", true), Rebuilt::New, "deleted");
+        assert_eq!(rebuilt_as(false, "", false), Rebuilt::New);
     }
 
     /// D125: messages from other agents start in the order they came,
