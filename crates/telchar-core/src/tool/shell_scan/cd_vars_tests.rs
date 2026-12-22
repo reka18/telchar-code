@@ -167,18 +167,18 @@ fn a_cd_split_by_a_line_continuation_is_seen() {
     assert!(!unknown("HOME=/etc go build; sh -c 'c\\\nd sub'"));
 }
 
-/// After `HOME=…` for the rest of the shell, a computed command name may
-/// be `cd`.
+/// A computed command name may be `cd`, after `HOME=…` for the rest of
+/// the shell or not: `x=c; ${x}d sub` goes where only the run knows.
 #[test]
-fn a_computed_command_name_after_a_bare_assignment_counts() {
+fn a_computed_command_name_counts() {
     for src in [
         "HOME=/etc; x=c; ${x}d; rm -rf passwd",
         "HOME=/etc; $cmd",
         "CDPATH=/etc; \"$c\" ssh",
+        "x=c; ${x}d sub",
     ] {
         assert!(unknown(src), "{src}: {:?}", full(src));
     }
-    assert!(!unknown("x=c; ${x}d sub"), "{:?}", full("x=c; ${x}d sub"));
 }
 
 #[test]
@@ -228,5 +228,159 @@ fn every_variable_with_every_use() {
                 assert!(!unknown(&src), "{src}: {:?}", full(&src));
             }
         }
+    }
+}
+
+/// Every way the line can set one of the variables, past a plain
+/// assignment, `export` or `read`: each followed by what uses it. The
+/// scan can't follow these to their uses, so any of them keeps the
+/// folder only known at run time.
+#[test]
+fn every_way_of_setting_the_variables_counts() {
+    for src in [
+        // A loop variable.
+        "for HOME in /etc; do cd; rm -rf passwd; done",
+        "for CDPATH in /etc; do cd ssh && echo x > moduli; done",
+        "for PWD in /; do cd ..; done",
+        "for HOME (/etc) cd",
+        "for x HOME in a /etc; do cd; done",
+        "select HOME in /etc; do cd; rm -rf passwd; done",
+        "for HOME in /etc; do sh -c 'cd; rm x'; done",
+        // A nameref.
+        "declare -n r=HOME; r=/etc; cd; rm -rf passwd",
+        "typeset -n r=CDPATH; r=/etc; cd ssh",
+        "local -n r=HOME; r=/etc; cd",
+        "declare -gn r=HOME; r=/etc; cd",
+        "declare -n r; r=HOME; r=/etc; cd",
+        "declare -n r=x; for r in HOME; do r=/etc; done; cd",
+        "nameref r=HOME; r=/etc; cd",
+        // A computed name.
+        "x=HOME; printf -v \"$x\" /etc; cd; rm -rf passwd",
+        "x=HOME; printf -v\"$x\" /etc; cd",
+        "printf -v \"${x}\" %s /etc; cd",
+        "print -v \"$x\" /etc; cd",
+        "x=HOME; declare \"$x=/etc\"; cd",
+        "x=HOME; export \"$x\"=/etc; cd",
+        "x=HOME; local $x=/etc; cd",
+        "read \"$x\" <<< /etc; cd",
+        "getopts a: \"$x\"; cd",
+        // A default assignment.
+        ": ${CDPATH:=/etc}; cd ssh && echo x > moduli",
+        ": ${HOME=/etc}; cd; rm -rf passwd",
+        ": \"${HOME:=/etc}\"; cd",
+        "echo ${PWD:=/}; cd ..",
+        ": ${HOME::=/etc}; cd",
+        ": ${=HOME:=/etc}; cd",
+        ": ${cdpath[1]:=/etc}; cd ssh",
+        ": ${!x:=/etc}; cd",
+        ": ${(P)x:=/etc}; cd",
+        "echo $(: ${HOME:=/etc}); cd",
+        // `env` with options before the assignment.
+        "env -i HOME=/etc sh -c 'cd; rm -rf passwd'",
+        "env -u X HOME=/etc sh -c 'cd'",
+        "env -- HOME=/etc sh -c 'cd'",
+        "env -i -- CDPATH=/etc sh -c 'cd ssh'",
+        "env -0 HOME=/etc sh -c 'cd'",
+        "env - HOME=/etc sh -c 'cd'",
+        "env -S 'HOME=/etc sh -c cd'",
+        "env -i HOME=/etc sh -c 'c\\\nd && rm -rf passwd'",
+        // Wrappers.
+        "sudo HOME=/etc sh -c 'cd; rm -rf passwd'",
+        "sudo -u root HOME=/etc sh -c 'cd'",
+        "sudo env HOME=/etc sh -c 'cd'",
+        "sudo -E env -i HOME=/etc sh -c 'cd'",
+        "doas env HOME=/etc sh -c 'cd'",
+        "nice env HOME=/etc sh -c 'cd'",
+        "nice -n 5 env -i HOME=/etc sh -c 'cd'",
+        "time HOME=/etc sh -c 'cd'",
+        "time -p HOME=/etc sh -c 'cd'",
+        "nohup env HOME=/etc sh -c 'cd'",
+        "nohup env -i HOME=/etc sh -c 'cd'",
+        "exec env -i HOME=/etc sh -c 'cd'",
+        "command env -u X HOME=/etc sh -c 'cd'",
+        "builtin env -i HOME=/etc sh -c 'cd'",
+        "sudo nice env HOME=/etc sh -c 'cd'",
+        "sudo HOME=/etc sh -c 'c\\\nd && rm -rf passwd'",
+        "timeout 5 env -i HOME=/etc sh -c 'cd'",
+        // A computed command name, which may be `cd`.
+        "x=c; ${x}d /etc; rm -rf passwd",
+        "x=c; ${x}d /etc && echo x > hosts",
+        "c=cd; $c /etc; rm -rf passwd",
+        "\"$c\" /etc; rm x",
+        "command \"$c\" /etc; rm x",
+        "builtin ${x}d /etc; rm x",
+        "x=c; echo $(${x}d /etc; rm x)",
+        // Zsh's `dirstack`, Bash's `DIRSTACK`.
+        "dirstack=(/etc); cd -1; rm x",
+        "dirstack[1]=/etc; cd -1; rm x",
+        "DIRSTACK=(/etc); cd -1; rm x",
+        "export dirstack=/etc; cd -1",
+        "for dirstack in /etc; do cd -1; done",
+        ": ${dirstack:=/etc}; cd -1",
+        "env -i dirstack=/etc zsh -c 'cd -1'",
+        "env -i HOME=/etc zsh -c 'cd -1'",
+    ] {
+        assert!(unknown(src), "{src:?}: {:?}", full(src));
+    }
+    // Ones the scan already caught some other way (`cd -`, `popd`, `~1`
+    // are unknown whatever the variables hold), kept as guards.
+    for src in [
+        "for OLDPWD in /etc; do cd -; done",
+        ": ${OLDPWD:=/etc}; cd -",
+        "env --unset=X HOME=/etc sh -c 'cd'",
+        "dirstack=(/etc); popd; rm -rf passwd",
+        "dirstack[1]=/etc; cd ~1; rm x",
+        "DIRSTACK[1]=/etc; cd ~1; rm x",
+        "for dirstack in /etc; do popd; done",
+    ] {
+        assert!(unknown(src), "{src:?}: {:?}", full(src));
+    }
+}
+
+/// #456 still holds for the forms above: an assignment in front of a
+/// command, whatever wrappers and options carry it, is checked path by
+/// path when nothing it reaches uses it.
+#[test]
+fn wrapped_assignments_nothing_uses_leave_the_folder_known() {
+    for src in [
+        "HOME=x go build",
+        "env -i HOME=x go build",
+        "env -u X HOME=x go build",
+        "env -- HOME=x go build",
+        "sudo HOME=x go build",
+        "sudo -u root HOME=x make",
+        "nice env HOME=x make -j4",
+        "nice -n 5 env -i HOME=x cargo test 2>&1",
+        "time HOME=x go build",
+        "nohup env HOME=x go build",
+        "doas env HOME=x make",
+        "sudo env -i HOME=x go build; echo done",
+        "env -i HOME=/w/home PATH=/usr/bin go tool mage docs impact 2>&1; echo \"exit: $?\"",
+        "dirstack=(x) go build",
+        // Neighbours of the new forms that set none of the variables.
+        "for f in a b; do echo $f; done",
+        "for d in a b; do cat $d; done",
+        "select x in a b; do echo $x; done",
+        ": ${FOO:=x}; make",
+        "echo ${HOMEX:=x}; make",
+        "echo ${HOME:-x}; make",
+        "printf -v out %s x; make",
+        "printf '%s' \"$x\"; make",
+        "declare x=\"$y\"; make",
+        "env -i FOO=1 go build",
+        "sudo FOO=1 make",
+    ] {
+        assert!(!unknown(src), "{src:?}: {:?}", full(src));
+    }
+    // A prefix assignment through a wrapper is its command's only.
+    let h = home().display().to_string();
+    for src in [
+        "env -i HOME=/etc go build; cd",
+        "sudo HOME=/etc go build && cd && ls",
+        "time HOME=/etc go build; cd",
+    ] {
+        let a = full(src);
+        assert!(!a.unknown_cwd, "{src}: {a:?}");
+        assert!(a.directories.contains(&h), "{src}: {a:?}");
     }
 }

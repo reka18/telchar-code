@@ -564,7 +564,25 @@ const INTEGER_SPECIALS: [&str; 28] = [
 ];
 
 /// Variables `cd` resolves against: `CDPATH=/etc cd ssh` leaves the project.
-const CD_CONTEXT: [&str; 6] = ["CDPATH", "cdpath", "HOME", "PWD", "OLDPWD", "home"];
+/// Zsh's `dirstack` and Bash's `DIRSTACK` hold the stack `popd`, `cd -1`
+/// and `~1` go to.
+const CD_CONTEXT: [&str; 8] = [
+    "CDPATH", "cdpath", "HOME", "PWD", "OLDPWD", "home", "dirstack", "DIRSTACK",
+];
+
+/// Whether `name` (as written before `=`, maybe `name[sub]` or `name+`)
+/// is one of [`CD_CONTEXT`].
+fn cd_variable(name: &str) -> bool {
+    let name = name.split('[').next().unwrap_or(name);
+    CD_CONTEXT.contains(&name.trim_end_matches('+'))
+}
+
+/// Whether an operand naming a variable computes the name (`"$x"`,
+/// `` `cmd` ``, `${x}y`): it may be one of [`CD_CONTEXT`]. `raw` is the
+/// word as written; only the part before an `=` names the variable.
+fn computed_variable_name(raw: &str) -> bool {
+    raw.split('=').next().unwrap_or(raw).contains(['$', '`'])
+}
 
 /// Builtins an assignment in front of lasts after (POSIX's special
 /// builtins, in sh), or that bind variables themselves: `HOME=/etc :`
@@ -646,6 +664,111 @@ fn cd_sensitive(text: &str) -> bool {
         if CD_CONTEXT.contains(&name.as_str()) {
             return true;
         }
+    }
+    false
+}
+
+/// Whether the body of a `${...}` may assign one of [`CD_CONTEXT`]: a
+/// default assignment (`${CDPATH:=/etc}`, `${HOME=/etc}`, Zsh's
+/// `${HOME::=/etc}`, after Zsh's `=`, `~`, `^` modifiers or `(...)` flags)
+/// to one of them, or to a name only known at run time (`${!x:=/etc}`,
+/// Zsh's `${(P)x:=/etc}`).
+fn parameter_assigns_cd(body: &str) -> bool {
+    let mut rest = body.trim_start_matches(['=', '~', '^']);
+    let mut indirect = false;
+    if let Some(flags) = rest.strip_prefix('(') {
+        let Some(close) = flags.find(')') else {
+            return false;
+        };
+        indirect = flags[..close].contains('P');
+        rest = &flags[close + 1..];
+    }
+    if let Some(r) = rest.strip_prefix('!') {
+        indirect = true;
+        rest = r;
+    }
+    let name_end = rest.find(|c: char| !is_name_char(c)).unwrap_or(rest.len());
+    let (name, op) = rest.split_at(name_end);
+    // A subscript in between: `${dirstack[1]:=/etc}`.
+    let op = match op.strip_prefix('[') {
+        Some(sub) => sub.split_once(']').map_or("", |(_, after)| after),
+        None => op,
+    };
+    let assigns = op.starts_with(":=") || op.starts_with('=') || op.starts_with("::=");
+    assigns && (indirect || cd_variable(name))
+}
+
+/// Whether builtin `name` given `args` may bind one of [`CD_CONTEXT`]
+/// through a name the scan can't read: a nameref (`declare -n r=HOME;
+/// r=/etc`, which a `for` loop over `r` can point anywhere too), or a
+/// variable name computed at run time (`printf -v "$x" /etc`, `declare
+/// "$x=/etc"`, `read "$x"`).
+fn binds_cd_indirectly(name: &str, args: &[Word]) -> bool {
+    let option = |w: &Word| w.value.len() > 1 && w.value.starts_with(['-', '+']);
+    let short =
+        |w: &Word, c: char| option(w) && !w.value.starts_with("--") && w.value[1..].contains(c);
+    match name {
+        "nameref" => true,
+        "declare" | "typeset" | "local" if args.iter().any(|w| short(w, 'n')) => true,
+        "declare" | "typeset" | "local" | "export" | "readonly" | "integer" | "float" | "unset"
+        | "read" | "mapfile" | "readarray" | "vared" => args
+            .iter()
+            .any(|w| !option(w) && computed_variable_name(&w.raw)),
+        "getopts" => args.get(1).is_some_and(|w| computed_variable_name(&w.raw)),
+        "printf" | "print" | "wait" => {
+            let flag = if name == "wait" { 'p' } else { 'v' };
+            args.iter().enumerate().any(|(i, w)| {
+                let Some(letters) = w.raw.strip_prefix('-') else {
+                    return false;
+                };
+                if letters.starts_with('-') {
+                    return false;
+                }
+                let Some(at) = letters.find(flag) else {
+                    return false;
+                };
+                // `-v NAME`, or `-vNAME` attached.
+                match &letters[at + 1..] {
+                    "" => args
+                        .get(i + 1)
+                        .is_some_and(|n| computed_variable_name(&n.raw)),
+                    attached => computed_variable_name(attached),
+                }
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether a wrapper sets one of [`CD_CONTEXT`] for the command it runs,
+/// however many wrappers and options come first (`env -i HOME=/etc …`,
+/// `env -u X -- HOME=/etc …`, `sudo HOME=/etc …`, `nice env HOME=/etc …`,
+/// `time HOME=/etc …`), or may (`env -S 'HOME=/etc …'`, whose words the
+/// scan doesn't see).
+fn wrapped_cd_assignment(words: &[Word]) -> bool {
+    let cooked: Vec<String> = words.iter().map(|w| w.value.clone()).collect();
+    let mut at = 0;
+    while at < cooked.len() {
+        let name = cooked[at].as_str();
+        let base = name.rsplit('/').next().unwrap_or(name);
+        let base = base.strip_prefix('=').unwrap_or(base);
+        let end = match wrapped_command(base, &cooked[at..]) {
+            Some(Wrapped::At(i)) if i > 0 => i,
+            Some(Wrapped::Unknown) => {
+                return cooked[at..]
+                    .iter()
+                    .any(|w| CD_CONTEXT.iter().any(|v| w.contains(v)))
+            }
+            _ => return false,
+        };
+        let stop = (at + end).min(cooked.len());
+        if cooked[at + 1..stop]
+            .iter()
+            .any(|w| env_assignment(w) && cd_variable(w.split('=').next().unwrap_or(w)))
+        {
+            return true;
+        }
+        at = stop;
     }
     false
 }
@@ -1820,9 +1943,16 @@ impl<'a> Scanner<'a> {
                         self.flags.sink = true;
                     }
                     let name_end = text.find(|c: char| !is_name_char(c)).unwrap_or(text.len());
-                    if text[name_end..].starts_with(":=") || text[name_end..].starts_with('=') {
-                        // `${x:=text}` assigns.
+                    let assigns = |rest: &str| {
+                        rest.starts_with(":=") || rest.starts_with('=') || rest.starts_with("::=")
+                    };
+                    if assigns(&text[name_end..]) {
+                        // `${x:=text}` assigns (Zsh's `${x::=text}` always).
                         self.bind_text(&text[..name_end]);
+                    }
+                    if parameter_assigns_cd(&text) {
+                        // `: ${CDPATH:=/etc}; cd ssh`.
+                        self.cd_set();
                     }
                     let unquoted = text.replace(['\'', '"', '\\'], "");
                     if ["$(", "`", "$["]
@@ -2205,6 +2335,10 @@ impl<'a> Scanner<'a> {
             if names.len() != 1 {
                 words = None;
             }
+            if names.iter().any(|n| cd_variable(n)) {
+                // `for HOME in /etc; do cd; done`, `select CDPATH in …`.
+                self.cd_set();
+            }
             for n in &names {
                 let mut globs = self.shared.loop_globs.borrow_mut();
                 let entry = globs.entry(n.clone()).or_insert_with(|| Some(Vec::new()));
@@ -2583,6 +2717,21 @@ impl<'a> Scanner<'a> {
         }
         let dynamic_name = !static_command_name(&words[0].raw);
         self.cd.dynamic_name |= dynamic_name;
+        // The command `command`/`builtin` and Zsh's precommand modifiers
+        // run, which may be `cd` too.
+        let mut k = 0;
+        while let Some(w) = words.get(k) {
+            match w.value.as_str() {
+                "command" | "builtin" | "noglob" | "nocorrect" | "-" => k += 1,
+                o if k > 0 && o.starts_with('-') => k += 1,
+                _ => break,
+            }
+        }
+        if dynamic_name || words.get(k).is_some_and(|w| !static_command_name(&w.raw)) {
+            // `x=c; ${x}d /etc`: a computed name may be `cd`, to a folder
+            // only the run knows.
+            self.flags.cd_context = true;
+        }
         if !cd_var {
             return;
         }
@@ -2606,6 +2755,14 @@ impl<'a> Scanner<'a> {
             // here-document whose body comes after.
             self.flags.cd_context = true;
         }
+    }
+
+    /// One of [`CD_CONTEXT`] is set in a way the scan doesn't follow to its
+    /// uses (a loop variable, a default assignment, a nameref, a computed
+    /// name): the folder is only known at run time.
+    fn cd_set(&mut self) {
+        self.flags.cd_context = true;
+        self.cd.assigned = true;
     }
 
     /// Whether the script may resolve something against a [`CD_CONTEXT`]
@@ -2771,6 +2928,9 @@ impl<'a> Scanner<'a> {
             // `set -P` makes `cd ..` physical; `read CDPATH` sets the path.
             self.flags.cd_context = true;
             self.cd.assigned = true;
+        }
+        if binds_cd_indirectly(name, args) {
+            self.cd_set();
         }
         let operand_evaluates = |w: &Word| w.value.contains('[') || w.raw.contains(['$', '`']);
         match name {
@@ -2958,7 +3118,7 @@ impl<'a> Scanner<'a> {
             return Ok(());
         }
         self.builtin_flags(&words);
-        let cd_var = cd_var || std::mem::take(&mut self.cd.env);
+        let cd_var = cd_var || std::mem::take(&mut self.cd.env) || wrapped_cd_assignment(&words);
         self.cd_command(&words, cd_var, (start, end), heredoc);
         let first = &words[0];
         // A declaration binds variables and nothing else only when every
