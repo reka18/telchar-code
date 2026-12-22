@@ -65,6 +65,20 @@ pub struct ModelRow {
     pub detail: String,
 }
 
+/// Whether the provider takes a model id typed on the model step (#451).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelCheck {
+    /// The provider lists it.
+    Listed,
+    /// The provider answered a small request to it.
+    Answered,
+    /// The provider refused it: what it said. The step doesn't take it.
+    Refused(String),
+    /// It couldn't be checked: why. The step takes it, and the review
+    /// says so.
+    Unchecked(String),
+}
+
 /// A worktree of a repository under the agent's folder, as the wizard
 /// lists it when the repository is taken off the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,9 +161,13 @@ pub trait Backend {
     /// What the user's entry for `provider` has that the agent's copy
     /// leaves out, by name (#274).
     fn own_copy(&self, provider: &str) -> Option<agents::OwnCopy>;
+    /// Whether the provider takes the model id `a.model`, typed on the
+    /// model step because the list couldn't be had (#451): against the
+    /// provider's list when it can be fetched, else by one small request.
+    fn check_model(&self, a: &Answers, cred: &Cred) -> ModelCheck;
     /// Each of the gateway's API routes tried with one small request to
     /// the chosen model: the route, and whether it answered (#405). Empty:
-    /// nothing to try (not a gateway, or no new key).
+    /// nothing to try (not a gateway, or no key).
     fn routes(&self, _a: &Answers, _cred: &Cred) -> Vec<(String, Result<String, String>)> {
         Vec::new()
     }
@@ -641,6 +659,14 @@ pub struct Wizard {
     pub list_failed: Option<String>,
     /// Typing the model's id after the list failed.
     pub typing_id: bool,
+    /// The pre-filled value of the field being edited is selected (#451):
+    /// the first character typed replaces it, Backspace or Delete removes
+    /// it, and any other key (→, say) keeps it to edit at its end, as a
+    /// selected value in Telchar's other text fields would.
+    pub selected: bool,
+    /// The model id chosen on the model step, and whether the provider
+    /// takes it (#451): the review says when it couldn't be checked.
+    pub model_check: Option<(String, ModelCheck)>,
     /// The key the list failed for on the key step: Enter with nothing
     /// pasted goes on with it.
     failed_cred: Option<Cred>,
@@ -757,6 +783,28 @@ fn edit_text(s: &mut String, k: &KeyEvent) -> bool {
         }
         _ => false,
     }
+}
+
+/// Edit `s` with key `k` as [`edit_text`] does, except while its
+/// pre-filled value is `selected` (#451): then a character typed takes its
+/// place, Backspace or Delete removes it, and any other key keeps it to
+/// edit. Either way it's no longer selected.
+fn edit_field(s: &mut String, selected: &mut bool, k: &KeyEvent) -> bool {
+    if std::mem::take(selected) && !s.is_empty() {
+        match k.code {
+            KeyCode::Char(c) if !c.is_control() && !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                s.clear();
+                s.push(c);
+                return true;
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                s.clear();
+                return true;
+            }
+            _ => {}
+        }
+    }
+    edit_text(s, k)
 }
 
 fn opt(s: &str) -> Option<String> {
@@ -1389,6 +1437,8 @@ impl Wizard {
             drafted: None,
             list_failed: None,
             typing_id: false,
+            selected: false,
+            model_check: None,
             failed_cred: None,
             prefetched: None,
             quick: false,
@@ -1678,6 +1728,7 @@ impl Wizard {
         self.note.clear();
         self.list_failed = None;
         self.typing_id = false;
+        self.selected = false;
         let prefetched = self.prefetched.take();
         self.offered.clear();
         self.filter.clear();
@@ -1752,7 +1803,9 @@ impl Wizard {
                 }
             }
             Screen::Model => {
-                match prefetched.map_or_else(|| b.models(&self.a, &self.cred), Ok) {
+                // The new key, else the sign-in the agent has (#451).
+                let cred = self.main_cred(b).0;
+                match prefetched.map_or_else(|| b.models(&self.a, &cred), Ok) {
                     Ok(m) => self.models = m,
                     Err(e) => {
                         // Why, and what to do: re-enter the key, try
@@ -1790,6 +1843,32 @@ impl Wizard {
             }
             _ => {}
         }
+        self.select_prefilled();
+    }
+
+    /// Select the pre-filled value of the field now edited, when it has
+    /// one (#451): typing replaces it, never adds to it.
+    fn select_prefilled(&mut self) {
+        let text = |r: Option<&RowView>| {
+            r.is_some_and(|r| matches!(&r.kind, RowKind::Text { value, .. } if !value.is_empty()))
+        };
+        self.selected = match self.screen {
+            // The name is fixed once the agent exists.
+            Screen::Name => self.mode == Mode::New && !self.input.is_empty(),
+            Screen::BaseUrl => !self.input.is_empty(),
+            Screen::Repository => {
+                matches!(self.repo_mode, RepoMode::Name(_) | RepoMode::Parallel)
+                    && !self.input.is_empty()
+            }
+            Screen::Model => !self.filter.is_empty(),
+            Screen::Credential
+            | Screen::ClassifierSignIn
+            | Screen::Mode
+            | Screen::Permissions
+            | Screen::Identity
+            | Screen::Tailbus => text(self.rows().get(self.row)),
+            _ => false,
+        };
     }
 
     /// Back a screen; leaving the first one cancels.
@@ -1863,7 +1942,7 @@ impl Wizard {
     /// answers alone is used; with more than one, or none, the route
     /// screen asks. True when it went there.
     fn try_routes(&mut self, b: &dyn Backend) -> bool {
-        self.routes = b.routes(&self.a, &self.cred);
+        self.routes = b.routes(&self.a, &self.main_cred(b).0);
         let ok: Vec<String> = self
             .routes
             .iter()
@@ -1891,6 +1970,17 @@ impl Wizard {
                 }
                 true
             }
+        }
+    }
+
+    /// Why the model's id chosen couldn't be checked, when it couldn't
+    /// (#451), shown safe.
+    pub fn model_unchecked(&self) -> Option<String> {
+        match &self.model_check {
+            Some((m, ModelCheck::Unchecked(why))) if self.a.model.as_deref() == Some(m) => {
+                Some(shown_error(why))
+            }
+            _ => None,
         }
     }
 
@@ -1978,12 +2068,15 @@ impl Wizard {
         if key_is(&k, KeyCode::Esc) {
             if self.screen == Screen::Model && self.typing_id {
                 self.typing_id = false;
+                self.selected = false;
                 self.filter.clear();
                 self.cursor = 0;
+                self.note.clear();
                 return Action::None;
             }
             if self.screen == Screen::Repository && self.repo_mode != RepoMode::List {
                 self.repo_mode = RepoMode::List;
+                self.selected = false;
                 self.input.clear();
                 self.offered.clear();
                 self.note.clear();
@@ -2068,7 +2161,7 @@ impl Wizard {
             _ => {
                 // The name is fixed once the agent exists.
                 if !(self.screen == Screen::Name && self.mode == Mode::Update)
-                    && edit_text(&mut self.input, &k)
+                    && edit_field(&mut self.input, &mut self.selected, &k)
                 {
                     self.offered.clear();
                 }
@@ -2138,7 +2231,7 @@ impl Wizard {
             RepoMode::Name(_) | RepoMode::Parallel => {
                 if key_is(&k, KeyCode::Enter) {
                     self.commit_text(b);
-                } else if edit_text(&mut self.input, &k) {
+                } else if edit_field(&mut self.input, &mut self.selected, &k) {
                     self.note.clear();
                 }
                 Action::None
@@ -2233,6 +2326,7 @@ impl Wizard {
                     .unwrap_or(agents::PARALLEL_DEFAULT)
                     .to_string();
                 self.note.clear();
+                self.select_prefilled();
             }
             KeyCode::Enter => {
                 if let Err(e) =
@@ -2280,6 +2374,7 @@ impl Wizard {
                 self.offered.clear();
                 self.note.clear();
                 self.repo_mode = RepoMode::Name(real);
+                self.select_prefilled();
             }
             RepoMode::Name(path) => {
                 let name = self.input.trim().to_string();
@@ -2384,7 +2479,7 @@ impl Wizard {
             }
             _ => {
                 let filters = matches!(self.screen, Screen::Provider | Screen::Model);
-                if filters && edit_text(&mut self.filter, &k) {
+                if filters && edit_field(&mut self.filter, &mut self.selected, &k) {
                     self.cursor = 0;
                 }
             }
@@ -2471,20 +2566,23 @@ impl Wizard {
                     Some(ListChoice::TypeId) | None => {
                         self.typing_id = true;
                         self.cursor = 0;
+                        // The current id, selected: typing replaces it
+                        // (#451), Enter keeps it.
                         self.filter = self.a.model.clone().unwrap_or_default();
+                        self.select_prefilled();
                     }
                 }
             }
             Screen::Model => {
-                let chosen = match self.shown_models().get(self.cursor) {
-                    Some(m) => m.id.clone(),
+                let (chosen, listed) = match self.shown_models().get(self.cursor) {
+                    Some(m) => (m.id.clone(), true),
                     None => {
                         let typed = self.filter.trim();
                         let typed = typed
                             .strip_prefix(&format!("{}/", self.a.provider.as_deref().unwrap_or("")))
                             .unwrap_or(typed);
                         if self.models.is_empty() && !typed.is_empty() {
-                            typed.to_string()
+                            (typed.to_string(), false)
                         } else {
                             self.note = "no model matches".into();
                             return Action::None;
@@ -2496,16 +2594,39 @@ impl Wizard {
                     self.note = "a model's id has no blanks".into();
                     return Action::None;
                 }
+                // A typed id is checked before it's taken (#451): against
+                // the provider's list, else with one small request.
+                let check = if listed {
+                    ModelCheck::Listed
+                } else {
+                    let mut a = self.a.clone();
+                    a.model = Some(chosen.clone());
+                    b.check_model(&a, &self.main_cred(b).0)
+                };
+                if let ModelCheck::Refused(why) = &check {
+                    self.note = format!(
+                        "The provider refused {}: {}. Check the id; typing replaces it.",
+                        crate::render::safe(&chosen),
+                        shown_error(why)
+                    );
+                    self.selected = true;
+                    return Action::None;
+                }
                 if self.a.model.as_deref() != Some(&chosen) {
                     self.a.effort = None;
                 }
+                self.model_check = Some((chosen.clone(), check));
                 self.a.model = Some(chosen);
                 // A gateway: its API routes, tried (#405).
                 if !self.try_routes(b) {
                     let said = self.route_said();
                     self.after_model(b);
-                    if let Some(s) = said {
-                        self.note = s;
+                    let unchecked = self.model_unchecked().map(|why| {
+                        format!("Couldn't check the model's id: {why}. The review says so.")
+                    });
+                    let notes: Vec<String> = said.into_iter().chain(unchecked).collect();
+                    if !notes.is_empty() {
+                        self.note = notes.join(" ");
                     }
                 }
             }
@@ -2929,8 +3050,15 @@ impl Wizard {
         self.row = self.row.min(rows.len() - 1);
         let r = rows[self.row].clone();
         match k.code {
-            KeyCode::Up => self.row = self.row.saturating_sub(1),
-            KeyCode::Down => self.row = (self.row + 1).min(rows.len() - 1),
+            KeyCode::Up | KeyCode::Down => {
+                self.row = if k.code == KeyCode::Up {
+                    self.row.saturating_sub(1)
+                } else {
+                    (self.row + 1).min(rows.len() - 1)
+                };
+                // On another row: its value, selected (#451).
+                self.select_prefilled();
+            }
             KeyCode::Enter => {
                 if r.id == RowId::NewDeny && !self.new_deny.trim().is_empty() {
                     self.add_deny();
@@ -2947,11 +3075,14 @@ impl Wizard {
             }
             _ => {
                 if let RowKind::Text { .. } = r.kind {
+                    let mut selected = std::mem::take(&mut self.selected);
                     if let Some(t) = self.text_mut(r.id) {
-                        if edit_text(t, &k) {
+                        if edit_field(t, &mut selected, &k) {
                             self.note.clear();
                         }
                     }
+                } else {
+                    self.selected = false;
                 }
             }
         }
@@ -3559,6 +3690,14 @@ impl Wizard {
             "Model         {}",
             a.model_spec().unwrap_or_else(|| "Telchar's default".into())
         ));
+        // A typed id the provider couldn't be asked about: said plainly,
+        // with the id in full (#451).
+        if let (Some(why), Some(m)) = (self.model_unchecked(), &a.model) {
+            out.push(format!(
+                "  ! NOT CHECKED: Telchar couldn't check that the provider takes the id {} ({why}). If it doesn't, every request fails: the test request after saving tells.",
+                crate::render::safe(m)
+            ));
+        }
         if let Some(u) = &a.base_url {
             out.push(format!("Gateway       {u}"));
         }
@@ -3806,6 +3945,14 @@ impl Wizard {
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let dim = Style::default().add_modifier(Modifier::DIM);
         let rev = Style::default().add_modifier(Modifier::REVERSED);
+        // A pre-filled value, selected: typing replaces it (#451).
+        let field = |v: &str| {
+            if self.selected && !v.is_empty() {
+                Span::styled(v.to_string(), rev)
+            } else {
+                Span::raw(v.to_string())
+            }
+        };
         let mut out: Vec<Line<'static>> = Vec::new();
         let what = match self.mode {
             Mode::New => "a new headless agent".to_string(),
@@ -3835,7 +3982,7 @@ impl Wizard {
                 }
                 out.push(Line::from(vec![
                     Span::styled("Name: ", bold),
-                    Span::raw(self.input.clone()),
+                    field(&self.input),
                 ]));
             }
             Screen::Folder => {
@@ -3908,7 +4055,7 @@ impl Wizard {
                         out.push(Line::from(""));
                         out.push(Line::from(vec![
                             Span::styled("Add the repository at: ", bold),
-                            Span::raw(self.input.clone()),
+                            field(&self.input),
                         ]));
                         if !self.offered.is_empty() {
                             out.push(Line::styled(self.offered.join("  "), dim));
@@ -3922,7 +4069,7 @@ impl Wizard {
                         )));
                         out.push(Line::from(vec![
                             Span::styled("Name: ", bold),
-                            Span::raw(self.input.clone()),
+                            field(&self.input),
                         ]));
                     }
                     RepoMode::Parallel => {
@@ -3932,7 +4079,7 @@ impl Wizard {
                                 format!("Requests at once (1 to {}): ", agents::PARALLEL_MAX),
                                 bold,
                             ),
-                            Span::raw(self.input.clone()),
+                            field(&self.input),
                         ]));
                     }
                     RepoMode::Remove { name, worktrees } => {
@@ -3962,13 +4109,13 @@ impl Wizard {
                 ));
                 out.push(Line::from(vec![
                     Span::styled("URL: ", bold),
-                    Span::raw(self.input.clone()),
+                    field(&self.input),
                 ]));
             }
             Screen::Provider => {
                 out.push(Line::from(vec![
                     Span::styled("Which provider? ", bold),
-                    Span::raw(self.filter.clone()),
+                    field(&self.filter),
                 ]));
                 let shown = self.shown_providers();
                 let start = self.cursor.saturating_sub(14);
@@ -4081,7 +4228,7 @@ impl Wizard {
                 }
                 out.push(Line::from(vec![
                     Span::styled("Which model? (newest first) ", bold),
-                    Span::raw(self.filter.clone()),
+                    field(&self.filter),
                 ]));
                 let shown = self.shown_models();
                 let start = self.cursor.saturating_sub(14);
@@ -4208,7 +4355,16 @@ impl Wizard {
                             }
                         }
                     };
-                    let mut spans = vec![Span::raw(format!("  {:<34}", r.label)), Span::raw(value)];
+                    let chosen = i == self.row && self.selected && !value.is_empty();
+                    let mut spans = vec![
+                        Span::raw(format!("  {:<34}", r.label)),
+                        if chosen {
+                            // Selected on a highlighted row: underlined.
+                            Span::styled(value, Style::default().add_modifier(Modifier::UNDERLINED))
+                        } else {
+                            Span::raw(value)
+                        },
+                    ];
                     if !r.hint.is_empty() && i == self.row {
                         spans.push(Span::styled(format!("   {}", r.hint), dim));
                     }
@@ -4339,7 +4495,12 @@ impl Wizard {
         } else {
             keys
         };
-        out.push(Line::styled(keys.to_string(), dim));
+        let keys = if self.selected && self.offer.is_none() && !self.leaving {
+            format!("typing replaces the selected value  → edits it  {keys}")
+        } else {
+            keys.to_string()
+        };
+        out.push(Line::styled(keys, dim));
         out
     }
 

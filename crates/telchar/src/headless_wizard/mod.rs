@@ -618,6 +618,105 @@ pub(crate) async fn gateway_models(
     Ok(listed)
 }
 
+/// The gateway key to list models and try requests with (#451): a new
+/// one given on the key step, else the one the agent has saved
+/// (`saved`, read only then), changing an agent; never none.
+pub(crate) fn gateway_key(
+    cred: &save::Cred,
+    saved: impl FnOnce() -> Option<String>,
+) -> Result<String, String> {
+    match cred {
+        save::Cred::Key(k) => Ok(k.0.clone()),
+        save::Cred::Keep => saved().ok_or_else(|| {
+            "the agent has no gateway key saved in its auth store: re-enter the key".to_string()
+        }),
+        _ => Err("no key for the gateway is given: enter one on the key step".into()),
+    }
+}
+
+/// The API key agent `name` (in the agents' folder `root`) has saved for
+/// `provider` in its own auth store, if any.
+pub(crate) fn saved_key(root: &Path, name: &str, provider: &str) -> Option<String> {
+    let layout = agents::Layout::new(root, name).ok()?;
+    telchar_core::auth::key_in(&telchar_core::home::auth_file(&layout.home()), provider)
+}
+
+/// Whether the Bifrost gateway of the agent's config `cfg` takes `model`
+/// with `key` (#451), when its list can't be fetched: the wizard's one
+/// small request ([`probe_body`], one token), sent where the agent's
+/// requests go. Refused when the gateway answers with an API error that
+/// refuses the key or the model (401, 403, 404); not checked when it
+/// can't say (the route itself refused, a 400 about the request, a 429,
+/// a 5xx, no answer), or for a model the gateway's OpenAI surface doesn't
+/// carry.
+pub(crate) async fn probe_model(
+    cfg: &config::Config,
+    key: &str,
+    model: &str,
+) -> wizard::ModelCheck {
+    use telchar_core::providers::bifrost;
+    use wizard::ModelCheck;
+    let Some(urls) = cfg
+        .provider(bifrost::ID)
+        .and_then(|p| bifrost::urls(&p.settings, &cli_env()).ok().flatten())
+    else {
+        return ModelCheck::Unchecked("the gateway's URL isn't set".into());
+    };
+    let protocol = cfg
+        .resolve_model(&format!("{}/{model}", bifrost::ID))
+        .map(|m| m.provider.protocol)
+        .unwrap_or_else(|_| bifrost::protocol_for(model, None));
+    if protocol != telchar_ai::Protocol::OpenaiChat {
+        return ModelCheck::Unchecked(
+            "the gateway sends it on its Anthropic surface, and Telchar checks an id there only against the gateway's list, which it couldn't fetch".into(),
+        );
+    }
+    let Ok(mut m) = cfg.resolve_model(&format!("{}/_", bifrost::ID)) else {
+        return ModelCheck::Unchecked("couldn't read the gateway's settings".into());
+    };
+    m.provider.api_key = Some(key.to_string());
+    let root = match &urls.openai_override {
+        Some(r) => r.url.clone(),
+        None => urls.api.root(&urls.root),
+    };
+    let url = format!("{root}/chat/completions");
+    let said =
+        |body: &str| crate::render::safe(&telchar_ai::bifrost::gateway_message(body, Some(key)));
+    match telchar_ai::bifrost::post_json(
+        &m.provider,
+        &reqwest::Client::new(),
+        &url,
+        &probe_body(model),
+        Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok(_) => ModelCheck::Answered,
+        Err(telchar_ai::Error::Status { status, body })
+            if telchar_ai::bifrost::is_route_refusal(status, &body) =>
+        {
+            ModelCheck::Unchecked(format!(
+                "{} answered HTTP {status}: {}",
+                bifrost::shown(&url),
+                said(&body)
+            ))
+        }
+        Err(telchar_ai::Error::Status {
+            status: status @ (401 | 403 | 404),
+            body,
+        }) => ModelCheck::Refused(format!("HTTP {status}: {}", said(&body))),
+        Err(telchar_ai::Error::Status { status, body }) => ModelCheck::Unchecked(format!(
+            "the gateway answered a small request to it HTTP {status}: {}",
+            said(&body)
+        )),
+        Err(e) => ModelCheck::Unchecked(format!(
+            "couldn't reach the gateway at {}: {}",
+            bifrost::shown(&url),
+            crate::render::safe(&telchar_ai::bifrost::redact(&e.to_string(), Some(key)))
+        )),
+    }
+}
+
 /// The body of the wizard's one small request on each route (#405): one
 /// token at most.
 pub(crate) fn probe_body(model: &str) -> serde_json::Value {
@@ -797,10 +896,7 @@ impl Backend for Real {
             .agent_config(a)
             .ok_or("couldn't read the agent's config")?;
         if pid == bifrost::ID {
-            let key = match cred {
-                save::Cred::Key(k) => k.0.clone(),
-                _ => return Err("Telchar can list the gateway's models only with a new key".into()),
-            };
+            let key = gateway_key(cred, || saved_key(&self.root, &a.name, bifrost::ID))?;
             let listed = block_on(gateway_models(&cfg, &key))?;
             let rows = listed
                 .iter()
@@ -830,16 +926,54 @@ impl Backend for Real {
     }
 
     fn routes(&self, a: &Answers, cred: &save::Cred) -> Vec<(String, Result<String, String>)> {
-        let (Some(model), save::Cred::Key(k)) = (&a.model, cred) else {
+        use telchar_core::providers::bifrost;
+        let Some(model) = &a.model else {
             return Vec::new();
         };
-        if a.provider.as_deref() != Some(telchar_core::providers::bifrost::ID) {
+        if a.provider.as_deref() != Some(bifrost::ID) {
             return Vec::new();
         }
+        // The new key, else the one the agent has (#451).
+        let Ok(key) = gateway_key(cred, || saved_key(&self.root, &a.name, bifrost::ID)) else {
+            return Vec::new();
+        };
         let Some(cfg) = self.agent_config(a) else {
             return Vec::new();
         };
-        block_on(probe_routes(&cfg, &k.0, model))
+        block_on(probe_routes(&cfg, &key, model))
+    }
+
+    fn check_model(&self, a: &Answers, cred: &save::Cred) -> wizard::ModelCheck {
+        use telchar_core::providers::bifrost;
+        use wizard::ModelCheck;
+        let (Some(pid), Some(model)) = (&a.provider, &a.model) else {
+            return ModelCheck::Unchecked("no model given".into());
+        };
+        if pid != bifrost::ID {
+            return ModelCheck::Unchecked(format!(
+                "Telchar has no list of {pid}'s models to check it against"
+            ));
+        }
+        let key = match gateway_key(cred, || saved_key(&self.root, &a.name, bifrost::ID)) {
+            Ok(k) => k,
+            Err(e) => return ModelCheck::Unchecked(e),
+        };
+        let Some(cfg) = self.agent_config(a) else {
+            return ModelCheck::Unchecked("couldn't read the agent's config".into());
+        };
+        // Its list, when the gateway gives one; else one small request.
+        match block_on(gateway_models(&cfg, &key)) {
+            Ok(listed) => {
+                let found = listed.iter().any(|m| &m.id == model);
+                *self.bifrost.borrow_mut() = listed;
+                if found {
+                    ModelCheck::Listed
+                } else {
+                    ModelCheck::Refused(format!("the gateway doesn't list {model} for this key"))
+                }
+            }
+            Err(_) => block_on(probe_model(&cfg, &key, model)),
+        }
     }
 
     fn efforts(&self, a: &Answers, _cred: &save::Cred) -> Vec<String> {
