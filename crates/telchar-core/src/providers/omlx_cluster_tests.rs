@@ -654,6 +654,16 @@ fn only_a_confirmed_route_is_used() {
         owner_pid: std::process::id(),
         owner_start: 1,
     };
+    // Issue #444: even an lsof that names the gone ssh as the listener
+    // (the fake's answer, never the real one's) doesn't make it the tunnel.
+    #[cfg(target_os = "macos")]
+    let lsof_dir = tempfile::tempdir().unwrap();
+    #[cfg(target_os = "macos")]
+    let _f = {
+        let fake = fake_lsof(lsof_dir.path());
+        lsof_answer(lsof_dir.path(), &[gone.ssh_pid]);
+        FakeLsof::set(&fake, std::time::Duration::from_secs(5))
+    };
     let own = Route {
         tunnel: Some(gone),
         ..own
@@ -1004,9 +1014,11 @@ fn a_listener_is_known_by_its_pid() {
 /// `child <pid>`), `nonzero` (the answer, exit
 /// 1), `extra` (the answer and pid 1), `extra N` (that for the first N
 /// calls), `flood` (the answer, 20000 times). The answer is the file
-/// `answer` there if there is one (see [`lsof_answer`]), else the fake
-/// ssh's started last if the file `answer-ssh` is there (see
-/// [`lsof_answer_last_ssh`]), else the real lsof's.
+/// `answer-port-<port>` there for the port asked about if there is one
+/// (see [`lsof_answer_port`]), else the file `answer` there if there is
+/// one (see [`lsof_answer`]), else the fake ssh's started last if the
+/// file `answer-ssh` is there (see [`lsof_answer_last_ssh`]), else the
+/// real lsof's.
 ///
 /// Issue #442: a call is recorded first, and a slow one's pids next, with
 /// shell builtins only, so a fake stopped at a short timeout has already
@@ -1026,7 +1038,12 @@ if [ -f "$here/lsof-mode" ]; then read -r mode < "$here/lsof-mode"; fi
 if [ "$mode" = slow ]; then echo "lsof $$" >> "$here/slow-pids"; /bin/sleep 30 & echo "child $!" >> "$here/slow-pids"; wait; exit 0; fi
 n=$(wc -l < "$here/calls" | tr -d ' ')
 answer() {
-  if [ -f "$here/answer" ]; then cat "$here/answer"
+  asked=
+  for a in "$@"; do
+    case "$a" in -iTCP@127.0.0.1:*) asked=${a#-iTCP@127.0.0.1:};; esac
+  done
+  if [ -n "$asked" ] && [ -f "$here/answer-port-$asked" ]; then cat "$here/answer-port-$asked"
+  elif [ -f "$here/answer" ]; then cat "$here/answer"
   elif [ -f "$here/answer-ssh" ]; then
     ssh=$(cat "$here/answer-ssh")
     port=$(tail -n 1 "$ssh/spawns" | cut -d: -f2)
@@ -1052,10 +1069,20 @@ answer "$@"
     p
 }
 
+/// Writes `text` to `dir`/`name` whole: a fake lsof reading it at any
+/// moment sees the old contents or the new, never a file cut short (issue
+/// #444).
+#[cfg(target_os = "macos")]
+fn write_whole(dir: &Path, name: &str, text: &str) {
+    let tmp = dir.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::rename(&tmp, dir.join(name)).unwrap();
+}
+
 /// Sets the fake lsof's mode and its call count to 0.
 #[cfg(target_os = "macos")]
 fn lsof_mode(dir: &Path, mode: &str) {
-    std::fs::write(dir.join("lsof-mode"), mode).unwrap();
+    write_whole(dir, "lsof-mode", mode);
     let _ = std::fs::remove_file(dir.join("calls"));
 }
 
@@ -1066,7 +1093,15 @@ fn lsof_mode(dir: &Path, mode: &str) {
 #[cfg(target_os = "macos")]
 fn lsof_answer(dir: &Path, pids: &[u32]) {
     let out: String = pids.iter().map(|p| format!("{p}\n")).collect();
-    std::fs::write(dir.join("answer"), out).unwrap();
+    write_whole(dir, "answer", &out);
+}
+
+/// Makes the fake lsof in `dir` answer `pids` about `port` alone, before
+/// any other answer it has (issue #444).
+#[cfg(target_os = "macos")]
+fn lsof_answer_port(dir: &Path, port: u16, pids: &[u32]) {
+    let out: String = pids.iter().map(|p| format!("{p}\n")).collect();
+    write_whole(dir, &format!("answer-port-{port}"), &out);
 }
 
 /// Makes the fake lsof in `dir` answer, about the port of the fake ssh in
@@ -1076,7 +1111,7 @@ fn lsof_answer(dir: &Path, pids: &[u32]) {
 /// before it listens).
 #[cfg(target_os = "macos")]
 fn lsof_answer_last_ssh(dir: &Path, ssh_dir: &Path) {
-    std::fs::write(dir.join("answer-ssh"), ssh_dir.to_str().unwrap()).unwrap();
+    write_whole(dir, "answer-ssh", ssh_dir.to_str().unwrap());
 }
 
 #[cfg(target_os = "macos")]
@@ -1394,6 +1429,14 @@ async fn own_tunnel_starts_is_reused_and_never_trusts_a_squatter() {
     };
     let head = peer("node-h", "head-mac", 8000, &["192.0.2.10"]);
     let c = config_with(&[]);
+    // Issue #444: the fake answers the fake ssh started last, about its
+    // port, whatever the real lsof would name (a child of another test,
+    // between its fork and exec, can hold the listener too).
+    let lsof_dir = d.path().join("fake-lsof");
+    let fake = fake_lsof(&lsof_dir);
+    let f = FakeLsof::set(&fake, std::time::Duration::from_secs(5));
+    lsof_mode(&lsof_dir, "");
+    lsof_answer_last_ssh(&lsof_dir, d.path());
 
     // Started, registered and used.
     let r = own_tunnel(&c, &places, &head).await.unwrap();
@@ -1429,6 +1472,8 @@ async fn own_tunnel_starts_is_reused_and_never_trusts_a_squatter() {
     }
     bound.expect("the squatter takes the port");
     let squatter = sock.listen(16).unwrap();
+    // The squatter is this process, and lsof says so about its port.
+    lsof_answer_port(&lsof_dir, reg.local_port, &[std::process::id()]);
     let seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
     let log = seen.clone();
     tokio::spawn(async move {
@@ -1464,7 +1509,9 @@ async fn own_tunnel_starts_is_reused_and_never_trusts_a_squatter() {
         .iter()
         .all(|r| !r.to_ascii_lowercase().contains("authorization")));
 
-    // Stopped with Telchar, registration removed.
+    // Stopped with Telchar, registration removed. The real lsof checks
+    // that: another pid it may name only makes the listener not ssh's.
+    drop(f);
     tunnel::stop_owned();
     for _ in 0..40 {
         if !tunnel::listener_is(fresh_reg.local_port, fresh_reg.ssh_pid) {
