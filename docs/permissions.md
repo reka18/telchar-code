@@ -846,9 +846,10 @@ cut to 500 characters). A check asks for up to 8192
 output tokens (the model's own limit when lower), so a reasoning model
 has room to think before its verdict, and a verdict after reasoning the
 model wrote into its answer is read when it is one leading
-`<think>…</think>` block (or a single closing tag, for a template that
-opened it); a `block` in that reasoning still wins, and the tags used
-any other way are no answer.
+`<think>…</think>` block; a `block` in that reasoning still wins, and
+the tags used any other way (a closing tag with no leading opening one
+included) are no answer. Reasoning a server sends in its own field is
+never read as the answer.
 
 **Too many blocks pause it:** after 3 blocks in a row, or 20 in the
 session, auto mode asks you instead, and the status line says `⏸ auto

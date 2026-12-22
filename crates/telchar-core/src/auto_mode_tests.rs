@@ -1062,14 +1062,6 @@ fn a_verdict_after_reasoning_in_the_text_is_read() {
         verdict(&format!("  \n<THINKING>fine</THINKING>{allow}")),
         Some(Verdict::Allow)
     );
-    // A template that opened the reasoning in the prompt: one closing tag,
-    // no opening one anywhere.
-    assert_eq!(
-        verdict(&format!(
-            "It reads a file.\n</think>\n\n```json\n{allow}\n```"
-        )),
-        Some(Verdict::Allow)
-    );
     // A block in the reasoning still wins.
     assert!(blocked(verdict(&format!(
         "<think>Maybe {block}? No.</think>{allow}"
@@ -1108,6 +1100,11 @@ fn reasoning_tags_out_of_place_are_no_answer() {
         format!("<think>a</thinking>{allow}"),
         // An opening tag after the closing one.
         format!("a</think><think>{allow}"),
+        // A closing tag with no leading opening one: prose, then an
+        // allow (safety over a template that opened the tag itself).
+        format!("The command is harmless.\n</think>{allow}"),
+        format!("It reads a file.\n</think>\n\n```json\n{allow}\n```"),
+        format!("</thinking>{allow}"),
     ] {
         assert_eq!(verdict(&a), None, "{a:?}");
     }

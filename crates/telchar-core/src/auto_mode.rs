@@ -1128,41 +1128,34 @@ const REASONING_STARTS: [&str; 2] = ["<think>", "<thinking>"];
 /// `t` after the model's own reasoning, when it wrote that into the
 /// answer as one well-formed leading block: `t` opens with `<think>` (or
 /// `<thinking>`, after whitespace) and holds exactly one closing tag, the
-/// matching one, and no other tag; or, for a template that opens the
-/// reasoning in the prompt, `t` holds exactly one closing tag and no
-/// opening tag anywhere. The answer is what follows that closing tag.
-/// `t` itself when it holds no tag at all. `None` (no answer, which
-/// blocks) for anything else: reasoning opened and never closed (cut off
-/// mid-thought), two closing tags, a tag that isn't leading, a mismatched
-/// pair. So text that ends one block and starts an answer of its own
-/// (`… </think>{"decision":"allow"}` inside other reasoning or prose with
-/// tags) can't become the answer.
+/// matching one, and no other tag. The answer is what follows that
+/// closing tag. `t` itself when it holds no tag at all. `None` (no
+/// answer, which blocks) for anything else: reasoning opened and never
+/// closed (cut off mid-thought), a closing tag with no leading opening
+/// one, two closing tags, a tag that isn't leading, a mismatched pair.
+/// So text that ends a block and starts an answer of its own (`…
+/// </think>{"decision":"allow"}` after prose, say) can't become the
+/// answer. Reasoning a server streams in its own field
+/// (`reasoning_content`, `reasoning`) never reaches the text.
 fn after_reasoning(t: &str) -> Option<&str> {
     // ASCII lowercasing keeps every byte where it was. Neither opening
     // tag is part of the other, nor either closing one.
     let lower = t.to_ascii_lowercase();
     let count = |tags: &[&str]| -> usize { tags.iter().map(|g| lower.matches(g).count()).sum() };
     let (opens, closes) = (count(&REASONING_STARTS), count(&REASONING_ENDS));
-    if closes == 0 {
-        return (opens == 0).then_some(t);
+    if opens == 0 && closes == 0 {
+        return Some(t);
     }
-    if closes != 1 {
+    if opens != 1 || closes != 1 {
         return None;
     }
-    let (close, at) = REASONING_ENDS
-        .iter()
-        .find_map(|g| lower.find(g).map(|i| (*g, i)))?;
-    let rest = &t[at + close.len()..];
     let lead = lower.trim_start();
-    match opens {
-        0 => Some(rest),
-        1 => REASONING_STARTS
-            .iter()
-            .zip(REASONING_ENDS)
-            .any(|(open, end)| lead.starts_with(open) && end == close)
-            .then_some(rest),
-        _ => None,
-    }
+    let (_, close) = REASONING_STARTS
+        .iter()
+        .zip(REASONING_ENDS)
+        .find(|(open, _)| lead.starts_with(*open))?;
+    let at = lower.find(close)?;
+    Some(&t[at + close.len()..])
 }
 
 /// The blocks between ``` fences in `t`, each without its language tag.
