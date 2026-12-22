@@ -98,13 +98,13 @@ impl AskBody {
 /// What allowing `req` for the session allows, for the sender's prompt:
 /// the rules "always" would save, or, when it saves none, the request
 /// itself when the agent's grant covers it as written (#450,
-/// [`crate::relayed::grants::grants_itself`]), else nothing (so the
+/// [`crate::relayed::grants::offers_itself`]), else nothing (so the
 /// prompt offers no "for this session"). Within what a shown ask keeps
 /// ([`SHOWN_SAVES`] lines of [`SHOWN_SAVE_CHARS`]), so a long command
 /// can't push the ask over the bus's limit.
 fn session_saves(req: &Request) -> Vec<String> {
     let mut saves = crate::permission::always_saves(req);
-    if saves.is_empty() && crate::relayed::grants::grants_itself(req) {
+    if crate::relayed::grants::offers_itself(req) {
         saves = req.resources.clone();
     }
     saves

@@ -1000,6 +1000,10 @@ the request**, over the local bus, and its user answers it:
   front, say, so where it goes is only known when it runs) isn't asked
   again either, later in the same request or in that session's later
   ones, and the prompt offers "for this session" for the command itself.
+  Only the command's own text is granted so, never a folder: a command
+  going into a folder "always" won't save (`/`, the home folder or above
+  it) asks about that folder each time
+  ([#453](https://github.com/reka18/telchar-code/issues/453)).
   A grant for writing covers reading the same. Nothing else is ever
   covered as written, and asks each time unless "always" would save a
   rule for it: a dynamic shell command (whose text doesn't decide what

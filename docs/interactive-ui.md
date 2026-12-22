@@ -1199,8 +1199,13 @@ agent did, with its options pinned above the input box
   on No. The footer then doesn't offer **Tab**.
 - **Option 2** says exactly what it remembers and where: a rule for this
   project, or, in a turn another session started, `Yes, for this
-  session: …`, never saved. A request with nothing to remember offers
-  only Yes and No. A Claude Code prompt shows Claude Code's own
+  session: …`, never saved. A fully literal shell command whose folder
+  is only known when it runs (so "always" can save no rule for it)
+  offers `Yes, for this session: external_directory: <the command>`: the
+  identical request isn't asked again until the session closes, and
+  nothing is saved, as Claude Code's "don't ask again this session"
+  ([answering a request](permissions.md#answering-a-request), #453). Any
+  other request with nothing to remember offers only Yes and No. A Claude Code prompt shows Claude Code's own
   suggestions under option 2; when it suggests nothing, only Yes and No
   (see [Claude Code's own tools](permissions.md#claude-codes-own-tools)).
   When the window is too short to show every line option 2 saves, it
@@ -1222,6 +1227,7 @@ agent did, with its options pinned above the input box
   at least one row of the request always stay in view. Answering leaves one line in
   the transcript: `✓ Allowed once · $ cargo test -p parser`,
   `✓ Allowed, and saved shell: cargo test * for this project`,
+  `✓ Allowed for this session · $ HOME=… cd sub && make`,
   `✗ Declined · $ rm -rf target · "use cargo clean"`, or, answered
   elsewhere, `📱 Answered on phone: allowed once · …`.
 - **The mouse:** clicking an option answers with it; the transcript,

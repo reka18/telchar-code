@@ -285,11 +285,14 @@ fn always_on_a_guarded_read_saves_nothing() {
     assert!(!g.allows("read", &[key]));
     // A session's own approvals shared from elsewhere do not lift it either.
     let mut other = Gate::new(telchar_core::permission::base_rules(), asker.clone());
-    other.share_approvals(Arc::new(std::sync::Mutex::new(vec![Rule::new(
-        "read",
-        &format!("{h}/.aws/credentials"),
-        Effect::Allow,
-    )])));
+    other.share_approvals(
+        vec![Rule::new(
+            "read",
+            &format!("{h}/.aws/credentials"),
+            Effect::Allow,
+        )]
+        .into(),
+    );
     assert!(!other.allows("read", &[format!("{h}/.aws/credentials")]));
 }
 

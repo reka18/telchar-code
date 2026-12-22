@@ -1209,6 +1209,15 @@ fn relayed_saves(req: &Request, peer: bool) -> Option<(String, Vec<String>)> {
     telchar_core::permission::remember_option(req, true, peer)
 }
 
+/// For a request "Always allow" saves no rule for but allows as written
+/// for the session (#453), the line saying so
+/// ([`telchar_core::permission::always_summary`]), so the editor is told
+/// what the button grants. Call on the thread asking.
+fn as_written_content(req: &Request) -> Option<Value> {
+    telchar_core::relayed::grants::offers_itself(req)
+        .then(|| text_content(&telchar_core::permission::always_summary(req)))
+}
+
 /// The content block that lists [`relayed_saves`]: the terminal's label,
 /// then one line per rule, as the terminal draws them under it.
 fn saves_content(label: &str, rows: &[String]) -> Value {
@@ -1267,6 +1276,9 @@ impl AcpAsker {
                     if let Some((label, rows)) = &saves {
                         content.push(saves_content(label, rows));
                     }
+                    if let Some(c) = as_written_content(req) {
+                        content.push(c);
+                    }
                 }
                 if !content.is_empty() {
                     tc["content"] = json!(content);
@@ -1288,6 +1300,8 @@ impl AcpAsker {
                 });
                 if let Some((label, rows)) = &saves {
                     tc["content"] = json!([saves_content(label, rows)]);
+                } else if let Some(c) = as_written_content(req) {
+                    tc["content"] = json!([c]);
                 }
                 tc
             }
@@ -3797,6 +3811,31 @@ mod tests {
             ),
             access: None,
         }
+    }
+
+    /// #453: a request "Always allow" saves no rule for, marked as allowed
+    /// as written, tells the editor what the button grants; unmarked, or a
+    /// folder pattern, says nothing more.
+    #[test]
+    fn an_editor_is_told_what_always_allows_as_written() {
+        let req = |r: &str| Request {
+            action: "external_directory".into(),
+            resources: vec![r.into()],
+            save: vec![],
+            title: format!("$ {r}"),
+            access: Some(telchar_core::permission::Access::Write),
+        };
+        let cmd = req("HOME=/w CDPATH=/w cd sub && make");
+        assert!(as_written_content(&cmd).is_none());
+        let _mark = telchar_core::permission::exact_session_grant(true);
+        let c = as_written_content(&cmd).expect("told");
+        assert_eq!(
+            c,
+            text_content(
+                "always: saves nothing, but this exact request is not asked again this session"
+            )
+        );
+        assert!(as_written_content(&req("/tmp/*")).is_none());
     }
 
     // #356: an editor is shown what "always" saves on a prompt Claude

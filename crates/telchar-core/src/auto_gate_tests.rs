@@ -150,6 +150,33 @@ fn an_ask_rule_asks_a_person_not_the_classifier() {
     assert_eq!(person.asked.lock().unwrap().len(), 1);
 }
 
+/// #453: an ask rule's request a person allowed "for this session" as
+/// written (a literal command "always" saves nothing for) isn't asked
+/// again, as a rule the answer saved wouldn't be; the classifier never
+/// sees it.
+#[test]
+fn a_request_allowed_as_written_is_not_asked_again() {
+    let c = Answer::new(ALLOW);
+    let person = Arc::new(Person::default());
+    *person.reply.lock().unwrap() = Some(Reply::Session(None));
+    let (g, _) = gate_with(
+        rules_with(&[("external_directory", "CDPATH=* make", Effect::Ask)]),
+        c.clone(),
+        person.clone(),
+    );
+    let mut req = request("external_directory", "CDPATH=/w cd sub && make");
+    req.access = Some(Access::Write);
+    for _ in 0..2 {
+        let _mark = exact_session_grant(true);
+        g.assert(&req).unwrap();
+    }
+    assert_eq!(person.asked.lock().unwrap().len(), 1);
+    // Unmarked, the same text is asked again.
+    g.assert(&req).unwrap();
+    assert_eq!(person.asked.lock().unwrap().len(), 2);
+    assert_eq!(c.checks(), 0);
+}
+
 #[test]
 fn a_narrow_allow_skips_the_classifier() {
     let c = Answer::new(BLOCK);
