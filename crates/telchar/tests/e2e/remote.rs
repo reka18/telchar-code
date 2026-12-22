@@ -3145,14 +3145,17 @@ async fn the_phone_follows_the_tab_to_each_session_it_shows() {
     let _ = run(&e, &["remote", "stop"]).await;
 }
 
-/// #448 with tabs on: the phone follows the tab `/mobile` ran in, not the
-/// window. `/new` opens a tab it doesn't follow; back in the followed tab,
-/// a rebuild that changes the id (the session deleted elsewhere, then
-/// `/model`) is granted at once. Closing that tab ends it: the new session
-/// that takes its place isn't granted, and the one it showed, never saved,
-/// leaves the phone.
+/// #448 with tabs on: the phone follows the tab `/mobile` ran in, and the
+/// tabs opened from it. `/new` there opens a tab that's followed too: its
+/// session is granted and listed at once. Back in the first tab (switching
+/// grants nothing; the new tab, left empty, closes and its unsaved session
+/// leaves the phone), a rebuild that changes the id (the session deleted
+/// elsewhere, then `/model`) is granted at once. Closing that tab ends it:
+/// the tab that takes its place wasn't opened from it, so its session
+/// isn't granted, and the one the closed tab showed, never saved, leaves
+/// the phone.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_phone_follows_one_tab_until_it_closes() {
+async fn the_phone_follows_a_tab_and_the_tabs_opened_from_it() {
     if !have_pty() {
         eprintln!("skipped: no pseudo-terminals");
         return;
@@ -3164,24 +3167,33 @@ async fn the_phone_follows_one_tab_until_it_closes() {
     ui.until(from, "Done.").await;
     listed_when(&c, &first, |s| s["busy"] == false).await;
     assert!(e.store().get(&first).unwrap().is_some());
-    // `/new` opens a tab of its own: not followed.
+    // `/new` opens a tab of its own, opened from the followed one: it's
+    // followed too, its session granted and listed at once.
     let from = command(&mut ui, "/new", "/new").await;
-    ui.until(from, "new session").await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    ui.until(from, "now on Test Phone").await;
+    let second = held_besides(&c, &[&first]).await;
+    let mut want = vec![
+        (first.clone(), "tui".to_string()),
+        (second.clone(), "tui".to_string()),
+    ];
+    want.sort();
+    assert_eq!(phone_list(&c).await, want);
+    let mut want = vec![first.clone(), second.clone(), "ses_x".to_string()];
+    want.sort();
+    assert_eq!(grants_of(&e, &one).await, want);
+    // Back to the first tab: a switch between tabs grants nothing. The
+    // new tab, nothing done in it, closes as it's left, and its session,
+    // never saved, leaves the phone.
+    let from = ui.screen.lock().unwrap().len();
+    ui.keys("\x18");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    ui.keys("1");
+    unlisted(&c, &second).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     assert!(!ui.screen.lock().unwrap()[from..].contains("now on"));
-    assert_eq!(
-        phone_list(&c).await,
-        [(first.clone(), "tui".to_string())],
-        "the new tab's session isn't on the phone"
-    );
     let mut want = vec![first.clone(), "ses_x".to_string()];
     want.sort();
     assert_eq!(grants_of(&e, &one).await, want);
-    // Close it (nothing in it): back in the followed tab.
-    ui.keys("\x18");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    ui.keys("w");
-    tokio::time::sleep(Duration::from_millis(500)).await;
     // Deleted elsewhere, then `/model`: a new id, granted.
     let out = run(&e, &["session", "delete", &first]).await;
     assert!(out.stdout.contains("Deleted"), "{}", out.both());

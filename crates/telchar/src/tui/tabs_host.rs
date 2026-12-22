@@ -611,6 +611,13 @@ impl Runner {
     /// session with nothing done or typed in it, as leaving OpenCode's new
     /// session page does.
     fn select(&mut self, to: usize, prune: bool) {
+        self.select_with(to, prune, Vec::new());
+    }
+
+    /// [`Runner::select`] for a tab opened from the shown one, which takes
+    /// `followers`, the devices following it (#448, D127): its session is
+    /// shown on them as it loads.
+    fn select_with(&mut self, to: usize, prune: bool, followers: Vec<super::follow::Follower>) {
         let from = self.tabs.shown;
         if to == from || to >= self.tabs.entries.len() {
             return;
@@ -628,6 +635,9 @@ impl Runner {
             }
         };
         self.exchange(&mut slot);
+        if !followers.is_empty() {
+            self.followers = followers;
+        }
         self.tabs.entries[from].state = State::Live(slot);
         self.tabs.shown = to;
         let e = &mut self.tabs.entries[to];
@@ -862,7 +872,10 @@ impl Runner {
             state: State::Live(slot),
         });
         let j = self.tabs.entries.len() - 1;
-        self.select(j, true);
+        // Opened from this tab: the phones following it follow the new
+        // one too (#448, D127).
+        let followers = self.followers.clone();
+        self.select_with(j, true, followers);
         self.new_session_here();
     }
 
@@ -900,7 +913,10 @@ impl Runner {
             state: State::Dormant,
         });
         let j = self.tabs.entries.len() - 1;
-        self.select(j, true);
+        // Opened from this tab: the phones following it follow the new
+        // one too (#448, D127).
+        let followers = self.followers.clone();
+        self.select_with(j, true, followers);
         Ok(())
     }
 

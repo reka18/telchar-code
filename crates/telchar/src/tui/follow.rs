@@ -7,7 +7,9 @@
 //!
 //! Who follows is the tab's own state, in memory: it ends with the tab
 //! (closing it, or Telchar exiting), and a new tab or a new Telchar starts
-//! with no one following until `/mobile` runs in it. A revoked device
+//! with no one following until `/mobile` runs in it, except a tab opened
+//! from a followed one (`/new`, `/fork`, `/sessions` with tabs on), which
+//! takes its followers. A revoked device
 //! stops following; one paired again after a revoke doesn't follow until
 //! `/mobile` shows it the tab again.
 

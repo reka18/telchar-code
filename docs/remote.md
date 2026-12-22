@@ -105,10 +105,12 @@ the phones it showed the session on: plain `/mobile` every paired phone,
 
 Following stops when the tab closes, when Telchar exits, or when the phone
 is revoked. With tabs on, `/new`, `/fork` and a session picked in
-`/sessions` open in a tab of their own, which no phone follows until you
-type `/mobile` in it, and switching between tabs shows nothing new on the
-phone. (A session picked in a tab with nothing in it opens in that tab, so
-it follows.) A new Telchar follows nothing until `/mobile` runs in it.
+`/sessions` open in a tab of their own: one opened from a tab a phone
+follows is followed too, so its session shows on the phone at once, with
+the same `📱 now on` line. A tab opened any other way (the one that takes
+the place of the last tab you close, a reopened tab) isn't followed until
+you type `/mobile` in it, and switching between open tabs shows nothing
+new on the phone. A new Telchar follows nothing until `/mobile` runs in it.
 
 A session shown on a phone that was never saved (nothing was sent in it)
 leaves the phone once no Telchar has it open, so an empty session from
