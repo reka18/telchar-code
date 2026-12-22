@@ -77,6 +77,11 @@ tokio-tungstenite.workspace = true
 # The trainer, for making a new events dictionary (remote/frames_tests.rs).
 zstd = { workspace = true, features = ["zdict_builder"] }
 
+# Listing the interfaces out of file descriptors, at the version iroh's
+# network monitor uses (remote/remote_tests.rs, #438).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+netdev = "0.48.1"
+
 [[bench]]
 name = "perf"
 harness = false
