@@ -70,6 +70,24 @@ fn a_permission_ask_carries_what_it_would_allow() {
     assert!(!text.contains("save"), "{text}");
 }
 
+/// #453: a folder pattern "always" refused to save is never offered "for
+/// this session" as written over the local bus, marked or not.
+#[test]
+fn a_folder_is_never_offered_as_written() {
+    let _exact = crate::permission::exact_session_grant(true);
+    for dir in ["/*", "/tmp/*", "/tmp"] {
+        let r = Request {
+            action: "external_directory".into(),
+            resources: vec![dir.into()],
+            save: vec![],
+            title: "t".into(),
+            access: Some(Access::Write),
+        };
+        let text = serde_json::to_string(&AskBody::permission(&r)).unwrap();
+        assert!(!text.contains("save"), "{dir}: {text}");
+    }
+}
+
 /// #450: what an ask carries for "for this session" is kept to what a
 /// shown ask keeps, so a long literal command (or many rules) can't push
 /// it over the bus's limit.

@@ -276,6 +276,10 @@ pub enum Ev {
     /// A prompt event whose ask runs a countdown (a paused auto mode's,
     /// D113).
     Counting(telchar_core::permission::Countdown, Box<Ev>),
+    /// A permission ask whose request may be allowed for the session as
+    /// written (#453, [`telchar_core::relayed::grants::offers_itself`]):
+    /// it offers "Yes, for this session" for the identical request.
+    AsWritten(Box<Ev>),
     /// This UI's place on the bus changed.
     BusStatus(telchar_core::bus::Joined),
     /// A `/context-import` read finished.
@@ -286,7 +290,7 @@ impl Ev {
     /// The event a [`Ev::Tagged`] one carries; any other is itself.
     pub fn untagged(&self) -> &Ev {
         match self {
-            Ev::Tagged(_, ev) | Ev::Counting(_, ev) => ev.untagged(),
+            Ev::Tagged(_, ev) | Ev::Counting(_, ev) | Ev::AsWritten(ev) => ev.untagged(),
             ev => ev,
         }
     }
@@ -628,9 +632,15 @@ fn plain_permission_ev(req: &Request, by: Option<&str>, tx: oneshot::Sender<Repl
     if telchar_core::permission::relayed() {
         return Ev::Relayed(req.clone(), by.map(str::to_string), tx);
     }
-    match by {
+    let ev = match by {
         Some(b) => Ev::PermissionBy(req.clone(), b.to_string(), tx),
         None => Ev::Permission(req.clone(), tx),
+    };
+    // Known only here, on the asking thread (#453).
+    if telchar_core::relayed::grants::offers_itself(req) {
+        Ev::AsWritten(Box::new(ev))
+    } else {
+        ev
     }
 }
 
@@ -830,6 +840,41 @@ mod tests {
         });
         assert!(!marked.join().unwrap());
         p.set_stopping(false);
+    }
+
+    /// #453: an ask its asking site marked as allowed as written for the
+    /// session reaches the UI marked so, known only on the asking thread;
+    /// unmarked, or relayed from Claude Code, it isn't.
+    #[test]
+    fn a_marked_ask_reaches_the_ui_marked() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let p = Arc::new(ChanPrompter::new(tx));
+        for (marked, relayed, want) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let asking = {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    let _mark = telchar_core::permission::exact_session_grant(marked);
+                    let _relay = relayed.then(telchar_core::permission::relaying);
+                    Asker::ask(&*p, &req())
+                })
+            };
+            let ev = recv(&mut rx).expect("a prompt");
+            let (is_marked, reply) = match ev {
+                Ev::AsWritten(ev) => match *ev {
+                    Ev::Permission(_, reply) => (true, reply),
+                    _ => panic!("not a permission ask"),
+                },
+                Ev::Permission(_, reply) | Ev::Relayed(_, _, reply) => (false, reply),
+                _ => panic!("not a permission ask"),
+            };
+            assert_eq!(is_marked, want, "marked {marked}, relayed {relayed}");
+            reply.send(Reply::Once(None)).unwrap();
+            assert_eq!(asking.join().unwrap(), Reply::Once(None));
+        }
     }
 
     #[test]

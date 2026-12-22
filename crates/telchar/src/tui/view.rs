@@ -4394,6 +4394,7 @@ mod tests {
             tag: None,
             countdown: None,
             step_limit: false,
+            as_written: false,
         }));
         let s = screen(&a, 80, 24).join("\n");
         assert!(s.contains("Edit file") && s.contains("Edit a.rs"), "{s}");
@@ -4423,6 +4424,7 @@ mod tests {
             tag: None,
             countdown: None,
             step_limit: false,
+            as_written: false,
         }
     }
 

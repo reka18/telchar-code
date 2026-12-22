@@ -2738,6 +2738,114 @@ mod tests {
         ));
     }
 
+    /// #453: a phone answering a session's prompt for a request "always"
+    /// saves nothing for, but its asking site marked as fully decided by
+    /// its text, is offered "Yes, for this session" for the request itself
+    /// (answered "session"); its answer covers the identical request for
+    /// the rest of the session, and not a different one.
+    #[test]
+    fn a_phones_session_answer_covers_the_identical_request() {
+        /// The terminal's side: never answers, and stops once the phone
+        /// has (bounded wait).
+        struct Terminal(Mutex<usize>);
+        impl Asker for Terminal {
+            fn ask(&self, _: &Request) -> Reply {
+                unreachable!("asked racing")
+            }
+            fn ask_racing(
+                &self,
+                _: &Request,
+                _: Option<&str>,
+                race: &Race<Reply>,
+            ) -> Option<Reply> {
+                *self.0.lock().unwrap() += 1;
+                race.wait(std::time::Duration::from_secs(10));
+                None
+            }
+        }
+        let hub = on();
+        let tap = hub.tap_for("ses_aw", Info::default(), 0);
+        let slot = TapSlot::default();
+        slot.set(tap.clone());
+        let terminal = Arc::new(Terminal(Mutex::new(0)));
+        let gate = crate::permission::Gate::new(vec![], slot.asker(terminal.clone()));
+        tap.turn_start(&Origin::terminal(), Some("x"));
+        let cmd = "HOME=/w CDPATH=/w cd sub && make docs";
+        let req = |cmd: &str| Request {
+            action: "external_directory".into(),
+            resources: vec![cmd.into()],
+            save: vec![],
+            title: format!("$ {cmd}"),
+            access: Some(crate::permission::Access::Write),
+        };
+        // The phone: answers the next prompt with its "for this session"
+        // option, and says what it was offered.
+        let phone = |n: usize| {
+            let (hub, tap) = (hub.clone(), tap.clone());
+            std::thread::spawn(move || {
+                for _ in 0..1000 {
+                    let evs = tap
+                        .mirror()
+                        .unwrap()
+                        .subscribe(Some((hub.epoch(), 0)))
+                        .events;
+                    let asks: Vec<_> = evs.iter().filter(|e| e["type"] == "permission").collect();
+                    if asks.len() == n {
+                        let p = asks[n - 1].clone();
+                        let session = p["options"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|o| o["reply"] == "session")
+                            .cloned();
+                        hub.answer(
+                            "ses_aw",
+                            p["id"].as_str().unwrap(),
+                            Answer::Permission(Reply::Session(None)),
+                            &Device {
+                                id: "d".into(),
+                                name: "Phone".into(),
+                            },
+                        )
+                        .unwrap();
+                        return session;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                panic!("the prompt never reached the phone");
+            })
+        };
+        let answering = phone(1);
+        {
+            let _mark = crate::permission::exact_session_grant(true);
+            gate.assert(&req(cmd)).unwrap();
+        }
+        let offered = answering.join().unwrap().expect("offered for this session");
+        assert_eq!(
+            offered["label"],
+            format!("Yes, for this session: external_directory: {cmd}")
+        );
+        {
+            let _mark = crate::permission::exact_session_grant(true);
+            gate.assert(&req(cmd)).unwrap();
+        }
+        assert_eq!(*terminal.0.lock().unwrap(), 1, "not asked again");
+        // A different command is asked.
+        let other = cmd.replace("docs", "all");
+        let answering = phone(2);
+        {
+            let _mark = crate::permission::exact_session_grant(true);
+            gate.assert(&req(&other)).unwrap();
+        }
+        answering.join().unwrap();
+        assert_eq!(*terminal.0.lock().unwrap(), 2);
+        // Unmarked, nothing offers it.
+        let answering = phone(3);
+        gate.assert(&req("CDPATH=/w cd sub && make $X")).unwrap();
+        assert!(answering.join().unwrap().is_none());
+        hub.release("ses_aw");
+    }
+
     /// D112 amends D108: a Claude Code prompt it suggests nothing for
     /// reaches the phone with an empty save and no "always"; a "session"
     /// answer saves nothing, and "always" is refused.

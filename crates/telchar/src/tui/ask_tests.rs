@@ -25,6 +25,7 @@ fn telchars_own_ask_offers_the_rule_for_this_project() {
         req: &r,
         relayed: false,
         peer: false,
+        as_written: false,
     };
     assert_eq!(
         labels(&s.options(true)),
@@ -39,6 +40,7 @@ fn telchars_own_ask_offers_the_rule_for_this_project() {
         req: &none,
         relayed: false,
         peer: false,
+        as_written: false,
     };
     assert_eq!(labels(&s.options(true)), ["Yes", "No"]);
 }
@@ -52,6 +54,7 @@ fn a_peer_ask_offers_for_this_session() {
         req: &r,
         relayed: false,
         peer: true,
+        as_written: false,
     };
     let opts = s.options(true);
     assert_eq!(
@@ -73,6 +76,7 @@ fn a_claude_code_prompt_offers_only_its_own_suggestions() {
             req: &r,
             relayed: true,
             peer,
+            as_written: false,
         };
         assert_eq!(labels(&s.options(true)), ["Yes", "No"], "peer {peer}");
         assert!(s.remember().is_none());
@@ -86,6 +90,7 @@ fn a_claude_code_prompt_offers_only_its_own_suggestions() {
         req: &r,
         relayed: true,
         peer: false,
+        as_written: false,
     };
     let opts = own.options(true);
     assert_eq!(
@@ -97,6 +102,7 @@ fn a_claude_code_prompt_offers_only_its_own_suggestions() {
         req: &r,
         relayed: true,
         peer: true,
+        as_written: false,
     };
     assert_eq!(
         peer.options(true)[1].rows,
@@ -114,6 +120,7 @@ fn a_claude_code_prompt_offers_only_its_own_suggestions() {
         req: &r,
         relayed: true,
         peer: false,
+        as_written: false,
     };
     assert_eq!(s.options(true)[1].rows, ["in this project: add folder /x"]);
 }
@@ -135,6 +142,7 @@ fn titles_name_the_kind_of_call() {
             req: &r,
             relayed,
             peer: false,
+            as_written: false,
         };
         assert_eq!(s.kind(), want, "{action}");
     }
@@ -146,6 +154,7 @@ fn titles_name_the_kind_of_call() {
         req: &sign,
         relayed: false,
         peer: false,
+        as_written: false,
     };
     assert_eq!(s.kind(), "Sign agent work");
 }
@@ -160,6 +169,7 @@ fn what_the_body_shows() {
         req: &r,
         relayed: true,
         peer: false,
+        as_written: false,
     };
     assert_eq!(s.what(), "Bash: ls");
     let r = req("Bash", &[], "Background agent \"x\" asks: Bash: ls");
@@ -167,6 +177,7 @@ fn what_the_body_shows() {
         req: &r,
         relayed: true,
         peer: false,
+        as_written: false,
     };
     assert_eq!(s.what(), "Background agent \"x\" asks: Bash: ls");
     let r = req("shell", &[], "Claude Code asks: x");
@@ -174,6 +185,7 @@ fn what_the_body_shows() {
         req: &r,
         relayed: false,
         peer: false,
+        as_written: false,
     };
     assert_eq!(s.what(), "Claude Code asks: x");
 }
@@ -201,6 +213,7 @@ fn records_say_what_was_answered() {
         req: &r,
         relayed: false,
         peer: false,
+        as_written: false,
     };
     let w = "$ cargo test -p parser";
     assert_eq!(
@@ -273,6 +286,7 @@ fn options_are_well_formed() {
             req: &r,
             relayed,
             peer,
+            as_written: false,
         };
         let opts = s.options(fits);
         assert!(opts.len() == 2 || opts.len() == 3, "{opts:?}");
@@ -312,6 +326,7 @@ fn records_are_one_bounded_line() {
         req: &r,
         relayed: false,
         peer: false,
+        as_written: false,
     };
     for _ in 0..500 {
         let what = text(&mut next, 400);
@@ -327,4 +342,59 @@ fn records_are_one_bounded_line() {
             assert!(line.chars().count() <= 200, "{line:?}");
         }
     }
+}
+
+/// #453: a request "always" saves nothing for, marked as allowed as
+/// written, offers "Yes, for this session" for the request itself, which
+/// answers "for this session" (never "always"), in your own turn and in
+/// another session's; unmarked, or a Claude Code prompt, only Yes and No.
+#[test]
+fn a_request_allowed_as_written_offers_for_this_session() {
+    let r = req("external_directory", &[], "CDPATH=/w cd sub && make");
+    for peer in [false, true] {
+        let s = Shape {
+            req: &r,
+            relayed: false,
+            peer,
+            as_written: true,
+        };
+        let opts = s.options(true);
+        assert_eq!(
+            labels(&opts),
+            [
+                "Yes",
+                "Yes, for this session: external_directory: CDPATH=/w cd sub && make",
+                "No"
+            ],
+            "peer {peer}"
+        );
+        assert_eq!(opts[1].pick, Pick::Remember);
+        assert!(s.session_only());
+        assert_eq!(
+            reply(Pick::Remember, s.session_only(), None),
+            Reply::Session(None)
+        );
+        let unmarked = Shape {
+            as_written: false,
+            ..s
+        };
+        assert_eq!(labels(&unmarked.options(true)), ["Yes", "No"]);
+    }
+    let relayed = Shape {
+        req: &r,
+        relayed: true,
+        peer: false,
+        as_written: true,
+    };
+    assert_eq!(labels(&relayed.options(true)), ["Yes", "No"]);
+    // A rule to save: option 2 is "always", as before.
+    let rule = req("shell", &["cargo test *"], "$ cargo test");
+    let s = Shape {
+        req: &rule,
+        relayed: false,
+        peer: false,
+        as_written: true,
+    };
+    assert!(!s.session_only());
+    assert!(s.options(true)[1].label.ends_with("(this project)"));
 }
