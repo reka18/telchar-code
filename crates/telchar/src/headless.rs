@@ -126,6 +126,9 @@ pub(crate) struct Opts {
     /// Where it says whether it got on tailbus, for the dashboard (#426,
     /// [`telchar_core::agents::TailbusStatus`]).
     pub tailbus_status: Option<PathBuf>,
+    /// Where it says why its last request failed, for the dashboard
+    /// (#451, [`telchar_core::agents::Failure`]).
+    pub last_failure: Option<PathBuf>,
 }
 
 /// A `telchar headless` agent with repositories (D110), as `telchar
@@ -393,6 +396,10 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
     if let Some(p) = tb_status {
         telchar_core::agents::clear_tailbus_status(p);
     }
+    // What went wrong before is old news too (#451).
+    if let Some(p) = opts.last_failure.as_deref() {
+        telchar_core::agents::clear_failure(p);
+    }
     let tb_name = if opts.tailbus {
         match tailbus_name(&name) {
             Ok(n) => Some(n),
@@ -539,6 +546,7 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
     let carry = Carry {
         b: local.clone(),
         tb: opener.tailbus.clone(),
+        failures: opts.last_failure.clone(),
     };
     log(format!(
         "{} as {name} in {} (session {}, model {})",
@@ -1826,6 +1834,7 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
         Ok(s) => s,
         Err(e) => {
             log(format!("{} failed: {e:#}", m.id()));
+            c.failed(&format!("{} from {}: {e:#}", m.id(), m.from()));
             finish(wt);
             refuse(
                 c,
@@ -1889,6 +1898,7 @@ async fn run_turn(
         log(read_already(m));
         return Ended::Done(());
     }
+    let started = std::time::SystemTime::now();
     let mut sink = Quiet;
     asks.begin(m);
     let cancels = asks.cancels();
@@ -1913,9 +1923,15 @@ async fn run_turn(
     asks.end();
     match ended {
         Ended::Done(r) => {
-            if let Err(e) = r {
-                let e = crate::claude_setup::without_terminal(e);
-                log(format!("{} failed: {e:#}", m.id()));
+            match r {
+                Err(e) => {
+                    let e = crate::claude_setup::without_terminal(e);
+                    log(format!("{} failed: {e:#}", m.id()));
+                    // Its sender was answered why (the session's
+                    // `request_failed`); the dashboard says so too (#451).
+                    c.failed(&format!("{} from {}: {e:#}", m.id(), m.from()));
+                }
+                Ok(()) => c.went_well(started),
             }
             c.ack(m).await;
             cancels.forget(m.carrier(), m.id());

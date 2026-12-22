@@ -110,6 +110,7 @@ pub async fn run(l: Launch) -> i32 {
         // (#426), and where it says whether it got on.
         tailbus_home: Some(l.tailbus_home.clone()),
         tailbus_status: Some(l.tailbus_status.clone()),
+        last_failure: Some(l.last_failure.clone()),
     };
     // `prepare` went to the folder; its read-only setting is set already.
     let cwd = match l.cwd.canonicalize() {
@@ -118,6 +119,7 @@ pub async fn run(l: Launch) -> i32 {
             let why = format!("{}: {e}", l.cwd.display());
             log(&why);
             stopped_off_tailbus(&l, &why);
+            stopped(&l, &why);
             return 1;
         }
     };
@@ -126,8 +128,20 @@ pub async fn run(l: Launch) -> i32 {
         Err(e) => {
             log(format!("{e:#}"));
             stopped_off_tailbus(&l, &format!("{e:#}"));
+            stopped(&l, &format!("{e:#}"));
             1
         }
+    }
+}
+
+/// An agent that stops on a failure says why where the dashboard looks
+/// (#451), not only in its log.
+fn stopped(l: &Launch, why: &str) {
+    let f = agents::Failure::Stopped {
+        reason: why.to_string(),
+    };
+    if let Err(e) = agents::write_failure(&l.last_failure, &f) {
+        log(format!("couldn't note why it stopped: {e}"));
     }
 }
 

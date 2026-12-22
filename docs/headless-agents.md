@@ -48,7 +48,14 @@ fingerprint, and, while it runs, its state and how many of its requests
 run and wait (`working · 2 running · 1 queued`, or `idle`, a count
 without its limit, from its entry on the local bus). A listed repository whose folder is gone, or that no longer
 passes the [checks](#its-repositories), is shown on the row as a warning
-(`! lib missing`); the agent keeps running. The keys:
+(`! lib missing`); the agent keeps running. When a request's turn
+failed (a model its provider refuses, say), or the agent stopped on a
+failure, its row says so too, cut short, as the agent says it:
+`! a request failed: REQUEST from SENDER: WHY (l shows its log)` or
+`! it stopped: WHY`. The request's sender was answered with the same
+reason (*The session couldn't finish this request: …*). It's gone once a
+request that started after it ends well, and when the agent is saved
+or starts again. The keys:
 
 | Key | What it does |
 |---|---|
@@ -66,7 +73,10 @@ passes the [checks](#its-repositories), is shown on the row as a warning
 One screen per step. Esc goes back a screen (on the first, it leaves),
 and nothing of the agent's is written until you press Enter on the
 last. Changing an agent, each screen shows its answers; its name can't
-change.
+change. A text field that shows a value (its answer, or one offered,
+such as the gateway's URL, a repository's name or the git name) has it
+selected: typing replaces it, Backspace removes it, → keeps it to edit
+at its end, and Enter keeps it as it is.
 
 **Leaving, and its draft.** Once you've given answers, no single key
 leaves: Ctrl-C on any screen, and Esc on the first, ask *Leave without
@@ -199,11 +209,33 @@ asked as usual.
      current $VAR" in its store is offered last, as a choice: a copy,
      which changing the variable later doesn't change;
    - then the model, newest first (type to narrow the list, or type an
-     id when none is listed), and that model's own effort levels. When
-     the list couldn't be had, the screen says why and offers *re-enter
-     the key*, *try again* and *type the model's id*; nothing typed or
-     pasted goes in as the model until you choose the last;
-   - for Bifrost, with a key given here and no `openaiBaseURL` set, its
+     id when none is listed), and that model's own effort levels. A
+     gateway's list is fetched with the key given on the key step, or,
+     changing an agent and keeping its sign-in, with the key in its own
+     auth store. When the list couldn't be had, the screen says why and
+     offers *re-enter the key*, *try again* and *type the model's id*;
+     nothing typed or pasted goes in as the model until you choose the
+     last, which shows the current id selected (typing replaces it,
+     Enter keeps it). A typed id is checked before it's taken. On a
+     gateway: against its list when it can be fetched, else with one
+     small request (one token) where the agent's requests for that model
+     go (its own `api` honoured). An id the gateway refuses (its key may
+     not use the model, or it has no such model) isn't taken: the step
+     says what the gateway answered, and the id is selected to type
+     over. A refused key (a 401, or a 403 about the key) isn't taken
+     either, and the step says to re-enter the key. Another provider's
+     id is checked against Telchar's own list of its models, which is
+     no answer from the provider: an id on it, or the model the agent
+     runs now, is taken as checked, and any other is taken unchecked.
+     When an id can't be checked (an id that list lacks, no list, the
+     gateway busy or unreachable, a 400 about the request itself), it's
+     taken, and the step and the review say plainly that it wasn't
+     checked, with the id in full; a resumed draft keeps saying so. A
+     model given in an `--answers` file is checked the same way before
+     the review: one refused stops at the model step with what the
+     provider said;
+   - for Bifrost, with a key (given here, or the one it has) and no
+     `openaiBaseURL` set, its
      API route: the wizard sends the chosen model one small request (one
      token) on each route, `unified` (`<URL>/v1`) and `openai`
      (`<URL>/openai/v1`). The one that answers alone is used, and the
@@ -379,6 +411,7 @@ Each agent lives in `agents/NAME` in Telchar's data folder
 | `workspace/` | Where it works when it has no repositories. |
 | `worktrees/` | Git worktrees of its repositories, one per task, each on a branch of its own: `worktrees/REPO/TASK`, `REPO` being the repository's name in its list. (An agent saved by an older Telchar made them directly in `worktrees/`; `telchar headless sign` finds both.) |
 | `agent.log` | Its service's output. |
+| `last-failure.json` | Why its last request's turn failed, or why it stopped, for the dashboard; removed once a request that started after it ends well, and when it is saved or starts. |
 
 Every folder is readable only by you (0700) and every file too (0600).
 Telchar never writes any of it through a symlink: each folder must be a

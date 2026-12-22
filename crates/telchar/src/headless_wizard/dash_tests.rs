@@ -676,3 +676,76 @@ fn rows_show_whether_an_agent_got_on_tailbus_and_why_not() {
     sys.start("worker").unwrap();
     assert_eq!(agents::read_tailbus_status(&status), None);
 }
+
+/// #451: what last went wrong for an agent shows on its row, not only in
+/// agent.log: a request whose model the gateway refused (its control
+/// characters made safe, cut short), or why it stopped; nothing said is
+/// nothing shown, and starting it forgets it.
+#[test]
+fn rows_show_why_a_request_failed_or_the_agent_stopped() {
+    let w = world();
+    let m = Manager::default();
+    let a = answers(&w, "worker");
+    agents::save(&w.root, &a, SaveMode::New, &user(&w)).unwrap();
+    let layout = Layout::new(&w.root, "worker").unwrap();
+    let spec = agent_service::Spec::for_agent(&a, &layout, dirs(&w)).unwrap();
+    agent_service::install(&w.places, &spec, &m).unwrap();
+    m.running.lock().unwrap().push("worker".into());
+    let sys = agents_in(&w, &m);
+    assert!(!text(&Dash::new(&sys)).contains("failed"));
+    let file = layout.last_failure();
+    let refused = "msg_1 from asker: HTTP 403: Model 'fireworks/glm-5.3fireworks/glm-5.3' is not allowed for this key\n\x1b[31m";
+    agents::write_failure(
+        &file,
+        &agents::Failure::Request {
+            reason: refused.into(),
+        },
+    )
+    .unwrap();
+    let shown = text(&Dash::new(&sys));
+    let row = shown.lines().find(|l| l.contains("worker")).unwrap();
+    assert!(
+        row.contains("! a request failed: msg_1 from asker: HTTP 403: Model 'fireworks/glm-5.3fireworks/glm-5.3' is not allowed"),
+        "{shown}"
+    );
+    assert!(row.contains("(l shows its log)"), "{row}");
+    assert!(!shown.contains('\x1b'), "{shown}");
+    // Cut short on the row.
+    agents::write_failure(
+        &file,
+        &agents::Failure::Request {
+            reason: "y".repeat(500),
+        },
+    )
+    .unwrap();
+    let shown = text(&Dash::new(&sys));
+    let row = shown
+        .lines()
+        .find(|l| l.contains("a request failed"))
+        .unwrap();
+    let reason = row
+        .split("a request failed: ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(" (l shows its log)");
+    assert_eq!(reason.chars().count(), REASON_CHARS + 1, "{row}");
+    assert!(reason.ends_with('…'), "{row}");
+    // A stopped agent says why it stopped.
+    m.running.lock().unwrap().clear();
+    agents::write_failure(
+        &file,
+        &agents::Failure::Stopped {
+            reason: "unknown model bifrost/nope".into(),
+        },
+    )
+    .unwrap();
+    let shown = text(&Dash::new(&sys));
+    assert!(
+        shown.contains("! it stopped: unknown model bifrost/nope"),
+        "{shown}"
+    );
+    // Starting it forgets it.
+    let mut sys = agents_in(&w, &m);
+    sys.start("worker").unwrap();
+    assert_eq!(agents::read_failure(&file), None);
+}

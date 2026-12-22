@@ -157,9 +157,34 @@ impl Tailbus {
 pub(crate) struct Carry {
     pub(crate) b: Option<bus::Bus>,
     pub(crate) tb: Option<Tailbus>,
+    /// Where the agent says why its last request failed, for the
+    /// dashboard (#451).
+    pub(crate) failures: Option<std::path::PathBuf>,
 }
 
 impl Carry {
+    /// Say a request's turn failed, and why, where the dashboard looks
+    /// (#451); a failure to say it is logged, never fatal.
+    pub(crate) fn failed(&self, reason: &str) {
+        if let Some(p) = &self.failures {
+            let f = telchar_core::agents::Failure::Request {
+                reason: reason.to_string(),
+            };
+            if let Err(e) = telchar_core::agents::write_failure(p, &f) {
+                crate::headless::log(format!("couldn't note that a request failed: {e}"));
+            }
+        }
+    }
+
+    /// A turn that started at `started` ended well: a failure said
+    /// before it started is old news (#451); one a request running beside
+    /// it said since stays.
+    pub(crate) fn went_well(&self, started: std::time::SystemTime) {
+        if let Some(p) = &self.failures {
+            telchar_core::agents::clear_failure_before(p, started);
+        }
+    }
+
     pub(crate) fn bus(&self) -> Option<&bus::Bus> {
         self.b.as_ref()
     }
@@ -534,6 +559,42 @@ pub(crate) fn route_tailbus(
 mod tests {
     use super::Recent;
 
+    /// #451: a request's failed turn is said where the dashboard looks,
+    /// and a turn that ends well forgets it; with nowhere to say it
+    /// (not a `telchar headless` agent), nothing is written.
+    #[test]
+    fn a_failed_turn_is_noted_for_the_dashboard_and_a_good_one_clears_it() {
+        use telchar_core::agents::{read_failure, Failure};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(telchar_core::agents::LAST_FAILURE);
+        let c = super::Carry {
+            b: None,
+            tb: None,
+            failures: Some(file.clone()),
+        };
+        let why = "msg_1 from asker: HTTP 403: Model 'x' is not allowed";
+        c.failed(why);
+        assert_eq!(
+            read_failure(&file),
+            Some(Failure::Request { reason: why.into() })
+        );
+        // A turn that started before the failure was said (one running
+        // beside it) leaves it.
+        c.went_well(std::time::SystemTime::UNIX_EPOCH);
+        assert!(read_failure(&file).is_some(), "said since that turn began");
+        // One that started after: cleared.
+        c.went_well(std::time::SystemTime::now());
+        assert_eq!(read_failure(&file), None);
+        let none = super::Carry {
+            b: None,
+            tb: None,
+            failures: None,
+        };
+        none.failed(why);
+        none.went_well(std::time::SystemTime::now());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn recent_keeps_the_last_few_thousand() {
         let mut r: Recent<()> = Recent::default();
@@ -569,6 +630,7 @@ mod tests {
                 answered,
                 awaited: Default::default(),
             }),
+            failures: None,
         };
         (c, dir)
     }

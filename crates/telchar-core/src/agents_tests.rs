@@ -739,6 +739,8 @@ fn claude_codes_entries_are_the_same_whatever_agents_there_are() {
         format!("{r}/me/agent.log"),
         // What it says about tailbus, which the dashboard shows (#426).
         format!("{r}/me/tailbus-status.json"),
+        // Why its last request failed, which the dashboard shows (#451).
+        format!("{r}/me/last-failure.json"),
         format!("{r}/me/home"),
         format!("{r}/me/home/*"),
         format!("{r}/me/secrets"),
@@ -3400,6 +3402,7 @@ fn the_launch_carries_the_users_tailbus_folder() {
     assert_eq!(r.tailbus_home, PathBuf::from("/u/tailbus"));
     assert!(!r.tailbus_home.starts_with(l.home()));
     assert_eq!(r.tailbus_status, l.dir().join(TAILBUS_STATUS));
+    assert_eq!(r.last_failure, l.dir().join(LAST_FAILURE));
 }
 
 /// #426: `telchar __agent` uses the tailbus folder its service names; a
@@ -3454,6 +3457,42 @@ fn the_tailbus_status_round_trips() {
         std::fs::remove_file(&p).unwrap();
         std::os::unix::fs::symlink(&target, &p).unwrap();
         assert_eq!(read_tailbus_status(&p), None, "never through a symlink");
+    }
+}
+
+/// #451: what the agent says went wrong is read back, kept next to its
+/// launch; nothing, a file that isn't one, or a symlink reads as nothing,
+/// and clearing it forgets it.
+#[test]
+fn the_last_failure_round_trips() {
+    let w = world();
+    let l = Layout::new(&w.root, "plain").unwrap();
+    std::fs::create_dir_all(l.dir()).unwrap();
+    let p = l.last_failure();
+    assert_eq!(p, l.dir().join(LAST_FAILURE));
+    assert_eq!(read_failure(&p), None);
+    for f in [
+        Failure::Request {
+            reason: "HTTP 403: Model 'x' is not allowed".into(),
+        },
+        Failure::Stopped {
+            reason: "no such model".into(),
+        },
+    ] {
+        write_failure(&p, &f).unwrap();
+        assert_eq!(read_failure(&p), Some(f));
+    }
+    clear_failure(&p);
+    assert_eq!(read_failure(&p), None);
+    std::fs::write(&p, "not json").unwrap();
+    assert_eq!(read_failure(&p), None);
+    #[cfg(unix)]
+    {
+        let target = w.root.join("elsewhere-failure.json");
+        std::fs::write(&target, br#"{"what":"request","reason":"x"}"#).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(&target, &p).unwrap();
+        assert_eq!(read_failure(&p), None, "never through a symlink");
     }
 }
 

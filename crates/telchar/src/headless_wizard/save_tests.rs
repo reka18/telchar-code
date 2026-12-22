@@ -315,6 +315,14 @@ async fn changing_an_agent_restarts_its_service_and_keeps_its_sign_in() {
     let before = std::fs::read(&auth).unwrap();
     assert!(String::from_utf8_lossy(&before).contains(TOKEN));
     r.cmds.lock().unwrap().clear();
+    // What went wrong before (#451) is gone once it's saved and restarted.
+    agents::write_failure(
+        &s.layout.last_failure(),
+        &agents::Failure::Request {
+            reason: "HTTP 403".into(),
+        },
+    )
+    .unwrap();
     let mut a = s.answers.clone();
     a.read_only = true;
     a.steps = Some(9);
@@ -329,6 +337,7 @@ async fn changing_an_agent_restarts_its_service_and_keeps_its_sign_in() {
     };
     run(&w, &r, no_gpg(), &plan).await.unwrap();
     assert!(agents::load(&w.root, "worker").unwrap().read_only);
+    assert_eq!(agents::read_failure(&s.layout.last_failure()), None);
     assert_eq!(std::fs::read(&auth).unwrap(), before, "its sign-in is kept");
     let cmds = r.cmds.lock().unwrap().clone();
     let mut want: Vec<String> = w
