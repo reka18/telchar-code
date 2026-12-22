@@ -2460,6 +2460,13 @@ fn the_files_limit_is_raised_never_lowered() {
     assert_eq!(gateway::files_target(256, 256, 4096), None);
     assert_eq!(gateway::files_target(4096, 8192, 4096), None);
     assert_eq!(gateway::files_target(10240, u64::MAX, 4096), None);
+    // A gateway asks for as many as it may (#438): on macOS OPEN_MAX.
+    assert_eq!(
+        gateway::files_target(256, u64::MAX, gateway::FILES_LIMIT),
+        Some(gateway::FILES_LIMIT)
+    );
+    #[cfg(target_os = "macos")]
+    assert_eq!(gateway::FILES_LIMIT, 10240);
 }
 
 /// Out of file descriptors (#413), in a child process of its own so the
@@ -2483,9 +2490,48 @@ fn out_of_file_descriptors_the_gateway_runs_on_and_logs_its_stop() {
         println!("CHILD-OK");
         return;
     }
+    in_child(NAME, CHILD);
+}
+
+/// Out of file descriptors on macOS, listing the network interfaces (as
+/// iroh's network monitor does on every network change) returns instead of
+/// crashing (#438): netdev before 0.48.1 couldn't open the
+/// SystemConfiguration file then and fell back to an Apple call that
+/// dereferences null (SIGSEGV); 0.48.1 skips that fallback when out of
+/// descriptors (shellrow/netdev#202). In a child process of its own.
+#[cfg(target_os = "macos")]
+#[test]
+fn out_of_file_descriptors_listing_the_interfaces_doesnt_crash() {
+    const NAME: &str =
+        "remote::remote_tests::out_of_file_descriptors_listing_the_interfaces_doesnt_crash";
+    const CHILD: &str = "TELCHAR_TEST_EMFILE_NETDEV_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let (_, hard) = gateway::files_limit().unwrap();
+        let low = libc::rlimit {
+            rlim_cur: 128,
+            rlim_max: hard as libc::rlim_t,
+        };
+        // SAFETY: setrlimit only reads the struct; this is the child process.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+        let taken = std::sync::Mutex::new(Vec::new());
+        Exhaust::take_all(&taken);
+        assert!(std::fs::File::open("/dev/null").is_err());
+        for _ in 0..3 {
+            assert!(!netdev::get_interfaces().is_empty());
+        }
+        drop(taken);
+        println!("CHILD-OK");
+        return;
+    }
+    in_child(NAME, CHILD);
+}
+
+/// Run the test `name` again in a child process with `var` set, and check
+/// it passed: its exit status is in the failure (a crash shows as a signal).
+fn in_child(name: &str, var: &str) {
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(var, "1")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()

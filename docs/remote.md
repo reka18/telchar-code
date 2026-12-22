@@ -270,7 +270,7 @@ fields (a value with spaces is quoted):
 
 | Line | Fields |
 |---|---|
-| `started` | `version`, `files` (how many files and sockets it may have open at once: it raises its own limit to 4096, or its hard limit when that's lower), `bound`: the addresses it bound. |
+| `started` | `version`, `files` (how many files and sockets it may have open at once: it raises its own limit to its hard limit, at most 10240 on macOS and 4096 elsewhere), `bound`: the addresses it bound. |
 | `port_changed` | `detail`: the old and new ports, and why. |
 | `relay` | `home`: its home relay, or `none`. |
 | `connect` | `id` (the device's short id), `alpn` (`remote` or `pair`), `path`: `direct:<address>` or `relay:<url>`. For paired devices, and pairings while a code is live. |

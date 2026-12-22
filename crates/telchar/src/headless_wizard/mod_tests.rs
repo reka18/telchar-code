@@ -361,3 +361,504 @@ async fn an_anthropic_model_skips_the_route_probe() {
     assert!(tried.is_empty(), "{tried:?}");
     assert!(seen.lock().unwrap().is_empty(), "nothing sent");
 }
+
+// ----- #451: the agent's own key; a typed model id, checked ---------------
+
+/// Changing an agent (its sign-in kept): the gateway's models are listed
+/// with the key in its own auth store, not "only with a new key"; a new
+/// key wins; none saved, or none given, says what to do.
+#[tokio::test]
+async fn the_gateway_is_listed_with_the_key_the_agent_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("agents");
+    let layout = agents::Layout::new(&root, "worker").unwrap();
+    let auth = telchar_core::home::auth_file(&layout.home());
+    std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    assert_eq!(saved_key(&root, "worker", "bifrost"), None);
+    let e = gateway_key(&save::Cred::Keep, || saved_key(&root, "worker", "bifrost")).unwrap_err();
+    assert!(e.contains("re-enter the key"), "{e}");
+    telchar_core::auth::set_in(&auth, "bifrost", "vk-saved-SECRET").unwrap();
+    let key = gateway_key(&save::Cred::Keep, || saved_key(&root, "worker", "bifrost")).unwrap();
+    assert_eq!(key, "vk-saved-SECRET");
+    let new = save::Cred::Key(crate::cli::Secret("vk-new".into()));
+    assert_eq!(
+        gateway_key(&new, || panic!("not read with a new key")).unwrap(),
+        "vk-new"
+    );
+    assert!(gateway_key(&save::Cred::None, || None)
+        .unwrap_err()
+        .contains("enter one"));
+    // That key lists the gateway's models.
+    let (url, _) = listing_gateway("vk-saved-SECRET");
+    let m = gateway_models(&gateway_config(dir.path(), &url), &key)
+        .await
+        .unwrap();
+    assert!(m.iter().any(|m| m.id == "fireworks/glm-5.3"), "{m:?}");
+    // Another key is refused there: the saved key is what was sent.
+    assert!(
+        gateway_models(&gateway_config(dir.path(), &url), "vk-other")
+            .await
+            .unwrap_err()
+            .contains("refused this key")
+    );
+}
+
+/// A gateway that lists `fireworks/glm-5.3` only for virtual key `key`,
+/// and refuses any other key. Its address, and the request lines
+/// it was sent.
+fn listing_gateway(key: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap_or(0);
+            let mut authorized = false;
+            loop {
+                let mut l = String::new();
+                if reader.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                    break;
+                }
+                // The virtual key, in Bifrost's header.
+                if l.to_ascii_lowercase().starts_with("x-bf-vk:") && l.trim_end().ends_with(key) {
+                    authorized = true;
+                }
+            }
+            kept.lock().unwrap().push(first.trim().to_string());
+            let (status, body) = if authorized {
+                (
+                    "200 OK",
+                    r#"{"data":[{"id":"fireworks/glm-5.3","object":"model"}]}"#,
+                )
+            } else {
+                ("401 Unauthorized", r#"{"error":{"message":"no such key"}}"#)
+            };
+            let mut s = stream;
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (base, seen)
+}
+
+/// A typed id, when the list can't be had: one small request (one
+/// token) where the agent's requests go. The gateway's refusal of the
+/// model (the issue's 403) refuses it, with what it said and never the
+/// key; an answer takes it; a refused route, a 400 about the request, a
+/// 429 or an unreachable gateway leave it unchecked, saying why.
+#[tokio::test]
+async fn a_typed_id_is_tried_with_one_small_request() {
+    use wizard::ModelCheck;
+    let dir = tempfile::tempdir().unwrap();
+    let model = "fireworks/glm-5.3fireworks/glm-5.3";
+    let not_allowed = (
+        "403 Forbidden",
+        r#"{"error":{"type":"forbidden","message":"Model 'fireworks/glm-5.3fireworks/glm-5.3' is not allowed for virtual key sk-SECRET"}}"#,
+    );
+    let (url, seen) = route_gateway(not_allowed, OK);
+    match probe_model(&gateway_config(dir.path(), &url), "sk-SECRET", model).await {
+        ModelCheck::Refused(why) => {
+            assert!(why.starts_with("HTTP 403: Model '"), "{why}");
+            assert!(why.contains("is not allowed"), "{why}");
+            assert!(!why.contains("SECRET"), "{why}");
+        }
+        c => panic!("{c:?}"),
+    }
+    let sent = seen.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "one request: {sent:?}");
+    let v: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(
+        (v["model"].as_str(), v["max_tokens"].as_u64()),
+        (Some(model), Some(1))
+    );
+    // An unknown model (404 with an API error): refused too.
+    let (url, _) = route_gateway(
+        (
+            "404 Not Found",
+            r#"{"error":{"type":"not_found","message":"model not found"}}"#,
+        ),
+        OK,
+    );
+    assert!(matches!(
+        probe_model(&gateway_config(dir.path(), &url), "k", "openai/nope").await,
+        ModelCheck::Refused(_)
+    ));
+    // Answered.
+    let (url, _) = route_gateway(OK, NOT_HERE);
+    assert_eq!(
+        probe_model(&gateway_config(dir.path(), &url), "k", "openai/gpt-x").await,
+        ModelCheck::Answered
+    );
+    // Can't say: each is unchecked, with why.
+    for (answer, says) in [
+        (NOT_HERE, "serves inference only"),
+        (
+            (
+                "400 Bad Request",
+                r#"{"error":{"type":"invalid_request","message":"max_tokens too small"}}"#,
+            ),
+            "HTTP 400: max_tokens too small",
+        ),
+        (
+            (
+                "429 Too Many Requests",
+                r#"{"error":{"type":"rate_limit","message":"slow down"}}"#,
+            ),
+            "HTTP 429: slow down",
+        ),
+    ] {
+        let (url, _) = route_gateway(answer, OK);
+        match probe_model(&gateway_config(dir.path(), &url), "k", "openai/gpt-x").await {
+            ModelCheck::Unchecked(why) => assert!(why.contains(says), "{why}"),
+            c => panic!("{says}: {c:?}"),
+        }
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    match probe_model(
+        &gateway_config(dir.path(), &url),
+        "sk-SECRET",
+        "openai/gpt-x",
+    )
+    .await
+    {
+        ModelCheck::Unchecked(why) => {
+            assert!(why.starts_with("couldn't reach the gateway"), "{why}");
+            assert!(!why.contains("SECRET"), "{why}");
+        }
+        c => panic!("{c:?}"),
+    }
+    // An Anthropic model goes on another surface: unchecked, nothing sent.
+    let (url, seen) = route_gateway(OK, OK);
+    assert!(matches!(
+        probe_model(&gateway_config(dir.path(), &url), "k", "anthropic/claude-x").await,
+        ModelCheck::Unchecked(_)
+    ));
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// How a programmable fake gateway answers a request: from its path, the
+/// virtual key sent (`x-bf-vk`, empty when none) and its body, a status
+/// line and a body.
+type Handler = dyn Fn(&str, &str, &str) -> (String, String) + Send + Sync;
+
+/// A fake gateway answering with `h`. Its address, and the paths it was
+/// sent.
+fn gateway_with(
+    h: std::sync::Arc<Handler>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap_or(0);
+            let (mut length, mut key) = (0usize, String::new());
+            loop {
+                let mut l = String::new();
+                if reader.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                    break;
+                }
+                let lower = l.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+                if lower.starts_with("x-bf-vk:") {
+                    key = l["x-bf-vk:".len()..].trim().to_string();
+                }
+            }
+            let mut body = vec![0u8; length];
+            let _ = reader.read_exact(&mut body);
+            let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+            kept.lock().unwrap().push(path.clone());
+            let (status, text) = h(&path, &key, &String::from_utf8_lossy(&body));
+            let mut s = stream;
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    (base, seen)
+}
+
+const SAVED_KEY: &str = "vk-saved-SECRET";
+
+/// A gateway that knows only [`SAVED_KEY`] (any other, or none, is a
+/// 401), lists `fireworks/glm-5.3` when `lists`, else fails its list, and
+/// answers a chat request to that model, refusing any other model.
+fn strict_gateway(lists: bool) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    gateway_with(std::sync::Arc::new(
+        move |path: &str, key: &str, body: &str| {
+            let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+            if key != SAVED_KEY {
+                return s(
+                    "401 Unauthorized",
+                    r#"{"error":{"type":"auth","message":"invalid virtual key"}}"#,
+                );
+            }
+            if path.split('?').next().unwrap_or(path).ends_with("/models") {
+                return if lists {
+                    s(
+                        "200 OK",
+                        r#"{"data":[{"id":"fireworks/glm-5.3","object":"model"}]}"#,
+                    )
+                } else {
+                    s(
+                        "500 Internal Server Error",
+                        r#"{"error":{"message":"list unavailable"}}"#,
+                    )
+                };
+            }
+            if body.contains("\"fireworks/glm-5.3\"") {
+                s(
+                    "200 OK",
+                    r#"{"choices":[{"message":{"role":"assistant","content":"ready"}}]}"#,
+                )
+            } else {
+                s(
+                    "403 Forbidden",
+                    r#"{"error":{"type":"forbidden","message":"Model is not allowed for this virtual key"}}"#,
+                )
+            }
+        },
+    ))
+}
+
+/// A `Real` over a scratch agents' folder, with agent `worker`'s gateway
+/// key saved in its own auth store.
+fn real_with_saved_key(dir: &Path, user: agents::UserSetup) -> Real {
+    let root = dir.join("agents");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let layout = agents::Layout::new(&root, "worker").unwrap();
+    let auth = telchar_core::home::auth_file(&layout.home());
+    std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    telchar_core::auth::set_in(&auth, "bifrost", SAVED_KEY).unwrap();
+    Real::for_test(&root, &home, user)
+}
+
+fn on_gateway(name: &str, url: &str, model: Option<&str>) -> Answers {
+    let mut a = Answers::new(name);
+    a.provider = Some("bifrost".into());
+    a.base_url = Some(url.to_string());
+    a.model = model.map(str::to_string);
+    a
+}
+
+/// #451, through the real backend: changing an agent and keeping its
+/// sign-in, its models, its routes and a typed id's check all go with the
+/// key in its auth store, against a gateway that refuses any other key;
+/// an agent with none saved, or a wrong new key, is told so.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_real_backend_lists_probes_and_checks_with_the_saved_key() {
+    use save::Cred;
+    use wizard::ModelCheck;
+    let dir = tempfile::tempdir().unwrap();
+    let real = real_with_saved_key(dir.path(), agents::UserSetup::default());
+    let (url, _) = strict_gateway(true);
+    let a = on_gateway("worker", &url, None);
+    let rows = real.models(&a, &Cred::Keep).unwrap();
+    assert!(rows.iter().any(|r| r.id == "fireworks/glm-5.3"), "{rows:?}");
+    // No key saved: what to do.
+    let e = real
+        .models(&on_gateway("other", &url, None), &Cred::Keep)
+        .unwrap_err();
+    assert!(e.contains("re-enter the key"), "{e}");
+    // A wrong new key: the gateway's refusal.
+    let wrong = Cred::Key(crate::cli::Secret("vk-wrong".into()));
+    let e = real.models(&a, &wrong).unwrap_err();
+    assert!(e.contains("refused this key"), "{e}");
+    // Its routes, tried with the saved key: both answer.
+    let a = on_gateway("worker", &url, Some("fireworks/glm-5.3"));
+    let routes = real.routes(&a, &Cred::Keep);
+    assert_eq!(routes.len(), 2, "{routes:?}");
+    assert!(routes.iter().all(|(_, r)| r.is_ok()), "{routes:?}");
+    // The check: listed; a model the list lacks is refused (the gateway's
+    // own answer).
+    assert_eq!(real.check_model(&a, &Cred::Keep), ModelCheck::Listed);
+    let nope = on_gateway("worker", &url, Some("fireworks/nope"));
+    assert!(matches!(
+        real.check_model(&nope, &Cred::Keep),
+        ModelCheck::Refused(_)
+    ));
+    // A wrong key: a key problem, not the model's.
+    match real.check_model(&a, &wrong) {
+        ModelCheck::KeyRefused(why) => assert!(why.contains("401"), "{why}"),
+        c => panic!("{c:?}"),
+    }
+}
+
+/// #451, through the real backend: no list, so one small request with the
+/// saved key decides.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_real_backend_checks_by_request_when_the_list_fails() {
+    use save::Cred;
+    use wizard::ModelCheck;
+    let dir = tempfile::tempdir().unwrap();
+    let real = real_with_saved_key(dir.path(), agents::UserSetup::default());
+    let (url, seen) = strict_gateway(false);
+    let a = on_gateway("worker", &url, Some("fireworks/glm-5.3"));
+    assert_eq!(real.check_model(&a, &Cred::Keep), ModelCheck::Answered);
+    let paths: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| p.split('?').next().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        paths,
+        ["/v1/models", "/v1/chat/completions"],
+        "list, then probe"
+    );
+    let nope = on_gateway("worker", &url, Some("fireworks/nope"));
+    match real.check_model(&nope, &Cred::Keep) {
+        ModelCheck::Refused(why) => assert!(why.contains("not allowed"), "{why}"),
+        c => panic!("{c:?}"),
+    }
+}
+
+/// #451: off the gateway, Telchar's own catalog is no answer from the
+/// provider: an id it lacks (an answers file's new model, Claude Code's
+/// alias) is not checked, never refused; one it has, or the model the
+/// agent runs now, is listed.
+#[tokio::test(flavor = "multi_thread")]
+async fn off_the_gateway_an_id_the_catalog_lacks_is_unchecked_not_refused() {
+    use save::Cred;
+    use wizard::ModelCheck;
+    let dir = tempfile::tempdir().unwrap();
+    let user = agents::UserSetup {
+        providers: serde_json::from_value(json!({
+            "zz-local": {"name": "Local", "models": {"m1": {}}}
+        }))
+        .unwrap(),
+        ..Default::default()
+    };
+    let real = real_with_saved_key(dir.path(), user.clone());
+    // From an answers file, as `--answers` reads it.
+    let given = |model: &str| {
+        let mut a = Answers::new("someone");
+        a.provider = Some("zz-local".into());
+        a.model = Some(model.into());
+        let file = dir.path().join("answers.json");
+        std::fs::write(&file, serde_json::to_vec(&a).unwrap()).unwrap();
+        draft::answers_file(&file, "worker").unwrap()
+    };
+    assert_eq!(
+        real.check_model(&given("m1"), &Cred::Keep),
+        ModelCheck::Listed
+    );
+    match real.check_model(&given("m2-new"), &Cred::Keep) {
+        ModelCheck::Unchecked(why) => assert!(why.contains("doesn't have it"), "{why}"),
+        c => panic!("{c:?}"),
+    }
+    // The model the agent runs now counts as listed.
+    let mut saved = given("m2-new");
+    saved.name = "runner".into();
+    agents::save(&real.root, &saved, agents::Mode::New, &user).unwrap();
+    assert_eq!(real.check_model(&saved, &Cred::Keep), ModelCheck::Listed);
+    // Another agent with that id: not checked still.
+    assert!(matches!(
+        real.check_model(&given("m2-new"), &Cred::Keep),
+        ModelCheck::Unchecked(_)
+    ));
+    // Claude Code's alias: whatever its list holds, never refused.
+    let mut alias = Answers::new("worker2");
+    alias.provider = Some(telchar_core::providers::claude_agent::ID.into());
+    alias.model = Some("opus".into());
+    let c = real.check_model(&alias, &Cred::Keep);
+    assert!(
+        matches!(c, ModelCheck::Listed | ModelCheck::Unchecked(_)),
+        "{c:?}"
+    );
+}
+
+/// #451: a 401, or a 403 about the key alone, is the key's problem: its
+/// own outcome, not a refused model.
+#[tokio::test]
+async fn a_refused_key_is_its_own_outcome() {
+    use wizard::ModelCheck;
+    assert!(key_refusal(
+        401,
+        r#"{"error":{"message":"authentication is required"}}"#
+    ));
+    assert!(key_refusal(
+        403,
+        r#"{"error":{"message":"invalid virtual key"}}"#
+    ));
+    assert!(!key_refusal(
+        403,
+        r#"{"error":{"message":"Model 'x' is not allowed for virtual key sk-1"}}"#
+    ));
+    assert!(!key_refusal(404, r#"{"error":{"message":"no such key"}}"#));
+    let dir = tempfile::tempdir().unwrap();
+    for answer in [
+        (
+            "401 Unauthorized",
+            r#"{"error":{"type":"auth","message":"authentication is required"}}"#,
+        ),
+        (
+            "403 Forbidden",
+            r#"{"error":{"type":"forbidden","message":"virtual key is blocked"}}"#,
+        ),
+    ] {
+        let (url, _) = route_gateway(answer, answer);
+        match probe_model(
+            &gateway_config(dir.path(), &url),
+            "sk-SECRET",
+            "openai/gpt-x",
+        )
+        .await
+        {
+            ModelCheck::KeyRefused(why) => assert!(!why.contains("SECRET"), "{why}"),
+            c => panic!("{answer:?}: {c:?}"),
+        }
+    }
+}
+
+/// #451: the probe goes where the agent's requests for the model go: a
+/// model whose own `api` is `openai` is tried on the OpenAI route though
+/// the gateway's is the unified one.
+#[tokio::test]
+async fn the_probe_follows_the_models_own_route() {
+    use wizard::ModelCheck;
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = route_gateway(NOT_HERE, OK);
+    let content = json!({"providers": {"bifrost": {
+        "settings": {"baseURL": url, "api": "unified"},
+        "models": {"openai/gpt-x": {"api": "openai"}}
+    }}});
+    let sources = config::Sources {
+        global_dir: dir.path().to_path_buf(),
+        file: None,
+        content: Some(content.to_string()),
+        project: false,
+        per_repo: false,
+    };
+    let cfg = config::load_from(dir.path(), &sources).unwrap().config;
+    assert_eq!(
+        probe_model(&cfg, "k", "openai/gpt-x").await,
+        ModelCheck::Answered
+    );
+    // Another model, on the gateway's own route: that route refuses.
+    assert!(matches!(
+        probe_model(&cfg, "k", "openai/gpt-y").await,
+        ModelCheck::Unchecked(_)
+    ));
+}

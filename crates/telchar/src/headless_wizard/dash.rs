@@ -50,6 +50,9 @@ pub struct AgentRow {
     /// Whether a running agent on tailbus got on it, as it said (#426):
     /// `None` until it says.
     pub tailbus_status: Option<agents::TailbusStatus>,
+    /// What last went wrong, as the agent said (#451): a request whose
+    /// turn failed (a model its provider refuses, say), or why it stopped.
+    pub failure: Option<agents::Failure>,
     /// Why its answers couldn't be read.
     pub error: Option<String>,
 }
@@ -177,6 +180,21 @@ pub fn tailbus_shown(r: &AgentRow) -> String {
     }
 }
 
+/// What last went wrong for an agent, as its row shows it (#451): on one
+/// line, cut short (its log has all of it).
+pub fn failure_shown(f: &agents::Failure) -> String {
+    let (what, reason) = match f {
+        agents::Failure::Request { reason } => ("a request failed", reason),
+        agents::Failure::Stopped { reason } => ("it stopped", reason),
+    };
+    let one_line = reason.replace(['\n', '\t', '\r'], " ");
+    let mut shown: String = one_line.chars().take(REASON_CHARS).collect();
+    if one_line.chars().count() > REASON_CHARS {
+        shown.push('…');
+    }
+    format!("{what}: {} (l shows its log)", crate::render::safe(&shown))
+}
+
 /// Where agent `a` works, as its row shows it: its default repository and
 /// how many more, or `workspace`.
 pub fn works_in(a: &agents::Answers) -> String {
@@ -209,6 +227,9 @@ impl Sys for Agents<'_> {
                     requests: (0, 0),
                     tailbus: false,
                     tailbus_status: None,
+                    failure: Layout::new(&self.root, &name)
+                        .ok()
+                        .and_then(|l| agents::read_failure(&l.last_failure())),
                     error: None,
                 };
                 match agents::load(&self.root, &name) {
@@ -250,9 +271,11 @@ impl Sys for Agents<'_> {
     }
 
     fn start(&mut self, name: &str) -> Result<(), String> {
-        // It says again whether it got on tailbus (#426).
+        // It says again whether it got on tailbus (#426), and what goes
+        // wrong (#451).
         if let Ok(l) = Layout::new(&self.root, name) {
             agents::clear_tailbus_status(&l.tailbus_status());
+            agents::clear_failure(&l.last_failure());
         }
         if self.places.file(name).is_file() {
             return agent_service::start(&self.places, name, self.runner);
@@ -293,8 +316,10 @@ impl Sys for Agents<'_> {
         }
         a.tailbus = on;
         agents::save_answers(&layout, &a)?;
-        // It says again whether it got on (#426).
+        // It says again whether it got on (#426), and what goes wrong
+        // once it restarts (#451).
         agents::clear_tailbus_status(&layout.tailbus_status());
+        agents::clear_failure(&layout.last_failure());
         let st = agent_service::status(&self.places, name, self.runner);
         if st.installed {
             let spec = agent_service::Spec::for_agent(&a, &layout, self.user_dirs.clone())?;
@@ -673,6 +698,9 @@ impl Dash {
             }
             if !r.warnings.is_empty() {
                 s.push_str(&format!("  ! {}", r.warnings.join("; ")));
+            }
+            if let Some(f) = &r.failure {
+                s.push_str(&format!("  ! {}", failure_shown(f)));
             }
             out.push(if i == self.cursor && self.mode == Mode::Normal {
                 Line::styled(s, rev)

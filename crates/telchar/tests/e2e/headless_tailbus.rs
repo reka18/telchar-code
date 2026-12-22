@@ -840,6 +840,77 @@ async fn a_session_answer_covers_only_that_sender() {
     assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
 }
 
+/// #450, over tailbus, as over the local bus
+/// (`agent_asks::a_session_grant_covers_the_identical_request_on_the_local_bus`,
+/// the same command and script): a sender's "session" covers the
+/// identical request for as long as the agent runs, as Claude Code's own
+/// "don't ask again this session" does. The command is asked about once
+/// in the first request, not again later in it nor in that sender's next
+/// request; a different command from that sender is asked, and so is
+/// another sender.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_answer_covers_the_identical_request_over_tailbus() {
+    use crate::agent_asks::{
+        other_command, runs_twice, session_command, shell_allowed, RUN_OTHER, RUN_TWICE,
+    };
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    let e = Env::new();
+    let command = session_command(&e);
+    let m = Model::start(runs_twice(&command)).await;
+    e.config(&m.url, shell_allowed());
+    let mut other = request("01R4", RUN_TWICE);
+    other["from"] = json!("other@far-mac");
+    let f = fake(
+        &e,
+        py,
+        &json!([
+            request("01R1", RUN_TWICE),
+            request("01R2", RUN_TWICE),
+            request("01R3", RUN_OTHER),
+            other
+        ]),
+        &[("FAKE_TAILBUS_ON_ASK", r#"{"reply": "session"}"#)],
+    );
+    let agent = run_agent(
+        &e,
+        Answers::new("worker"),
+        json!({"prompt_timeout": "30s"}),
+        &f,
+    );
+    for id in ["01R1", "01R2", "01R3", "01R4"] {
+        assert_eq!(f.answer(&agent, id).await, "Built.");
+    }
+    let asked: Vec<(Value, Value)> = f
+        .calls("ask_send")
+        .iter()
+        .map(|a| {
+            assert_eq!(
+                a["ask"]["permission"]["action"], "external_directory",
+                "{a}"
+            );
+            (
+                a["reply_to"].clone(),
+                a["ask"]["permission"]["resource"].clone(),
+            )
+        })
+        .collect();
+    // Once for the command, once for the other one (the same sender), and
+    // once for the other sender.
+    assert_eq!(
+        asked,
+        vec![
+            (json!("01R1"), json!(command)),
+            (json!("01R3"), json!(other_command(&command))),
+            (json!("01R4"), json!(command)),
+        ]
+    );
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+}
+
 /// D126: the sender calling its request off while the agent asks it ends
 /// the ask and the turn, and nothing answers the request; the agent
 /// stopping while an ask waits (with no timeout) answers the request that

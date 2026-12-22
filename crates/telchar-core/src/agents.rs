@@ -162,6 +162,11 @@ impl Layout {
     pub fn tailbus_status(&self) -> PathBuf {
         self.dir().join(TAILBUS_STATUS)
     }
+    /// Why its last request failed, or why it stopped, as the agent last
+    /// said ([`Failure`], #451).
+    pub fn last_failure(&self) -> PathBuf {
+        self.dir().join(LAST_FAILURE)
+    }
     /// The agent's GPG home, when it has a key.
     pub fn gnupg(&self) -> PathBuf {
         self.home().join(".gnupg")
@@ -3287,6 +3292,58 @@ pub fn clear_tailbus_status(path: &Path) {
     }
 }
 
+/// Where an agent says why its last request failed, or why it stopped, in
+/// its folder (#451).
+pub const LAST_FAILURE: &str = "last-failure.json";
+
+/// What last went wrong for an agent (#451), as the agent says it, for the
+/// dashboard to show beside its log: a request whose turn failed (a
+/// model the provider refuses, say), or the agent stopping. Gone once a
+/// request's turn ends well, and when it starts again. Written by the
+/// agent's runtime, never by its tools (its folder is protected from
+/// them).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "what", rename_all = "kebab-case")]
+pub enum Failure {
+    /// A request's turn failed: what its sender was answered.
+    Request { reason: String },
+    /// The agent stopped, and why.
+    Stopped { reason: String },
+}
+
+/// Say `f` at `path` (an agent's [`Layout::last_failure`]).
+pub fn write_failure(path: &Path, f: &Failure) -> Result<(), String> {
+    let bytes = serde_json::to_vec(f).map_err(|e| e.to_string())?;
+    write_file(path, &bytes)
+}
+
+/// What the agent last said went wrong at `path`; `None` when nothing,
+/// or what's there can't be read.
+pub fn read_failure(path: &Path) -> Option<Failure> {
+    let bytes = read_nofollow(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Forget what went wrong at `path`: a request went well, or it's
+/// starting again.
+pub fn clear_failure(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Forget what went wrong at `path` only when it was said before `t`
+/// (#451): a request that ends well clears a failure from before it
+/// started, never one a request running beside it said since.
+pub fn clear_failure_before(path: &Path, t: std::time::SystemTime) {
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !m.is_dir() && m.modified().is_ok_and(|w| w <= t) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// How `telchar __agent` runs an agent: the environment it sets and
 /// removes, the folder, and the headless session's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3313,6 +3370,9 @@ pub struct Launch {
     pub tailbus_home: PathBuf,
     /// Where it says whether it got on tailbus ([`TailbusStatus`]).
     pub tailbus_status: PathBuf,
+    /// Where it says why its last request failed, or why it stopped
+    /// ([`Failure`], #451).
+    pub last_failure: PathBuf,
     /// On the local bus whatever config or `TELCHAR_BUS` say (this process
     /// only: the variable is left for its commands). Always.
     pub bus_forced: bool,
@@ -3387,6 +3447,7 @@ pub fn launch(a: &Answers, layout: &Layout, user: &UserDirs) -> Launch {
         tailbus: a.tailbus,
         tailbus_home: user.tailbus.clone(),
         tailbus_status: layout.tailbus_status(),
+        last_failure: layout.last_failure(),
         bus_forced: true,
     }
 }
@@ -3607,8 +3668,8 @@ pub fn running() -> Option<Layout> {
 ///   one per agent: Telchar's hook keeps D101's carve-outs for every
 ///   agent, one made later included, as Telchar's own tools do;
 /// - for agent `me`, the one running, if any: its own carve-outs by name,
-///   and its own `agent.json`, `agent.log`, `tailbus-status.json`, `home`
-///   and `secrets` whether they're there yet or not.
+///   and its own `agent.json`, `agent.log`, `tailbus-status.json`,
+///   `last-failure.json`, `home` and `secrets` whether they're there yet or not.
 ///
 /// Claude Code's rules (`telchar_ai::claude_agent::query::Own::rules`)
 /// read only the carve-outs by name, since Claude Code has no exception
@@ -3640,7 +3701,12 @@ pub fn for_claude(entries: Vec<String>, roots: &[PathBuf], me: Option<&Layout>) 
         for open in [me.workspace(), me.worktrees()] {
             push(format!("!{}/*", open.display()));
         }
-        for file in [me.answers(), me.log(), me.tailbus_status()] {
+        for file in [
+            me.answers(),
+            me.log(),
+            me.tailbus_status(),
+            me.last_failure(),
+        ] {
             push(file.display().to_string());
         }
         for dir in [me.home(), me.secrets()] {

@@ -56,6 +56,10 @@ struct Fake {
     tailbus: Option<telchar_core::tailbus_peer::Here>,
     /// The agents whose services run.
     running: Vec<String>,
+    /// What checking a typed model id finds (#451).
+    check: RefCell<ModelCheck>,
+    /// What `check_model` was asked with: the id and the sign-in.
+    checked: RefCell<Vec<(String, Cred)>>,
 }
 
 /// Keys a test may press.
@@ -204,6 +208,8 @@ fn fake() -> Fake {
         routes: RefCell::new(Vec::new()),
         tailbus: None,
         running: Vec::new(),
+        check: RefCell::new(ModelCheck::Unchecked("the fake has no list".into())),
+        checked: RefCell::new(Vec::new()),
         _dir: dir,
     }
 }
@@ -364,6 +370,12 @@ impl Backend for Fake {
             .providers
             .get(provider)
             .map(|def| agents::own_copy(provider, def))
+    }
+    fn check_model(&self, a: &Answers, cred: &Cred) -> ModelCheck {
+        self.checked
+            .borrow_mut()
+            .push((a.model.clone().unwrap_or_default(), cred.clone()));
+        self.check.borrow().clone()
     }
     fn routes(&self, a: &Answers, _: &Cred) -> Vec<(String, Result<String, String>)> {
         if a.provider.as_deref() == Some("bifrost") {
@@ -4215,5 +4227,398 @@ fn an_answers_files_tailbus_is_checked_at_the_review() {
         w.tailbus_problem(&b),
         None,
         "running, it holds its own name"
+    );
+}
+
+// ----- #451: pre-filled fields, typed model ids --------------------------
+
+/// An existing agent on the gateway, with its key saved and `model`.
+fn gateway_agent(b: &mut Fake, model: &str) -> Answers {
+    b.agents = vec!["worker".into()];
+    b.logins = vec![("worker".into(), "bifrost".into())];
+    let mut a = Answers::new("worker");
+    a.add_repository(Repository::named_from(b.repo.clone()));
+    a.provider = Some("bifrost".into());
+    a.base_url = Some("http://gw.example.invalid:8080".into());
+    a.model = Some(model.into());
+    a
+}
+
+/// From the model step on, Enter on each screen until the review.
+fn on_to_review(w: &mut Wizard, b: &Fake) {
+    for _ in 0..12 {
+        if w.screen == Screen::Review {
+            return;
+        }
+        enter(w, b);
+    }
+    panic!("never reached the review: on {:?}: {}", w.screen, w.note);
+}
+
+/// Changing a gateway agent: up to its model step, where the list failed.
+fn to_failed_list(b: &Fake, a: &Answers) -> Wizard {
+    *b.list_fail.borrow_mut() = Some("the gateway couldn't be reached".into());
+    let mut w = Wizard::new(b, Some("worker"), Some(a.clone()));
+    assert_eq!(w.mode, Mode::Update);
+    for _ in 0..3 {
+        enter(&mut w, b);
+    }
+    assert_eq!(w.screen, Screen::Provider, "{}", w.note);
+    enter(&mut w, b);
+    assert_eq!(w.screen, Screen::BaseUrl, "{}", w.note);
+    // The URL is kept with Enter: nothing typed.
+    enter(&mut w, b);
+    assert_eq!(
+        w.a.base_url.as_deref(),
+        Some("http://gw.example.invalid:8080")
+    );
+    assert_eq!(w.screen, Screen::Credential, "{}", w.note);
+    assert_eq!(w.source, Source::Keep);
+    enter(&mut w, b);
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+    assert!(w.list_failed.is_some());
+    w
+}
+
+/// The issue: changing a gateway agent whose list failed, "type the
+/// model's id" pre-filled the current id and typing the same id appended
+/// it (`fireworks/glm-5.3fireworks/glm-5.3`). Now the current id is
+/// selected and typing replaces it; the list was asked with the agent's
+/// saved sign-in (not a new key), and a typed id the gateway refuses is
+/// never taken: the step says why and stays.
+#[test]
+fn typing_the_models_id_replaces_the_one_shown_and_a_refused_id_is_not_taken() {
+    let mut b = fake();
+    let a = gateway_agent(&mut b, "fireworks/glm-5.3");
+    let mut w = to_failed_list(&b, &a);
+    // Listed with the sign-in it has, which the backend reads from its
+    // store (#451), never "only with a new key".
+    let (_, cred) = b.asked.borrow().last().cloned().unwrap();
+    assert_eq!(cred, Cred::Keep);
+    // "type the model's id".
+    while w.list_choices()[w.cursor] != ListChoice::TypeId {
+        press(&mut w, &b, KeyCode::Down);
+    }
+    enter(&mut w, &b);
+    assert!(w.typing_id);
+    assert_eq!(w.filter, "fireworks/glm-5.3");
+    assert!(w.selected, "the id shown is selected");
+    assert!(
+        text(&w, &b).contains("typing replaces the selected value"),
+        "{}",
+        text(&w, &b)
+    );
+    // A wrong id, typed over it: the gateway refuses it, and it isn't
+    // taken.
+    *b.check.borrow_mut() =
+        ModelCheck::Refused("HTTP 403: Model 'fireworks/nope' is not allowed".into());
+    typed(&mut w, &b, "fireworks/nope");
+    assert_eq!(w.filter, "fireworks/nope", "replaced, not appended");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Model);
+    assert_eq!(w.a.model.as_deref(), Some("fireworks/glm-5.3"));
+    assert!(
+        w.note.contains("The provider refused fireworks/nope") && w.note.contains("is not allowed"),
+        "{}",
+        w.note
+    );
+    assert!(w.selected, "the refused id is selected, to type over");
+    // The id again: it replaces the refused one, and the gateway takes it.
+    *b.check.borrow_mut() = ModelCheck::Answered;
+    typed(&mut w, &b, "fireworks/glm-5.3");
+    assert_eq!(w.filter, "fireworks/glm-5.3");
+    enter(&mut w, &b);
+    assert_ne!(w.screen, Screen::Model, "{}", w.note);
+    assert_eq!(w.a.model.as_deref(), Some("fireworks/glm-5.3"));
+    // Checked with the sign-in it has.
+    let checked = b.checked.borrow().clone();
+    assert_eq!(
+        checked,
+        vec![
+            ("fireworks/nope".to_string(), Cred::Keep),
+            ("fireworks/glm-5.3".to_string(), Cred::Keep),
+        ]
+    );
+    on_to_review(&mut w, &b);
+    let shown = text(&w, &b);
+    assert!(shown.contains("bifrost/fireworks/glm-5.3"), "{shown}");
+    assert!(!shown.contains("glm-5.3fireworks"), "{shown}");
+    assert!(!shown.contains("NOT CHECKED"), "{shown}");
+    let Action::Save(p) = enter(&mut w, &b) else {
+        panic!("{}", w.note)
+    };
+    assert_eq!(p.answers.model.as_deref(), Some("fireworks/glm-5.3"));
+}
+
+/// A typed id the provider couldn't be asked about is taken, and the
+/// step and the review say so plainly, the id in full; Enter alone keeps
+/// the id shown.
+#[test]
+fn an_id_that_couldnt_be_checked_is_said_plainly_on_the_review() {
+    let mut b = fake();
+    let long = "fireworks/accounts/fireworks/models/glm-5.3-instruct-very-long-id";
+    let a = gateway_agent(&mut b, long);
+    let mut w = to_failed_list(&b, &a);
+    while w.list_choices()[w.cursor] != ListChoice::TypeId {
+        press(&mut w, &b, KeyCode::Down);
+    }
+    enter(&mut w, &b);
+    *b.check.borrow_mut() =
+        ModelCheck::Unchecked("the gateway answered a small request to it HTTP 503: down".into());
+    // Enter: the id shown, as it is.
+    enter(&mut w, &b);
+    assert_ne!(w.screen, Screen::Model, "{}", w.note);
+    assert_eq!(w.a.model.as_deref(), Some(long));
+    assert!(
+        w.note.contains("Couldn't check the model's id") && w.note.contains("HTTP 503"),
+        "{}",
+        w.note
+    );
+    on_to_review(&mut w, &b);
+    let review = w.review(&b);
+    let line = review
+        .iter()
+        .find(|l| l.contains("NOT CHECKED"))
+        .unwrap_or_else(|| panic!("{review:?}"));
+    assert!(line.contains(long), "the id in full: {line}");
+    assert!(line.contains("HTTP 503: down"), "{line}");
+    assert!(line.contains("every request fails"), "{line}");
+    // Picked from a list instead: nothing to say.
+    *b.list_fail.borrow_mut() = None;
+    b.check.replace(ModelCheck::Unchecked("not asked".into()));
+    while w.screen != Screen::Model {
+        press(&mut w, &b, KeyCode::Esc);
+    }
+    enter(&mut w, &b);
+    on_to_review(&mut w, &b);
+    assert!(
+        !w.review(&b).iter().any(|l| l.contains("NOT CHECKED")),
+        "{:?}",
+        w.review(&b)
+    );
+    assert_eq!(
+        w.model_check.as_ref().map(|(_, c)| c),
+        Some(&ModelCheck::Listed)
+    );
+}
+
+/// No list at all (none, not a failure): the current id is pre-filled in
+/// the filter, selected, so typing replaces it there too.
+#[test]
+fn with_no_list_the_current_id_is_selected_in_the_filter() {
+    let mut b = fake();
+    b.models.clear();
+    let a = gateway_agent(&mut b, "fireworks/glm-5.3");
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    while w.screen != Screen::Model {
+        enter(&mut w, &b);
+    }
+    assert_eq!(w.filter, "fireworks/glm-5.3");
+    assert!(w.selected);
+    typed(&mut w, &b, "fireworks/glm-5.3");
+    assert_eq!(w.filter, "fireworks/glm-5.3");
+    enter(&mut w, &b);
+    assert_eq!(w.a.model.as_deref(), Some("fireworks/glm-5.3"));
+}
+
+/// Every pre-filled field in the wizard: typing replaces its value,
+/// Backspace removes it whole, → keeps it to edit at its end, and Enter
+/// keeps it.
+#[test]
+fn every_prefilled_field_is_replaced_by_typing_not_appended_to() {
+    let b = fake();
+    std::fs::create_dir_all(b.home.join("code/lib/.git")).unwrap();
+    // The name (a new agent's, given on the command line).
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    assert_eq!((w.input.as_str(), w.selected), ("worker", true));
+    typed(&mut w, &b, "helper");
+    assert_eq!(w.input, "helper");
+    // Backspace removes the selected value whole; → keeps it to edit.
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    press(&mut w, &b, KeyCode::Backspace);
+    assert_eq!(w.input, "");
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    press(&mut w, &b, KeyCode::Right);
+    typed(&mut w, &b, "-2");
+    assert_eq!(w.input, "worker-2");
+    // Enter keeps it.
+    let mut w = Wizard::new(&b, Some("worker"), None);
+    enter(&mut w, &b);
+    assert_eq!(w.a.name, "worker");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Repository);
+    // A repository's name offered.
+    press(&mut w, &b, KeyCode::Char('a'));
+    typed(&mut w, &b, "~/code/lib");
+    enter(&mut w, &b);
+    assert_eq!((w.input.as_str(), w.selected), ("lib", true));
+    typed(&mut w, &b, "web");
+    enter(&mut w, &b);
+    assert_eq!(w.a.repositories[0].name, "web");
+    // Requests at once.
+    press(&mut w, &b, KeyCode::Char('p'));
+    assert_eq!((w.input.as_str(), w.selected), ("4", true));
+    typed(&mut w, &b, "3");
+    enter(&mut w, &b);
+    assert_eq!(w.a.parallel, Some(3), "not 43");
+    enter(&mut w, &b);
+    // The gateway's URL.
+    typed(&mut w, &b, "bifrost");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::BaseUrl);
+    assert!(w.selected);
+    typed(&mut w, &b, "http://gw.example.invalid:9");
+    enter(&mut w, &b);
+    assert_eq!(w.a.base_url.as_deref(), Some("http://gw.example.invalid:9"));
+    // A form's text row: the git name, changing an agent that has one.
+    let mut b = fake();
+    b.agents = vec!["worker".into()];
+    b.logins = vec![("worker".into(), "gateway".into())];
+    let mut a = Answers::new("worker");
+    a.provider = Some("gateway".into());
+    a.model = Some("m-old".into());
+    a.git.name = Some("Agent".into());
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    while w.screen != Screen::Identity {
+        enter(&mut w, &b);
+    }
+    to_row(&mut w, &b, RowId::GitName);
+    assert!(w.selected, "{:?}", w.rows()[w.row]);
+    typed(&mut w, &b, "Bot");
+    assert_eq!(w.a.git.name.as_deref(), Some("Bot"));
+    // Off the row and back: selected again.
+    press(&mut w, &b, KeyCode::Down);
+    press(&mut w, &b, KeyCode::Up);
+    assert_eq!(w.rows()[w.row].id, RowId::GitName);
+    assert!(w.selected);
+    press(&mut w, &b, KeyCode::Right);
+    typed(&mut w, &b, "-2");
+    assert_eq!(w.a.git.name.as_deref(), Some("Bot-2"));
+}
+
+/// #451: a model given in an answers file is checked as a typed one is,
+/// before the review: one the provider refuses stops at the model step,
+/// saying what the provider said; one that can't be checked reaches the
+/// review with its NOT CHECKED line; one it takes, with none.
+#[test]
+fn an_answers_files_model_is_checked_before_the_review() {
+    let b = fake();
+    let given = |model: &str| {
+        let mut a = Answers::new("worker");
+        a.provider = Some("gateway".into());
+        a.model = Some(model.into());
+        let file = b.home.join("answers.json");
+        std::fs::write(&file, serde_json::to_vec(&a).unwrap()).unwrap();
+        draft::answers_file(&file, "worker").unwrap()
+    };
+    // Refused: the model step, with why; the review isn't reached.
+    *b.check.borrow_mut() =
+        ModelCheck::Refused("HTTP 403: Model 'fireworks/nope' is not allowed".into());
+    let mut w = Wizard::from_file(&b, given("fireworks/nope"), None);
+    typed(&mut w, &b, "sk-SECRET");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+    assert!(
+        w.note
+            .contains("refused the answers file's model fireworks/nope")
+            && w.note.contains("is not allowed"),
+        "{}",
+        w.note
+    );
+    assert!(!w.quick, "every screen from here");
+    assert_eq!(
+        b.checked.borrow().last().map(|(m, _)| m.as_str()),
+        Some("fireworks/nope")
+    );
+    // Another model chosen from the list goes on.
+    enter(&mut w, &b);
+    assert_ne!(w.screen, Screen::Model, "{}", w.note);
+    assert_eq!(w.a.model.as_deref(), Some("m-new"));
+    // Not checkable: the review says so, the id in full.
+    *b.check.borrow_mut() = ModelCheck::Unchecked("the gateway answered HTTP 503: down".into());
+    let mut w = Wizard::from_file(&b, given("fireworks/glm-5.3"), None);
+    typed(&mut w, &b, "sk-SECRET");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review, "{}", w.note);
+    let review = w.review(&b);
+    let line = review
+        .iter()
+        .find(|l| l.contains("NOT CHECKED"))
+        .unwrap_or_else(|| panic!("{review:?}"));
+    assert!(
+        line.contains("fireworks/glm-5.3") && line.contains("HTTP 503: down"),
+        "{line}"
+    );
+    // Taken by the provider: no such line.
+    *b.check.borrow_mut() = ModelCheck::Listed;
+    let mut w = Wizard::from_file(&b, given("m-old"), None);
+    typed(&mut w, &b, "sk-SECRET");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Review, "{}", w.note);
+    assert!(!w.review(&b).iter().any(|l| l.contains("NOT CHECKED")));
+}
+
+/// #451: the key refused (not the model) stops the model step too, typed
+/// or from an answers file, pointing to re-entering the key.
+#[test]
+fn a_refused_key_stops_the_model_step_and_points_to_the_key() {
+    let mut b = fake();
+    let a = gateway_agent(&mut b, "fireworks/glm-5.3");
+    let mut w = to_failed_list(&b, &a);
+    while w.list_choices()[w.cursor] != ListChoice::TypeId {
+        press(&mut w, &b, KeyCode::Down);
+    }
+    enter(&mut w, &b);
+    *b.check.borrow_mut() = ModelCheck::KeyRefused("HTTP 401: invalid virtual key".into());
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Model);
+    assert!(
+        w.note.contains("refused the key, not the model") && w.note.contains("re-enter the key"),
+        "{}",
+        w.note
+    );
+    // From an answers file: the same.
+    let b = fake();
+    *b.check.borrow_mut() = ModelCheck::KeyRefused("HTTP 401: invalid virtual key".into());
+    let mut given = Answers::new("worker");
+    given.provider = Some("gateway".into());
+    given.model = Some("m-old".into());
+    let mut w = Wizard::from_file(&b, given, None);
+    typed(&mut w, &b, "sk-SECRET");
+    enter(&mut w, &b);
+    assert_eq!(w.screen, Screen::Model, "{}", w.note);
+    assert!(w.note.contains("re-enter the key"), "{}", w.note);
+}
+
+/// #451: a model id that couldn't be checked stays said in the draft: a
+/// resumed draft's review still says NOT CHECKED.
+#[test]
+fn a_resumed_draft_keeps_the_not_checked_line() {
+    let mut b = fake();
+    b.offer_drafts = true;
+    let a = gateway_agent(&mut b, "fireworks/glm-5.3");
+    let mut w = to_failed_list(&b, &a);
+    while w.list_choices()[w.cursor] != ListChoice::TypeId {
+        press(&mut w, &b, KeyCode::Down);
+    }
+    enter(&mut w, &b);
+    *b.check.borrow_mut() = ModelCheck::Unchecked("the gateway answered HTTP 503: down".into());
+    typed(&mut w, &b, "fireworks/glm-5.4");
+    enter(&mut w, &b);
+    assert_ne!(w.screen, Screen::Model, "{}", w.note);
+    assert!(draft_text(&b, "worker").contains("uncheckedModel"));
+    // Left, then resumed.
+    let mut w = Wizard::new(&b, Some("worker"), Some(a));
+    assert!(w.offer.is_some());
+    press(&mut w, &b, KeyCode::Char('y'));
+    assert_eq!(w.a.model.as_deref(), Some("fireworks/glm-5.4"));
+    let review = w.review(&b);
+    let line = review
+        .iter()
+        .find(|l| l.contains("NOT CHECKED"))
+        .unwrap_or_else(|| panic!("{review:?}"));
+    assert!(
+        line.contains("fireworks/glm-5.4") && line.contains("HTTP 503: down"),
+        "{line}"
     );
 }

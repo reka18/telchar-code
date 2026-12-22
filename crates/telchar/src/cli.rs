@@ -2023,6 +2023,7 @@ async fn run(cli: Cli) -> Result<()> {
                     tailbus: false,
                     tailbus_home: None,
                     tailbus_status: None,
+                    last_failure: None,
                 },
             )
             .await

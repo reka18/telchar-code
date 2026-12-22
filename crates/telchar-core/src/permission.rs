@@ -2022,6 +2022,36 @@ pub fn phone_options(
     out
 }
 
+thread_local! {
+    static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the prompts asked on this thread may be granted "for
+/// this session" as written, by a headless agent's sender (#450): the
+/// asking site says the request's text fully decides what it does (a
+/// shell command with no expansion, substitution or computed part). Off
+/// by default: no other ask is ever granted as itself.
+pub struct ExactGrant(bool);
+
+/// Mark the prompts asked on this thread, until the result is dropped, as
+/// fully decided by their text (see [`ExactGrant`]); `on` false leaves
+/// them unmarked.
+pub fn exact_session_grant(on: bool) -> ExactGrant {
+    ExactGrant(EXACT.with(|r| r.replace(on)))
+}
+
+impl Drop for ExactGrant {
+    fn drop(&mut self) {
+        EXACT.with(|r| r.set(self.0));
+    }
+}
+
+/// Whether the prompt being asked on this thread may be granted as
+/// written ([`exact_session_grant`]).
+pub fn exact_grant_marked() -> bool {
+    EXACT.with(|r| r.get())
+}
+
 /// How the title of a prompt Claude Code asks (D96) starts. Only for
 /// people to read: what Telchar does with a prompt goes by [`relayed`],
 /// never by its title.

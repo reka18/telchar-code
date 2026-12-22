@@ -27,6 +27,9 @@ pub struct Draft {
     /// Read from a draft older than the agent's last save (its
     /// `agent.json`): resuming it may undo what was saved since.
     pub stale: bool,
+    /// The model id that couldn't be checked, and why (#451): resumed,
+    /// the review still says so.
+    pub unchecked: Option<(String, String)>,
 }
 
 impl Draft {
@@ -39,6 +42,7 @@ impl Draft {
             screen: screen.to_string(),
             answers: clean(answers.clone()),
             stale: false,
+            unchecked: None,
         }
     }
 }
@@ -69,6 +73,7 @@ pub fn write(root: &Path, d: &Draft) -> Result<(), String> {
         "step": d.step,
         "screen": d.screen,
         "answers": serde_json::to_value(&d.answers).map_err(|e| e.to_string())?,
+        "uncheckedModel": d.unchecked.as_ref().map(|(id, why)| serde_json::json!({"id": id, "why": why})),
     });
     let bytes = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
     agents::write_draft(root, &d.answers.name, &bytes)
@@ -86,6 +91,10 @@ pub fn read(root: &Path, name: &str) -> Option<Draft> {
         screen: v["screen"].as_str()?.to_string(),
         answers: serde_json::from_value(v["answers"].clone()).ok()?,
         stale: false,
+        unchecked: v["uncheckedModel"]["id"]
+            .as_str()
+            .zip(v["uncheckedModel"]["why"].as_str())
+            .map(|(id, why)| (id.to_string(), why.to_string())),
     };
     let dir = root.join(name);
     let when = |f: &str| {
