@@ -857,8 +857,10 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
         limiter: super::ratelimit::Limiter::new(opts.limits.requests.clone()),
     }));
     {
-        // A session no process holds any more takes its photos with it.
+        // A session no process holds any more takes its photos with it,
+        // and, never saved, its grants (#448).
         let u = Arc::downgrade(&uploads);
+        let s = Arc::downgrade(&state);
         state
             .lock()
             .unwrap()
@@ -866,6 +868,9 @@ pub async fn serve(opts: Options, ready: Option<oneshot::Sender<Ready>>) -> io::
             .on_release(Box::new(move |session: &str| {
                 if let Some(u) = u.upgrade() {
                     u.drop_session(session);
+                }
+                if let Some(s) = s.upgrade() {
+                    drop_unsaved_grants(&s, session);
                 }
             }));
     }
@@ -1327,7 +1332,11 @@ async fn control_conn(
             Err(e) => Frame::Error { message: e },
         },
         Request::Pair(req) => return dialog(r, w, state, endpoint, req).await,
-        Request::Share { session } => match share(&state, &session) {
+        Request::Share { session } => match share(&state, &session, None) {
+            Ok(devices) => Frame::Shared { devices },
+            Err(e) => Frame::Error { message: e },
+        },
+        Request::Follow { session, devices } => match share(&state, &session, Some(&devices)) {
             Ok(devices) => Frame::Shared { devices },
             Err(e) => Frame::Error { message: e },
         },
@@ -1406,20 +1415,26 @@ async fn owner_conn(
 /// on `GET /v1/events` follow the session from now on and get a
 /// `session_granted`; one that already had it is left as it is. The names
 /// of the devices it shows on.
-fn share(state: &Shared, session: &str) -> Result<Vec<String>, String> {
+///
+/// With `only`, just those devices (#448: the ones following the terminal
+/// tab that now shows `session`); an id that names no paired, unrevoked
+/// device is passed over.
+fn share(state: &Shared, session: &str, only: Option<&[String]>) -> Result<Vec<String>, String> {
     if !super::owners::valid_id(session) || session == store::ALL_SESSIONS {
         return Err("a bad session id".into());
     }
     let mut st = state.lock().unwrap();
     let devices = st.store.devices(false).map_err(|e| e.to_string())?;
     let mut names = Vec::new();
-    for d in devices.iter().filter(|d| d.revoked.is_none()) {
+    let chosen = |d: &store::Device| only.is_none_or(|o| o.contains(&d.id));
+    for d in devices.iter().filter(|d| d.revoked.is_none() && chosen(d)) {
         match st.store.grant(&d.id, session).map_err(|e| e.to_string())? {
             store::GrantResult::NotPaired => continue,
             // Shown there already: nothing to audit or announce.
             store::GrantResult::Already => {}
             store::GrantResult::Added => {
-                let detail = format!("{} {session}", store::Control::NAME);
+                let how = if only.is_some() { " followed" } else { "" };
+                let detail = format!("{} {session}{how}", store::Control::NAME);
                 let _ = st
                     .store
                     .audit(Some(&d.id), "grant_added", Some(session), Some(&detail));
@@ -1461,6 +1476,42 @@ fn grant_started(state: &Shared, device: &str, session: &str) -> bool {
     };
     control_grants(&mut st);
     ok
+}
+
+/// `session` was let go by the process that held it: if it was never
+/// saved (nothing was sent in it), its grants go from every device, so it
+/// doesn't linger on a phone it was shown on (#448: a following tab's
+/// `/new` grants a session before anything is in it). Nothing goes when
+/// the session store can't be read, or another process holds it again.
+fn drop_unsaved_grants(state: &Shared, session: &str) {
+    let path = state.lock().unwrap().opts.sessions_db.clone();
+    let Some(path) = path.filter(|p| p.exists()) else {
+        return;
+    };
+    let saved = crate::store::Store::open(&path)
+        .ok()
+        .and_then(|db| db.get(session).ok())
+        .map(|info| info.is_some());
+    if saved != Some(false) {
+        return;
+    }
+    let mut st = state.lock().unwrap();
+    if st.owners.held(session).is_some() {
+        return;
+    }
+    let Ok(devices) = st.store.drop_grants_on(session) else {
+        return;
+    };
+    if devices.is_empty() {
+        return;
+    }
+    let detail = format!("{} {session} unsaved", store::Control::NAME);
+    for d in &devices {
+        let _ = st
+            .store
+            .audit(Some(d), "grant_removed", Some(session), Some(&detail));
+    }
+    control_grants(&mut st);
 }
 
 /// Revoke the device `query` names and close its connections.

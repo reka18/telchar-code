@@ -2958,3 +2958,253 @@ async fn a_young_or_registered_gateway_that_doesnt_answer_is_left_alone() {
     );
     let _ = run(&e, &["remote", "stop"]).await;
 }
+
+/// Each paired device's grants, by `telchar remote devices --json`: its
+/// id and the sessions it has.
+async fn grants_by_device(e: &Env) -> Vec<(String, Vec<String>)> {
+    let devs = run(e, &["remote", "devices", "--json"]).await;
+    let devs: Value = serde_json::from_str(&devs.stdout).unwrap();
+    let mut out: Vec<(String, Vec<String>)> = devs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            let mut g: Vec<String> = d["grants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|g| g["session"].as_str().unwrap().to_string())
+                .collect();
+            g.sort();
+            (d["id"].as_str().unwrap().to_string(), g)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The sessions device `id` has grants on.
+async fn grants_of(e: &Env, id: &str) -> Vec<String> {
+    grants_by_device(e)
+        .await
+        .into_iter()
+        .find(|(d, _)| d == id)
+        .map(|(_, g)| g)
+        .unwrap_or_default()
+}
+
+/// The phone's list: each session's id and owner, sorted by id.
+async fn phone_list(c: &phone::Connection) -> Vec<(String, String)> {
+    let list = phone_get(c, "/v1/sessions").await;
+    let mut out: Vec<(String, String)> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["id"].as_str().unwrap().to_string(),
+                s["owner"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The session the terminal app holds in the phone's list once `ok`
+/// holds for the list, other than `not`.
+async fn held_besides(c: &phone::Connection, not: &[&str]) -> String {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let list = phone_list(c).await;
+        if let Some((id, _)) = list
+            .iter()
+            .find(|(id, owner)| owner == "tui" && !not.contains(&id.as_str()))
+        {
+            return id.clone();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{list:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Wait until session `sid` is gone from the phone's list.
+async fn unlisted(c: &phone::Connection, sid: &str) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let list = phone_list(c).await;
+        if !list.iter().any(|(id, _)| id == sid) {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{sid}: {list:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Type `text` and Enter in the app, once the typed text shows.
+async fn command(ui: &mut Pairing, text: &str, shown: &str) -> usize {
+    let from = ui.screen.lock().unwrap().len();
+    ui.keys(text);
+    let from = ui.until(from, shown).await;
+    ui.keys("\r");
+    from
+}
+
+/// #448 with tabs off: once `/mobile` showed the tab on a phone, the phone
+/// follows it. A session picked in `/sessions` and each `/new` are granted
+/// to it at once, with `📱 now on Test Phone` in the terminal, and the
+/// sessions it showed before stay listed. One never saved leaves the
+/// phone's grants and list once the tab moves on. A phone paired since,
+/// that never followed the tab, gets nothing; nor does the following one
+/// once it's revoked.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_phone_follows_the_tab_to_each_session_it_shows() {
+    if !have_pty() {
+        eprintln!("skipped: no pseudo-terminals");
+        return;
+    }
+    let e = Env::new();
+    let (mut ui, c, first, _ev, keep) = watched_app(&e, "say hello", &[("HERDR_ENV", "1")]).await;
+    let one = keep.1.id();
+    assert!(e.store().get(&first).unwrap().is_none(), "never saved");
+    assert!(
+        ui.screen.lock().unwrap().contains("now follows this tab"),
+        "/mobile says the phone follows the tab"
+    );
+    // Another phone, paired from elsewhere: it never followed this tab.
+    let two = phone::Phone::new().await.unwrap();
+    pair_from(&e, &two, "ses_elsewhere", &["--pair"]).await;
+    // An older session, picked in `/sessions`.
+    let now = telchar::core::store::now();
+    e.store()
+        .create(&telchar::core::store::Info {
+            id: "ses_older0000000000000000001".into(),
+            directory: e.project.display().to_string(),
+            title: Some("Older work".into()),
+            agent: "build".into(),
+            model: "fake/m".into(),
+            parent_id: None,
+            created: now - 60_000,
+            updated: now - 60_000,
+            usage: Default::default(),
+        })
+        .unwrap();
+    let older = "ses_older0000000000000000001";
+    let from = command(&mut ui, "/sessions", "/sessions").await;
+    ui.until(from, "Older work").await;
+    ui.keys("\r");
+    ui.until(from, "now on Test Phone").await;
+    held_besides(&c, &[&first]).await;
+    assert!(phone_list(&c)
+        .await
+        .contains(&(older.to_string(), "tui".to_string())));
+    // The first, never saved, is let go: gone from the list and grants.
+    unlisted(&c, &first).await;
+    assert_eq!(grants_of(&e, &one).await, [older, "ses_x"]);
+    // `/new`: granted at once; the older one stays, closed now.
+    let from = command(&mut ui, "/new", "/new").await;
+    ui.until(from, "now on Test Phone").await;
+    let new = held_besides(&c, &[older]).await;
+    let mut want = vec![
+        (new.clone(), "tui".to_string()),
+        (older.to_string(), "closed".to_string()),
+    ];
+    want.sort();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while phone_list(&c).await != want {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{:?}",
+            phone_list(&c).await
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut g = vec!["ses_x".to_string(), older.to_string(), new.clone()];
+    g.sort();
+    assert_eq!(grants_of(&e, &one).await, g);
+    assert_eq!(
+        grants_of(&e, &two.id()).await,
+        ["ses_elsewhere"],
+        "never followed: nothing"
+    );
+    // Revoked: the next `/new` shows nowhere.
+    let out = run(&e, &["remote", "revoke", &one[..10]]).await;
+    assert_eq!(out.code, Some(0), "{}", out.both());
+    let from = command(&mut ui, "/new", "/new").await;
+    ui.until(from, "new session").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !ui.screen.lock().unwrap()[from..].contains("now on"),
+        "nothing shown after the revoke"
+    );
+    assert_eq!(
+        grants_by_device(&e).await,
+        [(two.id(), vec!["ses_elsewhere".to_string()])]
+    );
+    drop(ui);
+    let _ = run(&e, &["remote", "stop"]).await;
+}
+
+/// #448 with tabs on: the phone follows the tab `/mobile` ran in, not the
+/// window. `/new` opens a tab it doesn't follow; back in the followed tab,
+/// a rebuild that changes the id (the session deleted elsewhere, then
+/// `/model`) is granted at once. Closing that tab ends it: the new session
+/// that takes its place isn't granted, and the one it showed, never saved,
+/// leaves the phone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_phone_follows_one_tab_until_it_closes() {
+    if !have_pty() {
+        eprintln!("skipped: no pseudo-terminals");
+        return;
+    }
+    let e = Env::new();
+    let (mut ui, c, first, _ev, keep) = watched_app(&e, "say hello", &[]).await;
+    let one = keep.1.id();
+    let from = command(&mut ui, "say hello", "hello").await;
+    ui.until(from, "Done.").await;
+    listed_when(&c, &first, |s| s["busy"] == false).await;
+    assert!(e.store().get(&first).unwrap().is_some());
+    // `/new` opens a tab of its own: not followed.
+    let from = command(&mut ui, "/new", "/new").await;
+    ui.until(from, "new session").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!ui.screen.lock().unwrap()[from..].contains("now on"));
+    assert_eq!(
+        phone_list(&c).await,
+        [(first.clone(), "tui".to_string())],
+        "the new tab's session isn't on the phone"
+    );
+    let mut want = vec![first.clone(), "ses_x".to_string()];
+    want.sort();
+    assert_eq!(grants_of(&e, &one).await, want);
+    // Close it (nothing in it): back in the followed tab.
+    ui.keys("\x18");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    ui.keys("w");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Deleted elsewhere, then `/model`: a new id, granted.
+    let out = run(&e, &["session", "delete", &first]).await;
+    assert!(out.stdout.contains("Deleted"), "{}", out.both());
+    let from = command(&mut ui, "/model fake/other", "/model fake/other").await;
+    ui.until(from, "now on Test Phone").await;
+    let rebuilt = held_besides(&c, &[&first]).await;
+    assert!(grants_of(&e, &one).await.contains(&rebuilt));
+    // Close the followed tab, its session never saved: a new session in a
+    // new tab takes its place, not granted, and the old one leaves.
+    let from = ui.screen.lock().unwrap().len();
+    ui.keys("\x18");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    ui.keys("w");
+    // Drawn by differences: the phone says it closed.
+    unlisted(&c, &rebuilt).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!ui.screen.lock().unwrap()[from..].contains("now on"));
+    assert!(
+        phone_list(&c).await.iter().all(|(_, owner)| owner != "tui"),
+        "{:?}",
+        phone_list(&c).await
+    );
+    assert_eq!(grants_of(&e, &one).await, ["ses_x"]);
+    drop(ui);
+    let _ = run(&e, &["remote", "stop"]).await;
+}

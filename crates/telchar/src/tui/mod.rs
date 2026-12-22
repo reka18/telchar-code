@@ -53,6 +53,7 @@ mod bg_agents_tests;
 mod export_view;
 mod external;
 mod fit;
+mod follow;
 mod form;
 mod group;
 mod history;
@@ -213,6 +214,9 @@ struct Runner {
     /// Hand the terminal to `telchar` with these arguments before the
     /// next frame (the sign-in picker's ways to sign in elsewhere).
     handoff: Option<Vec<String>>,
+    /// The `/mobile` the handoff runs, if it's one that shows the session
+    /// on a phone: what remote.db had before it (#448).
+    mobile_before: Option<follow::Before>,
     /// Addresses typed in the port dialog that answered but wanted a key:
     /// used in this run, and saved only once a key works there (see
     /// `local_host`).
@@ -347,6 +351,9 @@ struct Runner {
     /// device's switch away from it waits for its background agents (D109,
     /// Q6): switching back to it needs no restart.
     held_agent: Option<(String, String)>,
+    /// The devices following the shown tab (#448): whatever session it
+    /// shows next is shown on them too. Kept per tab, in memory.
+    followers: Vec<follow::Follower>,
 }
 
 /// How long an interrupt waits for the turn's task to stop. A tool parked
@@ -443,9 +450,16 @@ impl Runner {
             // one closed.
             self.tap_slot.get().release();
         }
+        let switched = s.id != self.session_id;
         self.mode_installed(&mut s);
         self.tap_slot.set(self.hub.tap(&s));
         self.tap_slot.get().permission_mode(self.app.modes.wire());
+        if switched && !self.followers.is_empty() {
+            // The phones following this tab follow it to its new session
+            // (#448); a rebuild that keeps the id needs nothing.
+            self.followers = follow::current(&self.followers);
+            follow::follow(&s.id, self.followers.clone(), &self.hub, &self.tx);
+        }
         self.selections.record(&s.id, &s.agent.id, &s.model_spec);
         self.app.header.agent = s.agent.name.clone();
         self.app.header.next_agent = self
@@ -2563,6 +2577,16 @@ impl Runner {
         let _ = term::clear_screen(terminal);
         pause_input(false);
         self.refresh_login();
+        let before = self.mobile_before.take();
+        if let (Some(b), Ok(s)) = (&before, &ran) {
+            if s.success() && b.session == self.session_id {
+                let more = follow::after(b);
+                if let Some(n) = follow::following(&more) {
+                    self.followers = follow::merged(&follow::current(&self.followers), more);
+                    self.app.notice(n);
+                }
+            }
+        }
         match ran {
             Ok(s) if s.success() => self.app.notice(format!("telchar {shown}: done")),
             Ok(s) => self.app.error(format!("telchar {shown} ended: {s}")),
@@ -2576,7 +2600,13 @@ impl Runner {
     /// terminal (docs/remote.md, D81).
     fn mobile_command(&mut self, args: &str) {
         match mobile_args(args, &self.session_id, self.app.header.title.as_deref()) {
-            Ok(a) => self.handoff = Some(a),
+            Ok(a) => {
+                // One that shows this session on a phone: the phones it
+                // shows it on follow this tab after (#448).
+                self.mobile_before = (a.get(1).map(String::as_str) == Some("mobile"))
+                    .then(|| follow::before(&self.session_id, a.iter().any(|w| w == "--pair")));
+                self.handoff = Some(a);
+            }
             Err(e) => self.app.notice(e),
         }
     }
@@ -3701,6 +3731,7 @@ async fn run_in(
         last_turn: None,
         remote_pending: None,
         held_agent: None,
+        followers: Vec::new(),
         stop_reason: "interrupted",
         mcp,
         agent: opts.agent,
@@ -3726,6 +3757,7 @@ async fn run_in(
         claude_login: None,
         after_claude_setup: false,
         handoff: None,
+        mobile_before: None,
         pending_base: Default::default(),
         cluster_ask: None,
         connecting: 0,

@@ -63,6 +63,14 @@ pub enum Request {
     /// Show a session on every paired device at once, with no pairing
     /// (`/mobile` in another session, D81): each gets a grant on it.
     Share { session: String },
+    /// Show a session on these devices, the ones following the terminal
+    /// tab that now shows it (#448): each paired, unrevoked one gets a
+    /// grant on it, as with [`Request::Share`]. Answered with
+    /// [`Frame::Shared`].
+    Follow {
+        session: String,
+        devices: Vec<String>,
+    },
     /// An owning process (the TUI, `telchar serve`, ACP) registering
     /// the sessions it holds (I9). After the gateway's `ok`, the
     /// connection carries the owner protocol's JSON lines both ways (see

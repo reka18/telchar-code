@@ -296,10 +296,19 @@ session) grant and no pairing with no session. A machine deletes `*` grants
 earlier builds made, leaving the device paired with its other grants. A
 client may drop its handling of `*`; one that still sees it treats it as
 no session. Other sessions reach the device only when the person types
-`/mobile` in them on the machine, which grants each paired device the
+`/mobile` in them on the machine (or, since #448, a tab the device
+follows shows them, below), which grants each paired device the
 session at once, with nothing asked on the phone: the device's
 `GET /v1/events` streams get a `session_granted` event for it (see
 [Events](#events)), and its next `GET /v1/sessions` lists it.
+
+**Since #448 ([D127](decisions/d127.md)) a phone follows the terminal tab
+`/mobile` showed it,** so a device also gets a grant, and a
+`session_granted`, each time that tab shows another session (`/new`, a
+picked session), with nothing asked on the phone. A grant on a session that
+was never saved goes once no process holds the session: it leaves
+`GET /v1/sessions`, and its routes answer 404 as for any session without
+a grant. No event says so: the next `GET /v1/sessions` doesn't list it.
 
 ## The check code
 

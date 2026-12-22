@@ -122,6 +122,8 @@ mod files_tests;
 #[cfg(all(test, feature = "remote"))]
 mod fixture_tests;
 #[cfg(all(test, unix, feature = "remote"))]
+mod follow_tests;
+#[cfg(all(test, unix, feature = "remote"))]
 mod limits_tests;
 #[cfg(all(test, unix, feature = "remote"))]
 mod lowdata_tests;

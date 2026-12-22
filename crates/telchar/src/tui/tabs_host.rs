@@ -52,6 +52,7 @@ pub(super) struct Slot {
     tap_slot: TapSlot,
     remote_turn: bool,
     remote_pending: Option<(String, String)>,
+    followers: Vec<super::follow::Follower>,
 }
 
 /// Where a tab's state is.
@@ -199,6 +200,8 @@ impl Host {
             tap_slot: p.slot,
             remote_turn: false,
             remote_pending: None,
+            // A new tab: no phone follows it until `/mobile` (#448).
+            followers: Vec::new(),
             agent,
             model,
             session: None,
@@ -319,6 +322,7 @@ impl Runner {
         std::mem::swap(&mut self.tap_slot, &mut s.tap_slot);
         std::mem::swap(&mut self.remote_turn, &mut s.remote_turn);
         std::mem::swap(&mut self.remote_pending, &mut s.remote_pending);
+        std::mem::swap(&mut self.followers, &mut s.followers);
     }
 
     /// A device's command for one of the open tabs' sessions: run on that

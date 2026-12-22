@@ -513,6 +513,22 @@ impl Store {
         Ok(GrantResult::Added)
     }
 
+    /// Take every device's grant on `session` away (#448: a session that
+    /// was never saved, now held by no process): the devices that had one.
+    pub fn drop_grants_on(&self, session: &str) -> Result<Vec<String>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let devices: Vec<String> = {
+            let mut q =
+                tx.prepare("SELECT device FROM grants WHERE session = ?1 ORDER BY device")?;
+            let rows = q.query_map([session], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        tx.execute("DELETE FROM grants WHERE session = ?1", [session])?;
+        tx.commit()?;
+        Ok(devices)
+    }
+
     /// Revoke a device: it's no longer paired, and its grants and push
     /// token are gone. `false` when it wasn't paired.
     pub fn revoke(&self, id: &str) -> Result<bool> {
@@ -1656,6 +1672,25 @@ mod tests {
                 (id('a'), "ses_2".to_string(), "control".to_string())
             ]
         );
+    }
+
+    // #448: an unsaved session's grants go from every device, and only
+    // that session's.
+    #[test]
+    fn dropping_a_sessions_grants_takes_only_that_session() {
+        let s = Store::memory().unwrap();
+        s.pair(&id('a'), "P", "ios", None, None, Some("ses_1"))
+            .unwrap();
+        s.pair(&id('b'), "Q", "ios", None, None, Some("ses_1"))
+            .unwrap();
+        s.grant(&id('a'), "ses_2").unwrap();
+        assert_eq!(s.drop_grants_on("ses_1").unwrap(), [id('a'), id('b')]);
+        assert_eq!(
+            s.grant_rows_all(),
+            [(id('a'), "ses_2".to_string(), "control".to_string())]
+        );
+        assert!(s.drop_grants_on("ses_1").unwrap().is_empty(), "again");
+        assert!(s.is_paired(&id('b')).unwrap(), "still paired");
     }
 
     // Older Telchars still open the file: the schema version and the
