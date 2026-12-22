@@ -2029,6 +2029,14 @@ async fn a_connection_s_task_that_panics_leaves_no_entry_behind() {
         e.event == "connect" && e.get("alpn") == Some("remote")
     })
     .await;
+    // Its `connect` line is written before its handler files it under its
+    // device: revoked before that, no reason is recorded for it (the
+    // handler finds the device unpaired and says `revoked` itself), so
+    // the revoke waits for it to be filed (#402).
+    until_true("the connection filed under its device", || {
+        (entries.0)().conns >= 1
+    })
+    .await;
     // Revoked: a reason recorded, and the connection held before its line.
     revoke(&gw, &phone.id()).await;
     reached(&mut held_rx, "remote").await;
@@ -2509,7 +2517,7 @@ fn out_of_file_descriptors_the_gateway_runs_on_and_logs_its_stop() {
         std::thread::sleep(Duration::from_millis(100));
     };
     let (text, err) = (stdout.join().unwrap(), stderr.join().unwrap());
-    assert!(status.success(), "{text}{err}");
+    assert!(status.success(), "{status}: {text}{err}");
     assert!(text.contains("CHILD-OK"), "{text}{err}");
 }
 
