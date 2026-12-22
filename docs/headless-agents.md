@@ -622,8 +622,8 @@ any turn:
    new worktree on that branch, carrying on from its work. A request
    naming a folder inside the repository starts there.
 3. **The sender is told** in a progress note: the repository (and that
-   it's the default, when the request named none), the worktree and its
-   branch.
+   it's the default, when the request named none, with how to name
+   another), the worktree and its branch.
 4. **The turn writes only** that worktree and the repository's `.git`
    (where its commits go), besides the agent's own write folders; each is
    checked again at every command to still be that folder, not a symlink,
@@ -894,7 +894,14 @@ you choose it, per agent.
   have is refused with `Refused:`, the reason and the list, with no turn,
   and so is a first line that looks like one but isn't (`repo:` with
   nothing after it, a second `repo:`, `repository: app`, `repo = app`):
-  it never quietly means the default. An agent with no repositories
+  it never quietly means the default. So is a request that names no
+  repository in its first lines but has a line further down starting with
+  `repo:` or `task:` (in any case, after spaces), such as one after an
+  introduction: it's refused before any worktree is made, with the
+  reason, the list and an example of the right form. A line in a fenced
+  code block (```` ``` ```` or `~~~`) is the request's own text and
+  doesn't count. A request run in the default is told so in its progress
+  note, with how to name another (`repo: NAME` as its first line). An agent with no repositories
   refuses a request that names a repository or a task, as on the local
   bus ([D110](decisions/d110.md)). Its sender is told where it works in a
   progress note, as on the local bus, and the turn is told its

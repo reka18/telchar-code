@@ -1337,6 +1337,65 @@ fn a_request_names_its_repository_and_task_in_its_first_lines() {
     assert_eq!(named("tasks: a list").unwrap().task, None);
 }
 
+/// #436: a `repo:` or `task:` line after the first lines names nothing,
+/// and is found (trimmed, in any case) so the request can be refused
+/// rather than run in the default repository; one in a fenced code block
+/// is the request's own text.
+#[test]
+fn a_repo_line_below_the_first_lines_is_found_outside_code_blocks() {
+    let late = |body: &str| late_name_line(&named(body).unwrap().rest);
+    // The issue's case: an introduction, then the repository.
+    assert_eq!(
+        late("Hi, a request for you.\nrepo: other\nFix it.").as_deref(),
+        Some("repo: other")
+    );
+    // Trimmed, any case, `task:` too, and after a `task:` header.
+    assert_eq!(
+        late("Please\n   REPO:  other  \ngo").as_deref(),
+        Some("REPO:  other")
+    );
+    assert_eq!(late("Please\n\tTask: t1\ngo").as_deref(), Some("Task: t1"));
+    assert_eq!(
+        late("task: t1\nPlease\nrepo: other").as_deref(),
+        Some("repo: other")
+    );
+    assert_eq!(late("Please\r\nrepo: x\r\n").as_deref(), Some("repo: x"));
+    // The first of several.
+    assert_eq!(late("a\ntask: t\nrepo: r").as_deref(), Some("task: t"));
+    // At the top it's a header, not a late line.
+    assert_eq!(late("repo: other\nFix it."), None);
+    assert_eq!(late("\n\nrepo: other\ntask: t\nFix it."), None);
+    assert_eq!(late("Fix it."), None);
+    assert_eq!(late(""), None);
+    // In a fenced code block, of backticks or tildes, it's ignored; after
+    // the block closes it counts again.
+    assert_eq!(late("Here:\n```\nrepo: other\n```\nFix it."), None);
+    assert_eq!(late("Here:\n```yaml\n  task: t\n```"), None);
+    assert_eq!(late("Here:\n~~~\nrepo: other\n~~~\nFix it."), None);
+    assert_eq!(
+        late("Here:\n```\nx\n```\nrepo: other").as_deref(),
+        Some("repo: other")
+    );
+    // A shorter or other fence doesn't close it; an unclosed one runs to
+    // the end.
+    assert_eq!(late("Here:\n````\n```\nrepo: a\n````\ngo"), None);
+    assert_eq!(late("Here:\n```\n~~~\nrepo: a\n```\ngo"), None);
+    assert_eq!(late("Here:\n```\nrepo: a"), None);
+    // Words that merely start the same, or mention it mid-line, are the
+    // request.
+    for body in [
+        "Fix it.\nrepository: other",
+        "Fix it.\nrepos: a, b",
+        "Fix it.\ntasks: a list",
+        "Fix it.\nthe repo: other one",
+        "Fix it.\n`repo: other`",
+        "Fix it.\n> repo: other",
+        "Fix it.\nrepo other",
+    ] {
+        assert_eq!(late(body), None, "{body:?}");
+    }
+}
+
 /// D126: what `telchar headless` reads of tailbus on this machine: its
 /// name from `tailbus status`, and the names live sessions hold here from
 /// `tailbus peers --json`.

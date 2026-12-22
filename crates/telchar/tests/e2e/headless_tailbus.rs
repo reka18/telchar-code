@@ -492,6 +492,121 @@ async fn a_tailbus_request_is_served_in_the_repository_it_names_and_answered() {
     assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
 }
 
+/// #436: a request that names no repository in its first lines but has a
+/// `repo:` or `task:` line below them (after an introduction) is refused
+/// with the reason, the list and an example of the right form, before any
+/// worktree or turn: never run in the default repository. One in a fenced
+/// code block is the request's own text, so that request runs in the
+/// default, and its progress note says how to name another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repo_line_below_the_first_lines_is_refused_not_run_in_the_default() {
+    crate::need_git!();
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    let e = Env::new();
+    let alpha = repo_in(&e, "code/alpha");
+    let beta = repo_in(&e, "code/beta");
+    let m = Model::start(
+        Script::new()
+            .titled("Worker")
+            .always(
+                "fenced",
+                M::prompt("Read the block"),
+                Reply::text("Read it."),
+            )
+            .always("refused", M::prompt("Look there"), Reply::text("Looked.")),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let f = fake(
+        &e,
+        py,
+        &json!([
+            request("01L1", "Hi, a request for you.\nrepo: beta\nLook there"),
+            request("01L2", "Hi.\n\n  TASK: fix-it\nLook there"),
+            request("01L3", "task: t1\nPlease\nRepo: beta\nLook there"),
+            request("01L4", "Read the block:\n```\nrepo: beta\n```\nthen stop."),
+        ]),
+        &[],
+    );
+    let mut a = Answers::new("worker");
+    a.asks = agents::Asks::Auto;
+    a.add_repository(agents::Repository::named_from(alpha.clone()));
+    a.add_repository(agents::Repository::named_from(beta.clone()));
+    let agent = run_agent(&e, a, json!({}), &f);
+
+    for (id, line) in [
+        ("01L1", "repo: beta"),
+        ("01L2", "TASK: fix-it"),
+        ("01L3", "Repo: beta"),
+    ] {
+        let refused = f.answer(&agent, id).await;
+        assert!(refused.starts_with("Refused: "), "{id}: {refused}");
+        assert!(
+            refused.contains("`repo:` and `task:` must be the first lines of the request")
+                && refused.contains(&format!("{line:?}")),
+            "{id}: {refused}"
+        );
+        assert!(
+            refused.contains("worker works in: alpha (default), beta."),
+            "{id}: {refused}"
+        );
+        assert!(
+            refused.contains("put `repo: NAME` on the request's first line")
+                && refused.contains("\nrepo: alpha\n"),
+            "{id}: {refused}"
+        );
+        // Refused before any worktree: no progress note, answered once.
+        assert!(f.notes(id).is_empty(), "{id}: {:?}", f.notes(id));
+        assert_eq!(f.answers(id).len(), 1, "{id}");
+    }
+    // In a code block: the default, and the note says how to name one.
+    assert_eq!(f.answer(&agent, "01L4").await, "Read it.");
+    let notes = f.notes("01L4");
+    assert!(
+        notes.iter().any(|n| n.starts_with(
+            "Working in alpha (~/code/alpha), worker's default; to name another, put `repo: NAME` on the request's first line"
+        )),
+        "{notes:?}"
+    );
+    assert_eq!(m.by("refused").len(), 0, "no turn for a refused one");
+    assert_eq!(m.by("fenced").len(), 1, "{:?}", m.unmatched());
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+    for id in ["01L1", "01L2", "01L3"] {
+        assert!(
+            said.contains(&format!(
+                "refused request {id} from coord@far-mac: a repo or task line after its first lines"
+            )),
+            "{id}: {said}"
+        );
+        assert!(
+            !said.contains(&format!("request {id} from coord@far-mac in")),
+            "{said}"
+        );
+    }
+    // Nothing was made in either repository: beta was never touched, and
+    // the code-block request's clean worktree in alpha is gone again.
+    for repo in [&alpha, &beta] {
+        assert_eq!(
+            e.git_in(repo, &["worktree", "list", "--porcelain"])
+                .matches("worktree ")
+                .count(),
+            1,
+            "{}",
+            repo.display()
+        );
+        assert_eq!(
+            e.git_in(repo, &["branch", "--list", "worker/*"]),
+            "",
+            "{}",
+            repo.display()
+        );
+    }
+}
+
 /// The agent's own config with no `remote`: a file outside the project to
 /// read, which asks.
 fn outside(e: &Env, text: &str) -> String {

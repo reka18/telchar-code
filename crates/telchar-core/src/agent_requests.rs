@@ -788,10 +788,24 @@ pub fn shown(p: &Path, home: Option<&Path>) -> String {
 
 /// The progress note a request's sender gets first: the repository (and
 /// that it's the default), the worktree and its branch, and the folder it
-/// starts in.
-pub fn progress_note(a: &Answers, t: &Target, wt: &Worktree, home: Option<&Path>) -> String {
+/// starts in. A tailbus request run in the default is told how to name
+/// another in its body ([`crate::tailbus_peer::HOW_TO_NAME`], #436), since
+/// tailbus has no `repo` field.
+pub fn progress_note(
+    a: &Answers,
+    t: &Target,
+    wt: &Worktree,
+    home: Option<&Path>,
+    tailbus: bool,
+) -> String {
     let mut s = format!("Working in {} ({})", t.repo.name, shown(&t.repo.path, home));
-    if t.by_default {
+    if t.by_default && tailbus {
+        s.push_str(&format!(
+            ", {}'s default; to name another, {}",
+            a.name,
+            crate::tailbus_peer::HOW_TO_NAME
+        ));
+    } else if t.by_default {
         s.push_str(&format!(", {}'s default; name another with repo", a.name));
     }
     s.push_str(&format!(

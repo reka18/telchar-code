@@ -1542,6 +1542,19 @@ fn screen(
             "Refused: {why}. Name a repository on the first line as `repo: NAME` (and a worktree as `task: NAME`), or leave both out for {name}'s default."
         ));
     }
+    // A `repo:` or `task:` line below the first lines names nothing: one
+    // there was meant, so it's refused before any worktree, not run in
+    // the default repository (#436).
+    if let (Some(r), Msg::Tailbus(t)) = (repos, m) {
+        if let Some(text) = late_name_refusal(r, m).filter(|_| t.kind == peer::Kind::Request) {
+            log(format!(
+                "refused request {} from {}: a repo or task line after its first lines",
+                m.id(),
+                m.from()
+            ));
+            return Err(text);
+        }
+    }
     // Which repository, before anything else runs (D110).
     let target = match repos {
         Some(r) => match repo_target(r, m) {
@@ -1613,6 +1626,33 @@ async fn serve(s: &mut Session, ctx: &Ctx<'_>, m: Msg, stop: &mut Shutdown) -> S
         Ended::CalledOff => Served::CalledOff,
         Ended::Stopping => Served::Stopping,
     }
+}
+
+/// The refusal of a tailbus request that names no repository in its first
+/// lines but has a `repo:` or `task:` line further down
+/// ([`peer::late_name_line`], #436): `Refused:`, the reason and the
+/// agent's repositories, as for one it doesn't have, then an example of
+/// the right form. `None` when it isn't one.
+fn late_name_refusal(r: &RepoAgent, m: &Msg) -> Option<String> {
+    let named = m.named().ok()?;
+    if named.repo.is_some() {
+        return None;
+    }
+    let line = peer::late_name_line(&named.rest)?;
+    let why = format!(
+        "`repo:` and `task:` must be the first lines of the request, and {line:?} comes after other text"
+    );
+    let example = r
+        .answers
+        .default_repository
+        .clone()
+        .or_else(|| r.answers.repositories.first().map(|x| x.name.clone()))
+        .unwrap_or_else(|| "NAME".into());
+    Some(format!(
+        "{} To name one, {}, for example:\n\nrepo: {example}\nFix the date test.",
+        agent_requests::refusal(&r.answers, &why),
+        peer::HOW_TO_NAME,
+    ))
 }
 
 /// The repository request `m` names, checked (D110); `Err` with the
@@ -1719,7 +1759,8 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
         wt.dir.display(),
         wt.branch
     ));
-    let note = agent_requests::progress_note(&r.answers, &t, &wt, r.home());
+    let note =
+        agent_requests::progress_note(&r.answers, &t, &wt, r.home(), matches!(m, Msg::Tailbus(_)));
     c.progress(&m, &note).await;
     // Its own asks: what would ask goes to this request's sender, whatever
     // else runs.

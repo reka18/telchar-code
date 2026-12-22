@@ -1024,6 +1024,47 @@ pub fn named(body: &str) -> Result<Named, String> {
     Ok(n)
 }
 
+/// How a tailbus sender names a repository, said wherever one learns it
+/// didn't (#436): in the refusal of a misplaced `repo:` line and in the
+/// progress note of a request run in the default repository.
+pub const HOW_TO_NAME: &str =
+    "put `repo: NAME` on the request's first line (and `task: NAME` on the next, if any)";
+
+/// A `repo:` or `task:` line that comes after the request's first lines,
+/// so names nothing (#436): the first line of `rest` (the body after the
+/// lines [`named`] read) that starts, trimmed and in any case, with
+/// `repo:` or `task:`, outside fenced code blocks (```` ``` ```` or
+/// `~~~`). A sender that put one there meant it, so the request is
+/// refused rather than run in the default repository.
+pub fn late_name_line(rest: &str) -> Option<String> {
+    // The open fence's character and length: it's closed by a line of at
+    // least as many of the same character and nothing else (CommonMark).
+    let mut fence: Option<(char, usize)> = None;
+    for line in rest.lines() {
+        let t = line.trim();
+        let run = |c: char| t.chars().take_while(|&x| x == c).count();
+        match fence {
+            Some((c, n)) => {
+                if run(c) >= n && t.chars().all(|x| x == c) {
+                    fence = None;
+                }
+                continue;
+            }
+            None => {
+                if let Some(c) = ['`', '~'].into_iter().find(|&c| run(c) >= 3) {
+                    fence = Some((c, run(c)));
+                    continue;
+                }
+            }
+        }
+        let lower = t.to_ascii_lowercase();
+        if lower.starts_with("repo:") || lower.starts_with("task:") {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
 /// Whether a first line, lowercased, reads like a repository or task line
 /// in another spelling: `repo`, `repository`, `task` or `worktree` then
 /// `:` or `=`.
