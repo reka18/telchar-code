@@ -2337,6 +2337,57 @@ mod grants_and_cancels {
         assert!(ra.try_recv().is_err());
     }
 
+    /// #450: a request its asking site marked as granted as written, with
+    /// nothing "always" saves, is covered for the sender after "for this
+    /// session"; but one a secret's guard covers keeps no grant at all,
+    /// and is asked again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guarded_request_keeps_no_exact_grant() {
+        let w = World::new().await;
+        let agent = join(&w, "ses_agent", Some(SessionKind::Headless)).await;
+        let mut arx = agent.incoming().unwrap();
+        let asks = Asks::new(Some(T), "nobody");
+        asks.set_bus(agent.clone());
+        asks.set_guarded(Box::new(|_, r| r.iter().any(|r| r.contains(".env"))));
+        let a = join(&w, "ses_a", Some(SessionKind::Interactive)).await;
+        let mut ra = a.incoming().unwrap();
+        a.send("ses-agent", Kind::Request, "one", None, 0)
+            .await
+            .unwrap();
+        let m = next_not_answer(&mut arx).await;
+        asks.begin(&m);
+        let exact = |cmd: &str| {
+            let asks = asks.clone();
+            let req = Request {
+                action: "external_directory".into(),
+                resources: vec![cmd.into()],
+                save: vec![],
+                title: cmd.into(),
+                access: Some(crate::permission::Access::Read),
+            };
+            tokio::task::spawn_blocking(move || {
+                let _exact = crate::permission::exact_session_grant(true);
+                Asker::ask(&*asks, &req)
+            })
+        };
+        for cmd in ["HOME=/w cat notes", "HOME=/w cat .env"] {
+            let asking = exact(cmd);
+            let q = next(&mut ra).await;
+            assert!(q.body.contains(cmd), "{}", q.body);
+            answer(&a, &q, &Reply::Session(None)).await;
+            assert_eq!(asking.await.unwrap(), Reply::Once(None));
+        }
+        // Granted as written: not asked.
+        assert_eq!(exact("HOME=/w cat notes").await.unwrap(), Reply::Once(None));
+        // Guarded: asked again.
+        let asking = exact("HOME=/w cat .env");
+        let q = next(&mut ra).await;
+        assert!(q.body.contains(".env"), "{}", q.body);
+        answer(&a, &q, &Reply::Once(None)).await;
+        assert_eq!(asking.await.unwrap(), Reply::Once(None));
+        asks.end();
+    }
+
     /// Only a request's sender calls it off, once and before it's
     /// answered; the receiver's answer to a cancelled request is refused,
     /// and an ask waiting on it is withdrawn at once. A request never
