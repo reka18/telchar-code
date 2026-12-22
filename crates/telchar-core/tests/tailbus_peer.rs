@@ -826,8 +826,9 @@ async fn in_auto_mode_the_turns_own_tailbus_answer_skips_the_classifier() {
 
 /// #457: what isn't the turn's own plain reply still goes to the
 /// classifier (blocked here), and Telchar answers with the final text: a
-/// reply with files attached, one to someone else, one that asks back,
-/// one naming another request.
+/// reply with files attached, one to someone else (a progress note too),
+/// one that asks back, one naming another request, one with an argument
+/// an own reply doesn't have.
 #[tokio::test(flavor = "multi_thread")]
 async fn in_auto_mode_other_tailbus_sends_go_to_the_classifier() {
     let Some(py) = python() else { return };
@@ -848,6 +849,14 @@ async fn in_auto_mode_other_tailbus_sends_go_to_the_classifier() {
         (
             "01E",
             r#"{"to": "helper@m", "body": "x", "reply_to": "01Z"}"#,
+        ),
+        (
+            "01F",
+            r#"{"to": "other@m", "body": "x", "reply_to": "01F", "progress": true}"#,
+        ),
+        (
+            "01G",
+            r#"{"to": "helper@m", "body": "x", "reply_to": "01G", "cc": "other@m"}"#,
         ),
     ];
     for (i, (id, args)) in cases.iter().enumerate() {

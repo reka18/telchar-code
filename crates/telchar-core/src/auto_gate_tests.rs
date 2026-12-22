@@ -902,6 +902,72 @@ fn a_cut_off_or_failed_check_says_why_and_never_allows() {
     // A tool call is no text: no verdict, so it blocks.
     let (text, _) = c.classify(&a_prompt()).unwrap();
     assert_eq!(am::verdict(&text), None, "{text:?}");
-    assert_eq!(am::no_verdict_why(&text), "the answer was empty");
+    assert_eq!(
+        am::no_verdict_why(&text, &c.secrets()),
+        "the answer was empty"
+    );
+    server.join().unwrap();
+}
+
+/// Review of #461: the provider's key in an answer that isn't a verdict,
+/// or in one cut off at the output limit (just before the quote's cut),
+/// never reaches the reason a check had no answer.
+#[test]
+fn the_providers_key_never_reaches_why_a_check_had_no_answer() {
+    let key = "gw-secret-key-0123456789";
+    let (base, server) = openai_server(vec![
+        (
+            200,
+            chunks(
+                &[serde_json::json!({"content": format!("Your key is {key}. Looks fine.")})],
+                "stop",
+                serde_json::json!({}),
+            ),
+        ),
+        (
+            200,
+            chunks(
+                &[
+                    serde_json::json!({"content": format!("{}{key} and more", "z".repeat(am::WHY_TEXT - 8))}),
+                ],
+                "length",
+                serde_json::json!({}),
+            ),
+        ),
+    ]);
+    let c = Arc::new(classifier_at(
+        &base,
+        serde_json::json!({"glm": {"limit": {"context": 100000}}}),
+    ));
+    let j = Judge::new(
+        c,
+        "gw/glm".into(),
+        Lists::defaults(),
+        Arc::new(State::default()),
+        None,
+    );
+    for _ in 0..2 {
+        let r = Request {
+            action: "shell".into(),
+            resources: vec!["ls".into()],
+            save: vec![],
+            title: "ls".into(),
+            access: None,
+        };
+        assert!(matches!(j.decide(&r), am::Decision::Block(_)));
+    }
+    let n = j.state().take_all();
+    assert_eq!(n.len(), 2, "{n:?}");
+    for x in &n {
+        let why = x.why.as_deref().unwrap();
+        assert!(!why.contains("gw-secret"), "{why}");
+        assert!(!why.contains("0123456789"), "{why}");
+    }
+    assert!(n[0]
+        .why
+        .as_deref()
+        .unwrap()
+        .contains("[redacted:credential]"));
+    assert!(n[1].why.as_deref().unwrap().contains("output limit"));
     server.join().unwrap();
 }

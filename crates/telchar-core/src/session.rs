@@ -2068,12 +2068,17 @@ impl Session {
                     to.clone()
                 };
                 // A response or progress note on the request this turn
-                // serves goes to its sender, who gets the turn's answer
-                // with no check anyway: judged as in Build mode, never by
-                // auto mode's classifier (#457).
+                // serves, to its sender (naming no one else), goes where
+                // the turn's answer goes with no check anyway: judged as in
+                // Build mode, never by auto mode's classifier (#457, D113
+                // amended).
                 let own_reply = s.kind != Kind::Request
+                    && s.repo.is_none()
+                    && s.task.is_none()
                     && self.bus_turn().is_some_and(|t| {
-                        t.reply_owed() && t.reply_target(s.reply_to.as_deref()).is_some()
+                        t.reply_owed()
+                            && t.reply_target(s.reply_to.as_deref()).is_some()
+                            && (s.to.is_empty() || s.to == t.from())
                     });
                 let checked = if own_reply {
                     self.allowed_own_reply(tb::SEND, &resource, title)

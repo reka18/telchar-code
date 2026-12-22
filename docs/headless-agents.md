@@ -987,30 +987,42 @@ the request**, over the local bus, and its user answers it:
   `-p` runs it ([D113](decisions/d113.md)): what the agent's rules would
   ask goes to the classifier model. A blocked call isn't run, the model is
   told why and the turn carries on; the agent's log says `shell blocked
-  by auto mode · <rule>`. A check with no usable answer blocks too, and
-  the log's next line says why: `Why auto mode's check had no usable
-  answer:`, then the provider's error, a timeout, the output limit the
-  answer stopped at, or the answer quoted (cut to 500 characters, on one
-  line, secret-shaped text and the provider's key redacted)
-  ([#457](https://github.com/reka18/telchar-code/issues/457)).
-
-  **Its reply to the request it serves isn't checked.** Telchar sends
-  each request's sender the turn's final text itself, unchecked, so the
-  model's own reply to that request goes without the classifier too, on
-  the local bus and on tailbus alike: a `bus_send` response or progress
-  note whose `reply_to` is the request, or a `tailbus_msg_send` whose
-  `reply_to` is the request and whose `to` is its sender (any `to` for a
-  progress note), with nothing in `attachments` and `expects_reply` not
-  set. It's judged as in Build mode, as taking the request in is: what
-  the agent's rules deny is still refused. The model is still offered
-  the reply tool, as a local bus agent always was. Anything else it sends
-  (a reply to another request, to someone else, with files attached, or
-  asking something back, and any new request) goes to the classifier. After 3 blocks in a row or 20 in the session,
+  by auto mode · <rule>`. After 3 blocks in a row or 20 in the session,
   auto mode pauses and what would go to the classifier asks the sender, as
   any ask does (after 3 in a row, unanswered for two minutes, it is
   blocked); the sender's approval resumes auto mode. Ask rules, secret
   files and `telchar headless sign` still ask the sender, and what the
   agent's rules deny is never asked.
+
+  A check with no usable answer blocks too, and the log's next line says
+  why: `Why auto mode's check had no usable answer:`, then the provider's
+  error, a timeout, the output limit the answer stopped at, or the answer
+  quoted. The provider's key, its header values (and the token in each)
+  and secret-shaped text (Fireworks' `fw_…` keys included) are redacted
+  first, then the quote is put on one line and cut to 500 characters.
+  What a check cost counts in the agent's usage when an answer came,
+  even one cut off at the output limit; a check that failed or timed out
+  before its answer ended counts nothing, as no usage came back
+  ([#457](https://github.com/reka18/telchar-code/issues/457)).
+
+  **Its reply to the request it serves isn't checked**
+  ([D113, amended](decisions/d113.md#amendment-2026-12-22-a-relayed-turns-own-reply-isnt-classified)).
+  Telchar sends each request's sender the turn's final text itself,
+  unchecked, so the model's own reply to that request goes without the
+  classifier too, on the local bus and on tailbus alike:
+
+  - a `bus_send` response or progress note whose `reply_to` is the
+    request, naming no one or the request's sender in `to`, without
+    `repo` or `task`;
+  - a `tailbus_msg_send` whose `reply_to` is the request and whose `to`
+    is its sender (a progress note's too), with nothing in
+    `attachments`, `expects_reply` not set, and no other argument.
+
+  It's judged as in Build mode, as taking the request in is: what the
+  agent's rules deny is still refused. The model is still offered the
+  reply tool, as a local bus agent always was. Anything else it sends (a
+  reply to another request or to someone else, one with files attached
+  or asking something back, and any new request) goes to the classifier.
 
   **Its auto mode settings are a copy of yours.** Saving the answers
   copies your global `telchar.json`'s `autoMode` into the agent's config:

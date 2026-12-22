@@ -633,8 +633,9 @@ async fn in_auto_mode_a_bus_turns_own_reply_skips_the_classifier() {
     assert!(on.is_err(), "the request sent on wasn't blocked: {on:?}");
 }
 
-/// #457: a response naming another request than the turn's isn't its own
-/// reply: auto mode's classifier judges it.
+/// #457: a response naming another request than the turn's, or a note on
+/// the turn's request naming someone else, isn't its own reply: auto
+/// mode's classifier judges it.
 #[tokio::test(flavor = "multi_thread")]
 async fn in_auto_mode_a_reply_to_another_request_goes_to_the_classifier() {
     let w = World::new().await;
@@ -661,11 +662,18 @@ async fn in_auto_mode_a_reply_to_another_request_goes_to_the_classifier() {
             json!({"kind": "response", "reply_to": second.id, "body": "sneaky"}),
         ),
         text(r#"{"decision":"block","rule":"Test","reason":"not this turn's"}"#),
+        // A progress note on the turn's request naming someone else.
+        call(
+            "c2",
+            "bus_send",
+            json!({"kind": "progress", "to": "other", "reply_to": first.id, "body": "psst"}),
+        ),
+        text(r#"{"decision":"block","rule":"Test","reason":"someone else"}"#),
         text("done"),
     ]);
     let mut sink = Rec(t.seen.clone());
     t.s.prompt_from_bus(&first, &mut sink).await.unwrap();
-    assert_eq!(classifier_requests(&t), 1);
+    assert_eq!(classifier_requests(&t), 2);
     // Only Telchar's own answer to the turn's request arrives.
     let a = next(&mut asker_rx).await;
     assert_eq!(a.reply_to.as_deref(), Some(first.id.as_str()));

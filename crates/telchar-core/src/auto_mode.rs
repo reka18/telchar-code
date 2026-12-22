@@ -1067,9 +1067,9 @@ pub enum Verdict {
 ///
 /// A model that writes its reasoning into the answer's text (`<think>…
 /// </think>` before the answer, as some OpenAI-compatible servers pass a
-/// reasoning model's output on, #457) is read after its reasoning: the
-/// answer is what follows the last closing tag, and a reasoning block
-/// never closed leaves no answer. A `block` in the reasoning still wins.
+/// reasoning model's output on, #457) is read after its reasoning, when
+/// that is one well-formed leading block ([`after_reasoning`]); any other
+/// use of the tags is no answer. A `block` in the reasoning still wins.
 pub fn verdict(answer: &str) -> Option<Verdict> {
     let t = answer.trim();
     if t.is_empty() {
@@ -1086,7 +1086,7 @@ pub fn verdict(answer: &str) -> Option<Verdict> {
     {
         return Some(block_of(b));
     }
-    let t = after_reasoning(t).trim();
+    let t = after_reasoning(t)?.trim();
     let decided = decided(t);
     if decided.len() != 1 {
         return None;
@@ -1126,21 +1126,42 @@ const REASONING_ENDS: [&str; 2] = ["</think>", "</thinking>"];
 const REASONING_STARTS: [&str; 2] = ["<think>", "<thinking>"];
 
 /// `t` after the model's own reasoning, when it wrote that into the
-/// answer: what follows the last closing tag (a template that opens the
-/// reasoning in the prompt leaves only the closing one), and nothing for
-/// reasoning opened and never closed (an answer cut off mid-thought).
-/// Otherwise `t` itself.
-fn after_reasoning(t: &str) -> &str {
-    // ASCII lowercasing keeps every byte where it was.
+/// answer as one well-formed leading block: `t` opens with `<think>` (or
+/// `<thinking>`, after whitespace) and holds exactly one closing tag, the
+/// matching one, and no other tag; or, for a template that opens the
+/// reasoning in the prompt, `t` holds exactly one closing tag and no
+/// opening tag anywhere. The answer is what follows that closing tag.
+/// `t` itself when it holds no tag at all. `None` (no answer, which
+/// blocks) for anything else: reasoning opened and never closed (cut off
+/// mid-thought), two closing tags, a tag that isn't leading, a mismatched
+/// pair. So text that ends one block and starts an answer of its own
+/// (`… </think>{"decision":"allow"}` inside other reasoning or prose with
+/// tags) can't become the answer.
+fn after_reasoning(t: &str) -> Option<&str> {
+    // ASCII lowercasing keeps every byte where it was. Neither opening
+    // tag is part of the other, nor either closing one.
     let lower = t.to_ascii_lowercase();
-    let end = REASONING_ENDS
+    let count = |tags: &[&str]| -> usize { tags.iter().map(|g| lower.matches(g).count()).sum() };
+    let (opens, closes) = (count(&REASONING_STARTS), count(&REASONING_ENDS));
+    if closes == 0 {
+        return (opens == 0).then_some(t);
+    }
+    if closes != 1 {
+        return None;
+    }
+    let (close, at) = REASONING_ENDS
         .iter()
-        .filter_map(|tag| lower.rfind(tag).map(|i| i + tag.len()))
-        .max();
-    match end {
-        Some(i) => &t[i..],
-        None if REASONING_STARTS.iter().any(|tag| lower.starts_with(tag)) => "",
-        None => t,
+        .find_map(|g| lower.find(g).map(|i| (*g, i)))?;
+    let rest = &t[at + close.len()..];
+    let lead = lower.trim_start();
+    match opens {
+        0 => Some(rest),
+        1 => REASONING_STARTS
+            .iter()
+            .zip(REASONING_ENDS)
+            .any(|(open, end)| lead.starts_with(open) && end == close)
+            .then_some(rest),
+        _ => None,
     }
 }
 
@@ -1236,6 +1257,12 @@ impl From<&str> for Failed {
 /// there is none.
 pub trait Classify: Send + Sync {
     fn classify(&self, prompt: &Prompt) -> Result<(String, telchar_ai::Usage), Failed>;
+
+    /// The credentials its requests carry, which no reason for a failed
+    /// check may show.
+    fn secrets(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The classifier on a configured model, through the provider's own
@@ -1282,18 +1309,25 @@ impl ModelClassifier {
             ..Default::default()
         }
     }
+}
 
-    /// The provider's credentials, which no reason for a failed check
-    /// may show.
-    fn secrets(&self) -> Vec<String> {
-        let p = &self.model.provider;
-        p.api_key
-            .iter()
-            .cloned()
-            .chain(p.headers.iter().map(|(_, v)| v.clone()))
-            .chain(p.query.iter().map(|(_, v)| v.clone()))
-            .collect()
+/// The provider's credentials, which no reason for a failed check may
+/// show: its key, each header's and query parameter's value, and the
+/// token after the scheme in a header value (`Bearer TOKEN`).
+pub fn provider_secrets(p: &telchar_ai::Provider) -> Vec<String> {
+    let mut out: Vec<String> = p.api_key.iter().cloned().collect();
+    for (_, v) in &p.headers {
+        out.push(v.clone());
+        if let Some((_, token)) = v.trim().rsplit_once(' ') {
+            out.push(token.to_string());
+        }
     }
+    out.extend(p.query.iter().map(|(_, v)| v.clone()));
+    out.retain(|s| !s.trim().is_empty());
+    // Longest first, so a whole value goes before a token inside it.
+    out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    out.dedup();
+    out
 }
 
 /// The output limit a check asks for: [`MAX_TOKENS`], or the model's own
@@ -1305,9 +1339,14 @@ pub fn max_tokens(model_max: Option<u32>) -> u32 {
 }
 
 impl Classify for ModelClassifier {
+    fn secrets(&self) -> Vec<String> {
+        provider_secrets(&self.model.provider)
+    }
+
     fn classify(&self, p: &Prompt) -> Result<(String, telchar_ai::Usage), Failed> {
         let req = self.request(p);
         let limit = req.max_tokens.unwrap_or(MAX_TOKENS);
+        let secrets = self.secrets();
         let run = || async {
             match tokio::time::timeout(
                 self.timeout,
@@ -1321,7 +1360,7 @@ impl Classify for ModelClassifier {
             )
             .await
             {
-                Ok(Ok((text, usage, reason))) => answered(text, usage, reason, limit),
+                Ok(Ok((text, usage, reason))) => answered(text, usage, reason, limit, &secrets),
                 Ok(Err(e)) => Err(format!("{e:#}").into()),
                 Err(_) => {
                     Err(format!("no answer within {} seconds", self.timeout.as_secs()).into())
@@ -1345,7 +1384,7 @@ impl Classify for ModelClassifier {
             .unwrap_or_else(|_| Err("the check failed".into()))
         })
         .map_err(|f| Failed {
-            why: crate::export::redact_text(&f.why, &self.secrets()),
+            why: scrub(&f.why, &secrets),
             ..f
         })
     }
@@ -1359,6 +1398,7 @@ fn answered(
     usage: telchar_ai::Usage,
     reason: Option<telchar_ai::FinishReason>,
     limit: u32,
+    secrets: &[String],
 ) -> Result<(String, telchar_ai::Usage), Failed> {
     let cut = reason.is_some_and(|r| r.normalized == telchar_ai::Reason::Length);
     if !cut || verdict(&text).is_some() {
@@ -1372,7 +1412,7 @@ fn answered(
     let shown_text = if text.trim().is_empty() {
         "no text".to_string()
     } else {
-        quoted(&text)
+        quoted(&text, secrets)
     };
     Err(Failed {
         why: format!(
@@ -1386,20 +1426,29 @@ fn answered(
 pub const WHY_TEXT: usize = 500;
 
 /// Why a check whose answer was `text` had no verdict in it, for the log:
-/// the answer, single-line, without hidden characters and secret-shaped
-/// text, cut to [`WHY_TEXT`].
-pub fn no_verdict_why(text: &str) -> String {
+/// the answer quoted ([`quoted`]), `secrets` redacted.
+pub fn no_verdict_why(text: &str, secrets: &[String]) -> String {
     if text.trim().is_empty() {
         return "the answer was empty".into();
     }
-    format!("the answer held no verdict: {}", quoted(text))
+    format!("the answer held no verdict: {}", quoted(text, secrets))
 }
 
-/// `text` quoted for the log: secret-shaped text redacted, single-line,
+/// `text` with `secrets` and secret-shaped text redacted
+/// ([`crate::export::redact_text`], and Fireworks-style `fw_…` keys),
+/// whole: redact before any cut, so no secret is left half-shown.
+pub fn scrub(text: &str, secrets: &[String]) -> String {
+    use std::sync::LazyLock;
+    static FW: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"fw_[A-Za-z0-9]{12,}").unwrap());
+    let t = crate::export::redact_text(text, secrets);
+    FW.replace_all(&t, "[redacted:secret]").into_owned()
+}
+
+/// `text` quoted for the log: scrubbed whole ([`scrub`]), then single-line,
 /// without hidden characters, cut to [`WHY_TEXT`].
-fn quoted(text: &str) -> String {
-    let t = crate::export::redact_text(text, &[]);
-    format!("\"{}\"", shown(&t, WHY_TEXT))
+fn quoted(text: &str, secrets: &[String]) -> String {
+    format!("\"{}\"", shown(&scrub(text, secrets), WHY_TEXT))
 }
 
 /// The line saying why a check had no usable answer (#457): a notice in a
@@ -1934,8 +1983,12 @@ impl Judge {
         };
         crate::stats::add(&mut state.usage.lock().unwrap(), usage);
         match answer {
-            Ok((text, _)) => verdict(&text).ok_or_else(|| no_verdict_why(&text)),
-            Err(f) => Err(shown(&f.why, WHY_TEXT + 200)),
+            Ok((text, _)) => verdict(&text)
+                .ok_or_else(|| no_verdict_why(&text, &self.shared.classifier.secrets())),
+            Err(f) => Err(shown(
+                &scrub(&f.why, &self.shared.classifier.secrets()),
+                WHY_TEXT + 200,
+            )),
         }
     }
 
