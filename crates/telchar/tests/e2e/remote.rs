@@ -179,6 +179,10 @@ async fn a_piped_yes_with_no_terminal_refuses() {
 struct Pairing {
     master: std::fs::File,
     screen: Arc<Mutex<String>>,
+    /// The terminal as drawn from `screen` (updated under its lock): the
+    /// app redraws only what changed, so typed text is split in the byte
+    /// stream (#469), and waits for it look at the screen itself.
+    term: Arc<Mutex<vt100::Parser>>,
     child: tokio::process::Child,
     /// The gateway's folder.
     dir: std::path::PathBuf,
@@ -247,7 +251,8 @@ impl Pairing {
         drop(slave);
         let master: std::fs::File = master.into();
         let screen = Arc::new(Mutex::new(String::new()));
-        let (sc, mut rd) = (screen.clone(), master.try_clone().unwrap());
+        let term = Arc::new(Mutex::new(vt100::Parser::new(ws.ws_row, ws.ws_col, 0)));
+        let (sc, tc, mut rd) = (screen.clone(), term.clone(), master.try_clone().unwrap());
         std::thread::spawn(move || {
             use std::io::Read;
             let mut buf = [0u8; 4096];
@@ -255,14 +260,15 @@ impl Pairing {
                 if n == 0 {
                     break;
                 }
-                sc.lock()
-                    .unwrap()
-                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+                let mut s = sc.lock().unwrap();
+                s.push_str(&String::from_utf8_lossy(&buf[..n]));
+                tc.lock().unwrap().process(&buf[..n]);
             }
         });
         Pairing {
             master,
             screen,
+            term,
             child,
             dir: e.root.join("rm"),
         }
@@ -288,6 +294,48 @@ impl Pairing {
         }
     }
 
+    /// Wait until `text`, just typed, shows in the line being typed (the
+    /// row with the cursor, as drawn); the screen's length then. Not a
+    /// search of the byte stream: the app redraws only what changed, so a
+    /// line typed in more than one read is drawn in pieces with cursor
+    /// moves and other redraws (the command palette) between (#469). Not a
+    /// search of the whole screen either: the palette lists `/new` once
+    /// `/` is typed.
+    async fn typed(&self, text: &str) -> usize {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            {
+                let s = self.screen.lock().unwrap();
+                if typed_on(self.term.lock().unwrap().screen(), text) {
+                    return s.len();
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{text:?} was never typed; the screen:\n{}",
+                self.term.lock().unwrap().screen().contents()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Wait until `ok` holds for the screen as drawn, or fail saying
+    /// `what` never showed.
+    async fn drawn(&self, what: &str, ok: impl Fn(&str) -> bool) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let shown = self.term.lock().unwrap().screen().contents();
+            if ok(&shown) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{what} never showed; the screen:\n{shown}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// The newest link on the screen after `from`.
     async fn link(&self, from: usize) -> (Link, usize) {
         let at = self.until(from, "Link: telchar://pair?").await;
@@ -301,6 +349,48 @@ impl Pairing {
         use std::io::Write;
         self.master.write_all(text.as_bytes()).unwrap();
     }
+}
+
+/// Whether the row with the cursor on `screen` shows `text` (runs of
+/// whitespace counted as one space).
+fn typed_on(screen: &vt100::Screen, text: &str) -> bool {
+    let (row, _) = screen.cursor_position();
+    let (_, cols) = screen.size();
+    let line = screen.rows(0, cols).nth(row as usize).unwrap_or_default();
+    let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    words(&line).contains(&words(text))
+}
+
+/// #469: a line typed in more than one read, drawn the way the failing CI
+/// run drew it: `/`, the command palette, `model`, then ` fake/other`,
+/// with cursor moves between. Never one contiguous string in the stream,
+/// yet typed once the last piece is drawn, and not before.
+#[test]
+fn typed_text_drawn_in_pieces_is_seen_on_the_screen() {
+    let pieces: [&[u8]; 4] = [
+        b"\x1b[2J\x1b[58;1H\xe2\x80\xba \x1b[58;3H/",
+        b"\x1b[50;3H/model  switch the model\x1b[51;3H/new  a new session\x1b[58;4H",
+        b"\x1b[50;3H\x1b[1m/model\x1b[0m\x1b[51;3H\x1b[K\x1b[58;4Hmodel",
+        b"\x1b[58;9H fake/other",
+    ];
+    let typed = "/model fake/other";
+    let mut p = vt100::Parser::new(60, 200, 0);
+    let mut stream = String::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        p.process(piece);
+        stream.push_str(&String::from_utf8_lossy(piece));
+        let last = i == pieces.len() - 1;
+        assert_eq!(typed_on(p.screen(), typed), last, "after piece {i}");
+    }
+    assert!(!stream.contains(typed), "never contiguous in the stream");
+    // The palette shows `/new` once `/` is typed: not typed yet.
+    let mut p = vt100::Parser::new(60, 200, 0);
+    p.process(pieces[0]);
+    p.process(pieces[1]);
+    assert!(p.screen().contents().contains("/new"));
+    assert!(!typed_on(p.screen(), "/new"));
+    p.process(b"new");
+    assert!(typed_on(p.screen(), "/new"));
 }
 
 /// Where the phone on this machine dials the gateway whose folder is
@@ -696,7 +786,7 @@ async fn mobile(ui: &mut Pairing, e: &Env) {
     let from = ui.until(from, "\x1b[").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     ui.keys("/mobile");
-    let from = ui.until(from, "/mobile").await;
+    let from = ui.typed("/mobile").await.max(from);
     ui.keys("\r");
     let at = ui
         .until(from, "This session now shows on \"Test Phone\".")
@@ -1178,9 +1268,8 @@ async fn model_keeps_the_session_on_the_phone_before_and_after_a_message() {
     assert!(e.store().get(&sid).unwrap().is_none(), "nothing sent yet");
     let model = async |ui: &mut Pairing, ev: &mut phone::Events, spec: &str| {
         let typed = format!("/model {spec}");
-        let from = ui.screen.lock().unwrap().len();
         ui.keys(&typed);
-        ui.until(from, &typed).await;
+        ui.typed(&typed).await;
         ui.keys("\r");
         // The screen is redrawn by differences: the phone's `config` says.
         let cfg = next_of(ev, "config").await;
@@ -1201,10 +1290,8 @@ async fn model_keeps_the_session_on_the_phone_before_and_after_a_message() {
     // An agent change rebuilds it too, on the same id.
     for agent in ["plan", "build"] {
         let typed = format!("/agent {agent}");
-        let from = ui.screen.lock().unwrap().len();
         ui.keys(&typed);
-        // Drawn by differences: only the part not on screen yet shows.
-        ui.until(from, agent).await;
+        ui.typed(&typed).await;
         ui.keys("\r");
         let cfg = next_of(&mut ev, "config").await;
         assert_eq!(cfg["agent"], agent, "{cfg}");
@@ -1214,10 +1301,8 @@ async fn model_keeps_the_session_on_the_phone_before_and_after_a_message() {
     }
     assert!(e.store().get(&sid).unwrap().is_none(), "still nothing sent");
     // Stored: kept as before, and the message sent goes on the same id.
-    let from = ui.screen.lock().unwrap().len();
     ui.keys("say hello");
-    // Drawn by differences: "s" may stay from "/agent build".
-    let from = ui.until(from, "hello").await;
+    let from = ui.typed("say hello").await;
     ui.keys("\r");
     ui.until(from, "Done.").await;
     let stored = e.store().get(&sid).unwrap().expect("stored under its id");
@@ -1232,9 +1317,8 @@ async fn model_keeps_the_session_on_the_phone_before_and_after_a_message() {
     model(&mut ui, &mut ev, "fake/m").await;
     assert_eq!(e.store().get(&sid).unwrap().unwrap().model, "fake/m");
     // `/new` is a new session: a new id, and the phone's is let go.
-    let from = ui.screen.lock().unwrap().len();
     ui.keys("/new");
-    let from = ui.until(from, "/new").await;
+    let from = ui.typed("/new").await;
     ui.keys("\r");
     ui.until(from, "new session").await;
     listed_when(&c, &sid, |s| s["owner"] != "tui").await;
@@ -1253,18 +1337,16 @@ async fn model_after_a_delete_elsewhere_starts_a_new_session() {
     }
     let e = Env::new();
     let (mut ui, c, sid, _ev, _keep) = watched_app(&e, "say hello", &[]).await;
-    let from = ui.screen.lock().unwrap().len();
     ui.keys("say hello");
-    let from = ui.until(from, "say hello").await;
+    let from = ui.typed("say hello").await;
     ui.keys("\r");
     ui.until(from, "Done.").await;
     listed_when(&c, &sid, |s| s["busy"] == false).await;
     assert!(e.store().get(&sid).unwrap().is_some());
     let out = run(&e, &["session", "delete", &sid]).await;
     assert!(out.stdout.contains("Deleted"), "{}", out.both());
-    let from = ui.screen.lock().unwrap().len();
     ui.keys("/model fake/other");
-    let from = ui.until(from, "/model fake/other").await;
+    let from = ui.typed("/model fake/other").await;
     ui.keys("\r");
     ui.until(from, "model: fake/other").await;
     let deadline = tokio::time::Instant::now() + WAIT;
@@ -3041,11 +3123,11 @@ async fn unlisted(c: &phone::Connection, sid: &str) {
     }
 }
 
-/// Type `text` and Enter in the app, once the typed text shows.
-async fn command(ui: &mut Pairing, text: &str, shown: &str) -> usize {
-    let from = ui.screen.lock().unwrap().len();
+/// Type `text` and Enter in the app, once the typed text shows in the
+/// line being typed; the screen's length then.
+async fn command(ui: &mut Pairing, text: &str) -> usize {
     ui.keys(text);
-    let from = ui.until(from, shown).await;
+    let from = ui.typed(text).await;
     ui.keys("\r");
     from
 }
@@ -3090,7 +3172,7 @@ async fn the_phone_follows_the_tab_to_each_session_it_shows() {
         })
         .unwrap();
     let older = "ses_older0000000000000000001";
-    let from = command(&mut ui, "/sessions", "/sessions").await;
+    let from = command(&mut ui, "/sessions").await;
     ui.until(from, "Older work").await;
     ui.keys("\r");
     ui.until(from, "now on Test Phone").await;
@@ -3102,7 +3184,7 @@ async fn the_phone_follows_the_tab_to_each_session_it_shows() {
     unlisted(&c, &first).await;
     assert_eq!(grants_of(&e, &one).await, [older, "ses_x"]);
     // `/new`: granted at once; the older one stays, closed now.
-    let from = command(&mut ui, "/new", "/new").await;
+    let from = command(&mut ui, "/new").await;
     ui.until(from, "now on Test Phone").await;
     let new = held_besides(&c, &[older]).await;
     let mut want = vec![
@@ -3130,8 +3212,13 @@ async fn the_phone_follows_the_tab_to_each_session_it_shows() {
     // Revoked: the next `/new` shows nowhere.
     let out = run(&e, &["remote", "revoke", &one[..10]]).await;
     assert_eq!(out.code, Some(0), "{}", out.both());
-    let from = command(&mut ui, "/new", "/new").await;
-    ui.until(from, "new session").await;
+    let from = command(&mut ui, "/new").await;
+    // Drawn by differences: the "new session" notice is the last `/new`'s,
+    // left as it was; the status line's session changes.
+    ui.drawn("the new session in the status line", |s| {
+        s.contains("new session") && !s.contains(&new)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(
         !ui.screen.lock().unwrap()[from..].contains("now on"),
@@ -3163,13 +3250,13 @@ async fn the_phone_follows_a_tab_and_the_tabs_opened_from_it() {
     let e = Env::new();
     let (mut ui, c, first, _ev, keep) = watched_app(&e, "say hello", &[]).await;
     let one = keep.1.id();
-    let from = command(&mut ui, "say hello", "hello").await;
+    let from = command(&mut ui, "say hello").await;
     ui.until(from, "Done.").await;
     listed_when(&c, &first, |s| s["busy"] == false).await;
     assert!(e.store().get(&first).unwrap().is_some());
     // `/new` opens a tab of its own, opened from the followed one: it's
     // followed too, its session granted and listed at once.
-    let from = command(&mut ui, "/new", "/new").await;
+    let from = command(&mut ui, "/new").await;
     ui.until(from, "now on Test Phone").await;
     let second = held_besides(&c, &[&first]).await;
     let mut want = vec![
@@ -3197,7 +3284,7 @@ async fn the_phone_follows_a_tab_and_the_tabs_opened_from_it() {
     // Deleted elsewhere, then `/model`: a new id, granted.
     let out = run(&e, &["session", "delete", &first]).await;
     assert!(out.stdout.contains("Deleted"), "{}", out.both());
-    let from = command(&mut ui, "/model fake/other", "/model fake/other").await;
+    let from = command(&mut ui, "/model fake/other").await;
     ui.until(from, "now on Test Phone").await;
     let rebuilt = held_besides(&c, &[&first]).await;
     assert!(grants_of(&e, &one).await.contains(&rebuilt));
@@ -3238,7 +3325,7 @@ async fn tabs_opened_from_sessions_and_fork_in_a_followed_tab_follow() {
     let e = Env::new();
     let (mut ui, c, first, _ev, keep) = watched_app(&e, "say hello", &[]).await;
     let one = keep.1.id();
-    let from = command(&mut ui, "say hello", "hello").await;
+    let from = command(&mut ui, "say hello").await;
     ui.until(from, "Done.").await;
     listed_when(&c, &first, |s| s["busy"] == false).await;
     let now = telchar::core::store::now();
@@ -3257,7 +3344,7 @@ async fn tabs_opened_from_sessions_and_fork_in_a_followed_tab_follow() {
         })
         .unwrap();
     // `/sessions`: this one first, then the older one.
-    let from = command(&mut ui, "/sessions", "/sessions").await;
+    let from = command(&mut ui, "/sessions").await;
     ui.until(from, "Older work").await;
     ui.keys("\x1b[B\r");
     ui.until(from, "now on Test Phone").await;
@@ -3269,7 +3356,7 @@ async fn tabs_opened_from_sessions_and_fork_in_a_followed_tab_follow() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     ui.keys("1");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let from = command(&mut ui, "/fork", "/fork").await;
+    let from = command(&mut ui, "/fork").await;
     ui.until(from, "the whole session").await;
     ui.keys("\r");
     ui.until(from, "now on Test Phone").await;
@@ -3299,14 +3386,14 @@ async fn a_saved_session_in_another_database_keeps_its_grants() {
     )
     .await;
     let one = keep.1.id();
-    let from = command(&mut ui, "say hello", "hello").await;
+    let from = command(&mut ui, "say hello").await;
     ui.until(from, "Done.").await;
     listed_when(&c, &first, |s| s["busy"] == false).await;
     assert!(
         e.store().get(&first).unwrap().is_none(),
         "not in the gateway's"
     );
-    let from = command(&mut ui, "/new", "/new").await;
+    let from = command(&mut ui, "/new").await;
     ui.until(from, "now on Test Phone").await;
     let new = held_besides(&c, &[&first]).await;
     // Let go, saved elsewhere: its grant stays.
