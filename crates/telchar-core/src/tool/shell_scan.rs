@@ -2805,7 +2805,7 @@ impl<'a> Scanner<'a> {
         if HIDDEN_CODE.contains(&first) {
             self.cd.hidden = true;
         }
-        let dynamic_name = !static_command_name(&words[0].raw);
+        let dynamic_name = !fixed_command_name(&words[0].raw);
         self.cd.dynamic_name |= dynamic_name;
         // The command `command`/`builtin` and Zsh's precommand modifiers
         // run, which may be `cd` too.
@@ -2824,7 +2824,7 @@ impl<'a> Scanner<'a> {
                 _ => break,
             }
         }
-        if !lookup && (dynamic_name || words.get(k).is_some_and(|w| !static_command_name(&w.raw))) {
+        if !lookup && (dynamic_name || words.get(k).is_some_and(|w| !fixed_command_name(&w.raw))) {
             // `x=c; ${x}d /etc`: a computed name may be `cd`, to a folder
             // only the run knows.
             self.flags.cd_context = true;
@@ -4337,6 +4337,13 @@ fn static_command_name(raw: &str) -> bool {
             true
         })
     }
+}
+
+/// Whether a command name can't turn out to be `cd`: a static one
+/// ([`static_command_name`]), or the test command `[`, whose lone bracket
+/// is no pattern in Bash or Zsh.
+fn fixed_command_name(raw: &str) -> bool {
+    raw == "[" || static_command_name(raw)
 }
 
 /// For a shell run with `-c`, `eval` or `trap`: `Some(Some(code))` when the
