@@ -3561,80 +3561,94 @@ mod tests {
     }
 
     /// Deleting a large family never holds the write lock for all of it,
-    /// only for one session at a time. Measured from another connection
-    /// that tries for the lock without waiting, every millisecond: the
-    /// longest stretch it found the lock taken is the longest hold, give
-    /// or take a probe (back-to-back holds can run together when a probe
-    /// misses the gap between them: on a Mac, stretches of 7 to 10 times
-    /// one session's delete). The bound comes from this machine's own
-    /// speed, the time a lone session of the same size takes to delete:
-    /// 40 times it, far below the whole family's hold in one transaction,
-    /// as the delete was before (about 100 times it). A writer waiting
-    /// on SQLite's busy timeout instead backs off between polls and can
-    /// lose to a run of short transactions on a slow machine, which is no
+    /// only for one session at a time: the lock is free again between one
+    /// session's delete and the next. Measured from another connection
+    /// that tries for the lock without waiting, about every millisecond:
+    /// between the first probe that found it taken and the last, it must
+    /// find it free again, in separate stretches, at least once in every
+    /// 40 probes. A probe misses most gaps between two sessions' writes
+    /// (they're short: only the session's bucket goes between), so it
+    /// can't count one per session: on a Mac it sees about one in 5. Held
+    /// for the whole family in one transaction, as the delete was before,
+    /// it sees none, and a delete in a few large transactions only a few.
+    /// Families are deleted until the probes taken while they were being
+    /// deleted are enough to judge by (#434's review: a fast delete or a
+    /// starved prober takes few). Not judged by how long one taken stretch
+    /// lasts: on a shared CI runner one scheduling stall makes a stretch
+    /// many times one session's delete (#434). A writer waiting on
+    /// SQLite's busy timeout instead backs off between polls and can lose
+    /// to a run of short transactions on a slow machine, which is no
     /// measure of the hold (#389's CI).
     #[test]
     fn a_family_delete_holds_the_lock_for_one_session_at_a_time() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("s.db");
         let st = Store::open(&path).unwrap();
-        let mut all = family(&st, &path, "root", 400);
-        st.create(&info("lone", "/p", 1)).unwrap();
-        all.push("lone".into());
-        add_records(&st, &all, 200);
-        // One session's delete, here (its first also sets up the artifact
-        // index, which only makes the bound looser).
-        let t = std::time::Instant::now();
-        assert!(st.delete("lone").unwrap());
-        let one = t.elapsed();
-        let bound = (one * 40).max(std::time::Duration::from_millis(100));
-        let probe = Connection::open(&path).unwrap();
-        probe.busy_timeout(std::time::Duration::ZERO).unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let prober = {
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                let (mut free, mut taken) = (0, 0);
-                let mut since: Option<std::time::Instant> = None;
-                let mut longest = std::time::Duration::ZERO;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let t = std::time::Instant::now();
-                    match probe.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
-                        Ok(()) => {
-                            free += 1;
-                            if let Some(s) = since.take() {
-                                longest = longest.max(t - s);
-                            }
-                        }
-                        Err(e) if is_busy(&e) => {
-                            taken += 1;
-                            since.get_or_insert(t);
-                        }
-                        Err(e) => panic!("{e}"),
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                if let Some(s) = since {
-                    longest = longest.max(s.elapsed());
-                }
-                (free, taken, longest)
-            })
-        };
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        assert!(st.delete("root").unwrap());
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (free, taken, longest) = prober.join().unwrap();
-        assert!(free > 0);
-        assert!(
-            longest < bound,
-            "the lock was held for {longest:?} at a stretch; one session's delete takes {one:?} \
-             ({free} probes found it free, {taken} taken)"
-        );
         let buckets = crate::session_bucket::Buckets::beside(&path);
-        for id in &all {
-            assert!(st.get(id).unwrap().is_none(), "{id}");
-            assert!(!buckets.exists(id), "{id}");
+        // Probes taken while families were deleted (from the first that
+        // found the lock taken to the last), and the free stretches among
+        // them: each a release of the lock between two writes.
+        let (mut during, mut released, mut free, mut taken) = (0, 0, 0, 0);
+        let mut rounds = 0;
+        while during < 300 {
+            if rounds == 10 {
+                assert!(taken > 0, "no probe ever found the lock taken");
+                panic!(
+                    "only {during} probes while {rounds} families were deleted: too few to judge"
+                );
+            }
+            let root = format!("root{rounds}");
+            rounds += 1;
+            let all = family(&st, &path, &root, 400);
+            add_records(&st, &all, 200);
+            let probe = Connection::open(&path).unwrap();
+            probe.busy_timeout(std::time::Duration::ZERO).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let prober = {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    // Each probe in order: whether it found the lock free.
+                    let mut seen = Vec::new();
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        match probe.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
+                            Ok(()) => seen.push(true),
+                            Err(e) if is_busy(&e) => seen.push(false),
+                            Err(e) => panic!("{e}"),
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    seen
+                })
+            };
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(st.delete(&root).unwrap());
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let seen = prober.join().unwrap();
+            for id in &all {
+                assert!(st.get(id).unwrap().is_none(), "{id}");
+                assert!(!buckets.exists(id), "{id}");
+            }
+            free += seen.iter().filter(|&&f| f).count();
+            taken += seen.iter().filter(|&&f| !f).count();
+            // A delete too fast for any probe to find the lock taken
+            // tells nothing: the next family is judged instead.
+            let Some(first) = seen.iter().position(|&f| !f) else {
+                continue;
+            };
+            let last = seen.iter().rposition(|&f| !f).unwrap();
+            during += last + 1 - first;
+            released += seen[first..=last]
+                .windows(2)
+                .filter(|w| !w[0] && w[1])
+                .count();
         }
+        assert!(
+            released > 0 && released * 40 >= during,
+            "the lock was seen released {released} times in {during} probes while {rounds} \
+             families of 401 sessions were deleted ({} probes in all: {free} found it free, \
+             {taken} taken)",
+            free + taken
+        );
     }
 
     /// A family delete that fails at the parent has deleted its children
