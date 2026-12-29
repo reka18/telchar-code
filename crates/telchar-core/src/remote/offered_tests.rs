@@ -218,6 +218,13 @@ async fn a_phone_is_refused_a_reply_its_prompt_did_not_offer() {
                     "{}: {body}",
                     case.name
                 );
+                // Shown after "Answer not sent: " in the apps.
+                assert_eq!(
+                    r.body["error"]["message"],
+                    "this prompt doesn't offer that answer; choose one of the answers it shows",
+                    "{}: {body}",
+                    case.name
+                );
                 refusals += 1;
             }
             assert!(!asking.is_finished(), "{}: {reply} answered it", case.name);

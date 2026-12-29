@@ -1311,8 +1311,11 @@ prompt only with a reply one of its event's `options` lists, the options
 the terminal offers for it ([#464](https://github.com/reka18/telchar-code/issues/464)).
 Any other reply, such as `session` or `always` where no option has it, is
 400 `bad_request`: nothing is granted, and the prompt stays open for a
-reply it offered, from this device or anywhere else. A prompt already
-answered elsewhere is 404 `not_found`, whatever the reply. Every prompt
+reply it offered, from this device or anywhere else
+([D128](decisions/d128.md)). A prompt already answered elsewhere is 404
+`not_found`, whatever the reply. An app builds its buttons from
+`options`, one per option with its `label`, and sends that option's
+`reply`: never a button of its own for a reply no option lists. Every prompt
 offers `once` and `reject`, and a `reject` still carries its reason in
 `message` or `comment`, an approval its `comment` (below; the step limit
 ask takes neither).
@@ -1343,10 +1346,13 @@ When the `permission` event's `save` is empty there's nothing to remember
 (a prompt Claude Code suggests no rule for, such as most MCP tools',
 gets no `always: true` either, [D112](decisions/d112.md)): offer only
 `once` and `reject`, as the terminal does, and `session` is refused unless
-an option lists it (below). For a prompt Claude Code asks (its `title` starts `Claude Code
-asks: `, or `Background agent "…" asks: ` for one of its background
-agents, which can ask between turns, [D109](decisions/d109.md)), `session`
-adds the `save` lines' rules for the rest of Claude Code's session only. 200 `{"ok": true}` when this answer won. Requests
+an option lists it (above). For a prompt Claude Code asks (its `title`
+starts `Claude Code asks: `, or `Background agent "…" asks: ` for one of
+its background agents, which can ask between turns,
+[D109](decisions/d109.md)), an option lists `session` only in a turn
+another session started, and there `session` adds the `save` lines'
+rules for the rest of Claude Code's session only. 200 `{"ok": true}` when
+this answer won. Requests
 the secret-file guards always ask about (reading a `.env`, say) are
 answered the same way.
 
@@ -1369,7 +1375,7 @@ POST /v1/sessions/{id}/permissions/{pid}
 **The options a device may answer.** With `ask_comment`, the
 `permission` event's `options` lists them as the terminal words them,
 first first, each with the reply that answers it, so the app never
-guesses:
+guesses; it builds its buttons from them and offers no others:
 
 ```json
 "options": [{"label": "Yes", "reply": "once"},

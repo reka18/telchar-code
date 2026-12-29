@@ -862,11 +862,10 @@ impl HubInner {
                 }
                 // Only an option the prompt offered (#464): any other
                 // reply is refused, and the prompt stays open.
-                let name = reply_name(&r);
-                if !offered.contains(&name) {
-                    return Err(Refusal::bad(format!(
-                        "\"{name}\" isn't one of this prompt's options; answer with a reply its event's options list"
-                    )));
+                if !offered.contains(&reply_name(&r)) {
+                    return Err(Refusal::bad(
+                        "this prompt doesn't offer that answer; choose one of the answers it shows",
+                    ));
                 }
                 // The step limit ask (D120) has nowhere for a comment to
                 // go (Yes adds nothing to the history, No runs the fixed
