@@ -930,6 +930,8 @@ after a dialog appears or closes. Phones answer once, session or reject;
 most 256 KiB that never reads a secret-guarded file. Requirements C2, C5,
 C6, S9, S10.
 
+- **Amended by [D128](docs/decisions/d128.md) (2026-12-29):** a phone
+  answers only with a reply the prompt offers it.
 - **Why:** a key meant for one prompt must never answer another, and
   approving from a phone must show what's being approved.
 
@@ -1369,6 +1371,8 @@ The maintainer's decision, 2026-12-01. It refines [D30](#d30)'s grants and
 supersedes [D62](#d62)'s all-sessions grant and its "says it's gone"
 commands.
 
+- **Amended by [D127](docs/decisions/d127.md) (2026-12-22):** after
+  `/mobile`, the phone follows the terminal tab to each session it shows.
 - **Pairing happens only from a session.** `/mobile` in a session with no
   phone paired shows the QR code; when the phone pairs (the check code and
   `y` at the terminal, as before), that session is granted to it and shows
