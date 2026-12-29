@@ -140,7 +140,9 @@ since its own `HOME` is the agent's. The dashboard shows whether it got on,
 and why not. tailbus keeps no headless service of its own.
 
 - Any peer on the tailnet may send it requests; its `tailbus_receive`
-  rules still apply.
+  rules still apply, before anything else: a peer they refuse is
+  answered only "Refused by the receiving session.", whatever its request
+  names, and never learns the agent's repositories (#439).
 - A request names one of the agent's repositories in its first lines,
   `repo: NAME` and `task: NAME`, since tailbus has no field for them; none
   means its default ([On tailbus

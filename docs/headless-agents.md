@@ -636,13 +636,21 @@ by path (its folder, or a folder inside it), and can name a worktree in
 works in the default ([D110](decisions/d110.md)). For each request, before
 any turn:
 
-1. **The repository is checked:** a name must match an entry exactly; a
+1. **The sender is checked first:** a local bus request must come from
+   one of your foreground sessions, and the agent's `bus_receive` rules
+   (`tailbus_receive` on tailbus, by the sender's address) must take it
+   from that sender. A sender they refuse, by a deny or by an ask nobody
+   can answer here, is answered only "Refused by the receiving session.",
+   whatever its request names: it never learns the agent's repositories,
+   or whether the one it named is there
+   ([#439](https://github.com/reka18/telchar-code/issues/439)).
+2. **The repository is checked:** a name must match an entry exactly; a
    path must be an entry's folder (the same folder, also through a
    symlink) or a real folder inside one, not in its `.git`. Anything else
    (a repository not on the list, `~/` or a relative path, which the
    sender resolves) is refused with `Refused:`, the reason and the list,
    and nothing runs.
-2. **Telchar makes the worktree,** under `worktrees/REPO/TASK`, from the
+3. **Telchar makes the worktree,** under `worktrees/REPO/TASK`, from the
    repository's default branch (`origin/HEAD`, else `main` or `master`),
    on a new branch `NAME/TASK`. `TASK` is the request's `task`, or made
    from its first words (`fix-the-date-test`, then `-2` and so on when
@@ -654,10 +662,10 @@ any turn:
    without a worktree (you signed it and removed the worktree, say) gets a
    new worktree on that branch, carrying on from its work. A request
    naming a folder inside the repository starts there.
-3. **The sender is told** in a progress note: the repository (and that
+4. **The sender is told** in a progress note: the repository (and that
    it's the default, when the request named none, with how to name
    another), the worktree and its branch.
-4. **The turn writes only** that worktree and the repository's `.git`
+5. **The turn writes only** that worktree and the repository's `.git`
    (where its commits go), besides the agent's own write folders; each is
    checked again at every command to still be that folder, not a symlink,
    and the project root is checked like the other write folders. This is
@@ -671,7 +679,7 @@ any turn:
    the folder's most recent session and each parallel session is its own.
    (An agent saved with one repository keeps its session, which becomes
    that repository's.) Your per-repo config for the repository applies.
-5. **Afterwards,** a worktree left clean, with no commits on its branch,
+6. **Afterwards,** a worktree left clean, with no commits on its branch,
    is removed with its branch; one with work stays for you to review and
    [sign](headless.md#signing-an-agents-work-telchar-headless-sign).
    A worktree another request still works in is kept until that one
@@ -708,8 +716,9 @@ sessions in parallel ([D110](decisions/d110.md)):
 - **Turns from other agents are limited as a session's are**
   ([D125](decisions/d125.md)): at most 30 requests and responses start in
   any 10 minutes for the agent as a whole. A request is checked when it
-  comes (its sender, its repository, `bus_receive`), so one that would be
-  refused is answered at once and never waits; one taken waits, in
+  comes (its sender and `bus_receive` first, then whether there's room,
+  then its repository), so one that would be refused is answered at
+  once and never waits; one taken waits, in
   order, and starts as there is room, counted as it leaves that wait and
   checked again then if it waited. The agent's log says when they wait.
   At most 50 wait, requests and responses alike, the agent's own line
@@ -906,8 +915,10 @@ you choose it, per agent.
   session.
 - **Who may send it work:** any peer on the tailnet that tailbus
   delivers from. The tailnet is the boundary. Its `tailbus_receive`
-  rules still apply, by the sender's address. Local bus requests still
-  come only from your foreground sessions on this machine.
+  rules still apply, by the sender's address, and come first: a peer they
+  refuse is answered only "Refused by the receiving session.", whatever
+  its request says, before any of the checks below (#439). Local bus
+  requests still come only from your foreground sessions on this machine.
 - **Which repository:** tailbus carries no `repo` or `task` field, so a
   tailbus request names them in its first lines, before the request
   itself:

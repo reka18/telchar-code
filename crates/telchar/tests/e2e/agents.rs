@@ -419,6 +419,106 @@ async fn an_agent_with_repositories_works_in_a_worktree_of_the_one_named() {
     );
 }
 
+/// #439 on the local bus: the agent's `bus_receive` rules decide before
+/// its repository checks. A foreground session they refuse, by a deny or
+/// by an ask nobody here can answer, gets only "Refused by the receiving
+/// session.", whatever repository or task its request names (a real one,
+/// one the agent doesn't list, a path outside them, a bad task, or none):
+/// no list, no note, no worktree, no turn. One they allow still gets the
+/// refusal with the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_receive_rules_decide_before_the_repository_checks() {
+    let e = Env::new();
+    let alpha = repo_in(&e, "code/alpha");
+    let beta = repo_in(&e, "code/beta");
+    let stray = repo_in(&e, "code/stray");
+    let m = Model::start(Script::new().titled("Worker").always(
+        "any",
+        M::prompt("Look"),
+        Reply::text("Looked."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let root = e.data.join("telchar/agents");
+    let text = std::fs::read_to_string(e.config_dir.join("telchar.json")).unwrap();
+    let user = UserSetup::from_config_text(&text, &e.config_dir, vec![e.home.clone()]);
+    let mut a = Answers::new("worker");
+    a.provider = Some("fake".into());
+    a.model = Some("m".into());
+    a.path = Some(std::env::var("PATH").unwrap_or_default());
+    a.add_repository(agents::Repository::named_from(alpha.clone()));
+    a.add_repository(agents::Repository::named_from(beta.clone()));
+    let layout = agents::save(&root, &a, Mode::New, &user).unwrap();
+    let cfg = layout.config_dir().join("telchar.json");
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    v["permissions"] = json!([
+        {"action": "bus_receive", "resource": "ses-spy", "effect": "deny"},
+        {"action": "bus_receive", "resource": "ses-nosy", "effect": "ask"}
+    ]);
+    std::fs::write(&cfg, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let child = e.command(&["__agent", "worker"]).spawn().unwrap();
+    let pid = child.id().unwrap() as i32;
+
+    let fg = member(&e, "ses_fg", Some(SessionKind::Interactive)).await;
+    let start = Instant::now();
+    while !fg
+        .peers()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p.name == "worker")
+    {
+        assert!(start.elapsed() < T, "the agent never joined the bus");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let stray = stray.display().to_string();
+    let named: [(Option<&str>, Option<&str>); 5] = [
+        (None, None),
+        (Some("beta"), None),
+        (Some("gamma"), None),
+        (Some(&stray), None),
+        (Some("alpha"), Some("../beta")),
+    ];
+    for id in ["ses_spy", "ses_nosy"] {
+        let b = member(&e, id, Some(SessionKind::Interactive)).await;
+        for (repo, task) in named {
+            let rid = sent(&b, "Look anyway", repo, task).await;
+            let (notes, r) = notes_and_answer(&b, &rid).await;
+            assert_eq!(
+                r, "Refused by the receiving session.",
+                "{id} {repo:?} {task:?}"
+            );
+            assert!(notes.is_empty(), "{id}: {notes:?}");
+        }
+    }
+    for (repo, task) in [(Some("gamma"), None), (Some("alpha"), Some("../beta"))] {
+        let rid = sent(&fg, "Look anyway", repo, task).await;
+        let (notes, r) = notes_and_answer(&fg, &rid).await;
+        assert!(
+            r.starts_with("Refused: ") && r.ends_with("worker works in: alpha (default), beta."),
+            "{repo:?} {task:?}: {r}"
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+    assert_eq!(m.by("any").len(), 0, "no turn: {:?}", m.unmatched());
+    unsafe { kill(pid, 15) };
+    let out = crate::harness::finish(child).await;
+    assert!(
+        out.stderr.contains("refused a local request from ses-spy")
+            && out.stderr.contains("refused a local request from ses-nosy"),
+        "{}",
+        out.both()
+    );
+    let wts = layout.worktrees();
+    for r in ["alpha", "beta"] {
+        assert!(
+            std::fs::read_dir(wts.join(r)).map_or(true, |mut d| d.next().is_none()),
+            "{r}"
+        );
+    }
+}
+
 /// The next message on request `id` (a progress note or its answer).
 async fn next_on(b: &bus::Bus, id: &str) -> bus::Message {
     let start = Instant::now();

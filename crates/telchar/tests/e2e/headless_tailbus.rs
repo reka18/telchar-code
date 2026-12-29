@@ -662,6 +662,122 @@ async fn without_repositories_a_late_repo_line_is_refused_and_task_prose_runs() 
     );
 }
 
+/// What a sender the agent's receive rules refuse is answered, whatever
+/// its request says (#439).
+const NOT_RECEIVED: &str = "Refused by the receiving session.";
+
+/// #439: the agent's `tailbus_receive` rules decide before its repository
+/// checks. A peer they refuse, by a deny or by an ask nobody here can
+/// answer, gets only the receive refusal, the same whether its request
+/// names a real repository, one the agent doesn't have, a late `repo:`
+/// line, an unreadable one, a bad `task` or none: never the agent's
+/// repositories, no progress note, no worktree, no turn. A peer they
+/// allow still gets each naming refusal (#436, #437).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_receive_rules_decide_before_the_repository_checks() {
+    crate::need_git!();
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    let e = Env::new();
+    let alpha = repo_in(&e, "code/alpha");
+    let beta = repo_in(&e, "code/beta");
+    let m = Model::start(Script::new().titled("Worker").always(
+        "any",
+        M::prompt("Look"),
+        Reply::text("Looked."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let bodies = [
+        "repo: beta\nLook here",
+        "repo: nope\nLook here",
+        "Hi, a request for you.\nrepo: beta\nLook here",
+        "Look around",
+        "Repository: beta\nLook here",
+        "repo: alpha\ntask: ../beta\nLook here",
+    ];
+    let from = |id: String, who: &str, body: &str| {
+        let mut r = request(&id, body);
+        r["from"] = json!(who);
+        r
+    };
+    let mut inbox = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        inbox.push(from(format!("01S{i}"), "spy@far-mac", body));
+        inbox.push(from(format!("01Q{i}"), "nosy@far-mac", body));
+    }
+    let allowed = [
+        (
+            "01C1",
+            "repo: nope\nLook here",
+            "worker works in: alpha (default), beta.",
+        ),
+        (
+            "01C2",
+            "Hi, a request for you.\nrepo: beta\nLook here",
+            "`repo:` and `task:` must be the first lines of the request",
+        ),
+        ("01C3", "Repository: beta\nLook here", "Repository: beta"),
+        (
+            "01C4",
+            "repo: alpha\ntask: ../beta\nLook here",
+            "worker works in: alpha (default), beta.",
+        ),
+    ];
+    for (id, body, _) in allowed {
+        inbox.push(request(id, body));
+    }
+    let f = fake(&e, py, &json!(inbox), &[]);
+    let mut a = Answers::new("worker");
+    a.add_repository(agents::Repository::named_from(alpha.clone()));
+    a.add_repository(agents::Repository::named_from(beta.clone()));
+    let agent = run_agent_own(
+        &e,
+        a,
+        json!({"permissions": [
+            {"action": "tailbus_receive", "resource": "spy@far-mac", "effect": "deny"},
+            {"action": "tailbus_receive", "resource": "nosy@far-mac", "effect": "ask"}
+        ]}),
+        &f,
+        Service::Named,
+    );
+
+    for (id, _, says) in allowed {
+        let refused = f.answer(&agent, id).await;
+        assert!(refused.starts_with("Refused: "), "{id}: {refused}");
+        assert!(refused.contains(says), "{id}: {refused}");
+    }
+    for (i, body) in bodies.iter().enumerate() {
+        for id in [format!("01S{i}"), format!("01Q{i}")] {
+            let refused = f.answer(&agent, &id).await;
+            assert_eq!(refused, NOT_RECEIVED, "{id}: {body:?}");
+            assert!(f.notes(&id).is_empty(), "{id}: {:?}", f.notes(&id));
+            assert_eq!(f.answers(&id).len(), 1, "{id}");
+        }
+    }
+    assert_eq!(m.by("any").len(), 0, "no turn: {:?}", m.unmatched());
+    assert!(f.calls("ask_send").is_empty(), "nothing asked of a peer");
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+    assert!(
+        said.contains("refused a tailbus request from spy@far-mac")
+            && said.contains("refused a tailbus request from nosy@far-mac"),
+        "{said}"
+    );
+    for repo in [&alpha, &beta] {
+        assert_eq!(
+            e.git_in(repo, &["worktree", "list", "--porcelain"])
+                .matches("worktree ")
+                .count(),
+            1,
+            "{}",
+            repo.display()
+        );
+    }
+}
+
 /// The agent's own config with no `remote`: a file outside the project to
 /// read, which asks.
 fn outside(e: &Env, text: &str) -> String {
