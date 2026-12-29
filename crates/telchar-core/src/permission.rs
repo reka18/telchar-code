@@ -1635,16 +1635,20 @@ impl Gate {
     /// a secret's guard covers.
     fn allowed_as_written(&self, req: &Request) -> bool {
         crate::relayed::grants::grants_itself(req)
-            && !self.guarded(&req.action, &req.resources)
-            && self.saved.as_written.covers(OWN, req)
+            && self
+                .saved
+                .as_written
+                .covers(OWN, req, &|a, r| self.guarded(a, r))
     }
 
     /// Allow `req` as written for the rest of the session, when its
-    /// asking site marked it so ([`crate::relayed::Grants::grant`]); no
-    /// rule is saved. The caller checked the secret guards.
+    /// asking site marked it so ([`crate::relayed::Grants::grant`]), and
+    /// no secret's guard covers it; no rule is saved.
     fn allow_as_written(&self, req: &Request) {
         if crate::relayed::grants::grants_itself(req) {
-            self.saved.as_written.grant(OWN, req, None);
+            self.saved
+                .as_written
+                .grant(OWN, req, None, &|a, r| self.guarded(a, r));
         }
     }
 

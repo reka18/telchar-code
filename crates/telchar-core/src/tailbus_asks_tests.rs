@@ -368,3 +368,48 @@ async fn register_without_a_log_hook() {
         Some(json!({"reply": "once"}))
     );
 }
+
+fn read(path: &str) -> Request {
+    Request {
+        action: "read".into(),
+        resources: vec![path.into()],
+        save: vec!["*".into()],
+        title: format!("Read {path}"),
+        access: None,
+    }
+}
+
+/// #454: a sender's grant "for this session" never covers a request a
+/// secret's guard covers, however wide the rule it kept (`read *`), and
+/// a guarded request keeps no grant.
+#[tokio::test]
+async fn a_session_grant_never_covers_a_guarded_request() {
+    let (a, _dir) = asks().await;
+    a.set_guarded(Box::new(|_, r| r.iter().any(|r| r.ends_with(".env"))));
+    a.grant("coord@far-mac", &read("/w/notes.txt"));
+    assert!(a.granted("coord@far-mac", &read("/w/other.txt")));
+    assert!(!a.granted("coord@far-mac", &read("/w/.env")));
+    assert!(!a.granted("other@far-mac", &read("/w/other.txt")));
+    let (a, _dir) = asks().await;
+    a.set_guarded(Box::new(|_, r| r.iter().any(|r| r.ends_with(".env"))));
+    a.grant("coord@far-mac", &read("/w/.env"));
+    a.set_guarded(Box::new(|_, _| false));
+    assert!(!a.granted("coord@far-mac", &read("/w/other.txt")));
+}
+
+/// #454: a request's asks whose guard isn't set yet fail closed: nothing
+/// is kept from an answer there, and a grant the sender gave covers
+/// nothing there, until the guard is set.
+#[tokio::test]
+async fn asks_with_no_guard_set_cover_and_keep_nothing() {
+    let (a, _dir) = asks().await;
+    a.grant("coord@far-mac", &read("/w/notes.txt"));
+    a.set_guarded(Box::new(|_, _| false));
+    assert!(!a.granted("coord@far-mac", &read("/w/notes.txt")));
+    a.grant("coord@far-mac", &read("/w/notes.txt"));
+    assert!(a.granted("coord@far-mac", &read("/w/notes.txt")));
+    let child = a.child();
+    assert!(!child.granted("coord@far-mac", &read("/w/notes.txt")));
+    child.set_guarded(Box::new(|_, _| false));
+    assert!(child.granted("coord@far-mac", &read("/w/notes.txt")));
+}
