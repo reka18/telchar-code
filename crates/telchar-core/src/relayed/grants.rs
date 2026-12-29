@@ -16,13 +16,32 @@
 //! Every other ask is never granted as itself ([`grants_itself`]): a
 //! dynamic shell command, an automation, a watch event or a plugin's ask
 //! keeps asking each time, as does one only a person may approve, the
-//! step limit ask, and a prompt Claude Code relays. A secret's guard is
-//! the caller's to check.
+//! step limit ask, and a prompt Claude Code relays.
+//!
+//! A request a secret's guard covers is asked each time (#454): no grant
+//! is kept for it, and no grant covers it, however wide the rule a plain
+//! request's grant kept (`read *`). Each call names the guard to judge by,
+//! the asking gate's own ([`crate::permission::Gate::guarded`]); an asker
+//! that has none yet counts every request as guarded, so it asks.
 
 use crate::permission::{Access, Effect, Reply, Request, Rule};
 use crate::race::Race;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+
+/// Whether a secret's guard covers `action` on `resources`: the asking
+/// gate's own check ([`crate::permission::Gate::guarded`]).
+pub type Guard<'a> = &'a dyn Fn(&str, &[String]) -> bool;
+
+/// A guard kept by an asker until the session that asks through it sets
+/// it.
+pub type Guarded = Box<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
+
+/// `guarded`, the guard an asker holds, as a [`Guard`] that fails closed:
+/// with none set, every request counts as guarded.
+pub fn or_closed(guarded: &Option<Guarded>) -> impl Fn(&str, &[String]) -> bool + '_ {
+    move |action, resources| guarded.as_ref().is_none_or(|g| g(action, resources))
+}
 
 /// What one grant allows.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,8 +76,11 @@ impl Grants {
     /// Whether `sender` granted `req` for the session already: each of
     /// its resources is allowed by a rule that sender's grants saved, or
     /// was granted as itself, for the same action and an access at least
-    /// as wide.
-    pub fn covers(&self, sender: &str, req: &Request) -> bool {
+    /// as wide. Never when `guard` says a secret's guard covers it.
+    pub fn covers(&self, sender: &str, req: &Request, guard: Guard<'_>) -> bool {
+        if guard(&req.action, &req.resources) {
+            return false;
+        }
         let by = self.by.lock().unwrap();
         let Some(granted) = by.get(sender) else {
             return false;
@@ -94,8 +116,18 @@ impl Grants {
     }
 
     /// Keep `sender`'s grant of `req`, given by the answer that settled
-    /// `race`: if that answer is taken back, so is the grant.
-    pub fn grant(self: &Arc<Self>, sender: &str, req: &Request, race: Option<&Race<Reply>>) {
+    /// `race`: if that answer is taken back, so is the grant. Nothing is
+    /// kept when `guard` says a secret's guard covers it.
+    pub fn grant(
+        self: &Arc<Self>,
+        sender: &str,
+        req: &Request,
+        race: Option<&Race<Reply>>,
+        guard: Guard<'_>,
+    ) {
+        if guard(&req.action, &req.resources) {
+            return;
+        }
         {
             let mut by = self.by.lock().unwrap();
             let kept = by.entry(sender.to_string()).or_default();
@@ -120,9 +152,14 @@ impl Grants {
             }
         }
         // Dropped once taken back ([`Grants::covers`] already skips it).
+        // The race is kept here, so it holds these grants weakly: grants
+        // and race never keep each other alive (#454).
         if let Some(r) = race {
-            let me = self.clone();
+            let me: Weak<Grants> = Arc::downgrade(self);
             r.on_revoked(move |_| {
+                let Some(me) = me.upgrade() else {
+                    return;
+                };
                 for kept in me.by.lock().unwrap().values_mut() {
                     kept.retain(|(_, race)| race.as_ref().is_none_or(|r| r.revoked().is_none()));
                 }

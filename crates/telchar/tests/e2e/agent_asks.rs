@@ -637,6 +637,111 @@ async fn a_session_grant_covers_only_its_sender() {
     agent.stop().await;
 }
 
+/// #454, shared by the local bus's test and tailbus's
+/// (`headless_tailbus.rs`): a plain file and a secret `.env` beside it,
+/// outside the agent's project.
+pub(crate) fn plain_and_secret(e: &Env) -> (String, String) {
+    let dir = e.root.join("outside-454");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (plain, secret) = (dir.join("notes.txt"), dir.join(".env"));
+    std::fs::write(&plain, "plain-454").unwrap();
+    std::fs::write(&secret, "TOKEN=secret-454").unwrap();
+    (plain.display().to_string(), secret.display().to_string())
+}
+
+/// The prompt [`reads_both`] reads the plain file with.
+pub(crate) const READ_PLAIN: &str = "Read the notes";
+/// The prompt [`reads_both`] reads the secret with.
+pub(crate) const READ_SECRET: &str = "Read the env";
+
+/// #454: given [`READ_PLAIN`], the agent reads `plain`; given
+/// [`READ_SECRET`], `secret`; then says "Done.".
+pub(crate) fn reads_both(plain: &str, secret: &str) -> Script {
+    let mut s = Script::new().titled("Headless");
+    for (label, prompt, path) in [
+        ("plain", READ_PLAIN, plain),
+        ("secret", READ_SECRET, secret),
+    ] {
+        s = s
+            .always(
+                &format!("{label}-read"),
+                M::tools().and(M::prompt(prompt)).and(M::step(0)),
+                Reply::call("read", json!({"path": path})),
+            )
+            .always(
+                label,
+                M::tools().and(M::prompt(prompt)).and(M::step(1)),
+                Reply::text("Done."),
+            );
+    }
+    s
+}
+
+/// The config [`reads_both`] runs with: every read asks.
+pub(crate) fn reads_ask() -> serde_json::Value {
+    json!({"permissions": [{"action": "read", "resource": "*", "effect": "ask"}]})
+}
+
+/// #454, over the local bus: a sender's "for this session" to a plain
+/// read keeps what "always" would save (`read *`), yet a secret file's
+/// guard still asks that sender about the secret, each time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_grant_never_covers_a_guarded_read_on_the_local_bus() {
+    let e = Env::new();
+    let (plain, secret) = plain_and_secret(&e);
+    let m = Model::start(reads_both(&plain, &secret)).await;
+    e.config(&m.url, reads_ask());
+    let agent = start(&e, "api", &[]);
+    agent.wait_for("started as api").await;
+    let one = member(&e, "ses_one", Some(SessionKind::Interactive)).await;
+    let mut r1 = one.incoming().unwrap();
+    // The plain read: its folder and the read itself, each for the session.
+    let id = send(&one, "api", READ_PLAIN).await;
+    let mut asked = Vec::new();
+    loop {
+        tokio::select! {
+            r = response(&one, &id) => {
+                assert_eq!(r, "Done.");
+                break;
+            }
+            ask = next(&mut r1, Kind::Ask) => {
+                let Ok(AskBody::Permission { action, .. }) = serde_json::from_str(&ask.body) else {
+                    panic!("{}", ask.body)
+                };
+                asked.push(action);
+                reply(&one, &ask, &AnswerBody::of_reply(&Answer::Session(None))).await;
+            }
+        }
+    }
+    assert!(asked.contains(&"read".to_string()), "{asked:?}");
+    assert!(results(&m, "plain").contains("plain-454"));
+    // The secret, twice: asked each time, though its folder and `read *`
+    // were granted; refused, it isn't read.
+    for _ in 0..2 {
+        let id = send(&one, "api", READ_SECRET).await;
+        let ask = tokio::select! {
+            ask = next(&mut r1, Kind::Ask) => ask,
+            r = response(&one, &id) => panic!("not asked about the secret: {r}\n{}", results(&m, "secret")),
+        };
+        let Ok(AskBody::Permission {
+            action, resources, ..
+        }) = serde_json::from_str(&ask.body)
+        else {
+            panic!("{}", ask.body)
+        };
+        assert_eq!(action, "read");
+        assert!(
+            resources.iter().any(|r| r.ends_with(".env")),
+            "{resources:?}"
+        );
+        reply(&one, &ask, &AnswerBody::of_reply(&Answer::Reject(None))).await;
+        assert_eq!(response(&one, &id).await, "Done.");
+        let r = results(&m, "secret");
+        assert!(!r.contains("secret-454"), "{r}");
+    }
+    agent.stop().await;
+}
+
 /// #450, shared by the local bus's test and tailbus's
 /// (`headless_tailbus.rs`): a command shaped like the issue's, literal
 /// assignments in front and a `CDPATH=… cd` (so where it goes is only

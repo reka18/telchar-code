@@ -251,9 +251,8 @@ struct Turn {
 /// by it ([`crate::relayed::Cancels`]).
 pub use crate::relayed::Cancels;
 
-/// Whether a request's rules guard against saving an approval (a secret's
-/// guard): the agent's gate answers.
-pub type Guarded = Box<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
+/// Whether a secret's guard covers a request: the agent's gate answers.
+pub use crate::relayed::grants::Guarded;
 
 /// The agent's side: its gate's [`Asker`] and its [`Questioner`], asking
 /// the sender of the request being served. Needs a Tokio runtime.
@@ -329,30 +328,32 @@ impl Asks {
         self.cancels.clone()
     }
 
-    /// What says a request's approval mustn't be kept (the agent's gate's
-    /// secret guards): such a grant is allowed once only.
+    /// What says a secret's guard covers a request (the agent's gate's
+    /// secret guards): such a request is asked each time, its approval
+    /// allowed once only. Until it is set, every request is asked (#454).
     pub fn set_guarded(&self, g: Guarded) {
         *self.guarded.lock().unwrap() = Some(g);
     }
 
-    /// Whether `session` granted `req` for the session already.
+    /// Whether `session` granted `req` for the session already, and no
+    /// secret's guard covers it.
     fn granted(&self, session: &str, req: &Request) -> bool {
-        self.grants.covers(session, req)
+        let guarded = self.guarded.lock().unwrap();
+        let guard = crate::relayed::grants::or_closed(&guarded);
+        self.grants.covers(session, req, &guard)
     }
 
     /// Keep `session`'s grant of `req` for its later requests, given by
     /// the answer that settled `race`: if that answer is taken back, so
-    /// is the grant.
+    /// is the grant. Nothing is kept when a secret's guard covers it.
     fn grant(&self, session: &str, req: &Request, race: Option<&Race<Reply>>) {
-        let guarded = self
-            .guarded
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|g| g(&req.action, &req.resources));
-        if !guarded {
-            self.grants.grant(session, req, race);
-        }
+        let guarded = self.guarded.lock().unwrap();
+        self.grants.grant(
+            session,
+            req,
+            race,
+            &crate::relayed::grants::or_closed(&guarded),
+        );
     }
 
     pub fn set_bus(&self, b: Bus) {

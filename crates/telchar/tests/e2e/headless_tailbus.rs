@@ -166,7 +166,13 @@ fn run_agent(e: &Env, a: Answers, remote: Value, f: &Fake) -> Agent {
     run_agent_as(e, a, remote, f, Service::Named)
 }
 
-fn run_agent_as(e: &Env, mut a: Answers, remote: Value, f: &Fake, svc: Service) -> Agent {
+fn run_agent_as(e: &Env, a: Answers, remote: Value, f: &Fake, svc: Service) -> Agent {
+    run_agent_own(e, a, json!({ "remote": remote }), f, svc)
+}
+
+/// [`run_agent_as`], with each of `own`'s keys set in the agent's own
+/// config.
+fn run_agent_own(e: &Env, mut a: Answers, own: Value, f: &Fake, svc: Service) -> Agent {
     let root = e.data.join("telchar/agents");
     let text = std::fs::read_to_string(e.config_dir.join("telchar.json")).unwrap();
     let user = UserSetup::from_config_text(&text, &e.config_dir, vec![e.home.clone()]);
@@ -175,10 +181,12 @@ fn run_agent_as(e: &Env, mut a: Answers, remote: Value, f: &Fake, svc: Service) 
     a.path = Some(std::env::var("PATH").unwrap_or_default());
     a.tailbus = true;
     let layout = agents::save(&root, &a, Mode::New, &user).unwrap();
-    // The ask timeout, in the agent's own config.
+    // The ask timeout (and the rest of `own`), in the agent's own config.
     let cfg = layout.config_dir().join("telchar.json");
     let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
-    v["remote"] = remote;
+    for (k, x) in own.as_object().unwrap() {
+        v[k] = x.clone();
+    }
     if matches!(svc, Service::NamedOwnServer) {
         v["mcp"] = json!({"servers": {"tailbus": {
             "type": "local",
@@ -906,6 +914,66 @@ async fn a_session_answer_covers_the_identical_request_over_tailbus() {
             (json!("01R3"), json!(other_command(&command))),
             (json!("01R4"), json!(command)),
         ]
+    );
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+}
+
+/// #454, over tailbus, as over the local bus
+/// (`agent_asks::a_session_grant_never_covers_a_guarded_read_on_the_local_bus`,
+/// the same files and script): a sender's "session" to a plain read keeps
+/// what "always" would save (`read *`), yet a secret file's guard still
+/// asks that sender about the secret, each time, though it answers
+/// "session" too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_answer_never_covers_a_guarded_read_over_tailbus() {
+    use crate::agent_asks::{plain_and_secret, reads_ask, reads_both, READ_PLAIN, READ_SECRET};
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    let e = Env::new();
+    let (plain, secret) = plain_and_secret(&e);
+    let m = Model::start(reads_both(&plain, &secret)).await;
+    e.config(&m.url, json!({}));
+    let f = fake(
+        &e,
+        py,
+        &json!([
+            request("01R1", READ_PLAIN),
+            request("01R2", READ_SECRET),
+            request("01R3", READ_SECRET)
+        ]),
+        &[("FAKE_TAILBUS_ON_ASK", r#"{"reply": "session"}"#)],
+    );
+    // Every read asks, by the agent's own rules.
+    let mut own = reads_ask();
+    own["remote"] = json!({"prompt_timeout": "30s"});
+    let agent = run_agent_own(&e, Answers::new("worker"), own, &f, Service::Named);
+    for id in ["01R1", "01R2", "01R3"] {
+        assert_eq!(f.answer(&agent, id).await, "Done.");
+    }
+    let asked: Vec<(Value, Value, bool)> = f
+        .calls("ask_send")
+        .iter()
+        .map(|a| {
+            let p = &a["ask"]["permission"];
+            let secret = p["resource"].as_str().is_some_and(|r| r.ends_with(".env"));
+            (a["reply_to"].clone(), p["action"].clone(), secret)
+        })
+        .collect();
+    // The plain read's folder and the read itself; then the secret, in
+    // each request that reads it.
+    assert_eq!(
+        asked,
+        vec![
+            (json!("01R1"), json!("external_directory"), false),
+            (json!("01R1"), json!("read"), false),
+            (json!("01R2"), json!("read"), true),
+            (json!("01R3"), json!("read"), true),
+        ],
+        "{:?}",
+        f.calls("ask_send")
     );
     let (out, said) = agent.stop().await;
     assert_eq!(out.code, Some(0), "{}\n{said}", out.both());

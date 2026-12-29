@@ -1352,7 +1352,14 @@ mod asks {
         let rx = bus.incoming().unwrap();
         let asks = Asks::new(timeout, "nobody");
         asks.set_bus(bus.clone());
+        asks.set_guarded(no_guard());
         Agent { bus, rx, asks }
+    }
+
+    /// A gate's guard that covers nothing, as the agent sets on each
+    /// request's asks when its session opens.
+    fn no_guard() -> super::super::ask::Guarded {
+        Box::new(|_, _| false)
     }
 
     /// D110 stage 3: requests running at once each ask their own sender,
@@ -1371,6 +1378,8 @@ mod asks {
         let m1 = request(&one, &mut a.rx, "first").await;
         let m2 = request(&two, &mut a.rx, "second").await;
         let (c1, c2) = (a.asks.child(), a.asks.child());
+        c1.set_guarded(no_guard());
+        c2.set_guarded(no_guard());
         c1.begin(&m1);
         c2.begin(&m2);
         assert_eq!(c1.serving().as_deref(), Some(m1.id.as_str()));
@@ -1402,6 +1411,7 @@ mod asks {
         // Two's grant covers two's next request, through another child.
         let m3 = request(&two, &mut a.rx, "third").await;
         let c3 = a.asks.child();
+        c3.set_guarded(no_guard());
         c3.begin(&m3);
         assert_eq!(
             ask(&c3, shell("build two")).await.unwrap(),
@@ -1430,6 +1440,61 @@ mod asks {
             c.end();
             assert_eq!(c.serving(), None);
         }
+    }
+
+    /// #454: a request's asks whose guard isn't set yet fail closed: the
+    /// sender's grant covers nothing there, and nothing is kept from an
+    /// answer there, until the session sets the guard.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn asks_with_no_guard_set_ask_every_time() {
+        let w = World::new().await;
+        let mut a = agent(&w, Some(T)).await;
+        let one = join(&w, "ses_one", "One", Some(SessionKind::Interactive)).await;
+        let mut one_rx = one.incoming().unwrap();
+        // Granted for the session through asks with no guard: not kept.
+        let m1 = request(&one, &mut a.rx, "first").await;
+        let c1 = a.asks.child();
+        c1.begin(&m1);
+        let asking = ask(&c1, shell("make"));
+        let q = next(&mut one_rx).await;
+        answer(&one, &q, &AnswerBody::of_reply(&Reply::Session(None)))
+            .await
+            .unwrap();
+        assert_eq!(asking.await.unwrap(), Reply::Once(None));
+        // Asked again: nothing was kept.
+        let asking = ask(&c1, shell("make"));
+        let q = next(&mut one_rx).await;
+        answer(&one, &q, &AnswerBody::of_reply(&Reply::Once(None)))
+            .await
+            .unwrap();
+        assert_eq!(asking.await.unwrap(), Reply::Once(None));
+        // Granted with the guard set: kept, and covered there.
+        let c2 = a.asks.child();
+        c2.set_guarded(no_guard());
+        c2.begin(&m1);
+        let granting = ask(&c2, shell("make"));
+        let q2 = next(&mut one_rx).await;
+        answer(&one, &q2, &AnswerBody::of_reply(&Reply::Session(None)))
+            .await
+            .unwrap();
+        assert_eq!(granting.await.unwrap(), Reply::Once(None));
+        assert_eq!(ask(&c2, shell("make")).await.unwrap(), Reply::Once(None));
+        // A new ask where no guard is set still reaches the sender: the
+        // kept grant doesn't cover it.
+        let mut asking = ask(&c1, shell("make"));
+        let q = tokio::select! {
+            q = next(&mut one_rx) => q,
+            r = &mut asking => panic!("covered with no guard set: {r:?}"),
+        };
+        assert!(q.body.contains("make"), "{}", q.body);
+        answer(&one, &q, &AnswerBody::of_reply(&Reply::Once(None)))
+            .await
+            .unwrap();
+        assert_eq!(asking.await.unwrap(), Reply::Once(None));
+        // Once set, it is covered.
+        c1.set_guarded(no_guard());
+        assert_eq!(ask(&c1, shell("make")).await.unwrap(), Reply::Once(None));
+        assert!(one_rx.try_recv().is_err());
     }
 
     /// Asks reach the request's sender, said to be from the agent, and
@@ -2335,6 +2400,51 @@ mod grants_and_cancels {
         assert!(matches!(asking.await.unwrap(), Reply::Reject(Some(_))));
         asks.end();
         assert!(ra.try_recv().is_err());
+    }
+
+    /// #454: a grant "for this session" never covers a request a secret's
+    /// guard covers, however wide the rule it kept: a plain read's grant
+    /// keeps `read *`, and the guarded read is still asked, each time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_grant_never_covers_a_guarded_request() {
+        let w = World::new().await;
+        let agent = join(&w, "ses_agent", Some(SessionKind::Headless)).await;
+        let mut arx = agent.incoming().unwrap();
+        let asks = Asks::new(Some(T), "nobody");
+        asks.set_bus(agent.clone());
+        asks.set_guarded(Box::new(|_, r| r.iter().any(|r| r.ends_with(".env"))));
+        let a = join(&w, "ses_a", Some(SessionKind::Interactive)).await;
+        let mut ra = a.incoming().unwrap();
+        let read = |path: &str| Request {
+            action: "read".into(),
+            resources: vec![path.into()],
+            save: vec!["*".into()],
+            title: format!("Read {path}"),
+            access: None,
+        };
+        a.send("ses-agent", Kind::Request, "one", None, 0)
+            .await
+            .unwrap();
+        let m = next_not_answer(&mut arx).await;
+        asks.begin(&m);
+        let asking = ask(&asks, read("/w/notes.txt"));
+        let q = next(&mut ra).await;
+        answer(&a, &q, &Reply::Session(None)).await;
+        assert_eq!(asking.await.unwrap(), Reply::Once(None));
+        // Kept: another plain read isn't asked.
+        assert_eq!(
+            ask(&asks, read("/w/other.txt")).await.unwrap(),
+            Reply::Once(None)
+        );
+        // The guarded one is, each time, though answered for the session.
+        for reply in [Reply::Session(None), Reply::Reject(None)] {
+            let asking = ask(&asks, read("/w/.env"));
+            let q = next(&mut ra).await;
+            assert!(q.body.contains(".env"), "{}", q.body);
+            answer(&a, &q, &reply).await;
+            assert_eq!(asking.await.unwrap().allows(), reply.allows());
+        }
+        asks.end();
     }
 
     /// #450: a request its asking site marked as granted as written, with

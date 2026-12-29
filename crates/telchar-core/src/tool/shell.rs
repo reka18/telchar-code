@@ -4837,11 +4837,11 @@ mod tests {
 
     impl Asker for Sender {
         fn ask(&self, req: &PermRequest) -> Reply {
-            if self.grants.covers("coord@far-mac", req) {
+            if self.grants.covers("coord@far-mac", req, &|_, _| false) {
                 return Reply::Once(None);
             }
             self.asked.lock().unwrap().push(req.clone());
-            self.grants.grant("coord@far-mac", req, None);
+            self.grants.grant("coord@far-mac", req, None, &|_, _| false);
             Reply::Once(None)
         }
     }

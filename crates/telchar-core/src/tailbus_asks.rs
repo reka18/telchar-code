@@ -303,9 +303,8 @@ pub enum Delivered {
 /// Says when an ask is no longer needed: its prompt was settled elsewhere.
 type Gone = Box<dyn Fn() -> bool + Send + Sync>;
 
-/// Whether a request's approval mustn't be kept (a secret's guard): the
-/// agent's gate answers.
-pub type Guarded = Box<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
+/// Whether a secret's guard covers a request: the agent's gate answers.
+pub use crate::relayed::grants::Guarded;
 
 /// Where an ask notes an answer it ignored: the agent's log.
 pub type Log = Arc<dyn Fn(String) + Send + Sync>;
@@ -411,8 +410,9 @@ impl Asks {
         *self.log.lock().unwrap() = Some(log);
     }
 
-    /// What says a request's approval mustn't be kept: such a grant is
-    /// allowed once only.
+    /// What says a secret's guard covers a request: such a request is
+    /// asked each time, its approval allowed once only. Until it is set,
+    /// every request is asked (#454).
     pub fn set_guarded(&self, g: Guarded) {
         *self.guarded.lock().unwrap() = Some(g);
     }
@@ -499,24 +499,24 @@ impl Asks {
         }
     }
 
-    /// Whether `from` granted `req` for the session already.
+    /// Whether `from` granted `req` for the session already, and no
+    /// secret's guard covers it.
     fn granted(&self, from: &str, req: &Request) -> bool {
-        self.grants.covers(from, req)
+        let guarded = self.guarded.lock().unwrap();
+        let guard = crate::relayed::grants::or_closed(&guarded);
+        self.grants.covers(from, req, &guard)
     }
 
     /// Keep `from`'s grant of `req` for its later requests, unless a
     /// secret's guard covers it.
     fn grant(&self, from: &str, req: &Request) {
-        if self
-            .guarded
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|g| g(&req.action, &req.resources))
-        {
-            return;
-        }
-        self.grants.grant(from, req, None);
+        let guarded = self.guarded.lock().unwrap();
+        self.grants.grant(
+            from,
+            req,
+            None,
+            &crate::relayed::grants::or_closed(&guarded),
+        );
     }
 
     /// Ask the sender, and wait for its answer: `Ok(None)` when `gone`

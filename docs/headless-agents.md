@@ -1010,6 +1010,12 @@ the request**, over the local bus, and its user answers it:
   it runs), an automation, a watch event, a plugin's ask, `telchar
   headless sign`, the step limit ask and a relayed Claude Code prompt
   ([#450](https://github.com/reka18/telchar-code/issues/450)).
+  On Telchar's own tools, a [secret file](permissions.md#secret-files) is
+  asked about every time: no session answer covers it, whatever that
+  sender granted before, and answering "for this session" to it allows it
+  once ([#454](https://github.com/reka18/telchar-code/issues/454)). On
+  the `claude-agent` provider with Claude Code's own tools, Claude Code's
+  own rules decide for those tools ([D96](../DECISIONLOG.md#d96)).
 - A sender started with `--auto` answers the agent's asks the way it
   answers its own: it approves every permission no rule of the agent's
   denies, without showing a prompt. (It can't answer questions, so they
@@ -1164,7 +1170,10 @@ nothing is saved as a rule. A session answer covers what it does over
 the local bus: what "always" would allow, and a fully literal shell
 command as written, for that sender's later asks in the same request and
 its later ones, as long as the agent runs
-([#450](https://github.com/reka18/telchar-code/issues/450)). Only the sender asked can answer: an answer
+([#450](https://github.com/reka18/telchar-code/issues/450)), and never a
+secret file, which Telchar's own tools ask about every time
+([#454](https://github.com/reka18/telchar-code/issues/454); on Claude
+Code's own tools its rules decide, [D96](../DECISIONLOG.md#d96)). Only the sender asked can answer: an answer
 from any other peer is ignored, and logged. `remote.prompt_timeout`
 applies (30 minutes unless set), and the ask lapses then. For a
 permission, anything but an answer refuses, with the model told why: a
