@@ -40,7 +40,8 @@
 //!   its peer entry, and serves each request in a git worktree of the one
 //!   the request names in `repo` (its default when none), made by Telchar
 //!   under `worktrees/<repo>/<task>` before the turn and removed after it
-//!   when it's left clean. The repository is checked first: one the agent
+//!   when it's left clean. The repository is checked first, once the
+//!   receive rules took the sender ([`screen`], #439): one the agent
 //!   doesn't list, or that changed since it was added, is refused with
 //!   the list, before any turn or worktree. A progress note tells the
 //!   sender where it runs; the turn writes only that worktree and the
@@ -739,8 +740,9 @@ impl Held {
     /// A message from another session. Returned when it needs no turn, for
     /// the caller to deal with now; otherwise it waits here, or is dealt
     /// with at once: a request its sender called off is dropped; one
-    /// `screen` refuses, or one too far along its chain or with too many
-    /// waiting (`elsewhere` besides these), is answered at once; a
+    /// `screen` refuses (checked first, #439), or one too far along its
+    /// chain or with too many waiting (`elsewhere` besides these), is
+    /// answered at once; a
     /// response too far along is logged. None of those run or wait. A
     /// response to a request the agent sent waits however many do
     /// (#397).
@@ -763,21 +765,25 @@ impl Held {
         if self.q.iter().any(|w| w.m.id() == m.id()) {
             return None;
         }
-        // A response to a request this agent sent is never turned away by
-        // the cap (#397): on the bus, the broker sends one only to the
-        // session that asked, once; on tailbus, one naming a request its
-        // sessions sent, once. It still waits its turn under the rate.
-        let refusal = c.arrival(&m, self.q.len() + elsewhere);
-        let target = match &refusal {
-            None if m.is_request() => match screen(&m) {
+        // A request is screened first, so a sender the receive rules
+        // refuse gets only that refusal, never one that says how full the
+        // line is or how far along its chain the request came (#439).
+        let target = if m.is_request() {
+            match screen(&m) {
                 Ok(t) => t,
                 Err(text) => {
                     refuse(c, cancels, &m, &text).await;
                     return None;
                 }
-            },
-            _ => None,
+            }
+        } else {
+            None
         };
+        // A response to a request this agent sent is never turned away by
+        // the cap (#397): on the bus, the broker sends one only to the
+        // session that asked, once; on tailbus, one naming a request its
+        // sessions sent, once. It still waits its turn under the rate.
+        let refusal = c.arrival(&m, self.q.len() + elsewhere);
         match refusal {
             Some((why, line)) => {
                 if m.is_request() {
@@ -1527,11 +1533,24 @@ async fn quick(c: &Carry, m: &Msg) -> bool {
     }
 }
 
-/// The checks a request passes before it runs or waits: on the local bus
-/// it's from a foreground session (D101; on tailbus any peer may send,
-/// D126), its repository is one of the agent's (D110: `Some` target; an
-/// agent with no repositories takes none), and the agent's rules take it
-/// from its sender (`bus_receive`, or `tailbus_receive` by its address).
+/// The checks a request passes before it runs or waits, in this order:
+///
+/// 1. on the local bus it's from a foreground session (D101; on tailbus
+///    any peer may send, D126);
+/// 2. the agent's rules take it from its sender (`bus_receive`, or
+///    `tailbus_receive` by its address), whatever the request says: a
+///    sender they refuse gets only "Refused by the receiving session.",
+///    never a refusal that names the agent's repositories or says how its
+///    request named one (#439). A rule that asks is answered here too (in
+///    a headless agent nobody can answer it, so it refuses, unless the
+///    agent's asks are `auto`): naming refusals depend on which
+///    repositories the agent has, so an answer given before the ask, or
+///    the ask skipped for a request that names one wrongly, would tell a
+///    sender not yet allowed what the rules are there to keep from it;
+/// 3. its repository is one of the agent's (D110: `Some` target; an agent
+///    with no repositories takes none), named readably in the first
+///    lines on tailbus (#436, #437).
+///
 /// `Err` with the refusal to answer.
 fn screen(
     name: &str,
@@ -1539,6 +1558,21 @@ fn screen(
     repos: Option<&RepoAgent>,
     m: &Msg,
 ) -> std::result::Result<Option<agent_requests::Target>, String> {
+    admit(name, gate, m)?;
+    place(name, repos, m)
+}
+
+/// The refusal of a sender the agent's receive rules refuse ([`admit`]):
+/// the same whatever its request says (#439).
+const NOT_RECEIVED: &str = "Refused by the receiving session.";
+
+/// Whether the agent takes a request from `m`'s sender at all, by who it
+/// is alone ([`screen`]'s steps 1 and 2). `Err` with the refusal.
+fn admit(
+    name: &str,
+    gate: &telchar_core::permission::Gate,
+    m: &Msg,
+) -> std::result::Result<(), String> {
     // Only the user's foreground sessions on this machine (D101).
     if let Msg::Bus(b) = m {
         if !serves(b.from_kind) {
@@ -1550,6 +1584,43 @@ fn screen(
             return Err(refusal(name, &b.from_name, b.from_kind));
         }
     }
+    let (action, title) = match m {
+        Msg::Bus(_) => ("bus_receive", format!("Take a request from {}", m.from())),
+        Msg::Tailbus(_) => (
+            "tailbus_receive",
+            format!("Take a request from {}: {}", m.from(), m.first_line()),
+        ),
+    };
+    let req = Request {
+        action: action.into(),
+        resources: vec![m.from().to_string()],
+        save: vec![m.from().to_string()],
+        title,
+        access: None,
+    };
+    gate.set_origin(Some(m.from().to_string()));
+    let allowed = tokio::task::block_in_place(|| gate.assert_receive(&req));
+    gate.set_origin(None);
+    if let Err(e) = allowed {
+        log(format!(
+            "refused a {} request from {}: {e}",
+            m.via(),
+            m.from()
+        ));
+        return Err(NOT_RECEIVED.into());
+    }
+    Ok(())
+}
+
+/// Where a request from a sender [`admit`] took runs ([`screen`]'s step
+/// 3): the repository it names, checked, or `None` for an agent with no
+/// repositories. `Err` with the refusal, which may name the agent's
+/// repositories: only a sender the rules allow ever gets it.
+fn place(
+    name: &str,
+    repos: Option<&RepoAgent>,
+    m: &Msg,
+) -> std::result::Result<Option<agent_requests::Target>, String> {
     // A tailbus request names its repository in its first lines (D126):
     // one that can't be read is refused, never taken as the default.
     if let Err(why) = m.named() {
@@ -1574,16 +1645,16 @@ fn screen(
         return Err(text);
     }
     // Which repository, before anything else runs (D110).
-    let target = match repos {
+    match repos {
         Some(r) => match repo_target(r, m) {
-            Ok(t) => Some(t),
+            Ok(t) => Ok(Some(t)),
             Err(text) => {
                 log(format!(
                     "refused request {} from {}: {text}",
                     m.id(),
                     m.from()
                 ));
-                return Err(text);
+                Err(text)
             }
         },
         None if m.repo().is_some() || m.task().is_some() => {
@@ -1592,38 +1663,12 @@ fn screen(
                 m.id(),
                 m.from()
             ));
-            return Err(format!(
+            Err(format!(
                 "Refused: {name} works in its own workspace and takes no repository or task."
-            ));
+            ))
         }
-        None => None,
-    };
-    let (action, title) = match m {
-        Msg::Bus(_) => ("bus_receive", format!("Take a request from {}", m.from())),
-        Msg::Tailbus(_) => (
-            "tailbus_receive",
-            format!("Take a request from {}: {}", m.from(), m.first_line()),
-        ),
-    };
-    let req = Request {
-        action: action.into(),
-        resources: vec![m.from().to_string()],
-        save: vec![m.from().to_string()],
-        title,
-        access: None,
-    };
-    gate.set_origin(Some(m.from().to_string()));
-    let allowed = tokio::task::block_in_place(|| gate.assert_receive(&req));
-    gate.set_origin(None);
-    if let Err(e) = allowed {
-        log(format!(
-            "refused a {} request from {}: {e}",
-            m.via(),
-            m.from()
-        ));
-        return Err("Refused by the receiving session.".into());
+        None => Ok(None),
     }
-    Ok(target)
 }
 
 /// Run a message's turn, for an agent with no repositories.
@@ -2567,6 +2612,139 @@ mod tests {
             t.kind = Kind::Notice;
         }
         assert_eq!(super::late_name_refusal("worker", Some(&r), &notice), None);
+    }
+
+    /// #439: the receive rules decide first. A sender they refuse (a deny,
+    /// or an ask nobody here answers) gets only "Refused by the receiving
+    /// session.", whatever its request names: a real repository, one the
+    /// agent doesn't have, a late `repo:` line, an unreadable one, a bad
+    /// `task`, or none; and so on the local bus. A sender they allow still
+    /// gets each naming refusal, with the list. A local bus sender that
+    /// isn't a foreground session gets D101's refusal, as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_receive_rules_decide_before_the_repository_checks() {
+        use telchar_core::agents::{Answers, Repository};
+        use telchar_core::permission::{Effect, Fixed, Gate, Reply, Rule};
+        use telchar_core::tailbus_peer::Kind;
+        let gate = Gate::new(
+            vec![
+                Rule::new("tailbus_receive", "spy@far-mac", Effect::Deny),
+                Rule::new("tailbus_receive", "nosy@far-mac", Effect::Ask),
+                Rule::new("bus_receive", "spy", Effect::Deny),
+                Rule::new("bus_receive", "nosy", Effect::Ask),
+                // Allowed by default in a session's rules.
+                Rule::new("tailbus_receive", "coord@far-mac", Effect::Allow),
+                Rule::new("bus_receive", "coord", Effect::Allow),
+            ],
+            std::sync::Arc::new(Fixed(Reply::Reject(None))),
+        );
+        let mut a = Answers::new("worker");
+        for n in ["alpha", "beta"] {
+            a.add_repository(Repository::named_from(format!("/w/{n}").into()));
+        }
+        a.default_repository = Some("alpha".into());
+        let r = super::RepoAgent {
+            answers: a,
+            root: "/w/agents".into(),
+            homes: vec![],
+        };
+        let tb = |from: &str, body: &str| {
+            let mut m = tailbus_msg("t1", Kind::Request);
+            if let super::Msg::Tailbus(t) = &mut m {
+                t.from = from.into();
+                t.body = body.into();
+            }
+            m
+        };
+        let bus = |from: &str, repo: Option<&str>, task: Option<&str>| {
+            let mut m = message("b1", super::BusKind::Request, 0);
+            if let super::Msg::Bus(b) = &mut m {
+                b.from_name = from.into();
+                b.from_kind = Some(super::SessionKind::Interactive);
+                b.repo = repo.map(str::to_string);
+                b.task = task.map(str::to_string);
+            }
+            m
+        };
+        let bodies = [
+            "repo: beta\nLook",
+            "repo: nope\nLook",
+            "Hi.\nrepo: beta\nLook",
+            "Look around",
+            "Repository: beta\nLook",
+            "repo: alpha\ntask: ../x\nLook",
+        ];
+        for repos in [Some(&r), None] {
+            for from in ["spy@far-mac", "nosy@far-mac"] {
+                for body in bodies {
+                    let got = super::screen("worker", &gate, repos, &tb(from, body));
+                    assert_eq!(
+                        got.err().as_deref(),
+                        Some(super::NOT_RECEIVED),
+                        "{from} {body:?} {}",
+                        repos.is_some()
+                    );
+                }
+            }
+            for from in ["spy", "nosy"] {
+                for (repo, task) in [
+                    (None, None),
+                    (Some("beta"), None),
+                    (Some("nope"), None),
+                    (Some("/w/elsewhere"), None),
+                    (Some("alpha"), Some("../x")),
+                ] {
+                    let got = super::screen("worker", &gate, repos, &bus(from, repo, task));
+                    assert_eq!(
+                        got.err().as_deref(),
+                        Some(super::NOT_RECEIVED),
+                        "{from} {repo:?} {task:?} {}",
+                        repos.is_some()
+                    );
+                }
+            }
+        }
+        // Allowed: each naming refusal, as before (#436, #437).
+        let allowed = |m: &super::Msg| super::screen("worker", &gate, Some(&r), m).unwrap_err();
+        for body in [
+            "repo: nope\nLook",
+            "Hi.\nrepo: beta\nLook",
+            "repo: alpha\ntask: ../x\nLook",
+        ] {
+            let text = allowed(&tb("coord@far-mac", body));
+            assert!(
+                text.starts_with("Refused: ") && text.contains("alpha (default), beta"),
+                "{body:?}: {text}"
+            );
+        }
+        let text = allowed(&tb("coord@far-mac", "Repository: beta\nLook"));
+        assert!(
+            text.starts_with("Refused: ") && text.contains("Repository: beta"),
+            "{text}"
+        );
+        let text = allowed(&bus("coord", Some("nope"), None));
+        assert!(text.contains("alpha (default), beta"), "{text}");
+        assert_eq!(
+            super::screen(
+                "worker",
+                &gate,
+                None,
+                &tb("coord@far-mac", "repo: beta\nLook")
+            ),
+            Err(
+                "Refused: worker works in its own workspace and takes no repository or task."
+                    .into()
+            )
+        );
+        // A sender that isn't a foreground session: D101's refusal.
+        let mut m = bus("spy", Some("nope"), None);
+        if let super::Msg::Bus(b) = &mut m {
+            b.from_kind = Some(super::SessionKind::Run);
+        }
+        assert_eq!(
+            super::screen("worker", &gate, Some(&r), &m),
+            Err(refusal("worker", "spy", Some(super::SessionKind::Run)))
+        );
     }
 
     /// D126 with D125: tailbus messages wait in the same line as the local
