@@ -391,13 +391,13 @@ enum Open {
     Permission {
         session: String,
         race: Race<Reply>,
-        /// Whether a device may answer "always": only a prompt Claude Code
-        /// asks in the session's own turn (D108).
-        always: bool,
-        /// A plan to approve (D112): only once or reject.
-        plan: bool,
-        /// The step limit ask (D120): only once or reject, and no comment
-        /// with either.
+        /// The replies of the options its event offered (#464): a device
+        /// may answer only with one of them. They follow what the
+        /// terminal offers: "always" only for a prompt Claude Code asks
+        /// in the session's own turn (D108), once or reject for a plan
+        /// (D112) and for the step limit ask (D120).
+        offered: Vec<&'static str>,
+        /// The step limit ask (D120): no comment with either answer.
         step_limit: bool,
     },
     Question {
@@ -850,38 +850,30 @@ impl HubInner {
                 Some(Open::Permission {
                     session: s,
                     race,
-                    always,
-                    plan,
+                    offered,
                     step_limit,
                 }),
                 Answer::Permission(r),
             ) if s == session => {
-                if matches!(r, Reply::Always(_)) && !always {
+                // Already answered elsewhere: as for a prompt no longer
+                // open, whatever this answer is.
+                if race.is_won() {
+                    return Err(gone());
+                }
+                // Only an option the prompt offered (#464): any other
+                // reply is refused, and the prompt stays open.
+                if !offered.contains(&reply_name(&r)) {
                     return Err(Refusal::bad(
-                        "\"always\" is only given at the terminal, but for a prompt Claude Code asks (its event says \"always\": true)",
+                        "this prompt doesn't offer that answer; choose one of the answers it shows",
                     ));
                 }
-                // A plan is approved once or not (D112): nothing about it
-                // is remembered.
-                if *plan && matches!(r, Reply::Always(_) | Reply::Session(_)) {
+                // The step limit ask (D120) has nowhere for a comment to
+                // go (Yes adds nothing to the history, No runs the fixed
+                // summary step).
+                if *step_limit && matches!(&r, Reply::Once(Some(_)) | Reply::Reject(Some(_))) {
                     return Err(Refusal::bad(
-                        "a plan is answered once or reject, as its options say",
+                        "the step limit ask takes no comment or message",
                     ));
-                }
-                // The step limit ask (D120) goes on or stops: nothing is
-                // remembered, and a comment has nowhere to go (Yes adds
-                // nothing to the history, No runs the fixed summary step).
-                if *step_limit {
-                    if matches!(r, Reply::Always(_) | Reply::Session(_)) {
-                        return Err(Refusal::bad(
-                            "the step limit ask is answered once or reject, as its options say",
-                        ));
-                    }
-                    if matches!(&r, Reply::Once(Some(_)) | Reply::Reject(Some(_))) {
-                        return Err(Refusal::bad(
-                            "the step limit ask takes no comment or message",
-                        ));
-                    }
                 }
                 // An approval's comment (D112, `ask_comment`) is said as the
                 // device's user's, as another session's is on the bus.
@@ -1890,28 +1882,30 @@ impl SlotAsker {
         } else {
             req.save.clone()
         };
-        let open = tap.open(
-            &id,
-            Open::Permission {
-                session: tap.session().to_string(),
-                race: race.clone(),
-                always,
-                plan,
-                step_limit,
-            },
-        );
-        let mut ev = json!({"type": "permission", "id": id, "action": req.action,
-            "resources": req.resources, "title": req.title, "save": save});
-        if always {
-            ev["always"] = json!(true);
-        }
         // The options a phone may answer, as the terminal words them, each
-        // with its reply (D112): the app never has to guess.
+        // with its reply (D112): the app never has to guess, and the hub
+        // takes no other reply (#464).
         let options = if step_limit {
             crate::permission::step_limit_options(req)
         } else {
             crate::permission::phone_options(req, relayed, by.is_some(), always)
         };
+        let offered: Vec<&'static str> = options.iter().map(|(_, reply)| *reply).collect();
+        let offers_always = offered.contains(&"always");
+        let open = tap.open(
+            &id,
+            Open::Permission {
+                session: tap.session().to_string(),
+                race: race.clone(),
+                offered,
+                step_limit,
+            },
+        );
+        let mut ev = json!({"type": "permission", "id": id, "action": req.action,
+            "resources": req.resources, "title": req.title, "save": save});
+        if offers_always {
+            ev["always"] = json!(true);
+        }
         let options: Vec<Value> = options
             .into_iter()
             .map(|(label, reply)| json!({"label": label, "reply": reply}))
@@ -2779,7 +2773,8 @@ mod tests {
             access: Some(crate::permission::Access::Write),
         };
         // The phone: answers the next prompt with its "for this session"
-        // option, and says what it was offered.
+        // option when it has one (yes otherwise: no other reply is taken,
+        // #464), and says what it was offered.
         let phone = |n: usize| {
             let (hub, tap) = (hub.clone(), tap.clone());
             std::thread::spawn(move || {
@@ -2798,10 +2793,14 @@ mod tests {
                             .iter()
                             .find(|o| o["reply"] == "session")
                             .cloned();
+                        let reply = match session {
+                            Some(_) => Reply::Session(None),
+                            None => Reply::Once(None),
+                        };
                         hub.answer(
                             "ses_aw",
                             p["id"].as_str().unwrap(),
-                            Answer::Permission(Reply::Session(None)),
+                            Answer::Permission(reply),
                             &Device {
                                 id: "d".into(),
                                 name: "Phone".into(),
@@ -2844,6 +2843,181 @@ mod tests {
         gate.assert(&req("CDPATH=/w cd sub && make $X")).unwrap();
         assert!(answering.join().unwrap().is_none());
         hub.release("ses_aw");
+    }
+
+    /// The `n`th permission event `tap`'s phones were sent (bounded wait).
+    fn nth_prompt(hub: &Hub, tap: &Tap, n: usize) -> Value {
+        for _ in 0..1000 {
+            let evs = tap
+                .mirror()
+                .unwrap()
+                .subscribe(Some((hub.epoch(), 0)))
+                .events;
+            let asks: Vec<_> = evs.iter().filter(|e| e["type"] == "permission").collect();
+            if asks.len() >= n {
+                return asks[n - 1].clone();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("prompt {n} never reached the phone");
+    }
+
+    /// #464: a phone's "session" to a prompt that didn't offer it (one of
+    /// Telchar's own with a rule only the terminal saves) is refused and
+    /// grants nothing: the prompt stays open, the phone's "once" then
+    /// answers it, and the same request is asked again.
+    #[test]
+    fn an_unoffered_session_answer_grants_nothing() {
+        /// The terminal's side: counts its prompts, never answers.
+        struct Terminal(Mutex<usize>);
+        impl Asker for Terminal {
+            fn ask(&self, _: &Request) -> Reply {
+                unreachable!("asked racing")
+            }
+            fn ask_racing(
+                &self,
+                _: &Request,
+                _: Option<&str>,
+                race: &Race<Reply>,
+            ) -> Option<Reply> {
+                *self.0.lock().unwrap() += 1;
+                race.wait(std::time::Duration::from_secs(10));
+                None
+            }
+        }
+        let hub = on();
+        let tap = hub.tap_for("ses_un", Info::default(), 0);
+        let slot = TapSlot::default();
+        slot.set(tap.clone());
+        let terminal = Arc::new(Terminal(Mutex::new(0)));
+        let gate = crate::permission::Gate::new(vec![], slot.asker(terminal.clone()));
+        tap.turn_start(&Origin::terminal(), Some("x"));
+        let req = Request {
+            action: "shell".into(),
+            resources: vec!["make docs".into()],
+            save: vec!["make docs".into()],
+            title: "$ make docs".into(),
+            access: None,
+        };
+        let phone = Device {
+            id: "d".into(),
+            name: "Phone".into(),
+        };
+        let answering = {
+            let (hub, tap, phone) = (hub.clone(), tap.clone(), phone.clone());
+            std::thread::spawn(move || {
+                let p = nth_prompt(&hub, &tap, 1);
+                let id = p["id"].as_str().unwrap();
+                let refused = hub.answer(
+                    "ses_un",
+                    id,
+                    Answer::Permission(Reply::Session(None)),
+                    &phone,
+                );
+                let r = hub.answer("ses_un", id, Answer::Permission(Reply::Once(None)), &phone);
+                (p, refused, r)
+            })
+        };
+        gate.assert(&req).unwrap();
+        let (p, refused, r) = answering.join().unwrap();
+        assert!(
+            !p["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["reply"] == "session"),
+            "{p}"
+        );
+        let refused = refused.unwrap_err();
+        assert_eq!((refused.status, refused.code), (400, "bad_request"));
+        r.expect("still open for an offered reply");
+        // Nothing was granted for the session: asked again.
+        let answering = {
+            let (hub, tap) = (hub.clone(), tap.clone());
+            std::thread::spawn(move || {
+                let p = nth_prompt(&hub, &tap, 2);
+                hub.answer(
+                    "ses_un",
+                    p["id"].as_str().unwrap(),
+                    Answer::Permission(Reply::Once(None)),
+                    &phone,
+                )
+            })
+        };
+        gate.assert(&req).unwrap();
+        answering.join().unwrap().unwrap();
+        assert_eq!(*terminal.0.lock().unwrap(), 2, "asked again");
+        hub.release("ses_un");
+    }
+
+    /// #464: a prompt already answered elsewhere (here withdrawn through
+    /// the caller's race while its terminal side is still up) is 404 to
+    /// any later reply, offered or not, as a prompt no longer open is;
+    /// none of them wins.
+    #[test]
+    fn a_reply_to_a_prompt_answered_elsewhere_is_not_found_whatever_it_is() {
+        /// The terminal's side: holds the prompt up until told to go.
+        struct Terminal(Mutex<Option<std::sync::mpsc::Receiver<()>>>);
+        impl Asker for Terminal {
+            fn ask(&self, _: &Request) -> Reply {
+                unreachable!("asked racing")
+            }
+            fn ask_racing(&self, _: &Request, _: Option<&str>, _: &Race<Reply>) -> Option<Reply> {
+                let rx = self.0.lock().unwrap().take().unwrap();
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+                None
+            }
+        }
+        let hub = on();
+        let tap = hub.tap_for("ses_won", Info::default(), 0);
+        let slot = TapSlot::default();
+        slot.set(tap.clone());
+        let (go, rx) = std::sync::mpsc::channel();
+        let asker = slot.asker(Arc::new(Terminal(Mutex::new(Some(rx)))));
+        tap.turn_start(&Origin::terminal(), Some("x"));
+        let outer: Race<Reply> = Race::new(true);
+        let asking = {
+            let outer = outer.clone();
+            std::thread::spawn(move || {
+                let _r = crate::permission::relaying();
+                asker.ask_racing(
+                    &Request {
+                        action: "mcp__a__b".into(),
+                        resources: vec!["mcp__a__b: {}".into()],
+                        save: vec!["in every folder: allow mcp__a__b".into()],
+                        title: "Claude Code asks: mcp__a__b: {}".into(),
+                        access: None,
+                    },
+                    None,
+                    &outer,
+                )
+            })
+        };
+        let p = nth_prompt(&hub, &tap, 1);
+        let id = p["id"].as_str().unwrap();
+        assert!(outer.settle(Reply::Reject(None), Answerer::withdrawn("Claude Code")));
+        let phone = Device {
+            id: "d".into(),
+            name: "Phone".into(),
+        };
+        for r in [
+            Reply::Session(None),
+            Reply::Always(None),
+            Reply::Once(None),
+            Reply::Reject(None),
+        ] {
+            let e = hub
+                .answer("ses_won", id, Answer::Permission(r.clone()), &phone)
+                .unwrap_err();
+            assert_eq!((e.status, e.code), (404, "not_found"), "{r:?}");
+        }
+        go.send(()).unwrap();
+        assert_eq!(asking.join().unwrap(), None, "won by the withdrawal");
+        assert_eq!(
+            outer.won().map(|(r, by)| (r, by.kind)),
+            Some((Reply::Reject(None), Answerer::withdrawn("Claude Code").kind))
+        );
+        hub.release("ses_won");
     }
 
     /// D112 amends D108: a Claude Code prompt it suggests nothing for

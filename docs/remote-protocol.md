@@ -1302,9 +1302,23 @@ POST /v1/sessions/{id}/permissions/{pid}
 | `reply` | |
 |---|---|
 | `once` | Allow this request. |
-| `session` | Allow it and the same requests for the rest of this session. |
-| `always` | Only when the `permission` event has `"always": true`: allow it and save its rules (below). |
+| `session` | Only when one of the event's `options` has it: allow it and the same requests for the rest of this session. |
+| `always` | Only when the `permission` event has `"always": true` (an option has it then): allow it and save its rules (below). |
 | `reject` | Refuse it. An optional `message` (at most 4 KiB) goes to the model as the reason. |
+
+**Only a reply the prompt offered.** A device answers a permission
+prompt only with a reply one of its event's `options` lists, the options
+the terminal offers for it ([#464](https://github.com/reka18/telchar-code/issues/464)).
+Any other reply, such as `session` or `always` where no option has it, is
+400 `bad_request`: nothing is granted, and the prompt stays open for a
+reply it offered, from this device or anywhere else
+([D128](decisions/d128.md)). A prompt already answered elsewhere is 404
+`not_found`, whatever the reply. An app builds its buttons from
+`options`, one per option with its `label`, and sends that option's
+`reply`: never a button of its own for a reply no option lists. Every prompt
+offers `once` and `reject`, and a `reject` still carries its reason in
+`message` or `comment`, an approval its `comment` (below; the step limit
+ask takes neither).
 
 `always`, which saves a rule, is otherwise only given at the terminal
 ([D42](../DECISIONLOG.md#d42)): for Telchar's own prompts, and in a turn
@@ -1331,11 +1345,14 @@ allow …`.
 When the `permission` event's `save` is empty there's nothing to remember
 (a prompt Claude Code suggests no rule for, such as most MCP tools',
 gets no `always: true` either, [D112](decisions/d112.md)): offer only
-`once` and `reject`, as the terminal does; `session` then allows just this
-request. For a prompt Claude Code asks (its `title` starts `Claude Code
-asks: `, or `Background agent "…" asks: ` for one of its background
-agents, which can ask between turns, [D109](decisions/d109.md)), `session`
-adds the `save` lines' rules for the rest of Claude Code's session only. 200 `{"ok": true}` when this answer won. Requests
+`once` and `reject`, as the terminal does, and `session` is refused unless
+an option lists it (above). For a prompt Claude Code asks (its `title`
+starts `Claude Code asks: `, or `Background agent "…" asks: ` for one of
+its background agents, which can ask between turns,
+[D109](decisions/d109.md)), an option lists `session` only in a turn
+another session started, and there `session` adds the `save` lines'
+rules for the rest of Claude Code's session only. 200 `{"ok": true}` when
+this answer won. Requests
 the secret-file guards always ask about (reading a `.env`, say) are
 answered the same way.
 
@@ -1358,7 +1375,7 @@ POST /v1/sessions/{id}/permissions/{pid}
 **The options a device may answer.** With `ask_comment`, the
 `permission` event's `options` lists them as the terminal words them,
 first first, each with the reply that answers it, so the app never
-guesses:
+guesses; it builds its buttons from them and offers no others:
 
 ```json
 "options": [{"label": "Yes", "reply": "once"},
@@ -1366,10 +1383,12 @@ guesses:
             {"label": "No", "reply": "reject"}]
 ```
 
-An option the hub would refuse isn't listed: Telchar's own prompt's
-"don't ask again" saves a rule, which only the terminal does
-([D42](../DECISIONLOG.md#d42)), and `always` is listed only when the
-event says `"always": true`. In a turn another session started, the
+These are the only replies the hub takes for that prompt. An option only
+the terminal gives isn't listed: Telchar's own prompt's "don't ask again"
+saves a rule, which only the terminal does
+([D42](../DECISIONLOG.md#d42)), so neither `always` nor `session` answers
+it from a phone, and `always` is listed exactly when the event says
+`"always": true`. In a turn another session started, the
 middle option is `session`. A fully literal shell command whose folder
 is only known when it runs (so "always" can save no rule for it) lists `Yes, for this session: external_directory:
 <the command>` as `session`, in any turn: it allows the identical

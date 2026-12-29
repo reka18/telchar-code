@@ -564,9 +564,10 @@ async fn a_phone_answers_a_permission_first() {
         .status,
         202
     );
+    // Each option it offers ("session" isn't one: the edit saves no rule
+    // and isn't marked as fully decided by its text, #464).
     for (reply, want) in [
         ("once", Reply::Once(None)),
-        ("session", Reply::Session(None)),
         ("reject", Reply::Reject(Some("not that file".into()))),
     ] {
         let asking = ask_in_background(&a, edit("a.rs"));
