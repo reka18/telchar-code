@@ -41,7 +41,7 @@
 //!   the request names in `repo` (its default when none), made by Telchar
 //!   under `worktrees/<repo>/<task>` before the turn and removed after it
 //!   when it's left clean. The repository is checked first, once the
-//!   receive rules took the sender ([`screen`], #439): one the agent
+//!   receive rules took the sender ([`Screening`], #439): one the agent
 //!   doesn't list, or that changed since it was added, is refused with
 //!   the list, before any turn or worktree. A progress note tells the
 //!   sender where it runs; the turn writes only that worktree and the
@@ -657,7 +657,7 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
                         // is taken waits its turn in `held`.
                         Some(m) => {
                             let gate = s.gate_for_bus();
-                            let screen = |m: &Msg| screen(&name, &gate, None, m);
+                            let screen = Screening { name: &name, gate: &gate, repos: None };
                             if let Some(m) = held.arrive(&carry, &cancels, 0, m, &screen).await {
                                 let _ = serve(&mut s, &ctx, m, &mut stop).await;
                             }
@@ -712,7 +712,7 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
 /// Messages from other agents that start turns (requests and
 /// responses), waiting in order for the limit on those turns (D125): at
 /// most [`relayed::limit::MAX_WAITING`] at once, counting those waiting
-/// elsewhere. A request is screened as it comes ([`screen`]), so one that
+/// elsewhere. A request is screened as it comes ([`Screening`]), so one that
 /// would be refused anyway is refused then, and never waits nor takes a
 /// place.
 #[derive(Default)]
@@ -725,34 +725,41 @@ struct Held {
 /// A message waiting in [`Held`].
 struct Waiting {
     m: Msg,
-    /// Where a request runs, as [`screen`] found it when it came.
+    /// Where a request runs, as [`Screening`] found it when it came.
     target: Option<agent_requests::Target>,
     /// It waited for room: what was checked when it came is checked again
     /// as it starts.
     waited: bool,
 }
 
-/// What [`Held::arrive`] screens a request with: its target, or the
-/// refusal to answer ([`screen`]).
-type Screen<'a> = &'a dyn Fn(&Msg) -> std::result::Result<Option<agent_requests::Target>, String>;
+/// What [`Held::arrive`] screens a request with, in two steps it runs
+/// either side of the limits on waiting ([`Screening`]).
+trait Screen {
+    /// Whether the agent takes a request from its sender at all: `Err`
+    /// with the refusal ([`admit`]).
+    fn admit(&self, m: &Msg) -> std::result::Result<(), String>;
+    /// Where a request from a sender it takes runs: `Err` with the
+    /// refusal ([`place`]).
+    fn place(&self, m: &Msg) -> std::result::Result<Option<agent_requests::Target>, String>;
+}
 
 impl Held {
     /// A message from another session. Returned when it needs no turn, for
     /// the caller to deal with now; otherwise it waits here, or is dealt
-    /// with at once: a request its sender called off is dropped; one
-    /// `screen` refuses (checked first, #439), or one too far along its
-    /// chain or with too many waiting (`elsewhere` besides these), is
-    /// answered at once; a
-    /// response too far along is logged. None of those run or wait. A
-    /// response to a request the agent sent waits however many do
-    /// (#397).
+    /// with at once: a request its sender called off is dropped; a
+    /// request is checked in this order and answered at once by the first
+    /// check that refuses it: its sender (`screen.admit`, #439), then the
+    /// limits (too far along its chain, or too many waiting, `elsewhere`
+    /// besides these), then where it runs (`screen.place`); a response
+    /// too far along is logged. None of those run or wait. A response to
+    /// a request the agent sent waits however many do (#397).
     async fn arrive(
         &mut self,
         c: &Carry,
         cancels: &relayed::Cancels,
         elsewhere: usize,
         m: Msg,
-        screen: Screen<'_>,
+        screen: &dyn Screen,
     ) -> Option<Msg> {
         if !m.starts_turn() {
             return Some(m);
@@ -765,11 +772,33 @@ impl Held {
         if self.q.iter().any(|w| w.m.id() == m.id()) {
             return None;
         }
-        // A request is screened first, so a sender the receive rules
-        // refuse gets only that refusal, never one that says how full the
-        // line is or how far along its chain the request came (#439).
+        // Its sender first, so one the receive rules refuse gets only
+        // that refusal, never one that says how full the line is, how far
+        // along its chain the request came, or what it named (#439).
+        if m.is_request() {
+            if let Err(text) = screen.admit(&m) {
+                refuse(c, cancels, &m, &text).await;
+                return None;
+            }
+        }
+        // A response to a request this agent sent is never turned away by
+        // the cap (#397): on the bus, the broker sends one only to the
+        // session that asked, once; on tailbus, one naming a request its
+        // sessions sent, once. It still waits its turn under the rate.
+        if let Some((why, line)) = c.arrival(&m, self.q.len() + elsewhere) {
+            if m.is_request() {
+                log(line);
+                refuse(c, cancels, &m, &why).await;
+            } else {
+                log(format!("{line}: {}", m.first_line()));
+                c.ack(&m).await;
+            }
+            return None;
+        }
+        // Then where it runs: one past the limits costs no repository
+        // check.
         let target = if m.is_request() {
-            match screen(&m) {
+            match screen.place(&m) {
                 Ok(t) => t,
                 Err(text) => {
                     refuse(c, cancels, &m, &text).await;
@@ -779,27 +808,11 @@ impl Held {
         } else {
             None
         };
-        // A response to a request this agent sent is never turned away by
-        // the cap (#397): on the bus, the broker sends one only to the
-        // session that asked, once; on tailbus, one naming a request its
-        // sessions sent, once. It still waits its turn under the rate.
-        let refusal = c.arrival(&m, self.q.len() + elsewhere);
-        match refusal {
-            Some((why, line)) => {
-                if m.is_request() {
-                    log(line);
-                    refuse(c, cancels, &m, &why).await;
-                } else {
-                    log(format!("{line}: {}", m.first_line()));
-                    c.ack(&m).await;
-                }
-            }
-            None => self.q.push_back(Waiting {
-                m,
-                target,
-                waited: false,
-            }),
-        }
+        self.q.push_back(Waiting {
+            m,
+            target,
+            waited: false,
+        });
         None
     }
 
@@ -1085,7 +1098,11 @@ async fn serve_parallel(
     // reply as its turn starts in the agent's own session.
     let limit = telchar_core::relayed::Limit::default();
     let mut held = Held::default();
-    let screen_repo = |m: &Msg| screen(&sh.name, &receive_gate, Some(&sh.repos), m);
+    let screen_repo = Screening {
+        name: &sh.name,
+        gate: &receive_gate,
+        repos: Some(&sh.repos),
+    };
     publish(&sh, &q).await;
     loop {
         held.purge(&sh.c, &cancels).await;
@@ -1489,6 +1506,8 @@ async fn refuse(c: &Carry, cancels: &relayed::Cancels, m: &Msg, text: &str) {
     if m.cancelled(cancels) {
         c.ack(m).await;
     } else {
+        #[cfg(test)]
+        tests::REFUSED.with(|r| r.borrow_mut().push((m.id().to_string(), text.to_string())));
         c.answer(m, text).await;
     }
     cancels.forget(m.carrier(), m.id());
@@ -1533,7 +1552,8 @@ async fn quick(c: &Carry, m: &Msg) -> bool {
     }
 }
 
-/// The checks a request passes before it runs or waits, in this order:
+/// The checks a request passes before it runs or waits, in this order
+/// ([`Held::arrive`] runs the limits on waiting between 2 and 3):
 ///
 /// 1. on the local bus it's from a foreground session (D101; on tailbus
 ///    any peer may send, D126);
@@ -1551,15 +1571,21 @@ async fn quick(c: &Carry, m: &Msg) -> bool {
 ///    with no repositories takes none), named readably in the first
 ///    lines on tailbus (#436, #437).
 ///
-/// `Err` with the refusal to answer.
-fn screen(
-    name: &str,
-    gate: &telchar_core::permission::Gate,
-    repos: Option<&RepoAgent>,
-    m: &Msg,
-) -> std::result::Result<Option<agent_requests::Target>, String> {
-    admit(name, gate, m)?;
-    place(name, repos, m)
+/// Steps 1 and 2 are [`admit`], step 3 [`place`].
+struct Screening<'a> {
+    name: &'a str,
+    gate: &'a telchar_core::permission::Gate,
+    repos: Option<&'a RepoAgent>,
+}
+
+impl Screen for Screening<'_> {
+    fn admit(&self, m: &Msg) -> std::result::Result<(), String> {
+        admit(self.name, self.gate, m)
+    }
+
+    fn place(&self, m: &Msg) -> std::result::Result<Option<agent_requests::Target>, String> {
+        place(self.name, self.repos, m)
+    }
 }
 
 /// The refusal of a sender the agent's receive rules refuse ([`admit`]):
@@ -1567,7 +1593,7 @@ fn screen(
 const NOT_RECEIVED: &str = "Refused by the receiving session.";
 
 /// Whether the agent takes a request from `m`'s sender at all, by who it
-/// is alone ([`screen`]'s steps 1 and 2). `Err` with the refusal.
+/// is alone ([`Screening`]'s steps 1 and 2). `Err` with the refusal.
 fn admit(
     name: &str,
     gate: &telchar_core::permission::Gate,
@@ -1612,7 +1638,7 @@ fn admit(
     Ok(())
 }
 
-/// Where a request from a sender [`admit`] took runs ([`screen`]'s step
+/// Where a request from a sender [`admit`] took runs ([`Screening`]'s step
 /// 3): the repository it names, checked, or `None` for an agent with no
 /// repositories. `Err` with the refusal, which may name the agent's
 /// repositories: only a sender the rules allow ever gets it.
@@ -2096,9 +2122,41 @@ mod tests {
         (limit, now)
     }
 
+    thread_local! {
+        /// What [`super::refuse`] answered on this thread, by request id.
+        pub(super) static REFUSED: std::cell::RefCell<Vec<(String, String)>> =
+            Default::default();
+    }
+
+    /// The refusals answered on this thread since the last call.
+    fn refused() -> Vec<(String, String)> {
+        REFUSED.with(|r| std::mem::take(&mut *r.borrow_mut()))
+    }
+
+    /// Both of [`super::Screening`]'s steps, as [`super::Held::arrive`]
+    /// runs them when the limits pass.
+    fn screen(
+        name: &str,
+        gate: &telchar_core::permission::Gate,
+        repos: Option<&super::RepoAgent>,
+        m: &super::Msg,
+    ) -> Result<Option<super::agent_requests::Target>, String> {
+        let s = super::Screening { name, gate, repos };
+        super::Screen::admit(&s, m)?;
+        super::Screen::place(&s, m)
+    }
+
     /// Screening that takes every request, with no repository.
-    fn take_all(_: &super::Msg) -> Result<Option<super::agent_requests::Target>, String> {
-        Ok(None)
+    struct TakeAll;
+
+    impl super::Screen for TakeAll {
+        fn admit(&self, _: &super::Msg) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn place(&self, _: &super::Msg) -> Result<Option<super::agent_requests::Target>, String> {
+            Ok(None)
+        }
     }
 
     /// The ids waiting.
@@ -2127,7 +2185,7 @@ mod tests {
                 &cancels,
                 0,
                 progress.clone(),
-                &take_all
+                &TakeAll
             )
             .await,
             Some(progress)
@@ -2138,7 +2196,7 @@ mod tests {
                 &cancels,
                 0,
                 message("far", BusKind::Request, 4),
-                &take_all
+                &TakeAll
             )
             .await,
             None
@@ -2155,7 +2213,7 @@ mod tests {
                 &cancels,
                 0,
                 message(&format!("m{i}"), kind, 1),
-                &take_all,
+                &TakeAll,
             )
             .await;
         }
@@ -2166,7 +2224,7 @@ mod tests {
             &cancels,
             1,
             message("over", BusKind::Request, 1),
-            &take_all,
+            &TakeAll,
         )
         .await;
         assert_eq!(
@@ -2179,7 +2237,7 @@ mod tests {
             &cancels,
             0,
             message("last", BusKind::Request, 1),
-            &take_all,
+            &TakeAll,
         )
         .await;
         assert_eq!(held.q.len(), MAX_WAITING);
@@ -2188,7 +2246,7 @@ mod tests {
             &cancels,
             0,
             message("past", BusKind::Response, 1),
-            &take_all,
+            &TakeAll,
         )
         .await;
         assert_eq!(held.q.len(), MAX_WAITING);
@@ -2241,7 +2299,7 @@ mod tests {
                 &cancels,
                 0,
                 message(&format!("r{i}"), BusKind::Request, 0),
-                &take_all,
+                &TakeAll,
             )
             .await;
         }
@@ -2253,7 +2311,7 @@ mod tests {
                 &cancels,
                 0,
                 message(id, kind, 0),
-                &take_all,
+                &TakeAll,
             )
             .await;
         }
@@ -2262,7 +2320,7 @@ mod tests {
         if let super::Msg::Bus(a) = &mut answer {
             a.reply_to = Some("our_request".into());
         }
-        held.arrive(&super::Carry::default(), &cancels, 0, answer, &take_all)
+        held.arrive(&super::Carry::default(), &cancels, 0, answer, &TakeAll)
             .await;
         assert_eq!(held.q.len(), MAX_WAITING + 1, "it waits past the cap");
         assert_eq!(waiting(&held).last().map(String::as_str), Some("answer"));
@@ -2294,16 +2352,25 @@ mod tests {
         }
         let cancels = super::relayed::Cancels::default();
         let mut held = super::Held::default();
-        let refuse_all = |_: &super::Msg| -> Result<Option<super::agent_requests::Target>, String> {
-            Err("Refused by the receiving session.".into())
-        };
+        struct RefuseAll;
+        impl super::Screen for RefuseAll {
+            fn admit(&self, _: &super::Msg) -> Result<(), String> {
+                Err("Refused by the receiving session.".into())
+            }
+            fn place(
+                &self,
+                _: &super::Msg,
+            ) -> Result<Option<super::agent_requests::Target>, String> {
+                unreachable!("a refused sender is never placed")
+            }
+        }
         for i in 0..MAX_WAITING + 5 {
             held.arrive(
                 &super::Carry::default(),
                 &cancels,
                 0,
                 message(&format!("r{i}"), BusKind::Request, 0),
-                &refuse_all,
+                &RefuseAll,
             )
             .await;
         }
@@ -2314,7 +2381,7 @@ mod tests {
             &cancels,
             0,
             message("resp", BusKind::Response, 0),
-            &refuse_all,
+            &RefuseAll,
         )
         .await;
         assert_eq!(waiting(&held), vec!["resp"]);
@@ -2325,7 +2392,7 @@ mod tests {
                 &cancels,
                 0,
                 message(&format!("w{i}"), BusKind::Request, 0),
-                &take_all,
+                &TakeAll,
             )
             .await;
         }
@@ -2335,7 +2402,7 @@ mod tests {
             &cancels,
             0,
             message("late", BusKind::Request, 0),
-            &take_all,
+            &TakeAll,
         )
         .await;
         assert!(!waiting(&held).contains(&"late".to_string()));
@@ -2345,7 +2412,7 @@ mod tests {
             &cancels,
             0,
             message("late2", BusKind::Request, 0),
-            &take_all,
+            &TakeAll,
         )
         .await;
         let ids = waiting(&held);
@@ -2380,7 +2447,7 @@ mod tests {
             &cancels,
             0,
             message("m", super::BusKind::Request, 0),
-            &take_all,
+            &TakeAll,
         )
         .await;
         // Something waits: done once the window has passed, not before.
@@ -2677,7 +2744,7 @@ mod tests {
         for repos in [Some(&r), None] {
             for from in ["spy@far-mac", "nosy@far-mac"] {
                 for body in bodies {
-                    let got = super::screen("worker", &gate, repos, &tb(from, body));
+                    let got = screen("worker", &gate, repos, &tb(from, body));
                     assert_eq!(
                         got.err().as_deref(),
                         Some(super::NOT_RECEIVED),
@@ -2694,7 +2761,7 @@ mod tests {
                     (Some("/w/elsewhere"), None),
                     (Some("alpha"), Some("../x")),
                 ] {
-                    let got = super::screen("worker", &gate, repos, &bus(from, repo, task));
+                    let got = screen("worker", &gate, repos, &bus(from, repo, task));
                     assert_eq!(
                         got.err().as_deref(),
                         Some(super::NOT_RECEIVED),
@@ -2705,7 +2772,7 @@ mod tests {
             }
         }
         // Allowed: each naming refusal, as before (#436, #437).
-        let allowed = |m: &super::Msg| super::screen("worker", &gate, Some(&r), m).unwrap_err();
+        let allowed = |m: &super::Msg| screen("worker", &gate, Some(&r), m).unwrap_err();
         for body in [
             "repo: nope\nLook",
             "Hi.\nrepo: beta\nLook",
@@ -2725,7 +2792,7 @@ mod tests {
         let text = allowed(&bus("coord", Some("nope"), None));
         assert!(text.contains("alpha (default), beta"), "{text}");
         assert_eq!(
-            super::screen(
+            screen(
                 "worker",
                 &gate,
                 None,
@@ -2742,9 +2809,130 @@ mod tests {
             b.from_kind = Some(super::SessionKind::Run);
         }
         assert_eq!(
-            super::screen("worker", &gate, Some(&r), &m),
+            screen("worker", &gate, Some(&r), &m),
             Err(refusal("worker", "spy", Some(super::SessionKind::Run)))
         );
+    }
+
+    /// [`super::Screening`], counting how often each step runs.
+    struct Counted<'a> {
+        inner: super::Screening<'a>,
+        admits: std::cell::Cell<usize>,
+        places: std::cell::Cell<usize>,
+    }
+
+    impl super::Screen for Counted<'_> {
+        fn admit(&self, m: &super::Msg) -> Result<(), String> {
+            self.admits.set(self.admits.get() + 1);
+            super::Screen::admit(&self.inner, m)
+        }
+
+        fn place(&self, m: &super::Msg) -> Result<Option<super::agent_requests::Target>, String> {
+            self.places.set(self.places.get() + 1);
+            super::Screen::place(&self.inner, m)
+        }
+    }
+
+    /// #439 with D125: `Held::arrive` checks a request's sender first, then
+    /// the limits, then where it runs, each once. A sender the receive
+    /// rules refuse gets only that refusal, even past the chain limit or
+    /// the cap; an allowed one past either gets "Not taken", as before,
+    /// even when what it names is wrong, with no repository checked; one
+    /// within the limits gets the naming refusal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_is_checked_by_sender_then_limits_then_naming() {
+        use super::relayed::limit::MAX_WAITING;
+        use super::relayed::MAX_HOPS;
+        use super::BusKind;
+        use telchar_core::agents::{Answers, Repository};
+        use telchar_core::permission::{Effect, Fixed, Gate, Reply, Rule};
+        use telchar_core::tailbus_peer::Kind;
+        let gate = Gate::new(
+            vec![
+                Rule::new("tailbus_receive", "spy@far-mac", Effect::Deny),
+                Rule::new("bus_receive", "spy", Effect::Deny),
+                Rule::new("tailbus_receive", "coord@far-mac", Effect::Allow),
+                Rule::new("bus_receive", "coord", Effect::Allow),
+            ],
+            std::sync::Arc::new(Fixed(Reply::Reject(None))),
+        );
+        let mut a = Answers::new("worker");
+        for n in ["alpha", "beta"] {
+            a.add_repository(Repository::named_from(format!("/w/{n}").into()));
+        }
+        a.default_repository = Some("alpha".into());
+        let r = super::RepoAgent {
+            answers: a,
+            root: "/w/agents".into(),
+            homes: vec![],
+        };
+        let bus = |id: &str, from: &str, hop: u32| {
+            let mut m = message(id, BusKind::Request, hop);
+            if let super::Msg::Bus(b) = &mut m {
+                b.from_name = from.into();
+                b.from_kind = Some(super::SessionKind::Interactive);
+                b.repo = Some("nope".into());
+            }
+            m
+        };
+        let tb = |id: &str, from: &str| {
+            let mut m = tailbus_msg(id, Kind::Request);
+            if let super::Msg::Tailbus(t) = &mut m {
+                t.from = from.into();
+                t.body = "repo: nope\nLook".into();
+            }
+            m
+        };
+        let cancels = super::relayed::Cancels::default();
+        // (request, others waiting, what it's answered, whether it's placed)
+        let cases = [
+            (bus("b1", "spy", MAX_HOPS), 0, "receive", false),
+            (bus("b2", "spy", 0), MAX_WAITING, "receive", false),
+            (tb("t1", "spy@far-mac"), MAX_WAITING, "receive", false),
+            (bus("b3", "coord", MAX_HOPS), 0, "limit", false),
+            (bus("b4", "coord", 0), MAX_WAITING, "limit", false),
+            (tb("t2", "coord@far-mac"), MAX_WAITING, "limit", false),
+            (bus("b5", "coord", 0), 0, "naming", true),
+            (tb("t3", "coord@far-mac"), 0, "naming", true),
+        ];
+        refused();
+        for (m, elsewhere, says, placed) in cases {
+            let id = m.id().to_string();
+            let screen = Counted {
+                inner: super::Screening {
+                    name: "worker",
+                    gate: &gate,
+                    repos: Some(&r),
+                },
+                admits: Default::default(),
+                places: Default::default(),
+            };
+            let mut held = super::Held::default();
+            let back = held
+                .arrive(&super::Carry::default(), &cancels, elsewhere, m, &screen)
+                .await;
+            assert!(back.is_none() && held.q.is_empty(), "{id}: never waits");
+            let got = refused();
+            assert_eq!(got.len(), 1, "{id}: answered once: {got:?}");
+            let text = &got[0].1;
+            match says {
+                "receive" => assert_eq!(text, super::NOT_RECEIVED, "{id}"),
+                "limit" => {
+                    assert!(text.starts_with("Not taken: "), "{id}: {text}");
+                    assert!(!text.contains("alpha"), "{id}: {text}");
+                }
+                _ => assert!(
+                    text.starts_with("Refused: ") && text.contains("alpha (default), beta"),
+                    "{id}: {text}"
+                ),
+            }
+            assert_eq!(screen.admits.get(), 1, "{id}: its sender checked once");
+            assert_eq!(
+                screen.places.get(),
+                usize::from(placed),
+                "{id}: placed only within the limits"
+            );
+        }
     }
 
     /// D126 with D125: tailbus messages wait in the same line as the local
@@ -2766,10 +2954,10 @@ mod tests {
             &cancels,
             0,
             message("far", BusKind::Request, 4),
-            &take_all,
+            &TakeAll,
         )
         .await;
-        held.arrive(&c, &cancels, 0, tailbus_msg("t0", Kind::Request), &take_all)
+        held.arrive(&c, &cancels, 0, tailbus_msg("t0", Kind::Request), &TakeAll)
             .await;
         assert_eq!(waiting(&held), vec!["t0"]);
         for i in 1..MAX_WAITING {
@@ -2778,7 +2966,7 @@ mod tests {
             } else {
                 tailbus_msg(&format!("t{i}"), Kind::Request)
             };
-            held.arrive(&c, &cancels, 0, m, &take_all).await;
+            held.arrive(&c, &cancels, 0, m, &TakeAll).await;
         }
         assert_eq!(held.q.len(), MAX_WAITING);
         // Full, over both: neither transport's next one waits.
@@ -2787,7 +2975,7 @@ mod tests {
             &cancels,
             0,
             tailbus_msg("t-over", Kind::Request),
-            &take_all,
+            &TakeAll,
         )
         .await;
         held.arrive(
@@ -2795,7 +2983,7 @@ mod tests {
             &cancels,
             0,
             message("b-over", BusKind::Request, 0),
-            &take_all,
+            &TakeAll,
         )
         .await;
         held.arrive(
@@ -2803,14 +2991,14 @@ mod tests {
             &cancels,
             0,
             tailbus_msg("n-over", Kind::Notice),
-            &take_all,
+            &TakeAll,
         )
         .await;
         assert_eq!(held.q.len(), MAX_WAITING);
         // A message that starts no turn is handed back, not held.
         let p = tailbus_msg("p", Kind::Progress);
         assert_eq!(
-            held.arrive(&c, &cancels, 0, p.clone(), &take_all).await,
+            held.arrive(&c, &cancels, 0, p.clone(), &TakeAll).await,
             Some(p)
         );
         // The rate covers both: 30 start, in arrival order, then none

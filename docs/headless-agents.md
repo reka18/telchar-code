@@ -716,8 +716,8 @@ sessions in parallel ([D110](decisions/d110.md)):
 - **Turns from other agents are limited as a session's are**
   ([D125](decisions/d125.md)): at most 30 requests and responses start in
   any 10 minutes for the agent as a whole. A request is checked when it
-  comes (its sender and `bus_receive` first, then its repository and
-  whether there's room), so one that would be refused is answered at
+  comes (its sender and `bus_receive` first, then whether there's room,
+  then its repository), so one that would be refused is answered at
   once and never waits; one taken waits, in
   order, and starts as there is room, counted as it leaves that wait and
   checked again then if it waited. The agent's log says when they wait.
