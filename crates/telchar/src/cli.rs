@@ -5807,8 +5807,13 @@ async fn run_turn(
 ) -> Result<()> {
     let (tx, mut rx) = tokio::sync::oneshot::channel::<&'static str>();
     let reaper = session.reaper();
+    let id = session.id.clone();
     let watcher = tokio::spawn(async move {
         let why = interrupt_signal().await;
+        // An auto mode check waiting on its model blocks the turn's
+        // thread, so the select below can't see the signal until it ends:
+        // it ends at once (#482).
+        telchar_core::auto_mode::stop_checks(&id);
         let _ = tx.send(why);
         interrupt_signal().await;
         eprintln!("\x1b[2minterrupted again: exiting\x1b[0m");

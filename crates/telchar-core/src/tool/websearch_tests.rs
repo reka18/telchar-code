@@ -1119,6 +1119,7 @@ fn only_refusals_of_the_search_tool_itself_match() {
     let status = |status: u16, body: &str| Error::Status {
         status,
         body: body.into(),
+        retry_after: None,
     };
     let yes = [
         (

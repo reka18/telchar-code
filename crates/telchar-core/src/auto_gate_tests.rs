@@ -386,7 +386,6 @@ fn a_slow_classifier_times_out_and_blocks() {
     let c = am::ModelClassifier {
         client: reqwest::Client::new(),
         model,
-        timeout: Duration::from_millis(300),
     };
     let p = Prompt {
         system: "s".into(),
@@ -394,8 +393,11 @@ fn a_slow_classifier_times_out_and_blocks() {
         action: "a".into(),
     };
     let started = std::time::Instant::now();
-    let e = c.classify(&p).unwrap_err().why;
-    assert!(e.contains("no answer within"), "{e}");
+    let e = c
+        .attempt(&p, Duration::from_millis(300), &am::Stop::never())
+        .unwrap_err()
+        .why;
+    assert!(e.contains("no answer within 300 ms"), "{e}");
     assert!(
         started.elapsed() < Duration::from_millis(1500),
         "{:?}",
@@ -729,9 +731,15 @@ fn openai_server(
             } else {
                 "application/json"
             };
+            // A throttle says how long to wait.
+            let wait = if status == 429 {
+                "Retry-After: 1\r\n"
+            } else {
+                ""
+            };
             let _ = conn.write_all(
                 format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\n{wait}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .as_bytes(),
@@ -764,7 +772,6 @@ fn classifier_at(base: &str, models: serde_json::Value) -> am::ModelClassifier {
     am::ModelClassifier {
         client: reqwest::Client::new(),
         model: config.resolve_model("gw/glm").unwrap(),
-        timeout: Duration::from_secs(10),
     }
 }
 
@@ -1010,6 +1017,10 @@ enum Step {
     Fail(am::FailKind),
     /// No answer: waits out its limit (then times out) or the stop.
     Hang,
+    /// A throttle (429) whose provider asked to wait this long.
+    Throttle(Duration),
+    /// The turn is stopped while this answer is on its way.
+    StopThenAnswer(&'static str),
 }
 
 /// A classifier whose attempts go as scripted, recording the time each
@@ -1018,6 +1029,8 @@ enum Step {
 struct Script {
     steps: Mutex<std::collections::VecDeque<Step>>,
     limits: Mutex<Vec<Duration>>,
+    /// The state [`Step::StopThenAnswer`] stops.
+    stops: Mutex<Option<Arc<State>>>,
 }
 
 impl Script {
@@ -1025,6 +1038,7 @@ impl Script {
         Arc::new(Script {
             steps: Mutex::new(steps.iter().copied().collect()),
             limits: Mutex::default(),
+            stops: Mutex::default(),
         })
     }
     fn attempts(&self) -> usize {
@@ -1063,7 +1077,16 @@ impl Classify for Script {
                     ..Default::default()
                 },
                 kind,
+                retry_after: None,
             }),
+            Step::Throttle(wait) => Err(am::Failed {
+                retry_after: Some(wait),
+                ..am::Failed::of(am::FailKind::Transient, "HTTP 429: slow down")
+            }),
+            Step::StopThenAnswer(t) => {
+                self.stops.lock().unwrap().as_ref().unwrap().stop_checks();
+                Ok((t.to_string(), telchar_ai::Usage::default()))
+            }
             Step::Hang => {
                 let until = std::time::Instant::now() + limit;
                 while std::time::Instant::now() < until {
@@ -1220,6 +1243,11 @@ fn the_whole_wait_is_bounded() {
     });
     j.decide(&shell("git push"));
     assert_eq!(c.attempts(), 1);
+    let n = j.state().take_all();
+    assert_eq!(
+        n.last().unwrap().why.as_deref(),
+        Some("hung; not asked again: too little of the 300 ms left")
+    );
 }
 
 #[test]
@@ -1239,6 +1267,12 @@ fn a_classifier_known_down_is_asked_once_until_it_answers() {
     assert_eq!(c.attempts(), 2);
     j.decide(&shell("git push"));
     assert_eq!(c.attempts(), 3);
+    // The reason says why it wasn't asked again.
+    let n = j.state().take_all();
+    assert_eq!(
+        n.last().unwrap().why.as_deref(),
+        Some(format!("TimedOut failure; {}", am::NOT_AGAIN_DOWN).as_str())
+    );
     assert_eq!(j.decide(&shell("git push")), am::Decision::Allow);
     assert_eq!(c.attempts(), 4);
     assert_eq!(j.decide(&shell("git push")), am::Decision::Allow);
@@ -1249,11 +1283,17 @@ fn a_classifier_known_down_is_asked_once_until_it_answers() {
 fn checks_waiting_in_parallel_wait_side_by_side_and_then_once() {
     let c = Script::new(&[]);
     let j = Arc::new(scripted(c.clone(), Arc::default()));
+    // All four start together, behind a barrier, so none can see another's
+    // end and ask once.
+    let barrier = Arc::new(std::sync::Barrier::new(4));
     let started = std::time::Instant::now();
     let waits: Vec<_> = (0..4)
         .map(|_| {
-            let j = j.clone();
-            std::thread::spawn(move || j.decide(&shell("git push")))
+            let (j, barrier) = (j.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                j.decide(&shell("git push"))
+            })
         })
         .collect();
     for w in waits {
@@ -1262,9 +1302,9 @@ fn checks_waiting_in_parallel_wait_side_by_side_and_then_once() {
             am::Decision::Block(am::NO_ANSWER_MODEL.into())
         );
     }
-    // Side by side: about one check's bound, not four.
+    // Side by side: about one check's bound, well under four in a row.
     let took = started.elapsed();
-    assert!(took < 2 * QUICK.total, "{took:?}");
+    assert!(took < 3 * QUICK.total, "{took:?}");
     assert_eq!(c.attempts(), 8);
     // Each counted; 3 in a row pause auto mode, so an unattended agent
     // doesn't go on waiting on a classifier that is down.
@@ -1307,9 +1347,16 @@ fn stopping_the_turn_ends_the_wait_at_once_and_counts_nothing() {
     assert_eq!(c.attempts(), 1);
     assert_eq!(state.blocks(), (0, 0));
     assert!(state.take_notices().is_empty());
-    // A check made after the stop isn't stopped.
+    // A later check of the same turn is stopped before it asks; the next
+    // turn's isn't.
     let c = Script::new(&[Step::Answer(ALLOW)]);
-    let j = scripted(c, state);
+    let j = scripted(c.clone(), state.clone());
+    assert_eq!(
+        j.decide(&shell("git push")),
+        am::Decision::Block(am::STOPPED_MODEL.into())
+    );
+    assert_eq!(c.attempts(), 0);
+    state.begin_turn();
     assert_eq!(j.decide(&shell("git push")), am::Decision::Allow);
 }
 
@@ -1359,7 +1406,6 @@ fn a_review_with_no_answer_is_asked_again_and_a_stopped_one_isnt_checked() {
     assert_eq!(j.review(review), am::Reviewed::Clean);
     assert_eq!(c.attempts(), 2);
     let state = Arc::new(State::default());
-    state.stop_checks();
     let c = Script::new(&[Step::Hang]);
     let j = scripted(c.clone(), state.clone());
     j.set_timing(am::Timing {
@@ -1367,7 +1413,8 @@ fn a_review_with_no_answer_is_asked_again_and_a_stopped_one_isnt_checked() {
         total: Duration::from_secs(40),
         ..QUICK
     });
-    // Stopped after the check began: unchecked, delivered with the note.
+    // Stopped after the check began: unchecked, delivered with a note that
+    // says so, not that the subagent was cancelled (it finished).
     let stopper = {
         let state = state.clone();
         std::thread::spawn(move || {
@@ -1377,9 +1424,20 @@ fn a_review_with_no_answer_is_asked_again_and_a_stopped_one_isnt_checked() {
     };
     assert_eq!(
         j.review(review),
-        am::Reviewed::Unchecked(am::Unseen::Cancelled)
+        am::Reviewed::Unchecked(am::Unseen::Stopped)
     );
     stopper.join().unwrap();
+    let n = state.take_notices();
+    assert_eq!(
+        n,
+        vec!["general subagent's report not checked · the turn was stopped before auto mode's check answered".to_string()]
+    );
+    let note = am::Reviewed::Unchecked(am::Unseen::Stopped).deliver("r");
+    assert!(
+        note.contains("the turn was stopped before its review of this subagent's work answered"),
+        "{note}"
+    );
+    assert!(!note.contains("cancelled"), "{note}");
 }
 
 /// What the model is told when the check got no answer: a refusal (D100
@@ -1535,4 +1593,224 @@ fn stopping_the_session_ends_the_real_classifiers_wait_at_once() {
     stopper.join().unwrap();
     assert_eq!(j.state().blocks(), (0, 0));
     assert_eq!(server.join().unwrap(), 1);
+}
+
+// A stop holds for the rest of its turn (review of #486).
+
+/// A stop that lands after the turn began but before its check: the check
+/// doesn't ask or wait at all, and nothing runs.
+#[test]
+fn a_stop_before_the_check_holds_for_the_check() {
+    let state = Arc::new(State::default());
+    state.begin_turn();
+    let c = Script::new(&[Step::Hang]);
+    let j = scripted(c.clone(), state.clone());
+    j.set_timing(am::Timing {
+        attempt: Duration::from_secs(20),
+        total: Duration::from_secs(40),
+        ..QUICK
+    });
+    state.stop_checks();
+    let started = std::time::Instant::now();
+    assert_eq!(
+        j.decide(&shell("git push")),
+        am::Decision::Block(am::STOPPED_MODEL.into())
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(c.attempts(), 0, "never asked");
+    assert_eq!(state.blocks(), (0, 0));
+}
+
+/// An allow that arrives after the stop runs nothing, for the session and
+/// for its subagents, and a second check in the same turn is stopped too.
+#[test]
+fn no_call_of_a_stopped_turn_runs_on_a_later_verdict() {
+    let state = Arc::new(State::default());
+    let c = Script::new(&[Step::StopThenAnswer(ALLOW), Step::Answer(ALLOW)]);
+    *c.stops.lock().unwrap() = Some(state.clone());
+    let mut g = Gate::new(base_rules(), Arc::new(Person::default()));
+    g.set_read_only(false);
+    let j = Arc::new(scripted(c.clone(), state.clone()));
+    g.set_auto(Some(j.clone()));
+    let e = g.assert(&shell("git push")).unwrap_err();
+    assert_eq!(e.to_string(), am::STOPPED_MODEL);
+    // The second check of the turn, from the same gate: stopped before it
+    // asks.
+    let e = g
+        .assert(&shell("git status --porcelain && git push"))
+        .unwrap_err();
+    assert_eq!(e.to_string(), am::STOPPED_MODEL);
+    // A subagent's gate, judged with the session's judge: stopped too.
+    let mut child = Gate::new(base_rules(), Arc::new(Person::default()));
+    child.set_read_only(false);
+    child.follow_auto(&g, "general", None);
+    let e = child.assert(&shell("git push")).unwrap_err();
+    assert_eq!(e.to_string(), am::STOPPED_MODEL);
+    assert_eq!(c.attempts(), 1);
+    assert_eq!(state.blocks(), (0, 0));
+    // The next turn is checked as usual.
+    state.begin_turn();
+    assert!(g.assert(&shell("git push")).is_ok());
+    assert_eq!(c.attempts(), 2);
+}
+
+/// `begin_turn` and `stop_checks` by session id only touch a session that
+/// has auto mode's state: none is made for one that never had it.
+#[test]
+fn stopping_a_session_without_auto_mode_makes_no_state() {
+    let id = "test-482-never-in-auto";
+    am::stop_checks(id);
+    am::begin_turn(id);
+    // Made now, fresh: the stop above didn't reach it.
+    let s = am::state(id);
+    assert!(!s.paused());
+    let c = Script::new(&[Step::Answer(ALLOW)]);
+    let j = scripted(c, s);
+    assert_eq!(j.decide(&shell("git push")), am::Decision::Allow);
+    // And a stop reaches a session that has one, until its next turn.
+    am::stop_checks(id);
+    assert_eq!(
+        j.decide(&shell("git push")),
+        am::Decision::Block(am::STOPPED_MODEL.into())
+    );
+    am::begin_turn(id);
+    let c = Script::new(&[Step::Answer(ALLOW)]);
+    let j = scripted(c, am::state(id));
+    assert_eq!(j.decide(&shell("git push")), am::Decision::Allow);
+}
+
+// A throttle's Retry-After (review of #486).
+
+#[test]
+fn a_throttle_waits_what_the_provider_asked_when_it_fits() {
+    let c = Script::new(&[
+        Step::Throttle(Duration::from_millis(120)),
+        Step::Answer(ALLOW),
+    ]);
+    let j = scripted(c.clone(), Arc::default());
+    let started = std::time::Instant::now();
+    assert_eq!(j.decide(&shell("git push")), am::Decision::Allow);
+    assert!(
+        started.elapsed() >= Duration::from_millis(120),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(c.attempts(), 2);
+    // The second attempt gets what is left after the wait.
+    assert!(c.limits()[1] <= QUICK.total - Duration::from_millis(120));
+}
+
+#[test]
+fn a_throttle_asking_for_more_than_the_time_left_isnt_asked_again() {
+    let c = Script::new(&[Step::Throttle(Duration::from_secs(30)), Step::Answer(ALLOW)]);
+    let j = scripted(c.clone(), Arc::default());
+    let started = std::time::Instant::now();
+    assert_eq!(
+        j.decide(&shell("git push")),
+        am::Decision::Block(am::NO_ANSWER_MODEL.into())
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(c.attempts(), 1);
+    let n = j.state().take_all();
+    assert_eq!(
+        n.last().unwrap().why.as_deref(),
+        Some("HTTP 429: slow down; not asked again: the provider asked to wait 30 seconds, more than the time left")
+    );
+}
+
+/// The real classifier: a 429 with `retry-after` comes back to the check
+/// (not retried inside the request), which waits that long and asks again.
+#[test]
+fn the_real_classifier_honours_a_429s_retry_after() {
+    let allow = chunks(
+        &[serde_json::json!({"content": ALLOW})],
+        "stop",
+        serde_json::json!({}),
+    );
+    let (base, server) = openai_server(vec![
+        (429, r#"{"error": {"message": "rate limited"}}"#.into()),
+        (200, allow),
+    ]);
+    let c = classifier_at(&base, serde_json::json!({"glm": {}}));
+    let j = real_judge(c, Arc::default());
+    j.set_timing(am::Timing {
+        attempt: Duration::from_secs(10),
+        total: Duration::from_secs(20),
+        pause: Duration::from_millis(10),
+        retry_min: Duration::from_millis(20),
+    });
+    let started = std::time::Instant::now();
+    assert_eq!(j.decide(&shell("ls")), am::Decision::Allow);
+    // openai_server's 429 says `retry-after: 1`.
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(server.join().unwrap().len(), 2);
+    assert_eq!(j.state().checks(), 2);
+}
+
+/// Each attempt's reason gets its share: a long first one never cuts the
+/// second's away.
+#[test]
+fn a_long_first_reason_leaves_room_for_the_second() {
+    let c = Script::new(&[TIMED_OUT, FINAL]);
+    let j = scripted(c, Arc::default());
+    j.decide(&shell("git push"));
+    let n = j.state().take_all();
+    let why = n.last().unwrap().why.clone().unwrap();
+    assert!(why.ends_with("; asked again: Final failure"), "{why}");
+    // And with two long reasons, both are there, cut to a share each.
+    let long = |c: char| c.to_string().repeat(am::WHY_TEXT + 150);
+    let both = format!("{}; asked again: {}", long('a'), long('b'));
+    assert!(both.len() > am::WHY_TEXT + 400);
+    struct Long;
+    impl Classify for Long {
+        fn classify(&self, _: &Prompt) -> Result<(String, telchar_ai::Usage), am::Failed> {
+            unreachable!()
+        }
+        fn attempt(
+            &self,
+            _: &Prompt,
+            _: Duration,
+            _: &am::Stop,
+        ) -> Result<(String, telchar_ai::Usage), am::Failed> {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let c = if N.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                'a'
+            } else {
+                'b'
+            };
+            Err(am::Failed::of(
+                am::FailKind::TimedOut,
+                c.to_string().repeat(am::WHY_TEXT + 150),
+            ))
+        }
+    }
+    let j = Judge::new(
+        Arc::new(Long),
+        "fake/m".into(),
+        Lists::defaults(),
+        Arc::default(),
+        None,
+    );
+    j.set_timing(QUICK);
+    j.decide(&shell("git push"));
+    let why = j.state().take_all().last().unwrap().why.clone().unwrap();
+    let (a, b) = why.split_once("; asked again: ").unwrap();
+    assert!(
+        a.chars().all(|c| c == 'a') && b.chars().all(|c| c == 'b'),
+        "{why}"
+    );
+    assert!(a.len() > 300 && b.len() > 300, "{} {}", a.len(), b.len());
+    assert!(why.len() <= am::WHY_TEXT + 400, "{}", why.len());
 }

@@ -736,6 +736,7 @@ fn bare_ids_of_profile_only_models_get_an_inference_profile_hint() {
         Error::Status {
             status: 400,
             body: "Invocation of model ID anthropic.claude-opus-4-7 with on-demand throughput isn't supported.".into(),
+            retry_after: None,
         },
         "anthropic.claude-opus-4-7",
     )
@@ -749,6 +750,7 @@ fn bare_ids_of_profile_only_models_get_an_inference_profile_hint() {
         Error::Status {
             status: 400,
             body: "on-demand throughput".into(),
+            retry_after: None,
         },
         "us.x",
     )

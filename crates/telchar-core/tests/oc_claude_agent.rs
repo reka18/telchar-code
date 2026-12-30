@@ -2965,6 +2965,7 @@ fn oc_never_retries_a_turn_since_claude_code_already_retries_api_failures() {
     let overloaded = Error::Status {
         status: 529,
         body: "overloaded".into(),
+        retry_after: None,
     };
     let now = std::time::Instant::now();
     assert!(Policy::default().next(&overloaded, now).is_some());

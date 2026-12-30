@@ -208,8 +208,11 @@ For each tool call that Telchar's own gate checks:
    an answer, a refused key, a rejected request or a cut-off answer
    never is. With no answer again the model is told it may try the call
    again in a moment, never that it's approved; until a check gets an
-   answer, later ones ask once. A stopped turn ends the wait at once
-   and counts nothing.
+   answer, later ones ask once, and the reason says why when a check
+   isn't asked again. A throttle waits the provider's `retry-after` when
+   it fits, else isn't asked again. A stopped turn ends the wait at
+   once, and the stop holds for the rest of that turn (no call of it
+   runs on a later verdict), never for the next; it counts nothing.
 
 ### Broad allow rules dropped in auto
 

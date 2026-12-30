@@ -787,7 +787,6 @@ impl AutoRecipe {
         let classifier = Arc::new(am::ModelClassifier {
             client: self.client.clone(),
             model: model.clone(),
-            timeout: am::TIMEOUT,
         });
         let j = Arc::new(am::Judge::sharing(
             classifier,
@@ -2157,6 +2156,9 @@ impl Session {
     /// process appended since this session last looked (an automation run
     /// sent to it, a turn from another window).
     async fn take_turn(&mut self, sink: &mut dyn Sink) -> Result<Option<store::TurnLease>> {
+        // A stop of an earlier turn no longer holds for auto mode's checks
+        // (#482).
+        crate::auto_mode::begin_turn(&self.id);
         // Requests to headless agents sent from now on are this turn's: a
         // stopped turn calls off its own (D101).
         if let Some(b) = &self.bus {
@@ -8346,9 +8348,14 @@ pub(crate) async fn stream_text(
                         Some(a) => format!("{a}\n{e}"),
                         None => e.to_string(),
                     };
+                    let retry_after = match &e {
+                        telchar_ai::Error::Status { retry_after, .. } => *retry_after,
+                        _ => None,
+                    };
                     return Err(anyhow::Error::new(ProviderFailed {
                         text,
                         class: retry::classify(&e),
+                        retry_after,
                     }));
                 }
             },
@@ -8363,6 +8370,8 @@ pub(crate) async fn stream_text(
 pub(crate) struct ProviderFailed {
     pub text: String,
     pub class: retry::Class,
+    /// The wait the provider asked for, when it said.
+    pub retry_after: Option<std::time::Duration>,
 }
 
 impl std::fmt::Display for ProviderFailed {

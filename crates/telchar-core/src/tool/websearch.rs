@@ -302,6 +302,7 @@ pub fn is_search_refusal(protocol: telchar_ai::Protocol, e: &telchar_ai::Error) 
         Error::Status {
             status: 400 | 403,
             body,
+            ..
         } => body,
         Error::Provider { message, .. } => message,
         _ => return false,

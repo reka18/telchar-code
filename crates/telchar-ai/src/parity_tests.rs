@@ -2882,12 +2882,12 @@ fn http_status_errors() {
         "openai-chat / openai-responses / anthropic-messages :: fails HTTP provider errors before stream parsing (status classification)",
         || {
             let body = "{\"error\":{\"message\":\"Bad request\",\"type\":\"invalid_request_error\"}}";
-            let e = Error::Status { status: 400, body: body.into() };
+            let e = Error::Status { status: 400, body: body.into(), retry_after: None };
             assert!(!e.retryable());
             assert!(e.to_string().contains("Bad request"));
             // openai-responses :: retains the token-sharing HTTP 429 body for retry hooks
             let body = "{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"Rate limit exceeded\"}}";
-            let e = Error::Status { status: 429, body: body.into() };
+            let e = Error::Status { status: 429, body: body.into(), retry_after: None };
             assert!(e.retryable());
             assert!(e.to_string().contains("subscription_sharing_usage_limit_exceeded"));
         },

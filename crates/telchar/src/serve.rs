@@ -1173,13 +1173,22 @@ async fn daemon_handoff(State(st): State<St>) -> Result<Json<Value>, ApiError> {
             // server (a call waiting on a daemon command leaves it running),
             // and the commands that run in this process, which cannot be
             // handed over.
-            let lives: Vec<_> = st.live.lock().await.values().cloned().collect();
-            for l in lives {
+            let lives: Vec<_> = st
+                .live
+                .lock()
+                .await
+                .iter()
+                .map(|(id, l)| (id.clone(), l.clone()))
+                .collect();
+            for (id, l) in lives {
                 let mut g = l.lock().await;
                 if let Some(w) = g.waiter.take() {
                     w.abort();
                 }
                 if let Some(mut t) = g.task.take() {
+                    // An auto mode check waiting on its model blocks the
+                    // task's thread: it ends at once (#482).
+                    telchar_core::auto_mode::stop_checks(&id);
                     t.abort();
                     let _ = tokio::time::timeout(STOP_WAIT, &mut t).await;
                 }
@@ -1455,6 +1464,7 @@ async fn remove(
             w.abort();
         }
         if let Some(mut t) = g.task.take() {
+            telchar_core::auto_mode::stop_checks(&id);
             t.abort();
             g.prompter.set(None);
             g.prompter.clear();
@@ -1942,6 +1952,9 @@ async fn abort_session(st: &St, id: &str, device: bool) -> Result<Value, ApiErro
         }
         return Ok(json!({"aborted": false}));
     };
+    // An auto mode check waiting on its model blocks the task's thread,
+    // so the abort can't land until it ends: it ends at once (#482).
+    telchar_core::auto_mode::stop_checks(&id);
     t.abort();
     // The user interrupted the turn: the session goes idle as interrupted.
     if let Ok(db) = st.store() {

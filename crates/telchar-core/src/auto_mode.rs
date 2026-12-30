@@ -970,6 +970,9 @@ pub enum Unseen {
     TooLong,
     /// The subagent was cancelled: no check is spent on what it left.
     Cancelled,
+    /// The subagent finished, but the turn was stopped before its review
+    /// answered (#482).
+    Stopped,
 }
 
 impl Unseen {
@@ -979,6 +982,9 @@ impl Unseen {
             Unseen::NoAnswer => "its review of this subagent's work had no usable answer",
             Unseen::TooLong => "this subagent's report is too long for its review",
             Unseen::Cancelled => "this subagent was cancelled before it finished",
+            Unseen::Stopped => {
+                "the turn was stopped before its review of this subagent's work answered"
+            }
         }
     }
 
@@ -988,6 +994,7 @@ impl Unseen {
             Unseen::NoAnswer => "auto mode's check had no usable answer",
             Unseen::TooLong => "too long for auto mode's check",
             Unseen::Cancelled => "it was cancelled",
+            Unseen::Stopped => "the turn was stopped before auto mode's check answered",
         }
     }
 }
@@ -1257,8 +1264,10 @@ const STOP_POLL: Duration = Duration::from_millis(20);
 
 /// Whether the turn a check runs in was stopped (Esc, closing the tab, a
 /// client's cancel, an agent stopping): set by [`stop_checks`] for the
-/// session, it ends a waiting check at once. A check that sees it asks
-/// nothing more and runs nothing.
+/// session, it ends a waiting check at once, and holds for every later
+/// check of that turn (its subagents' included), never for the next
+/// turn's. A check that sees it asks nothing more and runs nothing, even
+/// on a verdict that arrived meanwhile.
 #[derive(Clone, Default)]
 pub struct Stop(Option<(Arc<State>, u64)>);
 
@@ -1268,11 +1277,9 @@ impl Stop {
         Stop(None)
     }
 
-    /// Whether the turn was stopped since this check began.
+    /// Whether the turn this check runs in was stopped.
     pub fn is_set(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|(s, at)| s.stops.load(Ordering::SeqCst) != *at)
+        self.0.as_ref().is_some_and(|(s, turn)| s.stopped(*turn))
     }
 
     /// Wait until the turn is stopped (never, for [`Stop::never`]).
@@ -1302,13 +1309,25 @@ impl Stop {
     }
 }
 
-/// Stop the auto mode checks session `id` (its subagents' included) is
-/// waiting on: each ends at once, runs nothing and isn't counted as a
-/// block. Front ends call it when they stop a turn, before aborting it,
-/// since a check waits in a blocking section where the abort can't land.
-/// Checks started later aren't affected.
+/// Stop the auto mode checks of session `id`'s running turn (its
+/// subagents' included): each waiting one ends at once, and every later
+/// one of that turn ends before it asks; none runs anything or is counted
+/// as a block. The next turn ([`begin_turn`]) is checked as usual. Front
+/// ends call it when they stop a turn, before aborting it, since a check
+/// waits in a blocking section where the abort can't land. A session
+/// that never had auto mode's state has nothing to stop: none is made.
 pub fn stop_checks(id: &str) {
-    state(id).stop_checks();
+    if let Some(s) = existing(id) {
+        s.stop_checks();
+    }
+}
+
+/// Session `id` begins a turn: a stop of an earlier one no longer holds
+/// ([`stop_checks`]). Made by the session at each turn's start.
+pub fn begin_turn(id: &str) {
+    if let Some(s) = existing(id) {
+        s.begin_turn();
+    }
 }
 
 /// The most output tokens a check asks for. A reasoning model's thinking
@@ -1326,6 +1345,9 @@ pub struct Failed {
     pub usage: telchar_ai::Usage,
     /// Whether asking again could help.
     pub kind: FailKind,
+    /// How long the provider asked to wait before asking again (a
+    /// throttle's `retry-after`), when it said.
+    pub retry_after: Option<Duration>,
 }
 
 /// What kind of failure a check's attempt had (#482).
@@ -1414,11 +1436,11 @@ pub trait Classify: Send + Sync {
 
 /// The classifier on a configured model, through the provider's own
 /// protocol, prompt-cached: the system prompt and the context are a
-/// stable prefix, the action the suffix.
+/// stable prefix, the action the suffix. How long each attempt waits is
+/// the judge's ([`Timing`]); asked outside a check, [`TIMEOUT`].
 pub struct ModelClassifier {
     pub client: reqwest::Client,
     pub model: crate::config::ModelRef,
-    pub timeout: Duration,
 }
 
 impl ModelClassifier {
@@ -1491,7 +1513,7 @@ impl Classify for ModelClassifier {
     }
 
     fn classify(&self, p: &Prompt) -> Result<(String, telchar_ai::Usage), Failed> {
-        self.attempt(p, self.timeout, &Stop::never())
+        self.attempt(p, TIMEOUT, &Stop::never())
     }
 
     fn attempt(
@@ -1511,7 +1533,9 @@ impl Classify for ModelClassifier {
                     &self.client,
                     &self.model,
                     &req,
-                    crate::retry::Policy::one_shot(),
+                    // A throttle comes back here, with the wait the
+                    // provider asked for: the check decides (#482).
+                    crate::retry::Policy::one_shot().leaving_throttles(),
                     &mut quiet,
                 ),
             );
@@ -1528,11 +1552,15 @@ impl Classify for ModelClassifier {
                     Ok(Err(e)) => {
                         // A provider error that may pass is worth asking
                         // again; a refused key or a rejected request isn't.
-                        let kind = match e.downcast_ref::<crate::session::ProviderFailed>() {
+                        let failed = e.downcast_ref::<crate::session::ProviderFailed>();
+                        let kind = match failed {
                             Some(f) if f.class.retryable() => FailKind::Transient,
                             _ => FailKind::Final,
                         };
-                        Err(Failed::of(kind, format!("{e:#}")))
+                        Err(Failed {
+                            retry_after: failed.and_then(|f| f.retry_after),
+                            ..Failed::of(kind, format!("{e:#}"))
+                        })
                     }
                     Err(_) => Err(Failed::of(
                         FailKind::TimedOut,
@@ -1594,6 +1622,7 @@ fn answered(
         ),
         usage,
         kind: FailKind::Final,
+        retry_after: None,
     })
 }
 
@@ -1675,9 +1704,12 @@ pub struct State {
     /// ([`asking_notice`]): once per session, however often a judge is
     /// made for it.
     asking_told: std::sync::atomic::AtomicBool,
-    /// How often the session's turn was stopped ([`stop_checks`]): a
-    /// check that sees it change while it waits ends at once.
-    stops: AtomicU64,
+    /// The session's turns begun so far ([`begin_turn`]): the number of
+    /// the one running.
+    turns: AtomicU64,
+    /// One more than the number of the last turn stopped ([`stop_checks`]),
+    /// 0 for none: its checks end at once.
+    stopped_turn: AtomicU64,
     /// The last check that ended had no answer even after asking again
     /// (#482): until one gets an answer, checks ask once, so a classifier
     /// that is down doesn't double every check's wait.
@@ -1716,15 +1748,27 @@ impl State {
         self.checks.load(Ordering::SeqCst)
     }
 
-    /// The session's turn was stopped: the checks waiting now end at once
-    /// ([`stop_checks`]).
-    pub fn stop_checks(&self) {
-        self.stops.fetch_add(1, Ordering::SeqCst);
+    /// The session begins a turn: a stop of an earlier one no longer
+    /// holds ([`begin_turn`]).
+    pub fn begin_turn(&self) {
+        self.turns.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The stop a check beginning now watches.
+    /// The session's running turn was stopped: its checks waiting now end
+    /// at once, and its later ones before they ask ([`stop_checks`]).
+    pub fn stop_checks(&self) {
+        let turn = self.turns.load(Ordering::SeqCst);
+        self.stopped_turn.store(turn + 1, Ordering::SeqCst);
+    }
+
+    /// Whether turn `turn` was stopped.
+    fn stopped(&self, turn: u64) -> bool {
+        self.stopped_turn.load(Ordering::SeqCst) == turn + 1
+    }
+
+    /// The stop a check beginning now watches: its turn's.
     fn stop_signal(self: &Arc<Self>) -> Stop {
-        Stop(Some((self.clone(), self.stops.load(Ordering::SeqCst))))
+        Stop(Some((self.clone(), self.turns.load(Ordering::SeqCst))))
     }
 
     fn allowed(&self) {
@@ -1831,14 +1875,24 @@ fn shown(s: &str, max: usize) -> String {
 /// The auto mode state of session `id` (a subagent's is its root
 /// session's), made at first use and kept for the process.
 pub fn state(id: &str) -> Arc<State> {
-    static ALL: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Arc<State>>>> =
-        std::sync::OnceLock::new();
-    ALL.get_or_init(Default::default)
+    states()
         .lock()
         .unwrap()
         .entry(id.to_string())
         .or_default()
         .clone()
+}
+
+/// Session `id`'s auto mode state, if it has one: none is made.
+fn existing(id: &str) -> Option<Arc<State>> {
+    states().lock().unwrap().get(id).cloned()
+}
+
+/// Every session's auto mode state, by its id.
+fn states() -> &'static Mutex<std::collections::HashMap<String, Arc<State>>> {
+    static ALL: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Arc<State>>>> =
+        std::sync::OnceLock::new();
+    ALL.get_or_init(Default::default)
 }
 
 // --- The judge ---
@@ -1875,6 +1929,29 @@ pub const NO_ANSWER_MODEL: &str = "Permission denied: auto mode's check got no a
 /// What the model is told when the turn was stopped while the check
 /// waited: nothing ran.
 pub const STOPPED_MODEL: &str = "Not run: the turn was stopped before auto mode's check answered.";
+
+/// Why a check with no answer wasn't asked again: the one before it got
+/// no answer either, so the classifier is taken to be down until one does.
+pub const NOT_AGAIN_DOWN: &str = "not asked again: the check before this one got no answer either";
+
+/// Why a check had no verdict, each attempt's reason in turn, then why it
+/// wasn't asked again (`note`), when it wasn't: each attempt gets a fair
+/// share of the room, so the second's reason is never cut away by the
+/// first's.
+fn joined_why(attempts: &[String], note: Option<&str>) -> String {
+    const SEP: &str = "; asked again: ";
+    let note = note.map(|n| format!("; {n}")).unwrap_or_default();
+    let room =
+        (WHY_TEXT + 400).saturating_sub(note.len() + SEP.len() * attempts.len().saturating_sub(1));
+    let share = room / attempts.len().max(1);
+    let mut why = attempts
+        .iter()
+        .map(|a| shown(a, share))
+        .collect::<Vec<_>>()
+        .join(SEP);
+    why.push_str(&note);
+    why
+}
 
 /// The notice when a check got no answer in time and is asked again.
 pub fn asking_again_notice(why: &str) -> String {
@@ -2212,11 +2289,12 @@ impl Judge {
     /// came back.
     ///
     /// A first attempt that times out or meets a provider error that may
-    /// pass is asked once more (#482), within [`Timing::total`] in all
-    /// and only while the classifier isn't known to be down
-    /// ([`State::down`]). An answer, a verdict or not, is never asked
-    /// again, and neither is a failure asking again won't mend. A stopped
-    /// turn ends the wait at once.
+    /// pass is asked once more (#482), within [`Timing::total`] in all,
+    /// after the wait a throttled provider asked for when that fits, and
+    /// only while the classifier isn't known to be down ([`State::down`]).
+    /// An answer, a verdict or not, is never asked again, and neither is a
+    /// failure asking again won't mend. A stopped turn ends the wait at
+    /// once, and no verdict counts once it is stopped.
     fn ask_classifier(&self, p: &Prompt) -> Result<Verdict, NoVerdict> {
         let state = &self.shared.state;
         let secrets = self.shared.classifier.secrets();
@@ -2225,12 +2303,6 @@ impl Judge {
         let started = std::time::Instant::now();
         let may_retry = !state.down.load(Ordering::SeqCst);
         let mut failed: Vec<String> = Vec::new();
-        // Why, with an earlier attempt's failure before it.
-        let why = |failed: &[String], last: String| {
-            let mut all = failed.to_vec();
-            all.push(last);
-            shown(&all.join("; asked again: "), WHY_TEXT + 400)
-        };
         loop {
             if stop.is_set() {
                 return Err(NoVerdict::Stopped);
@@ -2243,33 +2315,58 @@ impl Judge {
                 Err(f) => &f.usage,
             };
             crate::stats::add(&mut state.usage.lock().unwrap(), usage);
+            // Stopped meanwhile: whatever came back, nothing runs on it.
+            if stop.is_set() {
+                return Err(NoVerdict::Stopped);
+            }
             let f = match answer {
                 Ok((text, _)) => {
                     state.down.store(false, Ordering::SeqCst);
                     return verdict(&text).ok_or_else(|| {
-                        NoVerdict::Unusable(why(&failed, no_verdict_why(&text, &secrets)))
+                        failed.push(no_verdict_why(&text, &secrets));
+                        NoVerdict::Unusable(joined_why(&failed, None))
                     });
                 }
                 Err(f) => f,
             };
-            let this = shown(&scrub(&f.why, &secrets), WHY_TEXT + 200);
+            failed.push(shown(&scrub(&f.why, &secrets), WHY_TEXT + 200));
             match f.kind {
                 FailKind::Stopped => return Err(NoVerdict::Stopped),
-                FailKind::Final => return Err(NoVerdict::Unusable(why(&failed, this))),
+                FailKind::Final => return Err(NoVerdict::Unusable(joined_why(&failed, None))),
                 FailKind::TimedOut | FailKind::Transient => {}
             }
-            let pause = if f.kind == FailKind::Transient {
-                t.pause
-            } else {
-                Duration::ZERO
+            if failed.len() > 1 {
+                state.down.store(true, Ordering::SeqCst);
+                return Err(NoVerdict::Unanswered(joined_why(&failed, None)));
+            }
+            // A timeout has waited already; a provider error waits a
+            // moment, or as long as a throttled provider asked.
+            let pause = match f.kind {
+                FailKind::Transient => f.retry_after.unwrap_or(t.pause),
+                _ => Duration::ZERO,
             };
             let left = t.total.saturating_sub(started.elapsed());
-            if !failed.is_empty() || !may_retry || left < pause + t.retry_min {
+            let not_again = if !may_retry {
+                Some(NOT_AGAIN_DOWN.to_string())
+            } else if left < pause + t.retry_min {
+                Some(match f.retry_after {
+                    Some(wait) if f.kind == FailKind::Transient => format!(
+                        "not asked again: the provider asked to wait {}, more than the time left",
+                        duration_words(wait)
+                    ),
+                    _ => format!(
+                        "not asked again: too little of the {} left",
+                        duration_words(t.total)
+                    ),
+                })
+            } else {
+                None
+            };
+            if let Some(note) = not_again {
                 state.down.store(true, Ordering::SeqCst);
-                return Err(NoVerdict::Unanswered(why(&failed, this)));
+                return Err(NoVerdict::Unanswered(joined_why(&failed, Some(&note))));
             }
-            state.push_notice(asking_again_notice(&this));
-            failed.push(this);
+            state.push_notice(asking_again_notice(&failed[0]));
             if stop.sleep(pause) {
                 return Err(NoVerdict::Stopped);
             }
@@ -2303,7 +2400,7 @@ impl Judge {
                 state.push_notice(flagged_notice(&agent, &rule));
                 Reviewed::Flagged { rule, reason }
             }
-            Err(NoVerdict::Stopped) => self.unreviewed(r.agent, Unseen::Cancelled),
+            Err(NoVerdict::Stopped) => self.unreviewed(r.agent, Unseen::Stopped),
             Err(NoVerdict::Unusable(why) | NoVerdict::Unanswered(why)) => {
                 state.push(Notice {
                     text: unchecked_notice(&agent, Unseen::NoAnswer),

@@ -641,7 +641,7 @@ pub fn is_profile(model: &str) -> bool {
 /// bare id with a 400; say which ids to use instead.
 pub fn profile_hint(e: Error, model: &str) -> Error {
     match e {
-        Error::Status { status: 400, body }
+        Error::Status { status: 400, body, retry_after }
             if (body.contains("on-demand throughput") || body.contains("inference profile"))
                 && !is_profile(model) =>
         {
@@ -650,6 +650,7 @@ pub fn profile_hint(e: Error, model: &str) -> Error {
                 body: format!(
                     "{body} (use a cross-region inference profile id, such as us.{model}, eu.{model}, apac.{model} or global.{model}, or an inference profile ARN)"
                 ),
+                retry_after,
             }
         }
         e => e,

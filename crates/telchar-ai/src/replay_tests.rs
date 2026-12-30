@@ -868,6 +868,7 @@ fn opencode_recordings_replay() {
                 let e = Error::Status {
                     status,
                     body: body.clone(),
+                    retry_after: None,
                 };
                 report.check(
                     name,

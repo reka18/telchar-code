@@ -861,8 +861,10 @@ within 30 seconds, or the provider fails in a way that may pass (a
 server error, a throttle, a dropped connection), auto mode asks again
 once before it blocks, and the transcript says so (`auto mode's check
 is asked again: no answer within 30 seconds`). The whole check waits at
-most 60 seconds, a second's pause after a provider error included. An
-answer is never asked again, a block or one that isn't the expected
+most 60 seconds, a second's pause after a provider error included; after
+a throttle (HTTP 429) it waits as long as the provider asked
+(`retry-after`) when that fits in the time left, and doesn't ask again
+when it doesn't. An answer is never asked again, a block or one that isn't the expected
 JSON included, and neither is a refused key, a rejected request or an
 answer cut off at the output limit. Both requests count toward the
 classifier's cost. With no answer the second time, the call is blocked
@@ -871,10 +873,15 @@ the check got no answer, that this is neither a judgment on the action
 nor an approval, that it may try the same call again in a moment, and
 not to do it another way to avoid the check. Until a check gets an
 answer again, later checks ask only once, so a classifier that is down
-doesn't double every wait. Stopping the turn (Esc, closing the tab, a
-client's cancel, a headless agent stopping or its request called off)
-ends a check's wait at once: the call doesn't run and nothing is
-counted. A check asks for up to 8192
+doesn't double every wait. When a check isn't asked again, the line says
+why: the check before it got no answer either, too little of the 60
+seconds was left, or the provider asked to wait longer than that.
+Stopping the turn (Esc, closing the tab, Ctrl-C in `telchar run`, a
+client's cancel or abort, a headless agent stopping or its request called
+off) ends a check's wait at once, and holds for the rest of that turn,
+its subagents' checks included: no call of it runs, even on a verdict
+that arrives after the stop, and nothing is counted. The next turn is
+checked as usual. A check asks for up to 8192
 output tokens (the model's own limit when lower), so a reasoning model
 has room to think before its verdict, and a verdict after reasoning the
 model wrote into its answer is read when it is one leading

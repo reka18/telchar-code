@@ -6,9 +6,11 @@
 //! `session-runner-retry.test.ts` and `session-error.test.ts`.
 //!
 //! Deliberate differences:
-//! - `telchar_ai::Error` keeps the status and body but not the response
-//!   headers, so `retry-after` and `x-should-retry` are not honoured; the
-//!   schedule's own delays apply.
+//! - `telchar_ai::Error` keeps the status, the body and a `retry-after`
+//!   wait, but no other header, so `x-should-retry` is not honoured, and
+//!   neither is `retry-after` here: the schedule's own delays apply. Only
+//!   auto mode's check, which leaves throttles to itself
+//!   ([`Policy::leaving_throttles`]), waits what the provider asked.
 //! - Transport failures arrive as reqwest's message text, so timeouts and
 //!   unreachable hosts are recognised by wording rather than by error code.
 //! - Error frames inside a stream carry no status; they are classified by
@@ -233,7 +235,7 @@ pub fn classify_failure(status: Option<u16>, body: &str) -> Class {
 /// Classify a provider error.
 pub fn classify(e: &Error) -> Class {
     match e {
-        Error::Status { status, body } => classify_failure(Some(*status), body),
+        Error::Status { status, body, .. } => classify_failure(Some(*status), body),
         Error::Transport(_) => Class::Transport,
         // Providers report a stream's error frame as its JSON; anything else
         // here is a frame that could not be parsed.
@@ -301,7 +303,7 @@ pub fn message(e: &Error) -> String {
             )
         }
         // The server's own words, not its JSON.
-        Error::Status { status, body } => match server_message(body) {
+        Error::Status { status, body, .. } => match server_message(body) {
             Some(m) => format!("HTTP {status}: {m}"),
             None => e.to_string(),
         },
@@ -480,7 +482,7 @@ pub fn advice(e: &Error, t: &Target) -> Option<String> {
         ));
     }
     let (status, body) = match e {
-        Error::Status { status, body } => (Some(*status), body.as_str()),
+        Error::Status { status, body, .. } => (Some(*status), body.as_str()),
         Error::Provider { message, .. } => (None, message.as_str()),
         Error::Decode(body) => (None, body.as_str()),
         _ => return None,
@@ -553,6 +555,9 @@ pub struct Policy {
     one_shot: Option<u32>,
     /// Never retry.
     never: bool,
+    /// Leave throttles (rate limits) to the caller, who honours the
+    /// provider's wait ([`Policy::leaving_throttles`]).
+    leave_throttles: bool,
     general: u32,
     timeouts: u32,
     unreachable: u32,
@@ -603,6 +608,16 @@ impl Policy {
         }
     }
 
+    /// This policy, with throttles (rate limits) never retried: the
+    /// caller decides, with the wait the provider asked for (auto mode's
+    /// check, #482).
+    pub fn leaving_throttles(self) -> Policy {
+        Policy {
+            leave_throttles: true,
+            ..self
+        }
+    }
+
     /// This policy for a request on `protocol`. Claude Code already retries
     /// API failures (Claude Agent), so retrying its turn would only repeat
     /// permanent ones, such as a billing error (OpenCode's retry hook).
@@ -617,6 +632,9 @@ impl Policy {
     /// passed in so tests can step a clock.
     pub fn next(&mut self, e: &Error, now: Instant) -> Option<Duration> {
         if self.never {
+            return None;
+        }
+        if self.leave_throttles && classify(e) == Class::RateLimit {
             return None;
         }
         if let Some(left) = &mut self.one_shot {
@@ -660,6 +678,7 @@ mod tests {
         Error::Status {
             status: s,
             body: body.into(),
+            retry_after: None,
         }
     }
 
@@ -1000,6 +1019,7 @@ mod advice_tests {
         Error::Status {
             status: s,
             body: body.into(),
+            retry_after: None,
         }
     }
 
