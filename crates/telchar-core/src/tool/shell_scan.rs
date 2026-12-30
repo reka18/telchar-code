@@ -8814,26 +8814,75 @@ mod tests {
         }
     }
 
+    /// The shortest of three runs of `run`, so that one stall of a busy
+    /// machine doesn't count.
+    fn shortest(run: impl Fn()) -> std::time::Duration {
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                run();
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    }
+
+    /// Fails when `run(n)` takes longer than `limit` and also grows faster
+    /// than its input: on a slow machine only the growth tells (#499).
+    /// Twice the input takes twice as long when the work is linear, and four
+    /// times as long when it's quadratic.
+    fn assert_scales(what: &str, n: usize, limit: std::time::Duration, run: impl Fn(usize)) {
+        let full = shortest(|| run(n));
+        if full < limit {
+            return;
+        }
+        let half = shortest(|| run(n / 2));
+        assert!(
+            full < half * 3,
+            "{what}: {full:?} at {n}, {half:?} at half of it"
+        );
+    }
+
     #[test]
     fn oc_scan_adversarial_input_in_bounded_time() {
-        let inputs = [
-            format!("x[a]{}", "=]".repeat(32_000)),
-            "a[\n".repeat(21_000),
-            format!("case x in {}", "[$(:)".repeat(10_000)),
-            format!(
-                "{}echo {}{}",
-                "{ ".repeat(31),
-                "a[] ".repeat(15_000),
-                "; }".repeat(31)
-            ),
-            format!("cat <<E\n{}E\n", "x\\\n".repeat(20_000)),
-            format!("cat <<E\n{}x\nE\n", "\\".repeat(60_000)),
+        type Input = fn(usize) -> String;
+        let inputs: [(&str, usize, Input); 6] = [
+            ("x[a]=]", 32_000, |n| format!("x[a]{}", "=]".repeat(n))),
+            ("a[", 21_000, |n| "a[\n".repeat(n)),
+            ("case [$(:)", 10_000, |n| {
+                format!("case x in {}", "[$(:)".repeat(n))
+            }),
+            ("a[] in groups", 15_000, |n| {
+                format!(
+                    "{}echo {}{}",
+                    "{ ".repeat(31),
+                    "a[] ".repeat(n),
+                    "; }".repeat(31)
+                )
+            }),
+            ("here-document lines", 20_000, |n| {
+                format!("cat <<E\n{}E\n", "x\\\n".repeat(n))
+            }),
+            ("here-document backslashes", 60_000, |n| {
+                format!("cat <<E\n{}x\nE\n", "\\".repeat(n))
+            }),
         ];
-        for input in inputs {
-            let start = std::time::Instant::now();
-            let _ = scan(&input);
-            assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        let limit = std::time::Duration::from_millis(500);
+        for (what, n, input) in inputs {
+            assert_scales(what, n, limit, |n| {
+                let _ = scan(&input(n));
+            });
         }
+    }
+
+    #[test]
+    fn a_slow_scan_fails_only_when_it_grows_faster_than_its_input() {
+        use std::time::Duration;
+        let ms = |n: usize| std::thread::sleep(Duration::from_millis(n as u64));
+        assert_scales("linear", 80, Duration::ZERO, ms);
+        let quadratic =
+            std::panic::catch_unwind(|| assert_scales("q", 16, Duration::ZERO, |n| ms(n * n)));
+        assert!(quadratic.is_err());
     }
 
     /// Analyzes `src` and fails unless it finishes within `limit`.
