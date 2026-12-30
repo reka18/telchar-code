@@ -595,13 +595,13 @@ pub fn read_request(store: &dyn ContextStore, root: &Path, home: &Path) -> Reque
     let mut resources: Vec<String> = Vec::new();
     let real = root.canonicalize().ok();
     for d in std::iter::once(root.to_path_buf()).chain(real) {
-        let g = format!(
-            "{}/*",
-            d.display()
-                .to_string()
-                .replace('\\', "/")
-                .trim_end_matches('/')
-        );
+        // A `\` is a separator only on Windows: elsewhere it is part of a
+        // name, kept so "always" sees it and saves nothing (#502).
+        let mut shown = d.display().to_string();
+        if cfg!(windows) {
+            shown = shown.replace('\\', "/");
+        }
+        let g = format!("{}/*", shown.trim_end_matches('/'));
         if !resources.contains(&g) {
             resources.push(g);
         }

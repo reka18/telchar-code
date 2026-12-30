@@ -169,6 +169,9 @@ fn a_request_that_saves_nothing_offers_the_session_for_itself() {
         title: String::new(),
         access: access.as_deref().map(|_| Access::Write),
     };
+    // Shown as the asked session shows it ([`Asked::show`]): the lines as
+    // sent, not narrowed again, though `$?` holds a pattern character.
+    let _sent = crate::permission::showing_sent_saves();
     let (label, _) = crate::permission::remember_option(&back, false, true).unwrap();
     assert_eq!(
         label,

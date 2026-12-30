@@ -209,6 +209,18 @@ fn short_tokens(n: u64) -> String {
     }
 }
 
+/// The MCP server names of `names` an "always" may save a rule from: those
+/// a pattern reads as only themselves ([`crate::permission::literal`],
+/// #502). A name a model passes is never a wildcard of the request's own:
+/// `*` is saved as nothing too.
+fn literal_names(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| crate::permission::literal(n))
+        .cloned()
+        .collect()
+}
+
 /// Text from Claude Code on one line, cut to 300 characters, without
 /// control characters.
 fn one_line(s: &str) -> String {
@@ -5901,7 +5913,7 @@ impl Session {
         if let Err(e) = self.allowed_with(
             crate::mcp::LIST_EVENTS,
             vec![server.clone()],
-            vec![server.clone()],
+            literal_names(std::slice::from_ref(&server)),
             title,
         ) {
             return (e, true);
@@ -5932,7 +5944,7 @@ impl Session {
                 None => self.mcp.resource_servers(),
             };
             let title = format!("List MCP resources from {}", servers.join(", "));
-            match self.allowed_with(name, servers.clone(), servers, title) {
+            match self.allowed_with(name, servers.clone(), literal_names(&servers), title) {
                 Err(e) => return (e, true),
                 Ok(()) => self
                     .mcp
@@ -5946,9 +5958,13 @@ impl Session {
             };
             let resource = format!("{server}:{uri}");
             let title = format!("Read MCP resource {resource}");
-            if let Err(e) =
-                self.allowed_with(name, vec![resource], vec![format!("{server}:*")], title)
-            {
+            // Every resource of the server, when its name means only
+            // itself as a pattern (#502); else nothing is saved.
+            let save = literal_names(&[server.to_string()])
+                .into_iter()
+                .map(|s| format!("{s}:*"))
+                .collect();
+            if let Err(e) = self.allowed_with(name, vec![resource], save, title) {
                 return (e, true);
             }
             self.mcp

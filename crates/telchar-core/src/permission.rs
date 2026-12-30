@@ -1860,9 +1860,38 @@ pub fn file_command(command: &str, cwd: &std::path::Path, boundary: &std::path::
 }
 
 /// What answering "always" to `req` saves, as resource patterns for its
-/// action: shown in permission prompts.
+/// action: shown in permission prompts. For an ask another Telchar sent
+/// ([`showing_sent_saves`]), what it said its answer keeps, as sent.
 pub fn always_saves(req: &Request) -> Vec<String> {
+    if SENT_SAVES.with(|s| s.get()) {
+        return req.save.clone();
+    }
     safe_saves(req)
+}
+
+thread_local! {
+    static SENT_SAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the prompts asked on this thread are asks another
+/// Telchar sent over the bus, whose `save` lines are what an answer keeps
+/// there, already narrowed there and kept by it alone: [`always_saves`]
+/// shows them as sent instead of narrowing them again. Narrowing them
+/// again would drop a request granted as written whose text holds a
+/// pattern character (`echo "$?"`, #453, #502). Nothing is saved on this
+/// side either way: [`Gate`] saves by its own narrowing, never by this.
+pub struct ShowingSentSaves(bool);
+
+/// Mark the prompts asked on this thread, until the result is dropped, as
+/// asks another Telchar sent (see [`ShowingSentSaves`]).
+pub fn showing_sent_saves() -> ShowingSentSaves {
+    ShowingSentSaves(SENT_SAVES.with(|s| s.replace(true)))
+}
+
+impl Drop for ShowingSentSaves {
+    fn drop(&mut self) {
+        SENT_SAVES.with(|s| s.set(self.0));
+    }
 }
 
 /// Why a front end refused a prompt it showed nobody: no client was there
@@ -2416,10 +2445,25 @@ pub fn summary(req: &Request, claude: bool, peer: bool) -> String {
     }
 }
 
+/// Whether `text`, read as a rule's pattern ([`crate::wildcard`]), matches
+/// only itself: it holds no `*` or `?`, and outside Windows no `\`, which
+/// patterns match as `/`. A rule made from a real path or other literal
+/// text that fails this would cover more than the text names, and there
+/// is no way to write such a character as itself in a pattern, so such
+/// text is never saved as a rule (#502).
+pub fn literal(text: &str) -> bool {
+    !text.contains(['*', '?']) && (cfg!(windows) || !text.contains('\\'))
+}
+
 /// The rules "always" saves for `req`. An `external_directory` approval is
 /// saved for the directory (`<dir>/*`), except when that directory is `/`,
 /// the home directory or above it: approving `~/.zshrc` must not approve all
 /// of `$HOME`. Then the file itself is saved, and a directory not at all.
+/// A folder or file whose name a pattern would read as more than itself
+/// ([`literal`]) is never saved, nor is a save that repeats one of the
+/// request's own resources (a name saved as written) and holds such a
+/// character, the lone `*` of a request about no resource in particular
+/// aside: then nothing covers it, and it asks again (#502).
 fn safe_saves(req: &Request) -> Vec<String> {
     if matches!(req.action.as_str(), "webfetch" | "openapi") {
         return req
@@ -2430,14 +2474,20 @@ fn safe_saves(req: &Request) -> Vec<String> {
             .collect();
     }
     if req.action != "external_directory" {
-        return req.save.clone();
+        return req
+            .save
+            .iter()
+            .filter(|s| *s == "*" || literal(s) || !req.resources.contains(s))
+            .cloned()
+            .collect();
     }
     let home = home_dir().map(|h| h.display().to_string().replace('\\', "/"));
     let broad = |base: &str| {
+        let plain = literal(base);
         let base = base.replace('\\', "/");
         let base = base.trim_end_matches('/');
         base.is_empty()
-            || base.contains('*')
+            || !plain
             || base.ends_with(':')
             || home
                 .as_deref()
@@ -2448,7 +2498,7 @@ fn safe_saves(req: &Request) -> Vec<String> {
         let base = s.strip_suffix("/*").unwrap_or(s);
         if s == "*" || broad(base) || shared_dir(std::path::Path::new(base)) {
             for r in &req.resources {
-                if !r.ends_with("/*") && !out.contains(r) {
+                if !r.ends_with("/*") && literal(r) && !out.contains(r) {
                     out.push(r.clone());
                 }
             }
@@ -3809,6 +3859,80 @@ mod tests {
             );
         }
         assert_eq!(evaluate("shell", "ls", &r), Effect::Allow);
+    }
+
+    /// #502: text that means more than itself as a pattern.
+    #[test]
+    fn literal_text_holds_no_pattern_character() {
+        for plain in ["", "a", "/x/a b/c.txt", "git status", "a.b(c)[d]+$^", "~/x"] {
+            assert!(literal(plain), "{plain:?}");
+        }
+        for wild in ["*", "a?c", "/x/a*c/f", "?", "git *"] {
+            assert!(!literal(wild), "{wild:?}");
+        }
+        // Patterns match `\` as `/`: part of a name outside Windows, a
+        // separator there.
+        assert_eq!(literal("/x/a\\b"), cfg!(windows));
+        assert!(crate::wildcard::matches("/x/a/b", "/x/a\\b", false));
+    }
+
+    /// #502: a save that repeats one of the request's own resources (a
+    /// name saved as written: a skill, an agent, a sender) is not saved
+    /// when it holds a pattern character, so `a?c` never covers `abc`. A
+    /// request about no resource in particular (`*`) and a pattern built
+    /// for a resource (`git *` for `git status`) are saved as before.
+    #[test]
+    fn a_name_saved_as_written_is_saved_only_when_literal() {
+        let saves = |action: &str, res: &[&str], save: &[&str]| {
+            safe_saves(&Request {
+                action: action.into(),
+                resources: res.iter().map(|s| s.to_string()).collect(),
+                save: save.iter().map(|s| s.to_string()).collect(),
+                title: String::new(),
+                access: None,
+            })
+        };
+        assert!(saves("skill", &["a?c"], &["a?c"]).is_empty());
+        assert!(saves("subagent", &["re*"], &["re*"]).is_empty());
+        assert_eq!(saves("skill", &["abc"], &["abc"]), ["abc"]);
+        assert_eq!(saves("todowrite", &["*"], &["*"]), ["*"]);
+        assert_eq!(saves("shell", &["git status"], &["git *"]), ["git *"]);
+        assert_eq!(
+            saves("read", &["/x/a?c", "/x/b"], &["/x/a?c", "/x/b"]),
+            ["/x/b"]
+        );
+
+        /// Counts the asks, answering each with its reply.
+        struct Tally(std::sync::atomic::AtomicUsize, Reply);
+        impl Asker for Tally {
+            fn ask(&self, _: &Request) -> Reply {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.1.clone()
+            }
+        }
+        // End to end, "always" and "for this session": the sibling asks,
+        // and so does the same name, which nothing covers.
+        for reply in [Reply::Always(None), Reply::Session(None)] {
+            let tally = Arc::new(Tally(Default::default(), reply.clone()));
+            let gate = Gate::new(vec![Rule::new("skill", "*", Effect::Ask)], tally.clone());
+            let asked = || tally.0.load(std::sync::atomic::Ordering::SeqCst);
+            let skill = |id: &str| Request {
+                action: "skill".into(),
+                resources: vec![id.into()],
+                save: vec![id.into()],
+                title: format!("Load the {id} skill"),
+                access: None,
+            };
+            gate.assert(&skill("a?c")).unwrap();
+            assert!(gate.saved().is_empty(), "{reply:?}: {:?}", gate.saved());
+            gate.assert(&skill("abc")).unwrap();
+            assert_eq!(asked(), 2, "{reply:?}");
+            gate.assert(&skill("a?c")).unwrap();
+            assert_eq!(asked(), 3, "{reply:?}");
+            // A plain name is remembered as before.
+            gate.assert(&skill("abc")).unwrap();
+            assert_eq!(asked(), 3, "{reply:?}");
+        }
     }
 
     /// "Always" for a URL saves a rule for one origin only: a pattern with

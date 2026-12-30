@@ -43,6 +43,17 @@ Patterns:
   matches `git` as well as `git status`.
 - On macOS, path resources (`read`, `edit`, `external_directory`) match
   without regard to case, because the default volume ignores case.
+- A `\` matches `/` (a Windows path's separator), in rules and in what
+  they're matched against.
+
+There is no way to write `*` or `?` as itself in a pattern. So a rule
+Telchar makes from a real name, a folder or file, a program, a skill or
+an MCP server, is only made when the name holds none of `*` and `?` (nor,
+outside Windows, `\`): otherwise the rule would cover other names too.
+For such a name, "always" and "for this session" save no rule, and the
+same name asks again next time
+([#502](https://github.com/reka18/telchar-code/issues/502)). Rules you
+write keep their meaning.
 
 `telchar debug agents` lists every agent with the rules it ends up with.
 
@@ -1143,8 +1154,10 @@ sessions of it are not asked again either (see [saved approvals](#saved-approval
   a sibling folder still asks. If the folder is `/`, your home folder or
   above it, or a folder other users can write to (such as `/tmp`), only
   that file is saved: approving `~/.zshrc` doesn't approve all of
-  `$HOME`. The same goes for "for this session". Rules saved before this
-  change keep working as saved.
+  `$HOME`. A folder or file whose name holds `*` or `?` (or, outside
+  Windows, `\`) isn't saved, since the rule would cover other names
+  too ([see Patterns](#rules)): then nothing is. The same goes for "for
+  this session". Rules saved before this change keep working as saved.
 - A saved approval never overrides a configured `deny`, a built-in agent's
   own rules or a [policy](#policies).
 

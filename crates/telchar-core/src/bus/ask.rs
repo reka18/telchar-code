@@ -886,6 +886,8 @@ impl Asked {
                     // A Claude Code prompt shows as one, for this session
                     // only: `by` keeps "always" off (D24, D108).
                     let _claude = claude.then(crate::permission::relaying);
+                    // Its `save` lines are the agent's, narrowed there.
+                    let _sent = crate::permission::showing_sent_saves();
                     // Settled with the answer that goes back (an asker
                     // that answers through the race did so already), so
                     // the agent can take it back (#245).

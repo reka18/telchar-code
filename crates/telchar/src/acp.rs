@@ -1948,7 +1948,7 @@ pub fn additional_directories(cwd: &Path, v: &Value) -> Result<Vec<PathBuf>, Rpc
     let mut out: Vec<PathBuf> = Vec::new();
     for d in v.as_array().into_iter().flatten() {
         let raw = d.as_str().unwrap_or("");
-        if !Path::new(raw).is_absolute() || raw.contains(['*', '?']) {
+        if !Path::new(raw).is_absolute() || !telchar_core::permission::literal(raw) {
             return Err(invalid(
                 format!(
                     "additional directory must be an absolute path without glob characters: {raw}"
@@ -1966,7 +1966,9 @@ pub fn additional_directories(cwd: &Path, v: &Value) -> Result<Vec<PathBuf>, Rpc
 
 /// Rules letting tools reach `dirs` without an `external_directory` ask.
 /// Both spellings of a symlinked root are granted, since tools compare the
-/// path as written.
+/// path as written. A spelling a pattern would read as more than itself
+/// (a link to a folder with `?` in its name, say) is not granted: it asks
+/// (#502).
 pub fn grants(dirs: &[PathBuf]) -> Vec<Rule> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for d in dirs {
@@ -1974,7 +1976,7 @@ pub fn grants(dirs: &[PathBuf]) -> Vec<Rule> {
             d.clone(),
             std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()),
         ] {
-            if !roots.contains(&p) {
+            if telchar_core::permission::literal(&p.display().to_string()) && !roots.contains(&p) {
                 roots.push(p);
             }
         }
@@ -6483,6 +6485,31 @@ mod tests {
             .await;
         assert_eq!(option(&r, "model")["currentValue"], "fake/m");
         assert_eq!(option(&r, "effort")["currentValue"], "low");
+    }
+
+    /// #502: an additional folder that is a link to a folder with `?` in
+    /// its name is granted by the link's name only: a rule for the real
+    /// name would cover a folder one character different too. Asked for
+    /// with a backslash outside Windows, it is refused like `*` and `?`.
+    #[cfg(unix)]
+    #[test]
+    fn acp_grants_only_folder_names_that_mean_themselves() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let (real, link) = (base.join("a?c"), base.join("link"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let rules = grants(std::slice::from_ref(&link));
+        let granted: Vec<&str> = rules.iter().map(|r| r.resource.as_str()).collect();
+        let link = link.display().to_string();
+        assert_eq!(granted, [link.clone(), format!("{link}/*")]);
+        let sibling = base.join("abc").join("f").display().to_string();
+        assert_ne!(
+            telchar_core::permission::evaluate("external_directory", &sibling, &rules),
+            Effect::Allow
+        );
+        let cwd = base.join("cwd");
+        assert!(additional_directories(&cwd, &json!(["/shared/a\\b"])).is_err());
     }
 
     // additional-directories.test.ts: "rejects %p before creating a

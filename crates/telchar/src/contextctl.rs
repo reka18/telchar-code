@@ -98,13 +98,29 @@ impl Asker for NoTerminal {
     }
 }
 
-/// What a refused request without a terminal says.
+/// What a refused request without a terminal says: the rules answering
+/// "always" would save ([`telchar_core::permission::always_saves`]), never
+/// a wider one (#503). When it would save none (a folder that is the home
+/// folder or above, a name a pattern can't name alone), no rule allows only
+/// this, so it says to run the command where it can be asked.
 pub(crate) fn no_terminal(req: &Request) -> String {
-    let resource = req.save.first().or(req.resources.first());
+    let quoted = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    let rules: Vec<String> = telchar_core::permission::always_saves(req)
+        .iter()
+        .map(|r| {
+            format!(
+                "{{\"action\": {}, \"resource\": {}, \"effect\": \"allow\"}}",
+                quoted(&req.action),
+                quoted(r)
+            )
+        })
+        .collect();
+    if rules.is_empty() {
+        return "there is no terminal to ask on, and no rule could allow only this; run the command in a terminal to be asked".into();
+    }
     format!(
-        "there is no terminal to ask on; to allow it, add {{\"action\": \"{}\", \"resource\": \"{}\", \"effect\": \"allow\"}} to \"permissions\" in your config",
-        req.action,
-        resource.map(String::as_str).unwrap_or("*")
+        "there is no terminal to ask on; to allow it, add {} to \"permissions\" in your config",
+        rules.join(" and ")
     )
 }
 
@@ -899,6 +915,54 @@ mod tests {
             assert!(!asked, "({stdin}, {stderr}) asked");
             assert!(e.to_string().contains("pass --yes"), "{e}");
         }
+    }
+
+    /// An `external_directory` request as the file tools make it: `file`,
+    /// with "always" saving its folder `dir` before narrowing.
+    fn outside(file: &Path, dir: &Path) -> Request {
+        Request {
+            action: "external_directory".into(),
+            resources: vec![file.display().to_string()],
+            save: vec![format!("{}/*", dir.display())],
+            title: format!("Access outside the project: {}", dir.display()),
+            access: Some(telchar_core::permission::Access::Read),
+        }
+    }
+
+    /// #503: with no terminal, the rule suggested is what "always" would
+    /// save: for a file directly in the (fake) home folder, that file,
+    /// never the whole home folder; for a plain folder, the folder.
+    #[test]
+    fn no_terminal_suggests_what_always_would_save() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        telchar_core::permission::with_test_home(&home, || {
+            let file = home.join("notes.txt");
+            let said = no_terminal(&outside(&file, &home));
+            let rule = format!(
+                "{{\"action\": \"external_directory\", \"resource\": {}, \"effect\": \"allow\"}}",
+                serde_json::to_string(&file.display().to_string()).unwrap()
+            );
+            assert!(said.contains(&rule), "{said}");
+            assert!(!said.contains(&format!("{}/*", home.display())), "{said}");
+
+            let dir = home.join("src");
+            let said = no_terminal(&outside(&dir.join("a.rs"), &dir));
+            assert!(said.contains(&format!("{}/*", dir.display())), "{said}");
+        });
+    }
+
+    /// #503: when "always" would save nothing (a file whose name a pattern
+    /// can't name alone, #502), no rule is suggested, never the raw save.
+    #[test]
+    fn no_terminal_suggests_no_rule_when_always_saves_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        telchar_core::permission::with_test_home(&home, || {
+            let said = no_terminal(&outside(&home.join("a?c.txt"), &home));
+            assert!(said.contains("no rule could allow only this"), "{said}");
+            assert!(!said.contains("\"resource\""), "{said}");
+        });
     }
 
     #[test]

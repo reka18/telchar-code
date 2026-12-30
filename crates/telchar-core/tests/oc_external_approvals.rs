@@ -327,3 +327,124 @@ async fn through_a_symlinked_folder_the_title_names_every_folder_saved() {
         )
     );
 }
+
+/// Each answer that remembers something, by name: "always" and "for this
+/// session" save the same (#502).
+fn remembering() -> [(&'static str, Reply); 2] {
+    [
+        ("always", Reply::Always(None)),
+        ("for this session", Reply::Session(None)),
+    ]
+}
+
+/// #502: a folder whose real name holds `?` (one character, to a rule) is
+/// never saved, since `<dir>/*` would cover every folder one character
+/// different too: a folder `abc` beside `a?c` still asks. Nothing else
+/// can be saved for it (its files' paths hold the `?` too), so the same
+/// folder, and a file in it, ask again: the answer counted as once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_a_pattern_character_in_its_name_saves_nothing() {
+    for (name, reply) in remembering() {
+        let env = Env::answering(reply);
+        let outside = tempfile::tempdir().unwrap();
+        let base = outside.path().canonicalize().unwrap();
+        let (odd, sibling, other) = (base.join("a?c"), base.join("abc"), base.join("axc"));
+        for d in [&odd, &sibling, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let odd_dir = || {
+            env.ctx()
+                .authorize_external_dirs(std::slice::from_ref(&odd), Access::Read)
+                .unwrap()
+        };
+        odd_dir();
+        assert_eq!(env.first().save, [format!("{}/*", odd.display())]);
+        assert!(always_saves(&env.first()).is_empty(), "{name}");
+        assert!(env.saved().is_empty(), "{name}: {:?}", env.saved());
+        // The same folder asks again: nothing could be saved for it.
+        odd_dir();
+        assert_eq!(env.asked(), 2, "{name}");
+        // A file in it: its folder can't be saved, nor can the file.
+        env.ask_file(&odd.join("f")).unwrap();
+        assert_eq!(env.asked(), 3, "{name}");
+        assert!(env.saved().is_empty(), "{name}: {:?}", env.saved());
+        // The one-character sibling asks, as a folder and through a file.
+        env.ask_file(&sibling.join("f")).unwrap();
+        assert_eq!(env.asked(), 4, "{name}");
+        env.ctx()
+            .authorize_external_dirs(std::slice::from_ref(&other), Access::Read)
+            .unwrap();
+        assert_eq!(env.asked(), 5, "{name}");
+    }
+}
+
+/// #502: a file whose real name holds `?`, directly in the (fake) home
+/// folder, where "always" saves the file rather than the folder: the
+/// file's path would cover `abc.txt` too, so nothing is saved, and the
+/// one-character sibling still asks. The same file asks again: nothing
+/// could be saved for it. A plain file there is still saved as itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_with_a_pattern_character_in_its_name_saves_nothing() {
+    for (name, reply) in remembering() {
+        let env = Env::answering(reply);
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let (odd, sibling, plain) = (
+            home.join("a?c.txt"),
+            home.join("abc.txt"),
+            home.join("plain.txt"),
+        );
+        telchar_core::permission::with_test_home(&home, || {
+            env.ask_file(&odd).unwrap();
+            assert_eq!(env.first().save, [format!("{}/*", home.display())]);
+            assert!(always_saves(&env.first()).is_empty(), "{name}");
+            assert!(env.saved().is_empty(), "{name}: {:?}", env.saved());
+            // The same file asks again: nothing could be saved for it.
+            env.ask_file(&odd).unwrap();
+            assert_eq!(env.asked(), 2, "{name}");
+            env.ask_file(&sibling).unwrap();
+            assert_eq!(env.asked(), 3, "{name}");
+            // The narrowing that was there: a plain file is saved as
+            // itself (as the sibling just was).
+            env.ask_file(&plain).unwrap();
+            env.ask_file(&plain).unwrap();
+            assert_eq!(env.asked(), 4, "{name}");
+            let want = [sibling.display().to_string(), plain.display().to_string()];
+            assert_eq!(env.saved(), want, "{name}");
+        });
+    }
+}
+
+/// #502: a `*` in a folder's name already saved no folder, but fell back
+/// to the file, whose path held the `*` too: `a*c/f` covered `abXYc/f`.
+/// Now nothing is saved for it either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_star_in_a_folders_name_saves_no_file_either() {
+    let env = Env::answering(Reply::Always(None));
+    let outside = tempfile::tempdir().unwrap();
+    let base = outside.path().canonicalize().unwrap();
+    let (odd, other) = (base.join("a*c"), base.join("abxyc"));
+    std::fs::create_dir_all(&odd).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    env.ask_file(&odd.join("f")).unwrap();
+    assert!(env.saved().is_empty(), "{:?}", env.saved());
+    env.ask_file(&other.join("f")).unwrap();
+    assert_eq!(env.asked(), 2);
+}
+
+/// A `\` is part of a name outside Windows, but patterns match it as `/`:
+/// a folder `a\b` is saved as nothing, so the folder `a/b` still asks.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backslash_in_a_folders_name_saves_nothing() {
+    let env = Env::answering(Reply::Always(None));
+    let outside = tempfile::tempdir().unwrap();
+    let base = outside.path().canonicalize().unwrap();
+    let (odd, nested) = (base.join("a\\b"), base.join("a").join("b"));
+    std::fs::create_dir_all(&odd).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    env.ask_file(&odd.join("f")).unwrap();
+    assert!(env.saved().is_empty(), "{:?}", env.saved());
+    env.ask_file(&nested.join("f")).unwrap();
+    assert_eq!(env.asked(), 2);
+}
