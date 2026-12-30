@@ -2636,10 +2636,7 @@ async fn answers_bus_wait_returned_start_no_turn_of_their_own() {
         })
     };
     ui.send(format!("{prompt}\r").as_bytes()).await;
-    // The hold is a loop, which the shell's rules can't check command by
-    // command: allowed once.
-    ui.wait_for("Do you want to proceed?").await;
-    ui.send(b"1").await;
+    // The hold is a plain loop, checked command by command: nothing asks.
     ui.wait_for("Collected all three.").await;
     tokio::time::timeout(Duration::from_secs(60), answering)
         .await
@@ -2775,8 +2772,6 @@ async fn replies_a_stopped_step_read_start_their_own_turns_once() {
     ui.wait_for("now boss on the bus").await;
     let answering = bus_worker(&e, 2, ready).await;
     ui.send(format!("{prompt}\r").as_bytes()).await;
-    ui.wait_for("Do you want to proceed?").await;
-    ui.send(b"1").await;
     tokio::time::timeout(Duration::from_secs(60), answering)
         .await
         .expect("answered in time")
@@ -2874,8 +2869,6 @@ async fn a_stop_after_reading_replies_holds_nothing_up() {
     ui.wait_for("now boss on the bus").await;
     let answering = bus_worker(&e, 2, ready).await;
     ui.send(format!("{prompt}\r").as_bytes()).await;
-    ui.wait_for("Do you want to proceed?").await;
-    ui.send(b"1").await;
     tokio::time::timeout(Duration::from_secs(60), answering)
         .await
         .expect("answered in time")
