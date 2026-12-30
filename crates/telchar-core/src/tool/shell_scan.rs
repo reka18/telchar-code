@@ -82,6 +82,10 @@ mod gnupg_tests;
 #[path = "shell_scan/cd_vars_tests.rs"]
 mod cd_vars_tests;
 
+#[cfg(test)]
+#[path = "shell_scan/test_command_tests.rs"]
+mod test_command_tests;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -3670,9 +3674,10 @@ fn analyze_into(
                 }
                 // Dash runs `(( $x ))` as the command `$x`. A variable the
                 // script leaves unset expands to nothing, and the next word
-                // is the command: `(( $x rm F ))` runs `rm F`.
+                // is the command: `(( $x rm F ))` runs `rm F`. A lone `[`
+                // is the test command there too (#468).
                 let mut first = 0;
-                while first < item.words.len() && !static_command_name(&item.raw_words[first]) {
+                while first < item.words.len() && !fixed_command_name(&item.raw_words[first]) {
                     if dash_name_matters(&item.raw_words[first], shared) {
                         mark_dynamic(out, "dynamic-command-name");
                     }
@@ -4070,7 +4075,8 @@ fn delegate(
     let Some(name) = cooked.first() else {
         return Ok(());
     };
-    if !static_command_name(&raw[0]) {
+    // `[ -f x ]` is the test command, checked as `test -f x` is (#468).
+    if !fixed_command_name(&raw[0]) {
         mark_dynamic(out, "dynamic-command-name");
         return Ok(());
     }
@@ -4339,9 +4345,10 @@ fn static_command_name(raw: &str) -> bool {
     }
 }
 
-/// Whether a command name can't turn out to be `cd`: a static one
+/// Whether a command name is the same every run: a static one
 /// ([`static_command_name`]), or the test command `[`, whose lone bracket
-/// is no pattern in Bash or Zsh.
+/// is no pattern in Bash, Zsh or Dash (so it can't turn out to be `cd`
+/// either).
 fn fixed_command_name(raw: &str) -> bool {
     raw == "[" || static_command_name(raw)
 }

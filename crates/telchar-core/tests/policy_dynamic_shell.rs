@@ -123,3 +123,43 @@ async fn dynamic_commands_run_without_a_relevant_policy_deny() {
     assert!(!err, "{out}");
     assert!(dir.join("made").exists());
 }
+
+/// The test command `[` is no computed command name (#468): `[ … ]` runs
+/// as `test …` does, with nothing to ask, under a rule set where any
+/// command that can't be checked command by command is asked about (and
+/// refused here). What its operands run is still asked about.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_test_command_asks_nothing_test_does_not() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().canonicalize().unwrap();
+    std::fs::write(dir.join("present"), "").unwrap();
+    std::fs::write(dir.join("victim"), "").unwrap();
+    let gate = Gate::new(
+        {
+            let mut rules = base_rules();
+            rules.push(Rule::new("shell", "rm *", Effect::Ask));
+            rules
+        },
+        Arc::new(Fixed(Reply::Reject(None))),
+    );
+    for cmd in [
+        "test -f present && echo yes",
+        "[ -f present ] && echo yes",
+        "if [ -n present ]; then echo yes; fi",
+    ] {
+        let (out, err) = run(&gate, &dir, cmd).await;
+        assert!(!err, "{cmd}: {out}");
+        assert!(out.contains("yes"), "{cmd}: {out}");
+    }
+    for cmd in [
+        "[ -n \"$(rm victim)\" ] && echo yes",
+        "test -n \"$(rm victim)\" && echo yes",
+        "[ -f present ] && rm victim",
+        "[() { rm victim; }; [ -f present ]",
+        "[r]m victim",
+    ] {
+        let (out, err) = run(&gate, &dir, cmd).await;
+        assert!(err, "{cmd}: {out}");
+        assert!(dir.join("victim").exists(), "{cmd}: {out}");
+    }
+}

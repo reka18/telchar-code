@@ -398,7 +398,9 @@ arithmetic on text. These run only as far as your rules allow commands in
 general. If any `shell` rule could deny some command, they are refused. If
 one could ask, you are asked. Likewise, a redirect to a path that is only
 known at run time runs only as far as the `edit` and `external_directory`
-rules allow writes in general.
+rules allow writes in general. The test command `[` is not a computed name:
+`[ -f x ]` is checked as `test -f x` is. A name with a bracket pattern in
+it, such as `[c]d`, is computed.
 
 ## Sandbox
 
