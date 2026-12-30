@@ -734,8 +734,15 @@ sessions in parallel ([D110](decisions/d110.md)):
 - **Over the limit, a request waits its turn,** in the order requests
   came. Its sender gets a progress note that it's
   queued and where in line ("next in line", "3rd in line"); the note
-  that says where it works comes when it starts. Its repository is
-  checked when it comes, and again when it starts.
+  that says where it works comes when it starts. Its sender and its
+  repository are checked when it comes, and again when it starts, in
+  that order: the receive rules first, so a sender they refuse by then
+  gets only "Refused by the receiving session."
+  ([#478](https://github.com/reka18/telchar-code/issues/478)). The rules
+  are the agent's as it started, with the approvals saved for it read
+  at each check; saving its answers in `telchar headless` restarts it,
+  and the local bus requests that waited are checked against the new
+  rules when they come again (tailbus ones are answered "not taken").
 - **Turns from other agents are limited as a session's are**
   ([D125](decisions/d125.md)): at most 30 requests and responses start in
   any 10 minutes for the agent as a whole. A request is checked when it
@@ -743,7 +750,8 @@ sessions in parallel ([D110](decisions/d110.md)):
   then its repository), so one that would be refused is answered at
   once and never waits; one taken waits, in
   order, and starts as there is room, counted as it leaves that wait and
-  checked again then if it waited. The agent's log says when they wait.
+  checked again then if it waited (its sender, then its repository, as
+  above). The agent's log says when they wait.
   At most 50 wait, requests and responses alike, the agent's own line
   included: past that a request is answered at once ("Not taken: …"),
   but a response to a request the agent sent still waits its turn (#397),
@@ -1267,7 +1275,12 @@ from any other peer is ignored, and logged. `remote.prompt_timeout`
 applies (30 minutes unless set), and the ask lapses then. For a
 permission, anything but an answer refuses, with the model told why: a
 reject or dismissal, no answer in time, the sender calling the request
-off, the agent stopping, or tailbus refusing the ask. Questions with no
+off, the agent stopping, or tailbus refusing the ask. An answer counts
+only when it comes in time, as on the local bus: one that comes after
+the ask lapsed, after the prompt it relays was settled another way, or
+as the request is called off or the agent stops is refused like those,
+and a "for this session" answer then grants nothing
+([#481](https://github.com/reka18/telchar-code/issues/481)). Questions with no
 answer, for any of those reasons, reach the model as dismissed, as on
 the local bus. With `"asks": "auto-mode"`, auto mode blocks what it would block
 for a local request, and asks it passes on go to the sender; with

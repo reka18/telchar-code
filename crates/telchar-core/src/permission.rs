@@ -1233,6 +1233,18 @@ impl Gate {
         guarded(action, resources, &self.rules) || person_only(action, resources)
     }
 
+    /// [`Gate::guarded`] on its own, for an asker to keep (#473): it holds
+    /// a copy of the gate's rules and never the gate's asker, so an asker
+    /// that keeps it never keeps the gate asking through that asker, nor
+    /// itself, alive. A later change to the gate's rules doesn't reach it,
+    /// as it wouldn't reach a clone of the gate.
+    pub fn guard(&self) -> impl Fn(&str, &[String]) -> bool + Send + Sync + 'static {
+        let rules = self.rules.clone();
+        move |action, resources| {
+            guarded(action, resources, &rules) || person_only(action, resources)
+        }
+    }
+
     /// The configured rules (agent, config, session), without saved approvals.
     pub fn configured(&self) -> &[Rule] {
         &self.rules

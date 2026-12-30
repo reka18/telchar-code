@@ -418,13 +418,13 @@ impl Asking {
     }
 
     /// A grant for the session that a secret's guard covers is kept for
-    /// no one: `gate` says which.
+    /// no one: `gate` says which. The asks keep its guard alone, never the
+    /// gate: the gate asks through these asks, so keeping it would keep
+    /// both alive for as long as the agent runs (#473).
     pub(crate) fn set_guarded(&self, gate: &telchar_core::permission::Gate) {
-        let g = gate.clone();
-        self.bus.set_guarded(Box::new(move |a, r| g.guarded(a, r)));
+        self.bus.set_guarded(Box::new(gate.guard()));
         if let Some(t) = &self.tb {
-            let g = gate.clone();
-            t.set_guarded(Box::new(move |a, r| g.guarded(a, r)));
+            t.set_guarded(Box::new(gate.guard()));
         }
     }
 }
@@ -769,6 +769,62 @@ mod tests {
             failures: None,
         };
         (c, dir)
+    }
+
+    /// #473: a request's own asks, on both transports, are freed with the
+    /// session that asked through them. Its gate's guard, which the asks
+    /// keep, never keeps that session's asker (and so the asks) alive.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_requests_asks_are_freed_with_its_session() {
+        let (c, dir) = on_tailbus().await;
+        let agent = super::Asking {
+            bus: telchar_core::bus::ask::Asks::new(None, "nobody"),
+            tb: c.tb.as_ref().map(|t| t.asks.clone()),
+        };
+        let config: telchar_core::config::Config = serde_json::from_value(serde_json::json!({
+            "model": "fake/m", "snapshots": false,
+            "permissions": [{"action": "shell", "resource": "*", "effect": "ask"}],
+            "providers": {"fake": {"protocol": "openai-chat",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "x"}}}
+        }))
+        .unwrap();
+        let loaded = telchar_core::config::Loaded {
+            config,
+            files: vec![],
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        // As `Opener::open` does for each request.
+        let asks = agent.child();
+        let s = telchar_core::session::Session::new(
+            &loaded,
+            dir.path().to_path_buf(),
+            telchar_core::session::Options {
+                agent: None,
+                model: None,
+                resume: None,
+                title: Some("t".into()),
+                parent: None,
+                id: None,
+                questioner: Some(asks.router()),
+                mcp: None,
+            },
+            asks.router(),
+            None,
+        )
+        .unwrap();
+        asks.set_guarded(&s.gate_for_bus());
+        let bus = std::sync::Arc::downgrade(&asks.bus);
+        let tb = std::sync::Arc::downgrade(asks.tb.as_ref().unwrap());
+        drop(s);
+        drop(asks);
+        assert!(bus.upgrade().is_none(), "the request's bus asks are freed");
+        assert!(
+            tb.upgrade().is_none(),
+            "the request's tailbus asks are freed"
+        );
+        // The agent's own asks live on, sharing nothing that kept them.
+        assert_eq!(std::sync::Arc::strong_count(&agent.bus), 1);
     }
 
     fn response(reply_to: &str) -> super::Msg {
