@@ -55,6 +55,13 @@
 //!   program at (`git -C`, `make -C`, `env -C`, `GIT_DIR=`), checked like
 //!   `cd` targets.
 //!
+//! - A line that may set what later command names run ([`PROGRAM_VARS`])
+//!   is a command of its own, `setting:<line>`: wherever such a name
+//!   appears in it that the scan hasn't seen to be only data or only read
+//!   (see [`Scanner::program_backstop`]). A call to a function the line
+//!   defines under a program's or builtin's name names the definition too,
+//!   `function:<definition>`. A rule allowing `ls *` covers neither.
+//!
 //! Left open: what a program does from its own config or a file it reads
 //! (`git` hooks and config-file aliases, `make`, `npm run`, `python x.py`);
 //! project runners that run a command in an environment (`uv run`,
@@ -134,7 +141,46 @@ struct Shared {
     /// The script runs a file of shell code (`source`, `.`), which may set
     /// any variable.
     sources: Cell<bool>,
+    /// Texts scanned that may set one of [`PROGRAM_VARS`]: see
+    /// [`Scanner::program_backstop`].
+    program_vars: RefCell<Vec<String>>,
+    /// The search path the command runs with, when it is not this
+    /// process's (a session's own environment).
+    search_path: Option<std::ffi::OsString>,
+    /// [`known_program`]'s answers so far, by name.
+    programs: RefCell<HashMap<String, bool>>,
+    /// What the script gives each variable it binds to text: the literal
+    /// values, or `None` once any is only known at run time. Arithmetic
+    /// evaluates a variable's value as an expression (`x='PATH=1';
+    /// $((x))`): see [`Scanner::program_backstop`].
+    values: RefCell<HashMap<String, Option<String>>>,
+    /// The functions the script defines, `(name, definition as written)`:
+    /// a call to one runs its body, not the program of that name.
+    functions: RefCell<Vec<(String, String)>>,
 }
+
+/// Variables that choose which program or code a command name runs: the
+/// search paths for commands, Zsh's autoloaded functions and modules, and
+/// the dynamic loader's. A line that may set one is a command of its own
+/// (see [`Scanner::program_backstop`]), so a rule allowing `ls *` covers
+/// the `ls` it would find without the line's help.
+const PROGRAM_VARS: [&str; 15] = [
+    "PATH",
+    "path",
+    "FPATH",
+    "fpath",
+    "MODULE_PATH",
+    "module_path",
+    "GIT_EXEC_PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_FRAMEWORK_PATH",
+];
 
 /// Roughly the work of copying `cmd`, in characters.
 fn command_size(cmd: &Command) -> usize {
@@ -337,6 +383,7 @@ fn scan_shared(input: &str, shared: &Shared) -> Result<Scanned, Opaque> {
     if !s.heredocs.is_empty() {
         return Err("heredoc");
     }
+    s.program_backstop();
     let flags = s.flags;
     let cd_context = s.cd_context();
     let cd_assigned = s.cd.assigned;
@@ -473,6 +520,27 @@ struct Scanner<'a> {
     /// What `HOME=…` and the other [`CD_CONTEXT`] assignments may reach;
     /// see [`CdVars`].
     cd: CdVars,
+    /// Text the scan knows the shell takes as data (`safe`) or reads as
+    /// code (not `safe`), as `(start, end, safe)`: the innermost decides.
+    /// See [`Scanner::program_backstop`].
+    marks: Vec<(usize, usize, bool)>,
+    /// Arguments that are data unless the command named is a function the
+    /// script defines: `(name, start, end)`.
+    data_args: Vec<(String, usize, usize)>,
+    /// Where a name is only read (`$PATH`, `${PATH:-x}`).
+    reads: std::collections::HashSet<usize>,
+    /// The script binds a name it computes (`read "$x"`, `${(P)x::=v}`),
+    /// which may be any variable.
+    computed_binding: bool,
+    /// Text the shell evaluates as arithmetic, where a variable's value is
+    /// evaluated in turn.
+    arith: Vec<(usize, usize)>,
+    /// Assignments, which the script's integer variables evaluate.
+    assigns: Vec<(usize, usize)>,
+    /// The script declares an integer variable (`declare -i`, `integer`).
+    integers: bool,
+    /// The script declares a name reference (`declare -n r=x`).
+    namerefs: bool,
 }
 
 /// Assignments to [`CD_CONTEXT`] variables, and what decides whether the
@@ -867,6 +935,262 @@ fn wrapped_cd_assignment(cooked: &[String]) -> bool {
     false
 }
 
+/// Where the arithmetic of a `${...}` starts in its text after `${`: a
+/// subscript (`${a[i]}`) or an offset (`${x:1:2}`), which the shell
+/// evaluates. Zsh's flags, `#`, `!` and the like before the name count
+/// too.
+fn parameter_arithmetic(text: &str) -> Option<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    if chars.first() == Some(&'(') {
+        i = chars.iter().position(|&c| c == ')')? + 1;
+    }
+    while chars.get(i).is_some_and(|c| "#!+=~^".contains(*c)) {
+        i += 1;
+    }
+    while chars.get(i).copied().is_some_and(is_name_char) {
+        i += 1;
+    }
+    match chars.get(i) {
+        Some('[') => Some(i),
+        Some(':') if !chars.get(i + 1).is_some_and(|c| "-=+?:".contains(*c)) => Some(i + 1),
+        _ => None,
+    }
+}
+
+/// Whether the value the script gives `name`, evaluated as arithmetic,
+/// may set one of [`PROGRAM_VARS`]: it is only known at run time, or it
+/// names one, or a variable whose value may (`x=y; y='PATH=1'`).
+fn risky_value(
+    name: &str,
+    values: &HashMap<String, Option<String>>,
+    seen: &mut Vec<String>,
+) -> bool {
+    if seen.iter().any(|n| n == name) || seen.len() > 16 {
+        return seen.len() > 16;
+    }
+    let Some(value) = values.get(name) else {
+        return false;
+    };
+    let Some(text) = value else {
+        return true;
+    };
+    if PROGRAM_VARS.iter().any(|v| text.contains(v)) {
+        return true;
+    }
+    seen.push(name.to_string());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if is_name_start(chars[i]) && (i == 0 || !is_name_char(chars[i - 1])) {
+            let mut j = i;
+            while j < chars.len() && is_name_char(chars[j]) {
+                j += 1;
+            }
+            let inner: String = chars[i..j].iter().collect();
+            if risky_value(&inner, values, seen) {
+                return true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// A piece of a pattern for a name the shell assembles ([`assembled_name`]).
+#[derive(Clone, Copy, PartialEq)]
+enum NamePart {
+    Char(char),
+    /// One character (`?`, `[...]`).
+    One,
+    /// Any text (`*`, an expansion, a brace expansion).
+    Any,
+}
+
+/// Whether `parts` can spell `name` (a glob match, in time linear in each).
+fn spells(parts: &[NamePart], name: &[char]) -> bool {
+    // `can[j]`: the parts so far can spell `name[..j]`.
+    let mut can = vec![false; name.len() + 1];
+    can[0] = true;
+    for part in parts {
+        let mut next = vec![false; name.len() + 1];
+        for j in 0..=name.len() {
+            next[j] = match part {
+                NamePart::Any => can[j] || (j > 0 && next[j - 1]),
+                NamePart::One => j > 0 && can[j - 1],
+                NamePart::Char(c) => j > 0 && can[j - 1] && name[j - 1] == *c,
+            };
+        }
+        can = next;
+    }
+    can[name.len()]
+}
+
+/// The word-like text at `i` that the shell may join into one name once
+/// it removes quotes and escapes and expands what's in it (`P""ATH`,
+/// `PA\TH`, `PA$y`, `{PA,X}TH`, `?ATH`): where it ends, the pattern of
+/// the names it can spell, and whether anything split it. `None` for text
+/// that starts no such word.
+fn assembled_name(s: &[char], i: usize, arith: bool) -> (usize, Vec<NamePart>, bool, usize) {
+    let mut parts = Vec::new();
+    let mut split = false;
+    let mut expansions = 0;
+    let mut j = i;
+    // The end of a bracketed group starting at `k` (`{`, `(`, `[`).
+    let close = |k: usize, open: char, shut: char| -> usize {
+        let mut depth = 0usize;
+        let mut m = k;
+        while m < s.len() {
+            if s[m] == open {
+                depth += 1;
+            } else if s[m] == shut {
+                depth -= 1;
+                if depth == 0 {
+                    return m + 1;
+                }
+            }
+            m += 1;
+        }
+        s.len()
+    };
+    while j < s.len() {
+        let c = s[j];
+        match c {
+            c if is_name_char(c) => {
+                parts.push(NamePart::Char(c));
+                j += 1;
+            }
+            '\\' if j + 1 < s.len() => {
+                split = true;
+                parts.push(NamePart::Char(s[j + 1]));
+                j += 2;
+            }
+            '\'' | '"' => {
+                split = true;
+                let end = (j + 1..s.len()).find(|&k| s[k] == c).unwrap_or(s.len());
+                let mut k = j + 1;
+                while k < end {
+                    if c == '"' && s[k] == '$' {
+                        parts.push(NamePart::Any);
+                        expansions += 1;
+                        k = match s.get(k + 1) {
+                            Some('{') => close(k + 1, '{', '}'),
+                            Some('(') => close(k + 1, '(', ')'),
+                            _ => {
+                                let mut m = k + 1;
+                                while m < end && is_name_char(s[m]) {
+                                    m += 1;
+                                }
+                                m
+                            }
+                        };
+                        continue;
+                    }
+                    parts.push(NamePart::Char(s[k]));
+                    k += 1;
+                }
+                j = (end + 1).min(s.len());
+            }
+            '$' => {
+                split = true;
+                expansions += 1;
+                parts.push(NamePart::Any);
+                j = match s.get(j + 1) {
+                    Some('{') => close(j + 1, '{', '}'),
+                    Some('(') => close(j + 1, '(', ')'),
+                    Some('[') => close(j + 1, '[', ']'),
+                    Some(&n) if is_name_char(n) || "@*#?$!-".contains(n) => {
+                        let mut m = j + 2;
+                        while is_name_char(n) && m < s.len() && is_name_char(s[m]) {
+                            m += 1;
+                        }
+                        m
+                    }
+                    _ => j + 1,
+                };
+            }
+            '`' => {
+                split = true;
+                expansions += 1;
+                parts.push(NamePart::Any);
+                j = (j + 1..s.len())
+                    .find(|&k| s[k] == '`')
+                    .map_or(s.len(), |k| k + 1);
+            }
+            '{' => {
+                split = true;
+                parts.push(NamePart::Any);
+                j = close(j, '{', '}');
+            }
+            // In arithmetic these are operators and subscripts.
+            '?' | '*' | '[' if arith => break,
+            '?' => {
+                split = true;
+                parts.push(NamePart::One);
+                j += 1;
+            }
+            '*' => {
+                split = true;
+                parts.push(NamePart::Any);
+                j += 1;
+            }
+            // A subscript after a name ends it; at the start, a glob.
+            '[' if !parts.is_empty() => break,
+            '[' => {
+                split = true;
+                parts.push(NamePart::One);
+                j = close(j, '[', ']');
+            }
+            _ => break,
+        }
+    }
+    (j.max(i + 1), parts, split, expansions)
+}
+
+/// What the name of a `${...}` names, from its text after `${`.
+enum ParameterName {
+    /// One of [`PROGRAM_VARS`] only read, at this offset: `${PATH}`,
+    /// `${#PATH}`, `${(s.:.)PATH}`, `${PATH:-x}`, `${PATH//:/ }`.
+    Read(usize),
+    /// A name computed from a value is assigned: `${(P)x::=v}`, `${!x:=v}`.
+    Indirect,
+    Other,
+}
+
+fn parameter_read(text: &str) -> ParameterName {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let mut flags = String::new();
+    if chars.first() == Some(&'(') {
+        let Some(close) = chars.iter().position(|&c| c == ')') else {
+            return ParameterName::Other;
+        };
+        flags = chars[1..close].iter().collect();
+        i = close + 1;
+    }
+    let prefix_start = i;
+    while chars.get(i).is_some_and(|c| "#!+=~^".contains(*c)) {
+        i += 1;
+    }
+    let indirect = flags.contains('P') || chars[prefix_start..i].contains(&'!');
+    let name_start = i;
+    while chars.get(i).copied().is_some_and(is_name_char) {
+        i += 1;
+    }
+    let name: String = chars[name_start..i].iter().collect();
+    let rest: String = chars[i..].iter().collect();
+    let assigns = rest.starts_with('=') || rest.starts_with(":=") || rest.starts_with("::=");
+    if indirect && assigns {
+        return ParameterName::Indirect;
+    }
+    if !PROGRAM_VARS.contains(&name.as_str()) || assigns || rest.starts_with('[') {
+        return ParameterName::Other;
+    }
+    ParameterName::Read(name_start)
+}
+
 /// Variables that are the shell's own tables of what names run: Bash's
 /// command hash and aliases, Zsh's `zsh/parameter` arrays and hook lists.
 fn shell_table(name: &str) -> bool {
@@ -1001,6 +1325,168 @@ impl<'a> Scanner<'a> {
             in_dquote: 0,
             dash: false,
             cd: CdVars::default(),
+            marks: Vec::new(),
+            data_args: Vec::new(),
+            reads: Default::default(),
+            computed_binding: false,
+            arith: Vec::new(),
+            assigns: Vec::new(),
+            integers: false,
+            namerefs: false,
+        }
+    }
+
+    /// Whether the script may set one of [`PROGRAM_VARS`]: a name of one
+    /// appears where the scan has not seen it to be only data or only
+    /// read, written whole or assembled from pieces the shell joins
+    /// (quoted, escaped, expanded, a brace or a glob: `P""ATH`, `PA$y`);
+    /// arithmetic reads a variable whose value may hold one or is only
+    /// known at run time (`x='PATH=1'; $((x))`); or the script binds a
+    /// name it computes. When so, the text is kept as a command of its own
+    /// (see [`Shared::program_vars`]). What the scan doesn't recognise
+    /// counts: a reading it misses can only add a question.
+    fn program_backstop(&mut self) {
+        let functions = self.shared.functions.borrow();
+        for (name, a, b) in std::mem::take(&mut self.data_args) {
+            if !functions.iter().any(|(n, _)| *n == name) {
+                self.marks.push((a, b, true));
+            }
+        }
+        drop(functions);
+        let s = self.s;
+        // Whether each character is data, by the innermost mark over it (a
+        // tie goes to code); unmarked text counts as code.
+        let mut marks = self.marks.clone();
+        marks.sort_by_key(|&(a, b, safe)| (std::cmp::Reverse(b.saturating_sub(a)), !safe));
+        let mut data = vec![false; s.len()];
+        for (a, b, safe) in marks {
+            let b = b.min(s.len());
+            if a < b {
+                // Bounded by the step budget: past it, the input is refused.
+                self.charge(b - a);
+                data[a..b].fill(safe);
+            }
+        }
+        let mut hit = self.computed_binding;
+        let mut i = 0;
+        while !hit && i < s.len() {
+            if !is_name_start(s[i]) || (i > 0 && is_name_char(s[i - 1])) {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j < s.len() && is_name_char(s[j]) {
+                j += 1;
+            }
+            self.charge(j - i);
+            let word: String = s[i..j].iter().collect();
+            hit = PROGRAM_VARS.contains(&word.as_str()) && !self.reads.contains(&i) && !data[i];
+            i = j;
+        }
+        if self.integers {
+            self.arith.extend(self.assigns.iter().copied());
+        }
+        let mut in_arith = vec![false; s.len()];
+        for &(a, b) in &self.arith {
+            let b = b.min(s.len());
+            if a < b {
+                self.charge(b - a);
+                in_arith[a..b].fill(true);
+            }
+        }
+        // A name the shell assembles from quoted, escaped or expanded
+        // pieces, braces or globs, where the scan reads code or names.
+        let mut i = 0;
+        while !hit && i < s.len() {
+            // A value after `=` names nothing (unless an integer or a
+            // name reference evaluates it).
+            let value = i > 0 && s[i - 1] == '=' && !self.integers && !self.namerefs;
+            if data[i] || value || (i > 0 && (is_name_char(s[i - 1]) || s[i - 1] == '\\')) {
+                i += 1;
+                continue;
+            }
+            let (end, parts, split, expansions) = assembled_name(s, i, in_arith[i]);
+            self.charge(end - i);
+            let lone = expansions == 1 && parts.len() == 1;
+            // Something of a name must be written: `*` or `$a$b` alone are
+            // the arithmetic's or the binding builtin's own concern.
+            let named = parts.iter().any(|p| matches!(p, NamePart::Char(_)));
+            if split && !lone && named {
+                hit = PROGRAM_VARS.iter().any(|v| {
+                    let name: Vec<char> = v.chars().collect();
+                    spells(&parts, &name)
+                });
+            }
+            i = end;
+        }
+        // Arithmetic evaluates a variable's value as an expression: one the
+        // script gives text that may name one, or text only the run knows.
+        for &(a, b) in &self.arith {
+            if hit {
+                break;
+            }
+            let b = b.min(s.len());
+            self.charge(b.saturating_sub(a));
+            let mut i = a;
+            while i < b {
+                let c = s[i];
+                if c == '`'
+                    || (c == '$' && s.get(i + 1) == Some(&'(') && s.get(i + 2) != Some(&'('))
+                {
+                    // Output used as arithmetic: its text, as the shell
+                    // would print it, may hold a name.
+                    let (end, _, _, _) = assembled_name(s, i, false);
+                    let text: String = s[i..end.min(b.max(i + 1))]
+                        .iter()
+                        .filter(|c| !"'\"\\".contains(**c))
+                        .collect();
+                    if PROGRAM_VARS.iter().any(|v| text.contains(v)) {
+                        hit = true;
+                        break;
+                    }
+                    i = end;
+                    continue;
+                }
+                if is_name_start(c) && (i == 0 || !is_name_char(s[i - 1])) {
+                    let mut j = i;
+                    while j < b && is_name_char(s[j]) {
+                        j += 1;
+                    }
+                    let name: String = s[i..j].iter().collect();
+                    let values = self.shared.values.borrow();
+                    if risky_value(&name, &values, &mut Vec::new()) {
+                        hit = true;
+                        break;
+                    }
+                    // An expansion of text the script binds, glued to more
+                    // of a name: `x=PA; y=TH; $(($x$y=1))`.
+                    let braced = i > 1 && s[i - 1] == '{' && s[i - 2] == '$';
+                    if values.contains_key(&name) && (braced || (i > 0 && s[i - 1] == '$')) {
+                        let from = if braced { i - 2 } else { i - 1 };
+                        let to = if braced && s.get(j) == Some(&'}') {
+                            j + 1
+                        } else {
+                            j
+                        };
+                        let glue = |c: char| is_name_char(c) || "$}\"'\\".contains(c);
+                        if (from > a && glue(s[from - 1])) || (to < b && glue(s[to])) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    drop(values);
+                    i = j;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        if hit {
+            let text: String = s.iter().collect();
+            let mut kept = self.shared.program_vars.borrow_mut();
+            if !kept.contains(&text) {
+                kept.push(text);
+            }
         }
     }
 
@@ -1082,12 +1568,14 @@ impl<'a> Scanner<'a> {
             match self.at(self.pos) {
                 None => return Ok(Tok::Eof),
                 Some('#') => {
+                    let comment = self.pos;
                     while let Some(c) = self.at(self.pos) {
                         if c == '\n' {
                             break;
                         }
                         self.pos += 1;
                     }
+                    self.marks.push((comment, self.pos, true));
                 }
                 Some('\n') => {
                     self.pos += 1;
@@ -1223,6 +1711,8 @@ impl<'a> Scanner<'a> {
             _ => {}
         }
         let target = self.word()?;
+        // A file name (or a here-string, a delimiter): data.
+        self.marks.push((target.start, target.end, true));
         let heredoc = op == "<<" || op == "<<-";
         if heredoc {
             self.heredocs.push(Heredoc {
@@ -1266,6 +1756,8 @@ impl<'a> Scanner<'a> {
                 while self.at(line_end).is_some_and(|c| c != '\n') {
                     line_end += 1;
                 }
+                // Text, but for the expansions of an unquoted body.
+                self.marks.push((line_start, line_end, true));
                 let mut line = self.text(line_start, line_end);
                 if doc.strip_tabs {
                     line = line.trim_start_matches('\t').to_string();
@@ -1756,6 +2248,7 @@ impl<'a> Scanner<'a> {
                 Some('(') if self.at(start + 2) == Some('(') => {
                     // Arithmetic expansion: bounded by its matching `))`.
                     let end = self.arithmetic_end(start + 1)?;
+                    self.marks.push((start + 3, end - 2, false));
                     self.arithmetic(start + 3, end - 2, nested)?;
                     let alternates = self.dash_reading(start + 3, end - 2)?;
                     nested.extend(alternates);
@@ -1780,6 +2273,7 @@ impl<'a> Scanner<'a> {
                         }
                         i += 1;
                     };
+                    self.marks.push((start + 2, end, false));
                     self.arithmetic(start + 2, end, nested)?;
                     self.pos = end + 1;
                 }
@@ -1787,6 +2281,7 @@ impl<'a> Scanner<'a> {
                     self.pos = start + 2;
                     let before = nested.len();
                     self.substitution(nested)?;
+                    self.marks.push((start + 2, self.pos, false));
                     if !output_is_known(&nested[before..]) {
                         self.flags.payload = true;
                     }
@@ -1809,9 +2304,11 @@ impl<'a> Scanner<'a> {
                     while self.at(i).is_some_and(is_name_char) {
                         i += 1;
                     }
+                    self.reads.insert(start + 1);
                     if self.at(i) == Some('[') {
                         // Zsh subscripts `$a[x]` without braces (arithmetic).
                         self.flags.sink = true;
+                        self.subscript_code(i);
                     }
                     self.pos = i;
                 }
@@ -1847,8 +2344,12 @@ impl<'a> Scanner<'a> {
                             r?;
                         }
                         Some(c) if is_name_start(c) => {
+                            self.reads.insert(i);
                             while self.at(i).is_some_and(is_name_char) {
                                 i += 1;
+                            }
+                            if self.at(i) == Some('[') {
+                                self.subscript_code(i);
                             }
                             self.pos = i;
                         }
@@ -1884,6 +2385,7 @@ impl<'a> Scanner<'a> {
         if self.depth + 1 >= MAX_DEPTH {
             return Err("arithmetic");
         }
+        self.arith.push((a, b));
         self.depth += 1;
         let result = self.arithmetic_text(a, b, nested);
         self.depth -= 1;
@@ -2036,6 +2538,17 @@ impl<'a> Scanner<'a> {
                     if parameter_evaluates(&text) {
                         self.flags.sink = true;
                     }
+                    self.marks.push((body, self.pos, false));
+                    if let Some(at) = parameter_arithmetic(&text) {
+                        self.arith.push((body + at, self.pos));
+                    }
+                    match parameter_read(&text) {
+                        ParameterName::Read(at) => {
+                            self.reads.insert(body + at);
+                        }
+                        ParameterName::Indirect => self.computed_binding = true,
+                        ParameterName::Other => {}
+                    }
                     let name_end = text.find(|c: char| !is_name_char(c)).unwrap_or(text.len());
                     let assigns = |rest: &str| {
                         rest.starts_with(":=") || rest.starts_with('=') || rest.starts_with("::=")
@@ -2104,7 +2617,30 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// A subscript after `$name` from `open` (`[`) to its `]`: code.
+    fn subscript_code(&mut self, open: usize) {
+        let mut depth = 0usize;
+        let mut i = open;
+        while let Some(c) = self.at(i) {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let end = (i + 1).min(self.s.len());
+        self.marks.push((open, end, false));
+        self.arith.push((open, end));
+    }
+
     fn backtick(&mut self, nested: &mut Vec<Item>) -> Result<(), Opaque> {
+        let open = self.pos;
         let mut inner = Vec::new();
         let mut i = self.pos + 1;
         loop {
@@ -2137,6 +2673,9 @@ impl<'a> Scanner<'a> {
         if stop != Stop::Eof || !sub.heredocs.is_empty() {
             return Err("command-substitution");
         }
+        // Its text is weighed on its own.
+        sub.program_backstop();
+        self.marks.push((open, self.pos, true));
         self.flags.payload |= sub.flags.payload;
         self.flags.sink |= sub.flags.sink;
         self.flags.cd_context |= sub.flags.cd_context;
@@ -2305,12 +2844,14 @@ impl<'a> Scanner<'a> {
                 self.trailing_redirects()
             }
             Some("function") => {
-                self.next()?;
+                let Tok::Word(keyword) = self.next()? else {
+                    unreachable!()
+                };
                 self.cd.functions = true;
-                match self.next()? {
-                    Tok::Word(_) => {}
+                let name = match self.next()? {
+                    Tok::Word(w) => w.value,
                     _ => return Err("compound-command"),
-                }
+                };
                 self.skip_blanks();
                 if self.at(self.pos) == Some('(') {
                     self.pos += 1;
@@ -2320,7 +2861,7 @@ impl<'a> Scanner<'a> {
                     }
                     self.pos += 1;
                 }
-                self.function_body()
+                self.function_definition(name, keyword.start)
             }
             _ => self.simple_command(),
         }
@@ -2442,8 +2983,15 @@ impl<'a> Scanner<'a> {
                 }
             }
             if !numeric {
+                let known = words.as_ref().map(|w| {
+                    w.iter()
+                        .map(|(_, v)| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
                 for n in names {
                     self.bind_loop_text(&n);
+                    self.note_value(&n, known.clone());
                 }
             }
         }
@@ -2507,6 +3055,58 @@ impl<'a> Scanner<'a> {
             self.shared.bound.borrow_mut().insert(name.to_string());
         }
         self.bind_loop_text(name);
+        self.note_value(name, None);
+    }
+
+    /// One value the script gives `name` (`None`: only known at run time).
+    fn note_value(&self, name: &str, value: Option<String>) {
+        if name.is_empty() {
+            return;
+        }
+        let mut values = self.shared.values.borrow_mut();
+        let entry = values
+            .entry(name.to_string())
+            .or_insert(Some(String::new()));
+        match (entry.as_mut(), value) {
+            (Some(all), Some(v)) => {
+                all.push(' ');
+                all.push_str(&v);
+            }
+            _ => *entry = None,
+        }
+    }
+
+    /// [`Self::bind_assignment`] for an assignment word, noting the value
+    /// it gives its name when the text decides it: a static value, or the
+    /// output of commands whose output their static words fix
+    /// ([`output_is_known`]), as those words.
+    fn bind_assigned_word(&self, w: &Word, substituted: &[Item]) {
+        let Some((name, value)) = w.raw.split_once('=') else {
+            return;
+        };
+        if integer_literal(value) || arithmetic_only(value) {
+            return;
+        }
+        let name = name.split(['[', '+']).next().unwrap_or(name);
+        self.shared.bound.borrow_mut().insert(name.to_string());
+        self.bind_loop_text(name);
+        let known = if !value.contains(['$', '`']) {
+            Some(w.value.split_once('=').map_or("", |(_, v)| v).to_string())
+        } else if (value.starts_with("$(") || value.starts_with("\"$("))
+            && !substituted.is_empty()
+            && output_is_known(substituted)
+        {
+            Some(
+                substituted
+                    .iter()
+                    .flat_map(|it| it.cmd.words.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        } else {
+            None
+        };
+        self.note_value(name, known);
     }
 
     /// [`Self::bind_text`] for a `for` loop's name, which
@@ -2591,9 +3191,16 @@ impl<'a> Scanner<'a> {
     /// `[[ ... ]]`: not a command of its own, but substitutions inside run.
     fn conditional(&mut self) -> Result<(), Opaque> {
         debug_assert!(self.peeked.is_none());
+        let start = self.pos;
+        let mut arithmetic = false;
         loop {
             match self.lex(true)? {
-                Tok::Word(w) if !w.quoted && w.value == "]]" => return Ok(()),
+                Tok::Word(w) if !w.quoted && w.value == "]]" => {
+                    if arithmetic {
+                        self.arith.push((start, w.start));
+                    }
+                    return Ok(());
+                }
                 Tok::Word(w) => {
                     // Arithmetic comparisons evaluate both operands; `-v`
                     // evaluates a subscript.
@@ -2602,6 +3209,7 @@ impl<'a> Scanner<'a> {
                             .contains(&w.value.as_str())
                     {
                         self.flags.sink = true;
+                        arithmetic = true;
                     }
                     self.out.extend(w.nested)
                 }
@@ -2724,6 +3332,30 @@ impl<'a> Scanner<'a> {
             }
         }
         out
+    }
+
+    /// Where the text read so far ends: before a token only looked at.
+    fn consumed_end(&self) -> usize {
+        match &self.peeked {
+            Some(Tok::Word(w)) => w.start,
+            Some(Tok::Redir(r)) => r.start,
+            Some(Tok::Op(_, p)) => *p,
+            _ => self.pos.min(self.s.len()),
+        }
+    }
+
+    /// Reads the body of the function `name`, defined from `start`, and
+    /// keeps its definition (see [`Shared::functions`]).
+    fn function_definition(&mut self, name: String, start: usize) -> Result<(), Opaque> {
+        self.function_body()?;
+        let end = self.consumed_end().max(start);
+        let text = self.text(start, end).trim_end().to_string();
+        self.charge(text.len());
+        let mut functions = self.shared.functions.borrow_mut();
+        if !functions.iter().any(|(n, t)| *n == name && *t == text) {
+            functions.push((name, text));
+        }
+        Ok(())
     }
 
     fn function_body(&mut self) -> Result<(), Opaque> {
@@ -3154,6 +3786,75 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// For [`Scanner::program_backstop`]: a program's arguments, and those
+    /// of builtins that bind no name, are data; a builtin given a name it
+    /// computes may bind any variable.
+    fn weigh_arguments(&mut self, words: &[Word]) {
+        let first = &words[0];
+        if first.raw != first.value || first.raw.contains(['$', '`']) {
+            return;
+        }
+        let name = first.value.as_str();
+        let args = &words[1..];
+        let option = |c: char| {
+            args.iter().any(|w| {
+                w.value.starts_with('-') && !w.value.starts_with("--") && w.value[1..].contains(c)
+            })
+        };
+        if name == "let" {
+            self.arith.extend(args.iter().map(|w| (w.start, w.end)));
+        }
+        if matches!(name, "integer" | "float")
+            || (matches!(
+                name,
+                "declare" | "typeset" | "local" | "export" | "readonly"
+            ) && (option('i') || option('E') || option('F')))
+        {
+            self.integers = true;
+        }
+        if matches!(name, "declare" | "typeset" | "local" | "readonly") && option('n') {
+            self.namerefs = true;
+        }
+        if matches!(
+            name,
+            "declare" | "typeset" | "local" | "export" | "readonly" | "private"
+        ) {
+            self.assigns.extend(args.iter().map(|w| (w.start, w.end)));
+        }
+        let data = match name {
+            "echo" | "test" | "[" | "true" | "false" | ":" | "pwd" | "type" | "whence"
+            | "which" | "where" | "cd" | "pushd" | "popd" | "kill" | "jobs" => true,
+            "printf" | "print" => !option('v') && !option('s') && !option('z'),
+            "wait" => !option('p'),
+            _ => !BUILTINS.contains(&name) && known_program(name, self.shared),
+        };
+        if data {
+            for w in args {
+                self.data_args.push((name.to_string(), w.start, w.end));
+            }
+            return;
+        }
+        const BINDS_NONE: [&str; 13] = [
+            "exit", "return", "shift", "break", "continue", "logout", "bye", "source", ".", "eval",
+            "exec", "trap", "time",
+        ];
+        // A function's body is weighed where it binds; a name the scan
+        // doesn't know binds nothing in this shell.
+        if BUILTINS.contains(&name)
+            && !BINDS_NONE.contains(&name)
+            && args.iter().any(|w| {
+                !w.value.starts_with(['-', '+'])
+                    && w.raw
+                        .split('=')
+                        .next()
+                        .is_some_and(|n| n.contains(['$', '`']))
+            })
+        {
+            // `read "$x"`, `export "$x=…"`, `declare -n r=…`'s computed kin.
+            self.computed_binding = true;
+        }
+    }
+
     fn simple_command(&mut self) -> Result<(), Opaque> {
         let mut start = None;
         let mut end = 0;
@@ -3168,6 +3869,8 @@ impl<'a> Scanner<'a> {
         let mut named_fd = false;
         // `HOME=…` or another of `CD_CONTEXT` in front.
         let mut cd_var = false;
+        // Where the assignments in front are.
+        let mut prefixes: Vec<(usize, usize)> = Vec::new();
         loop {
             match self.peek()? {
                 Tok::Word(_) => {
@@ -3176,10 +3879,13 @@ impl<'a> Scanner<'a> {
                     };
                     start.get_or_insert(w.start);
                     end = w.end;
+                    let nested_from = nested.len();
                     nested.append(&mut w.nested);
                     if words.is_empty() && w.assignment {
+                        prefixes.push((w.start, w.end));
+                        self.assigns.push((w.start, w.end));
                         cd_var |= self.assignment_flags(&w.raw);
-                        self.bind_assignment(&w.raw);
+                        self.bind_assigned_word(&w, &nested[nested_from..]);
                         self.note_command_var(&w.raw, &w.value);
                         assignments += 1;
                         continue;
@@ -3199,7 +3905,7 @@ impl<'a> Scanner<'a> {
                                 self.pos = j + 1;
                                 self.cd.functions = true;
                                 self.out.extend(nested);
-                                return self.function_body();
+                                return self.function_definition(w.value, w.start);
                             }
                         }
                     }
@@ -3248,6 +3954,20 @@ impl<'a> Scanner<'a> {
             return Ok(());
         }
         self.builtin_flags(&words);
+        self.weigh_arguments(&words);
+        // In front of a program, an assignment is part of the command as
+        // written, which a rule allowing the program alone doesn't cover.
+        // (In front of a builtin or a function it may last in the shell.)
+        let first = &words[0];
+        if first.raw == first.value
+            && !first.raw.contains(['$', '`'])
+            && !BUILTINS.contains(&first.value.as_str())
+            && known_program(&first.value, self.shared)
+        {
+            for &(a, b) in &prefixes {
+                self.data_args.push((first.value.clone(), a, b));
+            }
+        }
         let cooked: Vec<String> = words.iter().map(|w| w.value.clone()).collect();
         let cd_var = cd_var || std::mem::take(&mut self.cd.env) || wrapped_cd_assignment(&cooked);
         self.cd_command(&words, cd_var, (start, end), heredoc);
@@ -3518,6 +4238,20 @@ pub fn analyze(command: &str, cwd: &Path) -> Result<Analysis, String> {
     analyze_shared(command, cwd, &Shared::default())
 }
 
+/// [`analyze`] for a command that runs with `search_path` as its `PATH`
+/// (a session's own environment), in place of this process's.
+pub fn analyze_with_path(
+    command: &str,
+    cwd: &Path,
+    search_path: Option<&str>,
+) -> Result<Analysis, String> {
+    let shared = Shared {
+        search_path: search_path.map(Into::into),
+        ..Shared::default()
+    };
+    analyze_shared(command, cwd, &shared)
+}
+
 fn analyze_shared(command: &str, cwd: &Path, shared: &Shared) -> Result<Analysis, String> {
     let refuse = |reason: Opaque| {
         let reason = if reason == TOO_COMPLEX {
@@ -3637,6 +4371,10 @@ fn analyze_into(
     for (raw, value) in &vars {
         command_var(raw, value, cwd, shared, depth, out)?;
     }
+    let settings = std::mem::take(&mut *shared.program_vars.borrow_mut());
+    for text in settings {
+        push_setting(out, text, depth);
+    }
     // Where the shell is as it runs each command, when that is known.
     let mut chain = CdChain::new(depth == 0 && and_list_only(command));
     for item in scanned.commands {
@@ -3655,6 +4393,9 @@ fn analyze_into(
             for (raw, value) in &item.writes {
                 push_write(out, raw, value, cwd);
             }
+            // Before the forms below that need no rule of their own
+            // (`cd x`, `export x`), which a function may take the name of.
+            push_function_calls(out, &item.words, shared);
             if item.declaration {
                 break 'item;
             }
@@ -4021,6 +4762,214 @@ fn git_config_save(words: &[String]) -> Option<String> {
     }
     kept.push(sub.clone());
     Some(format!("{} *", kept.join(" ")))
+}
+
+/// The resource of a line that may set one of [`PROGRAM_VARS`]: its text
+/// after `setting:`, which no rule naming a command matches (`ls *` would
+/// match a line starting `ls `).
+pub const SETTING: &str = "setting:";
+
+/// The resource of a function's definition (see [`push_function_calls`]).
+pub const FUNCTION: &str = "function:";
+
+/// A line that may set one of [`PROGRAM_VARS`], as a command of its own:
+/// a rule allowing the commands in it does not cover it.
+fn push_setting(out: &mut Analysis, text: String, depth: usize) {
+    let marker = format!("{SETTING}{text}");
+    let entry = (marker.clone(), marker);
+    if out.commands.contains(&entry) || out.delegated.contains(&entry) {
+        return;
+    }
+    if depth == 0 {
+        out.commands.push(entry);
+    } else {
+        out.delegated.push(entry);
+    }
+}
+
+/// When `words` call a function the script defines under the name of a
+/// program or builtin, its definitions as other names for what runs: a
+/// rule allowing `ls *` covers the program `ls`, not a function the line
+/// names `ls`. A rule naming a function no program shares (`greet *`)
+/// still covers it.
+fn push_function_calls(out: &mut Analysis, words: &[String], shared: &Shared) {
+    let name = words
+        .iter()
+        .find(|w| !matches!(w.as_str(), "noglob" | "nocorrect" | "-"));
+    let Some(name) = name else {
+        return;
+    };
+    if !shared.functions.borrow().iter().any(|(n, _)| n == name) || !names_a_program(name, shared) {
+        return;
+    }
+    for (n, text) in shared.functions.borrow().iter() {
+        let marker = format!("{FUNCTION}{text}");
+        let entry = (marker.clone(), marker);
+        if n == name && !out.delegated.contains(&entry) && !out.commands.contains(&entry) {
+            out.delegated.push(entry);
+        }
+    }
+}
+
+/// Shell builtins and keywords: names a rule may mean other than a
+/// function, and commands that run in the shell itself.
+const BUILTINS: &[&str] = &[
+    ".",
+    ":",
+    "[",
+    "alias",
+    "autoload",
+    "bg",
+    "bind",
+    "bindkey",
+    "break",
+    "builtin",
+    "bye",
+    "caller",
+    "cd",
+    "chdir",
+    "command",
+    "compadd",
+    "compctl",
+    "compgen",
+    "complete",
+    "compopt",
+    "compset",
+    "continue",
+    "coproc",
+    "declare",
+    "dirs",
+    "disable",
+    "disown",
+    "echo",
+    "echotc",
+    "echoti",
+    "emulate",
+    "enable",
+    "eval",
+    "exec",
+    "exit",
+    "export",
+    "false",
+    "fc",
+    "fg",
+    "float",
+    "foreach",
+    "functions",
+    "getln",
+    "getopts",
+    "hash",
+    "help",
+    "history",
+    "integer",
+    "jobs",
+    "kill",
+    "let",
+    "limit",
+    "local",
+    "logout",
+    "mapfile",
+    "noglob",
+    "popd",
+    "print",
+    "printf",
+    "private",
+    "pushd",
+    "pushln",
+    "pwd",
+    "read",
+    "readarray",
+    "readonly",
+    "rehash",
+    "repeat",
+    "return",
+    "sched",
+    "select",
+    "set",
+    "setopt",
+    "shift",
+    "shopt",
+    "source",
+    "strftime",
+    "suspend",
+    "sysread",
+    "syswrite",
+    "test",
+    "time",
+    "times",
+    "trap",
+    "true",
+    "type",
+    "typeset",
+    "ulimit",
+    "umask",
+    "unalias",
+    "unfunction",
+    "unhash",
+    "unlimit",
+    "unset",
+    "unsetenv",
+    "unsetopt",
+    "vared",
+    "wait",
+    "whence",
+    "where",
+    "which",
+    "zcompile",
+    "zformat",
+    "zle",
+    "zmodload",
+    "zparseopts",
+    "zregexparse",
+    "zselect",
+    "zsocket",
+    "zstat",
+    "zstyle",
+    "zsystem",
+    "ztcp",
+];
+
+/// Whether a rule naming `name` may mean something other than a function
+/// the line defines: a builtin, or a program ([`known_program`]).
+fn names_a_program(name: &str, shared: &Shared) -> bool {
+    BUILTINS.contains(&name) || known_program(name, shared)
+}
+
+/// Whether `name` is a program: a path, a command the subcommand table
+/// knows ([`ARITY`]), or a program on the search path the command runs
+/// with ([`Shared::search_path`], else this process's).
+fn known_program(name: &str, shared: &Shared) -> bool {
+    if name.contains('/') {
+        return true;
+    }
+    if let Some(&known) = shared.programs.borrow().get(name) {
+        return known;
+    }
+    let known = look_up_program(name, shared);
+    shared.programs.borrow_mut().insert(name.to_string(), known);
+    known
+}
+
+fn look_up_program(name: &str, shared: &Shared) -> bool {
+    if ARITY.iter().any(|(k, _)| k.split(' ').next() == Some(name)) {
+        return true;
+    }
+    let Some(path) = shared
+        .search_path
+        .clone()
+        .or_else(|| std::env::var_os("PATH"))
+    else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        std::fs::metadata(dir.join(name)).is_ok_and(|m| {
+            #[cfg(unix)]
+            let runs = std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0;
+            #[cfg(not(unix))]
+            let runs = true;
+            m.is_file() && runs
+        })
+    })
 }
 
 fn mark_dynamic(out: &mut Analysis, reason: &str) {
@@ -8577,10 +9526,14 @@ mod tests {
             // Telchar: an operand that is not static makes the declaration
             // a command of its own (OpenCode skips it): its output could be
             // a subscript the builtin evaluates.
+            // The name it binds is computed, so it may bind one that
+            // chooses what later names run: the line is a command too.
             let save = format!("{} *", prefix(&[name.to_string()]).join(" "));
+            let line = format!("{name} \"$(printf X)\"; git status");
             assert_eq!(
-                parse(&format!("{name} \"$(printf X)\"; git status")).commands,
+                parse(&line).commands,
                 pairs(&[
+                    (&format!("setting:{line}"), &format!("setting:{line}")),
                     (&format!("{name} \"$(printf X)\""), &save),
                     ("printf X", "printf *"),
                     ("git status", "git status *")
@@ -9216,5 +10169,305 @@ mod tests {
         }
         let words: Vec<String> = ["ls", "x"].iter().map(|w| w.to_string()).collect();
         assert!(wrapper_runs(&words).is_none());
+    }
+
+    fn entry(text: &str) -> (String, String) {
+        (text.to_string(), text.to_string())
+    }
+
+    fn setting(text: &str) -> (String, String) {
+        entry(&format!("{}{text}", super::SETTING))
+    }
+
+    fn definition(text: &str) -> (String, String) {
+        entry(&format!("{}{text}", super::FUNCTION))
+    }
+
+    #[test]
+    fn a_line_that_may_set_the_search_path_is_a_command_of_its_own() {
+        for src in [
+            "PATH=.:$PATH; ls",
+            "PATH=. # comment\nls",
+            "FOO=1 PATH=bin; ls",
+            "path=(. $path); ls",
+            "path[1]=.; ls",
+            "PATH+=:.; ls",
+            "fpath=(.); autoload -Uz x; x",
+            "FPATH=.; autoload x; x",
+            "LD_PRELOAD=./x.so; export LD_PRELOAD; ls",
+            "export PATH=.; ls",
+            "readonly PATH=.; ls",
+            "typeset -x PATH=.; ls",
+            "export GIT_EXEC_PATH=.; git status",
+            "unset PATH; ls",
+            "f() { PATH=.; }; f; ls",
+            // Loops.
+            "for PATH in .; do ls; done",
+            "for path in .; do ls; done",
+            "for PATH (.) ls",
+            "for PATH in .; ls",
+            "select PATH in .; do ls; done",
+            // Inside expansions, wherever they are.
+            "ls ${PATH::=.}",
+            "ls ${path::=.}",
+            "ls ${(A)path::=.}",
+            "ls \"${PATH::=.}\"",
+            "ls ${PATH:=.}",
+            "[[ -n ${PATH::=.} ]]; ls",
+            "cat <<EOF\n${PATH::=.}\nEOF",
+            "ls > ${PATH::=.}x",
+            "ls $[PATH=1]",
+            "ls $((PATH=1))",
+            "((PATH++)); ls",
+            "echo ${HOME:PATH=1}",
+            "echo ${HOME:0:PATH=1}",
+            "echo ${HOME[PATH=1]}",
+            "echo ${a[PATH=1]}",
+            "ls $path[PATH=1]",
+            "echo ${x:-${PATH::=.}}",
+            // Names bound by builtins, functions, descriptors.
+            "read PATH; ls",
+            "printf -v PATH .; ls",
+            "declare -n r=PATH; r=.; ls",
+            "exec {PATH}>/dev/null; ls",
+            "f() { read \"$1\"; }; f PATH; ls",
+            "PATH=. :; ls",
+            "PATH=. eval true; ls",
+            // A name computed, then bound.
+            "x=PATH; : ${(P)x::=.}; ls",
+            "x=PA; y=TH; read \"$x$y\"; ls",
+            "export \"$x=.\"; ls",
+        ] {
+            let a = full(src);
+            assert!(
+                a.commands.contains(&setting(src)),
+                "{src}: {:?}",
+                a.commands
+            );
+        }
+        // In a string the line runs, or a backtick substitution: its text.
+        let a = full("sh -c 'PATH=.; ls'");
+        assert!(a.delegated.contains(&setting("PATH=.; ls")), "{a:?}");
+        let a = full("echo `PATH=.; ls`");
+        assert!(a.commands.contains(&setting("PATH=.; ls")), "{a:?}");
+        // The scan itself still names the commands that run.
+        assert_eq!(heads("PATH=.; git status"), ["git"]);
+    }
+
+    #[test]
+    fn a_name_assembled_from_pieces_counts_as_the_name() {
+        for src in [
+            // Quoted or escaped, where arithmetic reads it.
+            r#"ls $((P""ATH=1))"#,
+            "ls $((P''ATH=1))",
+            r#"ls $[P""ATH=1]"#,
+            r#"ls ${HOME:P""ATH=1}"#,
+            r#"ls ${a[P""ATH=1]}"#,
+            r"ls $((PA\TH=1))",
+            // Computed, where arithmetic reads it.
+            "y=TH; ls $((PA$y=1))",
+            "x=PA; y=TH; ls $(($x$y=1))",
+            "x=PA; y=TH; ls $[${x}${y}=1]",
+            "x=PA; y=TH; ls ${a[$x$y=1]}",
+            "x=PA; ls $[${x}TH=1]",
+            "x=y; y='PATH=1'; ls $((x))",
+            "x=$(cat f); ls $((x))",
+            "ls $(( $(echo PATH)=1 ))",
+            "ls $(( $(echo P''ATH)=1 ))",
+            "x='PATH=1'; [[ $x -eq 1 ]]; ls",
+            // Given to a builtin that binds it.
+            "let P''ATH=1; ls",
+            "export P''ATH=.; ls",
+            r"export PA\TH=.; ls",
+            "export {PA,X}TH=.; ls",
+            "export ?ATH=.; ls",
+            "export [P]ATH=.; ls",
+            r#"read PA"TH"; ls"#,
+            "printf -v P''ATH .; ls",
+            r#"unset P""ATH; ls"#,
+            "mapfile p''ath; ls",
+            "declare -n r=P''ATH; r=.; ls",
+        ] {
+            let a = full(src);
+            assert!(
+                a.commands.contains(&setting(src)),
+                "{src}: {:?}",
+                a.commands
+            );
+        }
+    }
+
+    #[test]
+    fn everyday_arithmetic_and_values_from_pieces_add_no_command() {
+        for src in [
+            "echo $((i + 1))",
+            "for i in 1 2 3; do echo $((i * 2)); done",
+            "n=$(wc -l < f); echo $((n + 1))",
+            "n=$(printf 3); echo $((n * 2))",
+            "for f in a b; do echo $((${#f} + 1)); done",
+            "echo $((${#arr[@]} - 1))",
+            "a=foo; b=bar; echo $(( ${#a} + ${#b} ))",
+            "w=3; h=4; echo $(( w * h ))",
+            "echo ${HOME:0:3}",
+            r#"x="$a$b"; ls"#,
+            r#"local msg="$prefix$suffix""#,
+            r#"export FOO="$A:$B""#,
+            r#"echo "${x:-default}""#,
+            r#"cp "$src" "$dst""#,
+            r#"git log --format="%H %s" -n 3"#,
+            "find . -name '*.rs' -print",
+            "ls src/*.rs",
+            "echo {a,b}.txt",
+        ] {
+            let a = full(src);
+            assert!(
+                !a.commands
+                    .iter()
+                    .chain(&a.delegated)
+                    .any(|(r, _)| r.starts_with(super::SETTING)),
+                "{src}: {:?}",
+                a.commands
+            );
+        }
+    }
+
+    #[test]
+    fn many_names_of_the_search_path_in_bounded_time() {
+        for input in [
+            format!("echo {}", "\"$PATH\" ".repeat(10_000)),
+            format!("echo {}", "PATH ".repeat(12_000)),
+            format!("echo {}", "${PATH:-x} ".repeat(6_000)),
+        ] {
+            let start = std::time::Instant::now();
+            let a = super::analyze(&input, Path::new("/w"));
+            assert!(start.elapsed() < std::time::Duration::from_millis(1500));
+            // Refused as too complex, or read with nothing to add.
+            if let Ok(a) = a {
+                assert!(a.commands.len() == 1, "{:?}", a.commands.len());
+            }
+        }
+    }
+
+    #[test]
+    fn reads_and_data_naming_the_search_path_add_no_command() {
+        for src in [
+            "echo $PATH",
+            "echo \"$PATH\"",
+            "echo ${PATH}",
+            "echo ${PATH:-/bin}",
+            "echo ${PATH//:/ }",
+            "echo ${(s.:.)PATH}",
+            "echo ${#PATH}",
+            "echo $path[1]",
+            "echo \"PATH is set\"",
+            "echo PATH is set",
+            "grep PATH= file",
+            "grep -rn 'PATH=' .",
+            "git commit -m \"fix PATH=x\"",
+            "printf '%s\\n' \"$PATH\" | tr : '\\n'",
+            "ls # set PATH here",
+            "cat <<'EOF'\nexport PATH=.\nEOF",
+            "cat <<EOF\nPATH is $PATH\nEOF",
+            "PATH=/usr/local/bin:$PATH make",
+            "env PATH=.:$PATH ls",
+            "sh -c 'echo $PATH'",
+            "X=/usr/bin:$PATH; ls",
+            "x=$(echo PATH); ls",
+            "ls > PATH.txt",
+            "local x=$1",
+            "exit $?",
+            "cd \"$d\"",
+            ". ./env.sh; ls",
+            "source venv/bin/activate",
+            "autoload -Uz compinit",
+            "echo $GIT_EXEC_PATH",
+            "grep -r MANPATH .",
+        ] {
+            let a = full(src);
+            assert!(
+                !a.commands
+                    .iter()
+                    .chain(&a.delegated)
+                    .any(|(r, s)| r == s && r == src),
+                "{src}: {:?}",
+                a.commands
+            );
+        }
+    }
+
+    #[test]
+    fn other_settings_and_settings_in_front_add_no_command() {
+        for (src, commands) in [
+            ("FOO=1; ls", &["ls"][..]),
+            ("export FOO=1; ls", &["ls"]),
+            ("X=/usr/bin:$PATH; ls", &["ls"]),
+            (
+                "PATH=/usr/local/bin:$PATH make",
+                &["PATH=/usr/local/bin:$PATH make"],
+            ),
+            (
+                "NODE_ENV=production npm test",
+                &["NODE_ENV=production npm test"],
+            ),
+            ("env PATH=.:$PATH ls", &["env PATH=.:$PATH ls"]),
+        ] {
+            let a = full(src);
+            let got: Vec<&str> = a.commands.iter().map(|(r, _)| r.as_str()).collect();
+            assert_eq!(got, commands, "{src}");
+            assert!(a.dynamic.is_none(), "{src}");
+        }
+        // In front of a command, the command still saves as itself.
+        let a = full("PATH=/usr/local/bin:$PATH make");
+        assert_eq!(a.commands[0].1, "make *");
+    }
+
+    #[test]
+    fn a_call_to_a_function_the_line_defines_names_its_definition() {
+        for (src, def) in [
+            (r#"ls() { git "$@"; }; ls init x"#, r#"ls() { git "$@"; }"#),
+            ("git() { true; }; git status", "git() { true; }"),
+            ("cd () ( true ) >/dev/null; cd", "cd () ( true ) >/dev/null"),
+            (
+                "function printf { true; }; printf x",
+                "function printf { true; }",
+            ),
+            (
+                "function ls() { true; }\nnoglob ls",
+                "function ls() { true; }",
+            ),
+            (r#"g() { ls "$@"; }; ls() { :; }; g"#, "ls() { :; }"),
+            ("make x; make() { true; }", "make() { true; }"),
+            (
+                r#"export() { git "$@"; }; export init"#,
+                r#"export() { git "$@"; }"#,
+            ),
+            ("eval 'npm'; npm() { true; }", "npm() { true; }"),
+        ] {
+            let a = full(src);
+            assert!(
+                a.delegated.contains(&definition(def)),
+                "{src}: {:?}",
+                a.delegated
+            );
+            assert!(!a.commands.contains(&definition(def)), "{src}");
+        }
+        // Defined and not called, another name called, or a name no
+        // program or builtin has (a rule naming it means the function).
+        for src in [
+            "ls() { true; }",
+            "ls() { true; }; g",
+            "ls() { true; }; echo ls",
+            "greet() { printf hi; }; greet",
+            r#"f() { git "$@"; }; f init x"#,
+        ] {
+            let a = full(src);
+            assert!(
+                !a.delegated
+                    .iter()
+                    .any(|(r, _)| r.starts_with(super::FUNCTION)),
+                "{src}: {:?}",
+                a.delegated
+            );
+        }
     }
 }

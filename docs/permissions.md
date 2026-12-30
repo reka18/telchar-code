@@ -402,6 +402,23 @@ rules allow writes in general. The test command `[` is not a computed name:
 `[ -f x ]` is checked as `test -f x` is. A name with a bracket pattern in
 it, such as `[c]d`, is computed.
 
+A rule that allows some commands covers a command only as the line runs
+it. A line that may change where later commands are found, or what they
+load, is asked about as a whole, as `setting:<the line>`; a function the
+line defines under the name of a program or builtin is asked about by its
+definition, as `function:<the definition>`. Deny and ask rules match the
+command whatever comes before it, and with the default rules (everything
+allowed) none of this asks.
+
+**Shell rules are not a security boundary around a program.** They match
+the command as the line writes it. A shell can reach a program in more
+ways than any reading of its text can follow, and a program you allow can
+run others. Use rules to decide what you're asked about; rely on the
+[sandbox](#sandbox) for what a command can touch. A deny rule meant to keep
+a program from running should be broad, naming the program (`curl *`)
+rather than one way of calling it, and anything that must never happen
+belongs to the sandbox, not to a rule.
+
 ## Sandbox
 
 Under these checks, every command the agent runs is in an operating-system
