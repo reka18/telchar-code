@@ -1269,7 +1269,14 @@ async fn a_turn_cut_short_by_its_process_stopping_is_kept_with_its_report() {
     })
     .await;
     run.exit(1).await;
-    until("the cut turn waits", || t.registry.turn_waiting("ad-9")).await;
+    // The turn waits to be shown while it runs too, so wait for Telchar to
+    // have read the exit: until then the turn would be shown live, which a
+    // turn shown in the moment its process exits covers (#474).
+    until("Telchar read the exit", || {
+        !t.registry.own_turn_running("ad-9")
+    })
+    .await;
+    assert!(t.registry.turn_waiting("ad-9"), "the cut turn waits");
     let reports = t.registry.adoptable("ad-9").await.unwrap();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].claude_uuid.as_deref(), Some(REPORT_UUID));
@@ -1283,6 +1290,56 @@ async fn a_turn_cut_short_by_its_process_stopping_is_kept_with_its_report() {
     );
     assert!(!t.registry.turn_waiting("ad-9"), "shown once");
     let rec = t.registry.records().get("ad-9").unwrap();
+    assert_eq!(rec.interrupted, Some(true));
+    let h = rec.history.unwrap();
+    assert_eq!(
+        h.last().unwrap().claude_message_id.as_deref(),
+        Some(REPORT_UUID)
+    );
+    assert_eq!(t.fake.runs().len(), 1, "no process started to show it");
+    t.close().await;
+    check(&t.fake);
+}
+
+// The other order of the test above (#474): a front end shows the turn in
+// the moment its process exits, before Telchar read the exit, so the turn
+// is shown live and its step fails with the exit's own error, as any live
+// turn's does. What is recorded doesn't depend on the order: interrupted,
+// with the report's copy, and nothing is left to show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_shown_in_the_moment_its_process_exits_is_recorded_the_same() {
+    let _serial = serial();
+    let t = Test::new(
+        vec![guarded_startup(), turn_part(REC, "launch")],
+        Timing::default(),
+    );
+    let run = t.launch("ad-9b").await;
+    run.push_all(&part_replies(REC, "end")).await;
+    run.note(&transcript_report());
+    let own = part_replies(REC, "own-turn");
+    let at = own.iter().position(|m| m["type"] == "result").unwrap();
+    run.push_all(&own[..at]).await;
+    until("Claude Code's turn runs", || {
+        t.registry.own_turn_running("ad-9b")
+    })
+    .await;
+    assert!(t.registry.turn_waiting("ad-9b"), "a running turn waits too");
+    let reports = t.registry.adoptable("ad-9b").await.unwrap();
+    let mut history = launched();
+    history.push(report::message(&reports));
+    // Shown first, the exit read after: the turn is taken while its
+    // process still runs, then the process exits.
+    let (parts, ()) = tokio::join!(t.adopt("ad-9b", history), async {
+        until("the turn is taken", || !t.registry.turn_waiting("ad-9b")).await;
+        assert!(t.registry.own_turn_running("ad-9b"), "taken live");
+        run.exit(1).await;
+    });
+    assert_eq!(text(&parts), OWN, "as far as it got");
+    let e = error(&parts).unwrap();
+    assert!(e.contains("exited with code 1"), "{parts:?}");
+    assert!(!e.contains(registry::CUT_SHORT), "{parts:?}");
+    assert!(!t.registry.turn_waiting("ad-9b"), "shown once");
+    let rec = t.registry.records().get("ad-9b").unwrap();
     assert_eq!(rec.interrupted, Some(true));
     let h = rec.history.unwrap();
     assert_eq!(
