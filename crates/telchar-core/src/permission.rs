@@ -2432,7 +2432,7 @@ fn safe_saves(req: &Request) -> Vec<String> {
     if req.action != "external_directory" {
         return req.save.clone();
     }
-    let home = dirs::home_dir().map(|h| h.display().to_string().replace('\\', "/"));
+    let home = home_dir().map(|h| h.display().to_string().replace('\\', "/"));
     let broad = |base: &str| {
         let base = base.replace('\\', "/");
         let base = base.trim_end_matches('/');
@@ -2457,6 +2457,38 @@ fn safe_saves(req: &Request) -> Vec<String> {
         }
     }
     out
+}
+
+/// The home folder [`safe_saves`] keeps "always" below: the user's, or in
+/// a test the one [`with_test_home`] set on this thread.
+fn home_dir() -> Option<std::path::PathBuf> {
+    #[cfg(any(test, feature = "test-home"))]
+    if let Some(h) = TEST_HOME.with(|h| h.borrow().clone()) {
+        return Some(h);
+    }
+    dirs::home_dir()
+}
+
+#[cfg(any(test, feature = "test-home"))]
+thread_local! {
+    static TEST_HOME: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `home` as the home folder for what "always" saves, on this
+/// thread only, so a test never relies on the real home folder (and never
+/// changes `HOME` under other tests). Tests only: the `test-home` feature,
+/// which only dev-dependencies turn on.
+#[cfg(any(test, feature = "test-home"))]
+pub fn with_test_home<R>(home: &std::path::Path, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<std::path::PathBuf>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_HOME.with(|h| *h.borrow_mut() = self.0.take());
+        }
+    }
+    let _reset = Reset(TEST_HOME.with(|h| h.borrow_mut().replace(home.to_path_buf())));
+    f()
 }
 
 /// Whether a `webfetch` (`<url>`) or `openapi` (`<METHOD> <url>`) pattern

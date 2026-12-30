@@ -59,6 +59,9 @@ remote = ["dep:iroh", "dep:n0-error", "dep:rustls", "dep:httparse", "dep:zstd"]
 # Telchar as built for users (`cargo build`, `cargo run`, releases) has no
 # such switch and a call to it there doesn't compile.
 test-git-config = []
+# Tests only: a home folder for what "always" saves, set per thread
+# (`permission::with_test_home`). Only dev-dependencies turn it on.
+test-home = []
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -69,7 +72,7 @@ seccompiler = "0.5.0"
 
 [dev-dependencies]
 # This crate's integration tests and benches, with the tests' git switch.
-telchar-core = { path = ".", default-features = false, features = ["test-git-config"] }
+telchar-core = { path = ".", default-features = false, features = ["test-git-config", "test-home"] }
 tempfile.workspace = true
 telchar-test-support = { path = "../telchar-test-support" }
 tokio = { workspace = true, features = ["test-util"] }

@@ -1874,13 +1874,14 @@ impl SlotAsker {
         let step_limit = crate::permission::step_limit_asked();
         let always = relayed && by.is_none() && !req.save.is_empty() && !plan;
         // When the phone can only answer "for this session", a Claude Code
-        // prompt's lines say each rule is for this session.
+        // prompt's lines say each rule is for this session. What is shown is
+        // what an answer saves, narrowed as the terminal narrows it.
         let save = if plan {
             Vec::new()
         } else if relayed && by.is_some() {
-            telchar_ai::claude_agent::relay::for_session(&req.save)
+            telchar_ai::claude_agent::relay::for_session(&crate::permission::always_saves(req))
         } else {
-            req.save.clone()
+            crate::permission::always_saves(req)
         };
         // The options a phone may answer, as the terminal words them, each
         // with its reply (D112): the app never has to guess, and the hub
@@ -3103,6 +3104,39 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with(crate::permission::CLAUDE_CODE_ASKS));
+    }
+
+    /// #488: the phone is shown what an answer saves, narrowed as the
+    /// terminal narrows it: for a file directly in the home folder (a fake
+    /// one), that file, never the whole home folder the request's raw
+    /// `save` names.
+    #[test]
+    fn the_phone_is_shown_the_narrowed_save() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let file = home.join(".zshrc").display().to_string();
+        let hub = on();
+        let tap = hub.tap_for("ses_1", Info::default(), 0);
+        let slot = TapSlot::default();
+        slot.set(tap.clone());
+        let asker = slot.asker(Arc::new(Fixed(Reply::Once(None))));
+        tap.turn_start(&Origin::terminal(), Some("x"));
+        let req = Request {
+            action: "external_directory".into(),
+            resources: vec![file.clone()],
+            save: vec![format!("{}/*", home.display())],
+            title: format!("Access outside the project: {}", home.display()),
+            access: Some(crate::permission::Access::Read),
+        };
+        let reply = crate::permission::with_test_home(&home, || asker.ask(&req));
+        assert_eq!(reply, Reply::Once(None));
+        let evs = tap
+            .mirror()
+            .unwrap()
+            .subscribe(Some((hub.epoch(), 0)))
+            .events;
+        let p = evs.iter().find(|e| e["type"] == "permission").unwrap();
+        assert_eq!(p["save"], json!([file]), "{p}");
     }
 
     /// D108, #203: in a turn another session started over the bus, a

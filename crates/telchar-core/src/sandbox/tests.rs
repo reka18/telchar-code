@@ -1851,6 +1851,50 @@ async fn always_saves_the_folder_so_the_next_command_needs_no_rerun() {
     assert_eq!(std::fs::read_to_string(out.join("g")).unwrap(), "b\n");
 }
 
+/// #488: a `CARGO_HOME` kept inside another repository. "Always" to
+/// writing there saves that folder, as the question names it, never the
+/// repository around it: a sibling folder of the repository still asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn always_for_a_folder_inside_a_repository_saves_only_that_folder() {
+    let env = Env {
+        dir: tempfile::tempdir().unwrap(),
+        gate: crate::permission::Gate::new(
+            vec![Rule::new("*", "*", Effect::Allow)],
+            Arc::new(crate::permission::Fixed(Reply::Always(None))),
+        ),
+    };
+    let ctx = env.ctx();
+    let (_d, repo) = outside(&env);
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let cargo_home = repo.join("tools/cargo");
+    let sibling = repo.join("src");
+    std::fs::create_dir_all(&cargo_home).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    let Some(o) = sandboxed(&ctx, r#"echo a > "$(cat p)/tools/cargo/f""#).await else {
+        return;
+    };
+    assert!(o.contains("ran again"), "{o}");
+    let saved: Vec<String> = ctx
+        .gate
+        .saved()
+        .iter()
+        .filter(|r| r.action == "external_directory")
+        .map(|r| r.resource.clone())
+        .collect();
+    assert_eq!(saved, [format!("{}/*", cargo_home.display())]);
+    // The approved folder: no question, no rerun.
+    let o = sandboxed(&ctx, r#"echo b > "$(cat p)/tools/cargo/g""#)
+        .await
+        .unwrap();
+    assert!(!o.contains("ran again"), "{o}");
+    // A sibling in the same repository: asked again (and rerun).
+    let o = sandboxed(&ctx, r#"echo c > "$(cat p)/src/h""#)
+        .await
+        .unwrap();
+    assert!(o.contains("ran again"), "{o}");
+    assert_eq!(std::fs::read_to_string(sibling.join("h")).unwrap(), "c\n");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unsupported_machine_refuses_by_default_and_runs_with_the_notice_on_run() {
     let env = Env::new();

@@ -1137,11 +1137,14 @@ sessions of it are not asked again either (see [saved approvals](#saved-approval
   saves `git -c gpg.program=/opt/gpg commit *` and covers the next commit
   message ([D99](../DECISIONLOG.md#d99)). A program a `-c` option runs is
   still checked on its own every time.
-- For `external_directory`, it saves the enclosing repository (`<repo>/*`,
-  the nearest folder above the path with `.git` or `.hg`),
-  else the folder itself (`<dir>/*`). If that is `/`, your home folder or
-  above it, only that file is saved: approving `~/.zshrc` doesn't approve
-  all of `$HOME`, even when your home folder is a repository.
+- For `external_directory`, it saves exactly the folders the question
+  names (`<dir>/*`): for a file, the folder in the question's title. It
+  never saves a wider folder, such as the repository the folder is in, so
+  a sibling folder still asks. If the folder is `/`, your home folder or
+  above it, or a folder other users can write to (such as `/tmp`), only
+  that file is saved: approving `~/.zshrc` doesn't approve all of
+  `$HOME`. The same goes for "for this session". Rules saved before this
+  change keep working as saved.
 - A saved approval never overrides a configured `deny`, a built-in agent's
   own rules or a [policy](#policies).
 
