@@ -298,7 +298,7 @@ impl Prompter {
     fn permission(&self, req: &Request, race: Option<&Race<Reply>>) -> Option<Reply> {
         let (tx, rx) = oneshot::channel();
         let id = self.id("perm");
-        let mut ev = json!({"type": "permission", "id": id, "action": req.action, "resources": req.resources, "save": req.save, "title": req.title});
+        let mut ev = json!({"type": "permission", "id": id, "action": req.action, "resources": req.resources, "save": telchar_core::permission::always_saves(req), "title": req.title});
         // Asked by a subagent: prompts come in order with its events.
         if let Some(child) = self.child() {
             ev["session"] = json!(child);

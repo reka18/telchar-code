@@ -2938,13 +2938,15 @@ fn offer_write(
     {
         return Err(crate::sandbox::write_advice(path, f, facts));
     }
+    let globs: Vec<String> = folders
+        .iter()
+        .map(|f| format!("{}/*", f.display()))
+        .collect();
     let req = Request {
         action: "external_directory".into(),
-        resources: folders
-            .iter()
-            .map(|f| format!("{}/*", f.display()))
-            .collect(),
-        save: folders.iter().map(|f| super::repository_glob(f)).collect(),
+        resources: globs.clone(),
+        // Exactly the folders the question names (#488).
+        save: globs,
         title: format!(
             "$ {command} (the sandbox refused a write to {}; allow writing to {} and run it again)",
             path.display(),

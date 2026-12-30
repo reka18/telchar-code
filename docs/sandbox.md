@@ -303,7 +303,7 @@ $ make install (the sandbox refused a write to /opt/tool/bin/tool; allow writing
 
 - **Once** runs the command again, with that one folder added, for that run.
 - **Always** does the same and saves the folder, as any `external_directory`
-  approval is saved (for its repository, or the folder), so later commands
+  approval is saved (the folder the question names), so later commands
   may write there from the start.
 - **Reject** returns the failed command's output, with a line saying what
   the sandbox refused and which folder to add to `sandbox.write` so

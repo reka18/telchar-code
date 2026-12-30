@@ -767,11 +767,14 @@ impl Ctx<'_> {
     }
 
     /// For paths outside the project, ask for `external_directory` on the
-    /// containing directory first (answering "always" saves the enclosing
-    /// repository; see [`repository_glob`]). A file is named by its path; a directory
-    /// as `<dir>/*`, as OpenCode names it, so a rule for `<dir>/*` covers the
-    /// directory itself. A symlink is judged by where it points. `access`
-    /// says whether the tool only reads there (see [`Access`]).
+    /// containing directory first. A file is named by its path; a directory
+    /// as `<dir>/*`, so a rule for `<dir>/*` covers the directory itself.
+    /// Answering "always" saves the directory the question names (for a
+    /// file, the folder in its title), never a wider one such as its
+    /// repository (#488), and narrower still where
+    /// [`crate::permission::always_saves`] says so. A symlink is judged by
+    /// where it points. `access` says whether the tool only reads there
+    /// (see [`Access`]).
     pub fn authorize_external(
         &self,
         t: &Target,
@@ -789,7 +792,7 @@ impl Ctx<'_> {
             self.external_names(t, |p| p.parent().map(Path::to_path_buf).unwrap_or_default());
         let mut save: Vec<String> = Vec::new();
         for d in &dirs {
-            let g = repository_glob(d);
+            let g = format!("{}/*", d.display());
             if !save.contains(&g) {
                 save.push(g);
             }
@@ -823,17 +826,11 @@ impl Ctx<'_> {
             return Ok(());
         }
         let shown: Vec<&str> = globs.iter().map(|g| g.trim_end_matches("/*")).collect();
-        let mut save: Vec<String> = Vec::new();
-        for g in &globs {
-            let s = repository_glob(Path::new(g.trim_end_matches("/*")));
-            if !save.contains(&s) {
-                save.push(s);
-            }
-        }
         self.ask(Request {
             action: "external_directory".into(),
             resources: globs.clone(),
-            save,
+            // Exactly the folders shown (#488).
+            save: globs.clone(),
             title: format!("Access outside the project: {}", shown.join(", ")),
             access: Some(access),
         })
@@ -1085,23 +1082,6 @@ pub(crate) fn unique_id() -> String {
     format!("{t:012x}{:08x}", rand::thread_rng().gen::<u32>())
 }
 
-/// What "always" saves for an external directory, as OpenCode saves it:
-/// the enclosing repository (the nearest folder above it with `.git` or
-/// `.hg`) as `<repo>/*`, else the directory itself. A repository at the
-/// home folder or above still saves only the file
-/// ([`crate::permission::always_saves`]).
-///
-/// Only a repository this user controls counts (see [`trusted_repository`]):
-/// a `.git` another user planted in a shared folder such as `/tmp` must not
-/// turn one approval into all of it. A shared folder itself saves only the
-/// file ([`crate::permission::shared_dir`]).
-pub fn repository_glob(dir: &Path) -> String {
-    let root = crate::vcs::trusted_marker(dir)
-        .map(|(r, _)| r)
-        .unwrap_or_else(|| dir.to_path_buf());
-    format!("{}/*", root.display())
-}
-
 /// Whether `root` (a folder [`crate::vcs::marker`] found) is a repository
 /// this user controls: the folder is owned by this user and not
 /// world-writable, and its marker is a real `.git` or `.hg` directory, or a
@@ -1346,7 +1326,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn only_a_repository_this_user_controls_widens_an_external_approval() {
+    fn only_a_repository_this_user_controls_is_trusted() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let base = d.path().canonicalize().unwrap();
@@ -1356,21 +1336,12 @@ mod tests {
         // A real repository: the folder and its .git directory are ours.
         let repo = base.join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(repo.join("src")).unwrap();
         assert!(trusted_repository(&repo));
-        assert_eq!(
-            repository_glob(&repo.join("src")),
-            format!("{}/*", repo.display())
-        );
         // A worktree's .git file must name an existing git directory.
         let wt = base.join("wt");
-        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
         std::fs::write(wt.join(".git"), "gitdir: /nonexistent/git/dir\n").unwrap();
         assert!(!trusted_repository(&wt));
-        assert_eq!(
-            repository_glob(&wt.join("sub")),
-            format!("{}/*", wt.join("sub").display())
-        );
         std::fs::write(
             wt.join(".git"),
             format!("gitdir: {}\n", repo.join(".git").display()),
@@ -1384,13 +1355,8 @@ mod tests {
         assert!(!trusted_repository(&linked));
         let shared = base.join("shared");
         std::fs::create_dir_all(shared.join(".git")).unwrap();
-        std::fs::create_dir_all(shared.join("victim")).unwrap();
         mode(&shared, 0o1777);
         assert!(!trusted_repository(&shared));
-        assert_eq!(
-            repository_glob(&shared.join("victim")),
-            format!("{}/*", shared.join("victim").display())
-        );
         mode(&shared, 0o755);
         mode(&shared.join(".git"), 0o777);
         assert!(!trusted_repository(&shared));

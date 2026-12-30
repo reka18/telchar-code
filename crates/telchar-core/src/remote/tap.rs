@@ -1874,13 +1874,14 @@ impl SlotAsker {
         let step_limit = crate::permission::step_limit_asked();
         let always = relayed && by.is_none() && !req.save.is_empty() && !plan;
         // When the phone can only answer "for this session", a Claude Code
-        // prompt's lines say each rule is for this session.
+        // prompt's lines say each rule is for this session. What is shown is
+        // what an answer saves, narrowed as the terminal narrows it.
         let save = if plan {
             Vec::new()
         } else if relayed && by.is_some() {
-            telchar_ai::claude_agent::relay::for_session(&req.save)
+            telchar_ai::claude_agent::relay::for_session(&crate::permission::always_saves(req))
         } else {
-            req.save.clone()
+            crate::permission::always_saves(req)
         };
         // The options a phone may answer, as the terminal words them, each
         // with its reply (D112): the app never has to guess, and the hub

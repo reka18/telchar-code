@@ -42,7 +42,8 @@ fn s(p: &Path) -> String {
 
 // file-access.test.ts: "batches external resources in first-seen order and
 // preserves broader repository saves" (adapted: the folders the paths are
-// in, as the shell tool batches them; no request metadata)
+// in, as the shell tool batches them; no request metadata; "always" saves
+// the folders named, not their repositories, #488)
 #[test]
 fn oc_file_access_batches_external_resources_in_first_seen_order() {
     let base = tempfile::tempdir().unwrap();
@@ -82,10 +83,13 @@ fn oc_file_access_batches_external_resources_in_first_seen_order() {
                 format!("{}/*", s(&hg.join("nested")))
             ]
         );
-        // "Always" would save each enclosing repository.
+        // "Always" would save each folder named, not its repository (#488).
         assert_eq!(
             asked[0].save,
-            [format!("{}/*", s(&git)), format!("{}/*", s(&hg))]
+            [
+                format!("{}/*", s(&git.join("nested"))),
+                format!("{}/*", s(&hg.join("nested")))
+            ]
         );
     }
     // Nothing outside: no request.
