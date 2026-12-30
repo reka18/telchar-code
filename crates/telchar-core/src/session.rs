@@ -4391,6 +4391,12 @@ impl Session {
         let mut nudged = false;
         self.claude_history_urgent = false;
         loop {
+            // Stopped by its front end (#482): no further step.
+            if hold_if_stopped().await {
+                let why = self.turn.stopped.get_or_insert(TURN_STOPPED);
+                sink.notice(&format!("stopped: {why}"));
+                return Ok(());
+            }
             // A deferred title finishes before this session's next request.
             self.settle_title().await;
             self.report_finished_jobs()?;
@@ -4887,6 +4893,11 @@ impl Session {
                     j.set_call(None);
                 }
                 self.auto_notices(sink);
+                // Stopped by its front end while this call ran (an auto mode
+                // check its stop ended, #482): no further call or step.
+                if hold_if_stopped().await {
+                    self.turn.stopped.get_or_insert(TURN_STOPPED);
+                }
                 if self.turn.declined.swap(false, Ordering::SeqCst) {
                     content = runner::DECLINED.into();
                     is_error = true;
@@ -8365,6 +8376,29 @@ pub(crate) async fn stream_text(
             },
         }
     }
+}
+
+/// Why a turn its front end stopped ended by itself (#482).
+const TURN_STOPPED: &str = "the turn was stopped";
+
+/// How long a turn its front end stopped waits for the front end's abort
+/// before it ends by itself.
+const STOP_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the running turn was stopped by its front end
+/// ([`crate::auto_mode::stop_checks`], called just before it aborts the
+/// turn). An auto mode check ends at once then, and the turn could carry
+/// on before the abort lands: it waits here instead, at an await where
+/// the abort lands, so it neither asks the model again nor runs another
+/// call, and what the front end records for a stopped turn is as before.
+/// If no abort comes within [`STOP_HOLD`], `true`: the caller ends the
+/// turn itself.
+async fn hold_if_stopped() -> bool {
+    if !crate::auto_mode::Stop::of_turn().is_set() {
+        return false;
+    }
+    tokio::time::sleep(STOP_HOLD).await;
+    true
 }
 
 /// A provider error [`stream_text`] gave up on: its text, as shown, and
