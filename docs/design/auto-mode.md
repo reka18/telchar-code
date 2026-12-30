@@ -211,8 +211,9 @@ For each tool call that Telchar's own gate checks:
    answer, later ones ask once, and the reason says why when a check
    isn't asked again. A throttle waits the provider's `retry-after` when
    it fits, else isn't asked again. A stopped turn ends the wait at
-   once, and the stop holds for the rest of that turn (no call of it
-   runs on a later verdict), never for the next; it counts nothing.
+   once, and the stop holds for the checks of that turn, its subagents'
+   included (no call of it runs on a later verdict), never for work
+   that outlives the turn or for the next turn; it counts nothing.
 
 ### Broad allow rules dropped in auto
 

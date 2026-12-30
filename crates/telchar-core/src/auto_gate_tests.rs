@@ -1021,6 +1021,9 @@ enum Step {
     Throttle(Duration),
     /// The turn is stopped while this answer is on its way.
     StopThenAnswer(&'static str),
+    /// The turn is stopped, and the session's next turn has begun and
+    /// ended, while this answer is on its way.
+    StopNextTurnThenAnswer(&'static str),
 }
 
 /// A classifier whose attempts go as scripted, recording the time each
@@ -1029,8 +1032,8 @@ enum Step {
 struct Script {
     steps: Mutex<std::collections::VecDeque<Step>>,
     limits: Mutex<Vec<Duration>>,
-    /// The state [`Step::StopThenAnswer`] stops.
-    stops: Mutex<Option<Arc<State>>>,
+    /// The session whose turn [`Step::StopThenAnswer`] stops.
+    stops: Mutex<Option<&'static str>>,
 }
 
 impl Script {
@@ -1084,7 +1087,15 @@ impl Classify for Script {
                 ..am::Failed::of(am::FailKind::Transient, "HTTP 429: slow down")
             }),
             Step::StopThenAnswer(t) => {
-                self.stops.lock().unwrap().as_ref().unwrap().stop_checks();
+                am::stop_checks(self.stops.lock().unwrap().unwrap());
+                Ok((t.to_string(), telchar_ai::Usage::default()))
+            }
+            Step::StopNextTurnThenAnswer(t) => {
+                let id = self.stops.lock().unwrap().unwrap();
+                am::stop_checks(id);
+                std::thread::spawn(move || am::in_turn_sync(id, || ()))
+                    .join()
+                    .unwrap();
                 Ok((t.to_string(), telchar_ai::Usage::default()))
             }
             Step::Hang => {
@@ -1099,6 +1110,15 @@ impl Classify for Script {
             }
         }
     }
+}
+
+/// Stops session `id`'s running turn after `ms` milliseconds, on a thread
+/// of its own.
+fn stop_after(id: &'static str, ms: u64) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        am::stop_checks(id);
+    })
 }
 
 /// Short waits, so no test waits 30 seconds.
@@ -1317,6 +1337,7 @@ fn checks_waiting_in_parallel_wait_side_by_side_and_then_once() {
 
 #[test]
 fn stopping_the_turn_ends_the_wait_at_once_and_counts_nothing() {
+    let id = "test-482-stop-wait";
     let state = Arc::new(State::default());
     let c = Script::new(&[Step::Hang]);
     let j = scripted(c.clone(), state.clone());
@@ -1325,15 +1346,15 @@ fn stopping_the_turn_ends_the_wait_at_once_and_counts_nothing() {
         total: Duration::from_secs(40),
         ..QUICK
     });
-    let stopper = {
-        let state = state.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            state.stop_checks();
-        })
-    };
+    let c2 = Script::new(&[Step::Answer(ALLOW)]);
+    let j2 = scripted(c2.clone(), state.clone());
+    let stopper = stop_after(id, 100);
     let started = std::time::Instant::now();
-    let d = j.decide(&shell("git push"));
+    let (d, later) = am::in_turn_sync(id, || {
+        let d = j.decide(&shell("git push"));
+        // A later check of the same turn is stopped before it asks.
+        (d, j2.decide(&shell("git push")))
+    });
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "{:?}",
@@ -1341,27 +1362,26 @@ fn stopping_the_turn_ends_the_wait_at_once_and_counts_nothing() {
     );
     stopper.join().unwrap();
     assert_eq!(d, am::Decision::Block(am::STOPPED_MODEL.into()));
+    assert_eq!(later, am::Decision::Block(am::STOPPED_MODEL.into()));
+    assert_eq!(c2.attempts(), 0);
     // Not a refusal the model is told to give up on, not a block, no
     // notice, never asked again.
     assert!(!crate::runner::refused(am::STOPPED_MODEL));
     assert_eq!(c.attempts(), 1);
     assert_eq!(state.blocks(), (0, 0));
     assert!(state.take_notices().is_empty());
-    // A later check of the same turn is stopped before it asks; the next
-    // turn's isn't.
+    // The next turn's checks aren't stopped.
     let c = Script::new(&[Step::Answer(ALLOW)]);
-    let j = scripted(c.clone(), state.clone());
+    let j = scripted(c, state);
     assert_eq!(
-        j.decide(&shell("git push")),
-        am::Decision::Block(am::STOPPED_MODEL.into())
+        am::in_turn_sync(id, || j.decide(&shell("git push"))),
+        am::Decision::Allow
     );
-    assert_eq!(c.attempts(), 0);
-    state.begin_turn();
-    assert_eq!(j.decide(&shell("git push")), am::Decision::Allow);
 }
 
 #[test]
 fn stopping_the_turn_ends_the_pause_before_asking_again() {
+    let id = "test-482-stop-pause";
     let state = Arc::new(State::default());
     let c = Script::new(&[TRANSIENT, Step::Answer(ALLOW)]);
     let j = scripted(c.clone(), state.clone());
@@ -1371,16 +1391,10 @@ fn stopping_the_turn_ends_the_pause_before_asking_again() {
         pause: Duration::from_secs(20),
         ..QUICK
     });
-    let stopper = {
-        let state = state.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            state.stop_checks();
-        })
-    };
+    let stopper = stop_after(id, 100);
     let started = std::time::Instant::now();
     assert_eq!(
-        j.decide(&shell("git push")),
+        am::in_turn_sync(id, || j.decide(&shell("git push"))),
         am::Decision::Block(am::STOPPED_MODEL.into())
     );
     assert!(
@@ -1415,15 +1429,10 @@ fn a_review_with_no_answer_is_asked_again_and_a_stopped_one_isnt_checked() {
     });
     // Stopped after the check began: unchecked, delivered with a note that
     // says so, not that the subagent was cancelled (it finished).
-    let stopper = {
-        let state = state.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            state.stop_checks();
-        })
-    };
+    let id = "test-482-stop-review";
+    let stopper = stop_after(id, 100);
     assert_eq!(
-        j.review(review),
+        am::in_turn_sync(id, || j.review(review)),
         am::Reviewed::Unchecked(am::Unseen::Stopped)
     );
     stopper.join().unwrap();
@@ -1576,13 +1585,10 @@ fn stopping_the_session_ends_the_real_classifiers_wait_at_once() {
         pause: Duration::from_millis(10),
         retry_min: Duration::from_millis(50),
     });
-    let stopper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(200));
-        am::stop_checks(id);
-    });
+    let stopper = stop_after(id, 200);
     let started = std::time::Instant::now();
     assert_eq!(
-        j.decide(&shell("ls")),
+        am::in_turn_sync(id, || j.decide(&shell("ls"))),
         am::Decision::Block(am::STOPPED_MODEL.into())
     );
     assert!(
@@ -1595,14 +1601,15 @@ fn stopping_the_session_ends_the_real_classifiers_wait_at_once() {
     assert_eq!(server.join().unwrap(), 1);
 }
 
-// A stop holds for the rest of its turn (review of #486).
+// A stop ends the checks of the turn it stopped, and only those (review
+// of #486).
 
 /// A stop that lands after the turn began but before its check: the check
 /// doesn't ask or wait at all, and nothing runs.
 #[test]
 fn a_stop_before_the_check_holds_for_the_check() {
+    let id = "test-482-stop-before";
     let state = Arc::new(State::default());
-    state.begin_turn();
     let c = Script::new(&[Step::Hang]);
     let j = scripted(c.clone(), state.clone());
     j.set_timing(am::Timing {
@@ -1610,12 +1617,12 @@ fn a_stop_before_the_check_holds_for_the_check() {
         total: Duration::from_secs(40),
         ..QUICK
     });
-    state.stop_checks();
     let started = std::time::Instant::now();
-    assert_eq!(
-        j.decide(&shell("git push")),
-        am::Decision::Block(am::STOPPED_MODEL.into())
-    );
+    let d = am::in_turn_sync(id, || {
+        am::stop_checks(id);
+        j.decide(&shell("git push"))
+    });
+    assert_eq!(d, am::Decision::Block(am::STOPPED_MODEL.into()));
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "{:?}",
@@ -1626,61 +1633,134 @@ fn a_stop_before_the_check_holds_for_the_check() {
 }
 
 /// An allow that arrives after the stop runs nothing, for the session and
-/// for its subagents, and a second check in the same turn is stopped too.
+/// for its subagents (whose turns run inside the session's), and a second
+/// check in the same turn is stopped too. The next turn is checked as
+/// usual.
 #[test]
 fn no_call_of_a_stopped_turn_runs_on_a_later_verdict() {
+    let id = "test-482-late-verdict";
     let state = Arc::new(State::default());
     let c = Script::new(&[Step::StopThenAnswer(ALLOW), Step::Answer(ALLOW)]);
-    *c.stops.lock().unwrap() = Some(state.clone());
+    *c.stops.lock().unwrap() = Some(id);
     let mut g = Gate::new(base_rules(), Arc::new(Person::default()));
     g.set_read_only(false);
     let j = Arc::new(scripted(c.clone(), state.clone()));
     g.set_auto(Some(j.clone()));
-    let e = g.assert(&shell("git push")).unwrap_err();
-    assert_eq!(e.to_string(), am::STOPPED_MODEL);
-    // The second check of the turn, from the same gate: stopped before it
-    // asks.
-    let e = g
-        .assert(&shell("git status --porcelain && git push"))
-        .unwrap_err();
-    assert_eq!(e.to_string(), am::STOPPED_MODEL);
-    // A subagent's gate, judged with the session's judge: stopped too.
     let mut child = Gate::new(base_rules(), Arc::new(Person::default()));
     child.set_read_only(false);
     child.follow_auto(&g, "general", None);
-    let e = child.assert(&shell("git push")).unwrap_err();
-    assert_eq!(e.to_string(), am::STOPPED_MODEL);
+    am::in_turn_sync(id, || {
+        let e = g.assert(&shell("git push")).unwrap_err();
+        assert_eq!(e.to_string(), am::STOPPED_MODEL);
+        // The second check of the turn, from the same gate: stopped before
+        // it asks.
+        let e = g
+            .assert(&shell("git status --porcelain && git push"))
+            .unwrap_err();
+        assert_eq!(e.to_string(), am::STOPPED_MODEL);
+        // A subagent's turn, run inside the session's: its gate's checks
+        // are stopped too.
+        let e = am::in_turn_sync("test-482-late-verdict-child", || {
+            child.assert(&shell("git push")).unwrap_err()
+        });
+        assert_eq!(e.to_string(), am::STOPPED_MODEL);
+    });
     assert_eq!(c.attempts(), 1);
     assert_eq!(state.blocks(), (0, 0));
     // The next turn is checked as usual.
-    state.begin_turn();
-    assert!(g.assert(&shell("git push")).is_ok());
+    am::in_turn_sync(id, || assert!(g.assert(&shell("git push")).is_ok()));
     assert_eq!(c.attempts(), 2);
 }
 
-/// `begin_turn` and `stop_checks` by session id only touch a session that
-/// has auto mode's state: none is made for one that never had it.
+/// A check that began in the stopped turn never runs on its verdict, even
+/// when that comes back after the next turn began and ended.
 #[test]
-fn stopping_a_session_without_auto_mode_makes_no_state() {
-    let id = "test-482-never-in-auto";
-    am::stop_checks(id);
-    am::begin_turn(id);
-    // Made now, fresh: the stop above didn't reach it.
-    let s = am::state(id);
-    assert!(!s.paused());
-    let c = Script::new(&[Step::Answer(ALLOW)]);
-    let j = scripted(c, s);
-    assert_eq!(j.decide(&shell("git push")), am::Decision::Allow);
-    // And a stop reaches a session that has one, until its next turn.
-    am::stop_checks(id);
+fn a_verdict_after_the_next_turn_still_counts_for_nothing() {
+    let id = "test-482-verdict-after-turn";
+    let c = Script::new(&[Step::StopNextTurnThenAnswer(ALLOW)]);
+    *c.stops.lock().unwrap() = Some(id);
+    let state = Arc::new(State::default());
+    let j = scripted(c.clone(), state.clone());
+    let d = am::in_turn_sync(id, || j.decide(&shell("git push")));
+    assert_eq!(d, am::Decision::Block(am::STOPPED_MODEL.into()));
+    assert_eq!(c.attempts(), 1);
+    assert_eq!(state.blocks(), (0, 0));
+}
+
+/// Work that outlives the turn (a background agent's checks, made outside
+/// it) is checked as usual right after a stop, during the abort, while the
+/// session is idle and across the next turn. On 25d1a42e one stop refused
+/// every such check until the next turn began.
+#[test]
+fn a_stop_never_reaches_work_that_outlives_the_turn() {
+    let id = "test-482-background";
+    let state = Arc::new(State::default());
+    // The turn's check waits; the background agent's checks answer at once.
+    let turn = Script::new(&[Step::Hang]);
+    let jt = scripted(turn.clone(), state.clone());
+    jt.set_timing(am::Timing {
+        attempt: Duration::from_secs(20),
+        total: Duration::from_secs(40),
+        ..QUICK
+    });
+    let background = Script::new(&[
+        Step::Answer(ALLOW),
+        Step::Answer(ALLOW),
+        Step::Answer(ALLOW),
+        Step::Answer(ALLOW),
+    ]);
+    let jb = Arc::new(scripted(background.clone(), state.clone()));
+    let (stopped_tx, stopped_rx) = std::sync::mpsc::channel::<()>();
+    let agent = {
+        let jb = jb.clone();
+        std::thread::spawn(move || {
+            // Right after the stop, while the turn is still being aborted.
+            stopped_rx.recv().unwrap();
+            jb.decide(&shell("git push"))
+        })
+    };
+    let d = am::in_turn_sync(id, || {
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            am::stop_checks(id);
+            stopped_tx.send(()).unwrap();
+        });
+        let d = jt.decide(&shell("git push"));
+        stopper.join().unwrap();
+        d
+    });
+    assert_eq!(d, am::Decision::Block(am::STOPPED_MODEL.into()));
     assert_eq!(
-        j.decide(&shell("git push")),
-        am::Decision::Block(am::STOPPED_MODEL.into())
+        agent.join().unwrap(),
+        am::Decision::Allow,
+        "during the abort"
     );
-    am::begin_turn(id);
+    // Idle: no turn runs.
+    assert_eq!(jb.decide(&shell("git push")), am::Decision::Allow, "idle");
+    // The next turn, and the background agent beside it.
+    let next = Script::new(&[Step::Answer(ALLOW)]);
+    let jn = scripted(next, state.clone());
+    am::in_turn_sync(id, || {
+        assert_eq!(jn.decide(&shell("git push")), am::Decision::Allow);
+        let jb = jb.clone();
+        let beside = std::thread::spawn(move || jb.decide(&shell("git push")));
+        assert_eq!(beside.join().unwrap(), am::Decision::Allow, "next turn");
+    });
+    assert_eq!(background.attempts(), 3);
+    assert_eq!(state.blocks(), (0, 0));
+}
+
+/// `stop_checks` with no turn running does nothing, and makes no state.
+#[test]
+fn stopping_a_session_with_no_turn_running_does_nothing() {
+    let id = "test-482-no-turn";
+    am::stop_checks(id);
     let c = Script::new(&[Step::Answer(ALLOW)]);
     let j = scripted(c, am::state(id));
-    assert_eq!(j.decide(&shell("git push")), am::Decision::Allow);
+    assert_eq!(
+        am::in_turn_sync(id, || j.decide(&shell("git push"))),
+        am::Decision::Allow
+    );
 }
 
 // A throttle's Retry-After (review of #486).

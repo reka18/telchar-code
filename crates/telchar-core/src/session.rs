@@ -2156,9 +2156,6 @@ impl Session {
     /// process appended since this session last looked (an automation run
     /// sent to it, a turn from another window).
     async fn take_turn(&mut self, sink: &mut dyn Sink) -> Result<Option<store::TurnLease>> {
-        // A stop of an earlier turn no longer holds for auto mode's checks
-        // (#482).
-        crate::auto_mode::begin_turn(&self.id);
         // Requests to headless agents sent from now on are this turn's: a
         // stopped turn calls off its own (D101).
         if let Some(b) = &self.bus {
@@ -4117,7 +4114,10 @@ impl Session {
         // results will not get them: it is interrupted after a while.
         let _idle = (self.model.provider.protocol == telchar_ai::Protocol::ClaudeAgent)
             .then(|| ClaudeIdle(self.id.clone()));
-        let r = self.turn_inner(origin, text, attached, sink).await;
+        // A turn of its own for auto mode's checks: a stop ends its checks,
+        // never those of work that outlives it (#482).
+        let id = self.id.clone();
+        let r = crate::auto_mode::in_turn(id, self.turn_inner(origin, text, attached, sink)).await;
         // Items that went during the turn (a file the shell deleted) or
         // before it while nobody was watching (an expired bucket): their
         // `removed`, once each (D106).
@@ -5327,7 +5327,8 @@ impl Session {
 
     async fn resume_inner(&mut self, sink: &mut dyn Sink) -> Result<()> {
         if self.claude_turn_waiting() {
-            return self.resume_claude(sink).await;
+            let id = self.id.clone();
+            return crate::auto_mode::in_turn(id, self.resume_claude(sink)).await;
         }
         let finished = self.jobs.finished();
         if finished.is_empty() {
@@ -5336,7 +5337,8 @@ impl Session {
         if let Some(due) = self.resume_due() {
             tokio::time::sleep_until(due.into()).await;
         }
-        let result = self.resume_turn(sink, &finished).await;
+        let id = self.id.clone();
+        let result = crate::auto_mode::in_turn(id, self.resume_turn(sink, &finished)).await;
         let still = self.jobs.finished();
         if result.is_err() && finished.iter().any(|j| still.iter().any(|s| s.id == j.id)) {
             // Failed before the model saw them: they are still waiting, so
@@ -5437,7 +5439,8 @@ impl Session {
         &'a mut self,
         sink: &'a mut dyn Sink,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
+        let id = self.id.clone();
+        Box::pin(crate::auto_mode::in_turn(id, async move {
             let _lease = self.take_turn(sink).await?;
             if !store::awaits_reply(&self.messages) {
                 return Ok(());
@@ -5466,7 +5469,7 @@ impl Session {
                 self.save_usage(s);
             }
             result
-        })
+        }))
     }
 
     /// Wait for this session's background commands and let the model act on
@@ -5535,7 +5538,8 @@ impl Session {
                 if registry.turn_waiting(&self.id) {
                     // Asked as the turn's while the request stays open.
                     let _open = TurnFlag::on(&flag);
-                    self.resume_claude(sink).await?;
+                    let id = self.id.clone();
+                    crate::auto_mode::in_turn(id, self.resume_claude(sink)).await?;
                     continue;
                 }
                 let agents = registry.agents(&self.id);

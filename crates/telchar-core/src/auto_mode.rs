@@ -1262,14 +1262,86 @@ impl Default for Timing {
 /// How often a waiting check looks whether its turn was stopped.
 const STOP_POLL: Duration = Duration::from_millis(20);
 
-/// Whether the turn a check runs in was stopped (Esc, closing the tab, a
-/// client's cancel, an agent stopping): set by [`stop_checks`] for the
-/// session, it ends a waiting check at once, and holds for every later
-/// check of that turn (its subagents' included), never for the next
-/// turn's. A check that sees it asks nothing more and runs nothing, even
-/// on a verdict that arrived meanwhile.
+/// One turn's stop (#482): set by [`stop_checks`] for the session whose
+/// turn it is. Every check made in that turn carries it, its subagents'
+/// included (they run inside the turn), and keeps it after the turn ends,
+/// so a verdict that comes back after the stop never counts. Work that
+/// outlives the turn (anything not run inside it) carries none and is
+/// never stopped by it; the next turn has a stop of its own.
+#[derive(Debug, Default)]
+pub struct TurnStop(std::sync::atomic::AtomicBool);
+
+impl TurnStop {
+    fn stop(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the turn was stopped.
+    pub fn stopped(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+tokio::task_local! {
+    /// The stop of the turn the running task is in, set by [`in_turn`].
+    static TURN: Arc<TurnStop>;
+}
+
+/// The running turn's stop by session, while it runs: what
+/// [`stop_checks`] sets.
+fn turns() -> &'static Mutex<std::collections::HashMap<String, Arc<TurnStop>>> {
+    static TURNS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Arc<TurnStop>>>> =
+        std::sync::OnceLock::new();
+    TURNS.get_or_init(Default::default)
+}
+
+/// Run `turn`, session `id`'s turn, with a stop of its own that
+/// [`stop_checks`] sets while it runs. A turn run inside another (a
+/// subagent's, in its parent's call) is part of that one: it keeps the
+/// outer stop.
+pub async fn in_turn<F: std::future::Future>(id: String, turn: F) -> F::Output {
+    if TURN.try_with(|_| ()).is_ok() {
+        return turn.await;
+    }
+    let stop = Arc::new(TurnStop::default());
+    let _running = Running::new(id, stop.clone());
+    TURN.scope(stop, turn).await
+}
+
+/// [`in_turn`] for a turn run on this thread, as a closure.
+pub fn in_turn_sync<R>(id: &str, turn: impl FnOnce() -> R) -> R {
+    if TURN.try_with(|_| ()).is_ok() {
+        return turn();
+    }
+    let stop = Arc::new(TurnStop::default());
+    let _running = Running::new(id.to_string(), stop.clone());
+    TURN.sync_scope(stop, turn)
+}
+
+/// A turn's stop registered for its session while the turn runs (however
+/// it ends: dropped, an abort's drop included).
+struct Running(String, Arc<TurnStop>);
+
+impl Running {
+    fn new(id: String, stop: Arc<TurnStop>) -> Running {
+        turns().lock().unwrap().insert(id.clone(), stop.clone());
+        Running(id, stop)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut all = turns().lock().unwrap();
+        if all.get(&self.0).is_some_and(|s| Arc::ptr_eq(s, &self.1)) {
+            all.remove(&self.0);
+        }
+    }
+}
+
+/// What a check watches to end at once: its turn's stop, or none outside
+/// a turn (work that outlives one).
 #[derive(Clone, Default)]
-pub struct Stop(Option<(Arc<State>, u64)>);
+pub struct Stop(Option<Arc<TurnStop>>);
 
 impl Stop {
     /// A stop that never comes (a check made outside a session's turn).
@@ -1277,9 +1349,14 @@ impl Stop {
         Stop(None)
     }
 
+    /// The stop of the turn the running task is in, if it is in one.
+    pub fn of_turn() -> Stop {
+        Stop(TURN.try_with(|t| t.clone()).ok())
+    }
+
     /// Whether the turn this check runs in was stopped.
     pub fn is_set(&self) -> bool {
-        self.0.as_ref().is_some_and(|(s, turn)| s.stopped(*turn))
+        self.0.as_ref().is_some_and(|t| t.stopped())
     }
 
     /// Wait until the turn is stopped (never, for [`Stop::never`]).
@@ -1310,23 +1387,16 @@ impl Stop {
 }
 
 /// Stop the auto mode checks of session `id`'s running turn (its
-/// subagents' included): each waiting one ends at once, and every later
-/// one of that turn ends before it asks; none runs anything or is counted
-/// as a block. The next turn ([`begin_turn`]) is checked as usual. Front
-/// ends call it when they stop a turn, before aborting it, since a check
-/// waits in a blocking section where the abort can't land. A session
-/// that never had auto mode's state has nothing to stop: none is made.
+/// subagents' included): each waiting one ends at once, every later one
+/// of that turn ends before it asks, and none runs anything on a verdict,
+/// even one that arrives after the turn ended; none is counted as a block.
+/// Work that outlives the turn, and the next turn, are checked as usual.
+/// Front ends call it when they stop a turn, before aborting it, since a
+/// check waits in a blocking section where the abort can't land. With no
+/// turn running it does nothing.
 pub fn stop_checks(id: &str) {
-    if let Some(s) = existing(id) {
-        s.stop_checks();
-    }
-}
-
-/// Session `id` begins a turn: a stop of an earlier one no longer holds
-/// ([`stop_checks`]). Made by the session at each turn's start.
-pub fn begin_turn(id: &str) {
-    if let Some(s) = existing(id) {
-        s.begin_turn();
+    if let Some(t) = turns().lock().unwrap().get(id) {
+        t.stop();
     }
 }
 
@@ -1704,12 +1774,6 @@ pub struct State {
     /// ([`asking_notice`]): once per session, however often a judge is
     /// made for it.
     asking_told: std::sync::atomic::AtomicBool,
-    /// The session's turns begun so far ([`begin_turn`]): the number of
-    /// the one running.
-    turns: AtomicU64,
-    /// One more than the number of the last turn stopped ([`stop_checks`]),
-    /// 0 for none: its checks end at once.
-    stopped_turn: AtomicU64,
     /// The last check that ended had no answer even after asking again
     /// (#482): until one gets an answer, checks ask once, so a classifier
     /// that is down doesn't double every check's wait.
@@ -1746,29 +1810,6 @@ impl State {
     /// counts twice: each costs).
     pub fn checks(&self) -> u64 {
         self.checks.load(Ordering::SeqCst)
-    }
-
-    /// The session begins a turn: a stop of an earlier one no longer
-    /// holds ([`begin_turn`]).
-    pub fn begin_turn(&self) {
-        self.turns.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// The session's running turn was stopped: its checks waiting now end
-    /// at once, and its later ones before they ask ([`stop_checks`]).
-    pub fn stop_checks(&self) {
-        let turn = self.turns.load(Ordering::SeqCst);
-        self.stopped_turn.store(turn + 1, Ordering::SeqCst);
-    }
-
-    /// Whether turn `turn` was stopped.
-    fn stopped(&self, turn: u64) -> bool {
-        self.stopped_turn.load(Ordering::SeqCst) == turn + 1
-    }
-
-    /// The stop a check beginning now watches: its turn's.
-    fn stop_signal(self: &Arc<Self>) -> Stop {
-        Stop(Some((self.clone(), self.turns.load(Ordering::SeqCst))))
     }
 
     fn allowed(&self) {
@@ -1875,24 +1916,14 @@ fn shown(s: &str, max: usize) -> String {
 /// The auto mode state of session `id` (a subagent's is its root
 /// session's), made at first use and kept for the process.
 pub fn state(id: &str) -> Arc<State> {
-    states()
+    static ALL: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Arc<State>>>> =
+        std::sync::OnceLock::new();
+    ALL.get_or_init(Default::default)
         .lock()
         .unwrap()
         .entry(id.to_string())
         .or_default()
         .clone()
-}
-
-/// Session `id`'s auto mode state, if it has one: none is made.
-fn existing(id: &str) -> Option<Arc<State>> {
-    states().lock().unwrap().get(id).cloned()
-}
-
-/// Every session's auto mode state, by its id.
-fn states() -> &'static Mutex<std::collections::HashMap<String, Arc<State>>> {
-    static ALL: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Arc<State>>>> =
-        std::sync::OnceLock::new();
-    ALL.get_or_init(Default::default)
 }
 
 // --- The judge ---
@@ -2299,7 +2330,7 @@ impl Judge {
         let state = &self.shared.state;
         let secrets = self.shared.classifier.secrets();
         let t = self.timing();
-        let stop = state.stop_signal();
+        let stop = Stop::of_turn();
         let started = std::time::Instant::now();
         let may_retry = !state.down.load(Ordering::SeqCst);
         let mut failed: Vec<String> = Vec::new();

@@ -880,8 +880,9 @@ Stopping the turn (Esc, closing the tab, Ctrl-C in `telchar run`, a
 client's cancel or abort, a headless agent stopping or its request called
 off) ends a check's wait at once, and holds for the rest of that turn,
 its subagents' checks included: no call of it runs, even on a verdict
-that arrives after the stop, and nothing is counted. The next turn is
-checked as usual. A check asks for up to 8192
+that arrives after the stop or after the turn ended, and nothing is
+counted. Work that outlives the turn and the next turn are checked as
+usual. A check asks for up to 8192
 output tokens (the model's own limit when lower), so a reasoning model
 has room to think before its verdict, and a verdict after reasoning the
 model wrote into its answer is read when it is one leading
