@@ -3446,6 +3446,7 @@ fn the_tailbus_status_round_trips() {
     assert_eq!(read_tailbus_status(&p), None);
     for st in [
         TailbusStatus::On,
+        TailbusStatus::Paused,
         TailbusStatus::Off {
             reason: "the tailbus daemon isn't running".into(),
         },

@@ -70,8 +70,10 @@ pub trait Sys {
     /// Put it on tailbus too, or take it off (D126): its answers saved,
     /// its service file rewritten, and the service restarted when it
     /// runs. `Err` says why not: tailbus isn't running here, or a live
-    /// tailbus session holds its name.
-    fn set_tailbus(&mut self, name: &str, on: bool) -> Result<(), String>;
+    /// tailbus session holds its name. Put on, what to do about tailbus's
+    /// handoff limit, unless it's exempt already
+    /// ([`telchar_core::tailbus_peer::Here::exempt_advice`], #505).
+    fn set_tailbus(&mut self, name: &str, on: bool) -> Result<Option<String>, String>;
 }
 
 /// The agents in `root`, with their services in `places`.
@@ -163,12 +165,17 @@ pub fn requests_shown((running, queued): (u32, u32)) -> String {
 pub const REASON_CHARS: usize = 200;
 
 /// An agent on tailbus as its row shows it (#426): whether a running one
-/// got on, as it said, and why not; a stopped one joins when it starts.
+/// got on, as it said, and why not, or that tailbus paused it (#505); a
+/// stopped one joins when it starts.
 pub fn tailbus_shown(r: &AgentRow) -> String {
     match (&r.tailbus_status, r.running) {
         (_, false) => "tailbus when it runs".into(),
         (None, true) => "joining tailbus…".into(),
         (Some(agents::TailbusStatus::On), true) => "on tailbus".into(),
+        // Its log says what ends it, with the setting (#505).
+        (Some(agents::TailbusStatus::Paused), true) => {
+            "on tailbus, paused by tailbus's handoff limit (l: its log says what ends it)".into()
+        }
         (Some(agents::TailbusStatus::Off { reason }), true) => {
             let one_line = reason.replace(['\n', '\t'], " ");
             let mut shown: String = one_line.chars().take(REASON_CHARS).collect();
@@ -297,12 +304,13 @@ impl Sys for Agents<'_> {
         }
     }
 
-    fn set_tailbus(&mut self, name: &str, on: bool) -> Result<(), String> {
+    fn set_tailbus(&mut self, name: &str, on: bool) -> Result<Option<String>, String> {
         let layout = Layout::new(&self.root, name)?;
         let mut a = agents::load(&self.root, name)?;
         if a.tailbus == on {
-            return Ok(());
+            return Ok(None);
         }
+        let mut advice = None;
         if on {
             let here = (self.tailbus)().ok_or(
                 "tailbus isn't running here: start its daemon (tailbus service), then try again",
@@ -313,6 +321,7 @@ impl Sys for Agents<'_> {
                     here.address(name)
                 ));
             }
+            advice = here.exempt_advice(name);
         }
         a.tailbus = on;
         agents::save_answers(&layout, &a)?;
@@ -325,7 +334,7 @@ impl Sys for Agents<'_> {
             let spec = agent_service::Spec::for_agent(&a, &layout, self.user_dirs.clone())?;
             agent_service::rewrite(&self.places, &spec, self.runner, st.running)?;
         }
-        Ok(())
+        Ok(advice)
     }
 
     fn remove(&mut self, name: &str, folder: bool) -> Result<(), String> {
@@ -559,16 +568,18 @@ impl Dash {
         };
         self.note = match sys.set_tailbus(&r.name, on) {
             // Whether it got on, it says when it starts: its row shows it
-            // (#426).
-            Ok(()) if on && r.running => format!(
-                "{} joins tailbus too, restarted: its row shows whether it got on.",
-                r.name
+            // (#426). Then what to do about tailbus's handoff limit (#505).
+            Ok(advice) if on => format!(
+                "{} joins tailbus too{}: its row shows whether it got on.{}",
+                r.name,
+                if r.running {
+                    ", restarted"
+                } else {
+                    " when it starts"
+                },
+                advice.map(|a| format!(" {a}")).unwrap_or_default()
             ),
-            Ok(()) if on => format!(
-                "{} joins tailbus too when it starts: its row shows whether it got on.",
-                r.name
-            ),
-            Ok(()) => format!(
+            Ok(_) => format!(
                 "{} is off tailbus{}: the local bus only.",
                 r.name,
                 if r.running { ", restarted" } else { "" }

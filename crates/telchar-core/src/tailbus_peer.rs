@@ -1101,11 +1101,18 @@ fn looks_like_a_name_line(lower: &str) -> bool {
 
 /// tailbus on this machine, as `telchar headless` finds it (D126): its
 /// daemon answers, this machine's name on it, and the names live tailbus
-/// sessions hold here now.
+/// sessions hold here now; its daemon's version and the agents its handoff
+/// limit leaves alone (#505), as `tailbus status` says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Here {
     pub machine: String,
     pub live: Vec<String>,
+    /// The daemon's version (`1.1.0`), from `tailbus status`'s first line.
+    pub version: Option<String>,
+    /// The agents `tailbus status` marks "exempt from the handoff limit"
+    /// ([`exempt_of`]). Only agents the daemon knows are listed, so one
+    /// missing from it may still be in `handoff_limit_exempt`.
+    pub exempt: Vec<String>,
 }
 
 impl Here {
@@ -1118,6 +1125,97 @@ impl Here {
     pub fn taken(&self, name: &str) -> bool {
         self.live.iter().any(|n| n == name)
     }
+
+    /// Whether this tailbus has `handoff_limit_exempt` (#505): its daemon
+    /// is [`EXEMPT_SINCE`] or later. `false` when its version can't be read.
+    pub fn can_exempt(&self) -> bool {
+        self.version
+            .as_deref()
+            .and_then(parse_version)
+            .is_some_and(|v| v >= EXEMPT_SINCE)
+    }
+
+    /// What `telchar headless` tells the person setting up agent `name` on
+    /// tailbus about tailbus's handoff limit (#505), which pauses an agent
+    /// nobody types in: `None` when `tailbus status` marks it exempt
+    /// already; the line to add and the restart command when this tailbus
+    /// has the setting; else that the setting needs [`EXEMPT_SINCE`].
+    /// Telchar never edits tailbus's config itself.
+    pub fn exempt_advice(&self, name: &str) -> Option<String> {
+        if self.exempt.iter().any(|n| n == name) {
+            return None;
+        }
+        if self.can_exempt() {
+            return Some(format!(
+                "{HANDOFF_LIMIT} Exempt {name}: add {} to tailbus's config.toml on this machine (or add \"{name}\" to that list if it's there), then run `{RESTART}` to restart tailbus's daemon.",
+                exempt_line(name)
+            ));
+        }
+        Some(format!(
+            "{HANDOFF_LIMIT} Exempting it needs tailbus {}.{}.{} or later{}: update tailbus, then add {} to its config.toml on this machine and run `{RESTART}`.",
+            EXEMPT_SINCE.0,
+            EXEMPT_SINCE.1,
+            EXEMPT_SINCE.2,
+            match &self.version {
+                Some(v) => format!(" (this one is {v})"),
+                None => String::new(),
+            },
+            exempt_line(name)
+        ))
+    }
+}
+
+/// The first tailbus with `handoff_limit_exempt` (#505).
+pub const EXEMPT_SINCE: (u64, u64, u64) = (1, 1, 0);
+
+/// What restarts tailbus's daemon so it reads its config again.
+pub const RESTART: &str = "tailbus service install";
+
+/// Why a headless agent on tailbus wants exempting (#505), said before the
+/// advice.
+const HANDOFF_LIMIT: &str = "tailbus pauses an agent nobody types in after a run of handoffs from other agents (its handoff limit), and keeps its messages waiting until someone types in its session, which never happens for a headless agent.";
+
+/// The line in tailbus's config.toml that exempts agent `name` from its
+/// handoff limit (#505). Only `telchar headless` and the agent's own log
+/// say it, never anything a model reads.
+pub fn exempt_line(name: &str) -> String {
+    format!("handoff_limit_exempt = [\"{name}\"]")
+}
+
+/// `MAJOR.MINOR.PATCH` (anything after the patch, such as `-rc1`, left
+/// out), or `None`.
+fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = v.trim().splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch: String = parts
+        .next()?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Some((major, minor, patch.parse().ok()?))
+}
+
+/// The daemon's version from `tailbus status`'s first line, `tailbus
+/// VERSION on MACHINE (…)`.
+pub fn version_of(status: &str) -> Option<String> {
+    let first = status.lines().next()?;
+    let (v, _) = first.strip_prefix("tailbus ")?.split_once(" on ")?;
+    parse_version(v).map(|_| v.trim().to_string())
+}
+
+/// The agents `tailbus status` marks "exempt from the handoff limit"
+/// (tailbus 1.1.0's `format::status`: a line per agent, `  NAME  STATE…,
+/// N open, exempt from the handoff limit`). tailbus documents the mark;
+/// an older tailbus never writes it, so none are found.
+pub fn exempt_of(status: &str) -> Vec<String> {
+    status
+        .lines()
+        .filter(|l| l.starts_with("  ") && l.ends_with(", exempt from the handoff limit"))
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|n| valid_name(n))
+        .map(str::to_string)
+        .collect()
 }
 
 /// This machine's name from `tailbus status`'s first line, `tailbus
@@ -1190,12 +1288,18 @@ fn look(bin: &str, args: &[&str]) -> Option<String> {
 /// daemon answers `tailbus status`; `None` otherwise.
 pub fn here() -> Option<Here> {
     let b = bin();
-    let machine = machine_of(&look(&b, &["status"])?)?;
+    let status = look(&b, &["status"])?;
+    let machine = machine_of(&status)?;
     let live = look(&b, &["peers", "--json"])
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .map(|v| live_here(&v))
         .unwrap_or_default();
-    Some(Here { machine, live })
+    Some(Here {
+        machine,
+        live,
+        version: version_of(&status),
+        exempt: exempt_of(&status),
+    })
 }
 
 /// The arguments an own reply ([`own_reply`]) may have.
@@ -1244,24 +1348,85 @@ pub fn answers(input: &Value, id: &str) -> bool {
 /// server. `Ok(None)` when the result carries no structured messages (a
 /// tailbus too old for this; see [`parse`]).
 pub async fn wait(client: &crate::mcp::Client) -> anyhow::Result<Option<Batch>> {
+    wait_for(client, WAIT_SECS).await
+}
+
+/// [`wait`], for at most `secs` seconds.
+async fn wait_for(client: &crate::mcp::Client, secs: u64) -> anyhow::Result<Option<Batch>> {
     let r = client
-        .call_raw("msg_wait", json!({"timeout": WAIT_SECS}))
+        .call_raw("msg_wait", json!({ "timeout": secs }))
         .await?;
     Ok(parse(&r))
 }
+
+/// How long a wait after a paused one waits, in seconds (#505): short, so
+/// the end of a pause is seen soon after tailbus ends it, not when a full
+/// [`WAIT_SECS`] wait runs out.
+pub const PAUSED_WAIT_SECS: u64 = 3;
 
 /// What [`wait_loop`] passes on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// A message for this session.
     Message(Box<Incoming>),
-    /// tailbus paused delivery, and why.
+    /// tailbus paused delivery, and why (its words, for a model). Passed
+    /// on for every wait that says so, about every [`pause_wait`].
     Paused(String),
+    /// A wait after a pause says it's over (#505): tailbus answered one
+    /// without a pause, with or without messages. Passed on once per
+    /// pause.
+    Resumed,
     /// A message was set aside unread ([`refusal`]): a line saying why.
     Refused(String),
     /// This tailbus sends no structured messages: the loop has stopped.
     TooOld,
 }
+
+/// How long [`wait_loop`] waits before asking again while tailbus says
+/// delivery is paused: 30 seconds. `TELCHAR_TAILBUS_PAUSE_MS` changes it
+/// (tests).
+pub fn pause_wait() -> std::time::Duration {
+    pause_wait_from(std::env::var(PAUSE_VAR).ok().as_deref())
+}
+
+/// [`pause_wait`] with `PAUSE_VAR`'s value given: never under
+/// [`PAUSE_FLOOR`], so a stray setting can't make the loop ask tailbus
+/// in a tight loop.
+pub fn pause_wait_from(var: Option<&str>) -> std::time::Duration {
+    var.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+        .map(|d| d.max(PAUSE_FLOOR))
+        .unwrap_or(std::time::Duration::from_secs(30))
+}
+
+/// The shortest [`pause_wait`] `PAUSE_VAR` can set.
+pub const PAUSE_FLOOR: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Changes [`pause_wait`] (tests).
+pub const PAUSE_VAR: &str = "TELCHAR_TAILBUS_PAUSE_MS";
+
+/// Whether the runtime marks a message of `kind` handled itself (#505),
+/// with `msg_ack`, once it's dealt with: a response, a notice, a progress
+/// note, an answer to an ask or a cancel, which ask nothing back. tailbus
+/// marks those handled when a turn ends only for a session it hears end
+/// turns (its hooks and terminals); over MCP it never hears one, so they
+/// would stay open for good. A request is marked handled by its answer,
+/// and an ask, which wants an answer, isn't.
+pub fn acked_by_runtime(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Response | Kind::Notice | Kind::Progress | Kind::Answer | Kind::Cancel
+    )
+}
+
+/// The arguments of the `msg_ack` that marks message `id` handled.
+pub fn ack_args(id: &str) -> Value {
+    json!({ "id": id })
+}
+
+/// The most one `msg_ack` is waited for (#505): a stalled tailbus never
+/// holds up the next turn, or stopping, for longer.
+pub const ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What a session is told when its tailbus is too old to take requests.
 pub const TOO_OLD: &str = "tailbus: this tailbus doesn't send messages Telchar can act on; update tailbus to take requests here.";
@@ -1291,7 +1456,13 @@ pub async fn join(
 }
 
 /// Wait for messages on MCP server `server` until `tx` closes, passing
-/// each on. A failed wait (the server restarting, the daemon away) backs
+/// each on. While tailbus says delivery is paused (its handoff limit), each
+/// wait that says so is passed on ([`Event::Paused`]) and the next waits
+/// [`pause_wait`], then asks for at most [`PAUSED_WAIT_SECS`]; the first
+/// wait after that tailbus answers without a pause is passed on as
+/// [`Event::Resumed`], before its messages, and waits are full length
+/// again (#505).
+/// A failed wait (the server restarting, the daemon away) backs
 /// off and tries again, restarting a server that's gone; a tailbus too old
 /// to send structured messages is said once ([`Event::TooOld`]), and the
 /// loop stops.
@@ -1300,8 +1471,21 @@ pub async fn wait_loop(
     server: String,
     tx: tokio::sync::mpsc::UnboundedSender<Event>,
 ) {
+    wait_loop_pausing(mcp, server, tx, pause_wait()).await
+}
+
+/// [`wait_loop`], waiting `pause` before asking again while tailbus says
+/// delivery is paused.
+pub async fn wait_loop_pausing(
+    mcp: std::sync::Arc<crate::mcp::Mcp>,
+    server: String,
+    tx: tokio::sync::mpsc::UnboundedSender<Event>,
+    pause: std::time::Duration,
+) {
     use std::time::Duration;
     let mut backoff = Duration::from_secs(1);
+    // Whether the last wait tailbus answered said it paused delivery.
+    let mut paused = false;
     loop {
         if tx.is_closed() {
             return;
@@ -1312,9 +1496,18 @@ pub async fn wait_loop(
             backoff = (backoff * 2).min(Duration::from_secs(60));
             continue;
         };
-        match wait(&c).await {
+        // While paused, short waits until one comes back without a pause.
+        let secs = if paused { PAUSED_WAIT_SECS } else { WAIT_SECS };
+        match wait_for(&c, secs).await {
             Ok(Some(batch)) => {
                 backoff = Duration::from_secs(1);
+                // The pause is over: said before what came with it.
+                if paused && batch.paused.is_none() {
+                    paused = false;
+                    if tx.send(Event::Resumed).is_err() {
+                        return;
+                    }
+                }
                 for why in batch.refused {
                     if tx.send(Event::Refused(why)).is_err() {
                         return;
@@ -1326,8 +1519,9 @@ pub async fn wait_loop(
                     }
                 }
                 if let Some(why) = batch.paused {
+                    paused = true;
                     let _ = tx.send(Event::Paused(why));
-                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    tokio::time::sleep(pause).await;
                 }
             }
             Ok(None) => {

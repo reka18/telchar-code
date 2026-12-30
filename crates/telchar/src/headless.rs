@@ -227,7 +227,7 @@ fn not_on_tailbus(status: Option<&Path>, why: &str) {
 
 /// Write the agent's status on tailbus at `status` (#426), when it has
 /// one; a failure is logged, never fatal.
-fn said_tailbus(status: Option<&Path>, st: &telchar_core::agents::TailbusStatus) {
+pub(crate) fn said_tailbus(status: Option<&Path>, st: &telchar_core::agents::TailbusStatus) {
     if let Some(p) = status {
         if let Err(e) = telchar_core::agents::write_tailbus_status(p, st) {
             log(format!("couldn't note whether it's on tailbus: {e}"));
@@ -611,10 +611,14 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
     let route = match (tailbus_rx, &opener.tailbus) {
         (Some(rx), Some(t)) => Some(crate::headless_msg::route_tailbus(
             rx,
-            t.asks.clone(),
+            t.clone(),
             cancels.clone(),
             called_off,
             work_tx.clone(),
+            crate::headless_msg::PauseNote {
+                name: name.clone(),
+                status: opts.tailbus_status.clone(),
+            },
         )),
         _ => None,
     };

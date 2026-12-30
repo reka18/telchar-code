@@ -26,6 +26,18 @@ answers "ok NAME".
 With $FAKE_TAILBUS_HOP set, msg_send's input schema lists a `hop`
 argument, as a tailbus that carries a chain's hop count would (D125).
 
+While the file $FAKE_TAILBUS_PAUSE_FILE exists, msg_wait and msg_recv
+hand out nothing and say delivery is paused, as tailbus does when its
+handoff limit holds an agent (#505): the text its `paused` field holds
+too. Messages wait until the file is gone.
+
+msg_ack answers "ok msg_ack", as any other call does; the test reads the
+log for it.
+
+A tool named in $FAKE_TAILBUS_STALL (comma-separated) is logged, then
+answered only after 30 seconds, as a stalled tailbus would; nothing else
+is answered meanwhile, and it exits if the program that started it does.
+
 With $FAKE_TAILBUS_NEED_DAEMON set, it looks for the daemon as tailbus
 does (#426): `bus.sock` in $TAILBUS_HOME (or $ACRBUS_HOME), else
 $XDG_STATE_HOME/tailbus, else ~/.local/state/tailbus, by its own
@@ -41,9 +53,16 @@ ON_ASK = os.environ.get("FAKE_TAILBUS_ON_ASK")
 ASK_DELAY = float(os.environ.get("FAKE_TAILBUS_ASK_DELAY", "0"))
 LATER = os.environ.get("FAKE_TAILBUS_LATER")
 FAIL = set(filter(None, os.environ.get("FAKE_TAILBUS_FAIL", "").split(",")))
+STALL = set(filter(None, os.environ.get("FAKE_TAILBUS_STALL", "").split(",")))
 HOP = bool(os.environ.get("FAKE_TAILBUS_HOP"))
 ANSWER_FROM = os.environ.get("FAKE_TAILBUS_ANSWER_FROM")
 NEED_DAEMON = bool(os.environ.get("FAKE_TAILBUS_NEED_DAEMON"))
+PAUSE_FILE = os.environ.get("FAKE_TAILBUS_PAUSE_FILE")
+# tailbus's own words for a paused agent (bus.rs `paused`, 1.1.0).
+PAUSED = ("tailbus has paused your messages. Other agents' messages have reached you 6 times "
+          "in a row without your user typing in this session, so new ones wait until your user "
+          "does. Don't wait for replies now: finish what you're doing and tell your user where "
+          "things stand.")
 
 def tailbus_home():
     for k in ("TAILBUS_HOME", "ACRBUS_HOME"):
@@ -116,11 +135,23 @@ for line in sys.stdin:
     elif method == "tools/call":
         name, args = m["params"]["name"], m["params"].get("arguments", {})
         log({"call": name, "args": args})
+        if name in STALL:
+            # Gone with the program that started it, not left behind.
+            parent = os.getppid()
+            for _ in range(300):
+                if os.getppid() != parent:
+                    sys.exit(0)
+                time.sleep(0.1)
         if NEED_DAEMON and not os.path.exists(SOCK):
             text = "the tailbus daemon isn't running (No such file or directory (os error 2) at %s). Start it with `tailbus service install`, or run `tailbus daemon`." % SOCK
             send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": text}]}})
         elif name in FAIL:
             send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": "failed " + name}]}})
+        elif name in ("msg_wait", "msg_recv") and PAUSE_FILE and os.path.exists(PAUSE_FILE):
+            result = {"content": [{"type": "text", "text": PAUSED}]}
+            if not TEXT_ONLY:
+                result["structuredContent"] = {"messages": [], "paused": PAUSED}
+            send({"jsonrpc": "2.0", "id": mid, "result": result})
         elif name in ("msg_wait", "msg_recv"):
             msgs = take()
             if not msgs and name == "msg_wait":
