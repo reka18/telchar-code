@@ -8814,26 +8814,77 @@ mod tests {
         }
     }
 
+    /// Whether work that took `full` grew faster than its input, when a
+    /// quarter of the input took `quarter`: linear work takes 4 times as
+    /// long, quadratic work 16 times.
+    fn outgrows(full: std::time::Duration, quarter: std::time::Duration) -> bool {
+        full > quarter * 8
+    }
+
+    /// Fails when `run(n)` takes longer than 500 ms and also grows faster
+    /// than its input: on a slow machine only the growth tells (#499). Ten
+    /// seconds fails whatever the growth. The best of three runs counts, and
+    /// the two sizes take turns, so a stall doesn't fall on one of them.
+    fn assert_scales(what: &str, n: usize, run: impl Fn(usize)) {
+        use std::time::{Duration, Instant};
+        let time = |n| {
+            let start = Instant::now();
+            run(n);
+            start.elapsed()
+        };
+        let (mut full, mut quarter) = (Duration::MAX, Duration::MAX);
+        for _ in 0..3 {
+            full = full.min(time(n));
+            if full < Duration::from_millis(500) {
+                return;
+            }
+            quarter = quarter.min(time(n / 4));
+        }
+        assert!(
+            full < Duration::from_secs(10) && !outgrows(full, quarter),
+            "{what}: {full:?} at {n}, {quarter:?} at a quarter of it"
+        );
+    }
+
     #[test]
     fn oc_scan_adversarial_input_in_bounded_time() {
-        let inputs = [
-            format!("x[a]{}", "=]".repeat(32_000)),
-            "a[\n".repeat(21_000),
-            format!("case x in {}", "[$(:)".repeat(10_000)),
-            format!(
-                "{}echo {}{}",
-                "{ ".repeat(31),
-                "a[] ".repeat(15_000),
-                "; }".repeat(31)
-            ),
-            format!("cat <<E\n{}E\n", "x\\\n".repeat(20_000)),
-            format!("cat <<E\n{}x\nE\n", "\\".repeat(60_000)),
+        type Input = fn(usize) -> String;
+        let inputs: [(&str, usize, Input); 6] = [
+            ("x[a]=]", 32_000, |n| format!("x[a]{}", "=]".repeat(n))),
+            ("a[", 21_000, |n| "a[\n".repeat(n)),
+            ("case [$(:)", 10_000, |n| {
+                format!("case x in {}", "[$(:)".repeat(n))
+            }),
+            ("a[] in groups", 15_000, |n| {
+                format!(
+                    "{}echo {}{}",
+                    "{ ".repeat(31),
+                    "a[] ".repeat(n),
+                    "; }".repeat(31)
+                )
+            }),
+            ("here-document lines", 20_000, |n| {
+                format!("cat <<E\n{}E\n", "x\\\n".repeat(n))
+            }),
+            ("here-document backslashes", 60_000, |n| {
+                format!("cat <<E\n{}x\nE\n", "\\".repeat(n))
+            }),
         ];
-        for input in inputs {
-            let start = std::time::Instant::now();
-            let _ = scan(&input);
-            assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        for (what, n, input) in inputs {
+            // A longer input would be refused unread.
+            assert!(input(n).len() <= MAX_INPUT, "{what}");
+            assert_scales(what, n, |n| {
+                let _ = scan(&input(n));
+            });
         }
+    }
+
+    #[test]
+    fn only_work_that_grows_faster_than_its_input_outgrows_it() {
+        let ms = std::time::Duration::from_millis;
+        assert!(!outgrows(ms(4_000), ms(1_000)));
+        assert!(!outgrows(ms(6_000), ms(1_000)));
+        assert!(outgrows(ms(16_000), ms(1_000)));
     }
 
     /// Analyzes `src` and fails unless it finishes within `limit`.
