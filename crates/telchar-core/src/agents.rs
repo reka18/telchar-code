@@ -2728,7 +2728,7 @@ pub fn agents_md(a: &Answers, layout: &Layout) -> String {
             name = a.name,
         ));
     }
-    out.push_str("\n## Builds\n\n- Build caches are set up for your shell commands: Go, Cargo, npm, pip, uv and Maven keep theirs in Telchar's scratch folder, through the variables your commands get (`GOPATH`, `GOCACHE`, `CARGO_HOME`, `npm_config_cache`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `MAVEN_OPTS`). `HOME=` in front of a command isn't needed: don't add it.\n");
+    out.push_str("\n## Builds\n\n- Build caches are set up for your shell commands: Go, npm, pip, uv and Maven keep theirs in Telchar's own caches folder, through the variables your commands get (`GOPATH`, `GOMODCACHE`, `GOCACHE`, `npm_config_cache`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `MAVEN_OPTS`). `HOME=` in front of a command isn't needed: don't add it.\n");
     out.push_str("\n## Commits\n\n");
     if a.git.signoff {
         out.push_str("- Sign off every commit: `git commit -s`.\n");

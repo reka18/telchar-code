@@ -7,9 +7,9 @@
 //! runs with a policy the kernel enforces:
 //!
 //! - **writes** only to the project, the session's own temp folder
-//!   (`TMPDIR`), Telchar's scratch and tool-output folders (where the
-//!   package caches are, by default: [`crate::build_caches`]),
-//!   `sandbox.write`, and the folders approved for that command;
+//!   (`TMPDIR`), Telchar's scratch and tool-output folders, its own
+//!   package caches' folders ([`crate::build_caches`]), `sandbox.write`,
+//!   and the folders approved for that command;
 //! - **reads** everywhere but the protected paths: the secret-file guards'
 //!   folders and files ([`crate::permission::secret_guards`], tailbus's
 //!   store among them), Telchar's own key and runtime files, and what a
@@ -105,8 +105,8 @@ pub struct Settings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caches {
     /// The default: in Telchar's own folder, through the tools' variables
-    /// ([`crate::build_caches`]); a `CARGO_TARGET_DIR` you set stays
-    /// writable.
+    /// ([`crate::build_caches`]); a cache folder your own variable names,
+    /// and a `CARGO_TARGET_DIR` you set, stay writable.
     Telchar,
     /// `true`: your own caches are writable ([`cache_dirs`]), and commands
     /// get no cache variables, as before D129.
@@ -490,6 +490,83 @@ pub fn cache_dirs() -> Vec<PathBuf> {
         None => out.push(home.join(".cache").join("go-build")),
     }
     out
+}
+
+/// The cache folders your own variables name, in the command's
+/// environment (`env` when the session sets one, else Telchar's; see
+/// [`crate::build_caches::your_dirs`]), by their real paths: each that
+/// isn't too broad (see [`too_broad`]), protected, or holding something
+/// protected, and in a headless agent nothing in its home, which its
+/// commands never write.
+pub fn your_cache_dirs(
+    env: Option<&std::collections::BTreeMap<String, String>>,
+    protected: &[String],
+) -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let real_home = canonical(&home);
+    let agent = crate::build_caches::in_agent();
+    let get = crate::build_caches::env_reader(env);
+    crate::build_caches::your_dirs(&get, &home)
+        .into_iter()
+        .map(|d| canonical(&d))
+        .filter(|d| {
+            let s = d.display().to_string();
+            !too_broad(d, Some(&real_home))
+                && !protected.iter().any(|p| covers(p, &s))
+                && !reaches_any(protected, &s)
+                && !(agent && d.starts_with(&real_home))
+        })
+        .collect()
+}
+
+/// The folders to offer when the sandbox refused a write to `path`, whose
+/// nearest folder is `folder`: `folder`, but for a write in Cargo's
+/// caches (its `registry` or `git` folder, or its lock files, in
+/// `CARGO_HOME` from the command's environment `env`, else `~/.cargo`),
+/// both its `registry` and `git` folders, so one answer covers a build
+/// (Cargo goes on without its lock files when it can't write them), and
+/// never its whole home, which holds its config and `bin`.
+pub fn offer_folders(
+    path: &Path,
+    folder: &Path,
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> Vec<PathBuf> {
+    let get = crate::build_caches::env_reader(env);
+    let cargo = get("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cargo")));
+    if let Some(cargo) = cargo.map(|c| canonical(&c)) {
+        let path = canonical(path);
+        let caches = [cargo.join("registry"), cargo.join("git")];
+        let locks = [".package-cache", ".package-cache-mutate", ".global-cache"];
+        if caches.iter().any(|c| path.starts_with(c)) || locks.iter().any(|l| path == cargo.join(l))
+        {
+            return caches.to_vec();
+        }
+    }
+    vec![folder.to_path_buf()]
+}
+
+/// Make the offered folders that are missing (Cargo's `registry` and
+/// `git` before its first download: Landlock grants only folders that
+/// exist), each only when the folder it goes in is a real folder of this
+/// user's, and never through a symlink.
+pub fn make_offered(folders: &[PathBuf]) {
+    for f in folders {
+        if std::fs::symlink_metadata(f).is_ok() {
+            continue;
+        }
+        let parent_real = f.parent().is_some_and(|p| {
+            std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        });
+        if parent_real {
+            crate::build_caches::make_dir(f);
+        }
+    }
 }
 
 /// A `CARGO_TARGET_DIR` set for every build, when absolute.
@@ -1111,6 +1188,14 @@ pub fn policy(inp: &Inputs<'_>) -> std::io::Result<Policy> {
     let tmpdir = session_tmp(inp.session_id)?;
     let mut write = write_folders(inp, &tmpdir);
     let (mut protected, readable) = protected(inp.rules);
+    if inp.settings.caches() == Caches::Telchar {
+        for d in your_cache_dirs(inp.env, &protected) {
+            if !write.iter().any(|w| d.starts_with(w)) {
+                write.retain(|w| !w.starts_with(&d));
+                write.push(d);
+            }
+        }
+    }
     let mut sockets = agent_sockets(inp.env);
     // GPG's homes: those the command line sets that the sandbox can give
     // GPG (the others get nothing), then the environment's. A home inside
@@ -1220,8 +1305,14 @@ fn write_folders(inp: &Inputs<'_>, tmpdir: &Path) -> Vec<PathBuf> {
                 add(c);
             }
         }
-        // Where you send builds isn't a package cache.
+        // Telchar's own tools' folders (never `caches/` itself), and
+        // where you send builds, which isn't a package cache. The cache
+        // folders your own variables name are added in [`policy`], where
+        // the protected paths are known.
         Caches::Telchar => {
+            for d in crate::build_caches::prepare(&crate::build_caches::root()) {
+                add(d);
+            }
             if let Some(t) = cargo_target_dir() {
                 add(t);
             }
@@ -1503,7 +1594,8 @@ pub fn refusals(
 
 /// The first refusal in `output` that isn't GPG's (see [`refusals`]).
 fn other_refusal(output: &str, cwd: &Path, policy: &Policy) -> Option<Refusal> {
-    for line in output.lines() {
+    let lines: Vec<&str> = output.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
         let lower = line.to_ascii_lowercase();
         if !(lower.contains("operation not permitted")
             || lower.contains("permission denied")
@@ -1511,9 +1603,26 @@ fn other_refusal(output: &str, cwd: &Path, policy: &Policy) -> Option<Refusal> {
         {
             continue;
         }
-        let reals: Vec<PathBuf> = path_candidates(line)
+        let words = |l: &str| -> Vec<String> {
+            path_candidates(l)
+                .into_iter()
+                .filter(|c| !ignored_refusal(c))
+                .collect()
+        };
+        // An error that names its path a line or two above its cause,
+        // as Cargo's does (`failed to create directory `…``, `Caused
+        // by:`, `Operation not permitted`).
+        let mut found = words(line);
+        if found.is_empty() {
+            found = lines[i.saturating_sub(3)..i]
+                .iter()
+                .rev()
+                .map(|l| words(l))
+                .find(|w| !w.is_empty())
+                .unwrap_or_default();
+        }
+        let reals: Vec<PathBuf> = found
             .into_iter()
-            .filter(|c| !ignored_refusal(c))
             .map(|c| {
                 let p = Path::new(&c);
                 if p.is_absolute() {

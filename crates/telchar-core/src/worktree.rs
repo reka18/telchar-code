@@ -488,11 +488,11 @@ fn run_start(
         let caches = sandbox
             .as_ref()
             .and_then(|(settings, _)| crate::build_caches::root_for(settings));
-        let set = |k: &str| std::env::var_os(k).is_some();
+        let get = |k: &str| std::env::var(k).ok();
         command.envs(crate::tool::shell::sandboxed_env(
             p,
             caches.as_deref(),
-            &set,
+            &get,
         ));
     }
     #[cfg(target_os = "linux")]

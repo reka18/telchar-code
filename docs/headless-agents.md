@@ -426,18 +426,21 @@ are unique.
 
 Its commands keep package caches where every session's do
 ([Package caches](sandbox.md#package-caches), [D129](decisions/d129.md)):
-in `caches/` in Telchar's scratch folder, which for an agent is in its
-home (`home/.local/share/telchar/tmp/caches`), kept between requests.
-Its commands get the variables that put each tool's cache there (`GOPATH`
-and `GOCACHE`, `CARGO_HOME`, `npm_config_cache`, `PIP_CACHE_DIR`,
+in Telchar's own `caches/` folder, which for an agent is in its home
+(`home/.local/share/telchar/caches`), kept between requests. Its
+commands get the variables that put each tool's cache there (`GOPATH`,
+`GOMODCACHE` and `GOCACHE`, `npm_config_cache`, `PIP_CACHE_DIR`,
 `UV_CACHE_DIR` and the rest), so builds work with no `HOME=` in front of
 them, and the agent's own `AGENTS.md` says so once its answers are saved
 again. Nothing else in its home becomes writable, and `"caches": true`
-changes nothing for an agent: its own caches are in its home.
+counts as unset for an agent.
 
-A `cargo` that rustup runs finds no toolchain in an agent, since
-`RUSTUP_HOME` follows its `HOME`; a `cargo` installed on its own (such as
-Homebrew's) works.
+Cargo stays where it is, in the agent's home, so a Cargo build that has
+to download crates is refused in an agent: the folders it would be
+offered are in its home, which no answer opens. A `cargo` that rustup
+runs finds no toolchain in an agent either, since `RUSTUP_HOME` follows
+its `HOME`; a `cargo` installed on its own (such as Homebrew's) works for
+builds that download nothing.
 
 ## Its answers: `agent.json`
 

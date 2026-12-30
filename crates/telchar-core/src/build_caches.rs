@@ -2,71 +2,85 @@
 //! ([D129](../../../docs/decisions/d129.md), #483).
 //!
 //! Commands don't write your package caches (as in Claude Code's
-//! sandbox). Telchar keeps its own instead: each sandboxed command (the
-//! `shell` tool's, background jobs, command templates' `` !`cmd` `` and
-//! `worktree.start`) gets the variables that put a tool's cache in
-//! `caches/` in Telchar's scratch folder ([`crate::paths::tmp_dir`]),
-//! which commands may write already. One folder serves every project and
-//! session, kept between them, as your own caches are; [`sweep`] keeps it
-//! under [`LIMIT`].
+//! sandbox). Telchar keeps its own instead, in `caches/` in its data
+//! folder ([`root`]): each sandboxed command (the `shell` tool's,
+//! background jobs, command templates' `` !`cmd` `` and `worktree.start`)
+//! gets the variables that put a tool's cache in a folder of its own there
+//! ([`TOOLS`]), and may write those folders, not `caches/` itself.
 //!
-//! - A variable already in the command's environment (yours, the
-//!   session's, or a plugin's) wins, and one the command line sets
-//!   replaces it as any inherited variable does.
+//! - **What Telchar does on disk:** it makes `caches/` and the tools'
+//!   folders when they're missing ([`prepare`]), never through a symlink,
+//!   and nothing else: it never reads, changes or removes what's in them.
+//!   One that isn't a real folder is left out, with its variables.
+//! - **A variable you set wins** ([`command_vars`]), and the folder it
+//!   names stays writable ([`your_dirs`]); one written out as the tool's
+//!   default counts as unset.
 //! - Only sandboxed commands get them: Telchar's own environment doesn't
 //!   change, so nothing else it starts sees them.
 //! - `"sandbox": {"caches": true}` keeps your own caches writable and sets
 //!   no variables; `false` does neither ([`crate::sandbox::Caches`]).
 //!
-//! Cargo's home holds its config and credentials as well as its caches:
-//! Telchar's Cargo home reads yours, never copying or changing them
-//! ([`cargo_home`]). Gradle's home holds init scripts and properties too,
-//! and nothing reads them from elsewhere, so it isn't moved: a Gradle
-//! build is refused and offered `~/.gradle`.
+//! Cargo and Gradle aren't moved: their homes hold their config too. A
+//! build that has to download is refused and offered the folder
+//! ([`crate::sandbox::offer_folders`]: for Cargo, its registry and git
+//! folders in one answer).
 
 use std::path::{Path, PathBuf};
 
-/// What each variable is set to, in the caches' folder: Go's `GOPATH`
-/// (its module cache and checksum database, and where `go install`
-/// puts programs) and build cache, mage's compiled magefiles, npm's cache,
-/// Corepack's downloads, pnpm's store and cache (pnpm 11 and later read
-/// `pnpm_config_*`; npm warns about pnpm's names in `npm_config_*`),
-/// pip's and uv's caches,
-/// Cargo's home (see [`cargo_home`]), and Maven's local repository (as
-/// `MAVEN_OPTS`, only when that isn't set, and the folder's path has no
-/// spaces).
-pub const VARS: &[(&str, &str)] = &[
-    ("GOPATH", "go"),
-    ("GOCACHE", "go-build"),
-    ("MAGEFILE_CACHE", "mage"),
-    ("npm_config_cache", "npm"),
-    ("COREPACK_HOME", "corepack"),
-    ("pnpm_config_store_dir", "pnpm-store"),
-    ("pnpm_config_cache_dir", "pnpm"),
-    ("PIP_CACHE_DIR", "pip"),
-    ("UV_CACHE_DIR", "uv"),
-    ("CARGO_HOME", "cargo"),
-    ("MAVEN_OPTS", "maven"),
-];
-
-/// Cargo's files in its home that are yours, not cache: its config and
-/// credentials (and their names before Cargo 1.39).
-pub const CARGO_OWN: &[&str] = &["config.toml", "config", "credentials.toml", "credentials"];
-
-/// The most the caches' folder may hold before [`sweep`] trims it.
-pub const LIMIT: u64 = 20 * 1024 * 1024 * 1024;
-
-/// The caches' folder in the scratch folder `tmp`.
-pub fn root_in(tmp: &Path) -> PathBuf {
-    tmp.join("caches")
+/// A tool's variable, its folder in `caches/`, and the folder in that
+/// the variable names (empty: the folder itself).
+pub struct Tool {
+    pub var: &'static str,
+    pub dir: &'static str,
+    pub sub: &'static str,
 }
 
-/// The caches' folder for commands under `settings`: in Telchar's scratch
-/// folder by default, `None` when `sandbox.caches` is set
+const fn tool(var: &'static str, dir: &'static str, sub: &'static str) -> Tool {
+    Tool { var, dir, sub }
+}
+
+/// The variables a sandboxed command gets: Go's `GOPATH` (its checksum
+/// database), `GOMODCACHE` and `GOCACHE`, mage's compiled magefiles,
+/// npm's cache, Corepack's downloads, pnpm's store and cache (pnpm 11
+/// and later read `pnpm_config_*`; npm warns about pnpm's names in
+/// `npm_config_*`), pip's and uv's caches, and Maven's local repository
+/// (as `MAVEN_OPTS`, only when the folder's path has no spaces).
+pub const TOOLS: &[Tool] = &[
+    tool("GOPATH", "go", ""),
+    tool("GOMODCACHE", "go", "pkg/mod"),
+    tool("GOCACHE", "go-build", ""),
+    tool("MAGEFILE_CACHE", "mage", ""),
+    tool("npm_config_cache", "npm", ""),
+    tool("COREPACK_HOME", "corepack", ""),
+    tool("pnpm_config_store_dir", "pnpm-store", ""),
+    tool("pnpm_config_cache_dir", "pnpm", ""),
+    tool("PIP_CACHE_DIR", "pip", ""),
+    tool("UV_CACHE_DIR", "uv", ""),
+    tool("MAVEN_OPTS", "maven", ""),
+];
+
+/// The tools' folders in `caches/`, each once.
+pub fn dirs() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for t in TOOLS {
+        if !out.contains(&t.dir) {
+            out.push(t.dir);
+        }
+    }
+    out
+}
+
+/// The caches' folder: `caches/` in Telchar's data folder, which commands
+/// can't write (only the tools' folders in it).
+pub fn root() -> PathBuf {
+    crate::paths::data_dir().join("caches")
+}
+
+/// The caches' folder for commands under `settings`: [`root`] by
+/// default, `None` when `sandbox.caches` is set
 /// ([`crate::sandbox::Caches`]).
 pub fn root_for(settings: &crate::sandbox::Settings) -> Option<PathBuf> {
-    (settings.caches() == crate::sandbox::Caches::Telchar)
-        .then(|| root_in(&crate::paths::tmp_dir()))
+    (settings.caches() == crate::sandbox::Caches::Telchar).then(root)
 }
 
 /// Whether this Telchar runs as a headless agent ([`crate::agents::running`])
@@ -86,212 +100,280 @@ pub fn is_agent(me: Option<&crate::agents::Layout>, home: Option<&Path>) -> bool
     }
 }
 
-/// Whether `is_set` says the command's environment sets `k`: npm and pnpm
-/// read their `npm_config_*` and `pnpm_config_*` variables in either
-/// case, and pnpm 10 and older read its settings as `npm_config_*`.
-fn set(k: &str, is_set: &dyn Fn(&str) -> bool) -> bool {
+/// Whether `p` is a real folder of this user's: not a symlink, not
+/// writable by others.
+fn real_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| {
+        if !m.is_dir() || m.file_type().is_symlink() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid has no preconditions.
+            m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0
+        }
+        #[cfg(not(unix))]
+        true
+    })
+}
+
+/// Make `p` (0700) when it's missing, never through a symlink (`mkdir`
+/// doesn't follow one), and say whether it is then a real folder of this
+/// user's. Another process making it meanwhile is fine.
+pub(crate) fn make_dir(p: &Path) -> bool {
+    if std::fs::symlink_metadata(p).is_err() {
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        if let Err(e) = b.create(p) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return false;
+            }
+        }
+    }
+    real_dir(p)
+}
+
+/// The tools' folders in `root` that commands may use, by their real
+/// paths: Telchar's data folder when missing, then `root` and each
+/// tool's folder are made when missing ([`make_dir`]); one that isn't a
+/// real folder of this user's (a symlink, a file) is left out, and when
+/// `root` isn't, all are. Nothing in them is read or changed.
+pub fn prepare(root: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+        return Vec::new();
+    };
+    // Telchar's own data folder, which commands can't write, made as
+    // Telchar makes it anyway: its real path.
+    if std::fs::symlink_metadata(parent).is_err() {
+        let _ = crate::paths::private_dir(parent);
+    }
+    let Ok(parent) = parent.canonicalize() else {
+        return Vec::new();
+    };
+    let root = parent.join(name);
+    if !make_dir(&root) {
+        return Vec::new();
+    }
+    dirs()
+        .into_iter()
+        .map(|d| root.join(d))
+        .filter(|d| make_dir(d))
+        .collect()
+}
+
+/// [`prepare`]'s folder for tool folder `dir`, when it's ready.
+fn ready_dir(ready: &[PathBuf], dir: &str) -> Option<PathBuf> {
+    ready
+        .iter()
+        .find(|p| p.file_name().is_some_and(|n| n == dir))
+        .cloned()
+}
+
+/// Tool variable `k`'s value in the environment `get` reads, when set and
+/// not empty; npm and pnpm read their `npm_config_*` and `pnpm_config_*`
+/// variables in either case, and pnpm 10 and older read its settings as
+/// `npm_config_*`.
+fn value(k: &str, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let found = |k: &str| get(k).filter(|v| !v.is_empty());
+    if let Some(v) = found(k) {
+        return Some(v);
+    }
     let rest = k
         .strip_prefix("npm_config_")
-        .or_else(|| k.strip_prefix("pnpm_config_"));
-    is_set(k)
-        || rest.is_some_and(|rest| {
-            ["npm_config_", "NPM_CONFIG_", "pnpm_config_", "PNPM_CONFIG_"]
-                .iter()
-                .any(|pre| {
-                    let r = if pre.starts_with(char::is_uppercase) {
-                        rest.to_uppercase()
-                    } else {
-                        rest.to_string()
-                    };
-                    is_set(&format!("{pre}{r}"))
-                })
+        .or_else(|| k.strip_prefix("pnpm_config_"))?;
+    ["npm_config_", "NPM_CONFIG_", "pnpm_config_", "PNPM_CONFIG_"]
+        .iter()
+        .find_map(|pre| {
+            let r = if pre.starts_with(char::is_uppercase) {
+                rest.to_uppercase()
+            } else {
+                rest.to_string()
+            };
+            found(&format!("{pre}{r}"))
         })
 }
 
-/// The variables a sandboxed command gets for the caches' folder `root`
-/// (`None`: none), leaving out each that `is_set` says its environment
-/// sets already. The scratch folder is made when missing, so the sandbox
-/// can grant it, and so is Telchar's Cargo home when the command gets it
-/// ([`cargo_home`]).
-pub fn command_vars(root: Option<&Path>, is_set: &dyn Fn(&str) -> bool) -> Vec<(String, String)> {
-    let yours = dirs::home_dir().map(|h| h.join(".cargo"));
-    command_vars_in(root, yours.as_deref(), is_set)
+/// Where tool variable `k` puts its cache by default, in home `home`
+/// (Go's module cache for a `GOPATH` of `gopath`); `None` for one that
+/// isn't a path.
+fn default_of(k: &str, home: &Path, gopath: &Path) -> Option<PathBuf> {
+    let mac = cfg!(target_os = "macos");
+    let caches = if mac {
+        home.join("Library/Caches")
+    } else {
+        home.join(".cache")
+    };
+    Some(match k {
+        "GOPATH" => home.join("go"),
+        "GOMODCACHE" => gopath.join("pkg/mod"),
+        "GOCACHE" => caches.join("go-build"),
+        "MAGEFILE_CACHE" => home.join(".magefile"),
+        "npm_config_cache" => home.join(".npm"),
+        "COREPACK_HOME" => home.join(".cache/node/corepack"),
+        "pnpm_config_store_dir" if mac => home.join("Library/pnpm/store"),
+        "pnpm_config_store_dir" => home.join(".local/share/pnpm/store"),
+        "pnpm_config_cache_dir" => caches.join("pnpm"),
+        "PIP_CACHE_DIR" => caches.join("pip"),
+        "UV_CACHE_DIR" => home.join(".cache/uv"),
+        _ => return None,
+    })
 }
 
-/// [`command_vars`] with your own Cargo home at `yours` (`None`: no home
-/// folder, so no Cargo home of Telchar's either).
-pub fn command_vars_in(
+/// The first folder of a `GOPATH` value.
+fn first_path(v: &str) -> PathBuf {
+    std::env::split_paths(v).next().unwrap_or_default()
+}
+
+/// What you set tool variable `k` to in the environment `get` reads, when
+/// it isn't the tool's default written out (`GOPATH=$HOME/go` is the
+/// default, and gets Telchar's folder).
+fn yours(k: &str, get: &dyn Fn(&str) -> Option<String>, home: &Path) -> Option<String> {
+    let v = value(k, get)?;
+    let gopath = value("GOPATH", get)
+        .map(|g| first_path(&g))
+        .unwrap_or_else(|| home.join("go"));
+    let path = if k == "GOPATH" {
+        first_path(&v)
+    } else {
+        PathBuf::from(&v)
+    };
+    match default_of(k, home, &gopath) {
+        Some(d)
+            if path.is_absolute()
+                && crate::sandbox::canonical(&path) == crate::sandbox::canonical(&d) =>
+        {
+            None
+        }
+        _ => Some(v),
+    }
+}
+
+/// Go's own settings file (`go env -w`): `$GOENV`, else `go/env` in the
+/// user's config folder; `None` when `GOENV` is `off`.
+fn go_env_file(get: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    match get("GOENV").filter(|v| !v.is_empty()) {
+        Some(v) if v == "off" => None,
+        Some(v) => Some(PathBuf::from(v)),
+        None => dirs::config_dir().map(|c| c.join("go/env")),
+    }
+}
+
+/// `key`'s value in Go's settings file `file`, when it sets one.
+fn go_env(file: Option<&Path>, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(file?).ok()?;
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == key)
+            .then(|| v.trim().trim_matches('"').to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+/// The variables a sandboxed command gets for the caches' folder `root`
+/// (`None`: none), in the environment `get` reads (the command's: the
+/// session's, else Telchar's), with home `home`:
+///
+/// - each tool's variable pointing into its folder, for the tools whose
+///   folder [`prepare`] made, but where you set the variable yourself
+///   ([`yours`]);
+/// - `GOMODCACHE` with `GOPATH`, so Go's module cache goes there even
+///   when `go env -w` set another (a `GOMODCACHE` you set wins; so does a
+///   `GOPATH` of yours, and then neither is set);
+/// - `GOBIN`, with `GOPATH`, as the folder `go install` used before
+///   (yours, from your environment or `go env -w`, else your `GOPATH`'s
+///   `bin`), so a program goes where your terminal finds it, or is refused
+///   and offered as before.
+pub fn command_vars(
     root: Option<&Path>,
-    yours: Option<&Path>,
-    is_set: &dyn Fn(&str) -> bool,
+    get: &dyn Fn(&str) -> Option<String>,
+    home: Option<&Path>,
 ) -> Vec<(String, String)> {
-    let Some(root) = root else {
+    let (Some(root), Some(home)) = (root, home) else {
         return Vec::new();
     };
-    if let Some(tmp) = root.parent() {
-        let _ = crate::paths::private_dir(tmp);
-    }
+    let ready = prepare(root);
     // Java splits `MAVEN_OPTS` at spaces.
     let spaced = root.display().to_string().contains(char::is_whitespace);
+    let gopath_yours = yours("GOPATH", get, home).is_some();
     let mut out = Vec::new();
-    for (k, d) in VARS {
-        if set(k, is_set) || (spaced && *k == "MAVEN_OPTS") {
+    for t in TOOLS {
+        let Some(dir) = ready_dir(&ready, t.dir) else {
             continue;
-        }
-        let p = root.join(d);
-        if *k == "CARGO_HOME" && !yours.is_some_and(|y| cargo_home(&p, y).is_ok()) {
-            continue;
-        }
-        let p = p.display().to_string();
-        let v = if *k == "MAVEN_OPTS" {
-            format!("-Dmaven.repo.local={p}")
-        } else {
-            p
         };
-        out.push((k.to_string(), v));
+        if yours(t.var, get, home).is_some() {
+            continue;
+        }
+        let p = if t.sub.is_empty() {
+            dir
+        } else {
+            dir.join(t.sub)
+        };
+        let p = p.display().to_string();
+        let v = match t.var {
+            "MAVEN_OPTS" if spaced => continue,
+            "MAVEN_OPTS" => format!("-Dmaven.repo.local={p}"),
+            "GOPATH" | "GOMODCACHE" if gopath_yours => continue,
+            _ => p,
+        };
+        out.push((t.var.to_string(), v));
+    }
+    if out.iter().any(|(k, _)| k == "GOPATH") && value("GOBIN", get).is_none() {
+        let file = go_env_file(get);
+        if go_env(file.as_deref(), "GOBIN").is_none() {
+            let gopath = value("GOPATH", get)
+                .or_else(|| go_env(file.as_deref(), "GOPATH"))
+                .map(|g| first_path(&g))
+                .filter(|g| g.is_absolute())
+                .unwrap_or_else(|| home.join("go"));
+            out.push(("GOBIN".into(), gopath.join("bin").display().to_string()));
+        }
     }
     out
 }
 
-/// Make Telchar's Cargo home `dir` read your own Cargo home `yours`: each
-/// of [`CARGO_OWN`] there that exists is a symlink to yours, so Cargo
-/// reads your config and credentials (and can't change them, as commands
-/// can't write your Cargo home), and none is copied. A name that isn't
-/// that link (missing, leading elsewhere, or a file a command put there)
-/// is linked again; a folder there is left. `Err` when the folder can't
-/// be made.
-pub fn cargo_home(dir: &Path, yours: &Path) -> std::io::Result<()> {
-    crate::paths::private_dir(dir)?;
-    for name in CARGO_OWN {
-        let target = yours.join(name);
-        let link = dir.join(name);
-        let theirs = std::fs::symlink_metadata(&target).is_ok();
-        match std::fs::symlink_metadata(&link) {
-            Ok(m) if m.is_dir() => continue,
-            Ok(m) => {
-                if theirs
-                    && m.file_type().is_symlink()
-                    && std::fs::read_link(&link).is_ok_and(|t| t == target)
-                {
-                    continue;
-                }
-                std::fs::remove_file(&link)?;
-            }
-            Err(_) => {}
+/// The cache folders you point a tool at with a variable in the
+/// environment `get` reads (see [`yours`]): each stays writable, as a
+/// `CARGO_TARGET_DIR` does. A `GOPATH` gives its `pkg/mod` and
+/// `pkg/sumdb`. Only absolute ones; never `MAVEN_OPTS` (not a path).
+/// `CARGO_HOME` isn't a tool's here: Cargo asks wherever its home is. The
+/// caller leaves out one that is too broad or protected.
+pub fn your_dirs(get: &dyn Fn(&str) -> Option<String>, home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for t in TOOLS {
+        if t.var == "MAVEN_OPTS" {
+            continue;
         }
-        if theirs {
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&target, &link)?;
-        }
-    }
-    Ok(())
-}
-
-/// The caches' folder for a sweep: Telchar's, in its scratch folder.
-pub fn own_root() -> PathBuf {
-    root_in(&crate::paths::tmp_dir())
-}
-
-/// When `root` holds more than `limit` bytes, remove whole tool folders
-/// in it, the least recently changed first, until it holds less; at most
-/// once a day (a stamp file in `root` says when it last looked). What a
-/// tool needs again is fetched again. Nothing is followed through a
-/// symlink, and read-only folders (Go's module cache) are made writable
-/// first. Returns the folders removed.
-pub fn sweep(root: &Path, limit: u64) -> Vec<PathBuf> {
-    let stamp = root.join(".swept");
-    let day = std::time::Duration::from_secs(24 * 60 * 60);
-    let recent = std::fs::metadata(&stamp)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|e| e < day);
-    if recent || !root.is_dir() {
-        return Vec::new();
-    }
-    let _ = std::fs::write(&stamp, "");
-    trim(root, limit)
-}
-
-/// [`sweep`]'s trimming, now.
-pub fn trim(root: &Path, limit: u64) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut tools: Vec<(PathBuf, u64, std::time::SystemTime)> = entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| {
-            let p = e.path();
-            let changed = newest(&p);
-            (p.clone(), size(&p), changed)
-        })
-        .collect();
-    let mut total: u64 = tools.iter().map(|t| t.1).sum();
-    tools.sort_by_key(|t| t.2);
-    let mut removed = Vec::new();
-    for (p, n, _) in tools {
-        if total <= limit {
-            break;
-        }
-        writable(&p);
-        if std::fs::remove_dir_all(&p).is_ok() {
-            total = total.saturating_sub(n);
-            removed.push(p);
-        }
-    }
-    removed
-}
-
-/// Bytes under `p`, symlinks not followed.
-fn size(p: &Path) -> u64 {
-    let Ok(m) = std::fs::symlink_metadata(p) else {
-        return 0;
-    };
-    if !m.is_dir() {
-        return m.len();
-    }
-    std::fs::read_dir(p)
-        .map(|es| es.flatten().map(|e| size(&e.path())).sum())
-        .unwrap_or(0)
-}
-
-/// When `p` or an entry directly in it last changed.
-fn newest(p: &Path) -> std::time::SystemTime {
-    let time = |q: &Path| {
-        std::fs::symlink_metadata(q)
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH)
-    };
-    std::fs::read_dir(p)
-        .map(|es| es.flatten().map(|e| time(&e.path())).max())
-        .ok()
-        .flatten()
-        .unwrap_or(std::time::UNIX_EPOCH)
-        .max(time(p))
-}
-
-/// Give the owner write access to every folder under `p` (symlinks not
-/// followed), so it can be removed.
-fn writable(p: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let Ok(m) = std::fs::symlink_metadata(p) else {
-            return;
+        let Some(v) = yours(t.var, get, home) else {
+            continue;
         };
-        if !m.is_dir() {
-            return;
+        let p = if t.var == "GOPATH" {
+            first_path(&v)
+        } else {
+            PathBuf::from(v)
+        };
+        if !p.is_absolute() {
+            continue;
         }
-        let mode = m.permissions().mode();
-        if mode & 0o700 != 0o700 {
-            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode | 0o700));
+        if t.var == "GOPATH" {
+            out.push(p.join("pkg/mod"));
+            out.push(p.join("pkg/sumdb"));
+        } else {
+            out.push(p);
         }
-        if let Ok(es) = std::fs::read_dir(p) {
-            for e in es.flatten() {
-                writable(&e.path());
-            }
-        }
+    }
+    out
+}
+
+/// A reader for the environment a command gets: the session's `env` when
+/// it sets one, else Telchar's.
+pub fn env_reader(
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> impl Fn(&str) -> Option<String> + '_ {
+    move |k: &str| match env {
+        Some(e) => e.get(k).cloned(),
+        None => std::env::var(k).ok(),
     }
 }
 

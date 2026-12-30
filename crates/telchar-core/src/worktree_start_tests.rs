@@ -209,7 +209,9 @@ fn your_package_caches_are_writable_only_with_caches_true() {
     for c in &caches {
         assert!(!default.writes(&c.join("x")), "{}", c.display());
     }
-    assert!(default.writes(&crate::build_caches::own_root().join("x")));
+    // Telchar's tools' folders, not the caches' folder itself.
+    assert!(default.writes(&crate::build_caches::root().join("go/x")));
+    assert!(!default.writes(&crate::build_caches::root().join("x")));
     assert!(!default.writes(&home.join("x")));
     assert!(default.writes(&r.root.join("x")));
     if !crate::build_caches::in_agent() {
@@ -241,7 +243,7 @@ fn it_gets_the_package_caches_variables() {
     let r = repo();
     // A variable this test process sets for itself wins, as it would.
     let want = std::env::var("MAGEFILE_CACHE").unwrap_or_else(|_| {
-        crate::build_caches::own_root()
+        crate::sandbox::canonical(&crate::build_caches::root())
             .join("mage")
             .display()
             .to_string()

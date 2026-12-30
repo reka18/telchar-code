@@ -53,7 +53,8 @@ fn defaults_are_on_with_the_network_open_and_your_caches_kept_out() {
     for c in &caches {
         assert!(!p.writes(c), "{} not writable: {:?}", c.display(), p.write);
     }
-    assert!(p.writes(&crate::build_caches::own_root().join("go")));
+    assert!(p.writes(&crate::build_caches::root().join("go/x")));
+    assert!(!p.writes(&crate::build_caches::root().join("x")));
     if let Some(t) = &target {
         assert!(p.writes(t), "CARGO_TARGET_DIR stays writable");
     }

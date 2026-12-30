@@ -1175,11 +1175,6 @@ impl Session {
         }
         let tmp = paths::tmp_dir();
         let _ = std::fs::create_dir_all(&tmp);
-        // Keep the package caches commands use under their bound (D129),
-        // at most once a day, off this thread.
-        std::thread::spawn(|| {
-            crate::build_caches::sweep(&crate::build_caches::own_root(), crate::build_caches::LIMIT)
-        });
         let env_block = prompt::env_block(&prompt::Environment {
             cwd: &cwd,
             root: &loaded.root,
