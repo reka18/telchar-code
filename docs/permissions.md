@@ -407,7 +407,7 @@ it, such as `[c]d`, is computed.
 Under these checks, every command the agent runs is in an operating-system
 sandbox (Seatbelt on macOS; Landlock, seccomp and `no_new_privs` on Linux).
 It writes only to the project, its own temp folder, Telchar's scratch
-folders, the package caches and folders you approved, and it can't read the
+folders, its own package caches and folders you approved, and it can't read the
 protected secret files, whatever its command line looks like. When the
 sandbox refuses a write, Telchar offers that folder and runs the command
 again if you allow it. It is on by default, and only your own config can turn

@@ -1167,7 +1167,9 @@ impl Jobs {
                 let (prog, args) = launch(sandbox, &program(shell), args)?;
                 let mut env = command_env(sc, environment, &self.env_policy());
                 if let Some(p) = sandbox {
-                    env.extend(temp_env(p));
+                    let caches = crate::build_caches::root_for(&self.sandbox_settings());
+                    let more = sandboxed_env(p, caches.as_deref(), &|k| env.get(k).cloned());
+                    env.extend(more);
                 }
                 let req = Request::CreatePipe {
                     program: prog,
@@ -1208,7 +1210,17 @@ impl Jobs {
             }
         }
         let _ = &meta;
-        spawn(shell, sc, file, environment, &self.env_policy(), sandbox).map(Proc::Local)
+        let caches = sandbox.and_then(|_| crate::build_caches::root_for(&self.sandbox_settings()));
+        spawn(
+            shell,
+            sc,
+            file,
+            environment,
+            &self.env_policy(),
+            sandbox,
+            caches.as_deref(),
+        )
+        .map(Proc::Local)
     }
 
     /// A foreground command ended and its call has its result: the daemon
@@ -2600,14 +2612,31 @@ pub async fn run(ctx: &Ctx<'_>, input: &Value) -> Outcome {
                     jobs.environment().as_ref(),
                     &sc.cwd,
                 );
-                match offer_write(ctx, command, &path, &folder, &facts) {
+                let cargo = crate::sandbox::cargo_was_writing(&raw, &sc.cwd, &path);
+                let folders = crate::sandbox::offer_folders(
+                    &path,
+                    &folder,
+                    jobs.environment().as_ref(),
+                    cargo,
+                );
+                match offer_write(ctx, command, &path, &folders, &facts) {
                     Ok(()) => {
+                        // Only what the question named, checked again.
+                        let granted = crate::sandbox::make_offered(&folders);
+                        if granted != folders {
+                            return Ok(with(format!(
+                                "\n\nThe sandbox refused a write to {}. Writing to {} was allowed, but it isn't a folder Telchar can grant now, so the command wasn't run again.{}",
+                                path.display(),
+                                join_folders(&folders),
+                                gpg.unwrap_or_default()
+                            )));
+                        }
                         note = format!(
                             "(The sandbox refused a write to {}. Writing to {} was allowed, so the command ran again.)\n\n",
                             path.display(),
-                            folder.display()
+                            join_folders(&folders)
                         );
-                        extra.push(folder);
+                        extra.extend(folders);
                         continue;
                     }
                     Err(why) => {
@@ -2765,6 +2794,8 @@ pub struct Template {
     policy: Option<crate::sandbox::Policy>,
     /// The session's jobs, which hold its temp folder while it runs.
     _jobs: Option<Jobs>,
+    /// The package caches' folder, when sandboxed (D129).
+    caches: Option<PathBuf>,
 }
 
 impl Template {
@@ -2775,6 +2806,7 @@ impl Template {
         Template {
             policy: None,
             _jobs: None,
+            caches: None,
         }
     }
 
@@ -2808,9 +2840,13 @@ pub fn prepare_template(ctx: &Ctx<'_>, command: &str, dir: &Path) -> Result<Temp
     } else {
         None
     };
+    let caches = policy
+        .as_ref()
+        .and_then(|_| crate::build_caches::root_for(&jobs.sandbox_settings()));
     Ok(Template {
         policy,
         _jobs: Some(jobs),
+        caches,
     })
 }
 
@@ -2841,7 +2877,8 @@ pub fn template_command(
         .env_remove(crate::SERVER_TOKEN_VAR)
         .kill_on_drop(true);
     if let Some(p) = &t.policy {
-        for (k, v) in temp_env(p) {
+        let get = |k: &str| std::env::var(k).ok();
+        for (k, v) in sandboxed_env(p, t.caches.as_deref(), &get) {
             cmd.env(k, v);
         }
     }
@@ -2883,21 +2920,29 @@ fn offer_write(
     ctx: &Ctx<'_>,
     command: &str,
     path: &Path,
-    folder: &Path,
+    folders: &[PathBuf],
     facts: &crate::sandbox::AdviceFacts,
 ) -> Result<(), String> {
-    if crate::sandbox::too_broad(folder, facts.home.as_deref()) {
-        return Err(crate::sandbox::write_advice(path, folder, facts));
+    let Some(folder) = folders.first() else {
+        return Err(String::new());
+    };
+    if let Some(f) = folders
+        .iter()
+        .find(|f| crate::sandbox::too_broad(f, facts.home.as_deref()))
+    {
+        return Err(crate::sandbox::write_advice(path, f, facts));
     }
-    let glob = format!("{}/*", folder.display());
     let req = Request {
         action: "external_directory".into(),
-        resources: vec![glob],
-        save: vec![super::repository_glob(folder)],
+        resources: folders
+            .iter()
+            .map(|f| format!("{}/*", f.display()))
+            .collect(),
+        save: folders.iter().map(|f| super::repository_glob(f)).collect(),
         title: format!(
             "$ {command} (the sandbox refused a write to {}; allow writing to {} and run it again)",
             path.display(),
-            folder.display()
+            join_folders(folders)
         ),
         access: Some(Access::Write),
     };
@@ -2915,7 +2960,8 @@ fn offer_write(
             .cloned()
             .collect(),
     );
-    tokio::task::block_in_place(|| gate.assert(&req)).map_err(|e| match rule_refusal(ctx, folder) {
+    let refused_by_rule = || folders.iter().find_map(|f| rule_refusal(ctx, f));
+    tokio::task::block_in_place(|| gate.assert(&req)).map_err(|e| match refused_by_rule() {
         // A rule or policy refuses the folder. Adding it to `sandbox.write`
         // would get around that for the commands the checks can't see, and
         // not for those they can: nothing is suggested.
@@ -2926,6 +2972,16 @@ fn offer_write(
         // road.
         None => format!("{e} {}", crate::sandbox::write_advice(path, folder, facts)),
     })
+}
+
+/// Folders as a request names them: `a`, `a and b`, `a, b and c`.
+fn join_folders(folders: &[PathBuf]) -> String {
+    let names: Vec<String> = folders.iter().map(|f| f.display().to_string()).collect();
+    match names.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// Why a rule or policy refuses writing to `folder`, as the permission
@@ -3444,6 +3500,26 @@ fn temp_env(p: &crate::sandbox::Policy) -> Vec<(String, String)> {
     ]
 }
 
+/// What a sandboxed command's environment gets besides: [`temp_env`],
+/// and the package caches' variables for the caches' folder `caches`
+/// (D129), in the environment `get` reads (see
+/// [`crate::build_caches::command_vars`]). A command run without the
+/// sandbox gets neither.
+pub(crate) fn sandboxed_env(
+    p: &crate::sandbox::Policy,
+    caches: Option<&Path>,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let mut out = temp_env(p);
+    let home = dirs::home_dir();
+    out.extend(crate::build_caches::command_vars(
+        caches,
+        get,
+        home.as_deref(),
+    ));
+    out
+}
+
 /// The program and arguments that run `program args…`: as they are, or
 /// on macOS under `sandbox-exec` with the command's profile (see
 /// [`crate::sandbox::macos`]). On Linux the sandbox is applied in the
@@ -3472,6 +3548,7 @@ fn spawn(
     environment: Option<&BTreeMap<String, String>>,
     policy: &crate::child_env::Policy,
     sandbox: Option<&crate::sandbox::Policy>,
+    caches: Option<&Path>,
 ) -> Result<tokio::process::Child, String> {
     let mut args: Vec<String> = shell_args(shell).iter().map(|a| a.to_string()).collect();
     args.push(sc.command.clone());
@@ -3549,7 +3626,15 @@ fn spawn(
         cmd.pre_exec(own_session);
     }
     if let Some(p) = sandbox {
-        for (k, v) in temp_env(p) {
+        // The command's environment as it reads: a plugin's additions,
+        // else the session's, else Telchar's.
+        let get = |k: &str| {
+            sc.env.get(k).cloned().or_else(|| match environment {
+                Some(vars) => vars.get(k).cloned(),
+                None => std::env::var(k).ok(),
+            })
+        };
+        for (k, v) in sandboxed_env(p, caches, &get) {
             cmd.env(k, v);
         }
     }

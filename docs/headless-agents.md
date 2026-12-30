@@ -406,7 +406,7 @@ Each agent lives in `agents/NAME` in Telchar's data folder
 | Path | What |
 |---|---|
 | `agent.json` | Its saved answers. |
-| `home/` | Its `HOME`: its Telchar config (`home/.config/telchar/telchar.json` and `AGENTS.md`), its git config (`home/.gitconfig`), its saved keys and sessions, and its GPG home (`home/.gnupg`) when it has a key. |
+| `home/` | Its `HOME`: its Telchar config (`home/.config/telchar/telchar.json` and `AGENTS.md`), its git config (`home/.gitconfig`), its saved keys and sessions, its GPG home (`home/.gnupg`) when it has a key, and Telchar's data folder, where its [build caches](#its-build-caches) are. |
 | `secrets/` | Keys kept for it. |
 | `workspace/` | Where it works when it has no repositories. |
 | `worktrees/` | Git worktrees of its repositories, one per task, each on a branch of its own: `worktrees/REPO/TASK`, `REPO` being the repository's name in its list. (An agent saved by an older Telchar made them directly in `worktrees/`; `telchar headless sign` finds both.) |
@@ -421,6 +421,26 @@ them, so a link planted in their place is replaced, never followed.
 The name is the agent's name on the local bus: lowercase letters, digits
 and single dashes, starting with a letter, at most 48 characters. Names
 are unique.
+
+### Its build caches
+
+Its commands keep package caches where every session's do
+([Package caches](sandbox.md#package-caches), [D129](decisions/d129.md)):
+in Telchar's own `caches/` folder, which for an agent is in its home
+(`home/.local/share/telchar/caches`), kept between requests. Its
+commands get the variables that put each tool's cache there (`GOPATH`,
+`GOMODCACHE` and `GOCACHE`, `npm_config_cache`, `PIP_CACHE_DIR`,
+`UV_CACHE_DIR` and the rest), so builds work with no `HOME=` in front of
+them, and the agent's own `AGENTS.md` says so once its answers are saved
+again. Nothing else in its home becomes writable, and `"caches": true`
+counts as unset for an agent.
+
+Cargo stays where it is, in the agent's home, so a Cargo build that has
+to download crates is refused in an agent: the folders it would be
+offered are in its home, which no answer opens. A `cargo` that rustup
+runs finds no toolchain in an agent either, since `RUSTUP_HOME` follows
+its `HOME`; a `cargo` installed on its own (such as Homebrew's) works for
+builds that download nothing.
 
 ## Its answers: `agent.json`
 

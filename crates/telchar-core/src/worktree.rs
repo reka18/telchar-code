@@ -261,8 +261,9 @@ pub struct Create {
 /// whatever it runs from there (an `npm install`'s package scripts, a
 /// `build.rs`, a `setup.py`) gets what a shell command in that worktree's
 /// session would get, no more: writes to the new worktree (its git folders
-/// included), the package caches, `sandbox.write`, folders an
-/// `external_directory` rule allows, and its own `TMPDIR`; reads
+/// included), `sandbox.write`, folders an `external_directory` rule
+/// allows, and its own `TMPDIR`, with the package caches where the
+/// session's commands keep them (D129); reads
 /// everywhere but the protected paths; the network as `sandbox.network`
 /// says. A refusal fails the command with a message saying what to allow;
 /// it isn't run again outside the sandbox.
@@ -483,9 +484,16 @@ fn run_start(
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     if let Some(p) = &policy {
-        command
-            .env("TMPDIR", format!("{}/", p.tmpdir.display()))
-            .env("TMPPREFIX", p.tmpdir.join("zsh"));
+        // Its temp folder, and the package caches' variables (D129).
+        let caches = sandbox
+            .as_ref()
+            .and_then(|(settings, _)| crate::build_caches::root_for(settings));
+        let get = |k: &str| std::env::var(k).ok();
+        command.envs(crate::tool::shell::sandboxed_env(
+            p,
+            caches.as_deref(),
+            &get,
+        ));
     }
     #[cfg(target_os = "linux")]
     if let Some(prepared) = prepared {
