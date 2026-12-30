@@ -2275,7 +2275,13 @@ pub fn authorize_grants(ctx: &Ctx<'_>, command: &str, dir: &Path) -> Result<Gran
     }
     let mut grants = Grants::default();
     let dir = dir.to_path_buf();
-    let analysis = shell_scan::analyze(command, &dir)?;
+    // Names are looked up on the search path the command runs with.
+    let search_path = ctx
+        .jobs
+        .as_ref()
+        .and_then(|j| j.environment())
+        .and_then(|vars| vars.get("PATH").cloned());
+    let analysis = shell_scan::analyze_with_path(command, &dir, search_path.as_deref())?;
     let mut dirs = vec![dir.clone()];
     // Each folder as written from the working directory, and from the one
     // before it: `cd .. && cd ../x` goes two levels up.
