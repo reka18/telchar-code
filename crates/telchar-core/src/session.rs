@@ -4893,15 +4893,17 @@ impl Session {
                     j.set_call(None);
                 }
                 self.auto_notices(sink);
-                // Stopped by its front end while this call ran (an auto mode
-                // check its stop ended, #482): no further call or step.
-                if hold_if_stopped().await {
-                    self.turn.stopped.get_or_insert(TURN_STOPPED);
-                }
                 if self.turn.declined.swap(false, Ordering::SeqCst) {
                     content = runner::DECLINED.into();
                     is_error = true;
                     self.turn.stopped = Some("you declined a tool call");
+                }
+                // Stopped by its front end while this call ran (an auto mode
+                // check its stop ended, #482): no further call or step. A
+                // turn that stops anyway (a declined prompt) ends as it
+                // always has, its notice before the abort lands.
+                if self.turn.stopped.is_none() && hold_if_stopped().await {
+                    self.turn.stopped = Some(TURN_STOPPED);
                 }
                 // What the user said approving it (D112), after its result.
                 for said in std::mem::take(&mut *self.turn.approved.lock().unwrap()) {
