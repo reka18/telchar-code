@@ -52,9 +52,14 @@ async fn one_shot(errors: Vec<Error>, always: bool) -> (Result<&'static str, Err
 
 fn copy(e: &Error) -> Error {
     match e {
-        Error::Status { status, body } => Error::Status {
+        Error::Status {
+            status,
+            body,
+            retry_after,
+        } => Error::Status {
             status: *status,
             body: body.clone(),
+            retry_after: *retry_after,
         },
         Error::Transport(m) => Error::Transport(m.clone()),
         Error::Invalid(m) => Error::Invalid(m.clone()),
@@ -66,6 +71,7 @@ fn status(s: u16, body: &str) -> Error {
     Error::Status {
         status: s,
         body: body.into(),
+        retry_after: None,
     }
 }
 

@@ -819,6 +819,8 @@ impl Runner {
         if let Some(p) = &self.prompter {
             p.set_stopping(true);
         }
+        // An auto mode check waiting on its model ends at once (#482).
+        telchar_core::auto_mode::stop_checks(&self.session_id);
         self.app.cancel_modal();
         // Requests this turn sent headless agents, still unanswered, are
         // called off: an agent serving one stops, and one still waiting is
@@ -4110,6 +4112,7 @@ async fn run_in(
         if let Some(p) = &r.prompter {
             p.set_stopping(true);
         }
+        telchar_core::auto_mode::stop_checks(&r.session_id);
         r.app.cancel_modal();
         t.abort();
         // Let it stop writing to the store before the process exits.

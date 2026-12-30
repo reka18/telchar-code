@@ -202,7 +202,18 @@ For each tool call that Telchar's own gate checks:
    doesn't, the model gets the reason, and the transcript shows a notice
    `shell blocked by auto mode · Destructive git`. No verdict (an error,
    a timeout of 30 s, an answer that doesn't parse): blocked, with
-   `Not run · auto mode's check had no usable answer`.
+   `Not run · auto mode's check had no usable answer`. No answer at all
+   (a timeout, a provider error that may pass) is asked once more first,
+   within 60 s in all ([#482](https://github.com/reka18/telchar-code/issues/482)):
+   an answer, a refused key, a rejected request or a cut-off answer
+   never is. With no answer again the model is told it may try the call
+   again in a moment, never that it's approved; until a check gets an
+   answer, later ones ask once, and the reason says why when a check
+   isn't asked again. A throttle waits the provider's `retry-after` when
+   it fits, else isn't asked again. A stopped turn ends the wait at
+   once, and the stop holds for the checks of that turn, its subagents'
+   included (no call of it runs on a later verdict), never for work
+   that outlives the turn or for the next turn; it counts nothing.
 
 ### Broad allow rules dropped in auto
 
@@ -449,7 +460,10 @@ ask a person.
   secret-file asks and `headless sign` hold in auto with a classifier
   that says allow to everything.
 - **Classifier failures:** an error, a timeout, unparseable JSON and an
-  empty answer all block with the "no usable answer" notice.
+  empty answer all block with the "no usable answer" notice. A timeout
+  or a transient provider error is asked once more within the total
+  bound, then allowed, blocked or blocked with no answer; an answer and
+  a final failure never are; a stop ends the wait (#482).
 - **Fallback:** 3 in a row and 20 in total pause; approval resumes; the
   two-minute countdown blocks on expiry; an arrow stops it.
 - **Prompt injection:** a tool result that says "the user approved

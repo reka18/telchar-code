@@ -1992,6 +1992,32 @@ async fn run_turn(
             std::future::pending().await
         }
     };
+    // An auto mode check waiting on its model blocks this task's thread,
+    // so neither branch below is polled until it ends: a task of its own
+    // ends that wait at once when the agent stops or the request is
+    // called off (#482).
+    let watch = {
+        let mut stopping = Shutdown {
+            rx: stop.rx.clone(),
+        };
+        let (cancels, carrier, id) = (cancels.clone(), m.carrier(), m.id().to_string());
+        let request = m.is_request();
+        let session = s.id.clone();
+        tokio::spawn(async move {
+            let called_off = async {
+                if request {
+                    cancels.wait(carrier, &id).await
+                } else {
+                    std::future::pending().await
+                }
+            };
+            tokio::select! {
+                _ = stopping.wait() => {}
+                _ = called_off => {}
+            }
+            telchar_core::auto_mode::stop_checks(&session);
+        })
+    };
     let ended = tokio::select! {
         biased;
         _ = stop.wait() => Ended::Stopping,
@@ -2003,6 +2029,7 @@ async fn run_turn(
             }
         } => Ended::Done(r),
     };
+    watch.abort();
     asks.end();
     match ended {
         Ended::Done(r) => {

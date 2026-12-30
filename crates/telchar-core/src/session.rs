@@ -787,7 +787,6 @@ impl AutoRecipe {
         let classifier = Arc::new(am::ModelClassifier {
             client: self.client.clone(),
             model: model.clone(),
-            timeout: am::TIMEOUT,
         });
         let j = Arc::new(am::Judge::sharing(
             classifier,
@@ -4115,7 +4114,10 @@ impl Session {
         // results will not get them: it is interrupted after a while.
         let _idle = (self.model.provider.protocol == telchar_ai::Protocol::ClaudeAgent)
             .then(|| ClaudeIdle(self.id.clone()));
-        let r = self.turn_inner(origin, text, attached, sink).await;
+        // A turn of its own for auto mode's checks: a stop ends its checks,
+        // never those of work that outlives it (#482).
+        let id = self.id.clone();
+        let r = crate::auto_mode::in_turn(id, self.turn_inner(origin, text, attached, sink)).await;
         // Items that went during the turn (a file the shell deleted) or
         // before it while nobody was watching (an expired bucket): their
         // `removed`, once each (D106).
@@ -4389,6 +4391,12 @@ impl Session {
         let mut nudged = false;
         self.claude_history_urgent = false;
         loop {
+            // Stopped by its front end (#482): no further step.
+            if hold_if_stopped().await {
+                let why = self.turn.stopped.get_or_insert(TURN_STOPPED);
+                sink.notice(&format!("stopped: {why}"));
+                return Ok(());
+            }
             // A deferred title finishes before this session's next request.
             self.settle_title().await;
             self.report_finished_jobs()?;
@@ -4890,6 +4898,13 @@ impl Session {
                     is_error = true;
                     self.turn.stopped = Some("you declined a tool call");
                 }
+                // Stopped by its front end while this call ran (an auto mode
+                // check its stop ended, #482): no further call or step. A
+                // turn that stops anyway (a declined prompt) ends as it
+                // always has, its notice before the abort lands.
+                if self.turn.stopped.is_none() && hold_if_stopped().await {
+                    self.turn.stopped = Some(TURN_STOPPED);
+                }
                 // What the user said approving it (D112), after its result.
                 for said in std::mem::take(&mut *self.turn.approved.lock().unwrap()) {
                     content.push_str("\n\n");
@@ -5325,7 +5340,8 @@ impl Session {
 
     async fn resume_inner(&mut self, sink: &mut dyn Sink) -> Result<()> {
         if self.claude_turn_waiting() {
-            return self.resume_claude(sink).await;
+            let id = self.id.clone();
+            return crate::auto_mode::in_turn(id, self.resume_claude(sink)).await;
         }
         let finished = self.jobs.finished();
         if finished.is_empty() {
@@ -5334,7 +5350,8 @@ impl Session {
         if let Some(due) = self.resume_due() {
             tokio::time::sleep_until(due.into()).await;
         }
-        let result = self.resume_turn(sink, &finished).await;
+        let id = self.id.clone();
+        let result = crate::auto_mode::in_turn(id, self.resume_turn(sink, &finished)).await;
         let still = self.jobs.finished();
         if result.is_err() && finished.iter().any(|j| still.iter().any(|s| s.id == j.id)) {
             // Failed before the model saw them: they are still waiting, so
@@ -5435,7 +5452,8 @@ impl Session {
         &'a mut self,
         sink: &'a mut dyn Sink,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
+        let id = self.id.clone();
+        Box::pin(crate::auto_mode::in_turn(id, async move {
             let _lease = self.take_turn(sink).await?;
             if !store::awaits_reply(&self.messages) {
                 return Ok(());
@@ -5464,7 +5482,7 @@ impl Session {
                 self.save_usage(s);
             }
             result
-        })
+        }))
     }
 
     /// Wait for this session's background commands and let the model act on
@@ -5533,7 +5551,8 @@ impl Session {
                 if registry.turn_waiting(&self.id) {
                     // Asked as the turn's while the request stays open.
                     let _open = TurnFlag::on(&flag);
-                    self.resume_claude(sink).await?;
+                    let id = self.id.clone();
+                    crate::auto_mode::in_turn(id, self.resume_claude(sink)).await?;
                     continue;
                 }
                 let agents = registry.agents(&self.id);
@@ -8341,14 +8360,67 @@ pub(crate) async fn stream_text(
             Ok(()) => return Ok((out, usage, reason)),
             Err(e) => match policy.next(&e, std::time::Instant::now()) {
                 Some(wait) => tokio::time::sleep(wait).await,
-                None => match retry::advice(&e, &retry::Target::of(model, None)) {
-                    Some(a) => return Err(anyhow!("{a}\n{e}")),
-                    None => return Err(anyhow!("{e}")),
-                },
+                None => {
+                    let text = match retry::advice(&e, &retry::Target::of(model, None)) {
+                        Some(a) => format!("{a}\n{e}"),
+                        None => e.to_string(),
+                    };
+                    let retry_after = match &e {
+                        telchar_ai::Error::Status { retry_after, .. } => *retry_after,
+                        _ => None,
+                    };
+                    return Err(anyhow::Error::new(ProviderFailed {
+                        text,
+                        class: retry::classify(&e),
+                        retry_after,
+                    }));
+                }
             },
         }
     }
 }
+
+/// Why a turn its front end stopped ended by itself (#482).
+const TURN_STOPPED: &str = "the turn was stopped";
+
+/// How long a turn its front end stopped waits for the front end's abort
+/// before it ends by itself.
+const STOP_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the running turn was stopped by its front end
+/// ([`crate::auto_mode::stop_checks`], called just before it aborts the
+/// turn). An auto mode check ends at once then, and the turn could carry
+/// on before the abort lands: it waits here instead, at an await where
+/// the abort lands, so it neither asks the model again nor runs another
+/// call, and what the front end records for a stopped turn is as before.
+/// If no abort comes within [`STOP_HOLD`], `true`: the caller ends the
+/// turn itself.
+async fn hold_if_stopped() -> bool {
+    if !crate::auto_mode::Stop::of_turn().is_set() {
+        return false;
+    }
+    tokio::time::sleep(STOP_HOLD).await;
+    true
+}
+
+/// A provider error [`stream_text`] gave up on: its text, as shown, and
+/// its class, so a caller can tell one that may pass (auto mode's check
+/// asks again, #482) from one that won't.
+#[derive(Debug)]
+pub(crate) struct ProviderFailed {
+    pub text: String,
+    pub class: retry::Class,
+    /// The wait the provider asked for, when it said.
+    pub retry_after: Option<std::time::Duration>,
+}
+
+impl std::fmt::Display for ProviderFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for ProviderFailed {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Repeat {

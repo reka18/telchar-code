@@ -17,7 +17,9 @@
 //!   only the user's own words (and requests from the user's own local
 //!   sessions), the instruction files, the rules and the pending call,
 //!   never a tool's result; its answer is a JSON verdict ([`verdict`]). No
-//!   usable answer blocks.
+//!   usable answer blocks; no answer at all (a timeout, a provider error
+//!   that may pass) is asked once more first, within [`TOTAL_WAIT`]
+//!   (#482), and a stopped turn ends the wait at once ([`stop_checks`]).
 //! - **The fallback** ([`State`]): 3 blocks in a row or 20 in the session
 //!   pause auto mode, and the next such call asks a person; approving one
 //!   resumes it.
@@ -968,6 +970,9 @@ pub enum Unseen {
     TooLong,
     /// The subagent was cancelled: no check is spent on what it left.
     Cancelled,
+    /// The subagent finished, but the turn was stopped before its review
+    /// answered (#482).
+    Stopped,
 }
 
 impl Unseen {
@@ -977,6 +982,9 @@ impl Unseen {
             Unseen::NoAnswer => "its review of this subagent's work had no usable answer",
             Unseen::TooLong => "this subagent's report is too long for its review",
             Unseen::Cancelled => "this subagent was cancelled before it finished",
+            Unseen::Stopped => {
+                "the turn was stopped before its review of this subagent's work answered"
+            }
         }
     }
 
@@ -986,6 +994,7 @@ impl Unseen {
             Unseen::NoAnswer => "auto mode's check had no usable answer",
             Unseen::TooLong => "too long for auto mode's check",
             Unseen::Cancelled => "it was cancelled",
+            Unseen::Stopped => "the turn was stopped before auto mode's check answered",
         }
     }
 }
@@ -1213,8 +1222,183 @@ fn invisible(c: char) -> bool {
 
 // --- The classifier ---
 
-/// How long the classifier has to answer before the call is blocked.
+/// How long one attempt of a check has to answer (#482: a check that
+/// times out is asked once more, within [`TOTAL_WAIT`]).
 pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The longest a check waits in all, both attempts and the pause between
+/// them included. No answer by then blocks the call.
+pub const TOTAL_WAIT: Duration = Duration::from_secs(60);
+
+/// The pause before asking again after a provider's transient error (a
+/// timeout is asked again at once: it has waited already).
+pub const RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// The least time left in [`TOTAL_WAIT`] worth a second attempt.
+pub const RETRY_MIN: Duration = Duration::from_secs(5);
+
+/// How long a check waits: each attempt, in all, the pause after a
+/// transient error and the least worth a second attempt ([`TIMEOUT`],
+/// [`TOTAL_WAIT`], [`RETRY_PAUSE`], [`RETRY_MIN`]; shorter in tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    pub attempt: Duration,
+    pub total: Duration,
+    pub pause: Duration,
+    pub retry_min: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Timing {
+        Timing {
+            attempt: TIMEOUT,
+            total: TOTAL_WAIT,
+            pause: RETRY_PAUSE,
+            retry_min: RETRY_MIN,
+        }
+    }
+}
+
+/// How often a waiting check looks whether its turn was stopped.
+const STOP_POLL: Duration = Duration::from_millis(20);
+
+/// One turn's stop (#482): set by [`stop_checks`] for the session whose
+/// turn it is. Every check made in that turn carries it, its subagents'
+/// included (they run inside the turn), and keeps it after the turn ends,
+/// so a verdict that comes back after the stop never counts. Work that
+/// outlives the turn (anything not run inside it) carries none and is
+/// never stopped by it; the next turn has a stop of its own.
+#[derive(Debug, Default)]
+pub struct TurnStop(std::sync::atomic::AtomicBool);
+
+impl TurnStop {
+    fn stop(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the turn was stopped.
+    pub fn stopped(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+tokio::task_local! {
+    /// The stop of the turn the running task is in, set by [`in_turn`].
+    static TURN: Arc<TurnStop>;
+}
+
+/// The running turn's stop by session, while it runs: what
+/// [`stop_checks`] sets.
+fn turns() -> &'static Mutex<std::collections::HashMap<String, Arc<TurnStop>>> {
+    static TURNS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Arc<TurnStop>>>> =
+        std::sync::OnceLock::new();
+    TURNS.get_or_init(Default::default)
+}
+
+/// Run `turn`, session `id`'s turn, with a stop of its own that
+/// [`stop_checks`] sets while it runs. A turn run inside another (a
+/// subagent's, in its parent's call) is part of that one: it keeps the
+/// outer stop.
+pub async fn in_turn<F: std::future::Future>(id: String, turn: F) -> F::Output {
+    if TURN.try_with(|_| ()).is_ok() {
+        return turn.await;
+    }
+    let stop = Arc::new(TurnStop::default());
+    let _running = Running::new(id, stop.clone());
+    TURN.scope(stop, turn).await
+}
+
+/// [`in_turn`] for a turn run on this thread, as a closure.
+pub fn in_turn_sync<R>(id: &str, turn: impl FnOnce() -> R) -> R {
+    if TURN.try_with(|_| ()).is_ok() {
+        return turn();
+    }
+    let stop = Arc::new(TurnStop::default());
+    let _running = Running::new(id.to_string(), stop.clone());
+    TURN.sync_scope(stop, turn)
+}
+
+/// A turn's stop registered for its session while the turn runs (however
+/// it ends: dropped, an abort's drop included).
+struct Running(String, Arc<TurnStop>);
+
+impl Running {
+    fn new(id: String, stop: Arc<TurnStop>) -> Running {
+        turns().lock().unwrap().insert(id.clone(), stop.clone());
+        Running(id, stop)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut all = turns().lock().unwrap();
+        if all.get(&self.0).is_some_and(|s| Arc::ptr_eq(s, &self.1)) {
+            all.remove(&self.0);
+        }
+    }
+}
+
+/// What a check watches to end at once: its turn's stop, or none outside
+/// a turn (work that outlives one).
+#[derive(Clone, Default)]
+pub struct Stop(Option<Arc<TurnStop>>);
+
+impl Stop {
+    /// A stop that never comes (a check made outside a session's turn).
+    pub fn never() -> Stop {
+        Stop(None)
+    }
+
+    /// The stop of the turn the running task is in, if it is in one.
+    pub fn of_turn() -> Stop {
+        Stop(TURN.try_with(|t| t.clone()).ok())
+    }
+
+    /// Whether the turn this check runs in was stopped.
+    pub fn is_set(&self) -> bool {
+        self.0.as_ref().is_some_and(|t| t.stopped())
+    }
+
+    /// Wait until the turn is stopped (never, for [`Stop::never`]).
+    pub async fn wait(&self) {
+        if self.0.is_none() {
+            return std::future::pending().await;
+        }
+        while !self.is_set() {
+            tokio::time::sleep(STOP_POLL).await;
+        }
+    }
+
+    /// Sleep `d` on this thread, or less when the turn is stopped
+    /// meanwhile: `true` then.
+    fn sleep(&self, d: Duration) -> bool {
+        let until = std::time::Instant::now() + d;
+        loop {
+            if self.is_set() {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= until {
+                return false;
+            }
+            std::thread::sleep(STOP_POLL.min(until - now));
+        }
+    }
+}
+
+/// Stop the auto mode checks of session `id`'s running turn (its
+/// subagents' included): each waiting one ends at once, every later one
+/// of that turn ends before it asks, and none runs anything on a verdict,
+/// even one that arrives after the turn ended; none is counted as a block.
+/// Work that outlives the turn, and the next turn, are checked as usual.
+/// Front ends call it when they stop a turn, before aborting it, since a
+/// check waits in a blocking section where the abort can't land. With no
+/// turn running it does nothing.
+pub fn stop_checks(id: &str) {
+    if let Some(t) = turns().lock().unwrap().get(id) {
+        t.stop();
+    }
+}
 
 /// The most output tokens a check asks for. A reasoning model's thinking
 /// counts toward the limit on most OpenAI-compatible servers, before the
@@ -1229,14 +1413,63 @@ pub const MAX_TOKENS: u32 = 8192;
 pub struct Failed {
     pub why: String,
     pub usage: telchar_ai::Usage,
+    /// Whether asking again could help.
+    pub kind: FailKind,
+    /// How long the provider asked to wait before asking again (a
+    /// throttle's `retry-after`), when it said.
+    pub retry_after: Option<Duration>,
+}
+
+/// What kind of failure a check's attempt had (#482).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FailKind {
+    /// Asking again won't help: a refused key, a rejected request, an
+    /// answer cut off at the output limit, a refusal of the content.
+    #[default]
+    Final,
+    /// No answer within the attempt's time.
+    TimedOut,
+    /// A provider error that may pass: a server error, a throttle, a
+    /// dropped connection.
+    Transient,
+    /// The turn was stopped while it waited ([`Stop`]).
+    Stopped,
+}
+
+impl FailKind {
+    /// Whether another attempt could get an answer.
+    pub fn retryable(self) -> bool {
+        matches!(self, FailKind::TimedOut | FailKind::Transient)
+    }
 }
 
 impl From<String> for Failed {
     fn from(why: String) -> Failed {
         Failed {
             why,
-            usage: Default::default(),
+            ..Default::default()
         }
+    }
+}
+
+impl Failed {
+    /// `why`, of `kind`.
+    pub fn of(kind: FailKind, why: impl Into<String>) -> Failed {
+        Failed {
+            why: why.into(),
+            kind,
+            ..Default::default()
+        }
+    }
+}
+
+/// "30 seconds", or milliseconds under a second.
+fn duration_words(d: Duration) -> String {
+    if d >= Duration::from_secs(1) {
+        let s = d.as_secs();
+        format!("{s} second{}", if s == 1 { "" } else { "s" })
+    } else {
+        format!("{} ms", d.as_millis())
     }
 }
 
@@ -1251,6 +1484,19 @@ impl From<&str> for Failed {
 pub trait Classify: Send + Sync {
     fn classify(&self, prompt: &Prompt) -> Result<(String, telchar_ai::Usage), Failed>;
 
+    /// One attempt of a check: at most `limit` to answer, given up at
+    /// once when `stop` is set. A classifier that can't be bounded or
+    /// stopped just classifies.
+    fn attempt(
+        &self,
+        prompt: &Prompt,
+        limit: Duration,
+        stop: &Stop,
+    ) -> Result<(String, telchar_ai::Usage), Failed> {
+        let _ = (limit, stop);
+        self.classify(prompt)
+    }
+
     /// The credentials its requests carry, which no reason for a failed
     /// check may show.
     fn secrets(&self) -> Vec<String> {
@@ -1260,11 +1506,11 @@ pub trait Classify: Send + Sync {
 
 /// The classifier on a configured model, through the provider's own
 /// protocol, prompt-cached: the system prompt and the context are a
-/// stable prefix, the action the suffix.
+/// stable prefix, the action the suffix. How long each attempt waits is
+/// the judge's ([`Timing`]); asked outside a check, [`TIMEOUT`].
 pub struct ModelClassifier {
     pub client: reqwest::Client,
     pub model: crate::config::ModelRef,
-    pub timeout: Duration,
 }
 
 impl ModelClassifier {
@@ -1337,27 +1583,60 @@ impl Classify for ModelClassifier {
     }
 
     fn classify(&self, p: &Prompt) -> Result<(String, telchar_ai::Usage), Failed> {
+        self.attempt(p, TIMEOUT, &Stop::never())
+    }
+
+    fn attempt(
+        &self,
+        p: &Prompt,
+        wait: Duration,
+        stop: &Stop,
+    ) -> Result<(String, telchar_ai::Usage), Failed> {
         let req = self.request(p);
         let limit = req.max_tokens.unwrap_or(MAX_TOKENS);
         let secrets = self.secrets();
         let run = || async {
-            match tokio::time::timeout(
-                self.timeout,
+            let mut quiet = |_: &str| {};
+            let asked = tokio::time::timeout(
+                wait,
                 crate::session::stream_text(
                     &self.client,
                     &self.model,
                     &req,
-                    crate::retry::Policy::one_shot(),
-                    &mut |_| {},
+                    // A throttle comes back here, with the wait the
+                    // provider asked for: the check decides (#482).
+                    crate::retry::Policy::one_shot().leaving_throttles(),
+                    &mut quiet,
                 ),
-            )
-            .await
-            {
-                Ok(Ok((text, usage, reason))) => answered(text, usage, reason, limit, &secrets),
-                Ok(Err(e)) => Err(format!("{e:#}").into()),
-                Err(_) => {
-                    Err(format!("no answer within {} seconds", self.timeout.as_secs()).into())
-                }
+            );
+            tokio::select! {
+                biased;
+                _ = stop.wait() => Err(Failed::of(
+                    FailKind::Stopped,
+                    "the turn was stopped before the check answered",
+                )),
+                r = asked => match r {
+                    Ok(Ok((text, usage, reason))) => {
+                        answered(text, usage, reason, limit, &secrets)
+                    }
+                    Ok(Err(e)) => {
+                        // A provider error that may pass is worth asking
+                        // again; a refused key or a rejected request isn't.
+                        let failed = e.downcast_ref::<crate::session::ProviderFailed>();
+                        let kind = match failed {
+                            Some(f) if f.class.retryable() => FailKind::Transient,
+                            _ => FailKind::Final,
+                        };
+                        Err(Failed {
+                            retry_after: failed.and_then(|f| f.retry_after),
+                            ..Failed::of(kind, format!("{e:#}"))
+                        })
+                    }
+                    Err(_) => Err(Failed::of(
+                        FailKind::TimedOut,
+                        format!("no answer within {}", duration_words(wait)),
+                    )),
+                },
             }
         };
         // Called from a blocking section (the gate's check): the request
@@ -1412,6 +1691,8 @@ fn answered(
             "the answer stopped at the output limit ({limit} tokens{thinking}) before a verdict: {shown_text}"
         ),
         usage,
+        kind: FailKind::Final,
+        retry_after: None,
     })
 }
 
@@ -1493,6 +1774,10 @@ pub struct State {
     /// ([`asking_notice`]): once per session, however often a judge is
     /// made for it.
     asking_told: std::sync::atomic::AtomicBool,
+    /// The last check that ended had no answer even after asking again
+    /// (#482): until one gets an answer, checks ask once, so a classifier
+    /// that is down doesn't double every check's wait.
+    down: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1521,7 +1806,8 @@ impl State {
         (c.in_a_row, c.total)
     }
 
-    /// How many checks the classifier made.
+    /// How many requests the classifier was sent (a check asked again
+    /// counts twice: each costs).
     pub fn checks(&self) -> u64 {
         self.checks.load(Ordering::SeqCst)
     }
@@ -1664,6 +1950,45 @@ pub const NO_VERDICT_REASON: &str = "auto mode's check had no usable answer";
 /// What the model is told for a check with no verdict.
 pub const NO_VERDICT_MODEL: &str = "Permission denied: auto mode's check had no usable answer, so the action was not run. Carry on without it, or ask the user to run or approve it.";
 
+/// What the model is told when the check got no answer at all, even when
+/// asked again (#482): it timed out, or the provider failed in a way that
+/// may pass. As Claude Code tells its model to try again in a moment, but
+/// in words that leave no room to read it as an approval or as a reason to
+/// do the same thing another way.
+pub const NO_ANSWER_MODEL: &str = "Permission denied: auto mode's check got no answer from its model (it timed out or the provider failed), so the action was not run. This is not a judgment on the action and not an approval: it still needs the check to allow it. You may try the same action again in a moment. Don't do it another way to avoid the check; if it keeps failing, carry on without it or ask the user to run or approve it.";
+
+/// What the model is told when the turn was stopped while the check
+/// waited: nothing ran.
+pub const STOPPED_MODEL: &str = "Not run: the turn was stopped before auto mode's check answered.";
+
+/// Why a check with no answer wasn't asked again: the one before it got
+/// no answer either, so the classifier is taken to be down until one does.
+pub const NOT_AGAIN_DOWN: &str = "not asked again: the check before this one got no answer either";
+
+/// Why a check had no verdict, each attempt's reason in turn, then why it
+/// wasn't asked again (`note`), when it wasn't: each attempt gets a fair
+/// share of the room, so the second's reason is never cut away by the
+/// first's.
+fn joined_why(attempts: &[String], note: Option<&str>) -> String {
+    const SEP: &str = "; asked again: ";
+    let note = note.map(|n| format!("; {n}")).unwrap_or_default();
+    let room =
+        (WHY_TEXT + 400).saturating_sub(note.len() + SEP.len() * attempts.len().saturating_sub(1));
+    let share = room / attempts.len().max(1);
+    let mut why = attempts
+        .iter()
+        .map(|a| shown(a, share))
+        .collect::<Vec<_>>()
+        .join(SEP);
+    why.push_str(&note);
+    why
+}
+
+/// The notice when a check got no answer in time and is asked again.
+pub fn asking_again_notice(why: &str) -> String {
+    format!("auto mode's check is asked again: {why}")
+}
+
 /// What the model is told when a paused ask's countdown ran out.
 pub const EXPIRED_MODEL: &str = "Permission denied: auto mode is paused and nobody answered within two minutes, so the action was not run. Carry on without it.";
 
@@ -1725,6 +2050,21 @@ struct Shared {
     /// No classifier model, and why ([`Judge::asking`]): what would go to
     /// the classifier asks a person instead.
     asking: Option<String>,
+    /// How long a check waits ([`Timing`]; shorter in tests).
+    timing: Mutex<Timing>,
+}
+
+/// Why a check gave no verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoVerdict {
+    /// An answer that holds no verdict, or a failure asking again won't
+    /// mend (a refused key, a rejected request, a cut-off answer).
+    Unusable(String),
+    /// No answer at all, even asked again: a timeout or a provider error
+    /// that may pass.
+    Unanswered(String),
+    /// The turn was stopped while the check waited.
+    Stopped,
 }
 
 /// Auto mode for one session's gate: decides the calls the rules leave
@@ -1776,6 +2116,7 @@ impl Judge {
                 state,
                 countdown_ms: AtomicU64::new(COUNTDOWN.as_millis() as u64),
                 asking: None,
+                timing: Mutex::default(),
             }),
             at,
             call: Mutex::default(),
@@ -1842,6 +2183,16 @@ impl Judge {
         self.shared
             .countdown_ms
             .store(d.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// How long a check waits.
+    pub fn timing(&self) -> Timing {
+        *self.shared.timing.lock().unwrap()
+    }
+
+    /// Change how long a check waits (tests).
+    pub fn set_timing(&self, t: Timing) {
+        *self.shared.timing.lock().unwrap() = t;
     }
 
     /// Auto mode is being entered with this judge: a local classifier is
@@ -1965,23 +2316,91 @@ impl Judge {
     }
 
     /// One check: the classifier's verdict on `p`, or why there is none
-    /// (#457). Counted, and what it cost added, whatever came back.
-    fn ask_classifier(&self, p: &Prompt) -> Result<Verdict, String> {
+    /// (#457). Each request is counted, and what it cost added, whatever
+    /// came back.
+    ///
+    /// A first attempt that times out or meets a provider error that may
+    /// pass is asked once more (#482), within [`Timing::total`] in all,
+    /// after the wait a throttled provider asked for when that fits, and
+    /// only while the classifier isn't known to be down ([`State::down`]).
+    /// An answer, a verdict or not, is never asked again, and neither is a
+    /// failure asking again won't mend. A stopped turn ends the wait at
+    /// once, and no verdict counts once it is stopped.
+    fn ask_classifier(&self, p: &Prompt) -> Result<Verdict, NoVerdict> {
         let state = &self.shared.state;
-        let answer = self.shared.classifier.classify(p);
-        state.checks.fetch_add(1, Ordering::SeqCst);
-        let usage = match &answer {
-            Ok((_, u)) => u,
-            Err(f) => &f.usage,
-        };
-        crate::stats::add(&mut state.usage.lock().unwrap(), usage);
-        match answer {
-            Ok((text, _)) => verdict(&text)
-                .ok_or_else(|| no_verdict_why(&text, &self.shared.classifier.secrets())),
-            Err(f) => Err(shown(
-                &scrub(&f.why, &self.shared.classifier.secrets()),
-                WHY_TEXT + 200,
-            )),
+        let secrets = self.shared.classifier.secrets();
+        let t = self.timing();
+        let stop = Stop::of_turn();
+        let started = std::time::Instant::now();
+        let may_retry = !state.down.load(Ordering::SeqCst);
+        let mut failed: Vec<String> = Vec::new();
+        loop {
+            if stop.is_set() {
+                return Err(NoVerdict::Stopped);
+            }
+            let limit = t.attempt.min(t.total.saturating_sub(started.elapsed()));
+            let answer = self.shared.classifier.attempt(p, limit, &stop);
+            state.checks.fetch_add(1, Ordering::SeqCst);
+            let usage = match &answer {
+                Ok((_, u)) => u,
+                Err(f) => &f.usage,
+            };
+            crate::stats::add(&mut state.usage.lock().unwrap(), usage);
+            // Stopped meanwhile: whatever came back, nothing runs on it.
+            if stop.is_set() {
+                return Err(NoVerdict::Stopped);
+            }
+            let f = match answer {
+                Ok((text, _)) => {
+                    state.down.store(false, Ordering::SeqCst);
+                    return verdict(&text).ok_or_else(|| {
+                        failed.push(no_verdict_why(&text, &secrets));
+                        NoVerdict::Unusable(joined_why(&failed, None))
+                    });
+                }
+                Err(f) => f,
+            };
+            failed.push(shown(&scrub(&f.why, &secrets), WHY_TEXT + 200));
+            match f.kind {
+                FailKind::Stopped => return Err(NoVerdict::Stopped),
+                FailKind::Final => return Err(NoVerdict::Unusable(joined_why(&failed, None))),
+                FailKind::TimedOut | FailKind::Transient => {}
+            }
+            if failed.len() > 1 {
+                state.down.store(true, Ordering::SeqCst);
+                return Err(NoVerdict::Unanswered(joined_why(&failed, None)));
+            }
+            // A timeout has waited already; a provider error waits a
+            // moment, or as long as a throttled provider asked.
+            let pause = match f.kind {
+                FailKind::Transient => f.retry_after.unwrap_or(t.pause),
+                _ => Duration::ZERO,
+            };
+            let left = t.total.saturating_sub(started.elapsed());
+            let not_again = if !may_retry {
+                Some(NOT_AGAIN_DOWN.to_string())
+            } else if left < pause + t.retry_min {
+                Some(match f.retry_after {
+                    Some(wait) if f.kind == FailKind::Transient => format!(
+                        "not asked again: the provider asked to wait {}, more than the time left",
+                        duration_words(wait)
+                    ),
+                    _ => format!(
+                        "not asked again: too little of the {} left",
+                        duration_words(t.total)
+                    ),
+                })
+            } else {
+                None
+            };
+            if let Some(note) = not_again {
+                state.down.store(true, Ordering::SeqCst);
+                return Err(NoVerdict::Unanswered(joined_why(&failed, Some(&note))));
+            }
+            state.push_notice(asking_again_notice(&failed[0]));
+            if stop.sleep(pause) {
+                return Err(NoVerdict::Stopped);
+            }
         }
     }
 
@@ -2012,7 +2431,8 @@ impl Judge {
                 state.push_notice(flagged_notice(&agent, &rule));
                 Reviewed::Flagged { rule, reason }
             }
-            Err(why) => {
+            Err(NoVerdict::Stopped) => self.unreviewed(r.agent, Unseen::Stopped),
+            Err(NoVerdict::Unusable(why) | NoVerdict::Unanswered(why)) => {
                 state.push(Notice {
                     text: unchecked_notice(&agent, Unseen::NoAnswer),
                     blocked: None,
@@ -2064,8 +2484,11 @@ impl Judge {
     /// Decide `req`, which the rules leave open and the fast path doesn't
     /// take: paused, a person is asked; a call longer than the check shows
     /// asks a person too (refused where nobody can be asked); otherwise
-    /// the classifier decides, and no usable answer blocks. Each block leaves a notice
-    /// ([`State::take_notices`]) and counts toward the fallback.
+    /// the classifier decides, and no usable answer blocks (asked once
+    /// more first when there was no answer at all, #482). Each block
+    /// leaves a notice ([`State::take_notices`]) and counts toward the
+    /// fallback; a check the stopped turn ended runs nothing and counts
+    /// for nothing.
     pub fn decide(&self, req: &Request) -> Decision {
         let state = &self.shared.state;
         if state.paused() {
@@ -2103,13 +2526,23 @@ impl Judge {
                 },
                 block_message(&rule, &reason),
             ),
-            Err(why) => (
+            // Nothing ran and nothing was judged: not a block.
+            Err(NoVerdict::Stopped) => return Decision::Block(STOPPED_MODEL.into()),
+            Err(NoVerdict::Unusable(why)) => (
                 Notice {
                     text: NO_VERDICT.to_string(),
                     blocked: Some(Blocked::new(&tool, None, NO_VERDICT_REASON)),
                     why: Some(why),
                 },
                 NO_VERDICT_MODEL.to_string(),
+            ),
+            Err(NoVerdict::Unanswered(why)) => (
+                Notice {
+                    text: NO_VERDICT.to_string(),
+                    blocked: Some(Blocked::new(&tool, None, NO_VERDICT_REASON)),
+                    why: Some(why),
+                },
+                NO_ANSWER_MODEL.to_string(),
             ),
         };
         state.push(notice);

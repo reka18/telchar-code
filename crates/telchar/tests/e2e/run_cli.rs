@@ -677,6 +677,74 @@ async fn interrupting_a_run_stops_its_background_server() {
     assert!(gone, "the server {server} outlived the run:\n{stderr}");
 }
 
+/// #482 (review of #486): Ctrl-C while `telchar run` waits on auto mode's
+/// classifier ends the wait at once and the run exits. Before, the check
+/// held the turn's thread for its whole timeout (and then its second
+/// attempt), so the first Ctrl-C did nothing for up to a minute.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupting_a_run_ends_a_waiting_auto_mode_check() {
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("Auto")
+            .always(
+                "classifier",
+                M::system("permission check of Telchar's auto mode"),
+                Reply::text("").then_stall(),
+            )
+            .always(
+                "touch",
+                M::tools().and(M::prompt("touch it")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "touch made.txt", "description": "Touch"}),
+                ),
+            )
+            .always(
+                "said",
+                M::tools().and(M::prompt("touch it")).and(M::step(0).not()),
+                Reply::text("Done."),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({"autoMode": {"model": "fake/m"}}));
+    let child = e
+        .command(&["run", "--permission-mode", "auto", "touch it"])
+        .spawn()
+        .unwrap();
+    for _ in 0..300 {
+        if !m.by("classifier").is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!m.by("classifier").is_empty(), "the check never started");
+    // Let the check settle into waiting.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let pid = child.id().unwrap().to_string();
+    std::process::Command::new("/bin/kill")
+        .args(["-INT", &pid])
+        .status()
+        .unwrap();
+    let t = std::time::Instant::now();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
+        .await
+        .expect("the run did not exit after one Ctrl-C")
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "{:?} {stderr}",
+        t.elapsed()
+    );
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("interrupted"), "{stderr}");
+    assert!(!stderr.contains("interrupted again"), "{stderr}");
+    assert!(!e.path("made.txt").exists(), "nothing ran");
+    assert_eq!(m.by("classifier").len(), 1, "never asked again");
+}
+
 /// A GPT-5 model edits with `patch` instead of `edit` and `write`: the
 /// call applies a multi-file patch, the store keeps one change per file,
 /// and undo puts every file back.

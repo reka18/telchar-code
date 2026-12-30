@@ -155,6 +155,7 @@ pub async fn get_json(
                 .chars()
                 .take(2000)
                 .collect(),
+            retry_after: None,
         });
     }
     serde_json::from_str(&text).map_err(|e| crate::Error::Decode(e.to_string()))
@@ -191,6 +192,7 @@ pub async fn post_json(
                 .chars()
                 .take(2000)
                 .collect(),
+            retry_after: None,
         });
     }
     serde_json::from_str(&text).map_err(|e| crate::Error::Decode(e.to_string()))
@@ -330,9 +332,14 @@ pub fn redact(text: &str, key: Option<&str>) -> String {
 
 fn redact_error(e: crate::Error, key: Option<&str>) -> crate::Error {
     match e {
-        crate::Error::Status { status, body } => crate::Error::Status {
+        crate::Error::Status {
+            status,
+            body,
+            retry_after,
+        } => crate::Error::Status {
             status,
             body: redact(&body, key),
+            retry_after,
         },
         other => {
             let shown = other.to_string();
@@ -538,6 +545,7 @@ mod tests {
             crate::Error::Status {
                 status: 401,
                 body: format!("{{\"error\": \"virtual key {key} not found\"}}"),
+                retry_after: None,
             },
             Some(key),
         );
