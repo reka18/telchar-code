@@ -1289,11 +1289,14 @@ async fn a_burst_of_deltas_arrives_merged() {
 }
 
 /// How a closed connection shows up to the side that was writing or about to
-/// read: a broken pipe or a reset.
+/// read: a broken pipe or a reset; or, on macOS when the close lands while
+/// the write is under way, not connected (#495).
 fn refused(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
-        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::NotConnected
     )
 }
 
@@ -1325,10 +1328,11 @@ async fn owner_registration_needs_the_token_and_the_uid() {
     assert_eq!(get(&c, "/v1/sessions").await.body, json!([]));
     w.stop().await;
     // A gateway expecting another uid closes an owner's connection unanswered.
-    // On Linux it can close before the owner has written its request (a
-    // broken pipe or a reset on connecting) or just after (a reset on the
-    // first read); elsewhere the owner reads the end of the stream. Each is
-    // a refusal, and none gives a reply.
+    // It can close before the owner has written its request (a broken pipe,
+    // or on Linux a reset), while it writes (on macOS, not connected) or
+    // just after (on Linux a reset on the first read; elsewhere the owner
+    // reads the end of the stream). Each is a refusal, and none gives a
+    // reply.
     let w = W::start_with(instant(), |o| o.uid = crate::daemon::fs::euid() + 1).await;
     match control::connect(
         &w.dir,

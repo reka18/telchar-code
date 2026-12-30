@@ -1678,6 +1678,14 @@ async fn closing_the_session_stops_its_agents() {
     let run = launch_in(&mut s, &e.fake).await;
     let id = s.id.clone();
     let_go(s, &run).await;
+    // The notification after `task_updated`'s killed says stopped (#390).
+    until("the agent's end was reported", || {
+        agent::global()
+            .tasks(&id)
+            .first()
+            .is_some_and(|k| k.summary.as_deref() == Some("Stopped by the user."))
+    })
+    .await;
     let task = agent::global().tasks(&id)[0].clone();
     assert_eq!(task.status.as_deref(), Some("stopped"));
     assert_eq!(run.requests("stop_task")[0]["request"]["task_id"], AGENT);
@@ -1838,10 +1846,18 @@ async fn leaving_stops_each_agent_noting_why() {
     )
     .await;
     assert_eq!(n, 1);
-    until("the agent ended", || {
-        t.registry.agents("bg-s3-leave").is_empty()
+    // `task_updated` said killed, which already ends the agent; the
+    // notification after it, stopped. They are applied one at a time, so
+    // wait for the notification rather than for the agent to end (#390,
+    // as #231).
+    until("the agent's end was reported", || {
+        t.registry
+            .tasks("bg-s3-leave")
+            .first()
+            .is_some_and(|k| k.summary.as_deref() == Some("Stopped by the user."))
     })
     .await;
+    assert!(t.registry.agents("bg-s3-leave").is_empty());
     assert_eq!(run.requests("stop_task").len(), 1);
     assert_eq!(
         t.registry.tasks("bg-s3-leave")[0].status.as_deref(),
