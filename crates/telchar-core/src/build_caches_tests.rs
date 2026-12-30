@@ -30,7 +30,7 @@ fn vars_of(v: Vec<(String, String)>) -> BTreeMap<String, String> {
     v.into_iter().collect()
 }
 
-/// Everything under `p`, as relative paths, symlinks not followed.
+/// Everything under `p`, as relative paths.
 fn listing(p: &Path) -> Vec<String> {
     let mut out = Vec::new();
     fn walk(base: &Path, p: &Path, out: &mut Vec<String>) {
@@ -111,28 +111,25 @@ fn prepare_makes_the_folders_private_and_nothing_else() {
     assert_eq!(prepare(&gone).len(), dirs().len());
 }
 
-/// Whatever is in the place of the caches' folder or a tool's folder (a
-/// symlink to a folder elsewhere, a symlink to nowhere, a file), Telchar
-/// follows, changes and removes nothing, and leaves it out.
+/// Whatever is in the place of the caches' folder or a tool's folder,
+/// Telchar changes and removes nothing, inside or outside, and leaves it
+/// out.
 #[test]
-fn prepare_never_follows_what_is_in_their_place() {
+fn prepare_leaves_out_whatever_is_in_their_place() {
     let (_t, base) = fresh();
     let outside = base.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("keep"), "keep").unwrap();
-    // The caches' folder itself, as a link, a dangling link, a file.
-    for (name, plant) in [("link", 0), ("dangling", 1), ("file", 2)] {
+    // The caches' folder itself.
+    for (name, kind) in [("a", 0), ("b", 1), ("c", 2)] {
         let root = base.join(format!("caches-{name}"));
-        match plant {
+        match kind {
             0 => std::os::unix::fs::symlink(&outside, &root).unwrap(),
             1 => std::os::unix::fs::symlink(base.join("nowhere"), &root).unwrap(),
             _ => std::fs::write(&root, "f").unwrap(),
         }
         assert!(prepare(&root).is_empty(), "{name}");
-        assert!(
-            !base.join("nowhere").exists(),
-            "{name}: made through the link"
-        );
+        assert!(!base.join("nowhere").exists(), "{name}: made elsewhere");
         let vars = command_vars(Some(&root), &env_of(&[("GOENV", "off")]), Some(&base));
         assert!(vars.is_empty(), "{name}: {vars:?}");
     }
@@ -159,7 +156,7 @@ fn prepare_never_follows_what_is_in_their_place() {
         assert!(!vars.contains_key(k), "{k}: {vars:?}");
     }
     assert!(vars.contains_key("GOCACHE"));
-    // Nothing changed outside, nothing made through a link, and the
+    // Nothing changed outside, nothing made elsewhere, and the
     // things in their place are as they were.
     assert_eq!(listing(&outside), vec!["keep".to_string()]);
     assert!(!base.join("nowhere-uv").exists());
@@ -489,12 +486,12 @@ fn only_cargos_caches_are_offered_together() {
         crate::sandbox::offer_folders(&other, &base, Some(&env)),
         vec![base.clone()]
     );
-    // The folders are made when missing, never through a link.
+    // The folders are made when missing, and only there.
     crate::sandbox::make_offered(&both);
     assert!(both.iter().all(|d| d.is_dir()));
-    let linked = base.join("linked");
-    std::os::unix::fs::symlink(base.join("elsewhere"), &linked).unwrap();
-    crate::sandbox::make_offered(&[linked.join("registry")]);
+    let other = base.join("other");
+    std::os::unix::fs::symlink(base.join("elsewhere"), &other).unwrap();
+    crate::sandbox::make_offered(&[other.join("registry")]);
     assert!(!base.join("elsewhere").exists());
 }
 
@@ -616,17 +613,17 @@ echo "inline=$(GOPATH=/inline sh -c 'echo $GOPATH')"
         }
         Err(e) => line(&mut out, &format!("== template refused: {e}")),
     }
-    // A command puts a link to a folder outside in place of a tool's
-    // folder (where the sandbox lets it): the next command gets no
-    // variable for it, and nothing goes through the link.
+    // A command puts something else in place of a tool's folder (where
+    // the sandbox lets it): the next command gets no variable for it,
+    // and nothing outside changes.
     let o = shell(
         &ctx,
         &format!(
-            "rm -rf \"$npm_config_cache\" && ln -s '{outside}' \"$npm_config_cache\" && echo planted"
+            "rm -rf \"$npm_config_cache\" && ln -s '{outside}' \"$npm_config_cache\" && echo replaced"
         ),
     )
     .await;
-    line(&mut out, &format!("== plant\n{o}"));
+    line(&mut out, &format!("== replace\n{o}"));
     let o = shell(&ctx, "sh e.sh").await;
     line(&mut out, &format!("== after\n{o}"));
     // Nothing else this process starts gets them: not its own
@@ -789,9 +786,9 @@ fn check(child: &Child, agent: bool) {
     let t = part(out, "template");
     assert!(t.contains("sandboxed=true"), "{t}");
     assert!(t.contains(&format!("var UV_CACHE_DIR={c}/uv")), "{t}");
-    // A link planted for a tool's folder: no variable for it after, and
-    // nothing went through it.
-    if part(out, "plant").contains("planted") {
+    // Something else in place of a tool's folder: no variable for it
+    // after, and nothing outside changed.
+    if part(out, "replace").contains("replaced") {
         let after = part(out, "after");
         assert!(after.contains("var npm_config_cache=\n"), "{after}");
         assert!(
@@ -810,7 +807,7 @@ fn check(child: &Child, agent: bool) {
 /// alike, gets every cache variable and can write each folder, and can't
 /// write your own caches; a variable the command line or the session sets
 /// wins; `caches` turns them off (but `true` in an agent); what a command
-/// leaves in a folder's place is never followed; and neither Telchar's
+/// leaves in a folder's place is left out; and neither Telchar's
 /// own environment nor the user's own commands get any.
 #[test]
 fn commands_get_the_caches_and_nothing_else_does() {

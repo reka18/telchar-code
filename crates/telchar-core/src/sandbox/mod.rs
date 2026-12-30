@@ -554,7 +554,7 @@ pub fn offer_folders(
 /// Make the offered folders that are missing (Cargo's `registry` and
 /// `git` before its first download: Landlock grants only folders that
 /// exist), each only when the folder it goes in is a real folder of this
-/// user's, and never through a symlink.
+/// user's.
 pub fn make_offered(folders: &[PathBuf]) {
     for f in folders {
         if std::fs::symlink_metadata(f).is_ok() {

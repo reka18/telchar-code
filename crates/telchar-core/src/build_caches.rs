@@ -9,8 +9,7 @@
 //! ([`TOOLS`]), and may write those folders, not `caches/` itself.
 //!
 //! - **What Telchar does on disk:** it makes `caches/` and the tools'
-//!   folders when they're missing ([`prepare`]), never through a symlink,
-//!   and nothing else: it never reads, changes or removes what's in them.
+//!   folders when they're missing ([`prepare`]), and nothing else: it never reads, changes or removes what's in them.
 //!   One that isn't a real folder is left out, with its variables.
 //! - **A variable you set wins** ([`command_vars`]), and the folder it
 //!   names stays writable ([`your_dirs`]); one written out as the tool's
@@ -100,8 +99,7 @@ pub fn is_agent(me: Option<&crate::agents::Layout>, home: Option<&Path>) -> bool
     }
 }
 
-/// Whether `p` is a real folder of this user's: not a symlink, not
-/// writable by others.
+/// Whether `p` is a real folder of this user's, not writable by others.
 fn real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| {
         if !m.is_dir() || m.file_type().is_symlink() {
@@ -118,9 +116,8 @@ fn real_dir(p: &Path) -> bool {
     })
 }
 
-/// Make `p` (0700) when it's missing, never through a symlink (`mkdir`
-/// doesn't follow one), and say whether it is then a real folder of this
-/// user's. Another process making it meanwhile is fine.
+/// Make `p` (0700) when it's missing, and say whether it is then a real
+/// folder of this user's. Another process making it meanwhile is fine.
 pub(crate) fn make_dir(p: &Path) -> bool {
     if std::fs::symlink_metadata(p).is_err() {
         let mut b = std::fs::DirBuilder::new();
@@ -138,7 +135,7 @@ pub(crate) fn make_dir(p: &Path) -> bool {
 /// The tools' folders in `root` that commands may use, by their real
 /// paths: Telchar's data folder when missing, then `root` and each
 /// tool's folder are made when missing ([`make_dir`]); one that isn't a
-/// real folder of this user's (a symlink, a file) is left out, and when
+/// real folder of this user's is left out, and when
 /// `root` isn't, all are. Nothing in them is read or changed.
 pub fn prepare(root: &Path) -> Vec<PathBuf> {
     let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
