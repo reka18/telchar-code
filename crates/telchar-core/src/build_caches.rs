@@ -43,7 +43,8 @@ const fn tool(var: &'static str, dir: &'static str, sub: &'static str) -> Tool {
 /// npm's cache, Corepack's downloads, pnpm's store and cache (pnpm 11
 /// and later read `pnpm_config_*`; npm warns about pnpm's names in
 /// `npm_config_*`), pip's and uv's caches, and Maven's local repository
-/// (as `MAVEN_OPTS`, only when the folder's path has no spaces).
+/// (added to `MAVEN_OPTS`, yours included unless it names one, only when
+/// the folder's path has no spaces).
 pub const TOOLS: &[Tool] = &[
     tool("GOPATH", "go", ""),
     tool("GOMODCACHE", "go", "pkg/mod"),
@@ -100,7 +101,7 @@ pub fn is_agent(me: Option<&crate::agents::Layout>, home: Option<&Path>) -> bool
 }
 
 /// Whether `p` is a real folder of this user's, not writable by others.
-fn real_dir(p: &Path) -> bool {
+pub(crate) fn real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| {
         if !m.is_dir() || m.file_type().is_symlink() {
             return false;
@@ -299,7 +300,8 @@ pub fn command_vars(
         let Some(dir) = ready_dir(&ready, t.dir) else {
             continue;
         };
-        if yours(t.var, get, home).is_some() {
+        let theirs = yours(t.var, get, home);
+        if theirs.is_some() && t.var != "MAVEN_OPTS" {
             continue;
         }
         let p = if t.sub.is_empty() {
@@ -310,7 +312,12 @@ pub fn command_vars(
         let p = p.display().to_string();
         let v = match t.var {
             "MAVEN_OPTS" if spaced => continue,
-            "MAVEN_OPTS" => format!("-Dmaven.repo.local={p}"),
+            // Yours, with the local repository added unless it names one.
+            "MAVEN_OPTS" => match theirs {
+                Some(o) if o.contains("-Dmaven.repo.local") => continue,
+                Some(o) => format!("{o} -Dmaven.repo.local={p}"),
+                None => format!("-Dmaven.repo.local={p}"),
+            },
             "GOPATH" | "GOMODCACHE" if gopath_yours => continue,
             _ => p,
         };
@@ -330,16 +337,30 @@ pub fn command_vars(
     out
 }
 
-/// The cache folders you point a tool at with a variable in the
-/// environment `get` reads (see [`yours`]): each stays writable, as a
-/// `CARGO_TARGET_DIR` does. A `GOPATH` gives its `pkg/mod` and
-/// `pkg/sumdb`. Only absolute ones; never `MAVEN_OPTS` (not a path).
-/// `CARGO_HOME` isn't a tool's here: Cargo asks wherever its home is. The
-/// caller leaves out one that is too broad or protected.
+/// The caches whose folder stays writable when you point them elsewhere
+/// with your own variable, as before D129: npm's, pip's, and Go's module
+/// and build caches. Others you point elsewhere are refused and offered.
+pub const YOURS_WRITABLE: &[&str] = &[
+    "npm_config_cache",
+    "PIP_CACHE_DIR",
+    "GOPATH",
+    "GOMODCACHE",
+    "GOCACHE",
+];
+
+/// The cache folders you point npm, pip or Go at with a variable in the
+/// environment `get` reads (see [`yours`] and [`YOURS_WRITABLE`]): each
+/// stays writable, as a `CARGO_TARGET_DIR` does. A `GOPATH` gives its
+/// module cache (`pkg/mod`). Only absolute ones. The caller leaves out
+/// one that is too broad or protected.
 pub fn your_dirs(get: &dyn Fn(&str) -> Option<String>, home: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for t in TOOLS {
-        if t.var == "MAVEN_OPTS" {
+        if !YOURS_WRITABLE.contains(&t.var) {
+            continue;
+        }
+        // A GOMODCACHE of yours names the module cache itself.
+        if t.var == "GOPATH" && yours("GOMODCACHE", get, home).is_some() {
             continue;
         }
         let Some(v) = yours(t.var, get, home) else {
@@ -355,7 +376,6 @@ pub fn your_dirs(get: &dyn Fn(&str) -> Option<String>, home: &Path) -> Vec<PathB
         }
         if t.var == "GOPATH" {
             out.push(p.join("pkg/mod"));
-            out.push(p.join("pkg/sumdb"));
         } else {
             out.push(p);
         }

@@ -291,13 +291,8 @@ fn variables_you_set() {
     for k in ["GOPATH", "GOMODCACHE", "GOBIN"] {
         assert!(!v.contains_key(k), "{k}: {v:?}");
     }
-    assert_eq!(
-        y,
-        vec![
-            PathBuf::from("/opt/go/pkg/mod"),
-            PathBuf::from("/opt/go/pkg/sumdb")
-        ]
-    );
+    // As before D129: its module cache, not its checksum database.
+    assert_eq!(y, vec![PathBuf::from("/opt/go/pkg/mod")]);
     // Your own GOMODCACHE: kept and writable; GOPATH is still Telchar's.
     let (v, y) = run(&[("GOMODCACHE", "/opt/mod")]);
     assert!(!v.contains_key("GOMODCACHE"));
@@ -309,20 +304,26 @@ fn variables_you_set() {
         ("npm_config_store_dir", "/c/pnpm"),
         ("UV_CACHE_DIR", "/c/uv"),
         ("MAGEFILE_CACHE", "/c/mage"),
-        ("MAVEN_OPTS", "-Xmx1g"),
     ]);
     for k in [
         "npm_config_cache",
         "pnpm_config_store_dir",
         "UV_CACHE_DIR",
         "MAGEFILE_CACHE",
-        "MAVEN_OPTS",
     ] {
         assert!(!v.contains_key(k), "{k}: {v:?}");
     }
-    for d in ["/c/npm", "/c/pnpm", "/c/uv", "/c/mage"] {
-        assert!(y.contains(&PathBuf::from(d)), "{d}: {y:?}");
-    }
+    // Only npm's stays writable, as before D129; pnpm's, uv's and
+    // mage's are refused and offered.
+    assert_eq!(y, vec![PathBuf::from("/c/npm")]);
+    // Your MAVEN_OPTS gets the local repository added.
+    let (v, _) = run(&[("MAVEN_OPTS", "-Xmx2g")]);
+    assert_eq!(
+        v["MAVEN_OPTS"],
+        format!("-Xmx2g -Dmaven.repo.local={}", r("maven"))
+    );
+    let (v, _) = run(&[("MAVEN_OPTS", "-Dmaven.repo.local=/m -Xmx2g")]);
+    assert!(!v.contains_key("MAVEN_OPTS"));
     // A relative one is yours, but no folder of it becomes writable.
     let (v, y) = run(&[("PIP_CACHE_DIR", "rel/pip")]);
     assert!(!v.contains_key("PIP_CACHE_DIR"));
@@ -398,8 +399,8 @@ async fn a_cargo_download_asks_once_for_its_caches() {
     // a git checkout; and its lock file, which it goes on without.
     std::fs::write(
         env.root().join("fetch.sh"),
-        r#"echo x > "$CARGO_HOME/.package-cache" 2>/dev/null
-mkdir -p "$CARGO_HOME/registry/index/i/.cache" && echo x > "$CARGO_HOME/registry/index/i/.cache/c" || { echo "error: failed to write cache, path: $CARGO_HOME/registry/index/i/.cache/c, error: Operation not permitted (os error 1)"; exit 101; }
+        r#"{ echo x > "$CARGO_HOME/.package-cache"; } 2>/dev/null
+mkdir -p "$CARGO_HOME/registry/index/i/.cache" 2>/dev/null && echo x > "$CARGO_HOME/registry/index/i/.cache/c" || { echo "error: failed to write cache, path: $CARGO_HOME/registry/index/i/.cache/c, error: Operation not permitted (os error 1)"; exit 101; }
 mkdir -p "$CARGO_HOME/registry/cache/i" && echo x > "$CARGO_HOME/registry/cache/i/c.crate" || exit 101
 mkdir -p "$CARGO_HOME/git/db/r" && echo x > "$CARGO_HOME/git/db/r/HEAD" || exit 101
 echo fetched
@@ -468,7 +469,7 @@ fn only_cargos_caches_are_offered_together() {
         ".global-cache",
     ] {
         assert_eq!(
-            crate::sandbox::offer_folders(&cargo.join(p), &cargo, Some(&env)),
+            crate::sandbox::offer_folders(&cargo.join(p), &cargo, Some(&env), true),
             both,
             "{p}"
         );
@@ -476,22 +477,42 @@ fn only_cargos_caches_are_offered_together() {
     // Its config, its `bin`, or anything else: the folder as always.
     for p in ["config.toml", "bin/tool", "credentials.toml"] {
         assert_eq!(
-            crate::sandbox::offer_folders(&cargo.join(p), &cargo, Some(&env)),
+            crate::sandbox::offer_folders(&cargo.join(p), &cargo, Some(&env), true),
             vec![cargo.clone()],
             "{p}"
         );
     }
     let other = base.join("other/f");
     assert_eq!(
-        crate::sandbox::offer_folders(&other, &base, Some(&env)),
+        crate::sandbox::offer_folders(&other, &base, Some(&env), true),
         vec![base.clone()]
     );
     // The folders are made when missing, and only there.
-    crate::sandbox::make_offered(&both);
+    // Not a path Cargo's own error named as one it was writing (a panic's
+    // location in its sources, say): the folder as always.
+    assert_eq!(
+        crate::sandbox::offer_folders(
+            &cargo.join("registry/src/x/lib.rs"),
+            &cargo,
+            Some(&env),
+            false
+        ),
+        vec![cargo.clone()]
+    );
+    assert_eq!(crate::sandbox::make_offered(&both), both);
     assert!(both.iter().all(|d| d.is_dir()));
+    // No Cargo home yet: it's made too, in a real folder of this user's.
+    let fresh_home = base.join("fresh/.cargo");
+    std::fs::create_dir_all(base.join("fresh")).unwrap();
+    let pair = vec![fresh_home.join("registry"), fresh_home.join("git")];
+    assert_eq!(crate::sandbox::make_offered(&pair), pair);
+    // But never two folders up.
+    let deep = base.join("none/.cargo/registry");
+    assert!(crate::sandbox::make_offered(&[deep]).is_empty());
+    assert!(!base.join("none").exists());
     let other = base.join("other");
     std::os::unix::fs::symlink(base.join("elsewhere"), &other).unwrap();
-    crate::sandbox::make_offered(&[other.join("registry")]);
+    assert!(crate::sandbox::make_offered(&[other.join("registry")]).is_empty());
     assert!(!base.join("elsewhere").exists());
 }
 
@@ -840,7 +861,55 @@ fn a_refusal_named_above_its_cause_is_read() {
         }
         other => panic!("{other:?}"),
     }
-    // A cause with no path near it names nothing.
-    let far = "failed to create directory `/x/y`\n\n\n\n\nOperation not permitted\n";
-    assert!(crate::sandbox::refused_write(far, &base, &policy).is_none());
+    // A cause with no `Caused by:` above it names nothing.
+    let bare = format!(
+        "failed to create directory `{}`\nOperation not permitted (os error 1)\n",
+        target.display()
+    );
+    assert!(crate::sandbox::refused_write(&bare, &base, &policy).is_none());
+}
+
+/// Ordinary output above an OS error offers nothing it didn't before: a
+/// Python traceback, a Rust panic in Cargo's sources, a cause line with
+/// more than the OS error, a `failed to` line without backquotes, and a
+/// path alone above `Caused by:`.
+#[test]
+fn ordinary_output_above_an_error_offers_nothing_new() {
+    let (_t, base) = fresh();
+    let lib = base.join("lib/python3/shutil.py");
+    std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+    std::fs::write(&lib, "").unwrap();
+    let src = base.join(".cargo/registry/src/x/lib.rs");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    std::fs::write(&src, "").unwrap();
+    let policy = crate::sandbox::Policy {
+        write: vec![base.join("project")],
+        tmpdir: base.join("tmp"),
+        ..Default::default()
+    };
+    for out in [
+        format!(
+            "Traceback (most recent call last):\n  File \"{}\", line 10, in copy\n    os.chmod(p)\nPermissionError: [Errno 1] Operation not permitted\n",
+            lib.display()
+        ),
+        format!(
+            "thread 'main' panicked at {}:10:5:\ncalled `Result::unwrap()` on an `Err` value: Os {{ code: 1, kind: PermissionDenied, message: \"Operation not permitted\" }}\n",
+            src.display()
+        ),
+        format!(
+            "error: failed to read `{}`\n\nCaused by:\n  Operation not permitted (os error 1), and more\n",
+            src.display()
+        ),
+        format!(
+            "error: failed to read {}\n\nCaused by:\n  Operation not permitted (os error 1)\n",
+            src.display()
+        ),
+        format!("{}\nCaused by:\n  Permission denied (os error 13)\n", lib.display()),
+    ] {
+        assert!(
+            crate::sandbox::refused_write(&out, &base, &policy).is_none(),
+            "{out}"
+        );
+        assert!(!crate::sandbox::cargo_was_writing(&out, &base, &src), "{out}");
+    }
 }

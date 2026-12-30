@@ -2612,11 +2612,25 @@ pub async fn run(ctx: &Ctx<'_>, input: &Value) -> Outcome {
                     jobs.environment().as_ref(),
                     &sc.cwd,
                 );
-                let folders =
-                    crate::sandbox::offer_folders(&path, &folder, jobs.environment().as_ref());
+                let cargo = crate::sandbox::cargo_was_writing(&raw, &sc.cwd, &path);
+                let folders = crate::sandbox::offer_folders(
+                    &path,
+                    &folder,
+                    jobs.environment().as_ref(),
+                    cargo,
+                );
                 match offer_write(ctx, command, &path, &folders, &facts) {
                     Ok(()) => {
-                        crate::sandbox::make_offered(&folders);
+                        // Only what the question named, checked again.
+                        let granted = crate::sandbox::make_offered(&folders);
+                        if granted != folders {
+                            return Ok(with(format!(
+                                "\n\nThe sandbox refused a write to {}. Writing to {} was allowed, but it isn't a folder Telchar can grant now, so the command wasn't run again.{}",
+                                path.display(),
+                                join_folders(&folders),
+                                gpg.unwrap_or_default()
+                            )));
+                        }
                         note = format!(
                             "(The sandbox refused a write to {}. Writing to {} was allowed, so the command ran again.)\n\n",
                             path.display(),

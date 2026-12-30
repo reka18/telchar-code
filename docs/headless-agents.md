@@ -406,7 +406,7 @@ Each agent lives in `agents/NAME` in Telchar's data folder
 | Path | What |
 |---|---|
 | `agent.json` | Its saved answers. |
-| `home/` | Its `HOME`: its Telchar config (`home/.config/telchar/telchar.json` and `AGENTS.md`), its git config (`home/.gitconfig`), its saved keys and sessions, its GPG home (`home/.gnupg`) when it has a key, and Telchar's scratch folder, where its [build caches](#its-build-caches) are. |
+| `home/` | Its `HOME`: its Telchar config (`home/.config/telchar/telchar.json` and `AGENTS.md`), its git config (`home/.gitconfig`), its saved keys and sessions, its GPG home (`home/.gnupg`) when it has a key, and Telchar's data folder, where its [build caches](#its-build-caches) are. |
 | `secrets/` | Keys kept for it. |
 | `workspace/` | Where it works when it has no repositories. |
 | `worktrees/` | Git worktrees of its repositories, one per task, each on a branch of its own: `worktrees/REPO/TASK`, `REPO` being the repository's name in its list. (An agent saved by an older Telchar made them directly in `worktrees/`; `telchar headless sign` finds both.) |

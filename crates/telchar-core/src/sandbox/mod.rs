@@ -522,8 +522,8 @@ pub fn your_cache_dirs(
 }
 
 /// The folders to offer when the sandbox refused a write to `path`, whose
-/// nearest folder is `folder`: `folder`, but for a write in Cargo's
-/// caches (its `registry` or `git` folder, or its lock files, in
+/// nearest folder is `folder`: `folder`, but for a write Cargo's own error
+/// names (`cargo_writing`, see [`cargo_was_writing`]) in its caches (its `registry` or `git` folder, or its lock files, in
 /// `CARGO_HOME` from the command's environment `env`, else `~/.cargo`),
 /// both its `registry` and `git` folders, so one answer covers a build
 /// (Cargo goes on without its lock files when it can't write them), and
@@ -532,7 +532,11 @@ pub fn offer_folders(
     path: &Path,
     folder: &Path,
     env: Option<&std::collections::BTreeMap<String, String>>,
+    cargo_writing: bool,
 ) -> Vec<PathBuf> {
+    if !cargo_writing {
+        return vec![folder.to_path_buf()];
+    }
     let get = crate::build_caches::env_reader(env);
     let cargo = get("CARGO_HOME")
         .filter(|v| !v.is_empty())
@@ -552,21 +556,56 @@ pub fn offer_folders(
 }
 
 /// Make the offered folders that are missing (Cargo's `registry` and
-/// `git` before its first download: Landlock grants only folders that
-/// exist), each only when the folder it goes in is a real folder of this
-/// user's.
-pub fn make_offered(folders: &[PathBuf]) {
+/// `git` before its first download, and its home when there is none yet:
+/// Landlock grants only folders that exist), each only when the folder it
+/// goes in is, or can be made, a real folder of this user's; and return
+/// those that may be granted: each that is then a real folder at the very
+/// path the question named ([`still_folder`]).
+pub fn make_offered(folders: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
     for f in folders {
-        if std::fs::symlink_metadata(f).is_ok() {
-            continue;
+        if std::fs::symlink_metadata(f).is_err() {
+            let Some(parent) = f.parent() else { continue };
+            let parent_ok = if std::fs::symlink_metadata(parent).is_ok() {
+                crate::build_caches::real_dir(parent)
+            } else {
+                parent.parent().is_some_and(crate::build_caches::real_dir)
+                    && crate::build_caches::make_dir(parent)
+            };
+            if !parent_ok || !crate::build_caches::make_dir(f) {
+                continue;
+            }
         }
-        let parent_real = f.parent().is_some_and(|p| {
-            std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-        });
-        if parent_real {
-            crate::build_caches::make_dir(f);
+        if still_folder(f) {
+            out.push(f.clone());
         }
     }
+    out
+}
+
+/// Whether Cargo's own error names `path` as one it was writing: a
+/// `failed to write`, `create`, `unpack` or `rename` line (`error:`,
+/// `warning:` or a cause) naming it.
+pub fn cargo_was_writing(output: &str, cwd: &Path, path: &Path) -> bool {
+    output.lines().any(|l| {
+        let t = l.trim_start();
+        let t = t
+            .strip_prefix("error: ")
+            .or_else(|| t.strip_prefix("warning: "))
+            .unwrap_or(t);
+        ["write", "create", "unpack", "rename"]
+            .iter()
+            .any(|v| t.starts_with(&format!("failed to {v}")))
+            && path_candidates(l).iter().any(|c| {
+                let p = Path::new(c);
+                let p = if p.is_absolute() {
+                    canonical(p)
+                } else {
+                    canonical(&cwd.join(p))
+                };
+                p == path
+            })
+    })
 }
 
 /// A `CARGO_TARGET_DIR` set for every build, when absolute.
@@ -1189,7 +1228,9 @@ pub fn policy(inp: &Inputs<'_>) -> std::io::Result<Policy> {
     let mut write = write_folders(inp, &tmpdir);
     let (mut protected, readable) = protected(inp.rules);
     if inp.settings.caches() == Caches::Telchar {
-        for d in your_cache_dirs(inp.env, &protected) {
+        // Telchar's own environment: never a session's, which a server's
+        // client sets.
+        for d in your_cache_dirs(None, &protected) {
             if !write.iter().any(|w| d.starts_with(w)) {
                 write.retain(|w| !w.starts_with(&d));
                 write.push(d);
@@ -1311,7 +1352,9 @@ fn write_folders(inp: &Inputs<'_>, tmpdir: &Path) -> Vec<PathBuf> {
         // the protected paths are known.
         Caches::Telchar => {
             for d in crate::build_caches::prepare(&crate::build_caches::root()) {
-                add(d);
+                if still_folder(&d) {
+                    add(d);
+                }
             }
             if let Some(t) = cargo_target_dir() {
                 add(t);
@@ -1609,17 +1652,9 @@ fn other_refusal(output: &str, cwd: &Path, policy: &Policy) -> Option<Refusal> {
                 .filter(|c| !ignored_refusal(c))
                 .collect()
         };
-        // An error that names its path a line or two above its cause,
-        // as Cargo's does (`failed to create directory `…``, `Caused
-        // by:`, `Operation not permitted`).
         let mut found = words(line);
         if found.is_empty() {
-            found = lines[i.saturating_sub(3)..i]
-                .iter()
-                .rev()
-                .map(|l| words(l))
-                .find(|w| !w.is_empty())
-                .unwrap_or_default();
+            found = cargo_cause_path(&lines, i).into_iter().collect();
         }
         let reals: Vec<PathBuf> = found
             .into_iter()
@@ -1667,6 +1702,45 @@ fn other_refusal(output: &str, cwd: &Path, policy: &Policy) -> Option<Refusal> {
 /// of GPG's own lock files or sockets (see [`gpg_file_home`]) anywhere,
 /// anything in one of the policy's GPG homes, or (on Linux) anything in
 /// GPG's socket folder `/run/user/<uid>/gnupg`.
+/// The path in Cargo's error form above cause line `i`: the line is only
+/// the OS error (`Operation not permitted (os error 1)`), a `Caused by:`
+/// line comes before it, and before that a `failed to …` line names the
+/// path in backquotes (`failed to create directory `…``). Blank lines
+/// between are skipped; anything else names nothing.
+fn cargo_cause_path(lines: &[&str], i: usize) -> Option<String> {
+    let cause = lines[i].trim();
+    let os = [
+        "Operation not permitted",
+        "Permission denied",
+        "Read-only file system",
+    ];
+    let only_os = os.iter().any(|e| {
+        cause
+            .strip_prefix(e)
+            .is_some_and(|r| r.is_empty() || (r.starts_with(" (os error ") && r.ends_with(')')))
+    });
+    if !only_os {
+        return None;
+    }
+    let mut above = lines[..i]
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty());
+    if above.next()? != "Caused by:" {
+        return None;
+    }
+    let named = above.next()?;
+    let rest = named
+        .strip_prefix("error: ")
+        .unwrap_or(named)
+        .strip_prefix("failed to ")?;
+    let start = rest.find('`')? + 1;
+    let len = rest[start..].find('`')?;
+    let path = &rest[start..start + len];
+    path.starts_with('/').then(|| path.to_string())
+}
+
 fn gpgs_own(real: &Path, policy: &Policy) -> bool {
     is_gpg_file(real)
         || policy.gpg_homes.iter().any(|h| real.starts_with(h))

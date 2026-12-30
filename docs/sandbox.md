@@ -93,10 +93,14 @@ folders:
 
 - **Yours win.** A variable already in the command's environment (yours,
   the session's, a plugin's) is kept, and one set on the command line
-  (`GOCACHE=… go build`) wins as always. A cache folder you point a tool
-  at with your own variable stays writable, as a `CARGO_TARGET_DIR` does,
-  unless it's your home folder or above, or protected. A variable written
-  out as the tool's default (`GOPATH=$HOME/go`) counts as unset. Only
+  (`GOCACHE=… go build`) wins as always. Where you point npm's, pip's or
+  Go's module or build cache with your own variable in Telchar's
+  environment, that folder stays writable, as before (and as a
+  `CARGO_TARGET_DIR` does), unless it's your home folder or above, or
+  protected; a folder of yours for Corepack, mage, uv or pnpm is refused
+  and offered. A variable written out as the tool's default
+  (`GOPATH=$HOME/go`) counts as unset. Your `MAVEN_OPTS` gets
+  `-Dmaven.repo.local=…` added unless it names a local repository. Only
   sandboxed commands get these variables: your own `!command`, MCP
   servers, language servers, formatters and hooks don't.
 - **Go:** `GOMODCACHE` is set with `GOPATH`, so a module cache set with
@@ -109,7 +113,9 @@ folders:
   credentials too. A build with nothing to download needs no question.
   One that has to download is refused once, and you're offered Cargo's
   `registry` and `git` folders together (never its whole home), so one
-  answer covers the build; "always" keeps it.
+  answer covers the build; "always" keeps it. When you have no
+  `~/.cargo` yet, it's made too once you say yes. `cargo install` asks
+  twice: once for the download, once for `~/.cargo/bin`.
 - **Gradle** keeps its init scripts and properties in its home with its
   caches, so it isn't moved: a Gradle build is refused, and you're
   offered `~/.gradle`. So is pnpm 10 or older, which reads its store only
@@ -120,7 +126,10 @@ folders:
 - **One folder for every project,** kept between sessions: a dependency
   is fetched once, not once per project. The first build in it fetches
   its dependencies again, and Go builds its standard library once more
-  (about 70 MB of build cache); it doesn't start from your own caches.
+  (about 70 MB of build cache); it doesn't start from your own caches,
+  so with `"network": "none"` a first build that needs a dependency
+  fails until it's fetched once with the network on, or until you set
+  `"caches": true`.
 - **It grows like any package cache.** Telchar never removes or changes
   anything in it. To clear one, remove its folder, such as
   `rm -rf ~/.local/share/telchar/caches/npm`; Go's module cache is
@@ -130,7 +139,9 @@ folders:
   when they're missing, and nothing else. One that isn't a real folder
   of yours is left out, with its variables.
 
-`"caches": true` puts it back as it was before: commands may write your
+`"caches": true` puts it back as it was before, so a config copied from
+the old sample, which showed `"caches": true`, keeps the old behaviour:
+commands may write your
 own caches (Cargo's registry and git checkouts and its lock files, npm's
 cache, pip's, Go's module and build caches, each where its usual
 variable puts it), and get none of these variables. Rustup's toolchains
