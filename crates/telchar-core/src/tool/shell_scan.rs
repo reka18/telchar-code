@@ -8814,32 +8814,35 @@ mod tests {
         }
     }
 
-    /// The shortest of three runs of `run`, so that one stall of a busy
-    /// machine doesn't count.
-    fn shortest(run: impl Fn()) -> std::time::Duration {
-        (0..3)
-            .map(|_| {
-                let start = std::time::Instant::now();
-                run();
-                start.elapsed()
-            })
-            .min()
-            .unwrap()
+    /// Whether work that took `full` grew faster than its input, when a
+    /// quarter of the input took `quarter`: linear work takes 4 times as
+    /// long, quadratic work 16 times.
+    fn outgrows(full: std::time::Duration, quarter: std::time::Duration) -> bool {
+        full > quarter * 8
     }
 
-    /// Fails when `run(n)` takes longer than `limit` and also grows faster
-    /// than its input: on a slow machine only the growth tells (#499).
-    /// Twice the input takes twice as long when the work is linear, and four
-    /// times as long when it's quadratic.
-    fn assert_scales(what: &str, n: usize, limit: std::time::Duration, run: impl Fn(usize)) {
-        let full = shortest(|| run(n));
-        if full < limit {
-            return;
+    /// Fails when `run(n)` takes longer than 500 ms and also grows faster
+    /// than its input: on a slow machine only the growth tells (#499). Ten
+    /// seconds fails whatever the growth. The best of three runs counts, and
+    /// the two sizes take turns, so a stall doesn't fall on one of them.
+    fn assert_scales(what: &str, n: usize, run: impl Fn(usize)) {
+        use std::time::{Duration, Instant};
+        let time = |n| {
+            let start = Instant::now();
+            run(n);
+            start.elapsed()
+        };
+        let (mut full, mut quarter) = (Duration::MAX, Duration::MAX);
+        for _ in 0..3 {
+            full = full.min(time(n));
+            if full < Duration::from_millis(500) {
+                return;
+            }
+            quarter = quarter.min(time(n / 4));
         }
-        let half = shortest(|| run(n / 2));
         assert!(
-            full < half * 3,
-            "{what}: {full:?} at {n}, {half:?} at half of it"
+            full < Duration::from_secs(10) && !outgrows(full, quarter),
+            "{what}: {full:?} at {n}, {quarter:?} at a quarter of it"
         );
     }
 
@@ -8867,22 +8870,21 @@ mod tests {
                 format!("cat <<E\n{}x\nE\n", "\\".repeat(n))
             }),
         ];
-        let limit = std::time::Duration::from_millis(500);
         for (what, n, input) in inputs {
-            assert_scales(what, n, limit, |n| {
+            // A longer input would be refused unread.
+            assert!(input(n).len() <= MAX_INPUT, "{what}");
+            assert_scales(what, n, |n| {
                 let _ = scan(&input(n));
             });
         }
     }
 
     #[test]
-    fn a_slow_scan_fails_only_when_it_grows_faster_than_its_input() {
-        use std::time::Duration;
-        let ms = |n: usize| std::thread::sleep(Duration::from_millis(n as u64));
-        assert_scales("linear", 80, Duration::ZERO, ms);
-        let quadratic =
-            std::panic::catch_unwind(|| assert_scales("q", 16, Duration::ZERO, |n| ms(n * n)));
-        assert!(quadratic.is_err());
+    fn only_work_that_grows_faster_than_its_input_outgrows_it() {
+        let ms = std::time::Duration::from_millis;
+        assert!(!outgrows(ms(4_000), ms(1_000)));
+        assert!(!outgrows(ms(6_000), ms(1_000)));
+        assert!(outgrows(ms(16_000), ms(1_000)));
     }
 
     /// Analyzes `src` and fails unless it finishes within `limit`.
