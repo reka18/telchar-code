@@ -1194,6 +1194,7 @@ fn a_check_with_no_answer_says_why_and_counts_what_it_cost() {
                     reasoning: 8100,
                     ..Default::default()
                 },
+                kind: crate::auto_mode::FailKind::Final,
             })
         }
     }

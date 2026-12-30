@@ -8341,14 +8341,37 @@ pub(crate) async fn stream_text(
             Ok(()) => return Ok((out, usage, reason)),
             Err(e) => match policy.next(&e, std::time::Instant::now()) {
                 Some(wait) => tokio::time::sleep(wait).await,
-                None => match retry::advice(&e, &retry::Target::of(model, None)) {
-                    Some(a) => return Err(anyhow!("{a}\n{e}")),
-                    None => return Err(anyhow!("{e}")),
-                },
+                None => {
+                    let text = match retry::advice(&e, &retry::Target::of(model, None)) {
+                        Some(a) => format!("{a}\n{e}"),
+                        None => e.to_string(),
+                    };
+                    return Err(anyhow::Error::new(ProviderFailed {
+                        text,
+                        class: retry::classify(&e),
+                    }));
+                }
             },
         }
     }
 }
+
+/// A provider error [`stream_text`] gave up on: its text, as shown, and
+/// its class, so a caller can tell one that may pass (auto mode's check
+/// asks again, #482) from one that won't.
+#[derive(Debug)]
+pub(crate) struct ProviderFailed {
+    pub text: String,
+    pub class: retry::Class,
+}
+
+impl std::fmt::Display for ProviderFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for ProviderFailed {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Repeat {

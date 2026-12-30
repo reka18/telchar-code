@@ -3438,6 +3438,9 @@ impl Agent {
         let task = slot.task.lock().unwrap().take();
         if let Some(mut task) = task {
             let running = slot.running.lock().unwrap().take();
+            // An auto mode check waiting on its model blocks the task's
+            // thread too: it ends at once (#482).
+            telchar_core::auto_mode::stop_checks(sid);
             task.abort();
             // Unblocks a tool waiting on the client; the abort lands at its
             // next await. A request the turn makes after this (it was about

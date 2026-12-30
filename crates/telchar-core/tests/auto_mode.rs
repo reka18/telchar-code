@@ -119,6 +119,43 @@ async fn an_unreadable_answer_blocks() {
     );
 }
 
+/// #482: a classifier request that meets a server error is asked once
+/// more, and the call runs on the answer; both requests are counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_error_is_asked_again_and_the_call_runs() {
+    let mut t = auto_world().await;
+    t.push([
+        call(
+            "s1",
+            "shell",
+            json!({"command": "touch made-after-asking-again"}),
+        ),
+        status(500, json!({"error": {"message": "upstream hiccup"}})),
+        text(ALLOW),
+        text("done"),
+    ]);
+    t.prompt("make the marker file").await.unwrap();
+    assert!(t.path("made-after-asking-again").exists());
+    assert_eq!(classifier_requests(&t).len(), 2);
+    let seen = t.seen.lock().unwrap();
+    assert!(
+        seen.notices
+            .iter()
+            .any(|n| n.starts_with("auto mode's check is asked again: ")
+                && n.contains("upstream hiccup")),
+        "{:?}",
+        seen.notices
+    );
+    assert!(
+        !seen
+            .notices
+            .iter()
+            .any(|n| n == telchar_core::auto_mode::NO_VERDICT),
+        "{:?}",
+        seen.notices
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_classifier_model_auto_mode_is_refused() {
     // The scripted provider isn't a tested hosted one.
