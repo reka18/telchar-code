@@ -2728,7 +2728,7 @@ pub fn agents_md(a: &Answers, layout: &Layout) -> String {
             name = a.name,
         ));
     }
-    out.push_str("\n## Builds\n\n- The package caches in your home work as they are: Go's module, checksum and build caches, Cargo's registry, npm's, pnpm's, pip's, uv's, mage's, Gradle's and Maven's. Don't put `HOME`, `GOPATH`, `GOCACHE` or another cache variable in front of a command to move them.\n- Nothing else in your home can be written: not `~/go/bin` (`go install` fails there), nor your config, git config or a tool's config file. Don't work around that.\n");
+    out.push_str("\n## Builds\n\n- Build caches are set up for your shell commands: Go, npm, pnpm, pip, uv and Maven keep theirs in Telchar's scratch folder, through the variables your commands get (`GOPATH`, `GOCACHE`, `npm_config_cache`, `npm_config_store_dir`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `MAVEN_OPTS`). `HOME=` in front of a command isn't needed: don't add it.\n");
     out.push_str("\n## Commits\n\n");
     if a.git.signoff {
         out.push_str("- Sign off every commit: `git commit -s`.\n");

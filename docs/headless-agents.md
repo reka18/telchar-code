@@ -406,7 +406,7 @@ Each agent lives in `agents/NAME` in Telchar's data folder
 | Path | What |
 |---|---|
 | `agent.json` | Its saved answers. |
-| `home/` | Its `HOME`: its Telchar config (`home/.config/telchar/telchar.json` and `AGENTS.md`), its git config (`home/.gitconfig`), its saved keys and sessions, its GPG home (`home/.gnupg`) when it has a key, and its [package caches](#its-package-caches). |
+| `home/` | Its `HOME`: its Telchar config (`home/.config/telchar/telchar.json` and `AGENTS.md`), its git config (`home/.gitconfig`), its saved keys and sessions, its GPG home (`home/.gnupg`) when it has a key, and Telchar's scratch folder, where its [build caches](#its-build-caches) are. |
 | `secrets/` | Keys kept for it. |
 | `workspace/` | Where it works when it has no repositories. |
 | `worktrees/` | Git worktrees of its repositories, one per task, each on a branch of its own: `worktrees/REPO/TASK`, `REPO` being the repository's name in its list. (An agent saved by an older Telchar made them directly in `worktrees/`; `telchar headless sign` finds both.) |
@@ -422,56 +422,43 @@ The name is the agent's name on the local bus: lowercase letters, digits
 and single dashes, starting with a letter, at most 48 characters. Names
 are unique.
 
-### Its package caches
+### Its build caches
 
-Its commands can't write its home, but they can write the caches toolchains
-keep there, so Go, mage, npm, pnpm, pip, uv, Cargo, Gradle and Maven work
-in it as they are, with nobody setting `HOME`, `GOPATH` or `GOCACHE` first
-([#483](https://github.com/reka18/telchar-code/issues/483)). Its own
-`AGENTS.md` tells it so once its answers are saved again. Before each command, Telchar makes the cache
-folders that are missing (0700), in the place each tool uses by default
-in the agent's home (`~` below), or where a variable set for the agent
-puts it, on macOS and Linux alike, since neither sandbox lets a command
-make the folders above one it may write:
+Its commands can't write its home, so a toolchain's usual cache there
+(`~/go`, `~/Library/Caches/go-build`, `~/.cache/uv` and the like) isn't
+available to them. Instead, each shell command it runs in the sandbox
+(background jobs included) gets the variables that move a tool's cache
+to `caches/` in Telchar's scratch folder (`home/.local/share/telchar/tmp`),
+which its commands may write already and which is kept between requests
+([#483](https://github.com/reka18/telchar-code/issues/483)):
 
-| Tool | What its commands may write |
-|---|---|
-| Go | `~/go/pkg/mod` (`GOMODCACHE`), `~/go/pkg/sumdb` (the checksum database, which a toolchain download needs), and the build cache, `~/Library/Caches/go-build` on macOS or `~/.cache/go-build` on Linux (`GOCACHE`); `GOPATH` moves the first two |
-| mage | `~/.magefile` (`MAGEFILE_CACHE`) |
-| npm | `~/.npm` (`npm_config_cache`) |
-| pnpm | its store, `~/Library/pnpm/store` on macOS or `~/.local/share/pnpm/store` on Linux, its cache, `~/Library/Caches/pnpm` or `~/.cache/pnpm`, and Corepack's `~/.cache/node/corepack` (`COREPACK_HOME`), where a `pnpm` that Corepack runs is kept |
-| pip | `~/.cache/pip`, and on macOS `~/Library/Caches/pip` (`PIP_CACHE_DIR`) |
-| uv | `~/.cache/uv` (`UV_CACHE_DIR`) |
-| Cargo | `~/.cargo/registry` and `~/.cargo/git`, and its lock files and cache database (`CARGO_HOME`) |
-| Gradle | `caches`, `wrapper/dists`, `daemon`, `native`, `jdks` and `.tmp` in `~/.gradle` (`GRADLE_USER_HOME`) |
-| Maven | `~/.m2/repository` and `~/.m2/wrapper/dists` |
+| Tool | Variable | Folder in `caches/` |
+|---|---|---|
+| Go | `GOPATH` (its module cache, checksum database and `go install`'s `bin`), `GOCACHE` | `go`, `go-build` |
+| mage | `MAGEFILE_CACHE` | `mage` |
+| npm | `npm_config_cache` | `npm` |
+| Corepack | `COREPACK_HOME` | `corepack` |
+| pnpm | `npm_config_store_dir`, `npm_config_cache_dir` | `pnpm-store`, `pnpm` |
+| pip | `PIP_CACHE_DIR` | `pip` |
+| uv | `UV_CACHE_DIR` | `uv` |
+| Maven | `MAVEN_OPTS=-Dmaven.repo.local=…` (not when the folder's path has a space) | `maven` |
 
-Only those folders: never a tool's whole home, nor what Telchar, the
-agent's shell or a tool reads as config or runs from later. Its config,
-saved keys and sessions, git config and GPG home stay out of reach, and
-so do `~/go/bin` (`go install` fails there; `GOBIN=$TMPDIR/bin` puts
-the program in the command's temp folder), `~/.cargo/bin` and `~/.cargo/config.toml`, `~/.npmrc`,
-`~/.gradle/gradle.properties` and `init.d`, `~/.m2/settings.xml`, pnpm's
-global `bin`, Go's `env` file, its shell's startup files, and the folders
-that hold the caches (`~/.cache`, `~/Library/Caches`, `~/go`), so a
-command can't make a new one there. A cache that isn't a real folder
-when a command starts (one replaced with a symlink, say) is left out of
-that command's write folders, and isn't made through the link. A
-variable naming a folder outside the agent's home is used as it is and
-never made. Sessions that aren't a headless agent's keep the caches they
-had ([Sandbox](sandbox.md#write)).
+- A variable the command's environment sets already wins, and so does
+  one set on the command line (`GOCACHE=… go build`).
+- Only the agent's sandboxed shell commands get them. Telchar's own
+  environment doesn't, so neither does anything else it starts: MCP
+  servers, language servers, formatters, hooks and plugins, Claude Code,
+  your own `!command`, `telchar headless sign` or the agent's service.
+- Its write folders stay as they are, and nothing is made in its home.
+- Cargo and Gradle aren't moved: `CARGO_HOME` and `GRADLE_USER_HOME` are
+  their whole homes, config included. Cargo still builds crates from
+  paths in the project, but a build that downloads crates, and Gradle,
+  don't work in an agent yet.
+- A `cargo` that rustup runs finds no toolchain in an agent, since
+  `RUSTUP_HOME` follows its `HOME`; a `cargo` installed on its own (such
+  as Homebrew's) works.
 
-The caches are kept between requests, as yours are between your
-sessions, so a module or a build output isn't fetched or built again
-for every request. That lets one request affect a later one: what a
-command puts in a cache, a later request's build can use. Your own
-sessions already allow that for your own caches, which your builds
-outside Telchar then use too; an agent's caches serve only the agent's
-own commands, which always run in its sandbox. The same goes for its
-repository's `.git` and Telchar's scratch folder, which its requests
-share already. If the agent takes requests from senders who mustn't be
-able to affect each other's work, keep that in mind: the caches are one
-more place their requests meet.
+The agent's own `AGENTS.md` says so once its answers are saved again.
 
 ## Its answers: `agent.json`
 
@@ -892,10 +879,7 @@ a rule allowing it or every ask approved (`--auto`):
 - every agent's login service.
 
 Each agent's `workspace` and `worktrees` are left out, since that's where
-it works; the folders themselves (removing them) are not. The agent's own
-commands may also write [its package caches](#its-package-caches) in its
-home, in the sandbox, as tools do on their own; Telchar's write, edit
-and patch tools still can't change them. A path inside
+it works; the folders themselves (removing them) are not. A path inside
 them that leads to something protected, through a symlink, is still
 refused.
 

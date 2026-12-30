@@ -1167,7 +1167,8 @@ impl Jobs {
                 let (prog, args) = launch(sandbox, &program(shell), args)?;
                 let mut env = command_env(sc, environment, &self.env_policy());
                 if let Some(p) = sandbox {
-                    env.extend(temp_env(p));
+                    let more = sandboxed_env(p, &|k| env.contains_key(k));
+                    env.extend(more);
                 }
                 let req = Request::CreatePipe {
                     program: prog,
@@ -3444,6 +3445,21 @@ fn temp_env(p: &crate::sandbox::Policy) -> Vec<(String, String)> {
     ]
 }
 
+/// What a sandboxed command's environment gets besides: [`temp_env`],
+/// and in a headless agent its build caches' variables (#483), each only
+/// where `is_set` says the environment doesn't set it already (see
+/// [`crate::build_caches`]). A command run without the sandbox gets
+/// neither.
+fn sandboxed_env(
+    p: &crate::sandbox::Policy,
+    is_set: &dyn Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    let mut out = temp_env(p);
+    let root = crate::build_caches::root();
+    out.extend(crate::build_caches::command_vars(root.as_deref(), is_set));
+    out
+}
+
 /// The program and arguments that run `program args…`: as they are, or
 /// on macOS under `sandbox-exec` with the command's profile (see
 /// [`crate::sandbox::macos`]). On Linux the sandbox is applied in the
@@ -3549,7 +3565,7 @@ fn spawn(
         cmd.pre_exec(own_session);
     }
     if let Some(p) = sandbox {
-        for (k, v) in temp_env(p) {
+        for (k, v) in sandboxed_env(p, &set_already) {
             cmd.env(k, v);
         }
     }

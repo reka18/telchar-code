@@ -59,14 +59,9 @@ Only to:
   toolchain runs outside the sandbox later, so a command mustn't be able to
   change one. When a project's `rust-toolchain.toml` needs a new toolchain,
   run `rustup` yourself, or add `~/.rustup` (or your `RUSTUP_HOME`) to
-  `sandbox.write`;
-- in a [headless agent](headless-agents.md#its-package-caches), those
-  caches in its own home, and more: Go's checksum database
-  (`GOPATH/pkg/sumdb`), mage's, pnpm's and Corepack's, uv's, and Gradle's
-  and Maven's cache folders. Telchar makes the missing ones before each
-  command, since a command can't make the folders above them, and leaves
-  out one that isn't a real folder by then. Nothing else in the agent's
-  home is writable, and other sessions' caches don't change;
+  `sandbox.write`. A [headless agent](headless-agents.md#its-build-caches)
+  can't write those in its home: its commands get variables that put the
+  caches in Telchar's scratch folder instead;
 - GPG's `trustdb.gpg` and `random_seed`, which `gpg` opens for writing to
   check a signature or a key, in its home folder (see [Agents](#agents));
 - the folders in `sandbox.write`;

@@ -567,9 +567,13 @@ fn signing_shapes_the_git_config_and_agents_md() {
     let md = agents_md(&a, &l);
     assert!(md.contains("git commit -s"), "{md}");
     assert!(md.contains("signed with your own key"), "{md}");
-    // Its caches work as they are (#483): no HOME= in front of builds.
+    // Its build caches are set up (#483): no HOME= in front of builds.
     assert!(md.contains("## Builds\n"), "{md}");
-    assert!(md.contains("Don't put `HOME`, `GOPATH`, `GOCACHE`"), "{md}");
+    assert!(md.contains("Build caches are set up"), "{md}");
+    assert!(
+        md.contains("`HOME=` in front of a command isn't needed"),
+        "{md}"
+    );
     assert!(
         md.contains("Telchar makes a git worktree for each request"),
         "{md}"

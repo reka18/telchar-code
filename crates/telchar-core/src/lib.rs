@@ -12,6 +12,7 @@ pub mod auth;
 pub mod auto_mode;
 pub mod automation;
 pub mod blob;
+pub mod build_caches;
 pub mod bus;
 pub mod catalog;
 pub mod child_env;
