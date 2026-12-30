@@ -209,16 +209,15 @@ fn short_tokens(n: u64) -> String {
     }
 }
 
-/// The MCP server names of `names` an "always" may save a rule from: those
-/// a pattern reads as only themselves ([`crate::permission::literal`],
-/// #502). A name a model passes is never a wildcard of the request's own:
-/// `*` is saved as nothing too.
-fn literal_names(names: &[String]) -> Vec<String> {
-    names
-        .iter()
-        .filter(|n| crate::permission::literal(n))
-        .cloned()
-        .collect()
+/// What "always" saves for a request about `resource`, a name (a skill,
+/// an agent, a bus target or request): the name as written, when it
+/// means only itself as a pattern (#502), and `*` for a request about no
+/// resource in particular, which every caller passing it means as one.
+fn name_save(resource: &str) -> Vec<String> {
+    if resource == "*" {
+        return vec![resource.into()];
+    }
+    crate::permission::literal_saves(&[resource.to_string()])
 }
 
 /// Text from Claude Code on one line, cut to 300 characters, without
@@ -1543,7 +1542,7 @@ impl Session {
         let req = crate::permission::Request {
             action: "tailbus_receive".into(),
             resources: vec![m.from.clone()],
-            save: vec![m.from.clone()],
+            save: crate::permission::literal_saves(std::slice::from_ref(&m.from)),
             title: format!(
                 "Take a request from {}: {}",
                 m.from,
@@ -5697,7 +5696,7 @@ impl Session {
     }
 
     fn allowed(&self, action: &str, resource: &str, title: String) -> Result<(), String> {
-        self.allowed_with(action, vec![resource.into()], vec![resource.into()], title)
+        self.allowed_with(action, vec![resource.into()], name_save(resource), title)
     }
 
     /// [`Session::allowed`] for a relayed turn's reply to its own
@@ -5707,7 +5706,7 @@ impl Session {
         let req = crate::permission::Request {
             action: action.into(),
             resources: vec![resource.into()],
-            save: vec![resource.into()],
+            save: name_save(resource),
             title,
             access: None,
         };
@@ -5913,7 +5912,7 @@ impl Session {
         if let Err(e) = self.allowed_with(
             crate::mcp::LIST_EVENTS,
             vec![server.clone()],
-            literal_names(std::slice::from_ref(&server)),
+            crate::permission::literal_saves(std::slice::from_ref(&server)),
             title,
         ) {
             return (e, true);
@@ -5944,7 +5943,12 @@ impl Session {
                 None => self.mcp.resource_servers(),
             };
             let title = format!("List MCP resources from {}", servers.join(", "));
-            match self.allowed_with(name, servers.clone(), literal_names(&servers), title) {
+            match self.allowed_with(
+                name,
+                servers.clone(),
+                crate::permission::literal_saves(&servers),
+                title,
+            ) {
                 Err(e) => return (e, true),
                 Ok(()) => self
                     .mcp
@@ -5960,7 +5964,7 @@ impl Session {
             let title = format!("Read MCP resource {resource}");
             // Every resource of the server, when its name means only
             // itself as a pattern (#502); else nothing is saved.
-            let save = literal_names(&[server.to_string()])
+            let save = crate::permission::literal_saves(&[server.to_string()])
                 .into_iter()
                 .map(|s| format!("{s}:*"))
                 .collect();
@@ -8842,6 +8846,20 @@ mod tests {
             self.0.lock().unwrap().push(Some(by.to_string()));
             self.1.clone()
         }
+    }
+
+    /// #502: a skill, agent or bus target is saved as written only when it
+    /// means only itself as a pattern; `*`, a request about no resource
+    /// in particular, is saved as before. An MCP server's name is saved
+    /// only when literal, `*` included.
+    #[test]
+    fn a_name_is_saved_as_written_only_when_literal() {
+        assert_eq!(super::name_save("review"), ["review"]);
+        assert_eq!(super::name_save("*"), ["*"]);
+        assert!(super::name_save("a?c").is_empty());
+        assert!(super::name_save("re*").is_empty());
+        let servers: Vec<String> = ["docs", "a?c", "*"].map(String::from).into();
+        assert_eq!(crate::permission::literal_saves(&servers), ["docs"]);
     }
 
     /// D112: the decline watch keeps what the person said with an

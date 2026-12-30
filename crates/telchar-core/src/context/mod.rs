@@ -727,7 +727,8 @@ pub fn read_granted(
         let names = read_names(&session.path);
         gate.assert(&Request {
             action: "read".into(),
-            save: names.clone(),
+            // The files by name (#502).
+            save: crate::permission::literal_saves(&names),
             title: format!("Read {}", session.path.display()),
             resources: names,
             access: None,

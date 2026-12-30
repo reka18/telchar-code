@@ -6902,6 +6902,39 @@ mod secreview {
         }
     }
 
+    /// "Always" on `ls *`, whose save is the command as written, saves it
+    /// (#502 must not take it for a name): the next `ls` isn't asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn always_on_a_command_that_is_its_own_pattern_saves_it() {
+        let mut rules = base_rules();
+        rules.push(Rule::new("shell", "*", Effect::Ask));
+        let env = env_with(rules, Reply::Always(None));
+        let _ = run(&env.ctx(), &json!({"command": "ls *"})).await;
+        assert!(
+            env.gate.allows("shell", &["ls -la".into()]),
+            "saved {:?}",
+            env.gate.saved()
+        );
+    }
+
+    /// `\ls` (skipping an alias) is the program `ls` once the shell has
+    /// read it: "always" saves `ls *`, with no `\` for #502 to refuse.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn always_on_a_backslashed_command_saves_the_program() {
+        let mut rules = base_rules();
+        rules.push(Rule::new("shell", "*", Effect::Ask));
+        let env = env_with(rules, Reply::Always(None));
+        let _ = run(&env.ctx(), &json!({"command": "\\ls"})).await;
+        let shell: Vec<_> = env
+            .gate
+            .saved()
+            .into_iter()
+            .filter(|r| r.action == "shell")
+            .collect();
+        assert_eq!(shell, [Rule::new("shell", "ls *", Effect::Allow)]);
+    }
+
     /// A saved `edit *` approval does not override a configured deny for a
     /// write to a computed path.
     #[tokio::test(flavor = "multi_thread")]

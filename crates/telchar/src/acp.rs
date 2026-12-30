@@ -1951,7 +1951,7 @@ pub fn additional_directories(cwd: &Path, v: &Value) -> Result<Vec<PathBuf>, Rpc
         if !Path::new(raw).is_absolute() || !telchar_core::permission::literal(raw) {
             return Err(invalid(
                 format!(
-                    "additional directory must be an absolute path without glob characters: {raw}"
+                    "additional directory must be an absolute path without *, ? or (outside Windows) \\: {raw}"
                 ),
                 json!({"additionalDirectory": raw}),
             ));

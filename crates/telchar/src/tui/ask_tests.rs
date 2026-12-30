@@ -398,3 +398,68 @@ fn a_request_allowed_as_written_offers_for_this_session() {
     assert!(!s.session_only());
     assert!(s.options(true)[1].label.ends_with("(this project)"));
 }
+
+/// #502, #453: a headless agent's ask for a command it grants as written
+/// reaches this terminal with the command as its save line. The prompt,
+/// drawn on the terminal's own thread, offers "Yes, for this session"
+/// for it, though `$?` holds a `?` and `\n` a `\`: what the agent sent
+/// isn't narrowed again here.
+#[test]
+fn a_sent_command_granted_as_written_offers_this_session_here() {
+    use telchar_core::bus::ask::AskBody;
+    for (action, cmd) in [
+        (
+            "external_directory",
+            r#"HOME=/w go tool mage docs 2>&1; echo "exit: $?""#,
+        ),
+        ("shell", r"printf 'a\n'; echo $?"),
+    ] {
+        // The agent's side: marked by its shell as fully literal.
+        let asked = Request {
+            action: action.into(),
+            resources: vec![cmd.into()],
+            save: vec![],
+            title: format!("$ {cmd}"),
+            access: (action == "external_directory")
+                .then_some(telchar_core::permission::Access::Write),
+        };
+        let sent = {
+            let _exact = telchar_core::permission::exact_session_grant(true);
+            serde_json::to_string(&AskBody::permission(&asked)).unwrap()
+        };
+        // This side, as `Asked::show` builds it; drawn on another thread.
+        let Ok(AskBody::Permission {
+            action,
+            resources,
+            title,
+            save,
+            ..
+        }) = serde_json::from_str::<AskBody>(&sent)
+        else {
+            panic!("{sent}")
+        };
+        let shown = Request {
+            action,
+            resources,
+            save,
+            title,
+            access: None,
+        };
+        let label = std::thread::spawn(move || {
+            let s = Shape {
+                req: &shown,
+                relayed: false,
+                peer: true,
+                as_written: false,
+            };
+            s.remember().map(|(l, _)| l)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            label.as_deref(),
+            Some(format!("Yes, for this session: {}: {cmd}", asked.action).as_str()),
+            "{sent}"
+        );
+    }
+}

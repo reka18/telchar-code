@@ -308,7 +308,7 @@ impl Runner {
             let req = telchar_core::permission::Request {
                 action: "bus_receive".into(),
                 resources: vec![m.from_name.clone()],
-                save: vec![m.from_name.clone()],
+                save: telchar_core::permission::literal_saves(std::slice::from_ref(&m.from_name)),
                 title: format!(
                     "Take a request from {}: {}",
                     m.from_name,
