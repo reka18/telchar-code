@@ -50,18 +50,12 @@ Only to:
 - the session's own temp folder, which `TMPDIR` points to
   (`telchar-sandbox-<uid>/<session>` in the system temp folder; see
   [The session's temp folder](#the-sessions-temp-folder));
-- Telchar's scratch folder and the session's tool-output folder;
-- the package caches outside the project: Cargo's registry and git
-  checkouts (and its lock files), npm's cache, pip's, Go's module and build
-  caches, each where its usual variable (`CARGO_HOME`, `npm_config_cache`,
-  `PIP_CACHE_DIR`, `GOMODCACHE`, `GOCACHE`) puts it, and `CARGO_TARGET_DIR`
-  when it is set. Rustup's toolchains (`~/.rustup`) aren't among them: a
-  toolchain runs outside the sandbox later, so a command mustn't be able to
-  change one. When a project's `rust-toolchain.toml` needs a new toolchain,
-  run `rustup` yourself, or add `~/.rustup` (or your `RUSTUP_HOME`) to
-  `sandbox.write`. A [headless agent](headless-agents.md#its-build-caches)
-  can't write those in its home: its commands get variables that put the
-  caches in Telchar's scratch folder instead;
+- Telchar's scratch folder, where the [package caches](#package-caches)
+  are, and the session's tool-output folder;
+- a `CARGO_TARGET_DIR` you set, which is where your builds go, not a
+  package cache;
+- with `"caches": true`, your own package caches (see
+  [Package caches](#package-caches));
 - GPG's `trustdb.gpg` and `random_seed`, which `gpg` opens for writing to
   check a signature or a key, in its home folder (see [Agents](#agents));
 - the folders in `sandbox.write`;
@@ -75,6 +69,63 @@ An approval for a folder you gave for reading, such as an "always" answer to
 tell reading from writing apart. Rules for `/`, your home folder or anything
 above it, or a wildcard (`external_directory: {"*": "allow"}`), never become
 write folders.
+
+### Package caches
+
+Commands don't write your own package caches, as in Claude Code's
+sandbox ([D129](decisions/d129.md)). Telchar keeps its own instead:
+each sandboxed command (the `shell` tool's, background jobs, a command
+template's `` !`cmd` `` and `worktree.start`) gets the variables that put
+a tool's cache in `caches/` in Telchar's scratch folder
+(`~/.local/share/telchar/tmp/caches`), which commands may write anyway:
+
+| Tool | Variable | Folder in `caches/` |
+|---|---|---|
+| Go | `GOPATH` (its module cache and checksum database, and where `go install` puts programs), `GOCACHE` | `go`, `go-build` |
+| Cargo | `CARGO_HOME` (see below) | `cargo` |
+| npm | `npm_config_cache` | `npm` |
+| pnpm 11 and later | `pnpm_config_store_dir`, `pnpm_config_cache_dir` | `pnpm-store`, `pnpm` |
+| Corepack | `COREPACK_HOME` | `corepack` |
+| pip | `PIP_CACHE_DIR` | `pip` |
+| uv | `UV_CACHE_DIR` | `uv` |
+| mage | `MAGEFILE_CACHE` | `mage` |
+| Maven | `MAVEN_OPTS=-Dmaven.repo.local=…` (not when the folder's path has a space) | `maven` |
+
+- **Yours win.** A variable already in the command's environment (yours,
+  the session's, a plugin's) is kept, and one set on the command line
+  (`GOCACHE=… go build`) wins as always. Only sandboxed commands get
+  them: your own `!command`, MCP servers, language servers, formatters
+  and hooks don't.
+- **One folder for every project,** kept between sessions, as your own
+  caches are: a dependency is fetched once, not once per project.
+- **Cargo:** Telchar's Cargo home reads your Cargo config and credentials
+  from your own (`~/.cargo/config.toml` and `credentials.toml`, or your
+  `CARGO_HOME`'s) and never copies or changes them, so aliases, registries
+  and private-registry tokens work as before. Programs `cargo install`
+  builds go to `caches/cargo/bin`, which isn't on your `PATH`.
+- **Gradle** keeps its init scripts and properties in its home with its
+  caches, and nothing else reads them, so it isn't moved: a Gradle build
+  is refused, and you're offered `~/.gradle`. So is pnpm 10 or older,
+  which reads its store only from `npm_config_store_dir` (npm warns about
+  that name), and pnpm's lock files in `/tmp`.
+- **The first build** in Telchar's folder fetches its dependencies again,
+  and Go builds its standard library once more (about 70 MB of build
+  cache). Telchar's folder doesn't start from your own caches.
+- **Bounded.** Once a day, when a session starts, Telchar trims the folder
+  to 20 GB, removing the tools' folders changed least recently first;
+  what's removed is fetched again when needed.
+
+`"caches": true` puts it back as it was before: commands may write your
+own caches (Cargo's registry and git checkouts and its lock files, npm's
+cache, pip's, Go's module and build caches, each where its usual
+variable puts it), and get none of these variables. Rustup's toolchains
+(`~/.rustup`) are never writable: a toolchain runs outside the sandbox
+later, so a command mustn't be able to change one. When a project's
+`rust-toolchain.toml` needs a new toolchain, run `rustup` yourself, or add
+`~/.rustup` (or your `RUSTUP_HOME`) to `sandbox.write`.
+
+In a [headless agent](headless-agents.md#its-build-caches) `true` does
+nothing: its own caches are in its home, which its commands never write.
 
 ### Read
 
@@ -286,8 +337,9 @@ in the sandbox, with the policy a `shell` command in the new worktree's
 session would get:
 
 - it may write the new worktree (its git folders in the main checkout
-  included, so `git` works there), the package caches, the folders in
-  `sandbox.write` and the folders an `external_directory` allow rule names;
+  included, so `git` works there), the folders in `sandbox.write` and the
+  folders an `external_directory` allow rule names, and gets the
+  [package caches](#package-caches)' variables;
 - it gets a temp folder of its own as `TMPDIR`, removed when it ends;
 - it reads everywhere but the protected paths, and the network follows
   `sandbox.network`.
@@ -365,7 +417,7 @@ widen it.
   "enabled": true,          // the default; false turns the sandbox off
   "network": "all",         // the default; "none" allows Unix sockets only
   "write": ["~/scratch"],   // extra folders commands may always write
-  "caches": true,           // the default; false drops the package caches
+  "caches": true,           // unset by default: caches in Telchar's folder; true: your own; false: none
   "unsupported": "refuse"   // the default; "run" runs commands anyway where the sandbox can't work
 }
 ```
@@ -377,8 +429,10 @@ built.
 
 - `"sandbox": {"enabled": false}` turns it off. Commands then write
   anywhere you can.
-- `"caches": false` removes the package caches from the write list; a
-  command that needs one then fails, and you're offered its folder.
+- `"caches": true` lets commands write your own package caches again,
+  as before [D129](decisions/d129.md), instead of Telchar's.
+- `"caches": false` gives them neither: a command that needs a cache
+  then fails, and you're offered its folder.
 - `"write": [...]` adds folders without turning anything off.
 
 Telchar says once per session, as a notice in the transcript (on stderr,

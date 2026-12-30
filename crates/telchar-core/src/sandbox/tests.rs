@@ -20,45 +20,64 @@ use std::sync::Arc;
 // ---------- settings and decisions ----------
 
 #[test]
-fn defaults_are_on_with_the_network_open_and_caches_writable() {
+fn defaults_are_on_with_the_network_open_and_your_caches_kept_out() {
     let s = Settings::default();
     assert!(s.enabled());
     assert_eq!(s.network(), Network::All);
     assert_eq!(s.unsupported(), Unsupported::Refuse);
     assert_eq!(decide(&s, &Support::Yes), Decision::Enforce);
     let home = dirs::home_dir().unwrap();
-    let caches = cache_dirs();
+    // Your own caches, not a Cargo target folder you set for every build.
+    let target = cargo_target_dir();
+    let caches: Vec<PathBuf> = cache_dirs()
+        .into_iter()
+        .filter(|c| Some(c) != target.as_ref())
+        .collect();
     assert!(caches.iter().any(|c| c.starts_with(&home)), "{caches:?}");
-    let p = policy(&Inputs {
-        project: None,
-        session_id: "defaults",
-        settings: &s,
-        grants: &[],
-        rules: &[],
-        env: None,
-        gpg_homes: &[],
-    })
-    .unwrap();
+    let policy_for = |s: &Settings| {
+        policy(&Inputs {
+            project: None,
+            session_id: "defaults",
+            settings: s,
+            grants: &[],
+            rules: &[],
+            env: None,
+            gpg_homes: &[],
+        })
+        .unwrap()
+    };
+    // D129: by default commands keep their caches in Telchar's folder.
+    let p = policy_for(&s);
     assert_eq!(p.network, Network::All);
+    assert_eq!(s.caches(), Caches::Telchar);
     for c in &caches {
-        assert!(p.writes(c), "{} writable: {:?}", c.display(), p.write);
+        assert!(!p.writes(c), "{} not writable: {:?}", c.display(), p.write);
     }
+    assert!(p.writes(&crate::build_caches::own_root().join("go")));
+    if let Some(t) = &target {
+        assert!(p.writes(t), "CARGO_TARGET_DIR stays writable");
+    }
+    // `true`: your own caches, as before D129.
+    let yours = Settings {
+        caches: Some(true),
+        ..Default::default()
+    };
+    if !crate::build_caches::in_agent() {
+        assert_eq!(yours.caches(), Caches::Yours);
+        let p = policy_for(&yours);
+        for c in cache_dirs() {
+            assert!(p.writes(&c), "{} writable: {:?}", c.display(), p.write);
+        }
+    }
+    // `false`: neither.
     let off = Settings {
         caches: Some(false),
         ..Default::default()
     };
-    let p = policy(&Inputs {
-        project: None,
-        session_id: "defaults",
-        settings: &off,
-        grants: &[],
-        rules: &[],
-        env: None,
-        gpg_homes: &[],
-    })
-    .unwrap();
-    for c in &caches {
-        assert!(!p.writes(c), "{} not writable", c.display());
+    assert_eq!(off.caches(), Caches::Off);
+    let p = policy_for(&off);
+    for c in cache_dirs() {
+        assert!(!p.writes(&c), "{} not writable", c.display());
     }
 }
 

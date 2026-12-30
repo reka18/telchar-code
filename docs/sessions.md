@@ -487,8 +487,9 @@ like `swift-otter`. The name needs the `=`: in
 - `worktree.start` runs a setup command in each new worktree, with
   `$TELCHAR_WORKTREE_BASE` and `$TELCHAR_WORKTREE_PATH` set. It runs in
   the [sandbox](sandbox.md#worktree-start-commands), as a shell command in
-  the new worktree would: it may write the worktree and the package caches,
-  not the main checkout or anywhere else you haven't allowed.
+  the new worktree would: it may write the worktree and keeps package
+  caches in Telchar's folder, not the main checkout or anywhere else you
+  haven't allowed.
 
 ```jsonc
 { "worktree": { "directory": "/Users/x/worktrees", "start": "npm ci" } }

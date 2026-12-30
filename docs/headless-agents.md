@@ -424,41 +424,20 @@ are unique.
 
 ### Its build caches
 
-Its commands can't write its home, so a toolchain's usual cache there
-(`~/go`, `~/Library/Caches/go-build`, `~/.cache/uv` and the like) isn't
-available to them. Instead, each shell command it runs in the sandbox
-(background jobs included) gets the variables that move a tool's cache
-to `caches/` in Telchar's scratch folder (`home/.local/share/telchar/tmp`),
-which its commands may write already and which is kept between requests
-([#483](https://github.com/reka18/telchar-code/issues/483)):
+Its commands keep package caches where every session's do
+([Package caches](sandbox.md#package-caches), [D129](decisions/d129.md)):
+in `caches/` in Telchar's scratch folder, which for an agent is in its
+home (`home/.local/share/telchar/tmp/caches`), kept between requests.
+Its commands get the variables that put each tool's cache there (`GOPATH`
+and `GOCACHE`, `CARGO_HOME`, `npm_config_cache`, `PIP_CACHE_DIR`,
+`UV_CACHE_DIR` and the rest), so builds work with no `HOME=` in front of
+them, and the agent's own `AGENTS.md` says so once its answers are saved
+again. Nothing else in its home becomes writable, and `"caches": true`
+changes nothing for an agent: its own caches are in its home.
 
-| Tool | Variable | Folder in `caches/` |
-|---|---|---|
-| Go | `GOPATH` (its module cache, checksum database and `go install`'s `bin`), `GOCACHE` | `go`, `go-build` |
-| mage | `MAGEFILE_CACHE` | `mage` |
-| npm | `npm_config_cache` | `npm` |
-| Corepack | `COREPACK_HOME` | `corepack` |
-| pnpm | `npm_config_store_dir`, `npm_config_cache_dir` | `pnpm-store`, `pnpm` |
-| pip | `PIP_CACHE_DIR` | `pip` |
-| uv | `UV_CACHE_DIR` | `uv` |
-| Maven | `MAVEN_OPTS=-Dmaven.repo.local=…` (not when the folder's path has a space) | `maven` |
-
-- A variable the command's environment sets already wins, and so does
-  one set on the command line (`GOCACHE=… go build`).
-- Only the agent's sandboxed shell commands get them. Telchar's own
-  environment doesn't, so neither does anything else it starts: MCP
-  servers, language servers, formatters, hooks and plugins, Claude Code,
-  your own `!command`, `telchar headless sign` or the agent's service.
-- Its write folders stay as they are, and nothing is made in its home.
-- Cargo and Gradle aren't moved: `CARGO_HOME` and `GRADLE_USER_HOME` are
-  their whole homes, config included. Cargo still builds crates from
-  paths in the project, but a build that downloads crates, and Gradle,
-  don't work in an agent yet.
-- A `cargo` that rustup runs finds no toolchain in an agent, since
-  `RUSTUP_HOME` follows its `HOME`; a `cargo` installed on its own (such
-  as Homebrew's) works.
-
-The agent's own `AGENTS.md` says so once its answers are saved again.
+A `cargo` that rustup runs finds no toolchain in an agent, since
+`RUSTUP_HOME` follows its `HOME`; a `cargo` installed on its own (such as
+Homebrew's) works.
 
 ## Its answers: `agent.json`
 

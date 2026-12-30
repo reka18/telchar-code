@@ -7,8 +7,9 @@
 //! runs with a policy the kernel enforces:
 //!
 //! - **writes** only to the project, the session's own temp folder
-//!   (`TMPDIR`), Telchar's scratch and tool-output folders, the package
-//!   caches, `sandbox.write`, and the folders approved for that command;
+//!   (`TMPDIR`), Telchar's scratch and tool-output folders (where the
+//!   package caches are, by default: [`crate::build_caches`]),
+//!   `sandbox.write`, and the folders approved for that command;
 //! - **reads** everywhere but the protected paths: the secret-file guards'
 //!   folders and files ([`crate::permission::secret_guards`], tailbus's
 //!   store among them), Telchar's own key and runtime files, and what a
@@ -81,8 +82,10 @@ pub struct Settings {
     pub allow: Vec<String>,
     /// Extra folders commands may always write (`~/` for the home folder).
     pub write: Vec<String>,
-    /// `false` removes the package caches from the folders commands may
-    /// write (see [`cache_dirs`]). On when unset.
+    /// Where commands keep package caches ([`Caches`],
+    /// [D129](../../../../docs/decisions/d129.md)): unset, in Telchar's own
+    /// folder; `true`, in your own caches (see [`cache_dirs`]), as before
+    /// D129; `false`, nowhere.
     pub caches: Option<bool>,
     /// `refuse` (the default) or `run`.
     pub unsupported: Option<Unsupported>,
@@ -97,7 +100,35 @@ pub struct Settings {
     pub checked: Vec<PathBuf>,
 }
 
+/// Where a sandboxed command keeps package caches (`sandbox.caches`,
+/// [D129](../../../../docs/decisions/d129.md)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caches {
+    /// The default: in Telchar's own folder, through the tools' variables
+    /// ([`crate::build_caches`]); a `CARGO_TARGET_DIR` you set stays
+    /// writable.
+    Telchar,
+    /// `true`: your own caches are writable ([`cache_dirs`]), and commands
+    /// get no cache variables, as before D129.
+    Yours,
+    /// `false`: neither; a command that needs a cache is refused and
+    /// offered its folder.
+    Off,
+}
+
 impl Settings {
+    /// Where commands keep package caches. In a headless agent `true` is
+    /// the default: its own caches are in its home, which its commands
+    /// never write.
+    pub fn caches(&self) -> Caches {
+        match self.caches {
+            None => Caches::Telchar,
+            Some(true) if crate::build_caches::in_agent() => Caches::Telchar,
+            Some(true) => Caches::Yours,
+            Some(false) => Caches::Off,
+        }
+    }
+
     pub fn enabled(&self) -> bool {
         self.enabled != Some(false)
     }
@@ -448,7 +479,7 @@ pub fn cache_dirs() -> Vec<PathBuf> {
         .unwrap_or_else(|| home.join("go"));
     out.push(var("GOMODCACHE").unwrap_or_else(|| gopath.join("pkg").join("mod")));
     // A shared Cargo target folder set for every build is where builds go.
-    if let Some(t) = var("CARGO_TARGET_DIR").filter(|t| t.is_absolute()) {
+    if let Some(t) = cargo_target_dir() {
         out.push(t);
     }
     match var("GOCACHE") {
@@ -459,6 +490,14 @@ pub fn cache_dirs() -> Vec<PathBuf> {
         None => out.push(home.join(".cache").join("go-build")),
     }
     out
+}
+
+/// A `CARGO_TARGET_DIR` set for every build, when absolute.
+pub fn cargo_target_dir() -> Option<PathBuf> {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|t| t.is_absolute())
 }
 
 /// Rustup's folder, where its toolchains live: `RUSTUP_HOME` from the
@@ -1175,10 +1214,19 @@ fn write_folders(inp: &Inputs<'_>, tmpdir: &Path) -> Vec<PathBuf> {
     add(tmpdir.to_path_buf());
     add(crate::paths::tmp_dir());
     add(crate::paths::session_output_dir(inp.session_id));
-    if inp.settings.caches != Some(false) {
-        for c in cache_dirs() {
-            add(c);
+    match inp.settings.caches() {
+        Caches::Yours => {
+            for c in cache_dirs() {
+                add(c);
+            }
         }
+        // Where you send builds isn't a package cache.
+        Caches::Telchar => {
+            if let Some(t) = cargo_target_dir() {
+                add(t);
+            }
+        }
+        Caches::Off => {}
     }
     for w in &inp.settings.write {
         let p = match w.strip_prefix("~/") {

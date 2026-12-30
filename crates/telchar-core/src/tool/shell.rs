@@ -1167,7 +1167,8 @@ impl Jobs {
                 let (prog, args) = launch(sandbox, &program(shell), args)?;
                 let mut env = command_env(sc, environment, &self.env_policy());
                 if let Some(p) = sandbox {
-                    let more = sandboxed_env(p, &|k| env.contains_key(k));
+                    let caches = crate::build_caches::root_for(&self.sandbox_settings());
+                    let more = sandboxed_env(p, caches.as_deref(), &|k| env.contains_key(k));
                     env.extend(more);
                 }
                 let req = Request::CreatePipe {
@@ -1209,7 +1210,17 @@ impl Jobs {
             }
         }
         let _ = &meta;
-        spawn(shell, sc, file, environment, &self.env_policy(), sandbox).map(Proc::Local)
+        let caches = sandbox.and_then(|_| crate::build_caches::root_for(&self.sandbox_settings()));
+        spawn(
+            shell,
+            sc,
+            file,
+            environment,
+            &self.env_policy(),
+            sandbox,
+            caches.as_deref(),
+        )
+        .map(Proc::Local)
     }
 
     /// A foreground command ended and its call has its result: the daemon
@@ -2766,6 +2777,8 @@ pub struct Template {
     policy: Option<crate::sandbox::Policy>,
     /// The session's jobs, which hold its temp folder while it runs.
     _jobs: Option<Jobs>,
+    /// The package caches' folder, when sandboxed (D129).
+    caches: Option<PathBuf>,
 }
 
 impl Template {
@@ -2776,6 +2789,7 @@ impl Template {
         Template {
             policy: None,
             _jobs: None,
+            caches: None,
         }
     }
 
@@ -2809,9 +2823,13 @@ pub fn prepare_template(ctx: &Ctx<'_>, command: &str, dir: &Path) -> Result<Temp
     } else {
         None
     };
+    let caches = policy
+        .as_ref()
+        .and_then(|_| crate::build_caches::root_for(&jobs.sandbox_settings()));
     Ok(Template {
         policy,
         _jobs: Some(jobs),
+        caches,
     })
 }
 
@@ -2842,7 +2860,8 @@ pub fn template_command(
         .env_remove(crate::SERVER_TOKEN_VAR)
         .kill_on_drop(true);
     if let Some(p) = &t.policy {
-        for (k, v) in temp_env(p) {
+        let set = |k: &str| std::env::var_os(k).is_some();
+        for (k, v) in sandboxed_env(p, t.caches.as_deref(), &set) {
             cmd.env(k, v);
         }
     }
@@ -3446,17 +3465,17 @@ fn temp_env(p: &crate::sandbox::Policy) -> Vec<(String, String)> {
 }
 
 /// What a sandboxed command's environment gets besides: [`temp_env`],
-/// and in a headless agent its build caches' variables (#483), each only
-/// where `is_set` says the environment doesn't set it already (see
-/// [`crate::build_caches`]). A command run without the sandbox gets
-/// neither.
-fn sandboxed_env(
+/// and the package caches' variables for the caches' folder `caches`
+/// (D129), each only where `is_set` says the environment doesn't set it
+/// already (see [`crate::build_caches`]). A command run without the
+/// sandbox gets neither.
+pub(crate) fn sandboxed_env(
     p: &crate::sandbox::Policy,
+    caches: Option<&Path>,
     is_set: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, String)> {
     let mut out = temp_env(p);
-    let root = crate::build_caches::root();
-    out.extend(crate::build_caches::command_vars(root.as_deref(), is_set));
+    out.extend(crate::build_caches::command_vars(caches, is_set));
     out
 }
 
@@ -3488,6 +3507,7 @@ fn spawn(
     environment: Option<&BTreeMap<String, String>>,
     policy: &crate::child_env::Policy,
     sandbox: Option<&crate::sandbox::Policy>,
+    caches: Option<&Path>,
 ) -> Result<tokio::process::Child, String> {
     let mut args: Vec<String> = shell_args(shell).iter().map(|a| a.to_string()).collect();
     args.push(sc.command.clone());
@@ -3565,7 +3585,7 @@ fn spawn(
         cmd.pre_exec(own_session);
     }
     if let Some(p) = sandbox {
-        for (k, v) in sandboxed_env(p, &set_already) {
+        for (k, v) in sandboxed_env(p, caches, &set_already) {
             cmd.env(k, v);
         }
     }
