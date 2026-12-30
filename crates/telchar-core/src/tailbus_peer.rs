@@ -1348,11 +1348,21 @@ pub fn answers(input: &Value, id: &str) -> bool {
 /// server. `Ok(None)` when the result carries no structured messages (a
 /// tailbus too old for this; see [`parse`]).
 pub async fn wait(client: &crate::mcp::Client) -> anyhow::Result<Option<Batch>> {
+    wait_for(client, WAIT_SECS).await
+}
+
+/// [`wait`], for at most `secs` seconds.
+async fn wait_for(client: &crate::mcp::Client, secs: u64) -> anyhow::Result<Option<Batch>> {
     let r = client
-        .call_raw("msg_wait", json!({"timeout": WAIT_SECS}))
+        .call_raw("msg_wait", json!({ "timeout": secs }))
         .await?;
     Ok(parse(&r))
 }
+
+/// How long a wait after a paused one waits, in seconds (#505): short, so
+/// the end of a pause is seen soon after tailbus ends it, not when a full
+/// [`WAIT_SECS`] wait runs out.
+pub const PAUSED_WAIT_SECS: u64 = 3;
 
 /// What [`wait_loop`] passes on.
 #[derive(Debug, Clone, PartialEq)]
@@ -1376,12 +1386,21 @@ pub enum Event {
 /// delivery is paused: 30 seconds. `TELCHAR_TAILBUS_PAUSE_MS` changes it
 /// (tests).
 pub fn pause_wait() -> std::time::Duration {
-    std::env::var(PAUSE_VAR)
-        .ok()
-        .and_then(|v| v.parse().ok())
+    pause_wait_from(std::env::var(PAUSE_VAR).ok().as_deref())
+}
+
+/// [`pause_wait`] with `PAUSE_VAR`'s value given: never under
+/// [`PAUSE_FLOOR`], so a stray setting can't make the loop ask tailbus
+/// in a tight loop.
+pub fn pause_wait_from(var: Option<&str>) -> std::time::Duration {
+    var.and_then(|v| v.trim().parse::<u64>().ok())
         .map(std::time::Duration::from_millis)
+        .map(|d| d.max(PAUSE_FLOOR))
         .unwrap_or(std::time::Duration::from_secs(30))
 }
+
+/// The shortest [`pause_wait`] `PAUSE_VAR` can set.
+pub const PAUSE_FLOOR: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Changes [`pause_wait`] (tests).
 pub const PAUSE_VAR: &str = "TELCHAR_TAILBUS_PAUSE_MS";
@@ -1404,6 +1423,10 @@ pub fn acked_by_runtime(kind: &Kind) -> bool {
 pub fn ack_args(id: &str) -> Value {
     json!({ "id": id })
 }
+
+/// The most one `msg_ack` is waited for (#505): a stalled tailbus never
+/// holds up the next turn, or stopping, for longer.
+pub const ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What a session is told when its tailbus is too old to take requests.
 pub const TOO_OLD: &str = "tailbus: this tailbus doesn't send messages Telchar can act on; update tailbus to take requests here.";
@@ -1435,8 +1458,10 @@ pub async fn join(
 /// Wait for messages on MCP server `server` until `tx` closes, passing
 /// each on. While tailbus says delivery is paused (its handoff limit), each
 /// wait that says so is passed on ([`Event::Paused`]) and the next waits
-/// [`pause_wait`]; the first wait after that tailbus answers without a
-/// pause is passed on as [`Event::Resumed`], before its messages (#505).
+/// [`pause_wait`], then asks for at most [`PAUSED_WAIT_SECS`]; the first
+/// wait after that tailbus answers without a pause is passed on as
+/// [`Event::Resumed`], before its messages, and waits are full length
+/// again (#505).
 /// A failed wait (the server restarting, the daemon away) backs
 /// off and tries again, restarting a server that's gone; a tailbus too old
 /// to send structured messages is said once ([`Event::TooOld`]), and the
@@ -1471,7 +1496,9 @@ pub async fn wait_loop_pausing(
             backoff = (backoff * 2).min(Duration::from_secs(60));
             continue;
         };
-        match wait(&c).await {
+        // While paused, short waits until one comes back without a pause.
+        let secs = if paused { PAUSED_WAIT_SECS } else { WAIT_SECS };
+        match wait_for(&c, secs).await {
             Ok(Some(batch)) => {
                 backoff = Duration::from_secs(1);
                 // The pause is over: said before what came with it.

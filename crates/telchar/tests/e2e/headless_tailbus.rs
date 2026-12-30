@@ -1352,3 +1352,131 @@ async fn everything_taken_over_tailbus_is_marked_handled() {
         assert!(f.answers(id).is_empty(), "{id}: {:?}", f.answers(id));
     }
 }
+
+/// The agent saved by [`run_agent`] started again, as its service would
+/// after a restart, with the same fake (a new process of it, which hands
+/// out its inbox again, as tailbus hands out again what a session that
+/// ended didn't mark handled).
+fn start_again(e: &Env, f: &Fake) -> Agent {
+    let mut c = e.command(&["__agent", "worker"]);
+    c.env("TAILBUS_BIN", &f.bin)
+        .env("TAILBUS_AGENT", "someone-else")
+        .env(agents::USER_TAILBUS_VAR, users_tailbus(e));
+    start_command(e, "worker", c)
+}
+
+/// The `msg_ack`s for `id` so far.
+fn acks_of(f: &Fake, id: &str) -> usize {
+    f.calls("msg_ack").iter().filter(|a| a["id"] == id).count()
+}
+
+/// #505: a notice is marked handled only once its turn ends. Stopped in
+/// the middle of its turn, the agent leaves it open on tailbus, so
+/// started again it's handed the notice again, and marks it then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notice_is_marked_handled_only_when_its_turn_ends() {
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("Worker")
+            .then(
+                "stall",
+                M::prompt("a notice"),
+                Reply::text("…").then_stall(),
+            )
+            .always("any", M::tools(), Reply::text("Seen.")),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let f = fake(
+        &e,
+        py,
+        &json!([other("01N1", "notice", None, json!({}))]),
+        &[],
+    );
+    let agent = run_agent(&e, Answers::new("worker"), json!({}), &f);
+    let start = Instant::now();
+    while m.by("stall").is_empty() {
+        assert!(
+            start.elapsed() < T,
+            "its turn never began:\n{}",
+            agent.said()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Its turn runs: not marked yet.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(acks_of(&f, "01N1"), 0, "{:?}", f.calls("msg_ack"));
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+    assert_eq!(
+        acks_of(&f, "01N1"),
+        0,
+        "stopped mid-turn: {:?}",
+        f.calls("msg_ack")
+    );
+
+    let agent = start_again(&e, &f);
+    let start = Instant::now();
+    while acks_of(&f, "01N1") == 0 {
+        assert!(start.elapsed() < T, "never marked:\n{}", agent.said());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!m.by("any").is_empty(), "its second turn ran");
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+    assert_eq!(acks_of(&f, "01N1"), 1);
+}
+
+/// #505: a tailbus that doesn't answer `msg_ack` never holds the agent up
+/// for long: each ack (a notice's, once its turn ends; progress notes', as
+/// they come) is given up after 10 seconds, and the ones still queued as
+/// the agent stops get 10 seconds in all, not 10 each. The fake answers a
+/// stalled call after 30 seconds, one call at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_ack_never_holds_up_stopping() {
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("Worker").always(
+        "any",
+        M::tools(),
+        Reply::text("Seen."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let mut inbox = vec![other("01N1", "notice", None, json!({}))];
+    inbox.extend((1..=3).map(|i| {
+        other(
+            &format!("01G{i}"),
+            "progress",
+            Some("01SENT9"),
+            json!({"progress": true}),
+        )
+    }));
+    let f = fake(&e, py, &json!(inbox), &[("FAKE_TAILBUS_STALL", "msg_ack")]);
+    let agent = run_agent(&e, Answers::new("worker"), json!({}), &f);
+    let start = Instant::now();
+    while m.by("any").is_empty() || f.calls("msg_ack").is_empty() {
+        assert!(start.elapsed() < T, "never acked:\n{}", agent.said());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let stopping = Instant::now();
+    let (out, said) = agent.stop().await;
+    let took = stopping.elapsed();
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+    // Bounded, about 20 seconds: the notice's ack, then the drain.
+    // Unbounded, the notice's ack waits behind the progress notes' in the
+    // fake, 30 seconds each: a minute or more.
+    assert!(
+        took < Duration::from_secs(45),
+        "stopping took {took:?}:\n{said}"
+    );
+    assert!(said.contains("no answer in 10 seconds"), "{said}");
+}

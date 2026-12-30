@@ -367,6 +367,31 @@ async fn the_wait_loop_says_when_a_pause_ends() {
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     assert!(rx.try_recv().is_err());
     task.abort();
+    // The first wait is a full one; each after a paused answer is short,
+    // up to and including the one that saw the pause end, so the end is
+    // seen within seconds; then full ones again.
+    let secs: Vec<u64> = r
+        .calls("msg_wait")
+        .iter()
+        .map(|a| a["timeout"].as_u64().unwrap())
+        .collect();
+    let resumed = secs
+        .iter()
+        .rposition(|&s| s == peer::PAUSED_WAIT_SECS)
+        .expect("short waits while paused");
+    assert_eq!(secs[0], peer::WAIT_SECS, "{secs:?}");
+    assert!(
+        secs[1..=resumed]
+            .iter()
+            .all(|&s| s == peer::PAUSED_WAIT_SECS),
+        "{secs:?}"
+    );
+    assert!(resumed + 1 < secs.len(), "{secs:?}");
+    assert!(
+        secs[resumed + 1..].iter().all(|&s| s == peer::WAIT_SECS),
+        "{secs:?}"
+    );
+    const { assert!(peer::PAUSED_WAIT_SECS <= 5) };
 }
 
 #[tokio::test(flavor = "multi_thread")]

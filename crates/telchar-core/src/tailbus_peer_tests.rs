@@ -1570,6 +1570,21 @@ fn the_runtime_marks_handled_what_asks_nothing_back() {
     assert_eq!(ack_args("01N"), json!({"id": "01N"}));
 }
 
+/// #505: the wait while paused is 30 seconds unless the test switch sets
+/// it, and never under the floor, whatever it says.
+#[test]
+fn the_wait_while_paused_has_a_floor() {
+    use std::time::Duration;
+    assert_eq!(pause_wait_from(None), Duration::from_secs(30));
+    assert_eq!(pause_wait_from(Some("junk")), Duration::from_secs(30));
+    assert_eq!(pause_wait_from(Some("-5")), Duration::from_secs(30));
+    assert_eq!(pause_wait_from(Some("250")), Duration::from_millis(250));
+    for low in ["0", "1", "99"] {
+        assert_eq!(pause_wait_from(Some(low)), PAUSE_FLOOR, "{low}");
+    }
+    assert_eq!(PAUSE_FLOOR, Duration::from_millis(100));
+}
+
 /// D125, #397, shared by the UI and a headless agent (D126): past 50
 /// waiting a request is turned away, but never a response naming a
 /// request this side sent, and only once.

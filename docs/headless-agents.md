@@ -999,14 +999,20 @@ you choose it, per agent.
   session closed before this request's turn came. Try again when it is
   back." (#397). Local bus requests still wait in the bus's mailbox.
 - **Its asks** go to the tailbus sender ([below](#its-asks)).
-- **Marked handled:** what the agent takes is marked handled on tailbus,
-  so `tailbus status` counts nothing open for it: a request by its answer
-  (or its refusal), a notice and a response when their turn ends, and a
-  progress note, an answer to an ask and a cancel as soon as they're dealt
-  with, each with `msg_ack` (#505). tailbus marks those itself only for a
-  session whose turns it sees end, which a session over MCP isn't. An ask
-  from a peer (on a request the agent sent) can't be shown here, so it's
-  logged and left open; it lapses at the sender.
+- **Marked handled:** what the agent deals with is marked handled on
+  tailbus, so `tailbus status` doesn't keep counting it as open: a request
+  by its answer (or its refusal), a notice and a response when their turn
+  ends, and a progress note, an answer to an ask and a cancel as soon as
+  they're dealt with, each with `msg_ack` (#505). tailbus marks those
+  itself only for a session whose turns it sees end, which a session over
+  MCP isn't. A notice or response whose turn the agent was stopped in
+  stays open, and tailbus hands it over again when the agent is back. Each
+  `msg_ack` is given up after 10 seconds when tailbus doesn't answer, and
+  stopping waits at most 10 seconds for the ones still queued. Two kinds
+  stay open, so they still count there: an ask from a peer (on a request
+  the agent sent), which can't be shown here, so it's logged and lapses at
+  the sender; and a message set aside unread because a field holds a
+  control character.
 
 ### tailbus's handoff limit
 
@@ -1019,10 +1025,13 @@ pause in any other way: the pause ends when tailbus ends it (#505).
 - **What you see:** `agent.log` says once that tailbus paused it, that
   messages sent to it are kept by tailbus and come when the pause ends,
   and what ends it; the dashboard's row says
-  `paused by tailbus's handoff limit`. When tailbus hands it messages
-  again, the log says so once, and the row is back to `on tailbus`.
+  `paused by tailbus's handoff limit`. While paused, the agent asks
+  tailbus again every 30 seconds, with a short wait, so the end is seen
+  within about half a minute. When tailbus hands it messages again, the
+  log says so once, and the row is back to `on tailbus`.
 - **Ending it for good:** list the agent in tailbus's `config.toml` on
   this machine (in `$TAILBUS_HOME` when that's set, else
+  `$XDG_CONFIG_HOME/tailbus/config.toml` when that's set, else
   `~/.config/tailbus/config.toml`), then restart tailbus's daemon, which
   also ends a pause now:
 

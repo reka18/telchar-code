@@ -34,6 +34,10 @@ too. Messages wait until the file is gone.
 msg_ack answers "ok msg_ack", as any other call does; the test reads the
 log for it.
 
+A tool named in $FAKE_TAILBUS_STALL (comma-separated) is logged, then
+answered only after 30 seconds, as a stalled tailbus would; nothing else
+is answered meanwhile, and it exits if the program that started it does.
+
 With $FAKE_TAILBUS_NEED_DAEMON set, it looks for the daemon as tailbus
 does (#426): `bus.sock` in $TAILBUS_HOME (or $ACRBUS_HOME), else
 $XDG_STATE_HOME/tailbus, else ~/.local/state/tailbus, by its own
@@ -49,6 +53,7 @@ ON_ASK = os.environ.get("FAKE_TAILBUS_ON_ASK")
 ASK_DELAY = float(os.environ.get("FAKE_TAILBUS_ASK_DELAY", "0"))
 LATER = os.environ.get("FAKE_TAILBUS_LATER")
 FAIL = set(filter(None, os.environ.get("FAKE_TAILBUS_FAIL", "").split(",")))
+STALL = set(filter(None, os.environ.get("FAKE_TAILBUS_STALL", "").split(",")))
 HOP = bool(os.environ.get("FAKE_TAILBUS_HOP"))
 ANSWER_FROM = os.environ.get("FAKE_TAILBUS_ANSWER_FROM")
 NEED_DAEMON = bool(os.environ.get("FAKE_TAILBUS_NEED_DAEMON"))
@@ -130,6 +135,13 @@ for line in sys.stdin:
     elif method == "tools/call":
         name, args = m["params"]["name"], m["params"].get("arguments", {})
         log({"call": name, "args": args})
+        if name in STALL:
+            # Gone with the program that started it, not left behind.
+            parent = os.getppid()
+            for _ in range(300):
+                if os.getppid() != parent:
+                    sys.exit(0)
+                time.sleep(0.1)
         if NEED_DAEMON and not os.path.exists(SOCK):
             text = "the tailbus daemon isn't running (No such file or directory (os error 2) at %s). Start it with `tailbus service install`, or run `tailbus daemon`." % SOCK
             send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": text}]}})

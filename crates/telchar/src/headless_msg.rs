@@ -159,7 +159,18 @@ impl Tailbus {
             return;
         }
         let Some(c) = self.client() else { return };
-        match c.call_raw("msg_ack", peer::ack_args(&m.id)).await {
+        let call = c.call_raw("msg_ack", peer::ack_args(&m.id));
+        let Ok(done) = tokio::time::timeout(peer::ACK_WAIT, call).await else {
+            crate::headless::log(format!(
+                "tailbus didn't mark {} {} from {} handled: no answer in {} seconds",
+                m.kind.as_str(),
+                m.id,
+                m.from,
+                peer::ACK_WAIT.as_secs()
+            ));
+            return;
+        };
+        match done {
             Ok(r) => {
                 let (text, is_error) = telchar_core::mcp::result_text(&r);
                 if is_error {
@@ -473,6 +484,10 @@ pub(crate) fn paused_line(name: &str) -> String {
     )
 }
 
+/// The most [`route_tailbus`] waits, as it stops, for the acks it has
+/// queued, all together (#505).
+pub(crate) const ACK_DRAIN: std::time::Duration = peer::ACK_WAIT;
+
 /// What the agent's log says when the pause ends (#505).
 pub(crate) const RESUMED_LINE: &str =
     "tailbus hands this agent messages again: the pause is over, and what waited comes now.";
@@ -492,11 +507,13 @@ pub(crate) struct TailbusRoute {
 }
 
 impl TailbusRoute {
-    /// Pass on every event taken from tailbus and not handled yet, then
-    /// stop: at most a second.
+    /// Pass on every event taken from tailbus and not handled yet, and
+    /// finish marking handled what it dealt with, then stop: at most a
+    /// second more than [`ACK_DRAIN`], however many acks wait (#505).
     pub(crate) async fn drain(self) {
         let _ = self.stop.send(());
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.done).await;
+        let most = std::time::Duration::from_secs(1) + ACK_DRAIN;
+        let _ = tokio::time::timeout(most, self.done).await;
     }
 }
 
@@ -660,9 +677,15 @@ pub(crate) fn route_tailbus(
                 }
             }
         }
-        // What was dealt with is marked handled before the agent goes.
+        // What was dealt with is marked handled before the agent goes,
+        // within ACK_DRAIN in all: past it, the rest stay open.
         drop(ack_tx);
-        let _ = acker.await;
+        if tokio::time::timeout(ACK_DRAIN, acker).await.is_err() {
+            crate::headless::log(format!(
+                "stopped marking messages handled on tailbus after {} seconds; the rest stay open there",
+                ACK_DRAIN.as_secs()
+            ));
+        }
         let _ = finished.send(());
     });
     TailbusRoute { stop, done }
