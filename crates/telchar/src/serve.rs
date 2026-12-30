@@ -2395,6 +2395,53 @@ mod tests {
         }
     }
 
+    // #488: a client is shown what an answer saves, narrowed as the
+    // terminal narrows it: for a file directly in the home folder (a fake
+    // one), that file, never the whole home folder the request's raw
+    // `save` names.
+    #[test]
+    fn a_client_is_shown_the_narrowed_save() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let file = home.join(".zshrc").display().to_string();
+        let p = Arc::new(Prompter::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        p.follow(tx);
+        let race: Race<Reply> = Race::new(false);
+        let asking = {
+            let (p, race, home, file) = (p.clone(), race.clone(), home.clone(), file.clone());
+            std::thread::spawn(move || {
+                telchar_core::permission::with_test_home(&home, || {
+                    Asker::ask_racing(
+                        &*p,
+                        &Request {
+                            action: "external_directory".into(),
+                            resources: vec![file],
+                            save: vec![format!("{}/*", home.display())],
+                            title: format!("Access outside the project: {}", home.display()),
+                            access: Some(telchar_core::permission::Access::Read),
+                        },
+                        None,
+                        &race,
+                    )
+                })
+            })
+        };
+        let shown = loop {
+            if let Ok(v) = rx.try_recv() {
+                break v;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(shown["type"], "permission");
+        assert_eq!(shown["save"], json!([file]), "{shown}");
+        assert!(race.settle(
+            Reply::Reject(None),
+            telchar_core::race::Answerer::withdrawn("test")
+        ));
+        assert_eq!(asking.join().unwrap(), None);
+    }
+
     // #238: a client's answer that reached the prompt after Claude Code
     // withdrew it isn't the answer: every client is told it was withdrawn.
     // One that comes first settles the race, and a withdrawal before it is

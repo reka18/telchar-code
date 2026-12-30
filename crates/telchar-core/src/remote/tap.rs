@@ -3106,6 +3106,39 @@ mod tests {
             .starts_with(crate::permission::CLAUDE_CODE_ASKS));
     }
 
+    /// #488: the phone is shown what an answer saves, narrowed as the
+    /// terminal narrows it: for a file directly in the home folder (a fake
+    /// one), that file, never the whole home folder the request's raw
+    /// `save` names.
+    #[test]
+    fn the_phone_is_shown_the_narrowed_save() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let file = home.join(".zshrc").display().to_string();
+        let hub = on();
+        let tap = hub.tap_for("ses_1", Info::default(), 0);
+        let slot = TapSlot::default();
+        slot.set(tap.clone());
+        let asker = slot.asker(Arc::new(Fixed(Reply::Once(None))));
+        tap.turn_start(&Origin::terminal(), Some("x"));
+        let req = Request {
+            action: "external_directory".into(),
+            resources: vec![file.clone()],
+            save: vec![format!("{}/*", home.display())],
+            title: format!("Access outside the project: {}", home.display()),
+            access: Some(crate::permission::Access::Read),
+        };
+        let reply = crate::permission::with_test_home(&home, || asker.ask(&req));
+        assert_eq!(reply, Reply::Once(None));
+        let evs = tap
+            .mirror()
+            .unwrap()
+            .subscribe(Some((hub.epoch(), 0)))
+            .events;
+        let p = evs.iter().find(|e| e["type"] == "permission").unwrap();
+        assert_eq!(p["save"], json!([file]), "{p}");
+    }
+
     /// D108, #203: in a turn another session started over the bus, a
     /// Claude Code prompt reaches the phone carrying the asking session's
     /// name through the session's own asker (its decline watch included):

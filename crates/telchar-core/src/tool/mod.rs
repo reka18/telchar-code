@@ -801,7 +801,15 @@ impl Ctx<'_> {
             action: "external_directory".into(),
             resources: files.iter().map(|f| f.display().to_string()).collect(),
             save,
-            title: format!("Access outside the project: {}", dirs[0].display()),
+            // Every folder "always" would save: through a symlinked folder,
+            // the link's and the real one.
+            title: format!(
+                "Access outside the project: {}",
+                dirs.iter()
+                    .map(|d| d.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             access: Some(access),
         })
     }

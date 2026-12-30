@@ -299,3 +299,31 @@ async fn a_repository_rule_saved_before_keeps_working() {
     env.ask_file(&repo.join("x")).unwrap();
     assert_eq!(env.asked(), 0);
 }
+
+/// A file reached through a symlinked folder: "always" saves the real
+/// folder and the link's, and the title names both, so it names
+/// everything an answer saves.
+#[tokio::test(flavor = "multi_thread")]
+async fn through_a_symlinked_folder_the_title_names_every_folder_saved() {
+    let env = Env::new();
+    let outside = tempfile::tempdir().unwrap();
+    let base = outside.path().canonicalize().unwrap();
+    let (real, link) = (base.join("real"), base.join("link"));
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    env.ask_file(&link.join("f.txt")).unwrap();
+    let req = env.first();
+    let saved = [
+        format!("{}/*", real.display()),
+        format!("{}/*", link.display()),
+    ];
+    assert_eq!(always_saves(&req), saved);
+    assert_eq!(
+        req.title,
+        format!(
+            "Access outside the project: {}, {}",
+            real.display(),
+            link.display()
+        )
+    );
+}
