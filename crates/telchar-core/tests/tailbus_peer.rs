@@ -307,6 +307,68 @@ async fn the_runtime_waits_and_reads_structured_messages() {
     assert_eq!(r.calls("msg_wait")[0], json!({"timeout": peer::WAIT_SECS}));
 }
 
+/// #505: while tailbus says delivery is paused, each wait passes the
+/// pause on and the loop waits before asking again; the first wait after
+/// it that has no pause passes on that it ended, once, before the
+/// messages that waited.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wait_loop_says_when_a_pause_ends() {
+    let Some(py) = python() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let pause = dir.path().join("paused");
+    std::fs::write(&pause, "").unwrap();
+    let r = rig_with(
+        py,
+        false,
+        &[("FAKE_TAILBUS_PAUSE_FILE", pause.to_str().unwrap())],
+    )
+    .await;
+    std::fs::write(
+        &r.inbox,
+        json!([{"id": "01A", "kind": "request", "from": "helper@m", "to": "api@m",
+                "body": "review it", "expects_reply": true, "owner": null}])
+        .to_string(),
+    )
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(peer::wait_loop_pausing(
+        r.mcp.clone(),
+        peer::SERVER.into(),
+        tx,
+        std::time::Duration::from_millis(50),
+    ));
+    async fn next(rx: &mut tokio::sync::mpsc::UnboundedReceiver<peer::Event>) -> peer::Event {
+        tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+            .await
+            .expect("an event")
+            .expect("the loop runs")
+    }
+    for _ in 0..3 {
+        let e = next(&mut rx).await;
+        assert!(
+            matches!(&e, peer::Event::Paused(why) if why.contains("paused your messages")),
+            "{e:?}"
+        );
+    }
+    std::fs::remove_file(&pause).unwrap();
+    // Pauses already on their way may come first; then the end, once,
+    // and the request after it.
+    let mut e = next(&mut rx).await;
+    while matches!(e, peer::Event::Paused(_)) {
+        e = next(&mut rx).await;
+    }
+    assert_eq!(e, peer::Event::Resumed);
+    let m = next(&mut rx).await;
+    assert!(
+        matches!(&m, peer::Event::Message(m) if m.id == "01A"),
+        "{m:?}"
+    );
+    // Waits without a pause say nothing more.
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(rx.try_recv().is_err());
+    task.abort();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_tailbus_without_structured_messages_is_told_apart() {
     let Some(py) = python() else { return };

@@ -4317,6 +4317,16 @@ impl Wizard {
                         "tailbus is running here. It can put this agent on tailbus too, so agents on other machines can send it work directly (D126).".to_string(),
                     ));
                     out.push(plain(TAILBUS_HINT.to_string()));
+                    // On: what to do about tailbus's handoff limit, unless
+                    // it's exempt already (#505).
+                    if let Some(advice) = self
+                        .tailbus_here
+                        .as_ref()
+                        .filter(|_| self.a.tailbus)
+                        .and_then(|h| h.exempt_advice(&self.a.name))
+                    {
+                        out.push(plain(advice));
+                    }
                     out.push(plain(String::new()));
                 }
                 if self.screen == Screen::ClassifierSignIn {

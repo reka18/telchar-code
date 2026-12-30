@@ -1468,9 +1468,106 @@ fn tailbus_here_is_read_from_status_and_peers() {
     let h = Here {
         machine: "m1".into(),
         live: vec!["api".into()],
+        ..Default::default()
     };
     assert!(h.taken("api") && !h.taken("worker"));
     assert_eq!(h.address("worker"), "worker@m1");
+}
+
+/// tailbus 1.1.0's `tailbus status`, word for word (its `format::status`):
+/// the daemon's version on the first line, and the agents its handoff limit
+/// leaves alone marked.
+const STATUS_110: &str = "tailbus 1.1.0 on this-mac (me@example.com)\n\
+Listening on 100.64.0.1:7412\n\
+Outbox: 0 queued\n  \
+worker  live (telchar), 0 open, exempt from the handoff limit\n  \
+web  live (claude-code), 1 open, paused until its user types in its session (for an agent nobody types in, see handoff_limit_exempt)\n  \
+api  idle, 3 open\n";
+
+/// #505: the daemon's version and the agents `tailbus status` marks
+/// exempt are read from what it prints; an older tailbus marks none, and
+/// nothing else on a line counts as the mark.
+#[test]
+fn the_version_and_the_exempt_agents_are_read_from_status() {
+    assert_eq!(version_of(STATUS_110).as_deref(), Some("1.1.0"));
+    assert_eq!(exempt_of(STATUS_110), vec!["worker".to_string()]);
+    let old = "tailbus 1.0.1 on this-mac (me@example.com)\nListening on x\nOutbox: 0 queued\n  worker  live (telchar), 8 open\n";
+    assert_eq!(version_of(old).as_deref(), Some("1.0.1"));
+    assert!(exempt_of(old).is_empty());
+    assert_eq!(
+        version_of("tailbus 1.2.0-rc1 on m (x)").as_deref(),
+        Some("1.2.0-rc1")
+    );
+    assert_eq!(version_of("tailbus v1 on m (x)"), None);
+    assert_eq!(version_of("error: no daemon"), None);
+    // Only a whole agent line ending in the mark: a name that isn't one,
+    // or the words elsewhere, isn't.
+    let odd = "tailbus 1.1.0 on m (x)\nexempt from the handoff limit\n  Bad_Name  live, 0 open, exempt from the handoff limit\n  api  idle, 0 open, exempt from the handoff limit, really\n";
+    assert!(exempt_of(odd).is_empty(), "{:?}", exempt_of(odd));
+}
+
+/// #505: what `telchar headless` advises about tailbus's handoff limit:
+/// nothing for an agent tailbus marks exempt; the line to add and the
+/// restart command on a tailbus that has the setting; that it needs 1.1.0
+/// on an older one, or one whose version can't be read.
+#[test]
+fn the_exempt_advice_fits_the_tailbus_here() {
+    let here = |version: Option<&str>, exempt: &[&str]| Here {
+        machine: "this-mac".into(),
+        live: vec![],
+        version: version.map(str::to_string),
+        exempt: exempt.iter().map(|s| s.to_string()).collect(),
+    };
+    assert_eq!(
+        here(Some("1.1.0"), &["worker"]).exempt_advice("worker"),
+        None
+    );
+    let new = here(Some("1.1.0"), &["other"])
+        .exempt_advice("worker")
+        .unwrap();
+    assert!(
+        new.contains(r#"handoff_limit_exempt = ["worker"]"#),
+        "{new}"
+    );
+    assert!(new.contains("`tailbus service install`"), "{new}");
+    assert!(new.contains("config.toml"), "{new}");
+    assert!(!new.contains("1.1.0"), "{new}");
+    for v in ["1.2.3", "2.0.0", "1.10.0"] {
+        assert!(here(Some(v), &[]).can_exempt(), "{v}");
+    }
+    for v in [Some("1.0.1"), Some("0.9.9"), None, Some("junk")] {
+        let h = here(v, &[]);
+        assert!(!h.can_exempt(), "{v:?}");
+        let old = h.exempt_advice("worker").unwrap();
+        assert!(old.contains("needs tailbus 1.1.0 or later"), "{old}");
+        assert!(
+            old.contains(r#"handoff_limit_exempt = ["worker"]"#),
+            "{old}"
+        );
+    }
+    assert!(here(Some("1.0.1"), &[])
+        .exempt_advice("worker")
+        .unwrap()
+        .contains("(this one is 1.0.1)"));
+}
+
+/// #505: the runtime marks handled what asks nothing back; a request is
+/// marked by its answer, and an ask, which wants one, isn't.
+#[test]
+fn the_runtime_marks_handled_what_asks_nothing_back() {
+    for k in [
+        Kind::Response,
+        Kind::Notice,
+        Kind::Progress,
+        Kind::Answer,
+        Kind::Cancel,
+    ] {
+        assert!(acked_by_runtime(&k), "{k:?}");
+    }
+    for k in [Kind::Request, Kind::Ask, Kind::Other("new".into())] {
+        assert!(!acked_by_runtime(&k), "{k:?}");
+    }
+    assert_eq!(ack_args("01N"), json!({"id": "01N"}));
 }
 
 /// D125, #397, shared by the UI and a headless agent (D126): past 50

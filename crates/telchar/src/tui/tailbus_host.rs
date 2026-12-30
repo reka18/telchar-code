@@ -85,6 +85,9 @@ impl Runner {
                     peer::Event::Paused(why) => Ev::Notice(format!("tailbus: {why}")),
                     peer::Event::Refused(why) => Ev::Notice(why),
                     peer::Event::TooOld => Ev::Notice(peer::TOO_OLD.into()),
+                    // A session with a user ends the pause by typing: it
+                    // shows nothing more (#505 is for headless agents).
+                    peer::Event::Resumed => continue,
                 };
                 if tx.send(ev).is_err() {
                     break;

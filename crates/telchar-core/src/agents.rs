@@ -3262,13 +3262,18 @@ pub fn agent_tailbus_home(
 pub const TAILBUS_STATUS: &str = "tailbus-status.json";
 
 /// Whether an agent on tailbus got on it (#426), as the agent says when it
-/// starts, for the dashboard to show. Written by the agent's runtime,
+/// starts, and whether tailbus paused it since (#505), for the dashboard to
+/// show. Written by the agent's runtime,
 /// never by its tools (its folder is protected from them).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub enum TailbusStatus {
     /// On tailbus: tailbus answered a call as the agent.
     On,
+    /// On tailbus, but tailbus's handoff limit paused its messages
+    /// (#505): they wait there until the pause ends, when it says
+    /// [`TailbusStatus::On`] again.
+    Paused,
     /// Not on it, and why.
     Off { reason: String },
 }

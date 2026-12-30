@@ -149,6 +149,37 @@ impl Tailbus {
     fn client(&self) -> Option<Arc<telchar_core::mcp::Client>> {
         self.mcp.client(&self.server)
     }
+
+    /// Mark tailbus message `m` handled with `msg_ack` (#505), when it's
+    /// one the runtime marks ([`peer::acked_by_runtime`]): tailbus never
+    /// does for an agent on it over MCP, and one left open counts as open
+    /// in `tailbus status` for good. A failure is logged, never fatal.
+    pub(crate) async fn ack(&self, m: &peer::Incoming) {
+        if !peer::acked_by_runtime(&m.kind) {
+            return;
+        }
+        let Some(c) = self.client() else { return };
+        match c.call_raw("msg_ack", peer::ack_args(&m.id)).await {
+            Ok(r) => {
+                let (text, is_error) = telchar_core::mcp::result_text(&r);
+                if is_error {
+                    crate::headless::log(format!(
+                        "tailbus didn't mark {} {} from {} handled: {}",
+                        m.kind.as_str(),
+                        m.id,
+                        m.from,
+                        text.trim()
+                    ));
+                }
+            }
+            Err(e) => crate::headless::log(format!(
+                "tailbus didn't mark {} {} from {} handled: {e:#}",
+                m.kind.as_str(),
+                m.id,
+                m.from
+            )),
+        }
+    }
 }
 
 /// What carries the agent's messages: the local bus, and tailbus when
@@ -189,11 +220,16 @@ impl Carry {
         self.b.as_ref()
     }
 
-    /// Mark `m` handled: the bus's mailbox lets it go. tailbus took it
-    /// when it was delivered.
+    /// Mark `m` handled: the bus's mailbox lets it go; tailbus marks a
+    /// message that asks nothing back handled (#505), and a request is
+    /// marked by its answer.
     pub(crate) async fn ack(&self, m: &Msg) {
-        if let (Msg::Bus(m), Some(b)) = (m, &self.b) {
-            let _ = b.ack(&m.id).await;
+        match (m, &self.b, &self.tb) {
+            (Msg::Bus(m), Some(b), _) => {
+                let _ = b.ack(&m.id).await;
+            }
+            (Msg::Tailbus(m), _, Some(tb)) => tb.ack(m).await,
+            _ => {}
         }
     }
 
@@ -422,6 +458,32 @@ impl<V> Recent<V> {
     }
 }
 
+/// What the agent's log says when tailbus pauses it (#505): Telchar's own
+/// words for the machine's user, never tailbus's note to a model, and the
+/// only place besides `telchar headless` that names the setting. No model
+/// reads the log.
+pub(crate) fn paused_line(name: &str) -> String {
+    format!(
+        "tailbus paused this agent's messages: its handoff limit hands an agent nothing more after a run of handoffs from other agents with nobody typing in its session, and nobody types in a headless agent. Messages sent to it are kept by tailbus and come when the pause ends. To end it for good, list the agent in tailbus's config.toml on this machine with {} (tailbus {}.{}.{} or later), then run `{}` to restart tailbus's daemon, which also ends this pause.",
+        peer::exempt_line(name),
+        peer::EXEMPT_SINCE.0,
+        peer::EXEMPT_SINCE.1,
+        peer::EXEMPT_SINCE.2,
+        peer::RESTART,
+    )
+}
+
+/// What the agent's log says when the pause ends (#505).
+pub(crate) const RESUMED_LINE: &str =
+    "tailbus hands this agent messages again: the pause is over, and what waited comes now.";
+
+/// Where [`route_tailbus`] says the agent is paused (#505): its name, for
+/// the log's advice, and its status file, for the dashboard.
+pub(crate) struct PauseNote {
+    pub(crate) name: String,
+    pub(crate) status: Option<std::path::PathBuf>,
+}
+
 /// The task taking what tailbus delivers: [`TailbusRoute::drain`] passes
 /// on what it has before the agent answers what waits, as it stops.
 pub(crate) struct TailbusRoute {
@@ -444,26 +506,62 @@ impl TailbusRoute {
 /// sent that request over tailbus, an ask is logged (nobody here can
 /// answer it; it lapses), a progress note is logged, and every message
 /// that starts a turn goes to `work`, once each (tailbus delivers at least
-/// once). The first wait that answers is logged as the agent being on
-/// tailbus as `name`.
+/// once). Answers, cancels and progress notes are marked handled on
+/// tailbus as they're dealt with (#505); what starts a turn is marked
+/// when its turn ends ([`Carry::ack`]). A pause of tailbus's handoff
+/// limit is logged once and its end once, and said in `pause.status` for
+/// the dashboard (#505).
 pub(crate) fn route_tailbus(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<peer::Event>,
-    asks: Arc<tailbus_asks::Asks>,
+    tb: Tailbus,
     cancels: Arc<relayed::Cancels>,
     called_off: Option<tokio::sync::mpsc::UnboundedSender<CalledOff>>,
     work: tokio::sync::mpsc::UnboundedSender<Msg>,
+    pause: PauseNote,
 ) -> TailbusRoute {
     let (stop, mut stopping) = tokio::sync::oneshot::channel::<()>();
     let (finished, done) = tokio::sync::oneshot::channel::<()>();
+    let asks = tb.asks.clone();
     tokio::spawn(async move {
         let mut seen: Recent<()> = Recent::default();
         // Each tailbus request's sender, by id: only it may cancel it.
         let mut senders: Recent<String> = Recent::default();
+        // Whether the agent is paused now, as last said.
+        let mut paused = false;
+        // Marked handled on tailbus, in order, by a task of their own, so
+        // taking messages never waits on tailbus.
+        let (ack_tx, mut ack_rx) = tokio::sync::mpsc::unbounded_channel::<peer::Incoming>();
+        let acker = {
+            let tb = tb.clone();
+            tokio::spawn(async move {
+                while let Some(m) = ack_rx.recv().await {
+                    tb.ack(&m).await;
+                }
+            })
+        };
         let mut handle = |e: peer::Event| -> bool {
             let m = match e {
                 peer::Event::Message(m) => m,
-                peer::Event::Paused(why) => {
-                    crate::headless::log(format!("tailbus: {why}"));
+                peer::Event::Paused(_) => {
+                    if !paused {
+                        paused = true;
+                        crate::headless::log(paused_line(&pause.name));
+                        crate::headless::said_tailbus(
+                            pause.status.as_deref(),
+                            &telchar_core::agents::TailbusStatus::Paused,
+                        );
+                    }
+                    return true;
+                }
+                peer::Event::Resumed => {
+                    if paused {
+                        paused = false;
+                        crate::headless::log(RESUMED_LINE);
+                        crate::headless::said_tailbus(
+                            pause.status.as_deref(),
+                            &telchar_core::agents::TailbusStatus::On,
+                        );
+                    }
                     return true;
                 }
                 peer::Event::Refused(why) => {
@@ -478,16 +576,25 @@ pub(crate) fn route_tailbus(
             if !seen.insert(&m.id, ()) {
                 return true;
             }
+            // Dealt with here, whatever comes of it: marked handled.
+            let handled = |m: &peer::Incoming| {
+                let _ = ack_tx.send(m.clone());
+            };
             match asks.deliver(&m) {
                 tailbus_asks::Delivered::NotAnswer => {}
-                tailbus_asks::Delivered::Taken => return true,
+                tailbus_asks::Delivered::Taken => {
+                    handled(&m);
+                    return true;
+                }
                 tailbus_asks::Delivered::Ignored(why) => {
                     crate::headless::log(why);
+                    handled(&m);
                     return true;
                 }
             }
             match m.kind {
                 TbKind::Cancel => {
+                    handled(&m);
                     let Some(r) = &m.reply_to else { return true };
                     if senders.get(r) != Some(&m.from) {
                         crate::headless::log(format!(
@@ -506,11 +613,14 @@ pub(crate) fn route_tailbus(
                     "an ask from {} can't be shown here (headless); it will lapse",
                     m.from
                 )),
-                TbKind::Progress => crate::headless::log(format!(
-                    "progress from {}: {}",
-                    m.from,
-                    m.body.lines().next().unwrap_or("")
-                )),
+                TbKind::Progress => {
+                    crate::headless::log(format!(
+                        "progress from {}: {}",
+                        m.from,
+                        m.body.lines().next().unwrap_or("")
+                    ));
+                    handled(&m);
+                }
                 _ if peer::starts_turn(&m.kind) => {
                     if m.kind == TbKind::Request {
                         senders.insert(&m.id, m.from.clone());
@@ -550,6 +660,9 @@ pub(crate) fn route_tailbus(
                 }
             }
         }
+        // What was dealt with is marked handled before the agent goes.
+        drop(ack_tx);
+        let _ = acker.await;
         let _ = finished.send(());
     });
     TailbusRoute { stop, done }
@@ -704,6 +817,55 @@ mod tests {
         }))
     }
 
+    /// #505: a pause of tailbus's handoff limit is said where the
+    /// dashboard looks however many waits repeat it, and its end puts the
+    /// agent back on; an end with no pause before it changes nothing. The
+    /// log's line names the setting for the machine's user, never in
+    /// tailbus's words to a model.
+    #[tokio::test]
+    async fn a_pause_and_its_end_are_said_for_the_dashboard() {
+        use telchar_core::agents::{read_tailbus_status, write_tailbus_status, TailbusStatus};
+        use telchar_core::tailbus_peer::Event;
+        let (c, dir) = on_tailbus().await;
+        let status = dir.path().join("tailbus-status.json");
+        write_tailbus_status(&status, &TailbusStatus::On).unwrap();
+        let (etx, erx) = tokio::sync::mpsc::unbounded_channel();
+        let (wtx, _wrx) = tokio::sync::mpsc::unbounded_channel();
+        let route = super::route_tailbus(
+            erx,
+            c.tb.clone().unwrap(),
+            std::sync::Arc::default(),
+            None,
+            wtx,
+            super::PauseNote {
+                name: "worker".into(),
+                status: Some(status.clone()),
+            },
+        );
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(100));
+        etx.send(Event::Resumed).unwrap();
+        settle().await;
+        assert_eq!(read_tailbus_status(&status), Some(TailbusStatus::On));
+        for _ in 0..3 {
+            etx.send(Event::Paused("tailbus has paused your messages.".into()))
+                .unwrap();
+        }
+        settle().await;
+        assert_eq!(read_tailbus_status(&status), Some(TailbusStatus::Paused));
+        etx.send(Event::Resumed).unwrap();
+        route.drain().await;
+        assert_eq!(read_tailbus_status(&status), Some(TailbusStatus::On));
+        let line = super::paused_line("worker");
+        assert!(
+            line.contains(r#"handoff_limit_exempt = ["worker"]"#),
+            "{line}"
+        );
+        assert!(line.contains("tailbus 1.1.0 or later"), "{line}");
+        assert!(line.contains("`tailbus service install`"), "{line}");
+        assert!(line.contains("kept"), "{line}");
+        assert!(!line.contains("Don't wait"), "{line}");
+    }
+
     /// D126: a tailbus cancel calls off a request only when its sender
     /// sent that request over tailbus; another peer's cancel, or one
     /// naming a local bus request's id, calls off nothing. A message
@@ -718,10 +880,14 @@ mod tests {
         let (ctx, mut crx) = tokio::sync::mpsc::unbounded_channel();
         let route = super::route_tailbus(
             erx,
-            c.tb.as_ref().unwrap().asks.clone(),
+            c.tb.clone().unwrap(),
             cancels.clone(),
             Some(ctx),
             wtx,
+            super::PauseNote {
+                name: "worker".into(),
+                status: None,
+            },
         );
         etx.send(tb("01R1", Kind::Request, "coord@far", None))
             .unwrap();

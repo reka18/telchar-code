@@ -4076,6 +4076,7 @@ fn with_tailbus(b: &mut Fake, live: &[&str]) {
     b.tailbus = Some(telchar_core::tailbus_peer::Here {
         machine: "this-mac".into(),
         live: live.iter().map(|n| n.to_string()).collect(),
+        ..Default::default()
     });
 }
 
@@ -4168,6 +4169,82 @@ fn the_tailbus_step_appears_with_tailbus_here_and_refuses_a_taken_name() {
         to_review_tb(&mut w2, &b);
         press(&mut w2, &b, KeyCode::Esc);
         assert_eq!(w2.screen, Screen::Tailbus);
+    }
+}
+
+/// As `to_review` for agent `name`, stopping at the tailbus step.
+fn to_tailbus_step(w: &mut Wizard, b: &Fake, name: &str) {
+    typed(w, b, name);
+    for _ in 0..40 {
+        match w.screen {
+            Screen::Tailbus => return,
+            Screen::Repository if w.a.repositories.is_empty() => {
+                add_repo(w, b, "~/code/app", None);
+            }
+            Screen::Provider => {
+                typed(w, b, "gate");
+                enter(w, b);
+            }
+            Screen::Credential => {
+                typed(w, b, "sk-pasted-SECRET");
+                enter(w, b);
+            }
+            _ => {
+                enter(w, b);
+            }
+        }
+    }
+    panic!("never reached the tailbus step: {:?} {}", w.screen, w.note);
+}
+
+/// #505: turned on, the tailbus step says what to do about tailbus's
+/// handoff limit: the line to add and the restart command on a tailbus
+/// that has the setting, that it needs 1.1.0 on an older one, nothing
+/// when tailbus marks the agent exempt already or the step is off.
+#[test]
+fn the_tailbus_step_says_how_to_exempt_the_agent() {
+    for (version, exempt, expect) in [
+        (
+            Some("1.1.0"),
+            false,
+            Some(r#"add handoff_limit_exempt = ["worker"] to tailbus's config.toml"#),
+        ),
+        (
+            Some("1.0.1"),
+            false,
+            Some("needs tailbus 1.1.0 or later (this one is 1.0.1)"),
+        ),
+        (None, false, Some("needs tailbus 1.1.0 or later:")),
+        (Some("1.1.0"), true, None),
+    ] {
+        let mut b = fake();
+        b.tailbus = Some(telchar_core::tailbus_peer::Here {
+            machine: "this-mac".into(),
+            live: vec![],
+            version: version.map(str::to_string),
+            exempt: if exempt {
+                vec!["worker".into()]
+            } else {
+                vec![]
+            },
+        });
+        let mut w = Wizard::new(&b, None, None);
+        to_tailbus_step(&mut w, &b, "worker");
+        assert!(
+            !text(&w, &b).contains("handoff_limit_exempt"),
+            "off: nothing"
+        );
+        to_row(&mut w, &b, RowId::Tailbus);
+        press(&mut w, &b, KeyCode::Char(' '));
+        assert!(w.a.tailbus);
+        let shown = text(&w, &b);
+        match expect {
+            Some(e) => {
+                assert!(shown.contains(e), "{version:?}: {shown}");
+                assert!(shown.contains("`tailbus service install`"), "{shown}");
+            }
+            None => assert!(!shown.contains("handoff_limit_exempt"), "{shown}"),
+        }
     }
 }
 

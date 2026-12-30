@@ -160,6 +160,14 @@ and why not. tailbus keeps no headless service of its own.
 - Its limits on turns from other agents count tailbus and the local bus
   together, and when it stops, tailbus requests still waiting are
   answered "not taken".
+- tailbus's handoff limit pauses an agent nobody types in for good. Its
+  log and dashboard row say when it's paused and when it isn't anymore;
+  list it in tailbus's `config.toml` with `handoff_limit_exempt =
+  ["NAME"]` (tailbus 1.1.0 or later) and run `tailbus service install`
+  ([tailbus's handoff
+  limit](headless-agents.md#tailbuss-handoff-limit), #505).
+- What it takes is marked handled on tailbus (`msg_ack` for what asks
+  nothing back), so `tailbus status` counts nothing open for it.
 
 Any other headless run is never on tailbus ([D101](../DECISIONLOG.md#d101)):
 `telchar --headless` takes `TAILBUS_AGENT` out of its environment at

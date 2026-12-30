@@ -63,7 +63,7 @@ or starts again. The keys:
 | `r` | Opens the wizard on its repositories (step 3), then goes straight to the review. |
 | `n` | Makes a new agent. |
 | `s` | Starts it, or stops it (it stays stopped until started again). An agent with no service gets one. |
-| `t` | Puts it [on tailbus too](#on-tailbus-too), or takes it off: its answers are saved, its service file is rewritten with or without `TAILBUS_AGENT`, and a running service is restarted to take it. Turning it on asks first, saying that any peer on your tailnet can then send it work and that sender answers its asks (`y` turns it on; `n`, Esc or Enter leaves it off); turning it off asks nothing. Turning it on refuses when tailbus isn't running here, or a live tailbus session on this machine holds its name. Its row says whether it got on, as the agent says when it starts: `· on tailbus`, `· not on tailbus: REASON` (its daemon isn't running, say), `· joining tailbus…` until it says, or `· tailbus when it runs` while it's stopped. |
+| `t` | Puts it [on tailbus too](#on-tailbus-too), or takes it off: its answers are saved, its service file is rewritten with or without `TAILBUS_AGENT`, and a running service is restarted to take it. Turning it on asks first, saying that any peer on your tailnet can then send it work and that sender answers its asks (`y` turns it on; `n`, Esc or Enter leaves it off); turning it off asks nothing. Turning it on refuses when tailbus isn't running here, or a live tailbus session on this machine holds its name. Its row says whether it got on, as the agent says when it starts: `· on tailbus`, `· not on tailbus: REASON` (its daemon isn't running, say), `· joining tailbus…` until it says, or `· tailbus when it runs` while it's stopped; and `· on tailbus, paused by tailbus's handoff limit` while tailbus [holds its messages](#tailbuss-handoff-limit). Turning it on also says how to exempt it from that limit, unless `tailbus status` marks it exempt already. |
 | `l` | Its log (`agent.log`): ↑↓ and PgUp/PgDn scroll, `g` and `G` go to the top and the end, `r` reloads, Esc goes back. |
 | `u` | Removes it, after asking: `y` removes its service and keeps its folder (`telchar headless NAME` sets it up again); `d` removes its folder too, with its keys, sessions and worktrees (each of its repositories forgets them); `n` keeps it. |
 | `R`, `q` | Refresh (it also refreshes every two seconds); close. |
@@ -341,7 +341,10 @@ asked as usual.
    *Also on tailbus as `NAME@machine`?*, off by default. On, the agent is
    [on tailbus too](#on-tailbus-too). A name a live tailbus session on
    this machine already holds (`tailbus peers`) is refused here and at
-   the review, unless it's the agent's own, already on tailbus. With
+   the review, unless it's the agent's own, already on tailbus. Turned
+   on, it says how to exempt the agent from [tailbus's handoff
+   limit](#tailbuss-handoff-limit), unless `tailbus status` marks it
+   exempt already. With
    this step, the review is step 9 (10 with the classifier's sign-in).
 9. **Review:** the answers (each repository with its worktrees folder,
    the default and the limit), the files it will write, the
@@ -996,6 +999,52 @@ you choose it, per agent.
   session closed before this request's turn came. Try again when it is
   back." (#397). Local bus requests still wait in the bus's mailbox.
 - **Its asks** go to the tailbus sender ([below](#its-asks)).
+- **Marked handled:** what the agent takes is marked handled on tailbus,
+  so `tailbus status` counts nothing open for it: a request by its answer
+  (or its refusal), a notice and a response when their turn ends, and a
+  progress note, an answer to an ask and a cancel as soon as they're dealt
+  with, each with `msg_ack` (#505). tailbus marks those itself only for a
+  session whose turns it sees end, which a session over MCP isn't. An ask
+  from a peer (on a request the agent sent) can't be shown here, so it's
+  logged and left open; it lapses at the sender.
+
+### tailbus's handoff limit
+
+tailbus pauses an agent after a run of handoffs from other agents (6 by
+default) with nobody typing in its session, and hands it nothing more
+until someone types there. Nobody types in a headless agent, so it would
+stay paused. Telchar never types a prompt for it, nor works around the
+pause in any other way: the pause ends when tailbus ends it (#505).
+
+- **What you see:** `agent.log` says once that tailbus paused it, that
+  messages sent to it are kept by tailbus and come when the pause ends,
+  and what ends it; the dashboard's row says
+  `paused by tailbus's handoff limit`. When tailbus hands it messages
+  again, the log says so once, and the row is back to `on tailbus`.
+- **Ending it for good:** list the agent in tailbus's `config.toml` on
+  this machine (in `$TAILBUS_HOME` when that's set, else
+  `~/.config/tailbus/config.toml`), then restart tailbus's daemon, which
+  also ends a pause now:
+
+  ```toml
+  handoff_limit_exempt = ["NAME"]
+  ```
+
+  ```sh
+  tailbus service install
+  ```
+
+  The setting needs tailbus 1.1.0 or later; an older one refuses to start
+  with it in its config. The agent's own limits (30 turns in 10 minutes,
+  50 waiting, [D125](decisions/d125.md)) still bound its loops.
+- **Where you're told:** the wizard's *Also on tailbus* step and `t` on
+  the dashboard say so when you turn it on, with the line for the agent,
+  unless `tailbus status` marks it "exempt from the handoff limit"
+  already, or say that it needs tailbus 1.1.0 when tailbus is older
+  (`tailbus status` gives its version). An agent tailbus hasn't seen yet
+  isn't listed there, so it gets the advice even if your config names it.
+  Telchar never edits tailbus's config, and nothing a model reads names
+  the setting.
 
 **The risk you accept.** An agent elsewhere on your tailnet can send this
 agent work and approve its asks, with nobody watching on this machine.

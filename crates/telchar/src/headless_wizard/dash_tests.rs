@@ -68,6 +68,31 @@ fn tailbus_here() -> Option<telchar_core::tailbus_peer::Here> {
     Some(telchar_core::tailbus_peer::Here {
         machine: "this-mac".into(),
         live: vec!["taken".into()],
+        ..Default::default()
+    })
+}
+
+/// tailbus 1.1.0 here, with nobody exempt from its handoff limit (#505).
+fn tailbus_110() -> Option<telchar_core::tailbus_peer::Here> {
+    Some(telchar_core::tailbus_peer::Here {
+        version: Some("1.1.0".into()),
+        ..tailbus_here().unwrap()
+    })
+}
+
+/// tailbus 1.1.0 here, with `worker` exempt (#505).
+fn tailbus_110_exempt() -> Option<telchar_core::tailbus_peer::Here> {
+    Some(telchar_core::tailbus_peer::Here {
+        exempt: vec!["worker".into()],
+        ..tailbus_110().unwrap()
+    })
+}
+
+/// tailbus 1.0.1 here, from before the setting (#505).
+fn tailbus_101() -> Option<telchar_core::tailbus_peer::Here> {
+    Some(telchar_core::tailbus_peer::Here {
+        version: Some("1.0.1".into()),
+        ..tailbus_here().unwrap()
     })
 }
 
@@ -611,6 +636,83 @@ fn t_asks_before_turning_tailbus_on_and_no_leaves_it_off() {
     }
     assert!(!agents::load(&w.root, "worker").unwrap().tailbus);
     assert!(d.note.contains("worker is off tailbus"), "{}", d.note);
+}
+
+/// #505: putting an agent on tailbus with `t` says what to do about
+/// tailbus's handoff limit, with the line to add and the restart command,
+/// on a tailbus that has the setting; that it needs 1.1.0 on an older
+/// one; nothing when tailbus marks the agent exempt already. The config
+/// file is never touched.
+#[test]
+fn t_says_how_to_exempt_the_agent_from_the_handoff_limit() {
+    for (here, expect) in [
+        (
+            tailbus_110 as fn() -> Option<telchar_core::tailbus_peer::Here>,
+            Some("add handoff_limit_exempt = [\"worker\"] to tailbus's config.toml"),
+        ),
+        (
+            tailbus_101,
+            Some("needs tailbus 1.1.0 or later (this one is 1.0.1)"),
+        ),
+        (tailbus_110_exempt, None),
+    ] {
+        let w = world();
+        let m = Manager::default();
+        saved(&w, "worker");
+        let mut sys = agents_in(&w, &m);
+        sys.tailbus = here;
+        let mut d = Dash::new(&sys);
+        d.select("worker");
+        press_t(&mut d, &mut sys);
+        assert!(agents::load(&w.root, "worker").unwrap().tailbus);
+        assert!(
+            d.note
+                .starts_with("worker joins tailbus too when it starts"),
+            "{}",
+            d.note
+        );
+        match expect {
+            Some(e) => {
+                assert!(d.note.contains(e), "{}", d.note);
+                assert!(d.note.contains("`tailbus service install`"), "{}", d.note);
+            }
+            None => assert!(!d.note.contains("handoff_limit_exempt"), "{}", d.note),
+        }
+        // Off says nothing of it.
+        press_t(&mut d, &mut sys);
+        assert!(!d.note.contains("handoff"), "{}", d.note);
+    }
+}
+
+/// #505: a running agent tailbus paused shows it on its row, pointing at
+/// its log for what ends it; back on, it's "on tailbus" again.
+#[test]
+fn rows_show_an_agent_tailbus_paused() {
+    let w = world();
+    let m = Manager::default();
+    let mut a = answers(&w, "worker");
+    a.tailbus = true;
+    agents::save(&w.root, &a, SaveMode::New, &user(&w)).unwrap();
+    let layout = Layout::new(&w.root, "worker").unwrap();
+    let spec = agent_service::Spec::for_agent(&a, &layout, dirs(&w)).unwrap();
+    agent_service::install(&w.places, &spec, &m).unwrap();
+    m.running.lock().unwrap().push("worker".into());
+    let sys = agents_in(&w, &m);
+    let status = layout.tailbus_status();
+    agents::write_tailbus_status(&status, &agents::TailbusStatus::Paused).unwrap();
+    let shown = text(&Dash::new(&sys));
+    assert!(
+        shown.contains(
+            "· on tailbus, paused by tailbus's handoff limit (l: its log says what ends it)"
+        ),
+        "{shown}"
+    );
+    agents::write_tailbus_status(&status, &agents::TailbusStatus::On).unwrap();
+    let shown = text(&Dash::new(&sys));
+    assert!(
+        shown.contains("· on tailbus") && !shown.contains("paused"),
+        "{shown}"
+    );
 }
 
 /// #426: a running agent on tailbus shows what it said when it started:
