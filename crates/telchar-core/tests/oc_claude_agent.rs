@@ -1022,10 +1022,10 @@ async fn oc_a_turn_left_waiting_for_tool_results_stops_idle_ms_after_opencode_st
     check(&t.fake);
 }
 
-/// A turn parked waiting for tool results whose interrupt, once
-/// `Timing::parked` ran out, Claude Code holds at `gate` (#257); the
-/// process's log.
-async fn parked_interrupt_held(gate: &Gate) -> (Test, Arc<claude_fake::Run>) {
+/// A turn parked waiting for tool results whose interrupt, once `parked`
+/// (`Timing::parked`) ran out, Claude Code holds at `gate` (#257). The
+/// interrupt then has `parked` again to be taken.
+async fn parked_interrupt_held(gate: &Gate, parked: Duration) -> (Test, Arc<claude_fake::Run>) {
     let mut script = until_next_user(replay("tools-waiting-cancel"));
     let at = script
         .iter()
@@ -1037,7 +1037,7 @@ async fn parked_interrupt_held(gate: &Gate) -> (Test, Arc<claude_fake::Run>) {
         script,
         false,
         Timing {
-            parked: Duration::from_millis(150),
+            parked,
             ..Timing::default()
         },
     )
@@ -1070,7 +1070,7 @@ fn process_log(t: &Test) -> String {
 // process stops, and the log says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_parked_turn_that_wont_take_its_interrupt_stops_its_process() {
-    let (t, run) = parked_interrupt_held(&Gate::never()).await;
+    let (t, run) = parked_interrupt_held(&Gate::never(), Duration::from_millis(150)).await;
     tokio::time::timeout(Duration::from_secs(10), run.closed.wait())
         .await
         .expect("the process stopped");
@@ -1089,11 +1089,21 @@ async fn a_parked_turn_that_wont_take_its_interrupt_stops_its_process() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_closed_while_its_process_is_busy_stops_it_once_free() {
     let gate = Gate::default();
-    let (t, run) = parked_interrupt_held(&gate).await;
+    // The gate must open while the interrupt still has time to be taken:
+    // `Timing::parked` is both the wait before the interrupt and the time
+    // it then has, and nothing else bounds it. Taken past that, the
+    // process stops for not taking it (the test above), not for the
+    // close (#492: 150 ms ran out on a slow runner).
+    let (t, run) = parked_interrupt_held(&gate, Duration::from_secs(3)).await;
     let registry = t.registry.clone();
     let closing = tokio::spawn(async move { registry.session_closed("session-a").await });
+    // Time for the close to reach the busy process and wait for it.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!run.closed.is_open(), "busy: not yet");
+    assert!(
+        !closing.is_finished(),
+        "the close waits for the busy process"
+    );
     gate.open();
     tokio::time::timeout(Duration::from_secs(10), run.closed.wait())
         .await
