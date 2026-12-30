@@ -119,6 +119,86 @@ async fn an_unreadable_answer_blocks() {
     );
 }
 
+/// #482: a classifier request that meets a server error is asked once
+/// more, and the call runs on the answer; both requests are counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_error_is_asked_again_and_the_call_runs() {
+    let mut t = auto_world().await;
+    t.push([
+        call(
+            "s1",
+            "shell",
+            json!({"command": "touch made-after-asking-again"}),
+        ),
+        status(500, json!({"error": {"message": "upstream hiccup"}})),
+        text(ALLOW),
+        text("done"),
+    ]);
+    t.prompt("make the marker file").await.unwrap();
+    assert!(t.path("made-after-asking-again").exists());
+    assert_eq!(classifier_requests(&t).len(), 2);
+    let seen = t.seen.lock().unwrap();
+    assert!(
+        seen.notices
+            .iter()
+            .any(|n| n.starts_with("auto mode's check is asked again: ")
+                && n.contains("upstream hiccup")),
+        "{:?}",
+        seen.notices
+    );
+    assert!(
+        !seen
+            .notices
+            .iter()
+            .any(|n| n == telchar_core::auto_mode::NO_VERDICT),
+        "{:?}",
+        seen.notices
+    );
+}
+
+/// #482 (review of #486): once its front end stops the turn while a check
+/// waits, the turn neither asks the model again nor runs another call,
+/// though the model would answer at once: it waits for the front end's
+/// abort, and with none coming ends as stopped. Before, the stopped check
+/// let the turn go on to the next step before the abort landed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_turn_takes_no_further_step() {
+    use telchar_core::session::Session;
+    let mut t = auto_world().await;
+    t.push([
+        call("s1", "shell", json!({"command": "touch first"})),
+        // The classifier's answer, held until the test ends.
+        HOLD.to_string(),
+        // What the model would say at once if asked again.
+        call("s2", "shell", json!({"command": "touch second"})),
+        text("done"),
+    ]);
+    let id = t.s.id.clone();
+    let script = t.script.clone();
+    let stopper = std::thread::spawn(move || {
+        for _ in 0..500 {
+            if script.lock().unwrap().log.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        telchar_core::auto_mode::stop_checks(&id);
+    });
+    t.prompt("touch both").await.unwrap();
+    stopper.join().unwrap();
+    // The turn's request and the check's: nothing after the stop.
+    assert_eq!(t.requests().len(), 2, "{:#?}", t.requests());
+    assert!(!t.path("first").exists());
+    assert!(!t.path("second").exists());
+    assert_eq!(Session::stopped(&t.s), Some("the turn was stopped"));
+    let seen = t.seen.lock().unwrap();
+    let (_, out, is_error) = seen.tools.last().unwrap().clone();
+    assert!(is_error);
+    assert_eq!(out, telchar_core::auto_mode::STOPPED_MODEL);
+    assert_eq!(seen.tools.len(), 1, "{:?}", seen.tools);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_classifier_model_auto_mode_is_refused() {
     // The scripted provider isn't a tested hosted one.

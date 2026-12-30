@@ -332,6 +332,7 @@ pub(crate) async fn send(
     let status = resp.status();
     if !status.is_success() {
         let url = resp.url().clone();
+        let retry_after = retry_after(resp.headers());
         let text = resp.text().await.unwrap_or_default();
         if crate::bifrost::is(p) {
             // A route the gateway doesn't serve is a configuration error,
@@ -345,14 +346,30 @@ pub(crate) async fn send(
                     &crate::redact_urls(&text.chars().take(2000).collect::<String>()),
                     p.api_key.as_deref(),
                 ),
+                retry_after,
             });
         }
         return Err(Error::Status {
             status: status.as_u16(),
             body: crate::redact_urls(&text.chars().take(2000).collect::<String>()),
+            retry_after,
         });
     }
     Ok(resp)
+}
+
+/// How long a provider asked to wait before the next request, when it
+/// said: `retry-after-ms` (OpenAI's and Azure's), else `retry-after` in
+/// seconds. A date, a negative or an unreadable value is none.
+pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    let number = |name: &str| -> Option<f64> {
+        let v: f64 = headers.get(name)?.to_str().ok()?.trim().parse().ok()?;
+        (v.is_finite() && v >= 0.0).then_some(v)
+    };
+    if let Some(ms) = number("retry-after-ms") {
+        return Some(std::time::Duration::from_secs_f64(ms / 1000.0));
+    }
+    number("retry-after").map(std::time::Duration::from_secs_f64)
 }
 
 /// [`send`] without the status check: the response whatever its status.
@@ -391,6 +408,33 @@ pub(crate) async fn execute(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A throttle's wait: `retry-after-ms` first, then `retry-after` in
+    /// seconds; a date, a negative or an unreadable value is none (#482).
+    #[test]
+    fn a_providers_wait_is_read_from_its_headers() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let of = |pairs: &[(&'static str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, HeaderValue::from_str(v).unwrap());
+            }
+            retry_after(&h)
+        };
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(of(&[("retry-after", "2")]), Some(ms(2000)));
+        assert_eq!(of(&[("retry-after", "1.5")]), Some(ms(1500)));
+        assert_eq!(
+            of(&[("retry-after-ms", "250"), ("retry-after", "9")]),
+            Some(ms(250))
+        );
+        assert_eq!(
+            of(&[("retry-after", "Wed, 21 Oct 2026 07:28:00 GMT")]),
+            None
+        );
+        assert_eq!(of(&[("retry-after", "-3")]), None);
+        assert_eq!(of(&[]), None);
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Hands out `token-<n>`, renewing when rejected.

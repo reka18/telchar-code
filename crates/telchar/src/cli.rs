@@ -5807,8 +5807,18 @@ async fn run_turn(
 ) -> Result<()> {
     let (tx, mut rx) = tokio::sync::oneshot::channel::<&'static str>();
     let reaper = session.reaper();
+    let id = session.id.clone();
+    // Set at the first signal, before anything else: from then on the run
+    // ends as interrupted, even when the turn ends first.
+    let signalled = Arc::new(std::sync::OnceLock::<&'static str>::new());
+    let first = signalled.clone();
     let watcher = tokio::spawn(async move {
         let why = interrupt_signal().await;
+        let _ = first.set(why);
+        // An auto mode check waiting on its model blocks the turn's
+        // thread, so the select below can't see the signal until it ends:
+        // it ends at once (#482).
+        telchar_core::auto_mode::stop_checks(&id);
         let _ = tx.send(why);
         interrupt_signal().await;
         eprintln!("\x1b[2minterrupted again: exiting\x1b[0m");
@@ -5831,8 +5841,14 @@ async fn run_turn(
             session.settle_background(&mut *sink).await
         };
         tokio::select! {
-            r = turn => Ok(r),
+            biased;
             why = &mut rx => Err(why.unwrap_or("interrupted")),
+            r = turn => match signalled.get() {
+                // The signal came while the turn ended: it is interrupted
+                // all the same.
+                Some(why) => Err(*why),
+                None => Ok(r),
+            },
         }
     };
     let result = match outcome {

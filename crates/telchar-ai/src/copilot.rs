@@ -111,6 +111,7 @@ pub async fn account_endpoint(
         return Err(Error::Status {
             status: resp.status().as_u16(),
             body: String::new(),
+            retry_after: None,
         });
     }
     let v: Value = resp

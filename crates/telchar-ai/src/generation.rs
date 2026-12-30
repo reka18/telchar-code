@@ -1091,6 +1091,7 @@ pub async fn download(
             return Err(Error::Status {
                 status: status.as_u16(),
                 body: crate::redact_urls(&text.chars().take(2000).collect::<String>()),
+                retry_after: None,
             });
         }
         break resp;

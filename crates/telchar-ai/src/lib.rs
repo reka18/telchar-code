@@ -1202,8 +1202,15 @@ impl Protocol {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// An HTTP error status, with the start of its body and, when the
+    /// provider said how long to wait (`retry-after-ms`, `retry-after` in
+    /// seconds), that wait.
     #[error("HTTP {status}: {body}")]
-    Status { status: u16, body: String },
+    Status {
+        status: u16,
+        body: String,
+        retry_after: Option<std::time::Duration>,
+    },
     #[error("request failed: {0}")]
     Transport(String),
     #[error("bad response: {0}")]
@@ -1889,6 +1896,7 @@ impl Provider {
             return Err(Error::Status {
                 status: status.as_u16(),
                 body: text.chars().take(2000).collect(),
+                retry_after: None,
             });
         }
         serde_json::from_str(&text).map_err(|e| Error::Decode(e.to_string()))
@@ -2277,7 +2285,8 @@ mod tests {
             assert!(
                 Error::Status {
                     status: s,
-                    body: String::new()
+                    body: String::new(),
+                    retry_after: None,
                 }
                 .retryable(),
                 "{s}"
@@ -2287,7 +2296,8 @@ mod tests {
             assert!(
                 !Error::Status {
                     status: s,
-                    body: String::new()
+                    body: String::new(),
+                    retry_after: None,
                 }
                 .retryable(),
                 "{s}"

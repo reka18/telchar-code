@@ -187,38 +187,94 @@ fn common_setups_still_work() {
     );
 }
 
-/// The package caches outside the project are writable, as for shell
-/// commands (checked on the policy: the tests don't write the real ones);
-/// `"caches": false` removes them. The home folder itself isn't.
+/// As for shell commands (D129): your own package caches aren't writable
+/// by default, `"caches": true` makes them so and `false` doesn't
+/// (checked on the policy: the tests don't write the real ones). The home
+/// folder itself never is.
 #[test]
-fn package_caches_are_writable_unless_turned_off() {
+fn your_package_caches_are_writable_only_with_caches_true() {
     let r = repo();
     let home = dirs::home_dir().unwrap();
     // The caches where this test process has them (a developer's
-    // `CARGO_HOME` need not be `~/.cargo`).
-    let caches = crate::sandbox::cache_dirs();
+    // `CARGO_HOME` need not be `~/.cargo`), a Cargo target folder aside.
+    let target = crate::sandbox::cargo_target_dir();
+    let caches: Vec<PathBuf> = crate::sandbox::cache_dirs()
+        .into_iter()
+        .filter(|c| Some(c) != target.as_ref())
+        .collect();
     assert!(!caches.is_empty());
-    let on = start_policy(
-        &r.root,
-        "worktree-start-test-caches",
-        &Settings::default(),
-        &[],
-    )
-    .unwrap();
+    let policy =
+        |s: &Settings| start_policy(&r.root, "worktree-start-test-caches", s, &[]).unwrap();
+    let default = policy(&Settings::default());
     for c in &caches {
-        assert!(on.writes(&c.join("x")), "{}", c.display());
+        assert!(!default.writes(&c.join("x")), "{}", c.display());
     }
-    assert!(!on.writes(&home.join("x")));
-    assert!(on.writes(&r.root.join("x")));
-    let off = Settings {
+    // Telchar's tools' folders, not the caches' folder itself.
+    assert!(default.writes(&crate::build_caches::root().join("go/x")));
+    assert!(!default.writes(&crate::build_caches::root().join("x")));
+    assert!(!default.writes(&home.join("x")));
+    assert!(default.writes(&r.root.join("x")));
+    if !crate::build_caches::in_agent() {
+        let on = policy(&Settings {
+            caches: Some(true),
+            ..Default::default()
+        });
+        for c in &caches {
+            assert!(on.writes(&c.join("x")), "{}", c.display());
+        }
+    }
+    let off = policy(&Settings {
         caches: Some(false),
         ..Default::default()
-    };
-    let off = start_policy(&r.root, "worktree-start-test-caches", &off, &[]).unwrap();
+    });
     for c in &caches {
         assert!(!off.writes(&c.join("x")), "{}", c.display());
     }
     let _ = crate::sandbox::tmp::sweep_in(&crate::sandbox::tmp::root());
+}
+
+/// It gets the package caches' variables a shell command gets, and can
+/// write there (D129); with `"caches": false`, none.
+#[test]
+fn it_gets_the_package_caches_variables() {
+    if !supported() {
+        return;
+    }
+    let r = repo();
+    // A variable this test process sets for itself wins, as it would.
+    let want = std::env::var("MAGEFILE_CACHE").unwrap_or_else(|_| {
+        crate::sandbox::canonical(&crate::build_caches::root())
+            .join("mage")
+            .display()
+            .to_string()
+    });
+    let (wt, _) = create(
+        &cfg(
+            &r,
+            "printf %s \"$MAGEFILE_CACHE\" > mage.txt && mkdir -p \"$MAGEFILE_CACHE\" && touch \"$MAGEFILE_CACHE/x\"",
+        ),
+        &r.root,
+        &opts("caches", default_sandbox()),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(wt.join("mage.txt")).unwrap(), want);
+    if std::env::var_os("MAGEFILE_CACHE").is_some() {
+        return;
+    }
+    let off = StartSandbox {
+        settings: Some(Settings {
+            caches: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (wt, _) = create(
+        &cfg(&r, "printf %s \"$MAGEFILE_CACHE\" > mage.txt"),
+        &r.root,
+        &opts("caches-off", off),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(wt.join("mage.txt")).unwrap(), "");
 }
 
 /// The sandbox lets a start command's git read the tests' git config

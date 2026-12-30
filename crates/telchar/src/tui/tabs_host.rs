@@ -282,6 +282,8 @@ fn teardown(mut s: Box<Slot>) {
     if let Some(p) = &s.prompter {
         p.set_stopping(true);
     }
+    // An auto mode check waiting on its model ends at once (#482).
+    telchar_core::auto_mode::stop_checks(&s.session_id);
     s.app.cancel_modal();
     if let Some(w) = s.waiter.take() {
         w.abort();
@@ -1021,6 +1023,7 @@ impl Runner {
             if let Some(p) = &s.prompter {
                 p.set_stopping(true);
             }
+            telchar_core::auto_mode::stop_checks(&s.session_id);
             s.app.cancel_modal();
             if let Some(w) = s.waiter.take() {
                 w.abort();

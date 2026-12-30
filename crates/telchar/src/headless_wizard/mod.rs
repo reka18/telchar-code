@@ -720,7 +720,7 @@ pub(crate) async fn probe_model(
     .await
     {
         Ok(_) => ModelCheck::Answered,
-        Err(telchar_ai::Error::Status { status, body })
+        Err(telchar_ai::Error::Status { status, body, .. })
             if telchar_ai::bifrost::is_route_refusal(status, &body) =>
         {
             ModelCheck::Unchecked(format!(
@@ -729,14 +729,15 @@ pub(crate) async fn probe_model(
                 said(&body)
             ))
         }
-        Err(telchar_ai::Error::Status { status, body }) if key_refusal(status, &body) => {
+        Err(telchar_ai::Error::Status { status, body, .. }) if key_refusal(status, &body) => {
             ModelCheck::KeyRefused(format!("HTTP {status}: {}", said(&body)))
         }
         Err(telchar_ai::Error::Status {
             status: status @ (403 | 404),
             body,
+            ..
         }) => ModelCheck::Refused(format!("HTTP {status}: {}", said(&body))),
-        Err(telchar_ai::Error::Status { status, body }) => ModelCheck::Unchecked(format!(
+        Err(telchar_ai::Error::Status { status, body, .. }) => ModelCheck::Unchecked(format!(
             "the gateway answered a small request to it HTTP {status}: {}",
             said(&body)
         )),
@@ -822,13 +823,13 @@ pub(crate) async fn probe_routes(
         {
             Ok(_) => Ok("answered".to_string()),
             // The gateway doesn't serve this route at all.
-            Err(telchar_ai::Error::Status { status, body })
+            Err(telchar_ai::Error::Status { status, body, .. })
                 if telchar_ai::bifrost::is_route_refusal(status, &body) =>
             {
                 Err(format!("{shown} answered HTTP {status}: {}", said(&body)))
             }
             // An API's own error: the route is there.
-            Err(telchar_ai::Error::Status { status, body }) => Ok(format!(
+            Err(telchar_ai::Error::Status { status, body, .. }) => Ok(format!(
                 "answered HTTP {status} ({}): the route is served",
                 said(&body)
             )),
@@ -851,6 +852,7 @@ fn gateway_problem(e: &anyhow::Error, url: &str, key: &str) -> String {
         Some(telchar_ai::Error::Status {
             status: s @ (401 | 403),
             body,
+            ..
         }) => format!(
             "the gateway refused this key (HTTP {s}: {})",
             bf::gateway_message(body, Some(key))

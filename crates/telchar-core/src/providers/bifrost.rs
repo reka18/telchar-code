@@ -614,7 +614,7 @@ fn get_error(
 ) -> anyhow::Error {
     use telchar_ai::bifrost as bf;
     match &e {
-        telchar_ai::Error::Status { status, body } if bf::is_route_refusal(*status, body) => {
+        telchar_ai::Error::Status { status, body, .. } if bf::is_route_refusal(*status, body) => {
             let shown = reqwest::Url::parse(url)
                 .map(|u| bf::shown_url(&u))
                 .unwrap_or_else(|_| telchar_ai::redact_urls(url));
@@ -629,9 +629,14 @@ fn get_error(
             let key = p.api_key.as_deref();
             let r = |s: &str| bf::redact(s, key);
             anyhow::Error::new(match e {
-                telchar_ai::Error::Status { status, body } => telchar_ai::Error::Status {
+                telchar_ai::Error::Status {
+                    status,
+                    body,
+                    retry_after,
+                } => telchar_ai::Error::Status {
                     status,
                     body: r(&body),
+                    retry_after,
                 },
                 telchar_ai::Error::Transport(s) => telchar_ai::Error::Transport(r(&s)),
                 telchar_ai::Error::Decode(s) => telchar_ai::Error::Decode(r(&s)),

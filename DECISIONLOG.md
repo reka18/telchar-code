@@ -324,6 +324,9 @@ Design: [`docs/design/sandbox.md`](docs/design/sandbox.md).
   - the network starts at `all`;
   - package caches are writable;
   - an unsupported machine refuses, unless `unsupported: "run"`.
+- **Amended by [D129](docs/decisions/d129.md) (2026-12-30):** commands
+  keep package caches in Telchar's own folder; `"caches": true` lets them
+  write yours again.
 - **GPG homes** (2026-11-30): a `GNUPGHOME` set on the command line
   (`GNUPGHOME=… git commit -S`, `export GNUPGHOME=…`, `env GNUPGHOME=…`)
   gets what the environment's home gets: `trustdb.gpg` and `random_seed`
