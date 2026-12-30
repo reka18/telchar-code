@@ -1428,6 +1428,89 @@ pub fn ack_args(id: &str) -> Value {
 /// holds up the next turn, or stopping, for longer.
 pub const ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Mark tailbus message `m` handled on `client` with `msg_ack`, waiting at
+/// most [`ACK_WAIT`] (#505, #507). Callers ack only what
+/// [`acked_by_runtime`] marks. tailbus takes a message already handled
+/// (by its answer, the model's own `msg_ack` or a cancel) as done, so a
+/// second ack never fails or tells its sender anything again. `Err` is the
+/// line saying why it wasn't marked ([`ack_failed`]).
+pub async fn ack(client: &crate::mcp::Client, m: &Incoming) -> Result<(), String> {
+    let call = client.call_raw("msg_ack", ack_args(&m.id));
+    let why = match tokio::time::timeout(ACK_WAIT, call).await {
+        Err(_) => format!("no answer in {} seconds", ACK_WAIT.as_secs()),
+        Ok(Ok(r)) => {
+            let (text, is_error) = crate::mcp::result_text(&r);
+            if !is_error {
+                return Ok(());
+            }
+            text.trim().to_string()
+        }
+        Ok(Err(e)) => format!("{e:#}"),
+    };
+    Err(ack_failed(m, &why))
+}
+
+/// The line saying message `m` wasn't marked handled on tailbus, and why.
+pub fn ack_failed(m: &Incoming, why: &str) -> String {
+    format!(
+        "tailbus didn't mark {} {} from {} handled: {why}",
+        m.kind.as_str(),
+        m.id,
+        m.from
+    )
+}
+
+/// Marks tailbus messages handled ([`ack`]) in the order they're given, on
+/// a task of its own, so whoever hands them over (the UI's loop, a headless
+/// agent's router) never waits on tailbus (#505, #507). Each ack looks the
+/// server's client up when its turn comes, so a restarted server is used.
+/// What fails goes to the `failed` given to [`Acker::start`].
+pub struct Acker {
+    tx: tokio::sync::mpsc::UnboundedSender<Incoming>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Acker {
+    /// Start marking what [`Acker::ack`] is given handled on MCP server
+    /// `server`.
+    pub fn start(
+        mcp: std::sync::Arc<crate::mcp::Mcp>,
+        server: String,
+        failed: impl Fn(String) + Send + 'static,
+    ) -> Acker {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Incoming>();
+        let task = tokio::spawn(async move {
+            while let Some(m) = rx.recv().await {
+                let Some(c) = mcp.client(&server) else {
+                    failed(ack_failed(&m, "tailbus's MCP server isn't running"));
+                    continue;
+                };
+                if let Err(line) = ack(&c, &m).await {
+                    failed(line);
+                }
+            }
+        });
+        Acker { tx, task }
+    }
+
+    /// Mark `m` handled, after what was given before it, when it's a kind
+    /// the runtime marks ([`acked_by_runtime`]); anything else is left
+    /// alone. Returns at once.
+    pub fn ack(&self, m: &Incoming) {
+        if acked_by_runtime(&m.kind) {
+            let _ = self.tx.send(m.clone());
+        }
+    }
+
+    /// Take nothing more, and wait at most `most` for what was given to be
+    /// marked: `false` when time ran out first, leaving the rest open on
+    /// tailbus.
+    pub async fn drain(self, most: std::time::Duration) -> bool {
+        drop(self.tx);
+        tokio::time::timeout(most, self.task).await.is_ok()
+    }
+}
+
 /// What a session is told when its tailbus is too old to take requests.
 pub const TOO_OLD: &str = "tailbus: this tailbus doesn't send messages Telchar can act on; update tailbus to take requests here.";
 

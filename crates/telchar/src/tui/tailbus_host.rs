@@ -4,6 +4,14 @@
 //! request, a response or a notice starts a turn in the session shown when
 //! it's idle, and waits its turn otherwise, as local bus messages do; a
 //! progress note is shown. A request always gets an answer.
+//!
+//! What the UI deals with that asks nothing back is marked handled on
+//! tailbus (`msg_ack`, #507), as a headless agent's is (#505): tailbus
+//! marks those itself only at the end of a turn it sees, and it sees none
+//! of Telchar's. One that starts a turn is marked when its turn ends or is
+//! stopped, never as it comes or while it waits; the rest once shown or
+//! acted on. A request is marked by its answer, an ask by `ask_answer`,
+//! and a message set aside unread ([`peer::refusal`]) not at all.
 
 use super::app::Entry;
 use super::bridge::Ev;
@@ -73,6 +81,15 @@ impl Runner {
             "On tailbus as {name}: other agents can reach this session."
         ));
         self.tailbus_server = Some(server.clone());
+        // A failed ack is said, never waited on: the acker runs on its own.
+        let failed = self.tx.clone();
+        self.tailbus_acker = Some(peer::Acker::start(
+            self.mcp.clone(),
+            server.clone(),
+            move |line| {
+                let _ = failed.send(Ev::Notice(line));
+            },
+        ));
         let (wtx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(peer::wait_loop(self.mcp.clone(), server, wtx));
         // Messages carried from before a start in another folder (#397).
@@ -83,6 +100,9 @@ impl Runner {
                 let ev = match e {
                     peer::Event::Message(m) => Ev::Tailbus(m),
                     peer::Event::Paused(why) => Ev::Notice(format!("tailbus: {why}")),
+                    // Set aside unread: never marked handled, since nobody
+                    // read it and tailbus would tell its sender it was
+                    // (#507). It stays open there until it lapses.
                     peer::Event::Refused(why) => Ev::Notice(why),
                     peer::Event::TooOld => Ev::Notice(peer::TOO_OLD.into()),
                     // A session with a user ends the pause by typing: it
@@ -154,6 +174,8 @@ impl Runner {
                         m.from,
                         m.kind.as_str()
                     ));
+                    // Shown without a turn: that's all it gets.
+                    self.tailbus_handled(&m);
                 }
                 return;
             }
@@ -164,14 +186,50 @@ impl Runner {
         }
         let first = m.body.lines().next().unwrap_or("").to_string();
         match m.kind {
+            // An ask is closed by its answer, or lapses.
+            Kind::Ask => return self.show_ask(m),
             Kind::Progress => self.app.notice(format!("⇄ {} (progress): {first}", m.from)),
-            Kind::Ask => self.show_ask(m),
-            Kind::Cancel => self.tailbus_cancelled(m).await,
+            Kind::Cancel => self.tailbus_cancelled(&m).await,
             _ => self.app.notice(format!(
                 "⇄ {} from {} isn't handled yet: {first}",
                 m.kind.as_str(),
                 m.from
             )),
+        }
+        // Shown, or acted on: dealt with (a kind Telchar doesn't know
+        // stays open: tailbus may want something for it).
+        self.tailbus_handled(&m);
+    }
+
+    /// Mark `m` handled on tailbus (#507), when it's a kind the runtime
+    /// marks ([`peer::acked_by_runtime`]). Never waits: the acker does it
+    /// on its own, and says when it fails.
+    fn tailbus_handled(&self, m: &Incoming) {
+        if let Some(a) = &self.tailbus_acker {
+            a.ack(m);
+        }
+    }
+
+    /// The tailbus message the running turn answers, taken, when that
+    /// turn is the shown session's: another tab's turn ending, or being
+    /// stopped, leaves it running.
+    fn tailbus_take_running(&mut self) -> Option<Incoming> {
+        if self
+            .tailbus_running
+            .as_ref()
+            .is_some_and(|(s, _)| *s == self.session_id)
+        {
+            return self.tailbus_running.take().map(|(_, m)| m);
+        }
+        None
+    }
+
+    /// Wait at most [`peer::ACK_WAIT`] for what was handed to the acker to
+    /// be marked handled (#507), as the UI ends: past that, the rest stay
+    /// open on tailbus and come again to the next session.
+    pub(super) async fn tailbus_drain_acks(&mut self) {
+        if let Some(a) = self.tailbus_acker.take() {
+            a.drain(peer::ACK_WAIT).await;
         }
     }
 
@@ -226,7 +284,7 @@ impl Runner {
     /// The sender of a request cancelled it: a turn serving it stops, and
     /// one still waiting is dropped. No answer goes back (tailbus refuses
     /// one now).
-    async fn tailbus_cancelled(&mut self, m: Incoming) {
+    async fn tailbus_cancelled(&mut self, m: &Incoming) {
         let Some(id) = m.reply_to.clone() else { return };
         let before = self.tailbus_queue.len();
         self.tailbus_queue.retain(|(_, q)| q.id != id);
@@ -237,7 +295,11 @@ impl Runner {
             ));
             return;
         }
-        if self.tailbus_running.as_ref().is_some_and(|r| r.id == id) {
+        if self
+            .tailbus_running
+            .as_ref()
+            .is_some_and(|(_, r)| r.id == id)
+        {
             // The turn may still finish before it's stopped: it won't answer.
             if let Some(c) = &self.tailbus_cancels {
                 c.lock().unwrap().insert(id.clone());
@@ -289,7 +351,7 @@ impl Runner {
         self.app.entries.push(Entry::User(shown(&m)));
         self.app.start_turn();
         self.app.relayed_from = Some(m.from.clone());
-        self.tailbus_running = Some(m.clone());
+        self.tailbus_running = Some((self.session_id.clone(), m.clone()));
         self.tailbus_cancels = Some(s.tailbus_cancelled());
         let tap = self.remote_start(peer::relayed(&m).origin(), Some(&m.body));
         s.set_typed(&m.body);
@@ -317,10 +379,13 @@ impl Runner {
         self.relayed_next();
     }
 
-    /// A turn ended: the next tailbus message may go.
+    /// A turn ended, whether it went well or failed: the tailbus message
+    /// it was for is dealt with, and marked handled (#507), and the next
+    /// one may go.
     pub(super) fn tailbus_turn_done(&mut self) {
-        if self.tailbus_running.take().is_some() {
+        if let Some(m) = self.tailbus_take_running() {
             self.app.relayed_from = None;
+            self.tailbus_handled(&m);
         }
         self.tailbus_follow();
         self.relayed_next();
@@ -359,11 +424,15 @@ impl Runner {
         peer::answer_closed(client.as_deref(), waiting, &self.tailbus_answered).await;
     }
 
-    /// The user stopped a turn. The request it answered is told so; waiting messages hold until `/bus resume`, as local
-    /// bus messages do, so the user has the session back.
+    /// The user stopped a turn. The request it answered is told so, and
+    /// any other message it was for is marked handled (#507): the user
+    /// chose to stop it, so it isn't handed out again. Waiting messages
+    /// hold until `/bus resume`, as local bus messages do, so the user has
+    /// the session back.
     pub(super) fn tailbus_interrupted(&mut self) {
-        if let Some(m) = self.tailbus_running.take() {
+        if let Some(m) = self.tailbus_take_running() {
             self.app.relayed_from = None;
+            self.tailbus_handled(&m);
             // The turn was aborted, so it can't answer: the sender is told
             // here. (If the model had answered already, tailbus refuses
             // this second answer.)

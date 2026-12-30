@@ -295,8 +295,12 @@ struct Runner {
     /// tailbus messages waiting for a turn.
     /// Each with its place in the arrival order across transports.
     tailbus_queue: std::collections::VecDeque<(u64, telchar_core::tailbus_peer::Incoming)>,
-    /// The tailbus message the running turn answers.
-    tailbus_running: Option<telchar_core::tailbus_peer::Incoming>,
+    /// The tailbus message the running turn answers, and the id of the
+    /// session it runs in: only that session's turn ending, or being
+    /// stopped, ends it (another tab's turn may end first).
+    tailbus_running: Option<(String, telchar_core::tailbus_peer::Incoming)>,
+    /// Marks the tailbus messages this UI has dealt with handled (#507).
+    tailbus_acker: Option<telchar_core::tailbus_peer::Acker>,
     /// The requests every session shown here sent over tailbus whose
     /// responses haven't come (#397): one list, since tailbus delivers to
     /// this UI, whichever session it shows.
@@ -3790,6 +3794,7 @@ async fn run_in(
         tailbus_seen: std::mem::take(&mut kept.seen),
         tailbus_queue: std::mem::take(&mut kept.queue),
         tailbus_running: None,
+        tailbus_acker: None,
         relayed_timer: false,
         relayed_said: false,
         relayed_seq: kept.seq,
@@ -4101,6 +4106,9 @@ async fn run_in(
         }
         r.tailbus_closing().await;
     }
+    // What this UI dealt with is marked handled on tailbus before it goes
+    // (#507); what waits, and a turn still running, stay open.
+    r.tailbus_drain_acks().await;
     kept.queue = std::mem::take(&mut r.tailbus_queue);
     kept.seen = std::mem::take(&mut r.tailbus_seen);
     kept.seq = r.relayed_seq;
