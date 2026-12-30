@@ -558,6 +558,31 @@ case x in x) :;;& *) rm F;; esac
 %%
 test "$(rm F)"
 %%
+%% ---- the test command [ is test (#468), not a computed name
+[ -f F ] && rm F
+%%
+[ -n "$(rm F)" ] && touch G
+%%
+[ -f F ] > G
+%%
+[ $(rm F) = x ]
+%%
+[ -f <(rm F) ]
+%%
+[ -v 'a[$(rm F)]' ]
+%%
+env [ -f F ] && touch G
+%%
+sh -c '[ -f F ] && rm F'
+%%
+find . -name F -exec [ -f {} ] \; -exec rm {} \;
+%%
+[() { rm F; }; [ -f x ]
+%%
+function [ { rm F; }; [ x ]
+%%
+(( [ -f F ] ))
+%%
 coproc rm F
 %%
 coproc { rm F; }

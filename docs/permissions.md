@@ -394,7 +394,8 @@ Beyond the commands as written, Telchar also checks:
 
 Some commands cannot be analyzed: malformed syntax, a construct the scanner
 does not know, a command name computed at run time, `eval` of a variable, or
-arithmetic on text. These run only as far as your rules allow commands in
+arithmetic on text. The test command `[` is no computed name: `[ -f x ]` is
+checked as `test -f x` is, while a bracket that is a pattern (`[c]d`) is. These run only as far as your rules allow commands in
 general. If any `shell` rule could deny some command, they are refused. If
 one could ask, you are asked. Likewise, a redirect to a path that is only
 known at run time runs only as far as the `edit` and `external_directory`
