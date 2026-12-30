@@ -1267,7 +1267,12 @@ from any other peer is ignored, and logged. `remote.prompt_timeout`
 applies (30 minutes unless set), and the ask lapses then. For a
 permission, anything but an answer refuses, with the model told why: a
 reject or dismissal, no answer in time, the sender calling the request
-off, the agent stopping, or tailbus refusing the ask. Questions with no
+off, the agent stopping, or tailbus refusing the ask. An answer counts
+only when it comes in time, as on the local bus: one that comes after
+the ask lapsed, after the prompt it relays was settled another way, or
+as the request is called off or the agent stops is refused like those,
+and a "for this session" answer then grants nothing
+([#481](https://github.com/reka18/telchar-code/issues/481)). Questions with no
 answer, for any of those reasons, reach the model as dismissed, as on
 the local bus. With `"asks": "auto-mode"`, auto mode blocks what it would block
 for a local request, and asks it passes on go to the sender; with

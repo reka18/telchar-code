@@ -386,13 +386,13 @@ fn read(path: &str) -> Request {
 async fn a_session_grant_never_covers_a_guarded_request() {
     let (a, _dir) = asks().await;
     a.set_guarded(Box::new(|_, r| r.iter().any(|r| r.ends_with(".env"))));
-    a.grant("coord@far-mac", &read("/w/notes.txt"));
+    a.grant("coord@far-mac", &read("/w/notes.txt"), None);
     assert!(a.granted("coord@far-mac", &read("/w/other.txt")));
     assert!(!a.granted("coord@far-mac", &read("/w/.env")));
     assert!(!a.granted("other@far-mac", &read("/w/other.txt")));
     let (a, _dir) = asks().await;
     a.set_guarded(Box::new(|_, r| r.iter().any(|r| r.ends_with(".env"))));
-    a.grant("coord@far-mac", &read("/w/.env"));
+    a.grant("coord@far-mac", &read("/w/.env"), None);
     a.set_guarded(Box::new(|_, _| false));
     assert!(!a.granted("coord@far-mac", &read("/w/other.txt")));
 }
@@ -403,13 +403,179 @@ async fn a_session_grant_never_covers_a_guarded_request() {
 #[tokio::test]
 async fn asks_with_no_guard_set_cover_and_keep_nothing() {
     let (a, _dir) = asks().await;
-    a.grant("coord@far-mac", &read("/w/notes.txt"));
+    a.grant("coord@far-mac", &read("/w/notes.txt"), None);
     a.set_guarded(Box::new(|_, _| false));
     assert!(!a.granted("coord@far-mac", &read("/w/notes.txt")));
-    a.grant("coord@far-mac", &read("/w/notes.txt"));
+    a.grant("coord@far-mac", &read("/w/notes.txt"), None);
     assert!(a.granted("coord@far-mac", &read("/w/notes.txt")));
     let child = a.child();
     assert!(!child.granted("coord@far-mac", &read("/w/notes.txt")));
     child.set_guarded(Box::new(|_, _| false));
     assert!(child.granted("coord@far-mac", &read("/w/notes.txt")));
+}
+
+fn shell(cmd: &str) -> Request {
+    Request {
+        action: "shell".into(),
+        resources: vec![cmd.into()],
+        save: vec![cmd.into()],
+        title: format!("$ {cmd}"),
+        access: None,
+    }
+}
+
+/// A sender's answer "for this session" to `req`, as `exchange` gives it.
+fn session_answer() -> Result<Option<(Reply, String)>, String> {
+    Ok(Some((Reply::Session(None), "coord@far-mac".into())))
+}
+
+/// #481: a sender's "for this session" answer settles the prompt's race
+/// before it keeps anything, as the local bus's does. One that came after
+/// the prompt was settled elsewhere (withdrawn, or timed out) isn't used
+/// and keeps nothing; one that won keeps its grant, which goes when the
+/// answer is taken back. Without a race it keeps it, as before.
+#[tokio::test]
+async fn a_late_session_answer_keeps_nothing() {
+    use crate::race::{Answerer, Race};
+    let (a, _dir) = asks().await;
+    a.set_guarded(Box::new(|_, _| false));
+    let req = shell("make test");
+    for beaten_by in [Answerer::withdrawn("claude"), Answerer::timeout()] {
+        let race: Race<Reply> = Race::new(false);
+        race.settle(Reply::Reject(None), beaten_by);
+        assert_eq!(a.conclude(&req, session_answer(), Some(&race)), None);
+        assert!(
+            !a.granted("coord@far-mac", &req),
+            "an answer that lost keeps no grant"
+        );
+    }
+    let race: Race<Reply> = Race::new(false);
+    assert_eq!(
+        a.conclude(&req, session_answer(), Some(&race)),
+        Some(Reply::Once(None))
+    );
+    assert!(
+        a.granted("coord@far-mac", &req),
+        "the answer that won keeps it"
+    );
+    race.revoke(Answerer::withdrawn("claude"));
+    assert!(
+        !a.granted("coord@far-mac", &req),
+        "taken back with the answer"
+    );
+    assert_eq!(
+        a.conclude(&req, session_answer(), None),
+        Some(Reply::Once(None))
+    );
+    assert!(a.granted("coord@far-mac", &req));
+}
+
+/// A Python to run the fake `tailbus mcp` with, if there is one.
+fn python() -> Option<&'static str> {
+    ["python3", "python"].into_iter().find(|p| {
+        std::process::Command::new(p)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+/// Asks through the fake `tailbus mcp` (`tests/fixtures/tailbus_mcp.py`),
+/// which answers each `ask_send` with an ask id and sends nothing back,
+/// with a stop signal, serving request `01REQ` from `coord@far-mac`.
+async fn asks_on_fake(
+    py: &str,
+) -> (
+    Arc<Asks>,
+    tokio::sync::watch::Sender<bool>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = format!(
+        "{}/tests/fixtures/tailbus_mcp.py",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bin = dir.path().join("tailbus");
+    telchar_test_support::write_executable(
+        &bin,
+        format!("#!/bin/sh\nexec {py} {fixture} \"$@\"\n"),
+    );
+    let mut servers = std::collections::BTreeMap::new();
+    servers.insert(
+        "tailbus".to_string(),
+        crate::tailbus_peer::server_config(bin.to_str().unwrap(), "worker", "api", ""),
+    );
+    let cfg = crate::mcp::McpConfig {
+        servers,
+        ..Default::default()
+    };
+    let mcp = crate::mcp::Mcp::connect(&cfg, dir.path()).await;
+    let a = Asks::new(
+        mcp,
+        "tailbus",
+        None,
+        "nobody",
+        Arc::default(),
+        crate::relayed::Answered::default(),
+    );
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    a.set_stop(rx, "stopped");
+    a.set_guarded(Box::new(|_, _| false));
+    let mut m = answer_msg("01REQ", "coord@far-mac", "x");
+    m.kind = Kind::Request;
+    m.reply_to = None;
+    a.begin(&m);
+    (a, tx, dir)
+}
+
+/// #481: a "for this session" answer that comes as its request is called
+/// off, or as the agent starts to stop, is refused as the cancel or the
+/// stop has it, and keeps nothing. The sender's answer is there before
+/// the ask is registered, and the cancel or stop comes while the ask goes
+/// out (the `gone` check runs just before), so both are there when the
+/// answer is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_as_the_request_ends_keeps_nothing() {
+    let Some(py) = python() else { return };
+    let req = shell("make test");
+    for ending in ["cancel", "stop"] {
+        let (a, stop, _dir) = asks_on_fake(py).await;
+        // The fake numbers its asks from 1: this answers the first.
+        let mut early = answer_msg("01ANS", "coord@far-mac", "01ASK1");
+        early.answer = Some(json!({"reply": "session"}));
+        assert_eq!(a.deliver(&early), Delivered::Taken);
+        let (cancels, stopping) = (a.cancels.clone(), std::sync::Mutex::new(Some(stop)));
+        let gone: Gone = Box::new(move || {
+            match ending {
+                "cancel" => {
+                    cancels.cancel(&crate::tailbus_peer::Transport, "01REQ");
+                }
+                _ => {
+                    if let Some(s) = stopping.lock().unwrap().as_ref() {
+                        let _ = s.send(true);
+                    }
+                }
+            }
+            false
+        });
+        let a2 = a.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            a2.permission(&shell("make test"), Some(gone), None)
+        })
+        .await
+        .unwrap();
+        let Some(Reply::Reject(Some(why))) = r else {
+            panic!("{ending}: refused, got {r:?}")
+        };
+        let said = if ending == "cancel" {
+            "called off"
+        } else {
+            "shutting down"
+        };
+        assert!(why.contains(said), "{ending}: {why}");
+        assert!(
+            !a.granted("coord@far-mac", &req),
+            "{ending}: the answer keeps no grant"
+        );
+    }
 }

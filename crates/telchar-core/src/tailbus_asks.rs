@@ -507,14 +507,15 @@ impl Asks {
         self.grants.covers(from, req, &guard)
     }
 
-    /// Keep `from`'s grant of `req` for its later requests, unless a
-    /// secret's guard covers it.
-    fn grant(&self, from: &str, req: &Request) {
+    /// Keep `from`'s grant of `req` for its later requests, given by the
+    /// answer that settled `race`: if that answer is taken back, so is the
+    /// grant. Nothing is kept when a secret's guard covers it.
+    fn grant(&self, from: &str, req: &Request, race: Option<&crate::race::Race<Reply>>) {
         let guarded = self.guarded.lock().unwrap();
         self.grants.grant(
             from,
             req,
-            None,
+            race,
             &crate::relayed::grants::or_closed(&guarded),
         );
     }
@@ -563,22 +564,39 @@ impl Asks {
         if from.as_deref().is_some_and(|f| self.granted(f, req)) {
             return Some(Reply::Once(None));
         }
-        let reply = match self.exchange(|at| permission_ask(req, at), gone) {
-            Ok(Some((a, from))) => match reply_of(&a, &from) {
-                // Kept here, for this sender only, never as a rule.
-                Reply::Session(c) | Reply::Always(c) => {
-                    self.grant(&from, req);
-                    Reply::Once(c)
-                }
-                r => r,
-            },
+        let answered = self
+            .exchange(|at| permission_ask(req, at), gone)
+            .map(|a| a.map(|(a, from)| (reply_of(&a, &from), from)));
+        self.conclude(req, answered, race)
+    }
+
+    /// What the gate gets for `answered`, the sender's answer to `req`
+    /// (`Ok(None)`: withdrawn first). With `race`, the answer settles it
+    /// first, as the local bus's does: one a withdrawal or another answer
+    /// beat isn't used and keeps nothing (#481). Only then is a "for this
+    /// session" answer kept, for this sender only, never as a rule, and
+    /// taken back with the answer if it is.
+    fn conclude(
+        &self,
+        req: &Request,
+        answered: Result<Option<(Reply, String)>, String>,
+        race: Option<&crate::race::Race<Reply>>,
+    ) -> Option<Reply> {
+        let (reply, keep) = match answered {
+            Ok(Some((Reply::Session(c) | Reply::Always(c), from))) => (Reply::Once(c), Some(from)),
+            Ok(Some((r, _))) => (r, None),
             Ok(None) => return None,
-            Err(why) => Reply::Reject(Some(why)),
+            Err(why) => (Reply::Reject(Some(why)), None),
         };
-        match race {
-            Some(r) if !r.settle(reply.clone(), crate::race::Answerer::terminal()) => None,
-            _ => Some(reply),
+        if let Some(r) = race {
+            if !r.settle(reply.clone(), crate::race::Answerer::terminal()) {
+                return None;
+            }
         }
+        if let Some(from) = keep {
+            self.grant(&from, req, race);
+        }
+        Some(reply)
     }
 
     fn questions(
@@ -712,49 +730,64 @@ impl Exchange {
         let (tx, rx) = tokio::sync::oneshot::channel();
         // Only the sender asked answers it; another's early answer is
         // ignored, and this waits on.
-        if let Some(a) = register(&self.waiting, &id, &from, tx, self.log.as_ref()) {
-            return Ok(Some(a));
-        }
-        let forget = |w: &Mutex<HashMap<String, Slot>>| {
-            w.lock().unwrap().remove(&id);
-        };
-        let timeout = self.timeout.unwrap_or(FOREVER);
-        let stopping = async {
-            match stop.as_mut() {
-                Some(rx) => {
-                    let _ = rx.wait_for(|s| *s).await;
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let settled = async {
-            match &gone {
-                Some(g) => loop {
-                    if g() {
-                        return;
+        let out = match register(&self.waiting, &id, &from, tx, self.log.as_ref()) {
+            Some(a) => Ok(Some(a)),
+            None => {
+                let timeout = self.timeout.unwrap_or(FOREVER);
+                let stopping = async {
+                    match stop.as_mut() {
+                        Some(rx) => {
+                            let _ = rx.wait_for(|s| *s).await;
+                        }
+                        None => std::future::pending::<()>().await,
                     }
-                    tokio::time::sleep(GONE_POLL).await;
-                },
-                None => std::future::pending::<()>().await,
+                };
+                let settled = async {
+                    match &gone {
+                        Some(g) => loop {
+                            if g() {
+                                return;
+                            }
+                            tokio::time::sleep(GONE_POLL).await;
+                        },
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let out = tokio::select! {
+                    a = rx => match a {
+                        Ok(a) => Ok(Some(a)),
+                        Err(_) => Err(format!("Asking {from} stopped. {CARRY_ON}")),
+                    },
+                    _ = tokio::time::sleep(timeout) => {
+                        let t = crate::remote::tap::human_duration(timeout);
+                        Err(format!("Nobody at {from} answered within {t}, so it's refused. {CARRY_ON}"))
+                    }
+                    _ = self.cancels.wait(&crate::tailbus_peer::Transport, &self.turn.request) => Err(called_off()),
+                    _ = settled => Ok(None),
+                    _ = stopping => {
+                        self.answer_request(client.as_deref(), &stop_answer).await;
+                        Err(shutting_down.clone())
+                    }
+                };
+                self.waiting.lock().unwrap().remove(&id);
+                out
             }
         };
-        let out = tokio::select! {
-            a = rx => match a {
-                Ok(a) => Ok(Some(a)),
-                Err(_) => Err(format!("Asking {from} stopped. {CARRY_ON}")),
-            },
-            _ = tokio::time::sleep(timeout) => {
-                let t = crate::remote::tap::human_duration(timeout);
-                Err(format!("Nobody at {from} answered within {t}, so it's refused. {CARRY_ON}"))
-            }
-            _ = self.cancels.wait(&crate::tailbus_peer::Transport, &self.turn.request) => Err(called_off()),
-            _ = settled => Ok(None),
-            _ = stopping => {
+        // An answer that comes as the request is called off, or as the
+        // agent starts to stop, counts for nothing: refused as the cancel
+        // or the stop has it, so it keeps nothing (#481).
+        if matches!(out, Ok(Some(_))) {
+            if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
                 self.answer_request(client.as_deref(), &stop_answer).await;
-                Err(shutting_down.clone())
+                return Err(shutting_down);
             }
-        };
-        forget(&self.waiting);
+            if self
+                .cancels
+                .is_cancelled(&crate::tailbus_peer::Transport, &self.turn.request)
+            {
+                return Err(called_off());
+            }
+        }
         out
     }
 }
