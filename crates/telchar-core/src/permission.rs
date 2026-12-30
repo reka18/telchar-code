@@ -2416,10 +2416,53 @@ pub fn summary(req: &Request, claude: bool, peer: bool) -> String {
     }
 }
 
+/// Whether `text`, read as a rule's pattern ([`crate::wildcard`]), matches
+/// only itself: it holds no `*` or `?`, and outside Windows no `\`, which
+/// patterns match as `/`. A rule made from a real path or other literal
+/// text that fails this would cover more than the text names, and there
+/// is no way to write such a character as itself in a pattern, so such
+/// text is never saved as a rule (#502).
+pub fn literal(text: &str) -> bool {
+    literal_on(text, cfg!(windows))
+}
+
+/// [`literal`] as it is on Windows (`windows`) or elsewhere. On Windows a
+/// path may start with the `\\?\` that marks it as given verbatim (what
+/// `canonicalize` returns), which is part of how the path is written, not
+/// a pattern of the name's.
+fn literal_on(text: &str, windows: bool) -> bool {
+    let text = if windows {
+        [r"\\?\", "//?/"]
+            .iter()
+            .find_map(|p| text.strip_prefix(p))
+            .unwrap_or(text)
+    } else {
+        text
+    };
+    !text.contains(['*', '?']) && (windows || !text.contains('\\'))
+}
+
+/// The names of `names` a rule may be saved from as written: those that
+/// mean only themselves as a pattern ([`literal`]). For a request whose
+/// save is a name, not a pattern (a skill, an agent, a sender, an MCP
+/// server, a file read by name), the caller saves these (#502).
+pub fn literal_saves(names: &[String]) -> Vec<String> {
+    names.iter().filter(|n| literal(n)).cloned().collect()
+}
+
 /// The rules "always" saves for `req`. An `external_directory` approval is
 /// saved for the directory (`<dir>/*`), except when that directory is `/`,
 /// the home directory or above it: approving `~/.zshrc` must not approve all
 /// of `$HOME`. Then the file itself is saved, and a directory not at all.
+/// A folder or file whose name a pattern would read as more than itself
+/// ([`literal`]) is never saved: then nothing covers it, and it asks again
+/// (#502). Every other action's save is a pattern its caller chose (a
+/// caller whose save is a name passes [`literal_saves`]), kept as given.
+/// An `external_directory` save that is one of the request's own
+/// resources, not a folder (`<dir>/*`), is kept as given too: Telchar's
+/// own requests never make one, but an ask another Telchar sends does,
+/// for a command granted as written (#453), and narrowing it again on
+/// the asked side would drop it; nothing is saved there.
 fn safe_saves(req: &Request) -> Vec<String> {
     if matches!(req.action.as_str(), "webfetch" | "openapi") {
         return req
@@ -2434,10 +2477,11 @@ fn safe_saves(req: &Request) -> Vec<String> {
     }
     let home = home_dir().map(|h| h.display().to_string().replace('\\', "/"));
     let broad = |base: &str| {
+        let plain = literal(base);
         let base = base.replace('\\', "/");
         let base = base.trim_end_matches('/');
         base.is_empty()
-            || base.contains('*')
+            || !plain
             || base.ends_with(':')
             || home
                 .as_deref()
@@ -2446,9 +2490,13 @@ fn safe_saves(req: &Request) -> Vec<String> {
     let mut out = Vec::new();
     for s in &req.save {
         let base = s.strip_suffix("/*").unwrap_or(s);
-        if s == "*" || broad(base) || shared_dir(std::path::Path::new(base)) {
+        if s != "*" && !s.ends_with("/*") && req.resources.contains(s) {
+            if !out.contains(s) {
+                out.push(s.clone());
+            }
+        } else if s == "*" || broad(base) || shared_dir(std::path::Path::new(base)) {
             for r in &req.resources {
-                if !r.ends_with("/*") && !out.contains(r) {
+                if !r.ends_with("/*") && literal(r) && !out.contains(r) {
                     out.push(r.clone());
                 }
             }
@@ -3809,6 +3857,121 @@ mod tests {
             );
         }
         assert_eq!(evaluate("shell", "ls", &r), Effect::Allow);
+    }
+
+    /// #502: text that means more than itself as a pattern.
+    #[test]
+    fn literal_text_holds_no_pattern_character() {
+        for plain in ["", "a", "/x/a b/c.txt", "git status", "a.b(c)[d]+$^", "~/x"] {
+            assert!(literal(plain), "{plain:?}");
+        }
+        for wild in ["*", "a?c", "/x/a*c/f", "?", "git *"] {
+            assert!(!literal(wild), "{wild:?}");
+        }
+        // Patterns match `\` as `/`: part of a name outside Windows, a
+        // separator there.
+        assert_eq!(literal("/x/a\\b"), cfg!(windows));
+        assert!(crate::wildcard::matches("/x/a/b", "/x/a\\b", false));
+        assert_eq!(literal_saves(&["a?c".into(), "abc".into()]), ["abc"]);
+    }
+
+    /// #502: on Windows, `canonicalize` writes a path verbatim
+    /// (`\\?\C:\…`): that leading `?` is how the path is written, not a
+    /// pattern in a name. Anywhere else it is a `?` like any other.
+    #[test]
+    fn a_windows_verbatim_path_prefix_is_literal_there_only() {
+        for verbatim in [r"\\?\C:\Users\me\src", "//?/C:/Users/me/src"] {
+            assert!(literal_on(verbatim, true), "{verbatim}");
+            assert!(!literal_on(verbatim, false), "{verbatim}");
+        }
+        assert!(!literal_on(r"\\?\C:\Users\me\a?c", true));
+        assert!(!literal_on(r"C:\x\?\y", true));
+        assert!(literal_on(r"C:\Users\me", true));
+    }
+
+    /// Counts the asks, answering each with its reply.
+    struct Tally(std::sync::atomic::AtomicUsize, Reply);
+    impl Asker for Tally {
+        fn ask(&self, _: &Request) -> Reply {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.1.clone()
+        }
+    }
+
+    /// A gate asking about every `action` with `reply`, and how many asks
+    /// it has made.
+    fn tallied(action: &str, reply: Reply) -> (Gate, impl Fn() -> usize) {
+        let tally = Arc::new(Tally(Default::default(), reply));
+        let gate = Gate::new(vec![Rule::new(action, "*", Effect::Ask)], tally.clone());
+        (gate, move || {
+            tally.0.load(std::sync::atomic::Ordering::SeqCst)
+        })
+    }
+
+    fn asking(action: &str, resource: &str, save: Vec<String>) -> Request {
+        Request {
+            action: action.into(),
+            resources: vec![resource.into()],
+            save,
+            title: String::new(),
+            access: None,
+        }
+    }
+
+    /// #502: a caller whose save is a name saves it through
+    /// [`literal_saves`], so a skill `a?c` never covers `abc`: "always"
+    /// and "for this session" save nothing for it, the sibling asks, and
+    /// so does the same name. A plain name is remembered as before.
+    #[test]
+    fn a_name_is_saved_only_when_literal() {
+        for reply in [Reply::Always(None), Reply::Session(None)] {
+            let (gate, asked) = tallied("skill", reply.clone());
+            let skill = |id: &str| asking("skill", id, literal_saves(&[id.to_string()]));
+            gate.assert(&skill("a?c")).unwrap();
+            assert!(gate.saved().is_empty(), "{reply:?}: {:?}", gate.saved());
+            gate.assert(&skill("abc")).unwrap();
+            assert_eq!(asked(), 2, "{reply:?}");
+            gate.assert(&skill("a?c")).unwrap();
+            assert_eq!(asked(), 3, "{reply:?}");
+            gate.assert(&skill("abc")).unwrap();
+            assert_eq!(asked(), 3, "{reply:?}");
+        }
+    }
+
+    /// A save that is a pattern its caller chose is kept as given, even
+    /// when it is the request's own text: "always" on the command `ls *`
+    /// or `git add *` saves that, and the next one isn't asked; a
+    /// plugin's pattern passed as both resource and save is saved too.
+    #[test]
+    fn a_pattern_that_is_the_request_itself_is_saved() {
+        for (action, pattern, next) in [
+            ("shell", "ls *", "ls -la"),
+            ("shell", "git add *", "git add src"),
+            ("shell", "cat *", "cat a.txt"),
+            ("myplugin_deploy", "staging-*", "staging-eu"),
+        ] {
+            let (gate, asked) = tallied(action, Reply::Always(None));
+            gate.assert(&asking(action, pattern, vec![pattern.into()]))
+                .unwrap();
+            assert_eq!(gate.saved().len(), 1, "{pattern}");
+            gate.assert(&asking(action, pattern, vec![pattern.into()]))
+                .unwrap();
+            gate.assert(&asking(action, next, vec![])).unwrap();
+            assert_eq!(asked(), 1, "{pattern}");
+        }
+    }
+
+    /// An ask another Telchar sent shows, as an `external_directory`
+    /// save, the command it grants as written (#453): shown as sent, on
+    /// any thread, though `$?` holds a `?`. A folder in the save is still
+    /// narrowed: `a?c/*` never shows.
+    #[test]
+    fn a_sent_command_granted_as_written_shows_as_sent() {
+        let cmd = r#"go test ./... ; echo "exit: $?""#;
+        let req = asking("external_directory", cmd, vec![cmd.into()]);
+        assert_eq!(always_saves(&req), [cmd]);
+        let folder = asking("external_directory", "/x/a?c/*", vec!["/x/a?c/*".into()]);
+        assert!(always_saves(&folder).is_empty());
     }
 
     /// "Always" for a URL saves a rule for one origin only: a pattern with

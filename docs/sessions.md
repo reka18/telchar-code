@@ -310,8 +310,12 @@ newest Claude Code session).
   **don't ask again** (option 2) saves it for this project. On the command line it asks on the
   terminal. With no terminal (a script), it's allowed by an approval saved
   with **always** for this project, or by a rule in the `permissions`
-  array of your config; otherwise it's refused, naming the rule to add:
+  array of your config; otherwise it's refused, naming the rule to add,
+  the one **always** would save:
   `{"action": "external_directory", "resource": "/Users/you/.claude/projects/*", "effect": "allow"}`.
+  Where **always** would save nothing (a folder whose name holds `*` or
+  `?`, say), it names no rule and says to run the command in a terminal
+  ([#503](https://github.com/reka18/telchar-code/issues/503)).
   A config that doesn't load stops the command rather than being skipped.
   A transcript a `read` rule asks about isn't opened to list it: it's
   listed by its id and time only, marked "not opened", and reading it (by

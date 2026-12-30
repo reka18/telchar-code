@@ -169,6 +169,8 @@ fn a_request_that_saves_nothing_offers_the_session_for_itself() {
         title: String::new(),
         access: access.as_deref().map(|_| Access::Write),
     };
+    // Shown on any thread as sent, though `$?` holds a pattern character
+    // (#502): nothing is narrowed again on the asked side.
     let (label, _) = crate::permission::remember_option(&back, false, true).unwrap();
     assert_eq!(
         label,

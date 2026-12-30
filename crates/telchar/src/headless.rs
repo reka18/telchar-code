@@ -1620,7 +1620,7 @@ fn admit(
     let req = Request {
         action: action.into(),
         resources: vec![m.from().to_string()],
-        save: vec![m.from().to_string()],
+        save: telchar_core::permission::literal_saves(&[m.from().to_string()]),
         title,
         access: None,
     };

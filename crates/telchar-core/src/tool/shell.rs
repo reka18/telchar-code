@@ -2414,9 +2414,10 @@ pub fn authorize_grants(ctx: &Ctx<'_>, command: &str, dir: &Path) -> Result<Gran
         }
     }
     // A saved pattern is a wildcard: `'*' x` or `xargs '*'` would save
-    // `* *`, allowing every command. Save only patterns whose words hold no
-    // wildcard (the trailing ` *` aside); "always" saves nothing else.
-    save.retain(|s| !s.strip_suffix(" *").unwrap_or(s).contains(['*', '?']));
+    // `* *`, allowing every command. Save only patterns whose words mean
+    // only themselves (the trailing ` *` aside; see
+    // [`crate::permission::literal`], #502); "always" saves nothing else.
+    save.retain(|s| crate::permission::literal(s.strip_suffix(" *").unwrap_or(s)));
     if !resources.is_empty() {
         let mut title = format!("$ {}", command);
         // `telchar headless sign` (D101): the person approves the plan,
@@ -6877,6 +6878,61 @@ mod secreview {
                 env.gate.saved()
             );
         }
+    }
+
+    /// #502: a program named with `?` or (outside Windows) `\` is not
+    /// saved: `./a?c *` would allow `./abc`, and `a\b *` would allow
+    /// `a/b`, which patterns match as the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn always_never_saves_a_program_name_a_pattern_misreads() {
+        let mut rules = base_rules();
+        rules.push(Rule::new("shell", "*", Effect::Ask));
+        let mut cases = vec![("'./a?c' nothing-here", "./abc nothing-here")];
+        if cfg!(unix) {
+            cases.push(("'a\\b' nothing-here", "a/b nothing-here"));
+        }
+        for (command, other) in cases {
+            let env = env_with(rules.clone(), Reply::Always(None));
+            let _ = run(&env.ctx(), &json!({"command": command})).await;
+            assert!(
+                !env.gate.allows("shell", &[other.into()]),
+                "{command}: saved {:?}",
+                env.gate.saved()
+            );
+        }
+    }
+
+    /// "Always" on `ls *`, whose save is the command as written, saves it
+    /// (#502 must not take it for a name): the next `ls` isn't asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn always_on_a_command_that_is_its_own_pattern_saves_it() {
+        let mut rules = base_rules();
+        rules.push(Rule::new("shell", "*", Effect::Ask));
+        let env = env_with(rules, Reply::Always(None));
+        let _ = run(&env.ctx(), &json!({"command": "ls *"})).await;
+        assert!(
+            env.gate.allows("shell", &["ls -la".into()]),
+            "saved {:?}",
+            env.gate.saved()
+        );
+    }
+
+    /// `\ls` (skipping an alias) is the program `ls` once the shell has
+    /// read it: "always" saves `ls *`, with no `\` for #502 to refuse.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn always_on_a_backslashed_command_saves_the_program() {
+        let mut rules = base_rules();
+        rules.push(Rule::new("shell", "*", Effect::Ask));
+        let env = env_with(rules, Reply::Always(None));
+        let _ = run(&env.ctx(), &json!({"command": "\\ls"})).await;
+        let shell: Vec<_> = env
+            .gate
+            .saved()
+            .into_iter()
+            .filter(|r| r.action == "shell")
+            .collect();
+        assert_eq!(shell, [Rule::new("shell", "ls *", Effect::Allow)]);
     }
 
     /// A saved `edit *` approval does not override a configured deny for a

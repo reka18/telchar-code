@@ -64,7 +64,10 @@ the terminal (see [configuration](configuration.md)).
 - **Sessions** can be listed (newest first, 100 a page, with a
   `nextCursor` for the rest), loaded (with their whole history replayed),
   resumed, forked, cancelled, closed and deleted. They can be given
-  additional directories the agent may use without asking; those are kept
+  additional directories the agent may use without asking (absolute,
+  with no `*`, `?` or, outside Windows, `\` in them; a symlink is
+  granted by its own name, and by its target's only when that name has
+  none either); those are kept
   with the session and listed as its `additionalDirectories`, and loading,
   resuming or forking it replaces them with the ones asked for (none drops
   them). They are the same sessions the terminal UI and `telchar run`
