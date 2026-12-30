@@ -420,11 +420,28 @@ pub fn cache_dirs() -> Vec<PathBuf> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
-    let var = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
+    cache_dirs_in(&home, &|k| std::env::var_os(k))
+}
+
+/// The variable `k` as `var` gives it, when set and not empty.
+fn var_path(var: &dyn Fn(&str) -> Option<std::ffi::OsString>, k: &str) -> Option<PathBuf> {
+    var(k).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Go's first `GOPATH` folder: `GOPATH`'s first entry, else `~/go`.
+fn gopath(home: &Path, var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    var_path(var, "GOPATH")
+        .and_then(|g| std::env::split_paths(&g).next())
+        .unwrap_or_else(|| home.join("go"))
+}
+
+/// [`cache_dirs`] for the home folder `home`, with the variables `env`
+/// gives.
+pub fn cache_dirs_in(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let var = |k: &str| var_path(env, k);
     let cargo = var("CARGO_HOME").unwrap_or_else(|| home.join(".cargo"));
     let mut out = vec![
         cargo.join("registry"),
@@ -443,9 +460,7 @@ pub fn cache_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    let gopath = var("GOPATH")
-        .and_then(|g| std::env::split_paths(&g).next())
-        .unwrap_or_else(|| home.join("go"));
+    let gopath = gopath(home, env);
     out.push(var("GOMODCACHE").unwrap_or_else(|| gopath.join("pkg").join("mod")));
     // A shared Cargo target folder set for every build is where builds go.
     if let Some(t) = var("CARGO_TARGET_DIR").filter(|t| t.is_absolute()) {
@@ -459,6 +474,171 @@ pub fn cache_dirs() -> Vec<PathBuf> {
         None => out.push(home.join(".cache").join("go-build")),
     }
     out
+}
+
+/// The caches a headless agent's commands may write besides
+/// [`cache_dirs_in`]'s (#483), for the agent's home `home`: Go's checksum
+/// database cache (`GOPATH/pkg/sumdb`, which a toolchain download needs),
+/// mage's compiled magefiles (`MAGEFILE_CACHE`, else `~/.magefile`),
+/// pnpm's store and cache, Corepack's (`COREPACK_HOME`, else
+/// `~/.cache/node/corepack`, where it keeps the pnpm it runs), uv's
+/// cache (`UV_CACHE_DIR`, else `~/.cache/uv`), Gradle's caches, wrapper distributions, daemon, native
+/// libraries, toolchains and temp files in `GRADLE_USER_HOME` (else
+/// `~/.gradle`), and Maven's local repository and wrapper distributions
+/// in `~/.m2`.
+///
+/// Each is a cache folder, never a tool's whole home: what a tool reads
+/// as config or runs from stays out (`~/go/bin`, `~/.cargo/bin` and
+/// `config.toml`, `~/.gradle/gradle.properties` and `init.d`,
+/// `~/.m2/settings.xml`, `~/.npmrc`, pnpm's global `bin`).
+pub fn agent_cache_dirs(
+    home: &Path,
+    var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let v = |k: &str| var_path(var, k);
+    let macos = cfg!(target_os = "macos");
+    let mut out = vec![gopath(home, var).join("pkg").join("sumdb")];
+    out.push(v("MAGEFILE_CACHE").unwrap_or_else(|| home.join(".magefile")));
+    out.push(
+        v("npm_config_store_dir")
+            .or_else(|| v("PNPM_HOME").map(|p| p.join("store")))
+            .unwrap_or_else(|| {
+                if macos {
+                    home.join("Library").join("pnpm").join("store")
+                } else {
+                    home.join(".local").join("share").join("pnpm").join("store")
+                }
+            }),
+    );
+    out.push(v("npm_config_cache_dir").unwrap_or_else(|| {
+        if macos {
+            home.join("Library").join("Caches").join("pnpm")
+        } else {
+            home.join(".cache").join("pnpm")
+        }
+    }));
+    // Corepack's downloads of pnpm (and Yarn), which its `pnpm` runs.
+    out.push(
+        v("COREPACK_HOME").unwrap_or_else(|| home.join(".cache").join("node").join("corepack")),
+    );
+    out.push(v("UV_CACHE_DIR").unwrap_or_else(|| home.join(".cache").join("uv")));
+    let gradle = v("GRADLE_USER_HOME").unwrap_or_else(|| home.join(".gradle"));
+    for d in [
+        "caches",
+        "wrapper/dists",
+        "daemon",
+        "native",
+        "jdks",
+        ".tmp",
+    ] {
+        out.push(gradle.join(d));
+    }
+    let m2 = home.join(".m2");
+    out.push(m2.join("repository"));
+    out.push(m2.join("wrapper").join("dists"));
+    out
+}
+
+/// The home of the headless agent this Telchar runs as
+/// ([`crate::agents::running`]), canonical, when it is this process's
+/// home; `None` for any other Telchar.
+pub fn agent_home() -> Option<PathBuf> {
+    let me = crate::agents::running()?;
+    let home = canonical(&dirs::home_dir()?);
+    (home == canonical(&me.home())).then_some(home)
+}
+
+/// Cargo's lock files and its cache tracker's database, in its home
+/// `cargo`: files, not folders, among [`cache_dirs_in`]'s.
+fn cargo_files(cargo: &Path) -> [PathBuf; 3] {
+    [".package-cache", ".package-cache-mutate", ".global-cache"].map(|n| cargo.join(n))
+}
+
+/// The cache folders a headless agent's commands may write, for the
+/// agent's home `home` (canonical) and the variables `var` gives:
+/// [`cache_dirs_in`]'s and [`agent_cache_dirs`]'s. Those in `home` are
+/// made first when missing (see [`make_cache`]; Cargo's lock files and
+/// cache database as empty files), as neither sandbox lets a command make
+/// what's above a write folder (Landlock grants only what exists); one
+/// that can't be made, or that isn't a real folder (or file) there (a
+/// symlink, say), is left out. One outside `home` (a variable naming it)
+/// is as [`cache_dirs`] has it.
+pub fn agent_caches(home: &Path, var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let cargo = var_path(var, "CARGO_HOME").unwrap_or_else(|| home.join(".cargo"));
+    let files = cargo_files(&crate::tool::normalize(&cargo));
+    let mut out = Vec::new();
+    for d in cache_dirs_in(home, var)
+        .into_iter()
+        .chain(agent_cache_dirs(home, var))
+    {
+        let d = crate::tool::normalize(&d);
+        let made = if d.starts_with(home) {
+            make_cache(home, &d, files.contains(&d))
+        } else {
+            Some(d)
+        };
+        if let Some(d) = made.filter(|d| !out.contains(d)) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// Whether `p` is there as a real folder (or with `file`, a real file),
+/// not a symlink.
+fn real_entry(p: &Path, file: bool) -> bool {
+    std::fs::symlink_metadata(p)
+        .is_ok_and(|m| !m.file_type().is_symlink() && if file { m.is_file() } else { m.is_dir() })
+}
+
+/// Make the cache folder `path` in the agent's home `home` (both
+/// canonical and normalized), or with `file` an empty file there, each
+/// missing folder on the way private (0700, a file 0600), and return it
+/// when it is then a real folder (or file) whose path is `path`. Never
+/// through a symlink: an existing link on the way (one a command made in
+/// a cache it may write) leaves it out, so it can't lead the next
+/// command's write folders to the agent's config.
+pub fn make_cache(home: &Path, path: &Path, file: bool) -> Option<PathBuf> {
+    let rest = path.strip_prefix(home).ok()?;
+    let normal = |c: std::path::Component<'_>| matches!(c, std::path::Component::Normal(_));
+    if rest.as_os_str().is_empty() || !rest.components().all(normal) {
+        return None;
+    }
+    let n = rest.components().count();
+    let mut at = home.to_path_buf();
+    for (i, name) in rest.components().enumerate() {
+        at.push(name);
+        let as_file = file && i + 1 == n;
+        match std::fs::symlink_metadata(&at) {
+            Ok(_) if real_entry(&at, as_file) => {}
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Never through a link: a new folder, or a new file
+                // (`create_new` doesn't follow one).
+                let made = if as_file {
+                    let mut o = std::fs::OpenOptions::new();
+                    o.write(true).create_new(true);
+                    #[cfg(unix)]
+                    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+                    o.open(&at).map(drop)
+                } else {
+                    let mut b = std::fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+                    b.create(&at)
+                };
+                // Made by someone else meanwhile: checked again below.
+                if made.is_err_and(|e| e.kind() != std::io::ErrorKind::AlreadyExists)
+                    || !real_entry(&at, as_file)
+                {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    (real_entry(path, file) && path.canonicalize().is_ok_and(|r| r == path))
+        .then(|| path.to_path_buf())
 }
 
 /// Rustup's folder, where its toolchains live: `RUSTUP_HOME` from the
@@ -1176,7 +1356,13 @@ fn write_folders(inp: &Inputs<'_>, tmpdir: &Path) -> Vec<PathBuf> {
     add(crate::paths::tmp_dir());
     add(crate::paths::session_output_dir(inp.session_id));
     if inp.settings.caches != Some(false) {
-        for c in cache_dirs() {
+        // A headless agent's caches are in its own home, where nothing else
+        // may be written: they are made first, with more of them (#483).
+        let caches = match agent_home() {
+            Some(home) => agent_caches(&home, &|k| std::env::var_os(k)),
+            None => cache_dirs(),
+        };
+        for c in caches {
             add(c);
         }
     }
@@ -1820,3 +2006,6 @@ mod tests;
 
 #[cfg(test)]
 mod gpg_tests;
+
+#[cfg(test)]
+mod cache_tests;

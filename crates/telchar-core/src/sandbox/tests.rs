@@ -2271,7 +2271,7 @@ fn bus_policy(r: &BusRig, network: Network) -> Policy {
 
 /// Run `sh -c command` in `cwd` under `policy`, as the shell tool does;
 /// `None` on a machine that can't sandbox.
-fn run_under(policy: &Policy, cwd: &Path, command: &str) -> Option<String> {
+pub(super) fn run_under(policy: &Policy, cwd: &Path, command: &str) -> Option<String> {
     if !supported() {
         return None;
     }
