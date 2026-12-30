@@ -734,8 +734,15 @@ sessions in parallel ([D110](decisions/d110.md)):
 - **Over the limit, a request waits its turn,** in the order requests
   came. Its sender gets a progress note that it's
   queued and where in line ("next in line", "3rd in line"); the note
-  that says where it works comes when it starts. Its repository is
-  checked when it comes, and again when it starts.
+  that says where it works comes when it starts. Its sender and its
+  repository are checked when it comes, and again when it starts, in
+  that order: the receive rules first, so a sender they refuse by then
+  gets only "Refused by the receiving session."
+  ([#478](https://github.com/reka18/telchar-code/issues/478)). The rules
+  are the agent's as it started, with the approvals saved for it read
+  at each check; saving its answers in `telchar headless` restarts it,
+  and the local bus requests that waited are checked against the new
+  rules when they come again (tailbus ones are answered "not taken").
 - **Turns from other agents are limited as a session's are**
   ([D125](decisions/d125.md)): at most 30 requests and responses start in
   any 10 minutes for the agent as a whole. A request is checked when it
@@ -743,7 +750,8 @@ sessions in parallel ([D110](decisions/d110.md)):
   then its repository), so one that would be refused is answered at
   once and never waits; one taken waits, in
   order, and starts as there is room, counted as it leaves that wait and
-  checked again then if it waited. The agent's log says when they wait.
+  checked again then if it waited (its sender, then its repository, as
+  above). The agent's log says when they wait.
   At most 50 wait, requests and responses alike, the agent's own line
   included: past that a request is answered at once ("Not taken: …"),
   but a response to a request the agent sent still waits its turn (#397),

@@ -633,6 +633,7 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
             opener,
             store,
             sessions: Arc::default(),
+            receive: s.gate_for_bus().with_own_origin(),
         });
         let intake = Intake {
             work: work_rx,
@@ -653,7 +654,7 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
         loop {
             let limit = s.relayed_limit();
             held.purge(&carry, &cancels).await;
-            let Some(Waiting { m, .. }) = held.next(&limit) else {
+            let Some(Waiting { m, waited, .. }) = held.next(&limit) else {
                 tokio::select! {
                     m = recv(&mut work_rx) => match m {
                         // A message that needs no turn is dealt with now;
@@ -676,6 +677,14 @@ pub(crate) async fn run(cwd: PathBuf, opts: Opts) -> Result<()> {
             if m.is_request() && m.cancelled(&cancels) {
                 dropped(&carry, &cancels, &m).await;
                 continue;
+            }
+            // One that waited for room is checked again as it starts: the
+            // receive rules may refuse its sender now (#478).
+            if m.is_request() && waited {
+                if let Err(text) = starts(&name, &s.gate_for_bus(), None, &m) {
+                    refuse(&carry, &cancels, &m, &text).await;
+                    continue;
+                }
             }
             // One at a time: working while it runs.
             let request = m.is_request();
@@ -965,6 +974,10 @@ struct Shared {
     /// The sessions requests (and the agent's own turns) run in now: a
     /// request continues a session not among them.
     sessions: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Whether to take a request: the agent's session's rules, read while
+    /// its own turns run too, with an origin of its own, so screening a
+    /// request never resets the origin of an own turn running meanwhile.
+    receive: telchar_core::permission::Gate,
 }
 
 /// A session taken by a running request, freed when this drops.
@@ -1084,11 +1097,6 @@ async fn serve_parallel(
     let mut q: Queue<Job> = Queue::new(sh.repos.answers.limit() as usize);
     let mut tasks: tokio::task::JoinSet<Done> = tokio::task::JoinSet::new();
     let mut ids: std::collections::HashMap<tokio::task::Id, Running> = Default::default();
-    // Whether to take a request is the agent's session's rules, read
-    // while its own turns run too.
-    // Its own origin, so screening a request never resets the origin of
-    // an own turn running meanwhile.
-    let receive_gate = s.gate_for_bus().with_own_origin();
     let own_id = s.id.clone();
     let mut own: Option<Session> = Some(s);
     let mut own_waiting: std::collections::VecDeque<Msg> = Default::default();
@@ -1104,7 +1112,7 @@ async fn serve_parallel(
     let mut held = Held::default();
     let screen_repo = Screening {
         name: &sh.name,
-        gate: &receive_gate,
+        gate: &sh.receive,
         repos: Some(&sh.repos),
     };
     publish(&sh, &q).await;
@@ -1642,6 +1650,30 @@ fn admit(
     Ok(())
 }
 
+/// A request that waited, checked again as it starts (#478), in the order
+/// it was checked as it came (#439): its sender by the agent's receive
+/// rules ([`admit`]), so one they refuse now gets only "Refused by the
+/// receiving session.", then, for an agent with repositories, the
+/// repository it named (`Some` target), which may have changed meanwhile.
+/// What else [`place`] checked is the request's own text, which can't
+/// change. `Err` with the refusal.
+fn starts(
+    name: &str,
+    gate: &telchar_core::permission::Gate,
+    repos: Option<&RepoAgent>,
+    m: &Msg,
+) -> std::result::Result<Option<agent_requests::Target>, String> {
+    admit(name, gate, m)?;
+    let Some(r) = repos else { return Ok(None) };
+    repo_target(r, m).map(Some).inspect_err(|text| {
+        log(format!(
+            "refused request {} from {}: {text}",
+            m.id(),
+            m.from()
+        ))
+    })
+}
+
 /// Where a request from a sender [`admit`] took runs ([`Screening`]'s step
 /// 3): the repository it names, checked, or `None` for an agent with no
 /// repositories. `Err` with the refusal, which may name the agent's
@@ -1796,17 +1828,14 @@ async fn serve_in_repo(sh: Arc<Shared>, job: Job, mut stop: Shutdown) -> Served 
         }
         return Served::Stopping;
     }
-    // One that waited is checked again: its repository may have changed
-    // meanwhile.
+    // One that waited is checked again as it starts (#478): its sender by
+    // the receive rules, then its repository, either may have changed
+    // meanwhile. Its own origin: requests start side by side.
     let t = if waited {
-        match repo_target(r, &m) {
-            Ok(t) => t,
+        match starts(name, &sh.receive.with_own_origin(), Some(r), &m) {
+            Ok(Some(t)) => t,
+            Ok(None) => target,
             Err(text) => {
-                log(format!(
-                    "refused request {} from {}: {text}",
-                    m.id(),
-                    m.from()
-                ));
                 refuse(c, &cancels, &m, &text).await;
                 return Served::Done;
             }
@@ -2843,6 +2872,99 @@ mod tests {
             screen("worker", &gate, Some(&r), &m),
             Err(refusal("worker", "spy", Some(super::SessionKind::Run)))
         );
+    }
+
+    /// #478: a request that waited is judged by the receive rules again as
+    /// it starts, on both transports: a sender they took as it came, and
+    /// refuse now (its saved approval removed meanwhile), gets only
+    /// "Refused by the receiving session.", before its repository is
+    /// checked again (#439), whatever it named. One they still take
+    /// starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waiting_request_is_judged_by_the_receive_rules_again_as_it_starts() {
+        use telchar_core::agents::{Answers, Repository};
+        use telchar_core::permission::{Effect, Fixed, Gate, Reply, Rule};
+        use telchar_core::tailbus_peer::Kind;
+        let dir = tempfile::tempdir().unwrap();
+        let book = std::sync::Arc::new(
+            telchar_core::approvals::Book::open(&dir.path().join("db")).unwrap(),
+        );
+        let mut gate = Gate::new(
+            vec![
+                Rule::new("tailbus_receive", "*", Effect::Ask),
+                Rule::new("bus_receive", "*", Effect::Ask),
+            ],
+            // Nobody here answers an ask.
+            std::sync::Arc::new(Fixed(Reply::Reject(None))),
+        );
+        gate.set_durable(book.clone(), "proj".into());
+        let saved: Vec<String> = [
+            ("tailbus_receive", "coord@far-mac"),
+            ("bus_receive", "coord"),
+            ("tailbus_receive", "kept@far-mac"),
+            ("bus_receive", "kept"),
+        ]
+        .iter()
+        .flat_map(|(a, r)| book.add("proj", a, &[r.to_string()]).unwrap())
+        .filter(|s| s.resource.starts_with("coord"))
+        .map(|s| s.id)
+        .collect();
+        let mut a = Answers::new("worker");
+        a.add_repository(Repository::named_from("/w/alpha".into()));
+        a.default_repository = Some("alpha".into());
+        let r = super::RepoAgent {
+            answers: a,
+            root: "/w/agents".into(),
+            homes: vec![],
+        };
+        let tb = |from: &str| {
+            let mut m = tailbus_msg("t1", Kind::Request);
+            if let super::Msg::Tailbus(t) = &mut m {
+                t.from = from.into();
+                t.body = "Look around".into();
+            }
+            m
+        };
+        let bus = |from: &str| {
+            let mut m = message("b1", super::BusKind::Request, 0);
+            if let super::Msg::Bus(b) = &mut m {
+                b.from_name = from.into();
+                b.from_kind = Some(super::SessionKind::Interactive);
+            }
+            m
+        };
+        let requests = [tb("coord@far-mac"), bus("coord")];
+        // Taken as they come.
+        for m in &requests {
+            assert_eq!(screen("worker", &gate, None, m), Ok(None), "{}", m.from());
+        }
+        // Their approvals are removed while they wait.
+        for id in saved {
+            assert!(book.remove(&id).unwrap());
+        }
+        for m in &requests {
+            assert_eq!(
+                super::starts("worker", &gate, None, m),
+                Err(super::NOT_RECEIVED.into()),
+                "{}",
+                m.from()
+            );
+            // Before its repository, gone or not (#439).
+            assert_eq!(
+                super::starts("worker", &gate, Some(&r), m),
+                Err(super::NOT_RECEIVED.into()),
+                "{}",
+                m.from()
+            );
+        }
+        // Senders still allowed start; with repositories, theirs is
+        // checked again (here it isn't there).
+        for m in [tb("kept@far-mac"), bus("kept")] {
+            assert_eq!(super::starts("worker", &gate, None, &m), Ok(None));
+            let text = super::starts("worker", &gate, Some(&r), &m).unwrap_err();
+            assert!(text.starts_with("Refused: "), "{text}");
+            assert_ne!(text, super::NOT_RECEIVED);
+        }
     }
 
     /// [`super::Screening`], counting how often each step runs.
