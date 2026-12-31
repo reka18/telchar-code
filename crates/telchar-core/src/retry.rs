@@ -276,11 +276,11 @@ pub fn waiting_note(name: &str, quiet: Duration, limit: Option<Duration>) -> Str
     use telchar_ai::wait::words;
     match limit {
         Some(l) => format!(
-            "Waiting for {name}: nothing for {}. Telchar stops waiting after {}; if this keeps happening, check the network.",
+            "Waiting for {name} · nothing for {} · stops after {} · check your network",
             words(quiet),
             words(l)
         ),
-        None => format!("Waiting for {name}: nothing for {}.", words(quiet)),
+        None => format!("Waiting for {name} · nothing for {}", words(quiet)),
     }
 }
 
@@ -495,10 +495,12 @@ pub fn advice(e: &Error, t: &Target) -> Option<String> {
             telchar_ai::wait::Stage::Headers => ("didn't answer", "headerTimeout"),
             telchar_ai::wait::Stage::Silence => ("went quiet", "chunkTimeout"),
         };
-        let local = if t.local {
-            " A local server can take many minutes to read a long prompt."
-        } else {
-            ""
+        let local = match (t.local, w.stage) {
+            (true, _) => " A local server can take many minutes to read a long prompt.",
+            (false, telchar_ai::wait::Stage::Silence) => {
+                " A reasoning model (OpenAI's, DeepSeek's or another thinking model) can think for many minutes without sending anything."
+            }
+            _ => "",
         };
         return Some(format!(
             "{name} {what}.{local} If it needs longer, raise settings.{setting} on the provider (milliseconds; 0 for no limit)."
@@ -1381,12 +1383,16 @@ mod timeout_tests {
     #[test]
     fn the_note_says_how_long_and_until_when() {
         assert_eq!(
-            waiting_note("OpenAI", Duration::from_secs(20), Some(Duration::from_secs(300))),
-            "Waiting for OpenAI: nothing for 20s. Telchar stops waiting after 5m; if this keeps happening, check the network."
+            waiting_note(
+                "OpenAI",
+                Duration::from_secs(20),
+                Some(Duration::from_secs(300))
+            ),
+            "Waiting for OpenAI · nothing for 20s · stops after 5m · check your network"
         );
         assert_eq!(
             waiting_note("oMLX", Duration::from_secs(45), None),
-            "Waiting for oMLX: nothing for 45s."
+            "Waiting for oMLX · nothing for 45s"
         );
     }
 }

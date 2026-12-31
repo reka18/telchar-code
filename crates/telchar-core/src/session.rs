@@ -108,6 +108,12 @@ pub trait Sink: Send {
     /// D119), and `None` once it's over. A status line shows it; views
     /// without one ignore it (the notice that follows is what stays).
     fn status(&mut self, _status: Option<&str>) {}
+    /// A request has had nothing back for a while (D130): `Some(note)`
+    /// while it waits, `None` once anything comes, or the request ends,
+    /// fails or is stopped. Passing, like Claude Code's banner: a view
+    /// shows it beside the reply, never as an entry of its own, and a
+    /// view without a place for it gives at most one line per request.
+    fn waiting(&mut self, _note: Option<&str>) {}
     /// The context's size in tokens changed outside a step: Claude Code
     /// compacted its own (D119). A context gauge shows it; the history
     /// didn't change.
@@ -297,6 +303,9 @@ impl Sink for ChildSink<'_> {
     }
     fn auto_notice(&mut self, n: &crate::auto_mode::Notice) {
         self.parent.auto_notice(n);
+    }
+    fn waiting(&mut self, note: Option<&str>) {
+        self.parent.waiting(note);
     }
 }
 
@@ -7847,11 +7856,22 @@ impl Session {
             }
         });
         let name = retry::provider_name(&model.provider_id, Some(&self.loaded.config));
-        let stream = noting(send, &model.provider, req, &name, sink).await;
-        let stream = stream.map_err(|error| telchar_ai::Failure {
-            error,
-            partial: None,
-        })?;
+        // Whether the wait's status is up (D130): one per wait, from the
+        // headers on, cleared by anything that comes, an end or a failure.
+        let mut waiting = false;
+        let stream = noting(send, &model.provider, req, &name, sink, &mut waiting).await;
+        let stream = match stream {
+            Ok(s) => s,
+            Err(error) => {
+                if waiting {
+                    sink.waiting(None);
+                }
+                return Err(telchar_ai::Failure {
+                    error,
+                    partial: None,
+                });
+            }
+        };
         // Parts in stream order, reasoning with its provider signature. A
         // stream that ends without finishing was cut off, and is retried.
         let mut inputs = InputPairs::default();
@@ -7869,6 +7889,21 @@ impl Session {
         // Claude Code is compacting its context (D119).
         let mut compacting = false;
         let r = telchar_ai::assemble(stream, |ev| {
+            match ev {
+                // The stream has been silent a while (D130).
+                Event::Waiting { quiet, limit } => {
+                    if !waiting {
+                        waiting = true;
+                        sink.waiting(Some(&retry::waiting_note(&name, *quiet, *limit)));
+                    }
+                    return;
+                }
+                _ if waiting => {
+                    waiting = false;
+                    sink.waiting(None);
+                }
+                _ => {}
+            }
             streamed.parts.push(ev);
             inputs.push(ev, &mut *sink);
             hosted.push(ev, &mut *sink);
@@ -7881,14 +7916,13 @@ impl Session {
                     compacting = *c == telchar_ai::ContextCompaction::Started;
                     show_context_compaction(&mut *sink, c);
                 }
-                // The stream has been silent a while (D130).
-                Event::Waiting { quiet, limit } => {
-                    sink.notice(&retry::waiting_note(&name, *quiet, *limit))
-                }
                 _ => {}
             }
         })
         .await;
+        if waiting {
+            sink.waiting(None);
+        }
         // A compaction cut short never leaves its status up.
         if compacting {
             sink.status(None);
@@ -8306,6 +8340,7 @@ async fn noting(
     req: &Request,
     name: &str,
     sink: &mut dyn Sink,
+    waiting: &mut bool,
 ) -> Result<telchar_ai::EventStream, telchar_ai::Error> {
     let limits = provider.limits;
     if limits.note.is_zero() {
@@ -8318,7 +8353,8 @@ async fn noting(
         r = &mut send => return r,
         _ = tokio::time::sleep(after) => {}
     }
-    sink.notice(&retry::waiting_note(name, after, limit));
+    *waiting = true;
+    sink.waiting(Some(&retry::waiting_note(name, after, limit)));
     send.await
 }
 

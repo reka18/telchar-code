@@ -2531,8 +2531,9 @@ impl Config {
         // Claude Code does (D130), or as its settings say.
         let limits = match protocol {
             Protocol::ClaudeAgent => telchar_ai::wait::Limits::default(),
-            _ => telchar_ai::wait::Limits::new(
+            _ => telchar_ai::wait::Limits::for_model(
                 reach(pid, &base_url, local),
+                &wire_model,
                 p.settings.plugin.header_timeout,
                 p.settings.plugin.chunk_timeout,
             ),
@@ -3230,7 +3231,8 @@ mod tests {
         let far = c.resolve_model("far/m").unwrap().provider.limits;
         assert_eq!(far.first_headers, Some(Duration::from_secs(300)));
         assert_eq!(far.headers, Some(Duration::from_secs(600)));
-        assert_eq!(far.silence, Some(Duration::from_secs(300)));
+        // Not a Claude model: ten minutes of silence.
+        assert_eq!(far.silence, Some(Duration::from_secs(600)));
         assert_eq!(far.note, Duration::from_secs(45));
         assert!(far.retry);
         let near = c.resolve_model("near/m").unwrap().provider.limits;
@@ -3248,6 +3250,13 @@ mod tests {
             .limits;
         assert_eq!(a.first_headers, Some(Duration::from_secs(180)));
         assert_eq!(a.note, Duration::from_secs(20));
+        assert_eq!(a.silence, Some(Duration::from_secs(300)));
+        let o = Config::default()
+            .resolve_model("openai/gpt-x")
+            .unwrap()
+            .provider
+            .limits;
+        assert_eq!(o.silence, Some(Duration::from_secs(600)));
     }
 
     #[test]

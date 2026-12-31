@@ -212,14 +212,12 @@ impl SessionTransport {
         let mut exchange = Exchange { state, done: false };
         let mut driver = channel.driver();
         let started = self.start(&mut exchange.state, &channel, &mut driver).await;
+        // The request's clock, for the connection's pings and the HTTP
+        // fallbacks' bytes (D130).
+        let heard = crate::wait::Heard::current();
         let create = match started {
             Ok(Start::Sent(create)) => {
-                // The connection's reader hears its pings (D130).
-                if let (Some(h), Some(open)) =
-                    (crate::wait::Heard::current(), exchange.state.open.as_ref())
-                {
-                    h.follow(&open.conn.heard);
-                }
+                follow(heard.as_ref(), &exchange.state);
                 create
             }
             Ok(Start::Fallback) => {
@@ -233,7 +231,7 @@ impl SessionTransport {
             }
         };
         let decode = Decode::for_request(&req);
-        Ok(self.frames(exchange, channel, driver, create, fallback, decode))
+        Ok(self.frames(exchange, channel, driver, create, fallback, decode, heard))
     }
 
     /// Select (or open) the connection and send the request on it.
@@ -314,6 +312,7 @@ impl SessionTransport {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn frames(
         &self,
         mut exchange: Exchange,
@@ -324,8 +323,18 @@ impl SessionTransport {
             + Send
             + 'static,
         mut decode: Decode,
+        heard: Option<crate::wait::Heard>,
     ) -> EventStream {
         let idle = self.idle_timeout;
+        // A fallback started mid-stream reads its bytes on this clock.
+        let clock = heard.clone();
+        let fallback =
+            move || -> futures_util::future::BoxFuture<'static, Result<EventStream, Error>> {
+                match clock.clone() {
+                    Some(h) => Box::pin(h.scope(fallback())),
+                    None => fallback(),
+                }
+            };
         let this = SessionTransport {
             connector: self.connector.clone(),
             state: self.state.clone(),
@@ -422,7 +431,13 @@ impl SessionTransport {
                             retried = true;
                             driver = channel.driver();
                             match this.start(&mut exchange.state, &channel, &mut driver).await {
-                                Ok(Start::Sent(c)) => { create = c; exchange.done = false; continue 'exchange; }
+                                Ok(Start::Sent(c)) => {
+                                    // A new connection: its pings count now.
+                                    follow(heard.as_ref(), &exchange.state);
+                                    create = c;
+                                    exchange.done = false;
+                                    continue 'exchange;
+                                }
                                 Ok(Start::Fallback) => {
                                     exchange.finish();
                                     drop(exchange);
@@ -464,6 +479,13 @@ impl SessionTransport {
             }
         }
         .boxed()
+    }
+}
+
+/// Count the pings the exchange's connection hears on `heard` (D130).
+fn follow(heard: Option<&crate::wait::Heard>, state: &State) {
+    if let (Some(h), Some(open)) = (heard, state.open.as_ref()) {
+        h.follow(&open.conn.heard);
     }
 }
 

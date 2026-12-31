@@ -20,8 +20,12 @@ pub const HEADERS: Duration = Duration::from_secs(600);
 pub const FIRST_HEADERS_ANTHROPIC: Duration = Duration::from_secs(180);
 /// A first attempt's wait for headers elsewhere.
 pub const FIRST_HEADERS: Duration = Duration::from_secs(300);
-/// The longest silence within a stream.
+/// The longest silence within a Claude model's stream, which sends pings
+/// or thinking as it goes (Claude Code's).
 pub const SILENCE: Duration = Duration::from_secs(300);
+/// The same for any other model, which may reason for longer with nothing
+/// to show (OpenAI's SDKs wait 10 minutes by default).
+pub const SILENCE_OTHER: Duration = Duration::from_secs(600);
 /// A local server's limits: reading a long prompt can take it many minutes
 /// before the first byte.
 pub const LOCAL: Duration = Duration::from_secs(600);
@@ -128,9 +132,25 @@ fn ms(v: u64) -> Option<Duration> {
 }
 
 impl Limits {
-    /// The limits for requests that go to `reach`, with the provider's
-    /// `headerTimeout` and `chunkTimeout` (milliseconds, `0` for no limit)
-    /// in place of the defaults when set.
+    /// The limits for `model`'s requests that go to `reach`: [`Limits::new`],
+    /// with [`SILENCE_OTHER`] for a model that isn't Claude (or can't be
+    /// told), unless `chunkTimeout` says otherwise.
+    pub fn for_model(
+        reach: Reach,
+        model: &str,
+        header_timeout: Option<u64>,
+        chunk_timeout: Option<u64>,
+    ) -> Limits {
+        let mut l = Limits::new(reach, header_timeout, chunk_timeout);
+        if chunk_timeout.is_none() && !is_claude(model) {
+            l.silence = l.silence.map(|s| s.max(SILENCE_OTHER));
+        }
+        l
+    }
+
+    /// The limits for a Claude model's requests that go to `reach`, with
+    /// the provider's `headerTimeout` and `chunkTimeout` (milliseconds, `0`
+    /// for no limit) in place of the defaults when set.
     pub fn new(reach: Reach, header_timeout: Option<u64>, chunk_timeout: Option<u64>) -> Limits {
         let (first, headers, silence) = match reach {
             Reach::AnthropicApi => (FIRST_HEADERS_ANTHROPIC, HEADERS, SILENCE),
@@ -164,10 +184,7 @@ impl Limits {
             return Some(all);
         }
         let first = self.first_headers.unwrap_or(all);
-        let size = req.system.len()
-            + serde_json::to_vec(&req.messages).map_or(0, |v| v.len())
-            + serde_json::to_vec(&req.tools).map_or(0, |v| v.len());
-        let more = Duration::from_secs((size / BODY_STEP) as u64);
+        let more = Duration::from_secs((size(req) / BODY_STEP) as u64);
         Some((first + more).min(all))
     }
 
@@ -388,6 +405,55 @@ impl Due {
 enum Woke {
     Next(Option<Result<Event, Error>>),
     Time,
+}
+
+/// Whether `model` (an id as sent: `claude-…`, `anthropic.claude-…`,
+/// `org/claude-…`) is a Claude model.
+pub fn is_claude(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("claude")
+}
+
+/// About how many bytes `req` sends, without building its body: its text,
+/// tool calls, results and inline media, and its tools.
+fn size(req: &Request) -> usize {
+    use crate::Part;
+    let parts: usize = req
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .map(|p| match p {
+            Part::Text(t) => t.text.len(),
+            Part::Reasoning(r) => r.text.len(),
+            Part::ToolCall { name, input, .. } => name.len() + json_len(input),
+            Part::ToolResult { content, media, .. } => {
+                content.len() + media.iter().map(|m| m.inline_len()).sum::<usize>()
+            }
+            Part::Media(m) => m.inline_len(),
+            _ => 0,
+        })
+        .sum();
+    let tools: usize = req
+        .tools
+        .iter()
+        .map(|t| t.name.len() + t.description.len() + json_len(&t.parameters))
+        .sum();
+    req.system.len() + parts + tools
+}
+
+/// About how long `v` is as JSON: its strings and keys, without writing it.
+fn json_len(v: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => s.len() + 2,
+        Value::Array(a) => a.iter().map(json_len).sum::<usize>() + a.len() + 2,
+        Value::Object(o) => {
+            o.iter()
+                .map(|(k, v)| k.len() + 3 + json_len(v))
+                .sum::<usize>()
+                + 2
+        }
+        _ => 5,
+    }
 }
 
 /// Whether `ev` is part of the answer: text, a tool call (started), media

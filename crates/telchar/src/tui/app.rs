@@ -563,6 +563,9 @@ pub struct App {
     /// runs (Claude Code compacting its context, D119): the busy title says
     /// it instead of a forge verb. Cleared when the turn ends.
     pub provider_status: Option<String>,
+    /// A request waiting for the provider (D130): the busy line says so
+    /// while it waits. Cleared when anything comes or the turn ends.
+    pub waiting: Option<String>,
     pub header: Header,
     /// The tab's permission mode (D113).
     pub modes: super::mode::Modes,
@@ -1906,6 +1909,7 @@ impl App {
     pub fn end_turn(&mut self, interrupted: bool) {
         self.streaming = false;
         self.provider_status = None;
+        self.waiting = None;
         let Some(r) = self.recorder.take() else {
             return;
         };
@@ -2202,6 +2206,8 @@ impl App {
                 self.notice(n)
             }
             Ev::Status(s) => self.provider_status = s,
+            // Never ends the entry being streamed.
+            Ev::Waiting(s) => self.waiting = s,
             Ev::ContextSize(tokens) => self.context = tokens,
             Ev::Compacted(b, a) => {
                 self.streaming = false;

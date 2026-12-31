@@ -55,6 +55,8 @@ struct Script {
     replies: VecDeque<Reply>,
     open_errors: VecDeque<WsError>,
     send_errors: VecDeque<WsError>,
+    /// Each connection's clock, in the order opened (D130).
+    heards: Vec<crate::wait::Heard>,
 }
 
 #[derive(Clone, Default)]
@@ -123,13 +125,15 @@ impl Connector for Scripted {
             Some(e) => Err(e),
             None => {
                 let (tx, inbound) = mpsc::channel(1024);
+                let heard = crate::wait::Heard::default();
+                s.heards.push(heard.clone());
                 Ok(Connection {
                     outbound: Box::new(ScriptOut {
                         script: self.clone(),
                         tx: Some(tx),
                     }),
                     inbound,
-                    heard: Default::default(),
+                    heard,
                 })
             }
         };
@@ -1447,5 +1451,113 @@ async fn a_connections_reader_hears_pings() {
     assert!(
         conn.inbound.try_recv().is_err(),
         "and not queued as a frame"
+    );
+}
+
+// Telchar's own (D130): pings keep counting when the exchange moves to a
+// new connection, or to HTTP mid-stream.
+
+/// 200ms of silence, 500ms more while bytes come, no note.
+fn pinged_limits() -> crate::wait::Limits {
+    crate::wait::Limits {
+        silence: Some(Duration::from_millis(200)),
+        pings_extra: Duration::from_millis(500),
+        retry: true,
+        ..Default::default()
+    }
+}
+
+/// Ping connection `n` of `script` every 20ms, once it's open.
+fn ping_connection(script: &Scripted, n: usize) {
+    let script = script.clone();
+    tokio::spawn(async move {
+        for _ in 0..250 {
+            let h = script.0.lock().unwrap().heards.get(n).cloned();
+            if let Some(h) = h {
+                h.now();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pings_on_the_connection_a_rejected_request_moves_to_still_count() {
+    let script = Scripted::new(vec![
+        reply(&[created("resp_1"), completed("resp_1")]),
+        reply(&[
+            json!({"type": "error", "error": {"code": "previous_response_not_found", "message": "gone"}}),
+        ]),
+        // Sent again on a new connection: it starts, then only pings.
+        reply(&[created("resp_2")]),
+    ]);
+    let t = script.transport();
+    let mut p = provider("https://api.openai.test/v1/");
+    p.limits = pinged_limits();
+    let mut req = request("First");
+    generate(&t, &p, &req, Route::OpenAI).await.unwrap();
+    req.messages.push(Message {
+        role: Role::Assistant,
+        parts: vec![Part::Text("One".into())],
+    });
+    req.messages.push(Message::user("Second"));
+    ping_connection(&script, 1);
+    let start = std::time::Instant::now();
+    let e = generate(&t, &p, &req, Route::OpenAI).await.unwrap_err();
+    let took = start.elapsed();
+    assert_eq!(script.opened().len(), 2);
+    assert!(
+        matches!(e, Error::Timeout(t) if t.stage == crate::wait::Stage::Silence),
+        "{e:?}"
+    );
+    assert!(
+        took >= Duration::from_millis(600),
+        "the new connection's pings were missed: {took:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_pings_on_an_http_fallback_mid_stream_still_count() {
+    // The socket closes with 1009 before any frame: the request goes over
+    // HTTP, whose server sends only `: ping` comments.
+    let script = Scripted::new(vec![Reply {
+        frames: vec![Err(WsError::new("too big", Phase::Close).code("1009"))],
+        end: true,
+    }]);
+    let t = script.transport();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 65536];
+                let _ = s.read(&mut buf).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(head.as_bytes()).await;
+                for _ in 0..250 {
+                    if s.write_all(b": ping\n\n").await.is_err() {
+                        return;
+                    }
+                    let _ = s.flush().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+        }
+    });
+    let mut p = provider(&format!("http://{addr}/v1"));
+    p.limits = pinged_limits();
+    let start = std::time::Instant::now();
+    let e = generate(&t, &p, &request("hi"), Route::OpenAI)
+        .await
+        .unwrap_err();
+    let took = start.elapsed();
+    assert!(t.on_http().await);
+    assert!(
+        matches!(e, Error::Timeout(t) if t.stage == crate::wait::Stage::Silence),
+        "{e:?}"
+    );
+    assert!(
+        took >= Duration::from_millis(600),
+        "the fallback's pings were missed: {took:?}"
     );
 }

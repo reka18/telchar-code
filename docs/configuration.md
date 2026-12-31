@@ -2065,24 +2065,37 @@ passed to it (see [Claude Agent](#claude-agent-your-claude-code-login)).
 
 | Where the provider is | First attempt's wait for headers | A re-send's | Silence in the response | Note after |
 |---|---|---|---|---|
-| The Anthropic API (`api.anthropic.com`) | 3 minutes | 10 minutes | 5 minutes | 20 seconds |
-| Another hosted provider at its own address | 5 minutes | 10 minutes | 5 minutes | 20 seconds |
-| A hosted provider through a gateway or another address | 5 minutes | 10 minutes | 5 minutes | 45 seconds |
+| The Anthropic API (`api.anthropic.com`) | 3 minutes | 10 minutes | 5 minutes for Claude, 10 for other models | 20 seconds |
+| Another hosted provider at its own address | 5 minutes | 10 minutes | 5 minutes for Claude, 10 for other models | 20 seconds |
+| A hosted provider through a gateway or another address | 5 minutes | 10 minutes | 5 minutes for Claude, 10 for other models | 45 seconds |
 | A local server ([`local`](#using-a-local-server-omlx-lm-studio-llamacpp-ollama), an oMLX cluster) | 10 minutes | none: not sent again | 10 minutes | 45 seconds |
 
 - **A first attempt** waits a second longer per 32KB of request, up to
   the re-send's wait.
 - **Silence** is time without an event of the response: text, thinking,
-  a tool call's arguments. Bytes that carry no event (keep-alive pings,
-  SSE comments, WebSocket ping frames) keep the response going too, so a
-  model that thinks for long while its provider only pings isn't cut off,
-  but for at most 5 minutes past the limit: a response of nothing but
-  pings still ends, after 10 minutes by default (15 on a local server).
+  a tool call's arguments.
+  - **Claude models** (a model id with `claude` in it, wherever it's
+    served) get Claude Code's 5 minutes: their streams send thinking or
+    pings as they go.
+  - **Other models** get 10 minutes, as does a model whose family can't
+    be told. Reasoning models, such as OpenAI's, DeepSeek's and other
+    thinking models, can think for many minutes and send nothing while
+    they do, and a response cut off is billed again when it's sent again.
+    OpenAI's own SDKs give a whole request 10 minutes by default.
+  - **Bytes that carry no event** (keep-alive pings, SSE comments,
+    WebSocket ping frames) keep the response going too, but for at most
+    5 minutes past the limit: a response of nothing but pings still ends.
 - **The note.** Once a request has had nothing back, not even a ping, for
-  20 seconds (45 through a gateway or to a local server), the session says `Waiting for
-  <provider>: nothing for 20s. Telchar stops waiting after 5m; …`, in the
-  terminal UI, `telchar run`, a headless agent's log and on the phone (a
-  `notice`). For a limit under 40 seconds it comes halfway there.
+  20 seconds (45 through a gateway or to a local server), Telchar says
+  `Waiting for <provider> · nothing for 20s · stops after 10m · check your
+  network`. It passes, as Claude Code's banner does: the terminal UI shows
+  it on the busy line beside the reply, never as an entry of its own, and
+  clears it as soon as anything comes, the request ends or fails, or the
+  turn is stopped. `telchar run` prints one line on stderr per request
+  that waits (a `notice` with `--format json`), a headless agent one line
+  in its log, and the phone and `telchar serve` get one `notice`. For a
+  limit under 40 seconds (90 where the note comes at 45) it comes halfway
+  there.
 - **Sent again once.** A request that got no headers is sent once more,
   waiting the longer limit, and so is a response that went silent before
   any of the answer arrived (thinking alone isn't the answer), within a
@@ -2092,8 +2105,8 @@ passed to it (see [Claude Agent](#claude-agent-your-claude-code-login)).
 - **Never run twice.** A response that goes silent after its text or a
   tool call started isn't sent again: the text kept so far stays in the
   session, the tool calls in it never run, and the turn ends with `The
-  response stopped arriving (nothing new for 5m). The response above may be
-  incomplete.` Send `continue` to go on.
+  response stopped arriving (nothing new for 5m). The response above may
+  be incomplete.` Send `continue` to go on.
 - **Silence after the response finished** isn't an error: the response
   is complete.
 - **Stopping.** Esc, Ctrl-C and the phone's stop end the wait at once. A
@@ -2121,7 +2134,9 @@ Change the limits on the provider, in milliseconds; `0` means no limit:
 
 `headerTimeout` is the longest wait for headers: a re-send waits that
 long, and a first attempt the lower of it and its own limit (on a local
-server, all of it). `chunkTimeout` is the longest silence.
+server, all of it). It also limits a request that isn't streamed (a
+native compaction through the provider's compaction endpoint) as a
+whole. `chunkTimeout` is the longest silence, for every model.
 
 ### Compatibility overrides
 

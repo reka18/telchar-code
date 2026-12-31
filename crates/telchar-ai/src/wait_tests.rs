@@ -539,3 +539,54 @@ async fn sse_comments_on_the_wire_keep_the_stream_alive_until_the_outer_limit() 
     assert!(took >= Duration::from_millis(850), "{took:?}");
     assert!(took < secs(5), "{took:?}");
 }
+
+#[test]
+fn claude_models_keep_five_minutes_and_others_get_ten() {
+    for id in ["claude-x", "anthropic.claude-x-v1:0", "org/Claude-X"] {
+        let l = Limits::for_model(Reach::Gateway, id, None, None);
+        assert_eq!(l.silence, Some(5 * MIN), "{id}");
+    }
+    // Another family, or one that can't be told.
+    for id in ["gpt-x", "reasoner", "m", ""] {
+        let l = Limits::for_model(Reach::Hosted, id, None, None);
+        assert_eq!(l.silence, Some(10 * MIN), "{id}");
+        assert_eq!(l.pings_extra, PINGS_EXTRA, "{id}");
+    }
+    // A setting wins either way; local servers keep their 10 minutes.
+    let l = Limits::for_model(Reach::Hosted, "gpt-x", None, Some(1_000));
+    assert_eq!(l.silence, Some(secs(1)));
+    let l = Limits::for_model(Reach::Hosted, "gpt-x", None, Some(0));
+    assert_eq!(l.silence, None);
+    let l = Limits::for_model(Reach::Local, "claude-x", None, None);
+    assert_eq!(l.silence, Some(10 * MIN));
+}
+
+#[test]
+fn the_size_is_estimated_from_what_the_request_carries() {
+    let l = hosted();
+    let tool = crate::ToolSpec {
+        name: "t".into(),
+        description: "d".repeat(64 * 1024),
+        parameters: serde_json::json!({"type": "object"}),
+        freeform: None,
+    };
+    let with_tool = Request {
+        tools: vec![tool],
+        ..Default::default()
+    };
+    assert_eq!(l.header_wait(&with_tool), Some(5 * MIN + secs(2)));
+    let result = Request {
+        messages: vec![crate::Message {
+            role: crate::Role::User,
+            parts: vec![crate::Part::ToolResult {
+                id: "c".into(),
+                name: "read".into(),
+                content: "x".repeat(96 * 1024),
+                is_error: false,
+                media: vec![],
+            }],
+        }],
+        ..Default::default()
+    };
+    assert_eq!(l.header_wait(&result), Some(5 * MIN + secs(3)));
+}

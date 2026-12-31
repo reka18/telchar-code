@@ -36,6 +36,9 @@ impl W {
     fn notices(&self) -> Vec<String> {
         self.seen.lock().unwrap().notices.clone()
     }
+    fn waits(&self) -> Vec<Option<String>> {
+        self.seen.lock().unwrap().waits.clone()
+    }
     fn retries(&self) -> usize {
         self.seen.lock().unwrap().retries.len()
     }
@@ -135,13 +138,44 @@ async fn no_headers_is_sent_again_once_and_the_resend_can_answer() {
     assert_eq!(w.requests(), 2);
     assert_eq!(w.retries(), 1);
     assert_eq!(w.last_reply(), "here at last");
+    // A passing status, cleared when the attempt failed; never a notice.
+    let waits = w.waits();
     assert!(
-        w.notices()
-            .iter()
-            .any(|n| n.starts_with("Waiting for fake: nothing for 200ms.")),
-        "{:?}",
-        w.notices()
+        waits[0]
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Waiting for fake · nothing for 200ms")),
+        "{waits:?}"
     );
+    assert_eq!(waits.last(), Some(&None), "{waits:?}");
+    assert!(w.notices().iter().all(|n| !n.starts_with("Waiting")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_in_the_middle_of_a_reply_is_one_status_cleared_by_what_comes_next() {
+    let mut w = world(json!({"headerTimeout": 0, "chunkTimeout": 2000}), false).await;
+    // Headers and half a reply, then a pause past the note (1s, halfway
+    // to the 2s limit), then the rest.
+    w.push([held(
+        &[content("```rust\nfn a")],
+        &[json!({"choices": [{"delta": {"content": "() {}\n```"}, "finish_reason": "stop"}]})],
+    )]);
+    let gate = w.script.lock().unwrap().gate.clone();
+    let (r, _) = tokio::join!(w.prompt("hi"), async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        gate.add_permits(1);
+    });
+    r.unwrap();
+    assert_eq!(w.requests(), 1);
+    assert_eq!(w.last_reply(), "```rust\nfn a() {}\n```");
+    let waits = w.waits();
+    assert_eq!(
+        waits.len(),
+        2,
+        "one status for the wait, then cleared: {waits:?}"
+    );
+    assert!(waits[0].is_some());
+    assert_eq!(waits[1], None);
+    assert!(w.notices().iter().all(|n| !n.starts_with("Waiting")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -241,7 +275,6 @@ async fn zero_waits_without_a_limit() {
     r.unwrap();
     assert_eq!(w.requests(), 1);
     assert_eq!(w.last_reply(), "slow but sure");
-    assert!(w.notices().iter().all(|n| !n.starts_with("Waiting")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
