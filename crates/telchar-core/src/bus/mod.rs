@@ -597,7 +597,7 @@ fn attr(s: &str, format: Format) -> String {
 
 /// A bus tool's answer in a UI tab that isn't on the bus now: the UI's
 /// one member is on the tab whose turn holds it (#512).
-pub const NOT_ON_BUS_NOW: &str = "This session isn't on the local bus right now: another tab's turn holds Telchar's place on it. Nothing was sent or read. Try again once that turn ends, or ask the user.";
+pub const NOT_ON_BUS_NOW: &str = "This session isn't on the local bus right now: Telchar has one place on it, which is with another of its sessions for now (a tab whose turn is running, one closing, or one with a question waiting for the user), or is only now moving to this one. Nothing was sent or read. Try again shortly, or ask the user.";
 
 #[cfg(test)]
 mod tests {

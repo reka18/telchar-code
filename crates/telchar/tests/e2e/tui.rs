@@ -3017,6 +3017,256 @@ async fn a_turn_in_a_tab_left_sends_and_waits_as_its_session() {
     );
 }
 
+/// The script lines for a bus request `run the check` that holds its turn
+/// on the gate, and `second job`, with `more`.
+fn held_request_script(more: Script) -> Script {
+    two_bus_tabs_script(
+        more.always(
+            "check",
+            M::tools().and(M::prompt("run the check")).and(M::step(0)),
+            Reply::call(
+                "shell",
+                json!({"command": "cat gate.fifo", "description": "Check"}),
+            ),
+        )
+        .always(
+            "checked",
+            M::tools().and(M::prompt("run the check")).and(M::step(1)),
+            Reply::text("Check ran."),
+        )
+        .always(
+            "second",
+            M::tools().and(M::prompt("second job")),
+            Reply::text("Second job done."),
+        )
+        .always(
+            "first",
+            M::tools().and(M::prompt("first job")),
+            Reply::text("First job done."),
+        ),
+    )
+}
+
+/// [`two_bus_tabs`] with a sender on the bus, which has sent the second
+/// tab `run the check`, whose turn holds there on the gate, and the first
+/// tab shown: the request's id, the sender and the UI.
+async fn held_in_second_tab(e: &Env) -> Option<(Ui, telchar::core::bus::Bus, String)> {
+    let mut ui = two_bus_tabs(e).await?;
+    let sender = crate::headless::member(
+        e,
+        "ses_sender",
+        Some(telchar::core::bus::SessionKind::Interactive),
+    )
+    .await;
+    let check = crate::headless::send(&sender, "second", "run the check").await;
+    ui.wait_for("Running a command").await;
+    ui.send(b"\x181").await;
+    ui.wait_on_screen("Hi there.").await;
+    ui.wait_gone("Yo there.").await;
+    Some((ui, sender, check))
+}
+
+/// The config for these tests: the shell allowed.
+fn shell_allowed(e: &Env, m: &Model) {
+    e.config(
+        &m.url,
+        json!({"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}),
+    );
+}
+
+/// #512, the review's case: a request to the second tab's session, sent
+/// while that tab's turn holds the member and the first tab is shown,
+/// isn't lost: it runs in the second tab, once, and is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_to_a_tab_left_waits_for_it() {
+    let e = Env::new();
+    let m = Model::start(held_request_script(Script::new())).await;
+    shell_allowed(&e, &m);
+    let gate = gate(&e);
+    let Some((mut ui, sender, check)) = held_in_second_tab(&e).await else {
+        return;
+    };
+    let second = crate::headless::send(&sender, "second", "second job").await;
+    open_gate(gate).await;
+    assert_eq!(
+        crate::headless::response(&sender, &check).await,
+        "Check ran."
+    );
+    ui.send(b"\x182").await;
+    ui.wait_on_screen("Second job done.").await;
+    assert_eq!(
+        crate::headless::response(&sender, &second).await,
+        "Second job done."
+    );
+    ui.wait_idle().await;
+    ui.quit().await;
+    assert_eq!(m.by("second").len(), 1, "it ran once");
+}
+
+/// #512: a cancel of a bus request whose turn runs in a tab not shown stops
+/// that turn at once, as a tailbus cancel does (#510).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_stops_a_bus_turn_in_a_tab_left() {
+    let e = Env::new();
+    let m = Model::start(held_request_script(Script::new())).await;
+    shell_allowed(&e, &m);
+    let _gate = gate(&e);
+    let Some((mut ui, sender, check)) = held_in_second_tab(&e).await else {
+        return;
+    };
+    sender.cancel(&check).await.unwrap();
+    ui.wait_for("called off its request; stopping its turn")
+        .await;
+    ui.send(b"\x182").await;
+    ui.wait_on_screen("Yo there.").await;
+    ui.wait_idle().await;
+    ui.quit().await;
+    assert!(m.by("checked").is_empty(), "the turn went on");
+}
+
+/// #512: an agent serving a request a background tab's turn sent asks now,
+/// in the tab shown, saying which tab's request it's about; the answer goes
+/// back, and that turn gets the agent's answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ask_about_a_tab_lefts_request_is_shown_now() {
+    use telchar::core::bus::{client, Kind, SessionKind};
+    let e = Env::new();
+    let m = Model::start(two_bus_tabs_script(
+        Script::new()
+            .always(
+                "hold",
+                M::tools().and(M::prompt("ask the worker")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "cat gate.fifo", "description": "Hold"}),
+                ),
+            )
+            .always(
+                "send",
+                M::tools().and(M::prompt("ask the worker")).and(M::step(1)),
+                Reply::call("bus_send", json!({"to": "worker", "body": "deploy it"})),
+            )
+            .always(
+                "wait",
+                M::tools().and(M::prompt("ask the worker")).and(M::step(2)),
+                Reply::call("bus_wait", json!({"timeout": 30})),
+            )
+            .always(
+                "report",
+                M::tools().and(M::prompt("ask the worker")).and(M::step(3)),
+                Reply::text("The worker answered."),
+            ),
+    ))
+    .await;
+    shell_allowed(&e, &m);
+    let gate = gate(&e);
+    let Some(mut ui) = two_bus_tabs(&e).await else {
+        return;
+    };
+    let worker = crate::headless::member(&e, "ses_worker", Some(SessionKind::Headless)).await;
+    worker
+        .update(client::Change {
+            name: Some("worker".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut rx = worker.incoming().unwrap();
+    let serving = tokio::spawn(async move {
+        let r = loop {
+            let r = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("the request in time")
+                .expect("open");
+            if r.kind == Kind::Request {
+                break r;
+            }
+        };
+        let body = json!({"type": "permission", "action": "shell",
+                          "resources": ["make deploy"], "title": "Run make deploy"});
+        let sent = worker
+            .send("", Kind::Ask, &body.to_string(), Some(&r.id), 0)
+            .await
+            .unwrap();
+        let ask = sent[0]["id"].as_str().unwrap().to_string();
+        let answer = worker
+            .wait(Duration::from_secs(60), Some(&ask))
+            .await
+            .expect("an answer to the ask");
+        worker
+            .send("", Kind::Response, "deployed", Some(&r.id), 0)
+            .await
+            .unwrap();
+        worker.ack(&r.id).await.unwrap();
+        answer.body
+    });
+    ui.send(b"ask the worker\r").await;
+    ui.wait_for("Running a command").await;
+    ui.send(b"\x181").await;
+    ui.wait_on_screen("Hi there.").await;
+    ui.wait_gone("Yo there.").await;
+    open_gate(gate).await;
+    ui.wait_for("asks you something about the request, for tab")
+        .await;
+    ui.wait_for("Run make deploy").await;
+    ui.send(b"\r").await;
+    let answer = tokio::time::timeout(Duration::from_secs(60), serving)
+        .await
+        .expect("the worker done in time")
+        .unwrap();
+    assert!(answer.contains("once"), "{answer}");
+    ui.wait_on_screen("•").await;
+    ui.quit().await;
+    let reported = m.by("report");
+    assert_eq!(reported.len(), 1, "the turn ended once");
+    let results = crate::model::results(&reported[0]);
+    assert!(
+        results.iter().any(|r| r.contains("deployed")),
+        "{results:?}"
+    );
+}
+
+/// #512: a request waiting for a tab that is then closed goes back to the
+/// bus, and comes again with its session: reopened, the tab runs it, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_for_a_closed_tab_comes_again_with_it() {
+    let e = Env::new();
+    let m = Model::start(held_request_script(Script::new())).await;
+    shell_allowed(&e, &m);
+    let _gate = gate(&e);
+    let Some((mut ui, sender, check)) = held_in_second_tab(&e).await else {
+        return;
+    };
+    let second = crate::headless::send(&sender, "second", "second job").await;
+    // Back to the second tab, and close it (Ctrl+X 2, Ctrl+X w): its turn
+    // stops, and its request is told so.
+    ui.send(b"\x182").await;
+    ui.wait_on_screen("Yo there.").await;
+    ui.send(b"\x18w").await;
+    ui.wait_on_screen("Hi there.").await;
+    assert_eq!(
+        crate::headless::response(&sender, &check).await,
+        "The session's user stopped this request before it finished."
+    );
+    // The bus is on the first tab once the closed tab's turn has stopped:
+    // a request to it is answered.
+    assert_eq!(
+        crate::headless::request(&sender, "first", "first job").await,
+        "First job done."
+    );
+    ui.wait_idle().await;
+    // Reopen it (Ctrl+X Shift+T): the request waiting for it runs there.
+    ui.send(b"\x18T").await;
+    ui.wait_on_screen("Second job done.").await;
+    assert_eq!(
+        crate::headless::response(&sender, &second).await,
+        "Second job done."
+    );
+    ui.wait_idle().await;
+    ui.quit().await;
+    assert_eq!(m.by("second").len(), 1, "it ran once");
+}
+
 /// A member named `worker` that answers `n` requests with "answer to
 /// BODY", then writes `ready` (#407, #410).
 async fn bus_worker(e: &Env, n: usize, ready: std::path::PathBuf) -> tokio::task::JoinHandle<()> {

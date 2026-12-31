@@ -218,6 +218,9 @@ pub enum Ev {
     /// The sender of tailbus request (id) cancelled it: sent to the tab
     /// whose turn serves it, which stops that turn (#510).
     TailbusCalledOff(String),
+    /// The sender of local bus request (id) cancelled it: sent to the tab
+    /// whose turn serves it, which stops that turn (#512).
+    BusCalledOff(String),
     /// A background command of the idle session finished (or none runs any more).
     Background,
     /// An event of the session in this tab (see `tabs_host`).

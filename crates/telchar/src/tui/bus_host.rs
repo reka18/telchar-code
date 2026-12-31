@@ -80,12 +80,8 @@ impl Runner {
             });
         }
         // The UI's calls for its member, one after another (#512).
-        let (q, mut jobs) = tokio::sync::mpsc::unbounded_channel::<BusJob>();
-        tokio::spawn(async move {
-            while let Some(job) = jobs.recv().await {
-                job.await;
-            }
-        });
+        let (q, jobs) = tokio::sync::mpsc::unbounded_channel::<BusJob>();
+        tokio::spawn(run_jobs(jobs));
         self.bus_ops = Some(q);
         self.bus = Some(b.clone());
         if let Some(s) = self.session.as_mut() {
@@ -161,6 +157,7 @@ impl Runner {
         let Some(current) = self.bus_on() else { return };
         if current == target {
             self.bus_pending = false;
+            self.bus_adopt();
             let Some(d) = details else { return };
             let key = d.key(&target);
             if self.bus_seen.as_ref() == Some(&key) {
@@ -183,9 +180,9 @@ impl Runner {
             return;
         }
         self.bus_pending = false;
-        // Requests waiting for the last session stay for it.
-        self.bus_queue.clear();
-        self.app.bus_waiting = 0;
+        // What waits for the last session goes back to the bus's mailbox,
+        // and comes again when the member is on that session again.
+        self.bus_hand_back_all();
         let change = match details {
             Some(d) => {
                 self.bus_seen = Some(d.key(&target));
@@ -203,6 +200,20 @@ impl Runner {
         self.bus_spawn(async move {
             let _ = b.update(change).await;
         });
+    }
+
+    /// The UI closes: wait a moment for the calls still queued for its
+    /// member (answers, acknowledgements) to go (#512).
+    pub(super) async fn bus_drain(&self) {
+        let Some(q) = &self.bus_ops else { return };
+        let (done, gone) = tokio::sync::oneshot::channel();
+        if q.send(Box::pin(async move {
+            let _ = done.send(());
+        }))
+        .is_ok()
+        {
+            let _ = tokio::time::timeout(JOB_DRAIN, gone).await;
+        }
     }
 
     /// Run `f`, a call the UI makes for its member, after every one before
@@ -227,9 +238,20 @@ impl Runner {
     }
 
     /// A message from another session.
+    ///
+    /// The member is on one session at a time, the tab shown's or one a
+    /// background tab's turn holds (#512). One for the session it's on is
+    /// taken: for the tab shown, as ever; for a background tab, kept for
+    /// it until it's shown, except what can't wait (a cancel stops the
+    /// turn serving its request, an ask is shown now, a progress note
+    /// said). One for any other session (the member moved since, or its
+    /// tab closed) is handed back to the bus, which delivers it again
+    /// when the member is on that session again.
     pub(super) fn on_bus(&mut self, m: Message) {
-        if m.to != self.session_id {
-            // For a session no longer shown: it comes back when that one is.
+        let on = self.bus_on();
+        let left = m.to != self.session_id;
+        if on.as_deref() != Some(m.to.as_str()) || (left && !self.tab_open(&m.to)) {
+            self.bus_hand_back(&m.id);
             return;
         }
         // Copies of replies the model read don't count toward the cap.
@@ -240,8 +262,9 @@ impl Runner {
         match m.kind {
             Kind::Progress => {
                 let first = m.body.lines().next().unwrap_or("").to_string();
+                let tab = self.bus_tab_label(&m.to, left);
                 self.app
-                    .notice(format!("⇄ {} (progress): {first}", m.from_name));
+                    .notice(format!("⇄ {} (progress{tab}): {first}", m.from_name));
                 if let Some(b) = self.bus.clone() {
                     let id = m.id.clone();
                     self.bus_spawn(async move {
@@ -249,17 +272,32 @@ impl Runner {
                     });
                 }
             }
-            Kind::Ask => self.show_bus_ask(m),
+            Kind::Ask => self.show_bus_ask(m, left),
             Kind::Cancel => {
                 // A request its sender called off: dropped if it's still
-                // waiting here. (A turn already serving it goes on.)
+                // waiting here; a turn serving it stops, in whichever tab
+                // runs it, as tailbus's does (#510, #512). Not answered:
+                // the cancel answered it.
                 let id = m.reply_to.clone().unwrap_or_default();
-                let before = self.bus_queue.len();
+                let before = self.bus_queue.len() + self.bus_kept.len();
                 self.bus_queue.retain(|(_, q)| q.id != id);
+                self.bus_kept.retain(|(_, q)| q.id != id);
                 self.app.bus_waiting = self.bus_queue.len();
-                if self.bus_queue.len() != before {
+                if self.bus_queue.len() + self.bus_kept.len() != before {
                     self.app
                         .notice(format!("⇄ {} called off its request", m.from_name));
+                }
+                if let Some((session, _)) = self.bus_running.as_ref().filter(|(_, r)| r.id == id) {
+                    self.tailbus_answered.insert(&bus::Transport, &id);
+                    self.app.notice(format!(
+                        "⇄ {} called off its request; stopping its turn",
+                        m.from_name
+                    ));
+                    if *session == self.session_id {
+                        let _ = self.tx.send(Ev::BusCalledOff(id.clone()));
+                    } else if let Some(tx) = &self.bus_running_tx {
+                        let _ = tx.send(Ev::BusCalledOff(id.clone()));
+                    }
                 }
                 if let Some(b) = self.bus.clone() {
                     let ids = [m.id.clone(), id];
@@ -291,6 +329,7 @@ impl Runner {
             }
             Kind::Request | Kind::Response => {
                 if self.bus_queue.iter().any(|(_, q)| q.id == m.id)
+                    || self.bus_kept.iter().any(|(_, q)| q.id == m.id)
                     || self.bus_running.as_ref().is_some_and(|(_, r)| r.id == m.id)
                 {
                     return;
@@ -337,10 +376,77 @@ impl Runner {
                     return;
                 }
                 let n = self.relayed_arrived();
+                if left {
+                    // For the background tab whose turn holds the member:
+                    // it waits for that tab (#512).
+                    self.bus_kept.push_back((n, m));
+                    return;
+                }
                 self.bus_queue.push_back((n, m));
                 self.app.bus_waiting = self.bus_queue.len();
                 self.relayed_next();
             }
+        }
+    }
+
+    /// Hand message `id` back to the bus (#512): not acknowledged, and
+    /// forgotten as seen, so the broker's next delivery of it, once the
+    /// member is on its session again, is taken.
+    fn bus_hand_back(&self, id: &str) {
+        if let Some(b) = &self.bus {
+            b.forget(id);
+        }
+    }
+
+    /// The member leaves its session (#512): every message waiting for it
+    /// here goes back to the bus.
+    fn bus_hand_back_all(&mut self) {
+        let queue = std::mem::take(&mut self.bus_queue);
+        let kept = std::mem::take(&mut self.bus_kept);
+        for (_, m) in queue.iter().chain(kept.iter()) {
+            self.bus_hand_back(&m.id);
+        }
+        self.app.bus_waiting = 0;
+    }
+
+    /// The tab of the session the member is on is shown (#512): what was
+    /// kept for it while it was in the background waits in its queue now,
+    /// in the order it came.
+    fn bus_adopt(&mut self) {
+        if self.bus_kept.is_empty() {
+            return;
+        }
+        let mut all: Vec<_> = std::mem::take(&mut self.bus_queue).into();
+        all.extend(std::mem::take(&mut self.bus_kept));
+        all.sort_by_key(|(n, _)| *n);
+        self.bus_queue = all.into();
+        self.app.bus_waiting = self.bus_queue.len();
+    }
+
+    /// ` for tab "TITLE"`, when `left` (the message is for a background
+    /// tab's session), else nothing.
+    fn bus_tab_label(&self, session: &str, left: bool) -> String {
+        if !left {
+            return String::new();
+        }
+        let title = self
+            .tab_title(session)
+            .unwrap_or_else(|| super::tabs::NEW_SESSION_TITLE.to_string());
+        format!(", for tab \"{}\"", super::display_safe(&title))
+    }
+
+    /// The sender of bus request `id`, served by the shown tab's turn,
+    /// cancelled it: that turn stops (#512). Not answered.
+    pub(super) async fn bus_called_off(&mut self, id: &str) {
+        if self
+            .bus_running
+            .as_ref()
+            .is_some_and(|(s, r)| r.id == id && *s == self.session_id)
+        {
+            self.bus_running = None;
+            self.app.relayed_from = None;
+            self.bus_busy(false);
+            self.interrupt().await;
         }
     }
 
@@ -370,10 +476,18 @@ impl Runner {
     /// questioner (on a phone with control of it too), whatever this
     /// session is doing, and the answer sent back. Nothing is saved as a
     /// rule here.
-    fn show_bus_ask(&mut self, m: Message) {
+    /// One about a background tab's request (`left`) is shown now, in the
+    /// tab shown, saying which tab's request it's about (#512).
+    fn show_bus_ask(&mut self, m: Message, left: bool) {
         let Some(b) = self.bus.clone() else { return };
+        let about = if left {
+            let tab = self.bus_tab_label(&m.to, true);
+            format!("the request{tab}")
+        } else {
+            "your request".to_string()
+        };
         self.app.notice(format!(
-            "⇄ {} asks you something about your request",
+            "⇄ {} asks you something about {about}",
             m.from_name
         ));
         self.bus_asked
@@ -456,6 +570,7 @@ impl Runner {
         self.app.start_turn();
         self.app.relayed_from = Some(m.from_name.clone());
         self.bus_running = Some((self.session_id.clone(), m.clone()));
+        self.bus_running_tx = Some(self.tx.clone());
         self.bus_busy(true);
         let tap = self.remote_start(bus::relayed(&m).origin(), Some(&m.body));
         s.set_typed(&m.body);
@@ -673,6 +788,38 @@ impl Runner {
 /// A call the UI makes for its member ([`Runner::bus_spawn`]).
 pub(super) type BusJob = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
+/// How long one of the UI's calls for its member may take: two of the
+/// client's calls (an answer and its acknowledgement), each given up after
+/// 10 seconds.
+const JOB_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// How long each may take once one ran out of time, until one finishes in
+/// time again: a broker that stopped answering doesn't make every move
+/// waiting behind it take the full wait.
+const JOB_WAIT_SLOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long closing waits for the calls still queued.
+const JOB_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Run the UI's calls for its member one after another (#512). Each runs on
+/// a task of its own, so one that panics ends only itself; one that runs
+/// out of time is stopped, and the next ones get less time until one
+/// finishes in time.
+async fn run_jobs(mut jobs: tokio::sync::mpsc::UnboundedReceiver<BusJob>) {
+    let mut slow = false;
+    while let Some(job) = jobs.recv().await {
+        let wait = if slow { JOB_WAIT_SLOW } else { JOB_WAIT };
+        let mut task = tokio::spawn(job);
+        match tokio::time::timeout(wait, &mut task).await {
+            Ok(_) => slow = false,
+            Err(_) => {
+                task.abort();
+                slow = true;
+            }
+        }
+    }
+}
+
 /// What `/bus name` says in a tab that isn't on the bus now (#512).
 const NOT_ON_BUS_TAB: &str =
     "⇄ This tab isn't on the bus right now: another tab's turn holds Telchar's place on it. Its messages wait until that turn ends.";
@@ -725,6 +872,45 @@ fn unknown(verb: &str) -> String {
         "⇄ /bus has no {:?} command.\n{HELP}",
         super::view::display_safe(verb)
     )
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::{run_jobs, BusJob, JOB_WAIT, JOB_WAIT_SLOW};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn job(f: impl std::future::Future<Output = ()> + Send + 'static) -> BusJob {
+        Box::pin(f)
+    }
+
+    /// #512: a call that panics ends only itself, and one that never
+    /// returns is stopped: those after it still run, in order, and a run
+    /// of them that time out takes the short wait each, not the long one.
+    #[tokio::test(start_paused = true)]
+    async fn the_queue_outlives_a_panic_and_a_wedged_broker() {
+        let (q, jobs) = tokio::sync::mpsc::unbounded_channel::<BusJob>();
+        let worker = tokio::spawn(run_jobs(jobs));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let start = tokio::time::Instant::now();
+        q.send(job(async { panic!("a job that panics") })).unwrap();
+        for _ in 0..3 {
+            q.send(job(std::future::pending())).unwrap();
+        }
+        let (done, gone) = tokio::sync::oneshot::channel();
+        let r = ran.clone();
+        q.send(job(async move {
+            r.fetch_add(1, Ordering::SeqCst);
+            let _ = done.send(());
+        }))
+        .unwrap();
+        gone.await.unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        // One long wait, then the short one for each of the other two.
+        assert_eq!(start.elapsed(), JOB_WAIT + JOB_WAIT_SLOW * 2);
+        drop(q);
+        worker.await.unwrap();
+    }
 }
 
 #[cfg(test)]

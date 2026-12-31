@@ -297,6 +297,11 @@ struct Runner {
     /// Closed tabs whose turn is still stopping: the member stays on such
     /// a session until it has (#512).
     bus_closing: std::collections::HashSet<String>,
+    /// Messages for the background tab whose turn holds the member, kept
+    /// for it until it's shown (#512).
+    bus_kept: std::collections::VecDeque<(u64, telchar_core::bus::Message)>,
+    /// The channel of the tab running `bus_running`'s turn.
+    bus_running_tx: Option<UnboundedSender<Ev>>,
     /// The name this UI holds on tailbus (D91, see `tailbus_host`), when
     /// tailbus's launcher started it.
     tailbus_agent: Option<String>,
@@ -964,7 +969,7 @@ impl Runner {
     /// Messages from other agents waiting for a turn, over every
     /// transport.
     fn relayed_waiting(&self) -> usize {
-        self.bus_queue.len() + self.tailbus_queue.len()
+        self.bus_queue.len() + self.bus_kept.len() + self.tailbus_queue.len()
     }
 
     /// The next place in the arrival order of messages from other agents.
@@ -3168,6 +3173,7 @@ impl Runner {
             }
             Ev::Stopped => self.stopped(),
             Ev::TailbusCalledOff(id) => self.tailbus_called_off(&id).await,
+            Ev::BusCalledOff(id) => self.bus_called_off(&id).await,
             // Acted on by `watch_background` before the next redraw.
             Ev::Background => {}
             Ev::Done { result, session } => {
@@ -3882,6 +3888,8 @@ async fn run_in(
         bus_ops: None,
         bus_pending: false,
         bus_closing: Default::default(),
+        bus_kept: Default::default(),
+        bus_running_tx: None,
         tailbus_agent: None,
         tailbus_model: None,
         tailbus_server: None,
@@ -4223,6 +4231,8 @@ async fn run_in(
     } else {
         tokio::join!(r.tailbus_cut_off(), drain);
     }
+    // The local bus's answers and acknowledgements still queued (#512).
+    r.bus_drain().await;
     kept.queue = std::mem::take(&mut r.tailbus_queue);
     kept.seen = std::mem::take(&mut r.tailbus_seen);
     kept.seq = r.relayed_seq;

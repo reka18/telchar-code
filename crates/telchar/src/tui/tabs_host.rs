@@ -986,6 +986,20 @@ impl Runner {
         self.select(at, true);
     }
 
+    /// Whether a tab is open on `session` (#512).
+    pub(super) fn tab_open(&self, session: &str) -> bool {
+        self.tabs.index_of(session).is_some()
+    }
+
+    /// The title of the tab open on `session`, if it has one.
+    pub(super) fn tab_title(&self, session: &str) -> Option<String> {
+        let e = &self.tabs.entries[self.tabs.index_of(session)?];
+        match &e.state {
+            State::Live(s) => s.app.header.title.clone().or_else(|| e.tab.title.clone()),
+            _ => e.tab.title.clone(),
+        }
+    }
+
     /// A note for the session picker: the session is open in a tab.
     pub(super) fn tab_note(&self, session: &str) -> &'static str {
         if self.tabs.on() && self.tabs.index_of(session).is_some() {

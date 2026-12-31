@@ -43,7 +43,14 @@ Who joins:
   agent's question shown to you, until you answer it. Meanwhile the tab
   on screen isn't on the bus: messages to it wait in the mailbox and
   come once the turn ends, however long it runs, and a turn there that
-  uses the bus is told so and sends nothing (#512).
+  uses the bus is told so and sends nothing. Messages that come for the
+  tab in the background meanwhile are kept for it, and start when you
+  switch back to it: an agent's question about one of its requests is
+  shown at once, in the tab on screen, saying which tab's request it's
+  about; a progress note is shown there too; and a cancel of the
+  request its turn serves stops that turn. If you close that tab, what
+  was kept for it goes back to the mailbox, and comes again when its
+  session is open again (#512).
 - **`telchar run`**, if a broker is already running. It can send and wait
   for replies, but takes no requests: they wait for the session to be
   opened in the UI. A run never starts a broker, and a run with `--tools`
@@ -246,7 +253,9 @@ can't send them with `bus_send`, and `bus_wait` never returns them.
   `bus_wait` timing out calls nothing off. The UI sends a cancel only for
   requests to headless agents. A session that isn't one (the interactive
   UI) and gets a cancel drops the request if it's still waiting to start,
-  but a turn already serving it goes on.
+  and stops a turn already serving it, in whichever tab runs it, as a
+  tailbus cancel does; the request isn't answered, since the cancel
+  answered it (#512).
 
 The sender shows an ask with its own permission prompt or question
 carousel (and on a phone with control of it), whatever it's doing; how

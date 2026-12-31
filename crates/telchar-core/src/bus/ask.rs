@@ -777,10 +777,10 @@ enum Open {
 #[derive(Default)]
 pub struct Asked {
     open: Mutex<HashMap<String, Open>>,
-    /// Asks answered whose answer is still being sent: open until it's
-    /// gone, so a UI doesn't move its member off the session asked first
+    /// Asks from the moment they're taken to show until their answer has
+    /// gone: a UI doesn't move its member off the session asked meanwhile
     /// (#512).
-    sending: std::sync::atomic::AtomicUsize,
+    live: std::sync::atomic::AtomicUsize,
     /// Asks answered here lately, newest last, so the agent can still
     /// take an answer back ([`Asked::revoke`], #245).
     given: Mutex<std::collections::VecDeque<(String, Open)>>,
@@ -851,9 +851,14 @@ impl Asked {
         questioner: Option<Arc<dyn Questioner>>,
     ) {
         let handle = tokio::runtime::Handle::current();
+        // Counted before anything else, so the UI holds its member on the
+        // session asked from now until the answer has gone (#512).
+        self.live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let Some(body) = shown(&m) else {
+            let me = self.clone();
             handle.spawn(async move {
                 decline(&bus, &m, "this Telchar couldn't read the ask").await;
+                me.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             });
             return;
         };
@@ -920,7 +925,6 @@ impl Asked {
                     }
                 },
             };
-            me.sending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let open = me.open.lock().unwrap().remove(&m.id);
             // Kept while the answer may still be taken back (#245).
             if let (Some(o), Some(_)) = (open, &answer) {
@@ -938,7 +942,7 @@ impl Asked {
                 }
                 let _ = bus.ack(&m.id).await;
             });
-            me.sending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            me.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
@@ -1003,10 +1007,10 @@ impl Asked {
         Some(why)
     }
 
-    /// How many asks are shown now, or answered with the answer still
-    /// being sent.
+    /// How many asks are shown now, about to be, or answered with the
+    /// answer still being sent.
     pub fn open(&self) -> usize {
-        self.open.lock().unwrap().len() + self.sending.load(std::sync::atomic::Ordering::SeqCst)
+        self.live.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
