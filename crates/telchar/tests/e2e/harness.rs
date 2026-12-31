@@ -7,6 +7,10 @@
 //! `TELCHAR_DB` pointing into the temp folder, and in its own session
 //! (`setsid`), so it has no controlling terminal and can never open
 //! `/dev/tty` to ask the person running the tests.
+//!
+//! A test that fails while its world is alive (a wait that timed out, an
+//! assertion) prints [`Env::report`] as the world goes: what its model
+//! servers received and when, and what its session store holds (#498).
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -84,6 +88,10 @@ impl Out {
 
 pub struct Env {
     _tmp: tempfile::TempDir,
+    /// When the world was made: the report's times count from here.
+    pub started: std::time::Instant,
+    /// The same moment as a Unix time in milliseconds, for the store's.
+    started_ms: i64,
     pub root: PathBuf,
     pub home: PathBuf,
     pub project: PathBuf,
@@ -99,6 +107,8 @@ impl Env {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let e = Env {
+            started: std::time::Instant::now(),
+            started_ms: unix_ms(),
             home: root.join("home"),
             project: root.join("project"),
             config_dir: root.join("config"),
@@ -322,6 +332,175 @@ impl Env {
                     .to_string()
             })
             .collect()
+    }
+}
+
+impl Drop for Env {
+    /// A world whose test is failing prints [`Env::report`], so a wait
+    /// that timed out on a CI runner says whether the model was asked at
+    /// all and what Telchar recorded. A passing test pays nothing.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}", self.report());
+        }
+    }
+}
+
+impl Env {
+    /// What happened in this world, for a failing test's log: every
+    /// request its model servers (those `telchar.json` names) received,
+    /// with its time since the world was made, then each session in the
+    /// store with its last records and any lease on it. Never an
+    /// environment variable, a header or a key; long parts are cut short.
+    /// It never waits on a store another process holds for more than a
+    /// second.
+    pub fn report(&self) -> String {
+        let config =
+            std::fs::read_to_string(self.config_dir.join("telchar.json")).unwrap_or_default();
+        format!(
+            "=== e2e report, times since the test's world was made ({:.2}s ago)\n\
+             --- model requests:\n{}\
+             --- sessions in the store:\n{}\
+             === end of e2e report",
+            self.started.elapsed().as_secs_f64(),
+            crate::model::requests_report(&config, self.started),
+            sessions_report(&self.db, self.started_ms),
+        )
+    }
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// The most sessions, and records per session, [`sessions_report`] shows.
+const REPORT_SESSIONS: usize = 6;
+const REPORT_RECORDS: usize = 25;
+
+/// The sessions in the store at `db`, read only, each with its leases and
+/// its last records (time since `since_ms`, kind, and for a message its
+/// role, part types and text cut short).
+fn sessions_report(db: &Path, since_ms: i64) -> String {
+    match read_sessions(db, since_ms) {
+        Ok(text) => text,
+        Err(e) => format!("  (could not read the store: {e})\n"),
+    }
+}
+
+fn read_sessions(db: &Path, since_ms: i64) -> rusqlite::Result<String> {
+    if !db.exists() {
+        return Ok("  (no store: nothing was saved)\n".into());
+    }
+    let at = |ms: i64| format!("{:+8.2}s", (ms - since_ms) as f64 / 1000.0);
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(1))?;
+    let mut sessions = conn
+        .prepare("SELECT id, directory, title, created, updated FROM session ORDER BY created")?;
+    let sessions: Vec<(String, String, Option<String>, i64, i64)> = sessions
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if sessions.is_empty() {
+        return Ok("  (none)\n".into());
+    }
+    let mut out = String::new();
+    let skip = sessions.len().saturating_sub(REPORT_SESSIONS);
+    if skip > 0 {
+        out.push_str(&format!("  ... {skip} older session(s) left out ...\n"));
+    }
+    for (id, dir, title, created, updated) in &sessions[skip..] {
+        let folder = Path::new(dir)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "  session {id} in {folder:?}, title {:?}, created {}, updated {}\n",
+            title.as_deref().unwrap_or("-"),
+            at(*created),
+            at(*updated),
+        ));
+        // The lease table exists only once something took a lease.
+        if let Ok(mut leases) =
+            conn.prepare("SELECT holder, expires FROM session_lease WHERE session_id = ?1")
+        {
+            let leases = leases
+                .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (holder, expires) in leases {
+                out.push_str(&format!(
+                    "    lease held by {:?}, expires {}\n",
+                    crate::model::cut(&holder),
+                    at(expires)
+                ));
+            }
+        }
+        let mut records = conn.prepare(
+            "SELECT seq, created, body FROM record WHERE session_id = ?1 \
+             ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let mut records: Vec<(i64, i64, String)> = records
+            .query_map(rusqlite::params![id, REPORT_RECORDS as i64 + 1], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if records.len() > REPORT_RECORDS {
+            records.truncate(REPORT_RECORDS);
+            out.push_str("    ... older records left out ...\n");
+        }
+        if records.is_empty() {
+            out.push_str("    (no records)\n");
+        }
+        for (seq, created, body) in records.iter().rev() {
+            out.push_str(&format!(
+                "    {}  #{seq} {}\n",
+                at(*created),
+                record_line(body)
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// A stored record in a few words: its kind, and for a message its role,
+/// its parts' types and its text cut short.
+fn record_line(body: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return "(unreadable)".into();
+    };
+    let kind = v["kind"].as_str().unwrap_or("?").to_string();
+    match kind.as_str() {
+        "message" => {
+            let m = &v["message"];
+            let parts = m["parts"].as_array().cloned().unwrap_or_default();
+            let types: Vec<&str> = parts.iter().filter_map(|p| p["type"].as_str()).collect();
+            let text: String = parts
+                .iter()
+                .filter(|p| p["type"] == "text")
+                .filter_map(|p| p["data"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "message {} [{}] {:?}",
+                m["role"].as_str().unwrap_or("?"),
+                types.join(", "),
+                crate::model::cut(&text)
+            )
+        }
+        "step" => format!("step {}", v["usage"]),
+        "tool" => format!(
+            "tool {} {}ms{}",
+            v["name"].as_str().unwrap_or("?"),
+            v["ms"],
+            if v["error"] == true { " (failed)" } else { "" }
+        ),
+        _ => kind,
     }
 }
 

@@ -19,7 +19,8 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 /// A predicate over a request body.
 #[derive(Clone)]
@@ -297,6 +298,8 @@ pub struct Seen {
     pub rule: Option<String>,
     /// The request's headers, names lowercased.
     pub headers: Vec<(String, String)>,
+    /// When it arrived, for [`requests_report`].
+    pub at: Instant,
 }
 
 #[derive(Default)]
@@ -354,6 +357,7 @@ async fn chat(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    let at = Instant::now();
     let headers: Vec<(String, String)> = headers
         .iter()
         .map(|(k, v)| {
@@ -387,6 +391,7 @@ async fn chat(
             body,
             rule: rule.as_ref().map(|r| r.0.clone()),
             headers,
+            at,
         });
         rule.map(|r| r.1)
     };
@@ -412,10 +417,12 @@ impl Model {
             .route("/v1/chat/completions", post(chat))
             .with_state(state.clone());
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        Model {
-            url: format!("http://{addr}/v1"),
-            state,
-        }
+        let url = format!("http://{addr}/v1");
+        let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+        servers.retain(|(_, s)| s.strong_count() > 0);
+        servers.push((url.clone(), Arc::downgrade(&state)));
+        drop(servers);
+        Model { url, state }
     }
 
     /// Add a rule ahead of the others, once the script is running: for a
@@ -504,5 +511,87 @@ impl Model {
             "unused rules: {:?}",
             self.unused()
         );
+    }
+}
+
+/// Every model server this process started, by base URL, so a failing
+/// test's world can find the ones its config names ([`requests_report`])
+/// without each test handing its model over.
+static SERVERS: Mutex<Vec<(String, Weak<Mutex<State>>)>> = Mutex::new(Vec::new());
+
+/// The most requests a report lists: the first ones and the last ones.
+const REPORT_REQUESTS: usize = 30;
+
+/// What the model servers named in `config` (a config file's text)
+/// received, one line per request with its time since `since`, the rule
+/// that answered it and the request's shape, for a failing test's log
+/// (#498). Only a request's prompt and last message, cut short, are shown:
+/// never its headers (the API key) or the rest of its body.
+pub fn requests_report(config: &str, since: Instant) -> String {
+    let servers: Vec<(String, Arc<Mutex<State>>)> = SERVERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(url, _)| config.contains(url.as_str()))
+        .filter_map(|(url, s)| Some((url.clone(), s.upgrade()?)))
+        .collect();
+    if servers.is_empty() {
+        return "no scripted model server is named in the config\n".into();
+    }
+    let mut out = String::new();
+    for (url, state) in servers {
+        // A matcher that panicked in the server poisons the lock; what it
+        // recorded is still worth showing.
+        let seen = state.lock().unwrap_or_else(|e| e.into_inner()).seen.clone();
+        let addr = url.trim_start_matches("http://").trim_end_matches("/v1");
+        out.push_str(&format!("model server {addr}: {} request(s)\n", seen.len()));
+        let skip = seen.len().saturating_sub(REPORT_REQUESTS);
+        for (i, s) in seen.iter().enumerate() {
+            if skip > 0 && i == REPORT_REQUESTS / 2 {
+                out.push_str(&format!("  ... {skip} more ...\n"));
+            }
+            if skip > 0 && i >= REPORT_REQUESTS / 2 && i < REPORT_REQUESTS / 2 + skip {
+                continue;
+            }
+            out.push_str(&format!("  {}\n", request_line(s, since)));
+        }
+    }
+    out
+}
+
+/// One request of [`requests_report`].
+fn request_line(s: &Seen, since: Instant) -> String {
+    let at = match s.at.checked_duration_since(since) {
+        Some(d) => format!("+{:7.2}s", d.as_secs_f64()),
+        None => format!("-{:7.2}s", (since - s.at).as_secs_f64()),
+    };
+    let kind = if M::title().0(&s.body) {
+        "title"
+    } else if s.body.get("tools").is_some() {
+        "step"
+    } else {
+        "other"
+    };
+    let rule = match &s.rule {
+        Some(r) => format!("answered by {r:?}"),
+        None => "UNSCRIPTED (400)".into(),
+    };
+    let last = messages(&s.body).last();
+    format!(
+        "{at}  {kind:5}  {rule}; {} message(s), prompt {:?}, last ({}) {:?}",
+        messages(&s.body).len(),
+        cut(&prompt(&s.body)),
+        last.and_then(|m| m["role"].as_str()).unwrap_or("-"),
+        cut(&last.map(content).unwrap_or_default()),
+    )
+}
+
+/// `text` on one line, at most 80 characters.
+pub fn cut(text: &str) -> String {
+    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > 80 {
+        format!("{}…", one.chars().take(80).collect::<String>())
+    } else {
+        one
     }
 }
