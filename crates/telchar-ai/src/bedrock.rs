@@ -1175,13 +1175,18 @@ pub fn decode_all(bytes: &[u8]) -> Result<Vec<Event>, Error> {
 
 fn drive(resp: reqwest::Response) -> EventStream {
     use futures_util::StreamExt;
+    // Bytes count as activity for the watchdog (D130).
+    let heard = crate::wait::Heard::current();
     async_stream::stream! {
         let mut bytes = resp.bytes_stream();
         let mut framer = Framer::default();
         let mut state = State::default();
         while let Some(chunk) = bytes.next().await {
             let chunk = match chunk {
-                Ok(c) => c,
+                Ok(c) => {
+                    if let Some(h) = &heard { h.now(); }
+                    c
+                }
                 Err(e) => { yield Err(Error::from(e)); return; }
             };
             let messages = match framer.push(&chunk) {

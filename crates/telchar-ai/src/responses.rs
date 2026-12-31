@@ -1486,11 +1486,12 @@ pub(crate) async fn compact_trigger(
     client: &reqwest::Client,
     req: &Request,
 ) -> Result<crate::Compacted, Error> {
+    let heard = crate::wait::Heard::default();
     let stream = p
         .limits
-        .headers(req, stream_trigger(p, client, req))
+        .headers(req, heard.clone().scope(stream_trigger(p, client, req)))
         .await?;
-    let r = crate::assemble(p.limits.watch(stream), |_| {})
+    let r = crate::assemble(p.limits.watch_heard(stream, Some(heard)), |_| {})
         .await
         .map_err(|f| f.error)?;
     trigger_window(r)

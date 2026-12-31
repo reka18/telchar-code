@@ -163,11 +163,11 @@ fn the_errors_say_what_happened() {
     );
     assert_eq!(
         Error::Timeout(t(Stage::Silence, false)).to_string(),
-        "The response stalled before a response was produced (no data for 5m)."
+        "The response stalled before a response was produced (nothing new for 5m)."
     );
     assert_eq!(
         Error::Timeout(t(Stage::Silence, true)).to_string(),
-        "The response stopped arriving (no data for 5m). The response above may be incomplete."
+        "The response stopped arriving (nothing new for 5m). The response above may be incomplete."
     );
     assert!(Error::Timeout(t(Stage::Silence, false)).retryable());
     assert!(!Error::Timeout(t(Stage::Silence, true)).retryable());
@@ -420,4 +420,122 @@ async fn a_stream_that_goes_silent_keeps_what_came_and_fails() {
     let s = p.stream(&client, &request()).await.unwrap();
     let f = crate::assemble(s, |_| {}).await.unwrap_err();
     assert!(matches!(f.error, Error::Timeout(t) if t.stage == Stage::Silence && !t.answered));
+}
+
+// --- Bytes without events: keep-alive pings ---
+
+/// A clock pinged every `gap` from `from` until `until` (since now).
+fn pinging(gap: Duration, from: Duration, until: Duration) -> Heard {
+    let heard = Heard::default();
+    let h = heard.clone();
+    tokio::spawn(async move {
+        let start = tokio::time::Instant::now();
+        tokio::time::sleep(from).await;
+        while start.elapsed() < until {
+            h.now();
+            tokio::time::sleep(gap).await;
+        }
+    });
+    heard
+}
+
+#[tokio::test(start_paused = true)]
+async fn pings_keep_a_stream_alive_past_the_limit_but_pings_alone_still_end_it() {
+    // Pings every 10 seconds for an hour, no event: the stream ends at the
+    // silence limit plus five minutes, with no note (bytes keep arriving).
+    let heard = pinging(secs(10), secs(1), 60 * MIN);
+    let out = drain(hosted().watch_heard(paced(vec![]), Some(heard))).await;
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].0, 10 * MIN);
+    let t = timeout_of(&out[0].1);
+    assert_eq!(t.stage, Stage::Silence);
+    assert_eq!(t.waited, 10 * MIN);
+    assert!(!t.answered);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_real_event_resets_both_limits() {
+    // Pings throughout; an event at 8 minutes starts both limits again.
+    let heard = pinging(secs(10), secs(1), 60 * MIN);
+    let s = paced(vec![(8 * MIN, Event::ReasoningDelta("still here".into()))]);
+    let out = drain(hosted().watch_heard(s, Some(heard))).await;
+    assert!(out[0].1.is_ok());
+    assert_eq!(out.last().unwrap().0, 8 * MIN + 10 * MIN);
+    assert!(timeout_of(&out.last().unwrap().1).waited == 10 * MIN);
+}
+
+#[tokio::test(start_paused = true)]
+async fn when_the_pings_stop_the_usual_limit_runs_from_the_last_one() {
+    // Pings for the first two minutes, then nothing: a note 20 seconds
+    // after the last byte, the end five minutes after it.
+    let heard = pinging(secs(10), secs(10), 2 * MIN);
+    let out = drain(hosted().watch_heard(paced(vec![]), Some(heard))).await;
+    assert_eq!(out.len(), 2, "{out:?}");
+    // Pings at 10s, 20s, … 110s.
+    let last_ping = secs(110);
+    assert_eq!(out[0].0, last_ping + secs(20));
+    assert!(matches!(out[0].1, Ok(Event::Waiting { quiet, .. }) if quiet == secs(20)));
+    assert_eq!(out[1].0, last_ping + 5 * MIN);
+    // Reported as the time since the last event.
+    assert_eq!(timeout_of(&out[1].1).waited, last_ping + 5 * MIN);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_pings_a_clock_changes_nothing_and_no_limit_stays_no_limit() {
+    let out = drain(hosted().watch_heard(paced(vec![]), Some(Heard::default()))).await;
+    assert_eq!(out[0].0, secs(20));
+    assert_eq!(out[1].0, 5 * MIN);
+    // chunkTimeout 0: pings or not, it waits on.
+    let off = Limits::new(Reach::Hosted, None, Some(0));
+    let heard = pinging(secs(10), secs(1), 600 * MIN);
+    let mut s = off.watch_heard(paced(vec![]), Some(heard));
+    assert!(tokio::time::timeout(500 * MIN, s.next()).await.is_err());
+}
+
+#[test]
+fn a_clock_counts_what_the_one_it_follows_hears() {
+    let (a, b) = (Heard::default(), Heard::default());
+    assert_eq!(a.last(), None);
+    a.follow(&b);
+    a.follow(&a); // never itself
+    b.now();
+    assert_eq!(a.last(), b.last());
+    assert!(a.last().is_some());
+}
+
+#[tokio::test]
+async fn sse_comments_on_the_wire_keep_the_stream_alive_until_the_outer_limit() {
+    // A server that sends only `: ping` comments every 50ms: with a 300ms
+    // limit and 600ms more for pings, it ends near 900ms, not at 300ms.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 65536];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(HEAD.as_bytes()).await;
+                for _ in 0..200 {
+                    if s.write_all(b": ping\n\n").await.is_err() {
+                        return;
+                    }
+                    let _ = s.flush().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+        }
+    });
+    let limits = Limits {
+        pings_extra: Duration::from_millis(600),
+        ..short()
+    };
+    let p = provider(format!("http://{addr}/v1"), limits);
+    let client = reqwest::Client::new();
+    let start = std::time::Instant::now();
+    let s = p.stream(&client, &request()).await.unwrap();
+    let f = crate::assemble(s, |_| {}).await.unwrap_err();
+    let took = start.elapsed();
+    assert!(matches!(f.error, Error::Timeout(t) if t.stage == Stage::Silence));
+    assert!(took >= Duration::from_millis(850), "{took:?}");
+    assert!(took < secs(5), "{took:?}");
 }

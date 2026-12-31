@@ -2073,9 +2073,13 @@ passed to it (see [Claude Agent](#claude-agent-your-claude-code-login)).
 - **A first attempt** waits a second longer per 32KB of request, up to
   the re-send's wait.
 - **Silence** is time without an event of the response: text, thinking,
-  a tool call's arguments. A keep-alive ping doesn't count.
-- **The note.** Once a request has had nothing back for 20 seconds (45
-  through a gateway or to a local server), the session says `Waiting for
+  a tool call's arguments. Bytes that carry no event (keep-alive pings,
+  SSE comments, WebSocket ping frames) keep the response going too, so a
+  model that thinks for long while its provider only pings isn't cut off,
+  but for at most 5 minutes past the limit: a response of nothing but
+  pings still ends, after 10 minutes by default (15 on a local server).
+- **The note.** Once a request has had nothing back, not even a ping, for
+  20 seconds (45 through a gateway or to a local server), the session says `Waiting for
   <provider>: nothing for 20s. Telchar stops waiting after 5m; …`, in the
   terminal UI, `telchar run`, a headless agent's log and on the phone (a
   `notice`). For a limit under 40 seconds it comes halfway there.
@@ -2088,7 +2092,7 @@ passed to it (see [Claude Agent](#claude-agent-your-claude-code-login)).
 - **Never run twice.** A response that goes silent after its text or a
   tool call started isn't sent again: the text kept so far stays in the
   session, the tool calls in it never run, and the turn ends with `The
-  response stopped arriving (no data for 5m). The response above may be
+  response stopped arriving (nothing new for 5m). The response above may be
   incomplete.` Send `continue` to go on.
 - **Silence after the response finished** isn't an error: the response
   is complete.

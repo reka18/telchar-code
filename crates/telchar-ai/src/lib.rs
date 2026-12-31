@@ -1439,8 +1439,9 @@ impl Provider {
                 Protocol::ClaudeAgent => unreachable!("handled above"),
             }
         });
-        let stream = self.limits.headers(req, send).await?;
-        Ok(self.limits.watch(stream))
+        let heard = wait::Heard::default();
+        let stream = self.limits.headers(req, heard.clone().scope(send)).await?;
+        Ok(self.limits.watch_heard(stream, Some(heard)))
     }
 
     /// Start the Claude Code process a Claude Agent request's session will
@@ -2248,6 +2249,9 @@ pub(crate) fn drive_resuming<D: Decoder>(
     mut reopen: Option<Reopen>,
 ) -> EventStream {
     use futures_util::StreamExt;
+    // Bytes, keep-alives included, count as activity for the watchdog
+    // (D130).
+    let heard = wait::Heard::current();
     async_stream::stream! {
         let mut resp = resp;
         loop {
@@ -2257,7 +2261,10 @@ pub(crate) fn drive_resuming<D: Decoder>(
             let mut dropped = None;
             'read: while let Some(chunk) = bytes.next().await {
                 let chunk = match chunk {
-                    Ok(c) => c,
+                    Ok(c) => {
+                        if let Some(h) = &heard { h.now(); }
+                        c
+                    }
                     Err(e) => {
                         // A connection failure may resume; a timeout ends
                         // the response.

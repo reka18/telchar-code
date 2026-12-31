@@ -135,13 +135,10 @@ impl SessionTransport {
     ) -> Result<EventStream, Error> {
         // The provider's limits on waiting (D130), as over HTTP.
         let limits = provider.limits;
-        let stream = limits
-            .headers(
-                req,
-                Box::pin(self.stream_with(provider, client, req, route, false)),
-            )
-            .await?;
-        Ok(limits.watch(stream))
+        let heard = crate::wait::Heard::default();
+        let send = Box::pin(self.stream_with(provider, client, req, route, false));
+        let stream = limits.headers(req, heard.clone().scope(send)).await?;
+        Ok(limits.watch_heard(stream, Some(heard)))
     }
 
     /// Trigger compaction over the conversation's socket (OpenCode's
@@ -160,10 +157,10 @@ impl SessionTransport {
         route: Route,
     ) -> Result<crate::Compacted, Error> {
         let limits = provider.limits;
-        let stream = limits
-            .headers(req, self.stream_with(provider, client, req, route, true))
-            .await?;
-        let r = crate::assemble(limits.watch(stream), |_| {})
+        let heard = crate::wait::Heard::default();
+        let send = self.stream_with(provider, client, req, route, true);
+        let stream = limits.headers(req, heard.clone().scope(send)).await?;
+        let r = crate::assemble(limits.watch_heard(stream, Some(heard)), |_| {})
             .await
             .map_err(|f| f.error)?;
         crate::responses::trigger_window(r)
@@ -216,7 +213,15 @@ impl SessionTransport {
         let mut driver = channel.driver();
         let started = self.start(&mut exchange.state, &channel, &mut driver).await;
         let create = match started {
-            Ok(Start::Sent(create)) => create,
+            Ok(Start::Sent(create)) => {
+                // The connection's reader hears its pings (D130).
+                if let (Some(h), Some(open)) =
+                    (crate::wait::Heard::current(), exchange.state.open.as_ref())
+                {
+                    h.follow(&open.conn.heard);
+                }
+                create
+            }
             Ok(Start::Fallback) => {
                 exchange.finish();
                 drop(exchange);

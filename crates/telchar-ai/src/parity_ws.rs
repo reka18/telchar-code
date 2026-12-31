@@ -129,6 +129,7 @@ impl Connector for Scripted {
                         tx: Some(tx),
                     }),
                     inbound,
+                    heard: Default::default(),
                 })
             }
         };
@@ -1413,4 +1414,38 @@ async fn a_connections_reader_waits_for_its_consumer() {
         };
         assert_eq!(serde_json::from_str::<Value>(&t).unwrap()["i"], i);
     }
+}
+
+// Telchar's own (D130): a real connection's reader hears ping frames,
+// which never reach the inbound queue, so the watchdog can count them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connections_reader_hears_pings() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as M;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((s, _)) = l.accept().await else { return };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(s).await else {
+            return;
+        };
+        let _ = ws.send(M::Ping(Vec::new().into())).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let mut conn = ws::Tungstenite::default()
+        .open(Handshake {
+            url: format!("ws://{addr}/v1/responses"),
+            headers: vec![],
+        })
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    while conn.heard.last().is_none() && start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(conn.heard.last().is_some(), "the ping was heard");
+    assert!(
+        conn.inbound.try_recv().is_err(),
+        "and not queued as a frame"
+    );
 }

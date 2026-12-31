@@ -54,6 +54,9 @@ pub struct Limits {
     pub silence: Option<Duration>,
     /// After how much silence [`Event::Waiting`] is due.
     pub note: Duration,
+    /// How much longer than `silence` bytes without an event (keep-alive
+    /// pings) can keep a stream going ([`PINGS_EXTRA`]).
+    pub pings_extra: Duration,
     /// Whether a request that timed out may be sent again (never to a
     /// local server, which would only start reading the prompt anew).
     pub retry: bool,
@@ -72,7 +75,7 @@ pub enum Stage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeout {
     pub stage: Stage,
-    /// How long it waited.
+    /// How long it waited: for headers, or since the stream's last event.
     pub waited: Duration,
     /// Some of the answer had arrived: text, a tool call or media
     /// (reasoning alone doesn't count). It is never sent again then.
@@ -96,11 +99,11 @@ impl std::fmt::Display for Timeout {
             (Stage::Headers, _) => write!(f, "No response from the provider (waited {w})."),
             (Stage::Silence, false) => write!(
                 f,
-                "The response stalled before a response was produced (no data for {w})."
+                "The response stalled before a response was produced (nothing new for {w})."
             ),
             (Stage::Silence, true) => write!(
                 f,
-                "The response stopped arriving (no data for {w}). The response above may be incomplete."
+                "The response stopped arriving (nothing new for {w}). The response above may be incomplete."
             ),
         }
     }
@@ -149,6 +152,7 @@ impl Limits {
                 Reach::Gateway | Reach::Local => NOTE_AFTER_SLOW,
             },
             retry: reach != Reach::Local,
+            pings_extra: PINGS_EXTRA,
         }
     }
 
@@ -213,58 +217,63 @@ impl Limits {
         }
     }
 
-    /// `stream`, failing once it is silent for longer than
-    /// [`Limits::silence`], and with an [`Event::Waiting`] once it has been
-    /// silent for a while. Silence after the finish ends the stream.
+    /// `stream`, without bytes to go by: see [`Limits::watch_heard`].
     pub fn watch(self, stream: EventStream) -> EventStream {
+        self.watch_heard(stream, None)
+    }
+
+    /// `stream`, failing once it has gone [`Limits::silence`] without an
+    /// event, and with an [`Event::Waiting`] once nothing at all (no event,
+    /// no byte) has come for a while. Bytes `heard` on the wire without an
+    /// event (keep-alive pings, SSE comments) put the failure off, by at
+    /// most [`PINGS_EXTRA`] past the limit, so a stream of only pings still
+    /// ends (Claude Code's watchdogs). Silence after the finish ends the
+    /// stream.
+    pub fn watch_heard(self, stream: EventStream, heard: Option<Heard>) -> EventStream {
         use futures_util::StreamExt;
         if self.silence.is_none() && self.note.is_zero() {
             return stream;
         }
         let note = (!self.note.is_zero()).then(|| self.note_after(self.silence));
+        let heard = heard.unwrap_or_default();
         async_stream::stream! {
             let mut stream = stream;
             let mut answered = false;
             let mut finished = false;
             loop {
-                let start = tokio::time::Instant::now();
-                let mut noted = false;
+                let event_at = tokio::time::Instant::now();
+                // The last activity a note was given for.
+                let mut noted: Option<tokio::time::Instant> = None;
                 let next = loop {
-                    let note_at = note.filter(|_| !noted && !finished).map(|n| start + n);
-                    let end_at = self.silence.map(|s| start + s);
-                    let wake = match (note_at, end_at) {
-                        (Some(n), Some(e)) if e <= n => Wake::End(e),
-                        (Some(n), _) => Wake::Note(n),
-                        (None, Some(e)) => Wake::End(e),
-                        (None, None) => Wake::Never,
-                    };
-                    let woke = match wake {
-                        Wake::Never => Woke::Next(stream.next().await),
-                        Wake::Note(at) | Wake::End(at) => tokio::select! {
+                    let due = self.due(event_at, heard.last(), note, noted, finished);
+                    let woke = match due.wake() {
+                        None => Woke::Next(stream.next().await),
+                        Some(at) => tokio::select! {
                             n = stream.next() => Woke::Next(n),
-                            _ = tokio::time::sleep_until(at) => match wake {
-                                Wake::Note(_) => Woke::Note,
-                                _ => Woke::End,
-                            },
+                            _ = tokio::time::sleep_until(at) => Woke::Time,
                         },
                     };
-                    match woke {
-                        Woke::Next(n) => break n,
-                        Woke::Note => {
-                            noted = true;
-                            yield Ok(Event::Waiting {
-                                quiet: note.unwrap_or_default(),
-                                limit: self.silence,
-                            });
-                        }
-                        Woke::End => {
+                    let Woke::Next(n) = woke else {
+                        // Bytes may have come meanwhile: judge again.
+                        let now = tokio::time::Instant::now();
+                        let due = self.due(event_at, heard.last(), note, noted, finished);
+                        if let Some(end) = due.end.filter(|e| *e <= now) {
                             if !finished {
-                                let waited = self.silence.unwrap_or_default();
+                                let waited = end - event_at;
                                 yield Err(self.timeout(Stage::Silence, waited, answered));
                             }
                             return;
                         }
-                    }
+                        if let Some((_, activity)) = due.note.filter(|(at, _)| *at <= now) {
+                            noted = Some(activity);
+                            yield Ok(Event::Waiting {
+                                quiet: now - activity,
+                                limit: self.silence,
+                            });
+                        }
+                        continue;
+                    };
+                    break n;
                 };
                 let Some(ev) = next else { return };
                 if let Ok(ev) = &ev {
@@ -280,21 +289,105 @@ impl Limits {
         }
         .boxed()
     }
+
+    /// When the stream fails and when a note is due, given the last event
+    /// at `event_at`, the last byte heard, and the activity last noted.
+    fn due(
+        &self,
+        event_at: tokio::time::Instant,
+        byte_at: Option<tokio::time::Instant>,
+        note: Option<Duration>,
+        noted: Option<tokio::time::Instant>,
+        finished: bool,
+    ) -> Due {
+        let activity = byte_at.map_or(event_at, |b| b.max(event_at));
+        Due {
+            end: self
+                .silence
+                .map(|s| (activity + s).min(event_at + s + self.pings_extra)),
+            note: note
+                .filter(|_| !finished && noted != Some(activity))
+                .map(|n| (activity + n, activity)),
+        }
+    }
 }
 
-#[derive(Clone, Copy)]
-enum Wake {
-    Never,
-    Note(tokio::time::Instant),
-    End(tokio::time::Instant),
+/// How much longer than the silence limit bytes without an event can keep
+/// a stream going (Claude Code's: about five minutes).
+pub const PINGS_EXTRA: Duration = Duration::from_secs(300);
+
+/// When bytes of a response last arrived, kept by the transport that reads
+/// them ([`Heard::now`]) and read by the watchdog. Cheap to clone; clones
+/// share the clock. One may follow another (a WebSocket's connection,
+/// whose reader hears its pings).
+#[derive(Debug, Clone, Default)]
+pub struct Heard(std::sync::Arc<std::sync::Mutex<HeardState>>);
+
+#[derive(Debug, Default)]
+struct HeardState {
+    last: Option<tokio::time::Instant>,
+    follow: Option<Heard>,
+}
+
+impl Heard {
+    /// Bytes arrived just now.
+    pub fn now(&self) {
+        self.0.lock().unwrap().last = Some(tokio::time::Instant::now());
+    }
+
+    /// When bytes last arrived, here or on the clock this one follows.
+    pub fn last(&self) -> Option<tokio::time::Instant> {
+        let (own, follow) = {
+            let s = self.0.lock().unwrap();
+            (s.last, s.follow.clone())
+        };
+        let other = follow.and_then(|f| f.last());
+        own.max(other)
+    }
+
+    /// Count bytes `other` hears too.
+    pub fn follow(&self, other: &Heard) {
+        if !std::sync::Arc::ptr_eq(&self.0, &other.0) {
+            self.0.lock().unwrap().follow = Some(other.clone());
+        }
+    }
+
+    /// The clock of the request being sent in this task, if any
+    /// ([`Heard::scope`]): a transport takes it as it starts reading.
+    pub fn current() -> Option<Heard> {
+        HEARD.try_with(Clone::clone).ok()
+    }
+
+    /// Run `send` (a request on its way) with `self` as [`Heard::current`].
+    pub async fn scope<F: std::future::Future>(self, send: F) -> F::Output {
+        HEARD.scope(self, send).await
+    }
+}
+
+tokio::task_local! {
+    static HEARD: Heard;
+}
+
+struct Due {
+    end: Option<tokio::time::Instant>,
+    /// When a note is due, and for which activity.
+    note: Option<(tokio::time::Instant, tokio::time::Instant)>,
+}
+
+impl Due {
+    fn wake(&self) -> Option<tokio::time::Instant> {
+        match (self.end, self.note.map(|n| n.0)) {
+            (Some(e), Some(n)) => Some(e.min(n)),
+            (e, n) => e.or(n),
+        }
+    }
 }
 
 // Short-lived, on the stack: boxing the event would cost more.
 #[allow(clippy::large_enum_variant)]
 enum Woke {
     Next(Option<Result<Event, Error>>),
-    Note,
-    End,
+    Time,
 }
 
 /// Whether `ev` is part of the answer: text, a tool call (started), media

@@ -173,7 +173,7 @@ async fn a_stream_that_stalls_while_thinking_is_sent_again_once() {
     assert!(e.contains("fake went quiet."), "{e}");
     assert!(e.contains("settings.chunkTimeout"), "{e}");
     assert!(
-        e.contains("The response stalled before a response was produced (no data for 400ms)."),
+        e.contains("The response stalled before a response was produced (nothing new for 400ms)."),
         "{e}"
     );
 }
