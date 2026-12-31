@@ -200,6 +200,14 @@ impl Rig {
             .collect()
     }
 
+    /// How many times the fake started.
+    fn starts(&self) -> usize {
+        self.logged()
+            .into_iter()
+            .filter(|e| e.get("started").is_some())
+            .count()
+    }
+
     fn calls(&self, tool: &str) -> Vec<Value> {
         self.logged()
             .into_iter()
@@ -960,4 +968,264 @@ async fn in_auto_mode_other_tailbus_sends_go_to_the_classifier() {
         assert_eq!(sent[i]["body"], "done", "{sent:?}");
         assert!(sent[i].get("attachments").is_none(), "{sent:?}");
     }
+}
+
+/// The next event from a wait loop, within 30 seconds.
+async fn next_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<peer::Event>) -> peer::Event {
+    tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+        .await
+        .expect("an event")
+        .expect("the loop runs")
+}
+
+/// A request for the wait loop tests.
+fn waiting_request() -> String {
+    json!([{"id": "01A", "kind": "request", "from": "helper@m", "to": "api@m",
+            "body": "review it", "expects_reply": true, "owner": null}])
+    .to_string()
+}
+
+/// #511: while tailbus's daemon is away, `tailbus mcp` answers a wait
+/// with an error and no message data. That's a failed wait, not a tailbus
+/// too old to send messages: the loop says so once and keeps trying, and
+/// when waits go well again it says so and passes on what waited.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_while_waiting_is_retried_and_messages_come_again() {
+    let Some(py) = python() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let down = dir.path().join("down");
+    std::fs::write(&down, "").unwrap();
+    let r = rig_with(
+        py,
+        false,
+        &[("FAKE_TAILBUS_DOWN_FILE", down.to_str().unwrap())],
+    )
+    .await;
+    std::fs::write(&r.inbox, waiting_request()).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(peer::wait_loop_with(
+        r.mcp.clone(),
+        peer::SERVER.into(),
+        tx,
+        waits(100, 3_600_000),
+    ));
+    let e = next_event(&mut rx).await;
+    assert!(
+        matches!(&e, peer::Event::Failing(why) if why.contains("daemon isn't running")),
+        "{e:?}"
+    );
+    std::fs::remove_file(&down).unwrap();
+    assert_eq!(next_event(&mut rx).await, peer::Event::Back);
+    let m = next_event(&mut rx).await;
+    assert!(
+        matches!(&m, peer::Event::Message(m) if m.id == "01A"),
+        "{m:?}"
+    );
+    task.abort();
+    assert!(r.calls("msg_wait").len() >= 3);
+}
+
+/// #511: a tailbus that really sends no message data is told apart by its
+/// tool list, so nothing is taken from it, and said to be too old once,
+/// however often it's asked again. Each time, its server is started
+/// again: an update only shows in a new `tailbus mcp`. Once updated, the
+/// loop says it's back and passes on what waited.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_tailbus_is_said_once_and_taken_from_once_updated() {
+    let Some(py) = python() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old");
+    std::fs::write(&old, "").unwrap();
+    let r = rig_with(
+        py,
+        false,
+        &[("FAKE_TAILBUS_OLD_FILE", old.to_str().unwrap())],
+    )
+    .await;
+    std::fs::write(&r.inbox, waiting_request()).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(peer::wait_loop_with(
+        r.mcp.clone(),
+        peer::SERVER.into(),
+        tx,
+        waits(100, 3_600_000),
+    ));
+    assert_eq!(next_event(&mut rx).await, peer::Event::TooOld);
+    // Asked again, each time in a new server, saying nothing more and
+    // taking nothing: its tool list tells it's too old.
+    let start = std::time::Instant::now();
+    while r.starts() < 4 {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "not asked again: {} starts",
+            r.starts()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(rx.try_recv().is_err(), "said once");
+    assert!(
+        r.calls("msg_wait").is_empty(),
+        "nothing taken while too old"
+    );
+    std::fs::remove_file(&old).unwrap();
+    assert_eq!(next_event(&mut rx).await, peer::Event::Back);
+    let m = next_event(&mut rx).await;
+    assert!(
+        matches!(&m, peer::Event::Message(m) if m.id == "01A"),
+        "{m:?}"
+    );
+    task.abort();
+}
+
+/// #511: a tailbus too old to send messages is asked again at once when
+/// something else starts its MCP server again, not only after the long
+/// wait between checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_tailbus_is_asked_again_when_its_server_restarts() {
+    let Some(py) = python() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old");
+    std::fs::write(&old, "").unwrap();
+    let r = rig_with(
+        py,
+        false,
+        &[("FAKE_TAILBUS_OLD_FILE", old.to_str().unwrap())],
+    )
+    .await;
+    std::fs::write(&r.inbox, waiting_request()).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(peer::wait_loop_with(
+        r.mcp.clone(),
+        peer::SERVER.into(),
+        tx,
+        waits(3_600_000, 3_600_000),
+    ));
+    assert_eq!(next_event(&mut rx).await, peer::Event::TooOld);
+    std::fs::remove_file(&old).unwrap();
+    let _ = r.mcp.restart(peer::SERVER).await;
+    assert_eq!(next_event(&mut rx).await, peer::Event::Back);
+    let m = next_event(&mut rx).await;
+    assert!(
+        matches!(&m, peer::Event::Message(m) if m.id == "01A"),
+        "{m:?}"
+    );
+    task.abort();
+}
+
+/// The waits for the wait loop tests: `recheck` and `restart` in ms.
+fn waits(recheck: u64, restart: u64) -> peer::Waits {
+    peer::Waits {
+        pause: std::time::Duration::from_millis(50),
+        recheck: std::time::Duration::from_millis(recheck),
+        restart: std::time::Duration::from_millis(restart),
+    }
+}
+
+/// #511: when the daemon refused its hold on the name (another live
+/// session held it), that `tailbus mcp` fails every wait for the rest of
+/// its life. Once waits have failed long enough, the loop starts the
+/// server again, and the new one takes messages once the name is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_hold_is_retried_in_a_new_server() {
+    let Some(py) = python() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let refuse = dir.path().join("refuse");
+    let r = rig_with(
+        py,
+        false,
+        &[("FAKE_TAILBUS_REFUSE_FILE", refuse.to_str().unwrap())],
+    )
+    .await;
+    std::fs::write(&refuse, "").unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(peer::wait_loop_with(
+        r.mcp.clone(),
+        peer::SERVER.into(),
+        tx,
+        waits(3_600_000, 200),
+    ));
+    let e = next_event(&mut rx).await;
+    assert!(
+        matches!(&e, peer::Event::Failing(why) if why.contains("already holds")),
+        "{e:?}"
+    );
+    // The other session is gone; the refused server stays refused.
+    std::fs::remove_file(&refuse).unwrap();
+    std::fs::write(&r.inbox, waiting_request()).unwrap();
+    assert_eq!(next_event(&mut rx).await, peer::Event::Back);
+    let m = next_event(&mut rx).await;
+    assert!(
+        matches!(&m, peer::Event::Message(m) if m.id == "01A"),
+        "{m:?}"
+    );
+    task.abort();
+    assert!(r.starts() >= 2, "started again");
+}
+
+/// #511: a server that can't be started counts as failing, and is said;
+/// once it starts again, the loop says it's back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_wont_start_is_said_to_be_failing() {
+    let Some(py) = python() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let exit = dir.path().join("exit");
+    let r = rig_with(
+        py,
+        false,
+        &[("FAKE_TAILBUS_EXIT_FILE", exit.to_str().unwrap())],
+    )
+    .await;
+    std::fs::write(&exit, "").unwrap();
+    // It goes, and can't start again.
+    let _ = r.mcp.restart(peer::SERVER).await;
+    assert!(r.mcp.client(peer::SERVER).is_none());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(peer::wait_loop_with(
+        r.mcp.clone(),
+        peer::SERVER.into(),
+        tx,
+        waits(3_600_000, 3_600_000),
+    ));
+    let e = next_event(&mut rx).await;
+    assert!(
+        matches!(&e, peer::Event::Failing(why) if why.contains("MCP server isn't running")),
+        "{e:?}"
+    );
+    std::fs::remove_file(&exit).unwrap();
+    assert_eq!(next_event(&mut rx).await, peer::Event::Back);
+    task.abort();
+}
+
+/// #511: too old, then failing, then too old again: each is said, so
+/// what's shown never keeps a reason that no longer holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn too_old_is_said_again_after_failures() {
+    let Some(py) = python() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let (old, exit) = (dir.path().join("old"), dir.path().join("exit"));
+    std::fs::write(&old, "").unwrap();
+    let r = rig_with(
+        py,
+        false,
+        &[
+            ("FAKE_TAILBUS_OLD_FILE", old.to_str().unwrap()),
+            ("FAKE_TAILBUS_EXIT_FILE", exit.to_str().unwrap()),
+        ],
+    )
+    .await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(peer::wait_loop_with(
+        r.mcp.clone(),
+        peer::SERVER.into(),
+        tx,
+        waits(100, 3_600_000),
+    ));
+    assert_eq!(next_event(&mut rx).await, peer::Event::TooOld);
+    // The next check's server can't start.
+    std::fs::write(&exit, "").unwrap();
+    let e = next_event(&mut rx).await;
+    assert!(matches!(&e, peer::Event::Failing(_)), "{e:?}");
+    std::fs::remove_file(&exit).unwrap();
+    assert_eq!(next_event(&mut rx).await, peer::Event::TooOld);
+    task.abort();
 }

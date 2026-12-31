@@ -145,8 +145,25 @@ nothing is saved as a rule on your side. If you cancel a request (with
 without answering, in whichever tab runs it.
 
 This needs a tailbus that sends structured messages to clients other
-than Claude Code; with an older one Telchar says so, and the session
-can still send but takes no requests.
+than Claude Code; with an older one Telchar says so, once, and the
+session can still send but takes no requests. It tells by tailbus's
+tool list, so it takes no message it can't act on. Every 5 minutes it
+starts tailbus's MCP server again and looks again, so an updated
+tailbus is used without restarting Telchar.
+
+**When tailbus's daemon is away** (restarting after `tailbus service
+install`, say), waiting for messages fails. Telchar keeps trying, backing
+off up to a minute between tries; if a second try in a row fails it says
+so once, and says "tailbus: taking messages again." when messages come
+again, with what waited (#511). After a minute of failures, and each
+minute after while they last, it starts tailbus's MCP server again:
+when the daemon refused the name (another live session held it), that
+server never recovers, and a new one claims the name once it's free.
+Telchar's servers run as one tailbus session (`TAILBUS_SESSION`), so a
+new one takes the name back from the one it replaces but never from
+another live session; a call already made on the old one finishes
+there. A headless agent says the same in its
+log, and its dashboard row says it isn't on tailbus, and why, until then.
 
 ### A headless agent on tailbus
 

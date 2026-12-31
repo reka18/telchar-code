@@ -1294,3 +1294,52 @@ async fn closing_answers_and_marks_at_the_same_time() {
         "{sent:?}"
     );
 }
+
+/// #511: while tailbus's daemon is away, waits fail: the session says so
+/// once and keeps trying, and when tailbus answers again it says so and
+/// takes the request that waited, without a restart. Never "too old".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_takes_messages_again_after_waits_fail() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("T").always(
+        "look",
+        M::tools().and(M::prompt("Look around")),
+        Reply::text("Looked."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([{"id": "01REQ", "kind": "request", "from": "helper@m", "to": "me@m",
+                "body": "Look around", "expects_reply": true, "created_at": 1, "owner": null}])
+        .to_string(),
+    )
+    .unwrap();
+    let down = e.root.join("down");
+    std::fs::write(&down, "").unwrap();
+    let Some(mut ui) = Ui::start_with(
+        &e,
+        "",
+        &[
+            ("TAILBUS_AGENT", "me"),
+            ("TAILBUS_BIN", b.bin.to_str().unwrap()),
+            ("FAKE_TAILBUS_DOWN_FILE", down.to_str().unwrap()),
+        ],
+    ) else {
+        return;
+    };
+    ui.wait_for("waiting for messages failed").await;
+    std::fs::remove_file(&down).unwrap();
+    ui.wait_for("tailbus: taking messages again.").await;
+    ui.wait_for("Looked.").await;
+    let sent = until(&b, "msg_send").await;
+    assert_eq!(sent[0]["reply_to"], "01REQ", "{sent:?}");
+    ui.wait_idle().await;
+    ui.quit_reading().await;
+    assert!(
+        !ui.screen.contains("update tailbus"),
+        "never said to be too old"
+    );
+}

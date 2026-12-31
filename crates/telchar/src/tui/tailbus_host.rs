@@ -129,6 +129,9 @@ impl Runner {
                     // (#507). It stays open there until it lapses.
                     peer::Event::Refused(why) => Ev::Notice(why),
                     peer::Event::TooOld => Ev::Notice(peer::TOO_OLD.into()),
+                    // The loop keeps trying (#511): said once each way.
+                    peer::Event::Failing(why) => Ev::Notice(peer::failing_line(&why)),
+                    peer::Event::Back => Ev::Notice(peer::BACK.into()),
                     // A session with a user ends the pause by typing: it
                     // shows nothing more (#505 is for headless agents).
                     peer::Event::Resumed => continue,

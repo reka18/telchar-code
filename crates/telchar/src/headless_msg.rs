@@ -460,6 +460,11 @@ pub(crate) fn paused_line(name: &str) -> String {
 /// queued, all together (#505).
 pub(crate) const ACK_DRAIN: std::time::Duration = peer::ACK_WAIT;
 
+/// Why the dashboard says the agent isn't on tailbus while its tailbus is
+/// too old to send messages (#511).
+pub(crate) const TOO_OLD_REASON: &str =
+    "this tailbus doesn't send messages Telchar can act on; update tailbus (the agent checks again every few minutes)";
+
 /// What the agent's log says when the pause ends (#505).
 pub(crate) const RESUMED_LINE: &str =
     "tailbus hands this agent messages again: the pause is over, and what waited comes now.";
@@ -549,8 +554,37 @@ pub(crate) fn route_tailbus(
                     crate::headless::log(why);
                     return true;
                 }
+                // Off tailbus while it lasts, and said so where the dashboard
+                // looks; the loop keeps trying (#511).
                 peer::Event::TooOld => {
                     crate::headless::log(peer::TOO_OLD);
+                    crate::headless::said_tailbus(
+                        pause.status.as_deref(),
+                        &telchar_core::agents::TailbusStatus::Off {
+                            reason: TOO_OLD_REASON.into(),
+                        },
+                    );
+                    return true;
+                }
+                peer::Event::Failing(why) => {
+                    let line = peer::failing_line(&why);
+                    crate::headless::log(&line);
+                    crate::headless::said_tailbus(
+                        pause.status.as_deref(),
+                        &telchar_core::agents::TailbusStatus::Off {
+                            reason: line.trim_start_matches("tailbus: ").to_string(),
+                        },
+                    );
+                    return true;
+                }
+                peer::Event::Back => {
+                    crate::headless::log(peer::BACK);
+                    // A pause still on is said again by the wait after.
+                    paused = false;
+                    crate::headless::said_tailbus(
+                        pause.status.as_deref(),
+                        &telchar_core::agents::TailbusStatus::On,
+                    );
                     return true;
                 }
             };
