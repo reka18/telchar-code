@@ -33,8 +33,9 @@ broker it finds keeps working, without the bus, and says why.
 Who joins:
 
 - **The interactive UI**, as the session it shows. With several tabs open,
-  the tab on screen is on the bus; messages for the others wait until you
-  switch to them.
+  the tab on screen is on the bus, whichever tabs were closed since
+  Telchar started (#512); messages for the others wait until you switch
+  to them.
 - **`telchar run`**, if a broker is already running. It can send and wait
   for replies, but takes no requests: they wait for the session to be
   opened in the UI. A run never starts a broker, and a run with `--tools`

@@ -2662,6 +2662,127 @@ async fn answers_bus_wait_returned_start_no_turn_of_their_own() {
     ui.quit().await;
 }
 
+/// #512: the local bus follows the tab shown, also to a tab already
+/// open; a turn ending in a tab not shown leaves it there; and it goes on
+/// taking messages once the tab Telchar started in is closed. A request
+/// to the shown tab's name starts its turn there, and is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bus_follows_the_tab_shown_after_the_first_tab_closes() {
+    let e = Env::new();
+    let job = |name: &str, prompt: &str, reply: &str| {
+        (
+            name.to_string(),
+            M::tools().and(M::prompt(prompt)),
+            Reply::text(reply),
+        )
+    };
+    let mut script = Script::new()
+        .titled("T")
+        .always(
+            "check",
+            M::tools().and(M::prompt("run the check")).and(M::step(0)),
+            Reply::call(
+                "shell",
+                json!({"command": "cat gate.fifo", "description": "Check"}),
+            ),
+        )
+        .always(
+            "checked",
+            M::tools().and(M::prompt("run the check")).and(M::step(1)),
+            Reply::text("Check ran."),
+        );
+    for (name, when, reply) in [
+        job("hi", "say hi", "Hi there."),
+        job("yo", "say yo", "Yo there."),
+        job("first", "first job", "First job done."),
+        job("second", "second job", "Second job done."),
+        job("third", "third job", "Third job done."),
+    ] {
+        script = script.always(&name, when, reply);
+    }
+    let m = Model::start(script).await;
+    e.config(
+        &m.url,
+        json!({"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}),
+    );
+    // The check's turn waits on its command reading this until the test
+    // writes to it.
+    let gate = e.project.join("gate.fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let Some(mut ui) = Ui::start(&e, "") else {
+        return;
+    };
+    ui.wait_for("/help for commands").await;
+    ui.send(b"say hi\r").await;
+    ui.wait_for("Hi there.").await;
+    ui.wait_idle().await;
+    ui.send(b"/bus name first\r").await;
+    ui.wait_for("now first on the bus").await;
+    ui.send(b"/new\r").await;
+    ui.wait_for("new session").await;
+    ui.send(b"say yo\r").await;
+    ui.wait_for("Yo there.").await;
+    ui.wait_idle().await;
+    ui.send(b"/bus name second\r").await;
+    ui.wait_for("now second on the bus").await;
+    let sender = crate::headless::member(
+        &e,
+        "ses_sender",
+        Some(telchar::core::bus::SessionKind::Interactive),
+    )
+    .await;
+    let ask = |sender: &telchar::core::bus::Bus, to: &'static str, body: &'static str| {
+        let sender = sender.clone();
+        async move {
+            let id = crate::headless::send(&sender, to, body).await;
+            crate::headless::response(&sender, &id).await
+        }
+    };
+    // Back to the first tab (Ctrl+X 1): the bus follows it there.
+    ui.send(b"\x181").await;
+    ui.wait_on_screen("Hi there.").await;
+    ui.wait_gone("Yo there.").await;
+    assert_eq!(ask(&sender, "first", "first job").await, "First job done.");
+    ui.wait_on_screen("First job done.").await;
+    ui.wait_idle().await;
+    // A turn of the first tab ends while the second is shown (Ctrl+X 2):
+    // the bus stays on the second.
+    ui.send(b"run the check\r").await;
+    ui.wait_for("Running a command").await;
+    ui.send(b"\x182").await;
+    ui.wait_on_screen("Yo there.").await;
+    let opened = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || std::fs::write(gate, "go\n")),
+    )
+    .await;
+    assert!(
+        matches!(opened, Ok(Ok(Ok(())))),
+        "the command never read the gate"
+    );
+    // The first tab is marked unread: its turn ended.
+    ui.wait_on_screen("•").await;
+    assert_eq!(
+        ask(&sender, "second", "second job").await,
+        "Second job done."
+    );
+    ui.wait_on_screen("Second job done.").await;
+    ui.wait_idle().await;
+    // Close the first tab (Ctrl+X 1, Ctrl+X w): the second is shown, and
+    // the bus is on it.
+    ui.send(b"\x181").await;
+    ui.wait_on_screen("Check ran.").await;
+    ui.send(b"\x18w").await;
+    ui.wait_on_screen("Second job done.").await;
+    assert_eq!(ask(&sender, "second", "third job").await, "Third job done.");
+    ui.wait_on_screen("Third job done.").await;
+    ui.quit().await;
+}
+
 /// A member named `worker` that answers `n` requests with "answer to
 /// BODY", then writes `ready` (#407, #410).
 async fn bus_worker(e: &Env, n: usize, ready: std::path::PathBuf) -> tokio::task::JoinHandle<()> {

@@ -550,6 +550,85 @@ async fn starting_again_in_another_folder_keeps_what_waits() {
     assert_eq!(m.by("hold").len(), 1, "the request held wasn't run again");
 }
 
+/// #512: nothing starts once the UI is starting again in another folder.
+/// `/bus resume` typed right after the choice of the folder, in the same
+/// keystrokes, used to start a waiting request's turn in the UI closing:
+/// cut off by the start, it was never answered, and never run again. Now
+/// it waits, goes on there, and starts its turn there, answered once.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_starts_as_the_ui_starts_again_elsewhere() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let other = e.root.join("elsewhere-512");
+    let there = other.display().to_string();
+    let m = Model::start(
+        Script::new()
+            .titled("Elsewhere Chat")
+            .always(
+                "hi",
+                M::tools().and(M::prompt("say hi")),
+                Reply::text("Hi from elsewhere."),
+            )
+            .always(
+                "hold",
+                M::tools().and(M::prompt("Hold on")),
+                Reply::text("Holding").then_stall(),
+            )
+            .always(
+                "first-there",
+                M::tools()
+                    .and(M::prompt("First"))
+                    .and(M::system("elsewhere-512")),
+                Reply::text("First done."),
+            )
+            // Run here, the turn holds until it's cut off.
+            .always(
+                "first-here",
+                M::tools().and(M::prompt("First")),
+                Reply::text("First held").then_stall(),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({"tui": {"tabs": {"mode": "off"}}}));
+    std::fs::create_dir_all(&other).unwrap();
+    e.git_in(&other, &["init", "-q", "-b", "main"]);
+    e.run_in(&other, &["run", "say hi"]).await.ok();
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([
+            tb("01HOLD", "request", "helper@m", "Hold on", None),
+            tb("01WAIT1", "request", "a@m", "First", None),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = start(&e, &b) else { return };
+    ui.wait_for("Holding").await;
+    ui.send(b"\x1b").await;
+    ui.wait_for("/bus resume").await;
+    ui.wait_idle().await;
+    // Open the session in the other folder, and resume the bus at once.
+    ui.send(b"\x18o").await;
+    ui.wait_for("Elsewhere Chat").await;
+    ui.send(b"Elsewhere").await;
+    ui.wait_for("Elsewhere").await;
+    ui.send(b"\r/bus resume\r").await;
+    ui.wait_for("First done.").await;
+    let _ = until(&b, "msg_send").await;
+    ui.wait_idle().await;
+    ui.quit().await;
+    let sent = b.calls("msg_send");
+    let to = |id: &str| -> Vec<Value> {
+        sent.iter()
+            .filter(|a| a["reply_to"] == id)
+            .map(|a| a["body"].clone())
+            .collect()
+    };
+    assert_eq!(to("01WAIT1"), vec![json!("First done.")], "{sent:?}");
+    assert!(m.by("first-here").is_empty(), "it started here: {there}");
+}
+
 /// The ids `msg_ack` marked handled so far, in order (#507).
 fn acked(b: &crate::headless::Bus) -> Vec<String> {
     b.calls("msg_ack")
@@ -906,10 +985,11 @@ const FIRST_TAB: &[u8] = b"\x181";
 const SECOND_TAB: &[u8] = b"\x182";
 
 /// Two tabs where a tailbus message's turn runs in the second: the first
-/// tab's own turn (`Hold mine`) holds when `msgs` come, so they wait, and
-/// the second tab's turn (`say hi`) ending starts the first of them there.
-/// `msgs` end with progress note 01PX, whose ack shows they were taken.
-/// The second tab is shown at the end.
+/// tab's own turn (`Hold mine`) holds, the second tab's turn (`say hi`)
+/// ends, and then `msgs` come: the first of them starts in the second
+/// tab, the one shown, while the first tab is busy (D125). `msgs` end with
+/// progress note 01PX, whose ack shows they were taken. The second tab is
+/// shown at the end.
 async fn turn_in_second_tab(e: &Env, b: &crate::headless::Bus, msgs: Vec<Value>) -> Option<Ui> {
     let mut ui = start(e, b)?;
     // The inbox's progress note shows the UI is up and on tailbus.
@@ -918,12 +998,13 @@ async fn turn_in_second_tab(e: &Env, b: &crate::headless::Bus, msgs: Vec<Value>)
     ui.wait_for("Mine holding").await;
     ui.send(b"/new\r").await;
     ui.wait_for("new session").await;
+    ui.send(b"say hi\r").await;
+    ui.wait_for("Hi there.").await;
+    ui.wait_idle().await;
     let mut msgs = msgs;
     msgs.push(tb("01PX", "progress", "helper@m", "Noted", Some("01SENT1")));
     later(e, Value::Array(msgs));
     until_acked(b, "01PX").await;
-    ui.send(b"say hi\r").await;
-    ui.wait_for("Hi there.").await;
     Some(ui)
 }
 
@@ -1021,6 +1102,209 @@ async fn closing_the_tab_of_a_tailbus_turn_lets_the_next_start() {
     );
 }
 
+/// Wait until Telchar keeps `n` open tabs for the next start: a tab
+/// closed is written there before the next frame.
+async fn until_tabs(e: &Env, n: usize) {
+    let start = Instant::now();
+    while kept_tabs(e) != n {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "{} tabs kept, not {n}",
+            kept_tabs(e)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Two tabs, each with a turn done: `say hi` in the first, the tab
+/// Telchar started in, and `say yo` in the second, which is shown.
+async fn two_tabs(e: &Env, b: &crate::headless::Bus) -> Option<Ui> {
+    let mut ui = start(e, b)?;
+    // The inbox's progress note shows the UI is up and on tailbus.
+    ui.wait_for("(progress): Started").await;
+    ui.send(b"say hi\r").await;
+    ui.wait_for("Hi there.").await;
+    ui.wait_idle().await;
+    ui.send(b"/new\r").await;
+    ui.wait_for("new session").await;
+    ui.send(b"say yo\r").await;
+    ui.wait_for("Yo there.").await;
+    ui.wait_idle().await;
+    Some(ui)
+}
+
+/// The script for [`two_tabs`], with `more`.
+fn two_tabs_script(more: Script) -> Script {
+    more.titled("T")
+        .always(
+            "hi",
+            M::tools().and(M::prompt("say hi")),
+            Reply::text("Hi there."),
+        )
+        .always(
+            "yo",
+            M::tools().and(M::prompt("say yo")),
+            Reply::text("Yo there."),
+        )
+        .always(
+            "next",
+            M::tools().and(M::prompt("Next note")),
+            Reply::text("Next seen."),
+        )
+}
+
+/// The fake tailbus with only progress note 01P0 in its inbox, which
+/// shows the UI got on tailbus.
+fn started_bus(e: &Env, py: &str) -> crate::headless::Bus {
+    let b = fake_tailbus(e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([tb(
+            "01P0",
+            "progress",
+            "helper@m",
+            "Started",
+            Some("01SENT1")
+        )])
+        .to_string(),
+    )
+    .unwrap();
+    b
+}
+
+/// #512: closing the tab Telchar started in leaves it taking tailbus
+/// messages: a notice that comes later starts its turn in the tab shown
+/// and is marked handled, and an agent serving a request this UI sent
+/// still asks, and its answer goes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_keep_coming_after_the_first_tab_closes() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(two_tabs_script(Script::new())).await;
+    e.config(&m.url, json!({}));
+    let b = started_bus(&e, py);
+    let Some(mut ui) = two_tabs(&e, &b).await else {
+        return;
+    };
+    // Close the first tab: Ctrl+X 1, then Ctrl+X w.
+    ui.send(FIRST_TAB).await;
+    ui.wait_on_screen("Hi there.").await;
+    ui.send(b"\x18w").await;
+    until_tabs(&e, 1).await;
+    ui.wait_on_screen("Yo there.").await;
+    later(
+        &e,
+        json!([
+            tb("01N1", "notice", "helper@m", "Next note", None),
+            ask(
+                "01ASK",
+                json!({"expires_at": 1, "permission": {"action": "shell", "command": "make deploy", "offer": ["once", "session", "reject"]}})
+            ),
+        ]),
+    );
+    ui.wait_for("Next seen.").await;
+    until_acked(&b, "01N1").await;
+    ui.wait_for("make deploy").await;
+    ui.send(b"\r").await;
+    let answered = until(&b, "ask_answer").await;
+    assert_eq!(answered[0], json!({"reply_to": "01ASK", "reply": "once"}));
+    ui.quit().await;
+}
+
+/// D125, #512: a message starts its turn in the tab shown when it's idle,
+/// not in the tab Telchar started in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_starts_in_the_tab_shown() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(two_tabs_script(Script::new())).await;
+    e.config(&m.url, json!({}));
+    let b = started_bus(&e, py);
+    let Some(mut ui) = two_tabs(&e, &b).await else {
+        return;
+    };
+    later(
+        &e,
+        json!([tb("01N1", "notice", "helper@m", "Next note", None)]),
+    );
+    ui.wait_on_screen("Next seen.").await;
+    until_acked(&b, "01N1").await;
+    // Not in the first tab.
+    ui.send(FIRST_TAB).await;
+    ui.wait_on_screen("Hi there.").await;
+    ui.wait_gone("Yo there.").await;
+    let first = ui.term.screen().contents();
+    assert!(!first.contains("Next seen."), "{first}");
+    ui.quit().await;
+}
+
+/// D125, #512: when a message's turn ends in a tab no longer shown, the
+/// next message waiting starts in the tab shown, not there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_message_starts_in_the_tab_shown() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(two_tabs_script(
+        Script::new()
+            .always(
+                "check",
+                M::tools().and(M::prompt("Run the check")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "cat gate.fifo", "description": "Check"}),
+                ),
+            )
+            .always(
+                "checked",
+                M::tools().and(M::prompt("Run the check")).and(M::step(1)),
+                Reply::text("Check ran."),
+            ),
+    ))
+    .await;
+    e.config(
+        &m.url,
+        json!({"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}),
+    );
+    // The notice's turn waits on its command reading this until the test
+    // writes to it.
+    let gate = e.project.join("gate.fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let b = started_bus(&e, py);
+    let Some(mut ui) = two_tabs(&e, &b).await else {
+        return;
+    };
+    // The first notice's turn starts in the second tab, shown; the next
+    // waits for it.
+    later(
+        &e,
+        json!([
+            tb("01N1", "notice", "helper@m", "Run the check", None),
+            tb("01N2", "notice", "helper@m", "Next note", None),
+        ]),
+    );
+    ui.wait_for("Running a command").await;
+    ui.send(FIRST_TAB).await;
+    ui.wait_on_screen("Hi there.").await;
+    ui.wait_gone("Yo there.").await;
+    let opened = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || std::fs::write(gate, "go\n")),
+    )
+    .await;
+    assert!(
+        matches!(opened, Ok(Ok(Ok(())))),
+        "the command never read the gate"
+    );
+    ui.wait_on_screen("Next seen.").await;
+    until_acked(&b, "01N2").await;
+    assert_eq!(acked(&b), vec!["01P0", "01N1", "01N2"]);
+    ui.quit().await;
+}
+
 /// #510: a cancel of a tailbus request stops that request's turn in the
 /// tab running it, not the tab its messages are handed to: the first
 /// tab's own turn goes on, the second tab is free again, and the request
@@ -1067,18 +1351,22 @@ async fn a_cancel_stops_the_tab_running_the_request() {
         return;
     };
     ui.wait_for("Working").await;
+    // The cancel comes while the first tab is shown, so the tab it's
+    // handled in isn't the one running the request.
+    ui.send(FIRST_TAB).await;
+    ui.wait_on_screen("Mine holding").await;
     let mut cancel = tb("01CAN", "cancel", "helper@m", "", Some("01REQ"));
     cancel["ext"] = json!({"cancel": "01REQ"});
     later(&e, json!([cancel]));
     until_acked(&b, "01CAN").await;
+    // The first tab's own turn still runs.
+    ui.wait_on_screen("to interrupt").await;
     // The second tab is free: a prompt there runs.
+    ui.send(SECOND_TAB).await;
+    ui.wait_on_screen("Hi there.").await;
     ui.wait_idle().await;
     ui.send(b"once more\r").await;
     ui.wait_for("Once more done.").await;
-    // The first tab's own turn still runs.
-    ui.send(FIRST_TAB).await;
-    ui.wait_for("Mine holding").await;
-    ui.wait_on_screen("to interrupt").await;
     ui.quit().await;
     let sent = b.calls("msg_send");
     assert!(

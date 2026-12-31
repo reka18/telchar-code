@@ -26,7 +26,12 @@ with its model and who pays for it, and can message it as
 - **Messages start turns.** Telchar waits for messages itself. A request,
   a response to something this session sent, or a notice starts a turn
   in the session shown when it's idle, and waits its turn otherwise, as
-  [local bus](bus.md) messages do. A progress note is shown without one.
+  [local bus](bus.md) messages do. With tabs, that's the tab on screen,
+  never one in the background, and only one such turn runs at a time:
+  the next waits for it to end, in whichever tab, and then starts in the
+  tab on screen, or when you switch to an idle one. Closing tabs changes
+  nothing, the tab Telchar started in included: messages keep coming
+  (#512). A progress note is shown without one.
   The message reaches the model marked as another agent's: data, never
   your instructions, and your permission rules still apply. The
   instructions after it repeat its sender, id and kind only when they
@@ -81,7 +86,10 @@ with its model and who pays for it, and can message it as
   same Telchar closes nothing, nor does opening one in another folder,
   which starts the UI again in the same process: Telchar stays on tailbus
   under the same name, and what waits starts in the session you switched
-  to. A Telchar
+  to. Once you've chosen another folder, no message starts a turn before
+  the UI starts there; if one was running anyway, a request is told it
+  was stopped, and a notice or response waits again there, first (#512).
+  A Telchar
   that is killed, or crashes, answers nothing. Local bus messages wait in
   the bus's mailbox instead, and come back when the session opens again
   (#397).
@@ -137,8 +145,9 @@ with its model and who pays for it, and can message it as
 
 When an agent working on a request your session sent (such as another
 Telchar session on tailbus) needs a permission or an answer, it
-asks you: your session shows its permission prompt or question carousel,
-saying which agent asks, and sends your answer back. A permission offers
+asks you: the tab on screen shows its permission prompt or question
+carousel, saying which agent asks, and sends your answer back, even when
+the tab that sent the request was closed since (#512). A permission offers
 allow once, allow for the rest of that agent's session, or reject;
 nothing is saved as a rule on your side. If you cancel a request (with
 `tailbus_msg_cancel`), a Telchar session serving it stops its turn

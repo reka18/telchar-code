@@ -3,6 +3,10 @@
 //! another session starts a turn when the session is idle and waits its
 //! turn otherwise; a progress note is shown. `/bus` looks and changes
 //! what peers see.
+//!
+//! What the bus hands the UI comes on the UI's own channel, not a tab's,
+//! so it's handled in the tab shown, whose session the member is,
+//! whichever tabs were closed since Telchar started (#512).
 
 use super::app::Entry;
 use super::bridge::Ev;
@@ -48,8 +52,10 @@ impl Runner {
             },
         );
         let b = bus::Bus::join(member, client::Options::default());
+        // The UI's own channel, handled in the tab shown: a tab's would end
+        // with the tab, and every message after it with it (#512).
         if let Some(mut rx) = b.incoming() {
-            let tx = self.tx.clone();
+            let tx = self.tabs.main();
             tokio::spawn(async move {
                 while let Some(m) = rx.recv().await {
                     if tx.send(Ev::Bus(Box::new(m))).is_err() {
@@ -60,7 +66,7 @@ impl Runner {
         }
         {
             let mut w = b.watch();
-            let tx = self.tx.clone();
+            let tx = self.tabs.main();
             tokio::spawn(async move {
                 loop {
                     let st = w.borrow_and_update().clone();
@@ -84,6 +90,11 @@ impl Runner {
     pub(super) fn bus_follow(&mut self, s: &mut Session) {
         let Some(b) = &self.bus else { return };
         s.set_bus(Some(b.clone()));
+        // A tab not shown (its turn ended, say) keeps the member where it
+        // is: on the session shown (#512).
+        if self.background {
+            return;
+        }
         let key = (
             s.id.clone(),
             s.title.clone(),
@@ -117,6 +128,41 @@ impl Runner {
         tokio::spawn(async move {
             let _ = b.update(change).await;
         });
+    }
+
+    /// Another tab is shown (#512): the member follows its session, as it
+    /// does a session installed. One whose turn holds its session tells
+    /// the bus its id now, and the rest once the turn gives it back.
+    pub(super) fn bus_follow_shown(&mut self) {
+        if self.bus.is_none() || self.session_id.is_empty() {
+            return;
+        }
+        if let Some(mut s) = self.session.take() {
+            self.bus_follow(&mut s);
+            self.session = Some(s);
+            return;
+        }
+        if self
+            .bus_seen
+            .as_ref()
+            .is_some_and(|k| k.0 == self.session_id)
+        {
+            return;
+        }
+        // Requests waiting for the last session stay for it.
+        self.bus_queue.clear();
+        self.app.bus_waiting = 0;
+        // Not the whole key: the turn's end sends the rest.
+        self.bus_seen = Some((self.session_id.clone(), None, String::new(), String::new()));
+        let change = client::Change {
+            session: Some(self.session_id.clone()),
+            ..Default::default()
+        };
+        if let Some(b) = self.bus.clone() {
+            tokio::spawn(async move {
+                let _ = b.update(change).await;
+            });
+        }
     }
 
     pub(super) fn on_bus_status(&mut self, st: Joined) {

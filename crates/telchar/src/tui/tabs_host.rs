@@ -349,7 +349,9 @@ impl Runner {
             return self.remote_command(r).await;
         };
         self.exchange(&mut slot);
+        self.background = true;
         self.remote_command(r).await;
+        self.background = false;
         self.exchange(&mut slot);
         self.tabs.entries[i].state = State::Live(slot);
     }
@@ -452,10 +454,12 @@ impl Runner {
             _ => None,
         };
         self.exchange(&mut slot);
+        self.background = true;
         let was_busy = self.app.busy;
         self.handle(*ev).await;
         let ended = was_busy && !self.app.busy;
         let title = self.app.header.title.clone();
+        self.background = false;
         self.exchange(&mut slot);
         let e = &mut self.tabs.entries[i];
         e.state = State::Live(slot);
@@ -534,7 +538,9 @@ impl Runner {
                 continue;
             };
             self.exchange(&mut slot);
+            self.background = true;
             self.watch_background();
+            self.background = false;
             self.exchange(&mut slot);
             self.tabs.entries[i].state = State::Live(slot);
         }
@@ -665,9 +671,14 @@ impl Runner {
                     self.close_at(i, false);
                     self.app
                         .error(format!("could not open session {session}: {err:#}"));
+                    return;
                 }
             }
         }
+        // The local bus follows the session shown, and messages from other
+        // agents start there when it's idle (D125, #512).
+        self.bus_follow_shown();
+        self.relayed_next();
     }
 
     /// Remove tab `i` (not the shown one), stopping what it runs.
