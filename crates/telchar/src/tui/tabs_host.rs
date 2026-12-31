@@ -217,6 +217,12 @@ impl Host {
         (id, Box::new(slot))
     }
 
+    /// The UI's own channel: an event sent on it goes to the tab shown
+    /// when it's handled, not to a tab of its own.
+    pub(super) fn main(&self) -> UnboundedSender<Ev> {
+        self.main.clone()
+    }
+
     fn list(&self) -> Vec<Tab> {
         self.entries.iter().map(|e| e.tab.clone()).collect()
     }
@@ -674,7 +680,12 @@ impl Runner {
             self.tabs.shown -= 1;
         }
         if let State::Live(s) = e.state {
+            let session = s.session_id.clone();
             teardown(s);
+            // No `Done` or `Stopped` comes for a torn-down tab: a turn it
+            // ran for another agent's message ends here, or both queues
+            // would wait on it for good.
+            self.relayed_tab_closed(&session);
         }
     }
 

@@ -2307,6 +2307,7 @@ impl App {
             | Ev::Swap(_)
             | Ev::Done { .. }
             | Ev::Stopped
+            | Ev::TailbusCalledOff(_)
             | Ev::Background
             | Ev::Login(..)
             | Ev::Tab(..)

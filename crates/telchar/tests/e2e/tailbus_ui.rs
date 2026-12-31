@@ -550,6 +550,751 @@ async fn starting_again_in_another_folder_keeps_what_waits() {
     assert_eq!(m.by("hold").len(), 1, "the request held wasn't run again");
 }
 
+/// The ids `msg_ack` marked handled so far, in order (#507).
+fn acked(b: &crate::headless::Bus) -> Vec<String> {
+    b.calls("msg_ack")
+        .iter()
+        .filter_map(|a| a["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Wait until `id` has been marked handled with `msg_ack` (#507).
+async fn until_acked(b: &crate::headless::Bus, id: &str) {
+    let start = Instant::now();
+    while !acked(b).iter().any(|a| a == id) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "{id} never acked: {:?}\n{}",
+            acked(b),
+            std::fs::read_to_string(&b.log).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// #507: a foreground session marks a notice handled when the turn it
+/// started ends, never as it comes or while its turn runs; one waiting
+/// behind it is marked only after its own turn. A progress note, which
+/// starts none, is marked as it's shown, and a request only ever by its
+/// answer. Acks go out in order, so the progress note's coming first
+/// proves the notice wasn't acked on arrival.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notice_is_marked_handled_when_its_turn_ends() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("T")
+            .always(
+                "check",
+                M::tools().and(M::prompt("Run the check")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "cat gate.fifo", "description": "Check"}),
+                ),
+            )
+            .always(
+                "checked",
+                M::tools().and(M::prompt("Run the check")).and(M::step(1)),
+                Reply::text("Check ran."),
+            )
+            .always(
+                "second",
+                M::tools().and(M::prompt("Second note")),
+                Reply::text("Second seen."),
+            )
+            .always(
+                "request",
+                M::tools().and(M::prompt("Answer me")),
+                Reply::text("Answered."),
+            ),
+    )
+    .await;
+    e.config(
+        &m.url,
+        json!({"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}),
+    );
+    // The notice's turn waits on its command reading this until the test
+    // writes to it.
+    let gate = e.project.join("gate.fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([
+            tb("01N1", "notice", "helper@m", "Run the check", None),
+            tb("01N2", "notice", "helper@m", "Second note", None),
+            tb("01R1", "request", "helper@m", "Answer me", None),
+            tb("01P1", "progress", "helper@m", "Halfway", Some("01SENT1")),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = start(&e, &b) else { return };
+    // The notice's turn waits on its command.
+    ui.wait_for("Running a command").await;
+    until_acked(&b, "01P1").await;
+    assert_eq!(acked(&b), vec!["01P1"], "only the progress note so far");
+    // Opening the gate for writing waits for the command to read it.
+    let opened = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || std::fs::write(gate, "go\n")),
+    )
+    .await;
+    assert!(
+        matches!(opened, Ok(Ok(Ok(())))),
+        "the command never read the gate"
+    );
+    ui.wait_for("Check ran.").await;
+    until_acked(&b, "01N2").await;
+    let _ = until(&b, "msg_send").await;
+    ui.wait_idle().await;
+    ui.quit().await;
+    assert_eq!(acked(&b), vec!["01P1", "01N1", "01N2"], "once each");
+    let sent = b.calls("msg_send");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["reply_to"], "01R1", "{sent:?}");
+}
+
+/// #507: a notice whose turn is still running when Telchar closes, and
+/// one still waiting behind it, stay open on tailbus, so the next session
+/// is handed them again. A progress note shown just before is marked
+/// before Telchar goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_mid_turn_leaves_its_notice_open() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("T").always(
+        "hold",
+        M::tools().and(M::prompt("Hold on")),
+        Reply::text("Holding").then_stall(),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([
+            tb("01N1", "notice", "helper@m", "Hold on", None),
+            tb("01N2", "notice", "helper@m", "Later note", None),
+            tb("01P1", "progress", "helper@m", "Halfway", Some("01SENT1")),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = start(&e, &b) else { return };
+    ui.wait_for("Holding").await;
+    ui.quit().await;
+    assert_eq!(acked(&b), vec!["01P1"]);
+}
+
+/// #507: a notice whose turn the user stops with Esc is marked handled,
+/// as a stopped request is answered: the user dealt with it. One waiting
+/// behind it, held until `/bus resume`, stays open when Telchar closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notice_stopped_with_esc_is_marked_and_one_waiting_is_not() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("T").always(
+        "hold",
+        M::tools().and(M::prompt("Hold on")),
+        Reply::text("Holding").then_stall(),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([
+            tb("01N1", "notice", "helper@m", "Hold on", None),
+            tb("01N2", "notice", "helper@m", "Later note", None),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = start(&e, &b) else { return };
+    ui.wait_for("Holding").await;
+    ui.send(b"\x1b").await;
+    ui.wait_for("/bus resume").await;
+    until_acked(&b, "01N1").await;
+    ui.quit().await;
+    assert_eq!(acked(&b), vec!["01N1"]);
+}
+
+/// #507: with tabs, a turn in another tab ending doesn't end the tailbus
+/// notice's turn: the notice stays open while its own turn runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_tabs_turn_ending_leaves_the_notice_open() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("T")
+            .always(
+                "hold",
+                M::tools().and(M::prompt("Hold on")),
+                Reply::text("Holding").then_stall(),
+            )
+            .always(
+                "hi",
+                M::tools().and(M::prompt("say hi")),
+                Reply::text("Hi there."),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([tb("01N1", "notice", "helper@m", "Hold on", None)]).to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = start(&e, &b) else { return };
+    ui.wait_for("Holding").await;
+    ui.send(b"/new\r").await;
+    ui.wait_for("new session").await;
+    ui.send(b"say hi\r").await;
+    ui.wait_for("Hi there.").await;
+    ui.wait_idle().await;
+    // Acks go in order: one marked after this tab's turn ended shows
+    // whether that turn's end marked the notice.
+    later(
+        &e,
+        json!([tb(
+            "01P1",
+            "progress",
+            "helper@m",
+            "Halfway",
+            Some("01SENT1")
+        )]),
+    );
+    until_acked(&b, "01P1").await;
+    ui.quit().await;
+    assert_eq!(acked(&b), vec!["01P1"]);
+}
+
+/// #507: a message set aside unread, because a field holds a control
+/// character, is never marked handled: nobody read it, and tailbus would
+/// tell its sender it was. It stays open on tailbus until it lapses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_set_aside_unread_is_never_marked_handled() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("T")).await;
+    e.config(&m.url, json!({}));
+    let b = fake_tailbus(&e, py);
+    let mut bad = tb("01BAD", "notice", "helper@m", "Hello", None);
+    bad["owner"] = json!("someone\nelse");
+    std::fs::write(
+        &b.inbox,
+        json!([
+            bad,
+            tb("01P1", "progress", "helper@m", "Halfway", Some("01SENT1"))
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = start(&e, &b) else { return };
+    ui.wait_for("set aside message 01BAD").await;
+    until_acked(&b, "01P1").await;
+    ui.quit().await;
+    assert_eq!(acked(&b), vec!["01P1"]);
+}
+
+/// #507: an ack tailbus refuses is said in the session, and nothing
+/// waits on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_ack_is_said() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("T")).await;
+    e.config(&m.url, json!({}));
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([tb(
+            "01P1",
+            "progress",
+            "helper@m",
+            "Halfway",
+            Some("01SENT1")
+        )])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = Ui::start_with(
+        &e,
+        "",
+        &[
+            ("TAILBUS_AGENT", "me"),
+            ("TAILBUS_BIN", b.bin.to_str().unwrap()),
+            ("FAKE_TAILBUS_FAIL", "msg_ack"),
+        ],
+    ) else {
+        return;
+    };
+    ui.wait_for("tailbus didn't mark progress 01P1 from helper@m handled: failed msg_ack")
+        .await;
+    ui.quit().await;
+}
+
+/// #507: a tailbus that doesn't answer `msg_ack` never holds the terminal
+/// up: the person's own turn runs while three acks wait, and closing waits
+/// for them 10 seconds in all, not 10 each (the fake answers a stalled call
+/// after 30 seconds, one call at a time).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_ack_never_holds_up_the_terminal() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("T").always(
+        "hi",
+        M::tools().and(M::prompt("say hi")),
+        Reply::text("Hi there."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([
+            tb("01P1", "progress", "helper@m", "First", Some("01SENT1")),
+            tb("01P2", "progress", "helper@m", "Second", Some("01SENT1")),
+            tb("01P3", "progress", "helper@m", "Third", Some("01SENT1")),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = Ui::start_with(
+        &e,
+        "",
+        &[
+            ("TAILBUS_AGENT", "me"),
+            ("TAILBUS_BIN", b.bin.to_str().unwrap()),
+            ("FAKE_TAILBUS_STALL", "msg_ack"),
+        ],
+    ) else {
+        return;
+    };
+    ui.wait_for("(progress): Third").await;
+    let _ = until(&b, "msg_ack").await;
+    // Waiting on the acks one after another would take 20 seconds or more.
+    let began = Instant::now();
+    ui.send(b"say hi\r").await;
+    ui.wait_for("Hi there.").await;
+    ui.wait_idle().await;
+    assert!(
+        began.elapsed() < Duration::from_secs(15),
+        "the turn took {:?}",
+        began.elapsed()
+    );
+    let began = Instant::now();
+    ui.quit().await;
+    assert!(
+        began.elapsed() < Duration::from_secs(18),
+        "closing took {:?}",
+        began.elapsed()
+    );
+}
+
+/// Ctrl+X 1 and Ctrl+X 2: the first and the second tab. (Alt+Up starts
+/// with Esc, which a running turn may take as a stop.)
+const FIRST_TAB: &[u8] = b"\x181";
+const SECOND_TAB: &[u8] = b"\x182";
+
+/// Two tabs where a tailbus message's turn runs in the second: the first
+/// tab's own turn (`Hold mine`) holds when `msgs` come, so they wait, and
+/// the second tab's turn (`say hi`) ending starts the first of them there.
+/// `msgs` end with progress note 01PX, whose ack shows they were taken.
+/// The second tab is shown at the end.
+async fn turn_in_second_tab(e: &Env, b: &crate::headless::Bus, msgs: Vec<Value>) -> Option<Ui> {
+    let mut ui = start(e, b)?;
+    // The inbox's progress note shows the UI is up and on tailbus.
+    ui.wait_for("(progress): Started").await;
+    ui.send(b"Hold mine\r").await;
+    ui.wait_for("Mine holding").await;
+    ui.send(b"/new\r").await;
+    ui.wait_for("new session").await;
+    let mut msgs = msgs;
+    msgs.push(tb("01PX", "progress", "helper@m", "Noted", Some("01SENT1")));
+    later(e, Value::Array(msgs));
+    until_acked(b, "01PX").await;
+    ui.send(b"say hi\r").await;
+    ui.wait_for("Hi there.").await;
+    Some(ui)
+}
+
+/// The script for [`turn_in_second_tab`], with `more`.
+fn second_tab_script(more: Script) -> Script {
+    more.titled("T")
+        .always(
+            "mine",
+            M::tools().and(M::prompt("Hold mine")),
+            Reply::text("Mine holding").then_stall(),
+        )
+        .always(
+            "hi",
+            M::tools().and(M::prompt("say hi")),
+            Reply::text("Hi there."),
+        )
+}
+
+/// The open tabs Telchar keeps for the next start.
+fn kept_tabs(e: &Env) -> usize {
+    let kept = std::fs::read_to_string(e.data.join("telchar/tui-tabs.json")).unwrap_or_default();
+    kept.matches("\"sessionID\"").count()
+}
+
+/// #507: closing the tab whose turn serves a tailbus notice ends that
+/// turn: the notice stays open (handed out again later, never acked), and
+/// the next message waiting starts in the tab shown, instead of both
+/// queues waiting for good on a turn whose end never comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_tab_of_a_tailbus_turn_lets_the_next_start() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(second_tab_script(
+        Script::new()
+            .always(
+                "hold",
+                M::tools().and(M::prompt("Hold on")),
+                Reply::text("Holding").then_stall(),
+            )
+            .always(
+                "next",
+                M::tools().and(M::prompt("Next note")),
+                Reply::text("Next seen."),
+            ),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([tb(
+            "01P0",
+            "progress",
+            "helper@m",
+            "Started",
+            Some("01SENT1")
+        )])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = turn_in_second_tab(
+        &e,
+        &b,
+        vec![
+            tb("01N1", "notice", "helper@m", "Hold on", None),
+            tb("01N2", "notice", "helper@m", "Next note", None),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    ui.wait_for("Holding").await;
+    // The first tab's own turn stops, and its queue is taken again.
+    ui.send(FIRST_TAB).await;
+    ui.wait_on_screen("Mine holding").await;
+    ui.send(b"\x1b").await;
+    ui.wait_for("/bus resume").await;
+    ui.wait_idle().await;
+    ui.send(b"/bus resume\r").await;
+    // Back to the second tab, and close it: Ctrl+X w.
+    ui.send(SECOND_TAB).await;
+    ui.wait_on_screen("Hi there.").await;
+    assert_eq!(acked(&b), vec!["01P0", "01PX"], "its turn still runs");
+    ui.send(b"\x18w").await;
+    ui.wait_for("Next seen.").await;
+    until_acked(&b, "01N2").await;
+    ui.wait_idle().await;
+    ui.quit().await;
+    assert_eq!(kept_tabs(&e), 1, "the second tab was closed");
+    assert_eq!(
+        acked(&b),
+        vec!["01P0", "01PX", "01N2"],
+        "the notice whose tab closed stays open"
+    );
+}
+
+/// #510: a cancel of a tailbus request stops that request's turn in the
+/// tab running it, not the tab its messages are handed to: the first
+/// tab's own turn goes on, the second tab is free again, and the request
+/// gets no answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_stops_the_tab_running_the_request() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(second_tab_script(
+        Script::new()
+            .always(
+                "work",
+                M::tools().and(M::prompt("Work on it")),
+                Reply::text("Working").then_stall(),
+            )
+            .always(
+                "again",
+                M::tools().and(M::prompt("once more")),
+                Reply::text("Once more done."),
+            ),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([tb(
+            "01P0",
+            "progress",
+            "helper@m",
+            "Started",
+            Some("01SENT1")
+        )])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = turn_in_second_tab(
+        &e,
+        &b,
+        vec![tb("01REQ", "request", "helper@m", "Work on it", None)],
+    )
+    .await
+    else {
+        return;
+    };
+    ui.wait_for("Working").await;
+    let mut cancel = tb("01CAN", "cancel", "helper@m", "", Some("01REQ"));
+    cancel["ext"] = json!({"cancel": "01REQ"});
+    later(&e, json!([cancel]));
+    until_acked(&b, "01CAN").await;
+    // The second tab is free: a prompt there runs.
+    ui.wait_idle().await;
+    ui.send(b"once more\r").await;
+    ui.wait_for("Once more done.").await;
+    // The first tab's own turn still runs.
+    ui.send(FIRST_TAB).await;
+    ui.wait_for("Mine holding").await;
+    ui.wait_on_screen("to interrupt").await;
+    ui.quit().await;
+    let sent = b.calls("msg_send");
+    assert!(
+        sent.iter().all(|a| a["reply_to"] != "01REQ"),
+        "a cancelled request gets no answer: {sent:?}"
+    );
+}
+
+/// #507: a failed ack is said in the tab shown, not only in the tab the
+/// session started in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_ack_is_said_in_the_tab_shown() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("T").always(
+        "hi",
+        M::tools().and(M::prompt("say hi")),
+        Reply::text("Hi there."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([tb(
+            "01P0",
+            "progress",
+            "helper@m",
+            "Started",
+            Some("01SENT1")
+        )])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = Ui::start_with(
+        &e,
+        "",
+        &[
+            ("TAILBUS_AGENT", "me"),
+            ("TAILBUS_BIN", b.bin.to_str().unwrap()),
+            ("FAKE_TAILBUS_FAIL", "msg_ack"),
+        ],
+    ) else {
+        return;
+    };
+    ui.wait_for("01P0 from helper@m handled: failed msg_ack")
+        .await;
+    // Something done in the first tab, so /new opens a second.
+    ui.send(b"say hi\r").await;
+    ui.wait_for("Hi there.").await;
+    ui.wait_idle().await;
+    ui.send(b"/new\r").await;
+    ui.wait_for("new session").await;
+    later(
+        &e,
+        json!([tb(
+            "01P1",
+            "progress",
+            "helper@m",
+            "Halfway",
+            Some("01SENT1")
+        )]),
+    );
+    ui.wait_on_screen("01P1 from helper@m handled").await;
+    ui.quit().await;
+}
+
+/// #507: a notice that waited behind the person's own turn starts when
+/// that turn ends, and isn't taken for the turn that ended: it's not
+/// marked handled while its own turn runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notice_waiting_behind_your_turn_is_not_marked_as_it_starts() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("T")
+            .always(
+                "mine",
+                M::tools().and(M::prompt("Check mine")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "cat gate.fifo", "description": "Check"}),
+                ),
+            )
+            .always(
+                "mine done",
+                M::tools().and(M::prompt("Check mine")).and(M::step(1)),
+                Reply::text("Mine checked."),
+            )
+            .always(
+                "hold",
+                M::tools().and(M::prompt("Hold on")),
+                Reply::text("Holding").then_stall(),
+            ),
+    )
+    .await;
+    e.config(
+        &m.url,
+        json!({"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}),
+    );
+    let gate = e.project.join("gate.fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([tb(
+            "01P0",
+            "progress",
+            "helper@m",
+            "Started",
+            Some("01SENT1")
+        )])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = start(&e, &b) else { return };
+    ui.wait_for("(progress): Started").await;
+    ui.send(b"Check mine\r").await;
+    ui.wait_for("Running a command").await;
+    later(
+        &e,
+        json!([
+            tb("01N1", "notice", "helper@m", "Hold on", None),
+            tb("01PX", "progress", "helper@m", "Noted", Some("01SENT1"))
+        ]),
+    );
+    until_acked(&b, "01PX").await;
+    let opened = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || std::fs::write(gate, "go\n")),
+    )
+    .await;
+    assert!(
+        matches!(opened, Ok(Ok(Ok(())))),
+        "the command never read the gate"
+    );
+    ui.wait_for("Mine checked.").await;
+    ui.wait_for("Holding").await;
+    // Acks go in order: one marked now shows whether the notice was.
+    later(
+        &e,
+        json!([tb("01PY", "progress", "helper@m", "Later", Some("01SENT1"))]),
+    );
+    until_acked(&b, "01PY").await;
+    ui.quit().await;
+    assert_eq!(acked(&b), vec!["01P0", "01PX", "01PY"]);
+}
+
+/// #507: closing answers the tailbus requests still waiting and finishes
+/// marking messages handled at the same time, saying so, so a stalled
+/// tailbus holds it up for the longer of the two (10 seconds), not both
+/// (15: the second of two acks is still waiting when the answers give
+/// up). The waiting request's answer still goes out. Here tailbus
+/// answers neither `msg_send` nor `msg_ack` for 30 seconds, but answers
+/// other calls, as its server does.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_answers_and_marks_at_the_same_time() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("T").always(
+        "hold",
+        M::tools().and(M::prompt("Hold on")),
+        Reply::text("Holding").then_stall(),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([
+            tb("01HOLD", "request", "helper@m", "Hold on", None),
+            tb("01WAIT", "request", "a@m", "Wait here", None),
+            tb("01P1", "progress", "helper@m", "Halfway", Some("01SENT1")),
+            tb("01P2", "progress", "helper@m", "Nearly", Some("01SENT1")),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = Ui::start_with(
+        &e,
+        "",
+        &[
+            ("TAILBUS_AGENT", "me"),
+            ("TAILBUS_BIN", b.bin.to_str().unwrap()),
+            ("FAKE_TAILBUS_STALL", "msg_ack,msg_send"),
+            ("FAKE_TAILBUS_STALL_ALONE", "1"),
+        ],
+    ) else {
+        return;
+    };
+    ui.wait_for("Holding").await;
+    let _ = until(&b, "msg_ack").await;
+    let began = Instant::now();
+    ui.quit_reading().await;
+    let took = began.elapsed();
+    assert!(
+        ui.screen
+            .contains("Answering 1 waiting tailbus request(s) and marking 2 message(s) handled"),
+        "{}",
+        ui.screen
+    );
+    assert!(took < Duration::from_secs(13), "closing took {took:?}");
+    let sent = b.calls("msg_send");
+    assert!(
+        sent.iter().any(
+            |a| a["reply_to"] == "01WAIT" && a["body"] == json!(telchar::core::relayed::CLOSED)
+        ),
+        "{sent:?}"
+    );
+}
+
 /// #511: while tailbus's daemon is away, waits fail: the session says so
 /// once and keeps trying, and when tailbus answers again it says so and
 /// takes the request that waited, without a restart. Never "too old".

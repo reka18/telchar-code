@@ -1025,8 +1025,10 @@ you choose it, per agent.
   stopping waits at most 10 seconds for the ones still queued. Two kinds
   stay open, so they still count there: an ask from a peer (on a request
   the agent sent), which can't be shown here, so it's logged and lapses at
-  the sender; and a message set aside unread because a field holds a
-  control character.
+  the sender, as tailbus tells a session with nobody at it to do (an
+  answer would say a person dismissed it); and a message set aside unread
+  because a field holds a control character, since nobody read it and
+  marking it would tell its sender it was handled (#507).
 
 ### tailbus's handoff limit
 

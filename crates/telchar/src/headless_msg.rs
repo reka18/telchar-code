@@ -159,36 +159,8 @@ impl Tailbus {
             return;
         }
         let Some(c) = self.client() else { return };
-        let call = c.call_raw("msg_ack", peer::ack_args(&m.id));
-        let Ok(done) = tokio::time::timeout(peer::ACK_WAIT, call).await else {
-            crate::headless::log(format!(
-                "tailbus didn't mark {} {} from {} handled: no answer in {} seconds",
-                m.kind.as_str(),
-                m.id,
-                m.from,
-                peer::ACK_WAIT.as_secs()
-            ));
-            return;
-        };
-        match done {
-            Ok(r) => {
-                let (text, is_error) = telchar_core::mcp::result_text(&r);
-                if is_error {
-                    crate::headless::log(format!(
-                        "tailbus didn't mark {} {} from {} handled: {}",
-                        m.kind.as_str(),
-                        m.id,
-                        m.from,
-                        text.trim()
-                    ));
-                }
-            }
-            Err(e) => crate::headless::log(format!(
-                "tailbus didn't mark {} {} from {} handled: {e:#}",
-                m.kind.as_str(),
-                m.id,
-                m.from
-            )),
+        if let Err(line) = peer::ack(&c, m).await {
+            crate::headless::log(line);
         }
     }
 }
@@ -552,15 +524,7 @@ pub(crate) fn route_tailbus(
         let mut paused = false;
         // Marked handled on tailbus, in order, by a task of their own, so
         // taking messages never waits on tailbus.
-        let (ack_tx, mut ack_rx) = tokio::sync::mpsc::unbounded_channel::<peer::Incoming>();
-        let acker = {
-            let tb = tb.clone();
-            tokio::spawn(async move {
-                while let Some(m) = ack_rx.recv().await {
-                    tb.ack(&m).await;
-                }
-            })
-        };
+        let acker = peer::Acker::start(tb.mcp.clone(), tb.server.clone(), crate::headless::log);
         let mut handle = |e: peer::Event| -> bool {
             let m = match e {
                 peer::Event::Message(m) => m,
@@ -628,9 +592,7 @@ pub(crate) fn route_tailbus(
                 return true;
             }
             // Dealt with here, whatever comes of it: marked handled.
-            let handled = |m: &peer::Incoming| {
-                let _ = ack_tx.send(m.clone());
-            };
+            let handled = |m: &peer::Incoming| acker.ack(m);
             match asks.deliver(&m) {
                 tailbus_asks::Delivered::NotAnswer => {}
                 tailbus_asks::Delivered::Taken => {
@@ -713,8 +675,7 @@ pub(crate) fn route_tailbus(
         }
         // What was dealt with is marked handled before the agent goes,
         // within ACK_DRAIN in all: past it, the rest stay open.
-        drop(ack_tx);
-        if tokio::time::timeout(ACK_DRAIN, acker).await.is_err() {
+        if !acker.drain(ACK_DRAIN).await {
             crate::headless::log(format!(
                 "stopped marking messages handled on tailbus after {} seconds; the rest stay open there",
                 ACK_DRAIN.as_secs()
