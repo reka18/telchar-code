@@ -28,10 +28,12 @@ SQLite mailbox until they are handled or a week has passed.
 A broker that is running but stops answering costs a session one wait of
 10 seconds: from then on, what the session asks of it fails at once, until
 the broker answers again (#518). Once it has owed an answer for 30
-seconds, the session leaves it, shows the bus as off, and joins again,
-as it does when a broker goes; what was waiting for it isn't lost, and
-comes again when it's back on. A broker busy for a few seconds, or one on
-a computer just woken from sleep, isn't left (#520).
+seconds, the interactive UI or a headless agent leaves it, shows the bus
+as off, and joins again, as it does when a broker goes; what was waiting
+for it isn't lost, and comes again when it's back on. A broker busy for a
+few seconds, or one on a computer just woken from sleep, isn't left. A
+`telchar run`, which joins only once, stays connected instead, and its
+calls go again once the broker answers (#520).
 
 When Telchar is upgraded, the first session of the new version asks the
 older broker to step down and starts its own. A session older than the

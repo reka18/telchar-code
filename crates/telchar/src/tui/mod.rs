@@ -887,8 +887,11 @@ impl Runner {
             if let Some(b) = self.bus.clone() {
                 let tx = self.tx.clone();
                 let session = self.session_id.clone();
+                // The turn stopped now: another may begin before the
+                // queue gets to these, and its requests aren't this one's.
+                let turn = b.turn_of(&session);
                 self.bus_spawn(async move {
-                    let done = b.cancel_this_turn(&session).await;
+                    let done = b.cancel_turn(&session, turn).await;
                     if !done.is_empty() {
                         let _ = tx.send(Ev::Notice(format!(
                             "⇄ cancelled this turn's request{} to headless agents: {}",

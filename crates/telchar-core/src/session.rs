@@ -2195,8 +2195,10 @@ impl Session {
     /// sent to it, a turn from another window).
     async fn take_turn(&mut self, sink: &mut dyn Sink) -> Result<Option<store::TurnLease>> {
         // Requests to headless agents sent from now on are this turn's: a
-        // stopped turn calls off its own (D101).
-        if let Some(b) = &self.bus {
+        // stopped turn calls off its own (D101). Counted only where a stop
+        // does that, the UI's tabs, so a headless agent's member doesn't
+        // remember every session it served (#520).
+        if let (Some(b), true) = (&self.bus, self.bus_as_self) {
             b.begin_turn(&self.id);
         }
         let Some(path) = self.store.as_ref().and_then(|s| s.path()) else {

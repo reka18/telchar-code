@@ -22,10 +22,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 /// How long a call waits for its reply.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the broker may owe an answer before the connection is dropped
-/// and the member joins again (#520): three calls' time, so a broker busy
-/// for a few seconds, or one just woken with its machine (the clock this is
-/// read on doesn't count sleep), isn't taken for one that stopped.
+/// How long the broker may owe an answer before a member that joins again
+/// ([`Options::reconnect`]) drops the connection and does (#520): three
+/// calls' time, so a broker busy for a few seconds, or one just woken with
+/// its machine (the clock this is read on doesn't count sleep), isn't
+/// taken for one that stopped.
 const SILENT_LIMIT: Duration = Duration::from_secs(30);
 /// How long starting a broker may take.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -58,6 +59,29 @@ pub struct Options {
     /// `XDG_STATE_HOME` for a broker this member starts, so its mailbox is
     /// the user's (a headless agent's `HOME` is its own, D101).
     pub state_home: Option<PathBuf>,
+    /// A call's time limit and [`SILENT_LIMIT`], shorter (tests).
+    #[cfg(test)]
+    pub(crate) limits: Option<(Duration, Duration)>,
+}
+
+impl Options {
+    /// How long a call waits for its reply.
+    fn call_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some((call, _)) = self.limits {
+            return call;
+        }
+        CALL_TIMEOUT
+    }
+
+    /// [`SILENT_LIMIT`].
+    fn silent_limit(&self) -> Duration {
+        #[cfg(test)]
+        if let Some((_, silent)) = self.limits {
+            return silent;
+        }
+        SILENT_LIMIT
+    }
 }
 
 impl Default for Options {
@@ -69,6 +93,8 @@ impl Default for Options {
             version: env!("CARGO_PKG_VERSION").to_string(),
             dir: None,
             state_home: None,
+            #[cfg(test)]
+            limits: None,
         }
     }
 }
@@ -138,8 +164,8 @@ type Call = (
 type Answer = oneshot::Receiver<Result<Value, String>>;
 
 /// The reply to a queued call, or why there's none.
-async fn reply(rx: Answer) -> Result<Value, String> {
-    match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+async fn reply(rx: Answer, limit: Duration) -> Result<Value, String> {
+    match tokio::time::timeout(limit, rx).await {
         Ok(Ok(r)) => r,
         Ok(Err(_)) => Err("the bus connection was lost".into()),
         Err(_) => Err(DIDNT_ANSWER.into()),
@@ -283,7 +309,7 @@ impl Bus {
     }
 
     async fn call(&self, req: Request) -> Result<Value, String> {
-        reply(self.queue(req)?).await
+        reply(self.queue(req)?, self.inner.opts.call_timeout()).await
     }
 
     /// Queue `req` for the connection. A change of session counts as on
@@ -422,7 +448,9 @@ impl Bus {
     /// A turn of `session` starts: requests it sends from now on are this
     /// turn's. Each session counts its own, so a turn in one tab never
     /// makes another tab's running turn's requests an earlier turn's
-    /// (#520).
+    /// (#520). Only for a session whose stops call off its turn's requests
+    /// ([`Bus::cancel_turn`]): each session counted is remembered while
+    /// the member lives.
     pub fn begin_turn(&self, session: &str) {
         *self
             .inner
@@ -433,8 +461,10 @@ impl Bus {
             .or_default() += 1;
     }
 
-    /// `session`'s turn running now (or last run).
-    fn turn_of(&self, session: &str) -> u64 {
+    /// `session`'s turn running now (or last run), for
+    /// [`Bus::cancel_turn`]: read when the turn is stopped, since another
+    /// may begin before the cancels go.
+    pub fn turn_of(&self, session: &str) -> u64 {
         self.inner
             .turns
             .lock()
@@ -460,9 +490,8 @@ impl Bus {
     }
 
     /// Those of [`Bus::outstanding`] that `session` sent during its turn
-    /// running now (or last run).
-    pub fn outstanding_this_turn(&self, session: &str) -> Vec<String> {
-        let turn = self.turn_of(session);
+    /// `turn` ([`Bus::turn_of`]).
+    pub fn outstanding_in(&self, session: &str, turn: u64) -> Vec<String> {
         let mut v: Vec<String> = self
             .inner
             .outstanding
@@ -485,17 +514,17 @@ impl Bus {
             .map(|_| ())
     }
 
-    /// Call off the requests in [`Bus::outstanding_this_turn`] for
-    /// `session`: those cancelled. Earlier turns' go on, and other
+    /// Call off the requests in [`Bus::outstanding_in`] for `session`'s
+    /// turn `turn`: those cancelled. Other turns' go on, and other
     /// sessions'. Each cancel goes only as `session`, the requests' sender
     /// ([`Bus::as_session`]): the broker takes a cancel only from it, and
     /// one made once the member has moved on is refused here, never sent
     /// as another session (#520). A front end whose member moves queues
     /// this before any move away from `session`.
-    pub async fn cancel_this_turn(&self, session: &str) -> Vec<String> {
+    pub async fn cancel_turn(&self, session: &str, turn: u64) -> Vec<String> {
         let me = self.as_session(session);
         let mut done = Vec::new();
-        for id in self.outstanding_this_turn(session) {
+        for id in self.outstanding_in(session, turn) {
             if me.cancel(&id).await.is_ok() {
                 done.push(id);
             }
@@ -653,7 +682,7 @@ impl Bus {
             running: change.running,
             queued: change.queued,
         })?;
-        let v = reply(answer).await?;
+        let v = reply(answer, self.inner.opts.call_timeout()).await?;
         {
             let mut m = self.inner.member.lock().unwrap();
             if let Some(t) = &change.title {
@@ -1172,6 +1201,8 @@ async fn run(inner: std::sync::Weak<Inner>, mut calls: mpsc::UnboundedReceiver<C
         };
         backoff = Duration::from_millis(100);
         me.status.send_replace(Joined::On(name));
+        let (call_timeout, silent_limit) = (me.opts.call_timeout(), me.opts.silent_limit());
+        let reconnect = me.opts.reconnect;
         drop(me);
         // Each call sent and not yet answered: where its reply goes, when
         // it was made, and whether it changes the member's session.
@@ -1187,7 +1218,10 @@ async fn run(inner: std::sync::Weak<Inner>, mut calls: mpsc::UnboundedReceiver<C
                 .values()
                 .map(|p| p.made)
                 .min()
-                .map(|made| made + SILENT_LIMIT);
+                .map(|made| made + silent_limit)
+                // A member that doesn't join again keeps its connection:
+                // the broker may answer yet, and calls go again then.
+                .filter(|_| reconnect);
             tokio::select! {
                 _ = async {
                     match silent {
@@ -1201,7 +1235,7 @@ async fn run(inner: std::sync::Weak<Inner>, mut calls: mpsc::UnboundedReceiver<C
                     // isn't answering: a call made meanwhile fails at once,
                     // unsent, rather than waiting its own full limit behind
                     // it, until the broker answers again (#518).
-                    if pending.values().any(|p| p.made.elapsed() >= CALL_TIMEOUT) {
+                    if pending.values().any(|p| p.made.elapsed() >= call_timeout) {
                         let _ = tx.send(Err(DIDNT_ANSWER.into()));
                         continue;
                     }

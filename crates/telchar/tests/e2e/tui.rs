@@ -3170,6 +3170,43 @@ impl Paused {
             cmd.contains("__busd") && cmd.contains(&*dir.to_string_lossy()),
             "{cmd}"
         );
+        // If this test is killed while the broker is stopped, a safety
+        // net outside it lets the broker go after 15 seconds, if that pid
+        // is still the same process (same start time).
+        let started = std::process::Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let started = String::from_utf8_lossy(&started.stdout).trim().to_string();
+        assert!(!started.is_empty());
+        {
+            use std::os::unix::process::CommandExt;
+            let mut net = std::process::Command::new("/bin/sh");
+            net.args([
+                "-c",
+                r#"sleep 15; [ "$(ps -o lstart= -p "$1" | sed 's/^ *//;s/ *$//')" = "$2" ] && kill -CONT "$1""#,
+                "sh",
+                &pid.to_string(),
+                &started,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+            // SAFETY: setsid is async-signal-safe. Its own session, so a
+            // signal to the test's process group doesn't end it.
+            unsafe {
+                net.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            let child = net.spawn().unwrap();
+            // Reaped when it ends, if the test is still here.
+            std::thread::spawn(move || {
+                let mut child = child;
+                let _ = child.wait();
+            });
+        }
         // SAFETY: a signal to the test's own child process.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
         Paused(pid)
