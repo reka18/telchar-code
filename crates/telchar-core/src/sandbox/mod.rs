@@ -169,7 +169,8 @@ pub enum Support {
     /// The check didn't answer in time ([`PROBE_LIMIT`], [`PROBE_TRIES`]
     /// times), so nobody knows; why. Never counts as supported, and isn't
     /// `No` either: `"unsupported": "run"` doesn't run commands unsandboxed
-    /// on it ([`decide`]). Not remembered: the next caller checks again.
+    /// on it ([`decide`]). Kept only for [`UNANSWERED_FOR`], then checked
+    /// again.
     Unanswered(String),
 }
 
@@ -180,9 +181,13 @@ pub const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// How many times a check that doesn't answer is made before giving up.
 pub const PROBE_TRIES: u32 = 2;
 
+/// How long an unanswered check is the answer before the next caller
+/// checks again: commands meanwhile are refused at once.
+pub const UNANSWERED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Whether this machine can sandbox commands, worked out once: a `Yes` or
-/// `No` is kept for the life of the process, an `Unanswered` isn't.
-/// Callers at the same time share one check. Blocks the calling thread
+/// `No` is kept for the life of the process, an `Unanswered` only for
+/// [`UNANSWERED_FOR`]. Callers at the same time share one check. Blocks the calling thread
 /// while a check runs (at most [`PROBE_LIMIT`] × [`PROBE_TRIES`]); async
 /// code calls [`support_async`].
 pub fn support() -> Support {
@@ -198,15 +203,19 @@ pub async fn support_async() -> Support {
 static PROBE: Probe = Probe::new();
 
 /// One process's check whether the sandbox works: made by one caller at a
-/// time, the others waiting for its answer; kept once it is `Yes` or `No`.
+/// time, the others waiting for its answer; kept once it is `Yes` or `No`,
+/// and for `unanswered_for` when it is `Unanswered`.
 #[doc(hidden)]
 pub struct Probe {
     state: std::sync::Mutex<ProbeState>,
     done: std::sync::Condvar,
+    unanswered_for: std::time::Duration,
 }
 
 struct ProbeState {
     settled: Option<Support>,
+    /// The last unanswered check, and when it ended.
+    unanswered: Option<(std::time::Instant, Support)>,
     running: bool,
     /// Checks finished, and the last one's answer: what a caller that
     /// waited for a check gets when it didn't settle.
@@ -222,14 +231,21 @@ impl Default for Probe {
 
 impl Probe {
     pub const fn new() -> Self {
+        Self::with_unanswered_for(UNANSWERED_FOR)
+    }
+
+    /// A probe that keeps an unanswered check for `unanswered_for`.
+    pub const fn with_unanswered_for(unanswered_for: std::time::Duration) -> Self {
         Probe {
             state: std::sync::Mutex::new(ProbeState {
                 settled: None,
+                unanswered: None,
                 running: false,
                 finished: 0,
                 last: None,
             }),
             done: std::sync::Condvar::new(),
+            unanswered_for,
         }
     }
 
@@ -237,17 +253,29 @@ impl Probe {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The kept answer, if there is one.
+    /// The kept answer, if there is one: `Yes` or `No`, or an unanswered
+    /// check less than `unanswered_for` ago.
     pub fn settled(&self) -> Option<Support> {
-        self.lock().settled.clone()
+        let s = self.lock();
+        self.kept(&s)
+    }
+
+    fn kept(&self, s: &ProbeState) -> Option<Support> {
+        if let Some(a) = &s.settled {
+            return Some(a.clone());
+        }
+        match &s.unanswered {
+            Some((at, a)) if at.elapsed() < self.unanswered_for => Some(a.clone()),
+            _ => None,
+        }
     }
 
     /// The kept answer, else `check`'s (or, when another caller's check is
     /// running, that one's). A check that panics counts as unanswered.
     pub fn get(&self, check: impl FnOnce() -> Support) -> Support {
         let mut s = self.lock();
-        if let Some(a) = &s.settled {
-            return a.clone();
+        if let Some(a) = self.kept(&s) {
+            return a;
         }
         if s.running {
             let seen = s.finished;
@@ -267,7 +295,9 @@ impl Probe {
         let mut s = self.lock();
         s.running = false;
         s.finished += 1;
-        if !matches!(answer, Support::Unanswered(_)) {
+        if matches!(answer, Support::Unanswered(_)) {
+            s.unanswered = Some((std::time::Instant::now(), answer.clone()));
+        } else {
             s.settled = Some(answer.clone());
         }
         s.last = Some(answer.clone());
@@ -324,22 +354,32 @@ pub enum Decision {
 /// The setting that runs commands on a machine that can't sandbox.
 pub const RUN_SETTING: &str = r#""sandbox": {"unsupported": "run"}"#;
 
-/// What `settings` and `support` make of a session's commands.
-pub fn decide(settings: &Settings, support: &Support) -> Decision {
+/// What `settings` make of a session's commands whatever the machine can
+/// do: the sandbox off, or `"network": "allowlist"`. Then nobody needs to
+/// check whether the sandbox works ([`support`]).
+pub fn decided_early(settings: &Settings) -> Option<Decision> {
     if !settings.enabled() {
-        return Decision::Unsandboxed {
+        return Some(Decision::Unsandboxed {
             notice: "The sandbox is off (\"sandbox\": {\"enabled\": false} in your config): \
                      shell commands can write anywhere you can."
                 .into(),
-        };
+        });
     }
     if settings.network() == Network::Allowlist {
-        return Decision::Refuse {
+        return Some(Decision::Refuse {
             message: "Not run: \"sandbox\": {\"network\": \"allowlist\"} isn't available yet \
                       (it needs a proxy Telchar doesn't have yet). Set \"network\" to \"all\" \
                       or \"none\" in your config."
                 .into(),
-        };
+        });
+    }
+    None
+}
+
+/// What `settings` and `support` make of a session's commands.
+pub fn decide(settings: &Settings, support: &Support) -> Decision {
+    if let Some(d) = decided_early(settings) {
+        return d;
     }
     match support {
         Support::Yes => Decision::Enforce,
@@ -366,8 +406,8 @@ pub fn decide(settings: &Settings, support: &Support) -> Decision {
             message: format!(
                 "Not run: Telchar couldn't tell whether this machine can sandbox shell \
                  commands ({why}), so it doesn't run the agent's commands. It checks again \
-                 at the next command; if this keeps happening, `telchar debug sandbox` says \
-                 more."
+                 a minute after that check; if this keeps happening, `telchar debug sandbox` \
+                 says more."
             ),
         },
     }

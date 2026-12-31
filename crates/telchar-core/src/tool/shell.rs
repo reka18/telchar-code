@@ -1088,23 +1088,36 @@ impl Jobs {
     }
 
     /// What happens to the session's commands (see [`crate::sandbox::decide`]).
+    /// Whether the sandbox works here is checked only when the settings
+    /// leave that to decide.
     pub fn sandbox_decision(&self) -> crate::sandbox::Decision {
-        crate::sandbox::decide(&self.sandbox_settings(), &self.sandbox_support())
+        let settings = self.sandbox_settings();
+        crate::sandbox::decided_early(&settings)
+            .unwrap_or_else(|| crate::sandbox::decide(&settings, &self.sandbox_support()))
     }
 
     /// [`Jobs::sandbox_decision`], off the async workers.
     pub async fn sandbox_decision_async(&self) -> crate::sandbox::Decision {
-        crate::sandbox::decide(
-            &self.sandbox_settings(),
-            &self.sandbox_support_async().await,
-        )
+        let settings = self.sandbox_settings();
+        match crate::sandbox::decided_early(&settings) {
+            Some(d) => d,
+            None => crate::sandbox::decide(&settings, &self.sandbox_support_async().await),
+        }
     }
 
     /// The notice that the session's commands run without the sandbox,
     /// the first time it is asked for; `None` after that, and when they
-    /// are sandboxed (or refused, which each refusal says).
+    /// are sandboxed (or refused, which each refusal says). Whether the
+    /// sandbox works is checked only where its answer can bring the
+    /// notice: with `"unsupported": "run"`.
     pub async fn take_sandbox_notice(&self) -> Option<String> {
-        match self.sandbox_decision_async().await {
+        let settings = self.sandbox_settings();
+        let decision = match crate::sandbox::decided_early(&settings) {
+            Some(d) => d,
+            None if settings.unsupported() != crate::sandbox::Unsupported::Run => return None,
+            None => crate::sandbox::decide(&settings, &self.sandbox_support_async().await),
+        };
+        match decision {
             crate::sandbox::Decision::Unsandboxed { notice } => {
                 (!self.shared.sandbox_noticed.swap(true, Ordering::SeqCst)).then_some(notice)
             }

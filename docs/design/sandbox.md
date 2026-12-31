@@ -326,13 +326,15 @@ repo:
   Chrome, Codex CLI and Claude Code. If Apple removes it, Telchar treats
   the machine as unsupported (the `unsupported` setting applies) rather than
   running unsandboxed silently.
-- The check that `sandbox-exec` works runs once per process, off the async
-  workers, 10 seconds a try, two tries; the check's process group is killed
-  and reaped after each. Two tries without an answer are *unanswered*, not
-  unsupported: commands and Code Mode are refused whatever `unsupported`
-  says, and the answer isn't kept, so the next command checks again. A `yes`
-  or `no` is kept for the process; callers at the same time share one check
-  (#523).
+- Whether `sandbox-exec` works is checked when a decision needs it (not
+  with `enabled: false` or `allowlist`), off the async workers: 10 seconds a
+  try, two tries, the check's process group killed and reaped after each.
+  A missing or failing `sandbox-exec` is unsupported, as above (the
+  `unsupported` setting applies; kept for the process). Two tries without
+  an answer are *unanswered* instead: Telchar doesn't know, so commands and
+  Code Mode are refused whatever `unsupported` says, and that answer is
+  kept for a minute, then checked again. Callers at the same time share
+  one check (#523).
 - Paths are canonical (`/private/var` and so on), and the profile is built
   with escaping Telchar controls, never from command text.
 

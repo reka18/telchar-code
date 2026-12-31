@@ -302,8 +302,12 @@ impl StartSandbox {
     /// (a machine that can't sandbox without `"unsupported": "run"`, or
     /// `"network": "allowlist"`, which isn't available yet).
     pub fn decide(&self) -> Result<bool, String> {
-        let support = self.support.clone().unwrap_or_else(crate::sandbox::support);
-        match crate::sandbox::decide(&self.settings(), &support) {
+        let settings = self.settings();
+        let decision = crate::sandbox::decided_early(&settings).unwrap_or_else(|| {
+            let support = self.support.clone().unwrap_or_else(crate::sandbox::support);
+            crate::sandbox::decide(&settings, &support)
+        });
+        match decision {
             crate::sandbox::Decision::Enforce => Ok(true),
             crate::sandbox::Decision::Unsandboxed { .. } => Ok(false),
             crate::sandbox::Decision::Refuse { message } => Err(message),

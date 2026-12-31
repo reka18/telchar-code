@@ -264,6 +264,28 @@ async fn a_machine_that_cant_sandbox_refuses_template_commands() {
     assert!(w.out.join("run").exists());
 }
 
+/// A check whether the sandbox works that didn't answer refuses a
+/// template's commands even with `"unsupported": "run"`; a template that
+/// runs no command expands as ever (#523).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_check_refuses_template_commands_even_with_run() {
+    let w = world();
+    let l = load(&w, json!({"sandbox": {"unsupported": "run"}}));
+    let s = session(&w, &l);
+    s.jobs().set_sandbox_support(Some(Support::Unanswered(
+        "the check didn't answer (simulated)".into(),
+    )));
+    let e = expand(&s, "!`touch marker`").await.unwrap_err();
+    assert!(e.contains("couldn't tell"), "{e}");
+    assert!(e.contains("simulated"), "{e}");
+    assert!(!e.contains(RUN_SETTING), "{e}");
+    assert!(!w.repo.join("marker").exists());
+    assert_eq!(
+        expand(&s, "no command here, just `code`").await.unwrap(),
+        "no command here, just `code`"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn with_the_sandbox_off_template_commands_run_unsandboxed() {
     let w = world();

@@ -2483,15 +2483,12 @@ impl Runner {
             rules,
             Arc::new(Fixed(Reply::Reject(Some(UNATTENDED.into())))),
         );
-        let sandbox = crate::codemode::helper_sandbox(
+        let sandbox = check_sandbox(
             &crate::sandbox::current(),
-            &crate::sandbox::support_async().await,
+            crate::sandbox::support_async(),
             gate.configured(),
         )
-        .map_err(|reason| CheckFailed {
-            reason,
-            invalid: false,
-        })?;
+        .await?;
         let out = crate::codemode::execute(
             sandbox.as_ref(),
             &program,
@@ -3086,6 +3083,24 @@ impl std::fmt::Display for CheckFailed {
 
 impl std::error::Error for CheckFailed {}
 
+/// The OS sandbox for a check's Code Mode helper
+/// ([`crate::codemode::helper_sandbox_checked`]): `support` is awaited only
+/// with the sandbox on. A check whether the sandbox works that didn't
+/// answer fails the run as a strike, not a pause (`invalid: false`): the
+/// program didn't run, and a later run checks again.
+async fn check_sandbox(
+    settings: &crate::sandbox::Settings,
+    support: impl std::future::Future<Output = crate::sandbox::Support>,
+    rules: &[crate::permission::Rule],
+) -> Result<Option<crate::sandbox::Policy>, CheckFailed> {
+    crate::codemode::helper_sandbox_checked(settings, support, rules)
+        .await
+        .map_err(|reason| CheckFailed {
+            reason,
+            invalid: false,
+        })
+}
+
 /// The automation was paused or removed before the run's handoff.
 #[derive(Debug)]
 struct Halted;
@@ -3215,6 +3230,51 @@ pub fn when(ms: Option<i64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A check's program where the check whether the sandbox works didn't
+    /// answer: refused as a failed run (a strike, not a pause), never run
+    /// unsandboxed, whatever `unsupported` says. With the sandbox off,
+    /// nothing is checked (#523).
+    #[tokio::test]
+    async fn an_unanswered_sandbox_check_fails_the_check_as_a_strike() {
+        use crate::sandbox::{Settings, Support, Unsupported};
+        let unanswered = || async { Support::Unanswered("simulated".into()) };
+        for settings in [
+            Settings::default(),
+            Settings {
+                unsupported: Some(Unsupported::Run),
+                ..Default::default()
+            },
+        ] {
+            let e = check_sandbox(&settings, unanswered(), &[])
+                .await
+                .unwrap_err();
+            assert!(!e.invalid);
+            assert!(
+                e.reason.starts_with("Not run") && e.reason.contains("simulated"),
+                "{}",
+                e.reason
+            );
+        }
+        let off = Settings {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        let unchecked = async {
+            let checked = true;
+            assert!(!checked, "checked with the sandbox off");
+            Support::Yes
+        };
+        assert!(check_sandbox(&off, unchecked, &[]).await.unwrap().is_none());
+        let yes = async { Support::Yes };
+        let p = check_sandbox(&Settings::default(), yes, &[]).await.unwrap();
+        assert!(p.is_some());
+        let no = async { Support::No("simulated".into()) };
+        assert!(check_sandbox(&Settings::default(), no, &[])
+            .await
+            .unwrap()
+            .is_none());
+    }
 
     #[test]
     fn durations_and_times() {

@@ -955,9 +955,23 @@ pub fn helper_sandbox(
         crate::sandbox::Support::No(_) => Ok(None),
         crate::sandbox::Support::Unanswered(why) => Err(format!(
             "Not run: Telchar couldn't tell whether this machine can sandbox Code Mode's \
-             helper ({why}). It checks again at the next program."
+             helper ({why}). It checks again a minute after that check."
         )),
     }
+}
+
+/// [`helper_sandbox`], with `support` (the check whether the sandbox
+/// works) awaited only when the sandbox is on: with it off, nothing is
+/// checked.
+pub async fn helper_sandbox_checked(
+    settings: &crate::sandbox::Settings,
+    support: impl std::future::Future<Output = crate::sandbox::Support>,
+    rules: &[crate::permission::Rule],
+) -> Result<Option<crate::sandbox::Policy>, String> {
+    if !settings.enabled() {
+        return Ok(None);
+    }
+    helper_sandbox(settings, &support.await, rules)
 }
 
 /// The process that runs helper `h`, under `sandbox` when given: on macOS
