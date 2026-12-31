@@ -302,6 +302,14 @@ struct Runner {
     bus_kept: std::collections::VecDeque<(u64, telchar_core::bus::Message)>,
     /// The channel of the tab running `bus_running`'s turn.
     bus_running_tx: Option<UnboundedSender<Ev>>,
+    /// A move of the member the bus refused or never got, and when: tried
+    /// again after a while, or on a reconnect (#512).
+    bus_failed: Option<(String, std::time::Instant)>,
+    /// The sessions whose refused move was said, once each.
+    bus_refused_said: std::collections::HashSet<String>,
+    /// The session whose turn a peer's cancel is stopping: that stop holds
+    /// no waiting messages (#512).
+    stop_by_cancel: Option<String>,
     /// The name this UI holds on tailbus (D91, see `tailbus_host`), when
     /// tailbus's launcher started it.
     tailbus_agent: Option<String>,
@@ -939,12 +947,20 @@ impl Runner {
         // the session at once, which after an interrupted resume would
         // restart it.
         self.resume_held = self.session.as_ref().map(|s| s.background_finished());
-        self.bus_interrupted();
-        self.tailbus_interrupted();
+        // A stop a peer's cancel caused holds nothing: the next message may
+        // start (#512).
+        let by_cancel = self.stop_by_cancel.as_deref() == Some(self.session_id.as_str());
+        if by_cancel {
+            self.stop_by_cancel = None;
+        }
+        self.bus_interrupted(!by_cancel);
+        self.tailbus_interrupted(!by_cancel);
         // Stopped in a tab not shown: the member may follow the tab shown
         // now (#512).
         if self.background {
             let _ = self.tabs.main().send(Ev::RelayedNext);
+        } else if by_cancel {
+            self.relayed_next();
         }
     }
 
@@ -3174,6 +3190,7 @@ impl Runner {
             Ev::Stopped => self.stopped(),
             Ev::TailbusCalledOff(id) => self.tailbus_called_off(&id).await,
             Ev::BusCalledOff(id) => self.bus_called_off(&id).await,
+            Ev::BusMoved { target, result } => self.bus_moved(target, result),
             // Acted on by `watch_background` before the next redraw.
             Ev::Background => {}
             Ev::Done { result, session } => {
@@ -3890,6 +3907,9 @@ async fn run_in(
         bus_closing: Default::default(),
         bus_kept: Default::default(),
         bus_running_tx: None,
+        bus_failed: None,
+        bus_refused_said: Default::default(),
+        stop_by_cancel: None,
         tailbus_agent: None,
         tailbus_model: None,
         tailbus_server: None,
@@ -4147,6 +4167,8 @@ async fn run_in(
             // An ask shown for an agent holds the member: looked at again
             // shortly once it's answered, as no event says so (#512).
             let bus = (r.bus_pending && r.bus_asked.open() > 0).then_some(BUS_RETRY);
+            // A move the bus refused is tried again when its wait is over.
+            let moved = r.bus_retry_in().map(|d| d.max(BUS_RETRY));
             // A paused auto mode's ask counts down by the second (D113).
             let countdown = r.app.countdown_left();
             let tick = [
@@ -4158,6 +4180,7 @@ async fn run_in(
                 quit,
                 hold,
                 bus,
+                moved,
             ]
             .into_iter()
             .flatten()

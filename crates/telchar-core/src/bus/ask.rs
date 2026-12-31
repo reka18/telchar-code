@@ -771,6 +771,24 @@ enum Open {
     Question(Race<Answers>),
 }
 
+/// One ask counted in [`Asked::open`] while it lives (#512).
+struct Live(Arc<Asked>);
+
+impl Live {
+    fn new(a: Arc<Asked>) -> Live {
+        a.live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Live(a)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0
+            .live
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The asked session's side: shows asks it gets with its own asker and
 /// questioner (and so on a phone with control of it), and sends the
 /// answers back.
@@ -794,7 +812,17 @@ const GIVEN: usize = 32;
 /// request, titled with who asks, or the questions with who asks in the
 /// first one's header.
 pub fn shown(m: &Message) -> Option<AskBody> {
+    shown_for(m, None)
+}
+
+/// [`shown`], saying which work the request is: `about`, such as a tab's
+/// name, when it isn't the one in front of the person (#512).
+pub fn shown_for(m: &Message, about: Option<&str>) -> Option<AskBody> {
     let body: AskBody = serde_json::from_str(&m.body).ok()?;
+    let request = match about {
+        Some(a) => format!("the request of {a}"),
+        None => "your request".to_string(),
+    };
     Some(match body {
         AskBody::Permission {
             action,
@@ -807,7 +835,7 @@ pub fn shown(m: &Message) -> Option<AskBody> {
             claude,
             save: save.into_iter().take(SHOWN_SAVES).map(shown_save).collect(),
             title: format!(
-                "{} (asked by {}, working on your request)",
+                "{} (asked by {}, working on {request})",
                 if title.is_empty() { &action } else { &title },
                 m.from_name
             ),
@@ -820,7 +848,13 @@ pub fn shown(m: &Message) -> Option<AskBody> {
                 return None;
             }
             for p in prompts.iter_mut() {
-                p.question = format!("{} (asked by {})", p.question, m.from_name);
+                p.question = match about {
+                    Some(a) => format!(
+                        "{} (asked by {}, working on the request of {a})",
+                        p.question, m.from_name
+                    ),
+                    None => format!("{} (asked by {})", p.question, m.from_name),
+                };
             }
             AskBody::Question { prompts }
         }
@@ -850,20 +884,35 @@ impl Asked {
         asker: Arc<dyn Asker>,
         questioner: Option<Arc<dyn Questioner>>,
     ) {
+        self.show_for(bus, m, asker, questioner, None);
+    }
+
+    /// [`Asked::show`], the prompt saying which work the request is
+    /// (`about`, [`shown_for`]), so an answer from the terminal or a phone
+    /// is about the right one (#512).
+    pub fn show_for(
+        self: &Arc<Self>,
+        bus: Bus,
+        m: Message,
+        asker: Arc<dyn Asker>,
+        questioner: Option<Arc<dyn Questioner>>,
+        about: Option<&str>,
+    ) {
         let handle = tokio::runtime::Handle::current();
         // Counted before anything else, so the UI holds its member on the
-        // session asked from now until the answer has gone (#512).
-        self.live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let Some(body) = shown(&m) else {
-            let me = self.clone();
+        // session asked from now until the answer has gone, however that
+        // ends (#512).
+        let live = Live::new(self.clone());
+        let Some(body) = shown_for(&m, about) else {
             handle.spawn(async move {
                 decline(&bus, &m, "this Telchar couldn't read the ask").await;
-                me.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                drop(live);
             });
             return;
         };
         let me = self.clone();
         std::thread::spawn(move || {
+            let _live = live;
             let by = asker_name(&m);
             let answer = match body {
                 AskBody::Permission {
@@ -942,7 +991,6 @@ impl Asked {
                 }
                 let _ = bus.ack(&m.id).await;
             });
-            me.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
     }
 

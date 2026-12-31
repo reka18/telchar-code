@@ -378,6 +378,8 @@ impl Runner {
             .is_some_and(|r| r.m.id == id && r.session == self.session_id)
         {
             self.tailbus_running = None;
+            // Its sender stopped it, not the user: what waits isn't held.
+            self.stop_by_cancel = Some(self.session_id.clone());
             self.interrupt().await;
         }
     }
@@ -572,14 +574,15 @@ impl Runner {
     /// any other message it was for is marked handled (#507): the user
     /// chose to stop it, so it isn't handed out again. Waiting messages
     /// hold until `/bus resume`, as local bus messages do, so the user has
-    /// the session back.
-    pub(super) fn tailbus_interrupted(&mut self) {
+    /// the session back, unless `pause` is false: the request's sender
+    /// cancelled it, not the user (#512).
+    pub(super) fn tailbus_interrupted(&mut self, pause: bool) {
         if let Some(m) = self.tailbus_take_running() {
             self.app.relayed_from = None;
             self.tailbus_handled(&m);
             self.tailbus_answer_stopped(m);
         }
-        if !self.tailbus_queue.is_empty() {
+        if pause && !self.tailbus_queue.is_empty() {
             self.bus_paused = true;
             self.app.notice(format!(
                 "⇄ {} tailbus message(s) wait; /bus resume to take them.",

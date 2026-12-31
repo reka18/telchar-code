@@ -50,7 +50,10 @@ Who joins:
   about; a progress note is shown there too; and a cancel of the
   request its turn serves stops that turn. If you close that tab, what
   was kept for it goes back to the mailbox, and comes again when its
-  session is open again (#512).
+  session is open again. When the bus refuses a tab its place (another
+  Telchar has that session on the bus), Telchar says so once and stays
+  where it was; it tries again when you switch, every 30 seconds, and at
+  once when it's on the bus again after losing its broker (#512).
 - **`telchar run`**, if a broker is already running. It can send and wait
   for replies, but takes no requests: they wait for the session to be
   opened in the UI. A run never starts a broker, and a run with `--tools`
@@ -255,7 +258,8 @@ can't send them with `bus_send`, and `bus_wait` never returns them.
   UI) and gets a cancel drops the request if it's still waiting to start,
   and stops a turn already serving it, in whichever tab runs it, as a
   tailbus cancel does; the request isn't answered, since the cancel
-  answered it (#512).
+  answered it. Unlike a stop of your own, it holds nothing that waits:
+  the next message starts (#512).
 
 The sender shows an ask with its own permission prompt or question
 carousel (and on a phone with control of it), whatever it's doing; how

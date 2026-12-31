@@ -557,6 +557,23 @@ impl Bus {
         self.inner.seen.lock().unwrap().retain(|s| s != id);
     }
 
+    /// Have the broker hand over again what waits for this member's session,
+    /// and take what was handed back meanwhile ([`Bus::forget`]); what
+    /// this member still holds is dropped as a repeat (#512). For a UI
+    /// whose member just moved, or tried to: what it handed back while it
+    /// thought it was elsewhere comes again.
+    pub async fn redeliver(&self) {
+        let Ok(v) = self.call(Request::Inbox { session: None }).await else {
+            return;
+        };
+        let Ok(waiting) = serde_json::from_value::<Vec<Message>>(v) else {
+            return;
+        };
+        for m in waiting {
+            dispatch(&self.inner, m);
+        }
+    }
+
     /// Wait up to `timeout` for a response or progress note (to `reply_to`
     /// when given), or, with `reply_to` an ask's id, its answer. It's
     /// handled once taken: acknowledged, and not also passed to
