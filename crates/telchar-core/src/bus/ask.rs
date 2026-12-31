@@ -777,6 +777,10 @@ enum Open {
 #[derive(Default)]
 pub struct Asked {
     open: Mutex<HashMap<String, Open>>,
+    /// Asks answered whose answer is still being sent: open until it's
+    /// gone, so a UI doesn't move its member off the session asked first
+    /// (#512).
+    sending: std::sync::atomic::AtomicUsize,
     /// Asks answered here lately, newest last, so the agent can still
     /// take an answer back ([`Asked::revoke`], #245).
     given: Mutex<std::collections::VecDeque<(String, Open)>>,
@@ -916,6 +920,7 @@ impl Asked {
                     }
                 },
             };
+            me.sending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let open = me.open.lock().unwrap().remove(&m.id);
             // Kept while the answer may still be taken back (#245).
             if let (Some(o), Some(_)) = (open, &answer) {
@@ -933,6 +938,7 @@ impl Asked {
                 }
                 let _ = bus.ack(&m.id).await;
             });
+            me.sending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
     }
 
@@ -997,9 +1003,10 @@ impl Asked {
         Some(why)
     }
 
-    /// How many asks are shown now.
+    /// How many asks are shown now, or answered with the answer still
+    /// being sent.
     pub fn open(&self) -> usize {
-        self.open.lock().unwrap().len()
+        self.open.lock().unwrap().len() + self.sending.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

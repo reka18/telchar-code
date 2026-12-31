@@ -2317,6 +2317,7 @@ impl App {
             | Ev::TailbusRefused(_)
             | Ev::RelayedRoom
             | Ev::RelayedNext
+            | Ev::TabTornDown(_)
             | Ev::BusStatus(_)
             | Ev::Context(_) => {}
         }

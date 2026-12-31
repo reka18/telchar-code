@@ -288,6 +288,15 @@ struct Runner {
     bus_running: Option<(String, telchar_core::bus::Message)>,
     /// `/bus pause`.
     bus_paused: bool,
+    /// The UI's calls for its bus member, made one after another (see
+    /// `bus_host`, #512).
+    bus_ops: Option<UnboundedSender<bus_host::BusJob>>,
+    /// The member waits to follow the session shown: what it's on holds
+    /// it (a turn there, an ask shown, #512).
+    bus_pending: bool,
+    /// Closed tabs whose turn is still stopping: the member stays on such
+    /// a session until it has (#512).
+    bus_closing: std::collections::HashSet<String>,
     /// The name this UI holds on tailbus (D91, see `tailbus_host`), when
     /// tailbus's launcher started it.
     tailbus_agent: Option<String>,
@@ -363,6 +372,30 @@ struct Runner {
     /// The devices following the shown tab (#448): whatever session it
     /// shows next is shown on them too. Kept per tab, in memory.
     followers: Vec<follow::Follower>,
+}
+
+/// How often the UI looks again whether its bus member may follow the tab
+/// shown, while an ask shown for an agent holds it (#512).
+const BUS_RETRY: Duration = Duration::from_millis(500);
+
+/// Whether the UI is on its way out, quitting (`quit`) or starting again
+/// in another folder (`relaunching`): no message from another agent starts
+/// a turn then (#512). What waits is answered on quitting, or carried to
+/// the folder opened.
+fn leaving(quit: bool, relaunching: bool) -> bool {
+    quit || relaunching
+}
+
+#[cfg(test)]
+mod leaving_tests {
+    /// #512: once the UI quits or starts again elsewhere, nothing starts.
+    #[test]
+    fn nothing_starts_on_the_way_out() {
+        assert!(!super::leaving(false, false));
+        assert!(super::leaving(true, false));
+        assert!(super::leaving(false, true));
+        assert!(super::leaving(true, true));
+    }
 }
 
 /// How long an interrupt waits for the turn's task to stop. A tool parked
@@ -903,6 +936,11 @@ impl Runner {
         self.resume_held = self.session.as_ref().map(|s| s.background_finished());
         self.bus_interrupted();
         self.tailbus_interrupted();
+        // Stopped in a tab not shown: the member may follow the tab shown
+        // now (#512).
+        if self.background {
+            let _ = self.tabs.main().send(Ev::RelayedNext);
+        }
     }
 
     /// The tab of `session` was closed: a turn it ran for another agent's
@@ -955,7 +993,7 @@ impl Runner {
             let _ = self.tabs.main().send(Ev::RelayedNext);
             return;
         }
-        if self.app.quit || self.relaunch.is_some() {
+        if leaving(self.app.quit, self.relaunch.is_some()) {
             return;
         }
         self.bus_next();
@@ -3197,7 +3235,19 @@ impl Runner {
                     });
                 }
             }
-            Ev::RelayedNext => self.relayed_next(),
+            // A turn ended or stopped in a tab not shown: the member may
+            // follow the tab shown now (#512), and the next message start.
+            Ev::RelayedNext => {
+                self.bus_settle();
+                self.relayed_next();
+            }
+            // A closed tab's turn has stopped: the member may leave its
+            // session (#512).
+            Ev::TabTornDown(session) => {
+                self.bus_closing.remove(&session);
+                self.bus_settle();
+                self.relayed_next();
+            }
             Ev::Context(l) => self.on_context(*l),
             Ev::BusStatus(st) => self.on_bus_status(st),
             Ev::Diff(r) => self.app.diff_answer(*r),
@@ -3824,6 +3874,9 @@ async fn run_in(
         bus_asked: telchar_core::bus::ask::Asked::new(),
         bus_running: None,
         bus_paused: false,
+        bus_ops: None,
+        bus_pending: false,
+        bus_closing: Default::default(),
         tailbus_agent: None,
         tailbus_model: None,
         tailbus_server: None,
@@ -4010,6 +4063,11 @@ async fn run_in(
     let result: Result<()> = async {
         loop {
             r.watch_all();
+            // The member follows the tab shown once nothing holds it where
+            // it is (#512).
+            if r.bus_pending {
+                r.bus_settle();
+            }
             r.sync_tabs();
             r.attend();
             r.keep_history();
@@ -4073,6 +4131,9 @@ async fn run_in(
             let quit = r.app.quit_hint_left();
             // An ask held while you type takes keys at the pause (D112).
             let hold = r.app.hold_left();
+            // An ask shown for an agent holds the member: looked at again
+            // shortly once it's answered, as no event says so (#512).
+            let bus = (r.bus_pending && r.bus_asked.open() > 0).then_some(BUS_RETRY);
             // A paused auto mode's ask counts down by the second (D113).
             let countdown = r.app.countdown_left();
             let tick = [
@@ -4083,6 +4144,7 @@ async fn run_in(
                 agents,
                 quit,
                 hold,
+                bus,
             ]
             .into_iter()
             .flatten()

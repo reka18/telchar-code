@@ -34,8 +34,16 @@ Who joins:
 
 - **The interactive UI**, as the session it shows. With several tabs open,
   the tab on screen is on the bus, whichever tabs were closed since
-  Telchar started (#512); messages for the others wait until you switch
-  to them.
+  Telchar started; messages for the others wait until you switch to
+  them. A tab whose turn runs keeps the UI's place on the bus when you
+  switch away, until that turn ends (or, when you close the tab, until
+  it has stopped): its answer to a request, its acknowledgements, and
+  what its `bus_send` and `bus_wait` send and take stay its own, since
+  the broker takes an answer only from the session asked. So does an
+  agent's question shown to you, until you answer it. Meanwhile the tab
+  on screen isn't on the bus: messages to it wait in the mailbox and
+  come once the turn ends, however long it runs, and a turn there that
+  uses the bus is told so and sends nothing (#512).
 - **`telchar run`**, if a broker is already running. It can send and wait
   for replies, but takes no requests: they wait for the session to be
   opened in the UI. A run never starts a broker, and a run with `--tools`

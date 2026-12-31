@@ -2783,6 +2783,240 @@ async fn the_bus_follows_the_tab_shown_after_the_first_tab_closes() {
     ui.quit().await;
 }
 
+/// A fifo in the project that a scripted `cat gate.fifo` waits on.
+fn gate(e: &Env) -> std::path::PathBuf {
+    let gate = e.project.join("gate.fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    gate
+}
+
+/// Let the command waiting on `gate` go: opening it for writing waits
+/// for the command to read it.
+async fn open_gate(gate: std::path::PathBuf) {
+    let opened = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || std::fs::write(gate, "go\n")),
+    )
+    .await;
+    assert!(
+        matches!(opened, Ok(Ok(Ok(())))),
+        "the command never read the gate"
+    );
+}
+
+/// Two tabs, named `first` (the tab Telchar started in) and `second` on
+/// the bus, the second shown, with `script`'s `say hi` and `say yo`.
+async fn two_bus_tabs(e: &Env) -> Option<Ui> {
+    let mut ui = Ui::start(e, "")?;
+    ui.wait_for("/help for commands").await;
+    ui.send(b"say hi\r").await;
+    ui.wait_for("Hi there.").await;
+    ui.wait_idle().await;
+    ui.send(b"/bus name first\r").await;
+    ui.wait_for("now first on the bus").await;
+    ui.send(b"/new\r").await;
+    ui.wait_for("new session").await;
+    ui.send(b"say yo\r").await;
+    ui.wait_for("Yo there.").await;
+    ui.wait_idle().await;
+    ui.send(b"/bus name second\r").await;
+    ui.wait_for("now second on the bus").await;
+    Some(ui)
+}
+
+/// `say hi` and `say yo` for [`two_bus_tabs`], with `more`.
+fn two_bus_tabs_script(more: Script) -> Script {
+    more.titled("T")
+        .always(
+            "hi",
+            M::tools().and(M::prompt("say hi")),
+            Reply::text("Hi there."),
+        )
+        .always(
+            "yo",
+            M::tools().and(M::prompt("say yo")),
+            Reply::text("Yo there."),
+        )
+}
+
+/// #512: a bus request whose turn runs in the second tab is answered once,
+/// though you switch to the first tab while it runs: the member stays on
+/// the second tab's session until that turn ends, since the broker takes
+/// an answer only from the session asked. A request to the first tab sent
+/// meanwhile waits, and runs there once the member has moved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bus_request_running_in_a_tab_left_is_answered_once() {
+    let e = Env::new();
+    let m = Model::start(two_bus_tabs_script(
+        Script::new()
+            .always(
+                "check",
+                M::tools().and(M::prompt("run the check")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "cat gate.fifo", "description": "Check"}),
+                ),
+            )
+            .always(
+                "checked",
+                M::tools().and(M::prompt("run the check")).and(M::step(1)),
+                Reply::text("Check ran."),
+            )
+            .always(
+                "first",
+                M::tools().and(M::prompt("first job")),
+                Reply::text("First job done."),
+            ),
+    ))
+    .await;
+    e.config(
+        &m.url,
+        json!({"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}),
+    );
+    let gate = gate(&e);
+    let Some(mut ui) = two_bus_tabs(&e).await else {
+        return;
+    };
+    let sender = crate::headless::member(
+        &e,
+        "ses_sender",
+        Some(telchar::core::bus::SessionKind::Interactive),
+    )
+    .await;
+    let check = crate::headless::send(&sender, "second", "run the check").await;
+    ui.wait_for("Running a command").await;
+    // To the first tab (Ctrl+X 1) while the request's turn runs.
+    ui.send(b"\x181").await;
+    ui.wait_on_screen("Hi there.").await;
+    ui.wait_gone("Yo there.").await;
+    let first = crate::headless::send(&sender, "first", "first job").await;
+    open_gate(gate).await;
+    assert_eq!(
+        crate::headless::response(&sender, &check).await,
+        "Check ran."
+    );
+    assert_eq!(
+        crate::headless::response(&sender, &first).await,
+        "First job done."
+    );
+    ui.wait_on_screen("First job done.").await;
+    ui.wait_idle().await;
+    ui.quit().await;
+    // Answered once: nothing more came for it.
+    assert!(
+        sender
+            .wait(Duration::from_secs(2), Some(&check))
+            .await
+            .is_none(),
+        "a second answer to the request"
+    );
+    assert_eq!(m.by("first").len(), 1, "the first tab's request ran once");
+}
+
+/// #512: a turn's `bus_send` and `bus_wait` go as its own session though
+/// another tab is shown meanwhile: the request goes from the second tab,
+/// and its answer reaches that turn's wait, not a turn in the first tab.
+/// A turn in the first tab meanwhile, whose session the member isn't on,
+/// is refused the bus rather than sending as the second tab.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_in_a_tab_left_sends_and_waits_as_its_session() {
+    let e = Env::new();
+    let ready = e.root.join("ready");
+    let m = Model::start(two_bus_tabs_script(
+        Script::new()
+            .always(
+                "hold",
+                M::tools().and(M::prompt("ask the worker")).and(M::step(0)),
+                Reply::call(
+                    "shell",
+                    json!({"command": "cat gate.fifo", "description": "Hold"}),
+                ),
+            )
+            .always(
+                "send",
+                M::tools().and(M::prompt("ask the worker")).and(M::step(1)),
+                Reply::call("bus_send", json!({"to": "worker", "body": "the numbers"})),
+            )
+            .always(
+                "wait",
+                M::tools().and(M::prompt("ask the worker")).and(M::step(2)),
+                Reply::call("bus_wait", json!({"timeout": 20})),
+            )
+            .always(
+                "report",
+                M::tools().and(M::prompt("ask the worker")).and(M::step(3)),
+                Reply::text("The worker answered."),
+            )
+            .always(
+                "stray",
+                M::tools().and(M::prompt("answer to the numbers")),
+                Reply::text("A turn for the answer."),
+            )
+            .always(
+                "here",
+                M::tools().and(M::prompt("send from here")).and(M::step(0)),
+                Reply::call(
+                    "bus_send",
+                    json!({"to": "worker", "body": "from the first tab"}),
+                ),
+            )
+            .always(
+                "here-done",
+                M::tools().and(M::prompt("send from here")).and(M::step(1)),
+                Reply::text("Tried to send."),
+            ),
+    ))
+    .await;
+    e.config(
+        &m.url,
+        json!({"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}),
+    );
+    let gate = gate(&e);
+    let Some(mut ui) = two_bus_tabs(&e).await else {
+        return;
+    };
+    let answering = bus_worker(&e, 1, ready).await;
+    ui.send(b"ask the worker\r").await;
+    ui.wait_for("Running a command").await;
+    // To the first tab (Ctrl+X 1); the second tab's turn goes on.
+    ui.send(b"\x181").await;
+    ui.wait_on_screen("Hi there.").await;
+    ui.wait_gone("Yo there.").await;
+    ui.send(b"send from here\r").await;
+    ui.wait_for("Tried to send.").await;
+    ui.wait_idle().await;
+    let tried = crate::model::results(&m.by("here-done")[0]);
+    assert!(
+        tried
+            .first()
+            .is_some_and(|r| r.contains("isn't on the local bus right now")),
+        "{tried:?}"
+    );
+    open_gate(gate).await;
+    tokio::time::timeout(Duration::from_secs(60), answering)
+        .await
+        .expect("the worker answered in time")
+        .unwrap();
+    // The second tab is marked unread once its turn ended.
+    ui.wait_on_screen("•").await;
+    ui.quit().await;
+    let reported = m.by("report");
+    assert_eq!(reported.len(), 1, "the turn ended once");
+    let results = crate::model::results(&reported[0]);
+    assert!(
+        results.iter().any(|r| r.contains("answer to the numbers")),
+        "the wait didn't get the answer: {results:?}"
+    );
+    assert!(
+        m.by("stray").is_empty(),
+        "the answer started a turn elsewhere"
+    );
+}
+
 /// A member named `worker` that answers `n` requests with "answer to
 /// BODY", then writes `ready` (#407, #410).
 async fn bus_worker(e: &Env, n: usize, ready: std::path::PathBuf) -> tokio::task::JoinHandle<()> {

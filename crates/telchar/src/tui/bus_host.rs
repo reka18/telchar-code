@@ -79,89 +79,143 @@ impl Runner {
                 }
             });
         }
+        // The UI's calls for its member, one after another (#512).
+        let (q, mut jobs) = tokio::sync::mpsc::unbounded_channel::<BusJob>();
+        tokio::spawn(async move {
+            while let Some(job) = jobs.recv().await {
+                job.await;
+            }
+        });
+        self.bus_ops = Some(q);
         self.bus = Some(b.clone());
         if let Some(s) = self.session.as_mut() {
             s.set_bus(Some(b));
+            s.bus_only_as_self();
         }
     }
 
     /// Give a session being installed the bus, and tell the bus when the
-    /// session shown, its title, agent or model changed.
+    /// session shown, its title, agent or model changed
+    /// ([`Runner::bus_move`]). Its bus tools act only while the member is
+    /// on it (#512).
     pub(super) fn bus_follow(&mut self, s: &mut Session) {
         let Some(b) = &self.bus else { return };
         s.set_bus(Some(b.clone()));
-        // A tab not shown (its turn ended, say) keeps the member where it
-        // is: on the session shown (#512).
+        s.bus_only_as_self();
+        // A tab not shown (its turn ended, say) moves nothing: the tab
+        // shown settles where the member is (#512).
         if self.background {
             return;
         }
-        let key = (
-            s.id.clone(),
-            s.title.clone(),
-            s.agent.id.clone(),
-            s.model_spec.clone(),
-        );
-        if self.bus_seen.as_ref() == Some(&key) {
+        let details = Details::of(s);
+        self.bus_move(s.id.clone(), Some(details));
+    }
+
+    /// Put the member on the session shown, if nothing holds it where it
+    /// is ([`Runner::bus_move`]). From a tab not shown, nothing: the tab
+    /// shown does it when told (`Ev::RelayedNext`).
+    pub(super) fn bus_settle(&mut self) {
+        if self.background || self.session_id.is_empty() {
             return;
         }
-        let first = self.bus_seen.is_none();
-        let switched = self.bus_seen.as_ref().is_some_and(|k| k.0 != key.0);
-        self.bus_seen = Some(key);
-        if first && b.session() == s.id {
-            // It joined as this session, with these.
+        let details = self.session.as_ref().map(Details::of);
+        self.bus_move(self.session_id.clone(), details);
+    }
+
+    /// The session the member is on, or was last asked to move to: the
+    /// moves go in order ([`Runner::bus_spawn`]).
+    fn bus_on(&self) -> Option<String> {
+        let b = self.bus.as_ref()?;
+        Some(
+            self.bus_seen
+                .as_ref()
+                .map_or_else(|| b.session(), |k| k.0.clone()),
+        )
+    }
+
+    /// Whether the member must stay on `session` (#512). The broker takes
+    /// a request's answer, progress note or ask, an ask's answer and an
+    /// acknowledgement only from the session the message was sent to, and
+    /// a turn's own sends and waits go as the member's session. So it
+    /// stays while the tab of that session runs a turn (or is stopping
+    /// one), while a closed tab's turn is still being stopped, and while
+    /// an ask from an agent is shown or its answer is on its way.
+    fn bus_held(&self, session: &str) -> bool {
+        self.bus_closing.contains(session)
+            || self.bus_asked.open() > 0
+            || self
+                .tab_states()
+                .iter()
+                .any(|(id, _, busy)| id == session && *busy)
+    }
+
+    /// Move the member to `target`, the session shown, unless what it's on
+    /// holds it ([`Runner::bus_held`]): then the move waits, and messages to
+    /// `target` wait in the bus's mailbox, delivered once it's made. A
+    /// turn's end, a stop, a closed tab's turn stopped and a switch of tab
+    /// try again. Moves and every other call the UI makes for the member
+    /// go in order, so an answer sent for one session never goes after a
+    /// move to the next.
+    fn bus_move(&mut self, target: String, details: Option<Details>) {
+        let Some(b) = self.bus.clone() else { return };
+        let Some(current) = self.bus_on() else { return };
+        if current == target {
+            self.bus_pending = false;
+            let Some(d) = details else { return };
+            let key = d.key(&target);
+            if self.bus_seen.as_ref() == Some(&key) {
+                return;
+            }
+            let first = self.bus_seen.is_none();
+            self.bus_seen = Some(key);
+            if first {
+                // It joined as this session, with these.
+                return;
+            }
+            let change = d.change(None);
+            self.bus_spawn(async move {
+                let _ = b.update(change).await;
+            });
             return;
         }
-        if switched {
-            // Requests waiting for the last session stay for it.
-            self.bus_queue.clear();
-            self.app.bus_waiting = 0;
+        if self.bus_held(&current) {
+            self.bus_pending = true;
+            return;
         }
-        let change = client::Change {
-            session: switched.then(|| s.id.clone()),
-            title: s.title.clone(),
-            project: Some(s.cwd.display().to_string()),
-            agent: Some(s.agent.id.clone()),
-            model: Some(s.model_spec.clone()),
-            ..Default::default()
+        self.bus_pending = false;
+        // Requests waiting for the last session stay for it.
+        self.bus_queue.clear();
+        self.app.bus_waiting = 0;
+        let change = match details {
+            Some(d) => {
+                self.bus_seen = Some(d.key(&target));
+                d.change(Some(target))
+            }
+            None => {
+                // Not the whole key: the turn's end sends the rest.
+                self.bus_seen = Some((target.clone(), None, String::new(), String::new()));
+                client::Change {
+                    session: Some(target),
+                    ..Default::default()
+                }
+            }
         };
-        let b = b.clone();
-        tokio::spawn(async move {
+        self.bus_spawn(async move {
             let _ = b.update(change).await;
         });
     }
 
-    /// Another tab is shown (#512): the member follows its session, as it
-    /// does a session installed. One whose turn holds its session tells
-    /// the bus its id now, and the rest once the turn gives it back.
-    pub(super) fn bus_follow_shown(&mut self) {
-        if self.bus.is_none() || self.session_id.is_empty() {
-            return;
-        }
-        if let Some(mut s) = self.session.take() {
-            self.bus_follow(&mut s);
-            self.session = Some(s);
-            return;
-        }
-        if self
-            .bus_seen
-            .as_ref()
-            .is_some_and(|k| k.0 == self.session_id)
-        {
-            return;
-        }
-        // Requests waiting for the last session stay for it.
-        self.bus_queue.clear();
-        self.app.bus_waiting = 0;
-        // Not the whole key: the turn's end sends the rest.
-        self.bus_seen = Some((self.session_id.clone(), None, String::new(), String::new()));
-        let change = client::Change {
-            session: Some(self.session_id.clone()),
-            ..Default::default()
-        };
-        if let Some(b) = self.bus.clone() {
-            tokio::spawn(async move {
-                let _ = b.update(change).await;
-            });
+    /// Run `f`, a call the UI makes for its member, after every one before
+    /// it: moves, answers and acknowledgements arrive in the order made
+    /// (#512).
+    pub(super) fn bus_spawn(&self, f: impl std::future::Future<Output = ()> + Send + 'static) {
+        match &self.bus_ops {
+            Some(q) => {
+                let _ = q.send(Box::pin(f));
+            }
+            None => {
+                tokio::spawn(f);
+            }
         }
     }
 
@@ -190,7 +244,7 @@ impl Runner {
                     .notice(format!("⇄ {} (progress): {first}", m.from_name));
                 if let Some(b) = self.bus.clone() {
                     let id = m.id.clone();
-                    tokio::spawn(async move {
+                    self.bus_spawn(async move {
                         let _ = b.ack(&id).await;
                     });
                 }
@@ -209,7 +263,7 @@ impl Runner {
                 }
                 if let Some(b) = self.bus.clone() {
                     let ids = [m.id.clone(), id];
-                    tokio::spawn(async move {
+                    self.bus_spawn(async move {
                         for i in ids {
                             let _ = b.ack(&i).await;
                         }
@@ -230,7 +284,7 @@ impl Runner {
                 }
                 if let Some(b) = self.bus.clone() {
                     let id = m.id.clone();
-                    tokio::spawn(async move {
+                    self.bus_spawn(async move {
                         let _ = b.ack(&id).await;
                     });
                 }
@@ -263,7 +317,7 @@ impl Runner {
                         _ => format!("{line}\n⇄ {} ({}): {first}", m.from_name, m.kind.as_str()),
                     });
                     if let Some(b) = self.bus.clone() {
-                        tokio::spawn(async move {
+                        self.bus_spawn(async move {
                             if m.kind == Kind::Request {
                                 // Below the chain's limit, so the asking
                                 // session takes it.
@@ -372,7 +426,7 @@ impl Runner {
                 if let Some(b) = self.bus.clone() {
                     let id = m.id.clone();
                     let hop = m.hop;
-                    tokio::spawn(async move {
+                    self.bus_spawn(async move {
                         let _ = b
                             .send(
                                 "",
@@ -425,7 +479,7 @@ impl Runner {
         if let Some(m) = self.bus_take_running() {
             self.app.relayed_from = None;
             if let Some(b) = self.bus.clone() {
-                tokio::spawn(async move {
+                self.bus_spawn(async move {
                     let _ = b.ack(&m.id).await;
                 });
             }
@@ -446,10 +500,19 @@ impl Runner {
         None
     }
 
-    /// Tell request `m` its turn was stopped, and mark it handled.
+    /// Tell request `m` its turn was stopped, unless a session here
+    /// answered it already (its model did, with `bus_send`, #516), and
+    /// mark it handled.
     fn bus_answer_stopped(&self, m: telchar_core::bus::Message) {
+        let owed = self.tailbus_answered.insert(&bus::Transport, &m.id);
         if let Some(b) = self.bus.clone() {
-            tokio::spawn(async move {
+            if !owed {
+                self.bus_spawn(async move {
+                    let _ = b.ack(&m.id).await;
+                });
+                return;
+            }
+            self.bus_spawn(async move {
                 let _ = b
                     .send(
                         "",
@@ -489,7 +552,7 @@ impl Runner {
             if m.kind == Kind::Request {
                 self.bus_answer_stopped(m);
             } else if let Some(b) = self.bus.clone() {
-                tokio::spawn(async move {
+                self.bus_spawn(async move {
                     let _ = b.ack(&m.id).await;
                 });
             }
@@ -510,7 +573,7 @@ impl Runner {
     /// Tell peers whether this session is busy.
     pub(super) fn bus_busy(&self, busy: bool) {
         if let Some(b) = self.bus.clone() {
-            tokio::spawn(async move {
+            self.bus_spawn(async move {
                 let _ = b
                     .update(client::Change {
                         busy: Some(busy),
@@ -559,8 +622,11 @@ impl Runner {
                     say(out);
                 });
             }
+            "name" if !arg.is_empty() && self.bus_on().as_deref() != Some(&self.session_id) => {
+                self.app.notice(NOT_ON_BUS_TAB);
+            }
             "name" if !arg.is_empty() => {
-                tokio::spawn(async move {
+                self.bus_spawn(async move {
                     match b
                         .update(client::Change {
                             name: Some(arg),
@@ -576,7 +642,7 @@ impl Runner {
             "pause" | "resume" => {
                 let on = verb == "pause";
                 self.bus_paused = on;
-                tokio::spawn(async move {
+                self.bus_spawn(async move {
                     match b.pause(on).await {
                         Ok(()) if on => say(
                             "⇄ Taking no new requests; they wait. /bus resume to take them.".into(),
@@ -591,6 +657,54 @@ impl Runner {
             }
             "name" | "help" => self.app.notice(HELP),
             v => self.app.notice(unknown(v)),
+        }
+    }
+}
+
+/// A call the UI makes for its member ([`Runner::bus_spawn`]).
+pub(super) type BusJob = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// What `/bus name` says in a tab that isn't on the bus now (#512).
+const NOT_ON_BUS_TAB: &str =
+    "⇄ This tab isn't on the bus right now: another tab's turn holds Telchar's place on it. Its messages wait until that turn ends.";
+
+/// What peers are told about a session: its title, folder, agent and model.
+pub(super) struct Details {
+    title: Option<String>,
+    project: String,
+    agent: String,
+    model: String,
+}
+
+impl Details {
+    fn of(s: &Session) -> Details {
+        Details {
+            title: s.title.clone(),
+            project: s.cwd.display().to_string(),
+            agent: s.agent.id.clone(),
+            model: s.model_spec.clone(),
+        }
+    }
+
+    /// What the UI keeps of what the bus last heard (`bus_seen`).
+    fn key(&self, session: &str) -> (String, Option<String>, String, String) {
+        (
+            session.to_string(),
+            self.title.clone(),
+            self.agent.clone(),
+            self.model.clone(),
+        )
+    }
+
+    /// The member's change to these, moving to `session` when given.
+    fn change(self, session: Option<String>) -> client::Change {
+        client::Change {
+            session,
+            title: self.title,
+            project: Some(self.project),
+            agent: Some(self.agent),
+            model: Some(self.model),
+            ..Default::default()
         }
     }
 }

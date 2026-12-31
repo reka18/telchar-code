@@ -235,6 +235,8 @@ pub enum Ev {
     /// own channel from a tab not shown, since such a turn starts only in
     /// the tab shown (D125, #512).
     RelayedNext,
+    /// The turn of the closed tab of this session has stopped (#512).
+    TabTornDown(String),
     /// A paired device's command for one of this UI's sessions (remote
     /// access).
     Remote(Box<super::remote_host::Request>),
