@@ -338,7 +338,9 @@ impl Env {
 impl Drop for Env {
     /// A world whose test is failing prints [`Env::report`], so a wait
     /// that timed out on a CI runner says whether the model was asked at
-    /// all and what Telchar recorded. A passing test pays nothing.
+    /// all and what Telchar recorded. A passing test pays nothing. Only a
+    /// world dropped by the failing thread reports, not one moved into a
+    /// spawned task.
     fn drop(&mut self) {
         if std::thread::panicking() {
             eprintln!("{}", self.report());
@@ -352,8 +354,7 @@ impl Env {
     /// with its time since the world was made, then each session in the
     /// store with its last records and any lease on it. Never an
     /// environment variable, a header or a key; long parts are cut short.
-    /// It never waits on a store another process holds for more than a
-    /// second.
+    /// Each read of a store another process holds waits at most a second.
     pub fn report(&self) -> String {
         let config =
             std::fs::read_to_string(self.config_dir.join("telchar.json")).unwrap_or_default();
@@ -394,7 +395,7 @@ fn read_sessions(db: &Path, since_ms: i64) -> rusqlite::Result<String> {
     if !db.exists() {
         return Ok("  (no store: nothing was saved)\n".into());
     }
-    let at = |ms: i64| format!("{:+8.2}s", (ms - since_ms) as f64 / 1000.0);
+    let at = |ms: i64| format!("{:+8.2}s", ms.saturating_sub(since_ms) as f64 / 1000.0);
     let conn = rusqlite::Connection::open_with_flags(
         db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,

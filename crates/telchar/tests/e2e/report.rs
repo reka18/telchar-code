@@ -69,7 +69,7 @@ async fn a_report_before_anything_ran_says_so() {
     let e = Env::new();
     let report = e.report();
     assert!(
-        report.contains("no scripted model server is named in the config"),
+        report.contains("no scripted model server is named in the global telchar.json"),
         "{report}"
     );
     assert!(report.contains("(no store: nothing was saved)"), "{report}");

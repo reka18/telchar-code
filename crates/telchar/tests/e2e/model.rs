@@ -536,7 +536,7 @@ pub fn requests_report(config: &str, since: Instant) -> String {
         .filter_map(|(url, s)| Some((url.clone(), s.upgrade()?)))
         .collect();
     if servers.is_empty() {
-        return "no scripted model server is named in the config\n".into();
+        return "no scripted model server is named in the global telchar.json\n".into();
     }
     let mut out = String::new();
     for (url, state) in servers {
