@@ -2197,7 +2197,7 @@ impl Session {
         // Requests to headless agents sent from now on are this turn's: a
         // stopped turn calls off its own (D101).
         if let Some(b) = &self.bus {
-            b.begin_turn();
+            b.begin_turn(&self.id);
         }
         let Some(path) = self.store.as_ref().and_then(|s| s.path()) else {
             return Ok(None);

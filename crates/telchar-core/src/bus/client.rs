@@ -22,6 +22,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 /// How long a call waits for its reply.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the broker may owe an answer before the connection is dropped
+/// and the member joins again (#520): three calls' time, so a broker busy
+/// for a few seconds, or one just woken with its machine (the clock this is
+/// read on doesn't count sleep), isn't taken for one that stopped.
+const SILENT_LIMIT: Duration = Duration::from_secs(30);
 /// How long starting a broker may take.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// Message ids remembered to drop repeats.
@@ -112,10 +117,12 @@ struct Inner {
     /// session to read (#410).
     claims: Mutex<HashMap<String, String>>,
     /// Requests this member sent headless agents, not yet answered, with
-    /// the turn each was sent in: a stopped turn cancels its own (D101).
-    outstanding: Mutex<HashMap<String, u64>>,
-    /// The turn running now, counted from the first.
-    turn: std::sync::atomic::AtomicU64,
+    /// the session each went as and that session's turn it was sent in: a
+    /// stopped turn cancels its own (D101), never another session's
+    /// sharing this member (the UI's tabs, #520).
+    outstanding: Mutex<HashMap<String, (String, u64)>>,
+    /// Each session's turn running now, counted from its first.
+    turns: Mutex<HashMap<String, u64>>,
 }
 
 /// A call for the connection: the request, where its reply goes, when it
@@ -193,7 +200,7 @@ impl Bus {
             provisional: Mutex::new(HashMap::new()),
             claims: Mutex::new(HashMap::new()),
             outstanding: Mutex::new(Default::default()),
-            turn: Default::default(),
+            turns: Mutex::new(Default::default()),
         });
         tokio::spawn(run(Arc::downgrade(&inner), rx));
         Bus {
@@ -374,6 +381,13 @@ impl Bus {
         repo: Option<&str>,
         task: Option<&str>,
     ) -> Result<Vec<Value>, String> {
+        // The session it goes as: this handle's only one, else the
+        // member's (whose session doesn't move under a plain handle's
+        // turn, #520).
+        let from = match &self.only_as {
+            Some(s) => s.to_string(),
+            None => self.session(),
+        };
         let v = self
             .call(Request::Send {
                 to: to.into(),
@@ -392,12 +406,12 @@ impl Bus {
             }
         }
         if kind == Kind::Request {
-            let turn = self.inner.turn.load(std::sync::atomic::Ordering::SeqCst);
+            let turn = self.turn_of(&from);
             let mut o = self.inner.outstanding.lock().unwrap();
             for s in &sent {
                 if s["kind"] == "headless" {
                     if let Some(id) = s["id"].as_str() {
-                        o.insert(id.to_string(), turn);
+                        o.insert(id.to_string(), (from.clone(), turn));
                     }
                 }
             }
@@ -405,12 +419,29 @@ impl Bus {
         Ok(sent)
     }
 
-    /// A turn of this member's session starts: requests sent from now on
-    /// are its own.
-    pub fn begin_turn(&self) {
+    /// A turn of `session` starts: requests it sends from now on are this
+    /// turn's. Each session counts its own, so a turn in one tab never
+    /// makes another tab's running turn's requests an earlier turn's
+    /// (#520).
+    pub fn begin_turn(&self, session: &str) {
+        *self
+            .inner
+            .turns
+            .lock()
+            .unwrap()
+            .entry(session.to_string())
+            .or_default() += 1;
+    }
+
+    /// `session`'s turn running now (or last run).
+    fn turn_of(&self, session: &str) -> u64 {
         self.inner
-            .turn
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            .turns
+            .lock()
+            .unwrap()
+            .get(session)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// The requests this member sent headless agents that aren't answered
@@ -428,17 +459,17 @@ impl Bus {
         v
     }
 
-    /// Those of [`Bus::outstanding`] sent during the turn running now (or
-    /// last run).
-    pub fn outstanding_this_turn(&self) -> Vec<String> {
-        let turn = self.inner.turn.load(std::sync::atomic::Ordering::SeqCst);
+    /// Those of [`Bus::outstanding`] that `session` sent during its turn
+    /// running now (or last run).
+    pub fn outstanding_this_turn(&self, session: &str) -> Vec<String> {
+        let turn = self.turn_of(session);
         let mut v: Vec<String> = self
             .inner
             .outstanding
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, t)| **t == turn)
+            .filter(|(_, (s, t))| s == session && *t == turn)
             .map(|(id, _)| id.clone())
             .collect();
         v.sort();
@@ -454,12 +485,18 @@ impl Bus {
             .map(|_| ())
     }
 
-    /// Call off the requests in [`Bus::outstanding_this_turn`]: those
-    /// cancelled. Earlier turns' go on.
-    pub async fn cancel_this_turn(&self) -> Vec<String> {
+    /// Call off the requests in [`Bus::outstanding_this_turn`] for
+    /// `session`: those cancelled. Earlier turns' go on, and other
+    /// sessions'. Each cancel goes only as `session`, the requests' sender
+    /// ([`Bus::as_session`]): the broker takes a cancel only from it, and
+    /// one made once the member has moved on is refused here, never sent
+    /// as another session (#520). A front end whose member moves queues
+    /// this before any move away from `session`.
+    pub async fn cancel_this_turn(&self, session: &str) -> Vec<String> {
+        let me = self.as_session(session);
         let mut done = Vec::new();
-        for id in self.outstanding_this_turn() {
-            if self.cancel(&id).await.is_ok() {
+        for id in self.outstanding_this_turn(session) {
+            if me.cancel(&id).await.is_ok() {
                 done.push(id);
             }
         }
@@ -1141,7 +1178,23 @@ async fn run(inner: std::sync::Weak<Inner>, mut calls: mpsc::UnboundedReceiver<C
         let mut pending: HashMap<u64, Pending> = HashMap::new();
         let mut next: u64 = 1;
         let lost = loop {
+            // The longest the broker has owed an answer: past
+            // [`SILENT_LIMIT`], it stays connected but isn't answering, and
+            // only a new connection tells whether it's still there (#520).
+            // What it delivered and nobody acknowledged stays in its
+            // mailbox, and comes again on the next join.
+            let silent = pending
+                .values()
+                .map(|p| p.made)
+                .min()
+                .map(|made| made + SILENT_LIMIT);
             tokio::select! {
+                _ = async {
+                    match silent {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => break "the bus stopped answering".to_string(),
                 c = calls.recv() => {
                     let Some((req, tx, made, moving)) = c else { return };
                     // A broker that owes an answer past a call's time limit

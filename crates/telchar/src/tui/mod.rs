@@ -879,12 +879,16 @@ impl Runner {
         self.app.cancel_modal();
         // Requests this turn sent headless agents, still unanswered, are
         // called off: an agent serving one stops, and one still waiting is
-        // dropped. Earlier turns' go on (D101).
+        // dropped. Earlier turns' go on (D101), and other tabs'. The
+        // broker takes a cancel only from the request's sender, so they go
+        // as this tab's session, in the UI's queue for its member: ahead of
+        // the move to the tab shown that the stop may let go (#520).
         if self.task.is_some() {
             if let Some(b) = self.bus.clone() {
                 let tx = self.tx.clone();
-                tokio::spawn(async move {
-                    let done = b.cancel_this_turn().await;
+                let session = self.session_id.clone();
+                self.bus_spawn(async move {
+                    let done = b.cancel_this_turn(&session).await;
                     if !done.is_empty() {
                         let _ = tx.send(Ev::Notice(format!(
                             "⇄ cancelled this turn's request{} to headless agents: {}",

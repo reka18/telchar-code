@@ -3149,6 +3149,131 @@ async fn a_cancel_stops_a_bus_turn_in_a_tab_left() {
     assert!(m.by("checked").is_empty(), "the turn went on");
 }
 
+/// The test's own bus broker (`e`'s bus folder, never the user's), stopped
+/// until dropped: a broker slow to answer.
+struct Paused(i32);
+
+impl Paused {
+    fn broker(e: &Env) -> Paused {
+        let dir = e.root.join("bus");
+        let reg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("bus.json")).unwrap()).unwrap();
+        let pid = reg["pid"].as_i64().unwrap() as i32;
+        assert!(pid > 1, "{reg}");
+        // Only the broker this test started.
+        let cmd = std::process::Command::new("ps")
+            .args(["-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let cmd = String::from_utf8_lossy(&cmd.stdout);
+        assert!(
+            cmd.contains("__busd") && cmd.contains(&*dir.to_string_lossy()),
+            "{cmd}"
+        );
+        // SAFETY: a signal to the test's own child process.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        Paused(pid)
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+
+/// #520: Esc on a turn that sent headless agents requests, and a switch
+/// of tab at once: the stop lets the bus go to the tab switched to, but
+/// every one of the turn's requests is called off, as the stopped tab's
+/// session, ahead of the move. Before, the cancels went on their own, and
+/// those after the move went as the other tab, which the bus refused, so
+/// the agent kept working on them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_then_a_switch_calls_off_all_the_turns_requests() {
+    use telchar::core::bus::{client, Kind, SessionKind};
+    const JOBS: usize = 6;
+    let mut script = Script::new();
+    for step in 0..JOBS {
+        script = script.always(
+            &format!("send-{step}"),
+            M::tools().and(M::prompt("run the jobs")).and(M::step(step)),
+            Reply::call(
+                "bus_send",
+                json!({"to": "worker", "body": format!("job {step}")}),
+            ),
+        );
+    }
+    let script = script
+        .always(
+            "hold",
+            M::tools().and(M::prompt("run the jobs")).and(M::step(JOBS)),
+            Reply::call(
+                "shell",
+                json!({"command": "cat gate.fifo", "description": "Hold"}),
+            ),
+        )
+        .always(
+            "held",
+            M::tools()
+                .and(M::prompt("run the jobs"))
+                .and(M::step(JOBS + 1)),
+            Reply::text("Jobs ran."),
+        );
+    let e = Env::new();
+    let m = Model::start(two_bus_tabs_script(script)).await;
+    shell_allowed(&e, &m);
+    let gate = gate(&e);
+    let Some(mut ui) = two_bus_tabs(&e).await else {
+        return;
+    };
+    let worker = crate::headless::member(&e, "ses_worker", Some(SessionKind::Headless)).await;
+    worker
+        .update(client::Change {
+            name: Some("worker".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut rx = worker.incoming().unwrap();
+    ui.send(b"run the jobs\r").await;
+    let mut jobs = Vec::new();
+    while jobs.len() < JOBS {
+        let r = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("the jobs in time")
+            .expect("open");
+        if r.kind == Kind::Request {
+            jobs.push(r.id);
+        }
+    }
+    ui.wait_for("running a command").await;
+    // Esc, and straight to the first tab (Ctrl+X 1), while the broker is
+    // slow (stopped for a moment): the cancels and the move both wait for
+    // it, and reach it in the order they were sent.
+    {
+        let _slow = Paused::broker(&e);
+        ui.send(b"\x1b\x181").await;
+        ui.wait_on_screen("Hi there.").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let mut called = Vec::new();
+    while called.len() < jobs.len() {
+        let Ok(Some(c)) = tokio::time::timeout(Duration::from_secs(15), rx.recv()).await else {
+            break;
+        };
+        if c.kind == Kind::Cancel {
+            called.extend(c.reply_to);
+        }
+    }
+    called.sort();
+    jobs.sort();
+    assert_eq!(called, jobs, "not every request was called off");
+    release_gate(&gate);
+    ui.quit().await;
+    assert!(m.by("held").is_empty(), "the turn went on");
+}
+
 /// #512: a bus turn its request's sender cancelled stops without holding
 /// what waits behind it: the next request starts at once, with no `/bus
 /// resume`, as only a stop of your own holds them.

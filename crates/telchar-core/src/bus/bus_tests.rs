@@ -2592,22 +2592,22 @@ mod grants_and_cancels {
         assert!(ui.outstanding().is_empty());
         // A stopped turn calls off its own requests, not an earlier
         // turn's.
-        ui.begin_turn();
+        ui.begin_turn("ses_ui");
         let t1 = ui
             .send("ses-agent", Kind::Request, "t1", None, 0)
             .await
             .unwrap();
         let t1 = t1[0]["id"].as_str().unwrap().to_string();
-        ui.begin_turn();
+        ui.begin_turn("ses_ui");
         let t2 = ui
             .send("ses-agent", Kind::Request, "t2", None, 0)
             .await
             .unwrap();
         let t2 = t2[0]["id"].as_str().unwrap().to_string();
-        assert_eq!(ui.outstanding_this_turn(), vec![t2.clone()]);
-        assert_eq!(ui.cancel_this_turn().await, vec![t2.clone()]);
+        assert_eq!(ui.outstanding_this_turn("ses_ui"), vec![t2.clone()]);
+        assert_eq!(ui.cancel_this_turn("ses_ui").await, vec![t2.clone()]);
         assert_eq!(ui.outstanding(), vec![t1.clone()]);
-        assert!(ui.cancel_this_turn().await.is_empty());
+        assert!(ui.cancel_this_turn("ses_ui").await.is_empty());
         ui.cancel(&t1).await.unwrap();
         // A request to an interactive session isn't tracked.
         let sent = ui
@@ -2616,6 +2616,73 @@ mod grants_and_cancels {
             .unwrap();
         assert_eq!(sent[0]["kind"], "interactive");
         assert!(ui.outstanding().is_empty());
+    }
+
+    /// #520: one member, several sessions (the UI's tabs). A stopped turn
+    /// calls off only its own session's requests: a turn starting in
+    /// another tab neither makes them an earlier turn's nor takes them
+    /// over. Its cancels go only as the session that sent them: once the
+    /// member is on another session, they're refused here, never sent as
+    /// that one, and the request goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_turn_calls_off_only_its_sessions_requests_as_that_session() {
+        let w = World::new().await;
+        let agent = join(&w, "ses_agent", Some(SessionKind::Headless)).await;
+        let mut arx = agent.incoming().unwrap();
+        let ui = join(&w, "ses_a", Some(SessionKind::Interactive)).await;
+        let as_a = ui.as_session("ses_a");
+        ui.begin_turn("ses_a");
+        let sent = as_a
+            .send("ses-agent", Kind::Request, "one", None, 0)
+            .await
+            .unwrap();
+        let r1 = sent[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(next_not_answer(&mut arx).await.id, r1);
+        // Another tab's turn starts (refused the bus, the member on A).
+        ui.begin_turn("ses_b");
+        assert!(ui.outstanding_this_turn("ses_b").is_empty());
+        assert!(ui.cancel_this_turn("ses_b").await.is_empty());
+        assert_eq!(ui.outstanding_this_turn("ses_a"), vec![r1.clone()]);
+        let sent = as_a
+            .send("ses-agent", Kind::Request, "two", None, 0)
+            .await
+            .unwrap();
+        let r2 = sent[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(next_not_answer(&mut arx).await.id, r2);
+        // A's stop, while the member is still on A: both called off.
+        let mut both = vec![r1.clone(), r2.clone()];
+        both.sort();
+        assert_eq!(ui.cancel_this_turn("ses_a").await, both);
+        for _ in 0..2 {
+            let c = next_not_answer(&mut arx).await;
+            assert_eq!(c.kind, Kind::Cancel);
+            assert!(both.contains(c.reply_to.as_ref().unwrap()), "{c:?}");
+        }
+        // A's next turn sends one, then the member moves to B before the
+        // stop's cancels go: refused here, nothing sent as B.
+        ui.begin_turn("ses_a");
+        let sent = as_a
+            .send("ses-agent", Kind::Request, "three", None, 0)
+            .await
+            .unwrap();
+        let r3 = sent[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(next_not_answer(&mut arx).await.id, r3);
+        ui.update(Change {
+            session: Some("ses_b".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(ui.cancel_this_turn("ses_a").await.is_empty());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while let Ok(m) = arx.try_recv() {
+            assert_ne!(m.kind, Kind::Cancel, "a cancel went as B: {m:?}");
+        }
+        // The request goes on: the agent's answer is taken.
+        agent
+            .send("", Kind::Response, "done", Some(&r3), 0)
+            .await
+            .unwrap();
     }
 }
 
@@ -3531,4 +3598,62 @@ async fn a_move_answered_too_late_joins_again_as_the_session_kept() {
     assert_eq!(hello["member"]["session"], "ses_a", "{hello}");
     assert!(matches!(b.ready(T).await, Joined::On(_)));
     assert_eq!(b.session(), "ses_a");
+}
+
+/// #520: a broker that stays connected but never answers again is let go
+/// once it has owed an answer for [`super::client`]'s silent limit (30
+/// seconds): the member is off the bus, says why, and joins again, as the
+/// session it has. One that answers late, but within that limit (busy for
+/// a while), keeps its connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broker_that_stops_answering_is_joined_again() {
+    let mut f = Fake::start().await;
+    let b = f.member("ses_a").await;
+    // Late, past a call's limit, but answered: the connection stays.
+    let e = b.ack("01A").await.unwrap_err();
+    assert_eq!(e, super::client::DIDNT_ANSWER);
+    let late = f.line().await;
+    assert_eq!(late["op"], "ack");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    f.reply(&late["rid"], true).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let acking = {
+        let b = b.clone();
+        tokio::spawn(async move { b.ack("01B").await })
+    };
+    let ack = f.line().await;
+    assert_eq!(ack["id"], "01B", "{ack}");
+    f.reply(&ack["rid"], true).await;
+    acking.await.unwrap().unwrap();
+    assert!(matches!(b.status(), Joined::On(_)));
+    // Never answered: let go once owed for the silent limit, not before.
+    let start = std::time::Instant::now();
+    let stalled = {
+        let b = b.clone();
+        tokio::spawn(async move { b.ack("01C").await })
+    };
+    let ack = f.line().await;
+    assert_eq!(ack["id"], "01C", "{ack}");
+    let e = stalled.await.unwrap().unwrap_err();
+    assert_eq!(e, super::client::DIDNT_ANSWER);
+    // Calls made meanwhile still fail at once, unsent (#518).
+    assert_eq!(b.ack("01D").await.unwrap_err(), super::client::DIDNT_ANSWER);
+    let hello = tokio::time::timeout(Duration::from_secs(40), f.lines.recv())
+        .await
+        .expect("joined again")
+        .expect("open");
+    let waited = start.elapsed();
+    assert_eq!(hello["op"], "hello", "{hello}");
+    assert_eq!(hello["member"]["session"], "ses_a", "{hello}");
+    assert!(waited >= Duration::from_secs(29), "{waited:?}");
+    assert!(matches!(b.ready(T).await, Joined::On(_)));
+    // The new connection takes calls.
+    let acking = {
+        let b = b.clone();
+        tokio::spawn(async move { b.ack("01E").await })
+    };
+    let ack = f.line().await;
+    assert_eq!(ack["id"], "01E", "{ack}");
+    f.reply(&ack["rid"], true).await;
+    acking.await.unwrap().unwrap();
 }
