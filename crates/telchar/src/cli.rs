@@ -2521,6 +2521,7 @@ fn debug_sandbox(cwd: &std::path::Path, profile: bool) -> Result<String> {
             }
         )),
         sandbox::Support::No(why) => out.push_str(&format!("supported: no: {why}\n")),
+        sandbox::Support::Unanswered(why) => out.push_str(&format!("supported: unknown: {why}\n")),
     }
     match sandbox::decide(settings, &support) {
         sandbox::Decision::Enforce => out.push_str("commands: sandboxed\n"),

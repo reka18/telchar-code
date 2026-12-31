@@ -4222,8 +4222,10 @@ impl Session {
         // What changed since the last turn comes before the new prompt; a
         // baseline that cannot be made yet leaves the prompt unsent.
         self.mcp.refresh().await;
-        // Once per session: commands run without the sandbox.
-        if let Some(n) = self.jobs.take_sandbox_notice() {
+        // Once per session: commands run without the sandbox. The first
+        // turn checks whether the sandbox works here, off the async
+        // workers and within a time limit.
+        if let Some(n) = self.jobs.take_sandbox_notice().await {
             sink.notice(&n);
         }
         if self.codemode_on() && !self.loaded.config.openapi.is_empty() {
@@ -6042,7 +6044,12 @@ impl Session {
                     jobs: Some(self.jobs.clone()),
                     ..self.attach_ctx()
                 };
-                let allow = |cmd: &str| crate::tool::shell::prepare_template(&ctx, cmd, &self.cwd);
+                // Whether it runs sandboxed is settled here, off the async
+                // workers.
+                let decision = self.jobs.sandbox_decision_async().await;
+                let allow = |cmd: &str| {
+                    crate::tool::shell::prepare_template_decided(&ctx, cmd, &self.cwd, &decision)
+                };
                 crate::command::interpolate_shell(&text, &self.shell, &self.cwd, &allow).await
             }
         }
@@ -6741,11 +6748,14 @@ impl Session {
         // commands do (see `codemode::helper_sandbox`).
         let mut rules = self.gate.configured().to_vec();
         rules.extend(self.gate.saved());
-        let sandbox = crate::codemode::helper_sandbox(
+        let sandbox = match crate::codemode::helper_sandbox(
             &self.jobs.sandbox_settings(),
-            &self.jobs.sandbox_support(),
+            &self.jobs.sandbox_support_async().await,
             &rules,
-        );
+        ) {
+            Ok(s) => s,
+            Err(message) => return (message, true, vec![]),
+        };
         let out = crate::codemode::execute(
             sandbox.as_ref(),
             code,

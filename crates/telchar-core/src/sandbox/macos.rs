@@ -299,25 +299,106 @@ pub fn wrap_os(
 /// Whether `sandbox-exec` is there and applies a profile here (it fails
 /// inside another sandbox, for one).
 pub fn probe() -> Support {
-    if !Path::new(SANDBOX_EXEC).is_file() {
-        return Support::No(format!("{SANDBOX_EXEC} is missing"));
+    probe_with(
+        Path::new(SANDBOX_EXEC),
+        &["-p", "(version 1)\n(allow default)\n", "/usr/bin/true"],
+        super::PROBE_LIMIT,
+        super::PROBE_TRIES,
+    )
+}
+
+/// [`probe`] with `program` and `args` standing in for `sandbox-exec`'s:
+/// each try may take `limit`, after which the program (and anything it
+/// started in its process group) is killed and reaped and the next try
+/// made. `tries` tries without an answer make it
+/// [`Support::Unanswered`].
+#[doc(hidden)]
+pub fn probe_with(
+    program: &Path,
+    args: &[&str],
+    limit: std::time::Duration,
+    tries: u32,
+) -> Support {
+    let name = program.display();
+    if !program.is_file() {
+        return Support::No(format!("{name} is missing"));
     }
-    let out = std::process::Command::new(SANDBOX_EXEC)
-        .args(["-p", "(version 1)\n(allow default)\n", "/usr/bin/true"])
+    for _ in 0..tries {
+        if let Some(answer) = probe_once(program, args, limit) {
+            return answer;
+        }
+    }
+    let secs = limit.as_secs_f64();
+    Support::Unanswered(format!(
+        "the check that {name} works didn't answer within {secs} seconds, {}",
+        match tries {
+            1 => "once".to_string(),
+            2 => "twice".to_string(),
+            n => format!("{n} times"),
+        }
+    ))
+}
+
+/// One try: its answer, or `None` when it didn't answer within `limit`.
+fn probe_once(program: &Path, args: &[&str], limit: std::time::Duration) -> Option<Support> {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+    let name = program.display();
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output();
-    match out {
-        Ok(o) if o.status.success() => Support::Yes,
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            Support::No(if err.is_empty() {
-                format!("{SANDBOX_EXEC} failed ({})", o.status)
-            } else {
-                format!("{SANDBOX_EXEC} failed: {err}")
-            })
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Some(Support::No(format!("can't run {name}: {e}"))),
+    };
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Some(Support::Yes),
+            Ok(Some(status)) => {
+                let mut err = String::new();
+                if let Some(mut e) = child.stderr.take() {
+                    let _ = e.read_to_string(&mut err);
+                }
+                let err = err.trim();
+                return Some(Support::No(if err.is_empty() {
+                    format!("{name} failed ({status})")
+                } else {
+                    format!("{name} failed: {err}")
+                }));
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+            }
+            Err(_) => break,
         }
-        Err(e) => Support::No(format!("can't run {SANDBOX_EXEC}: {e}")),
     }
+    // Not reaped yet, so its process group is still its own.
+    #[cfg(unix)]
+    // SAFETY: killpg takes no pointers.
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    // Reaped here, unless it can't die yet (stuck in the kernel): then a
+    // thread of its own waits, so this check still ends on time.
+    let grace = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < grace {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    None
 }

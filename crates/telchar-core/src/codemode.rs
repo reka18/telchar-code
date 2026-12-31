@@ -937,12 +937,27 @@ pub fn helper_policy(rules: &[crate::permission::Rule]) -> crate::sandbox::Polic
 /// boundary. A machine that can't sandbox doesn't refuse Code Mode, as it
 /// refuses commands: its programs' commands go through the `shell` tool,
 /// which refuses them there.
+///
+/// A check whether the sandbox works that didn't answer
+/// ([`crate::sandbox::Support::Unanswered`]) refuses the program
+/// (`Err`, the message): the machine may well sandbox, so the helper
+/// doesn't run without it.
 pub fn helper_sandbox(
     settings: &crate::sandbox::Settings,
     support: &crate::sandbox::Support,
     rules: &[crate::permission::Rule],
-) -> Option<crate::sandbox::Policy> {
-    (settings.enabled() && *support == crate::sandbox::Support::Yes).then(|| helper_policy(rules))
+) -> Result<Option<crate::sandbox::Policy>, String> {
+    if !settings.enabled() {
+        return Ok(None);
+    }
+    match support {
+        crate::sandbox::Support::Yes => Ok(Some(helper_policy(rules))),
+        crate::sandbox::Support::No(_) => Ok(None),
+        crate::sandbox::Support::Unanswered(why) => Err(format!(
+            "Not run: Telchar couldn't tell whether this machine can sandbox Code Mode's \
+             helper ({why}). It checks again at the next program."
+        )),
+    }
 }
 
 /// The process that runs helper `h`, under `sandbox` when given: on macOS

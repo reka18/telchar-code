@@ -489,6 +489,16 @@ add "sandbox": {"unsupported": "run"} to your config.
 With `"unsupported": "run"`, commands run without the sandbox, with the
 once-per-session notice.
 
+Telchar checks once per process whether the sandbox works here, before the
+first command needs it; on macOS that's a run of `sandbox-exec`, which
+normally takes milliseconds. A check that doesn't answer within 10 seconds is
+stopped and tried once more. If that doesn't answer either, Telchar can't
+tell whether this machine can sandbox: it refuses the agent's commands (and
+Code Mode's programs), even with `"unsupported": "run"`, since a busy machine
+may well sandbox, and checks again at the next command. `telchar debug
+sandbox` then says `supported: unknown`. The Linux check makes no child
+process and doesn't wait.
+
 ## `telchar debug sandbox`
 
 Prints whether this machine can sandbox commands (and why not), what happens

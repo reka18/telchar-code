@@ -2485,9 +2485,13 @@ impl Runner {
         );
         let sandbox = crate::codemode::helper_sandbox(
             &crate::sandbox::current(),
-            &crate::sandbox::support(),
+            &crate::sandbox::support_async().await,
             gate.configured(),
-        );
+        )
+        .map_err(|reason| CheckFailed {
+            reason,
+            invalid: false,
+        })?;
         let out = crate::codemode::execute(
             sandbox.as_ref(),
             &program,

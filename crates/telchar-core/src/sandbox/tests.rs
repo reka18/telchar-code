@@ -1905,16 +1905,16 @@ async fn an_unsupported_machine_refuses_by_default_and_runs_with_the_notice_on_r
     assert!(e.contains("simulated") && e.contains(RUN_SETTING), "{e}");
     assert!(!env.root().join("marker").exists());
     // Refusing isn't running unsandboxed: no notice.
-    assert_eq!(jobs.take_sandbox_notice(), None);
+    assert_eq!(jobs.take_sandbox_notice().await, None);
     jobs.set_sandbox(Some(Settings {
         unsupported: Some(Unsupported::Run),
         ..Default::default()
     }));
     sh(&ctx, "echo ran > marker").await.unwrap();
     assert!(env.root().join("marker").exists());
-    let n = jobs.take_sandbox_notice().expect("a notice");
+    let n = jobs.take_sandbox_notice().await.expect("a notice");
     assert!(n.contains("simulated"), "{n}");
-    assert_eq!(jobs.take_sandbox_notice(), None, "once per session");
+    assert_eq!(jobs.take_sandbox_notice().await, None, "once per session");
 }
 
 /// Background commands are refused the same way on a machine that can't
@@ -1948,8 +1948,8 @@ async fn turned_off_commands_run_unsandboxed_with_one_notice() {
     let (_d, out) = outside(&env);
     sh(&ctx, r#"echo a > "$(cat p)/f""#).await.unwrap();
     assert!(out.join("f").exists());
-    assert!(jobs.take_sandbox_notice().is_some());
-    assert_eq!(jobs.take_sandbox_notice(), None);
+    assert!(jobs.take_sandbox_notice().await.is_some());
+    assert_eq!(jobs.take_sandbox_notice().await, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
