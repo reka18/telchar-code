@@ -31,6 +31,12 @@ hand out nothing and say delivery is paused, as tailbus does when its
 handoff limit holds an agent (#505): the text its `paused` field holds
 too. Messages wait until the file is gone.
 
+While the file $FAKE_TAILBUS_DOWN_FILE exists, msg_wait and msg_recv
+fail as tailbus's do while its daemon is away (#511): isError, text
+only, nothing handed out. While $FAKE_TAILBUS_OLD_FILE exists, they send
+text only, as an older tailbus does ($FAKE_TAILBUS_TEXT_ONLY, but
+for a while); messages wait meanwhile.
+
 msg_ack answers "ok msg_ack", as any other call does; the test reads the
 log for it.
 
@@ -58,6 +64,8 @@ HOP = bool(os.environ.get("FAKE_TAILBUS_HOP"))
 ANSWER_FROM = os.environ.get("FAKE_TAILBUS_ANSWER_FROM")
 NEED_DAEMON = bool(os.environ.get("FAKE_TAILBUS_NEED_DAEMON"))
 PAUSE_FILE = os.environ.get("FAKE_TAILBUS_PAUSE_FILE")
+DOWN_FILE = os.environ.get("FAKE_TAILBUS_DOWN_FILE")
+OLD_FILE = os.environ.get("FAKE_TAILBUS_OLD_FILE")
 # tailbus's own words for a paused agent (bus.rs `paused`, 1.1.0).
 PAUSED = ("tailbus has paused your messages. Other agents' messages have reached you 6 times "
           "in a row without your user typing in this session, so new ones wait until your user "
@@ -147,6 +155,13 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": text}]}})
         elif name in FAIL:
             send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": "failed " + name}]}})
+        elif name in ("msg_wait", "msg_recv") and DOWN_FILE and os.path.exists(DOWN_FILE):
+            text = "the tailbus daemon isn't running (Connection refused (os error 61)). Start it with `tailbus service install`, or run `tailbus daemon`."
+            send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": text}]}})
+        elif name in ("msg_wait", "msg_recv") and OLD_FILE and os.path.exists(OLD_FILE):
+            if name == "msg_wait":
+                time.sleep(0.2)
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "No new messages."}]}})
         elif name in ("msg_wait", "msg_recv") and PAUSE_FILE and os.path.exists(PAUSE_FILE):
             result = {"content": [{"type": "text", "text": PAUSED}]}
             if not TEXT_ONLY:

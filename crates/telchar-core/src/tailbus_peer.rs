@@ -1351,11 +1351,19 @@ pub async fn wait(client: &crate::mcp::Client) -> anyhow::Result<Option<Batch>> 
     wait_for(client, WAIT_SECS).await
 }
 
-/// [`wait`], for at most `secs` seconds.
+/// [`wait`], for at most `secs` seconds. A result tailbus marks as an
+/// error (`isError`: its daemon away or restarting, say, which `tailbus
+/// mcp` answers with text only) is a failed wait, `Err` with its text
+/// (#511); only a result that went well with no message data is a tailbus
+/// too old to send any (`Ok(None)`).
 async fn wait_for(client: &crate::mcp::Client, secs: u64) -> anyhow::Result<Option<Batch>> {
     let r = client
         .call_raw("msg_wait", json!({ "timeout": secs }))
         .await?;
+    let (text, is_error) = crate::mcp::result_text(&r);
+    if is_error {
+        anyhow::bail!("{}", text.trim());
+    }
     Ok(parse(&r))
 }
 
@@ -1378,8 +1386,19 @@ pub enum Event {
     Resumed,
     /// A message was set aside unread ([`refusal`]): a line saying why.
     Refused(String),
-    /// This tailbus sends no structured messages: the loop has stopped.
+    /// This tailbus sends no structured messages. Passed on once: the loop
+    /// asks again every [`recheck_wait`], and at once when tailbus's MCP
+    /// server was started again, in case tailbus was updated meanwhile
+    /// (#511), and says [`Event::Back`] when it can.
     TooOld,
+    /// Waits keep failing (tailbus's daemon away, say), and why: passed on
+    /// once, when a second wait in a row fails; the loop keeps trying
+    /// (#511).
+    Failing(String),
+    /// A wait went well again after [`Event::Failing`] or
+    /// [`Event::TooOld`]: messages come again. Passed on before what came
+    /// with it.
+    Back,
 }
 
 /// How long [`wait_loop`] waits before asking again while tailbus says
@@ -1401,6 +1420,22 @@ pub fn pause_wait_from(var: Option<&str>) -> std::time::Duration {
 
 /// The shortest [`pause_wait`] `PAUSE_VAR` can set.
 pub const PAUSE_FLOOR: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long [`wait_loop`] waits before asking a tailbus too old to send
+/// messages again (#511): 5 minutes, unless tailbus's MCP server is
+/// started again first. `TELCHAR_TAILBUS_RECHECK_MS` changes it (tests),
+/// never under [`PAUSE_FLOOR`].
+pub fn recheck_wait() -> std::time::Duration {
+    std::env::var(RECHECK_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+        .map(|d| d.max(PAUSE_FLOOR))
+        .unwrap_or(std::time::Duration::from_secs(300))
+}
+
+/// Changes [`recheck_wait`] (tests).
+pub const RECHECK_VAR: &str = "TELCHAR_TAILBUS_RECHECK_MS";
 
 /// Changes [`pause_wait`] (tests).
 pub const PAUSE_VAR: &str = "TELCHAR_TAILBUS_PAUSE_MS";
@@ -1430,6 +1465,18 @@ pub const ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What a session is told when its tailbus is too old to take requests.
 pub const TOO_OLD: &str = "tailbus: this tailbus doesn't send messages Telchar can act on; update tailbus to take requests here.";
+
+/// What a session is told when waits for messages keep failing (#511):
+/// `why` is tailbus's own words.
+pub fn failing_line(why: &str) -> String {
+    format!(
+        "tailbus: waiting for messages failed ({}); Telchar keeps trying.",
+        why.lines().next().unwrap_or("").trim()
+    )
+}
+
+/// What a session is told when waits go well again (#511).
+pub const BACK: &str = "tailbus: taking messages again.";
 
 /// Start tailbus's MCP server as `server` for `agent`, unless the user's
 /// own config already runs one ([`user_has_server`]), with tailbus's
@@ -1462,10 +1509,14 @@ pub async fn join(
 /// wait after that tailbus answers without a pause is passed on as
 /// [`Event::Resumed`], before its messages, and waits are full length
 /// again (#505).
-/// A failed wait (the server restarting, the daemon away) backs
-/// off and tries again, restarting a server that's gone; a tailbus too old
-/// to send structured messages is said once ([`Event::TooOld`]), and the
-/// loop stops.
+/// A failed wait (the server restarting, the daemon away, or an error
+/// tailbus answers with) backs off and tries again, restarting a server
+/// that's gone; a second in a row is said once ([`Event::Failing`]). A
+/// tailbus too old to send structured messages is said once
+/// ([`Event::TooOld`]) and asked again every [`recheck_wait`], or at once
+/// when its server was started again. The first wait that goes well after
+/// either says so ([`Event::Back`]). The loop never stops while `tx` is
+/// open (#511).
 pub async fn wait_loop(
     mcp: std::sync::Arc<crate::mcp::Mcp>,
     server: String,
@@ -1482,10 +1533,27 @@ pub async fn wait_loop_pausing(
     tx: tokio::sync::mpsc::UnboundedSender<Event>,
     pause: std::time::Duration,
 ) {
+    wait_loop_timed(mcp, server, tx, pause, recheck_wait()).await
+}
+
+/// [`wait_loop_pausing`], asking a tailbus too old to send messages again
+/// after `recheck`.
+pub async fn wait_loop_timed(
+    mcp: std::sync::Arc<crate::mcp::Mcp>,
+    server: String,
+    tx: tokio::sync::mpsc::UnboundedSender<Event>,
+    pause: std::time::Duration,
+    recheck: std::time::Duration,
+) {
     use std::time::Duration;
     let mut backoff = Duration::from_secs(1);
     // Whether the last wait tailbus answered said it paused delivery.
     let mut paused = false;
+    // Waits failed in a row, and whether that was said.
+    let mut failed = 0u32;
+    let mut failing = false;
+    // Whether tailbus was said to be too old, since it last went well.
+    let mut too_old = false;
     loop {
         if tx.is_closed() {
             return;
@@ -1501,6 +1569,13 @@ pub async fn wait_loop_pausing(
         match wait_for(&c, secs).await {
             Ok(Some(batch)) => {
                 backoff = Duration::from_secs(1);
+                failed = 0;
+                // Taking messages again: said before what came with it.
+                if std::mem::take(&mut failing) | std::mem::take(&mut too_old)
+                    && tx.send(Event::Back).is_err()
+                {
+                    return;
+                }
                 // The pause is over: said before what came with it.
                 if paused && batch.paused.is_none() {
                     paused = false;
@@ -1525,10 +1600,36 @@ pub async fn wait_loop_pausing(
                 }
             }
             Ok(None) => {
-                let _ = tx.send(Event::TooOld);
-                return;
+                backoff = Duration::from_secs(1);
+                failed = 0;
+                failing = false;
+                if !std::mem::replace(&mut too_old, true) && tx.send(Event::TooOld).is_err() {
+                    return;
+                }
+                // Asked again later, or once its server was started again
+                // (an updated tailbus, say), looked for every second.
+                let until = tokio::time::Instant::now() + recheck;
+                while tokio::time::Instant::now() < until && !tx.is_closed() {
+                    let step = until
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_secs(1));
+                    tokio::time::sleep(step).await;
+                    if mcp
+                        .client(&server)
+                        .is_none_or(|now| !std::sync::Arc::ptr_eq(&now, &c))
+                    {
+                        break;
+                    }
+                }
             }
-            Err(_) => {
+            Err(e) => {
+                failed += 1;
+                if failed >= 2
+                    && !std::mem::replace(&mut failing, true)
+                    && tx.send(Event::Failing(format!("{e:#}"))).is_err()
+                {
+                    return;
+                }
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(60));
             }

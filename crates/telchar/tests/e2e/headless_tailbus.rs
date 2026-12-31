@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use telchar::core::agents::{self, Answers, Mode, UserSetup};
+use telchar::core::tailbus_peer as peer;
 
 const T: Duration = Duration::from_secs(60);
 
@@ -1479,4 +1480,140 @@ async fn a_stalled_ack_never_holds_up_stopping() {
         "stopping took {took:?}:\n{said}"
     );
     assert!(said.contains("no answer in 10 seconds"), "{said}");
+}
+
+/// Wait until the agent's tailbus status is what `want` says.
+async fn status_until(
+    e: &Env,
+    agent: &Agent,
+    what: &str,
+    want: impl Fn(&Option<agents::TailbusStatus>) -> bool,
+) {
+    let start = Instant::now();
+    while !want(&status(e)) {
+        assert!(
+            start.elapsed() < T,
+            "status never {what}: {:?}\n{}",
+            status(e),
+            agent.said()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Hand the fake `msgs` on a wait two seconds or more after its first:
+/// written whole, then renamed.
+fn later(e: &Env, msgs: Value) {
+    let part = e.root.join("later.json.part");
+    std::fs::write(&part, msgs.to_string()).unwrap();
+    std::fs::rename(&part, e.root.join("later.json")).unwrap();
+}
+
+/// #511: while tailbus's daemon is away, waits fail. The agent says so
+/// once, in its log and where the dashboard looks (not on tailbus, and
+/// why), keeps trying, and when tailbus answers again says it's back on
+/// and serves what comes, without a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_wait_is_said_and_the_agent_takes_messages_again() {
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("Worker").always(
+        "any",
+        M::prompt("Look"),
+        Reply::text("Looked."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let down = e.root.join("down");
+    let later_file = e.root.join("later.json");
+    let f = fake(
+        &e,
+        py,
+        &json!([]),
+        &[
+            ("FAKE_TAILBUS_DOWN_FILE", down.to_str().unwrap()),
+            ("FAKE_TAILBUS_LATER", later_file.to_str().unwrap()),
+        ],
+    );
+    let agent = run_agent(&e, Answers::new("worker"), json!({ "remote": {} }), &f);
+    agent.wait_for("on tailbus as worker").await;
+    status_until(&e, &agent, "on", |s| *s == Some(agents::TailbusStatus::On)).await;
+    std::fs::write(&down, "").unwrap();
+    agent.wait_for("waiting for messages failed").await;
+    status_until(&e, &agent, "off", |s| {
+        matches!(s, Some(agents::TailbusStatus::Off { reason }) if reason.contains("daemon isn't running"))
+    })
+    .await;
+    std::fs::remove_file(&down).unwrap();
+    agent.wait_for("tailbus: taking messages again").await;
+    status_until(&e, &agent, "on again", |s| {
+        *s == Some(agents::TailbusStatus::On)
+    })
+    .await;
+    later(&e, json!([request("01R1", "Look around")]));
+    assert_eq!(f.answer(&agent, "01R1").await, "Looked.");
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+    assert_eq!(times(&said, "waiting for messages failed"), 1, "{said}");
+    assert_eq!(times(&said, "taking messages again"), 1, "{said}");
+    assert!(!said.contains(peer::TOO_OLD), "{said}");
+}
+
+/// #511: a tailbus that sends no message data is said to be too old
+/// once, and the dashboard says the agent isn't on tailbus; asked again
+/// later, once it sends messages the agent is on again and serves them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_tailbus_is_said_once_and_the_agent_comes_back_on() {
+    let Some(py) = python() else {
+        eprintln!("skipped: python3 is not installed (the fake tailbus needs it)");
+        return;
+    };
+    let e = Env::new();
+    let m = Model::start(Script::new().titled("Worker").always(
+        "any",
+        M::prompt("Look"),
+        Reply::text("Looked."),
+    ))
+    .await;
+    e.config(&m.url, json!({}));
+    let old = e.root.join("old");
+    std::fs::write(&old, "").unwrap();
+    let f = fake(
+        &e,
+        py,
+        &json!([request("01R1", "Look around")]),
+        &[("FAKE_TAILBUS_OLD_FILE", old.to_str().unwrap())],
+    );
+    let agent = run_agent_env(
+        &e,
+        Answers::new("worker"),
+        json!({ "remote": {} }),
+        &f,
+        Service::Named,
+        &[(peer::RECHECK_VAR, "200")],
+    );
+    agent
+        .wait_for("doesn't send messages Telchar can act on")
+        .await;
+    status_until(&e, &agent, "off", |s| {
+        matches!(s, Some(agents::TailbusStatus::Off { reason }) if reason.contains("update tailbus"))
+    })
+    .await;
+    // Asked again, saying nothing more.
+    let waits = f.calls("msg_wait").len();
+    let start = Instant::now();
+    while f.calls("msg_wait").len() < waits + 3 {
+        assert!(start.elapsed() < T, "not asked again:\n{}", agent.said());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    std::fs::remove_file(&old).unwrap();
+    assert_eq!(f.answer(&agent, "01R1").await, "Looked.");
+    status_until(&e, &agent, "on", |s| *s == Some(agents::TailbusStatus::On)).await;
+    let (out, said) = agent.stop().await;
+    assert_eq!(out.code, Some(0), "{}\n{said}", out.both());
+    assert_eq!(times(&said, peer::TOO_OLD), 1, "{said}");
+    assert_eq!(times(&said, "taking messages again"), 1, "{said}");
 }

@@ -924,7 +924,12 @@ you choose it, per agent.
   as it runs, as a foreground session does. tailbus keeps no headless
   service of its own: Telchar's is the only one. If joining fails (the
   daemon is down, say), its log and its dashboard row say why, and it
-  serves the local bus only.
+  serves the local bus only. Once on, if waiting for messages keeps
+  failing (tailbus's daemon restarting, say) or tailbus turns out too old
+  to send messages Telchar can act on, its log says so once and its row
+  says `not on tailbus` with why; it keeps trying (a tailbus too old is
+  asked again every 5 minutes) and is back `on tailbus` as soon as
+  messages come, without a restart (#511).
 - **Your tailbus, not one in its home:** the agent's `HOME` is its own,
   so tailbus would look for its daemon's socket inside it. Its service
   names your tailbus folder instead, found as tailbus finds it when the
