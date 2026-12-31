@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const T: Duration = Duration::from_secs(5);
+/// A call's time limit, and how long a broker may owe an answer, for a
+/// member joined with them ([`Fake::member_with`]).
+const CALL: Duration = Duration::from_millis(500);
+const SILENT: Duration = Duration::from_secs(2);
 
 struct World {
     _tmp: tempfile::TempDir,
@@ -84,6 +88,7 @@ impl World {
             version: "1.0.0".into(),
             dir: Some(dir),
             state_home: None,
+            limits: None,
         }
     }
 
@@ -2592,22 +2597,31 @@ mod grants_and_cancels {
         assert!(ui.outstanding().is_empty());
         // A stopped turn calls off its own requests, not an earlier
         // turn's.
-        ui.begin_turn();
+        ui.begin_turn("ses_ui");
         let t1 = ui
             .send("ses-agent", Kind::Request, "t1", None, 0)
             .await
             .unwrap();
         let t1 = t1[0]["id"].as_str().unwrap().to_string();
-        ui.begin_turn();
+        ui.begin_turn("ses_ui");
         let t2 = ui
             .send("ses-agent", Kind::Request, "t2", None, 0)
             .await
             .unwrap();
         let t2 = t2[0]["id"].as_str().unwrap().to_string();
-        assert_eq!(ui.outstanding_this_turn(), vec![t2.clone()]);
-        assert_eq!(ui.cancel_this_turn().await, vec![t2.clone()]);
+        assert_eq!(
+            ui.outstanding_in("ses_ui", ui.turn_of("ses_ui")),
+            vec![t2.clone()]
+        );
+        assert_eq!(
+            ui.cancel_turn("ses_ui", ui.turn_of("ses_ui")).await,
+            vec![t2.clone()]
+        );
         assert_eq!(ui.outstanding(), vec![t1.clone()]);
-        assert!(ui.cancel_this_turn().await.is_empty());
+        assert!(ui
+            .cancel_turn("ses_ui", ui.turn_of("ses_ui"))
+            .await
+            .is_empty());
         ui.cancel(&t1).await.unwrap();
         // A request to an interactive session isn't tracked.
         let sent = ui
@@ -2616,6 +2630,124 @@ mod grants_and_cancels {
             .unwrap();
         assert_eq!(sent[0]["kind"], "interactive");
         assert!(ui.outstanding().is_empty());
+    }
+
+    /// #520: one member, several sessions (the UI's tabs). A stopped turn
+    /// calls off only its own session's requests: a turn starting in
+    /// another tab neither makes them an earlier turn's nor takes them
+    /// over. Its cancels go only as the session that sent them: once the
+    /// member is on another session, they're refused here, never sent as
+    /// that one, and the request goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_turn_calls_off_only_its_sessions_requests_as_that_session() {
+        let w = World::new().await;
+        let agent = join(&w, "ses_agent", Some(SessionKind::Headless)).await;
+        let mut arx = agent.incoming().unwrap();
+        let ui = join(&w, "ses_a", Some(SessionKind::Interactive)).await;
+        let as_a = ui.as_session("ses_a");
+        ui.begin_turn("ses_a");
+        let sent = as_a
+            .send("ses-agent", Kind::Request, "one", None, 0)
+            .await
+            .unwrap();
+        let r1 = sent[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(next_not_answer(&mut arx).await.id, r1);
+        // Another tab's turn starts (refused the bus, the member on A).
+        ui.begin_turn("ses_b");
+        assert!(ui.outstanding_in("ses_b", ui.turn_of("ses_b")).is_empty());
+        assert!(ui
+            .cancel_turn("ses_b", ui.turn_of("ses_b"))
+            .await
+            .is_empty());
+        assert_eq!(
+            ui.outstanding_in("ses_a", ui.turn_of("ses_a")),
+            vec![r1.clone()]
+        );
+        let sent = as_a
+            .send("ses-agent", Kind::Request, "two", None, 0)
+            .await
+            .unwrap();
+        let r2 = sent[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(next_not_answer(&mut arx).await.id, r2);
+        // A's stop, while the member is still on A: both called off.
+        let mut both = vec![r1.clone(), r2.clone()];
+        both.sort();
+        assert_eq!(ui.cancel_turn("ses_a", ui.turn_of("ses_a")).await, both);
+        for _ in 0..2 {
+            let c = next_not_answer(&mut arx).await;
+            assert_eq!(c.kind, Kind::Cancel);
+            assert!(both.contains(c.reply_to.as_ref().unwrap()), "{c:?}");
+        }
+        // A's next turn sends one, then the member moves to B before the
+        // stop's cancels go: refused here, nothing sent as B.
+        ui.begin_turn("ses_a");
+        let sent = as_a
+            .send("ses-agent", Kind::Request, "three", None, 0)
+            .await
+            .unwrap();
+        let r3 = sent[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(next_not_answer(&mut arx).await.id, r3);
+        ui.update(Change {
+            session: Some("ses_b".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(ui
+            .cancel_turn("ses_a", ui.turn_of("ses_a"))
+            .await
+            .is_empty());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while let Ok(m) = arx.try_recv() {
+            assert_ne!(m.kind, Kind::Cancel, "a cancel went as B: {m:?}");
+        }
+        // The request goes on: the agent's answer is taken.
+        agent
+            .send("", Kind::Response, "done", Some(&r3), 0)
+            .await
+            .unwrap();
+    }
+
+    /// #520: a stop calls off the turn it stopped, read when it stopped,
+    /// though the session's next turn began, and sent its own, before the
+    /// cancels went: that one's go on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_calls_off_the_turn_it_stopped_not_one_begun_since() {
+        let w = World::new().await;
+        let agent = join(&w, "ses_agent", Some(SessionKind::Headless)).await;
+        let mut arx = agent.incoming().unwrap();
+        let ui = join(&w, "ses_a", Some(SessionKind::Interactive)).await;
+        let as_a = ui.as_session("ses_a");
+        let send = |body: &'static str| {
+            let as_a = as_a.clone();
+            async move {
+                let sent = as_a
+                    .send("ses-agent", Kind::Request, body, None, 0)
+                    .await
+                    .unwrap();
+                sent[0]["id"].as_str().unwrap().to_string()
+            }
+        };
+        ui.begin_turn("ses_a");
+        let r1 = send("one").await;
+        assert_eq!(next_not_answer(&mut arx).await.id, r1);
+        // Stopped here; its cancels wait their turn in the queue.
+        let stopped = ui.turn_of("ses_a");
+        ui.begin_turn("ses_a");
+        let r2 = send("two").await;
+        assert_eq!(next_not_answer(&mut arx).await.id, r2);
+        assert_eq!(ui.cancel_turn("ses_a", stopped).await, vec![r1.clone()]);
+        let c = next_not_answer(&mut arx).await;
+        assert_eq!(
+            (c.kind, c.reply_to.as_deref()),
+            (Kind::Cancel, Some(r1.as_str()))
+        );
+        assert_eq!(ui.outstanding(), vec![r2.clone()]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            arx.try_recv().is_err(),
+            "the new turn's request was called off"
+        );
     }
 }
 
@@ -3306,6 +3438,51 @@ impl Fake {
         self.out.lock().await.take();
     }
 
+    /// A member of session `id` on it, its hello read, with a call's time
+    /// limit of [`CALL`] and a silent limit of [`SILENT`], joining again
+    /// or not.
+    pub(crate) async fn member_with(&mut self, id: &str, reconnect: bool) -> Bus {
+        let mut opts = World::opts_in(self.dir.clone());
+        opts.reconnect = reconnect;
+        opts.limits = Some((CALL, SILENT));
+        let b = Bus::join(
+            session_member(id, Some("T"), "/p", "build", "fake/m", true),
+            opts,
+        );
+        assert!(matches!(b.ready(T).await, Joined::On(_)));
+        let hello = self.line().await;
+        assert_eq!(hello["op"], "hello", "{hello}");
+        b
+    }
+
+    /// Ack `id` on `b` once the member sends calls again (it fails them at
+    /// once while the broker owes an answer past a call's limit), answered:
+    /// the first line it sent for it.
+    pub(crate) async fn call_goes(&mut self, b: &Bus, id: &str) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + T;
+        loop {
+            let mut acking = {
+                let b = b.clone();
+                let id = id.to_string();
+                tokio::spawn(async move { b.ack(&id).await })
+            };
+            tokio::select! {
+                r = &mut acking => {
+                    assert_eq!(r.unwrap().unwrap_err(), super::client::DIDNT_ANSWER);
+                    assert!(std::time::Instant::now() < deadline, "calls never went again");
+                    tokio::task::yield_now().await;
+                }
+                l = self.line() => {
+                    if l["op"] == "ack" {
+                        self.reply(&l["rid"], true).await;
+                        acking.await.unwrap().unwrap();
+                    }
+                    return l;
+                }
+            }
+        }
+    }
+
     /// A member of session `id` on it, its hello read.
     pub(crate) async fn member(&mut self, id: &str) -> Bus {
         let b = Bus::join(
@@ -3531,4 +3708,71 @@ async fn a_move_answered_too_late_joins_again_as_the_session_kept() {
     assert_eq!(hello["member"]["session"], "ses_a", "{hello}");
     assert!(matches!(b.ready(T).await, Joined::On(_)));
     assert_eq!(b.session(), "ses_a");
+}
+
+/// #520: a broker that stays connected but never answers again is let go
+/// once it has owed an answer for the silent limit (30 seconds; shorter
+/// here): the member joins again, as the session it has. One that answers
+/// late, past a call's limit but within that one (busy for a while), keeps
+/// its connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broker_that_stops_answering_is_joined_again() {
+    let mut f = Fake::start().await;
+    let b = f.member_with("ses_a", true).await;
+    // Late, past a call's limit, but answered: the connection stays.
+    let e = b.ack("01A").await.unwrap_err();
+    assert_eq!(e, super::client::DIDNT_ANSWER);
+    let late = f.line().await;
+    assert_eq!(late["op"], "ack");
+    f.reply(&late["rid"], true).await;
+    let ack = f.call_goes(&b, "01B").await;
+    assert_eq!(ack["op"], "ack", "the connection was dropped: {ack}");
+    assert!(matches!(b.status(), Joined::On(_)));
+    // Never answered: let go once owed for the silent limit, not before.
+    let start = std::time::Instant::now();
+    let stalled = {
+        let b = b.clone();
+        tokio::spawn(async move { b.ack("01C").await })
+    };
+    let ack = f.line().await;
+    assert_eq!(ack["id"], "01C", "{ack}");
+    let e = stalled.await.unwrap().unwrap_err();
+    assert_eq!(e, super::client::DIDNT_ANSWER);
+    // Calls made meanwhile still fail at once, unsent (#518).
+    assert_eq!(b.ack("01D").await.unwrap_err(), super::client::DIDNT_ANSWER);
+    let hello = f.line().await;
+    let waited = start.elapsed();
+    assert_eq!(hello["op"], "hello", "{hello}");
+    assert_eq!(hello["member"]["session"], "ses_a", "{hello}");
+    assert!(waited >= SILENT, "{waited:?}");
+    assert!(matches!(b.ready(T).await, Joined::On(_)));
+    // The new connection takes calls.
+    let ack = f.call_goes(&b, "01E").await;
+    assert_eq!(ack["id"], "01E", "{ack}");
+}
+
+/// #520: a member that doesn't join again (`telchar run`, a send-and-wait
+/// to a headless agent) keeps its connection through a stall of any
+/// length: once the broker answers, its calls go again. Dropping it would
+/// cut it off for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_try_member_waits_out_a_silent_broker() {
+    let mut f = Fake::start().await;
+    let b = f.member_with("ses_a", false).await;
+    let stalled = {
+        let b = b.clone();
+        tokio::spawn(async move { b.ack("01A").await })
+    };
+    let ack = f.line().await;
+    assert_eq!(ack["id"], "01A", "{ack}");
+    assert_eq!(
+        stalled.await.unwrap().unwrap_err(),
+        super::client::DIDNT_ANSWER
+    );
+    // Well past the silent limit: still connected, nothing sent.
+    assert!(f.quiet(SILENT * 2).await, "it sent something");
+    assert!(matches!(b.status(), Joined::On(_)), "{:?}", b.status());
+    f.reply(&ack["rid"], true).await;
+    let ack = f.call_goes(&b, "01B").await;
+    assert_eq!(ack["id"], "01B", "{ack}");
 }

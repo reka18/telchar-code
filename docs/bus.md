@@ -27,7 +27,13 @@ again. If it crashes, nothing it accepted is lost: messages are kept in a
 SQLite mailbox until they are handled or a week has passed.
 A broker that is running but stops answering costs a session one wait of
 10 seconds: from then on, what the session asks of it fails at once, until
-the broker answers again (#518).
+the broker answers again (#518). Once it has owed an answer for 30
+seconds, the interactive UI or a headless agent leaves it, shows the bus
+as off, and joins again, as it does when a broker goes; what was waiting
+for it isn't lost, and comes again when it's back on. A broker busy for a
+few seconds, or one on a computer just woken from sleep, isn't left. A
+`telchar run`, which joins only once, stays connected instead, and its
+calls go again once the broker answers (#520).
 
 When Telchar is upgraded, the first session of the new version asks the
 older broker to step down and starts its own. A session older than the
@@ -256,7 +262,9 @@ can't send them with `bus_send`, and `bus_wait` never returns them.
   ([details](headless-agents.md#calling-a-request-off)). A session sends
   one when its model calls `bus_cancel`, and, when you stop a turn (Esc
   or Ctrl-C), for each request to a headless agent that turn sent and
-  that's still unanswered; earlier turns' requests go on, and a
+  that's still unanswered, even when you switch to another tab at once
+  or the turn ran in a tab not shown (#520); earlier turns' requests and
+  other tabs' go on, and a
   `bus_wait` timing out calls nothing off. The UI sends a cancel only for
   requests to headless agents. A session that isn't one (the interactive
   UI) and gets a cancel drops the request if it's still waiting to start,
