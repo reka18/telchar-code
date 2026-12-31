@@ -495,6 +495,21 @@ impl Bus {
     /// is answered with the name given.
     #[allow(clippy::too_many_arguments)]
     pub async fn update(&self, change: Change) -> Result<String, String> {
+        // What this member is here changes only once the broker took it, so
+        // a refused change leaves the two agreeing (#512).
+        let v = self
+            .call(Request::Update {
+                session: change.session.clone(),
+                name: change.name.clone(),
+                title: change.title.clone(),
+                project: change.project.clone(),
+                agent: change.agent.clone(),
+                model: change.model.clone(),
+                busy: change.busy,
+                running: change.running,
+                queued: change.queued,
+            })
+            .await?;
         {
             let mut m = self.inner.member.lock().unwrap();
             if let Some(s) = &change.session {
@@ -524,19 +539,6 @@ impl Bus {
                 m.queued = n;
             }
         }
-        let v = self
-            .call(Request::Update {
-                session: change.session,
-                name: change.name.clone(),
-                title: change.title,
-                project: change.project,
-                agent: change.agent,
-                model: change.model,
-                busy: change.busy,
-                running: change.running,
-                queued: change.queued,
-            })
-            .await?;
         let name = v["name"].as_str().unwrap_or_default().to_string();
         if !name.is_empty() {
             if change.name.is_some() {
@@ -545,6 +547,31 @@ impl Bus {
             self.inner.status.send_replace(Joined::On(name.clone()));
         }
         Ok(name)
+    }
+
+    /// Hand message `id` back: forgotten as seen, so the broker's next
+    /// delivery of it (when this member is on its session again) is taken,
+    /// not dropped as a repeat. For a UI that took a message for a session
+    /// it couldn't keep it for (#512).
+    pub fn forget(&self, id: &str) {
+        self.inner.seen.lock().unwrap().retain(|s| s != id);
+    }
+
+    /// Have the broker hand over again what waits for this member's session,
+    /// and take what was handed back meanwhile ([`Bus::forget`]); what
+    /// this member still holds is dropped as a repeat (#512). For a UI
+    /// whose member just moved, or tried to: what it handed back while it
+    /// thought it was elsewhere comes again.
+    pub async fn redeliver(&self) {
+        let Ok(v) = self.call(Request::Inbox { session: None }).await else {
+            return;
+        };
+        let Ok(waiting) = serde_json::from_value::<Vec<Message>>(v) else {
+            return;
+        };
+        for m in waiting {
+            dispatch(&self.inner, m);
+        }
     }
 
     /// Wait up to `timeout` for a response or progress note (to `reply_to`

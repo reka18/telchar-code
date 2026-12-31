@@ -150,6 +150,51 @@ async fn a_request_cancelled_by_its_sender_stops_its_turn_unanswered() {
     assert_eq!(e.read("victim.txt"), "keep me\n");
 }
 
+/// #512: a turn its request's sender cancelled stops without holding what
+/// waits behind it: the next message starts at once, with no `/bus
+/// resume`, as only a stop of your own holds them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_holds_nothing_back() {
+    let Some(py) = python() else { return };
+    let e = Env::new();
+    let m = Model::start(
+        Script::new()
+            .titled("T")
+            .always(
+                "work",
+                M::tools().and(M::prompt("Work on it")),
+                Reply::text("Working").then_stall(),
+            )
+            .always(
+                "next",
+                M::tools().and(M::prompt("Next note")),
+                Reply::text("Next seen."),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let b = fake_tailbus(&e, py);
+    std::fs::write(
+        &b.inbox,
+        json!([
+            tb("01REQ", "request", "helper@m", "Work on it", None),
+            tb("01N1", "notice", "helper@m", "Next note", None),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let Some(mut ui) = start(&e, &b) else { return };
+    ui.wait_for("Working").await;
+    let mut cancel = tb("01CAN", "cancel", "helper@m", "", Some("01REQ"));
+    cancel["ext"] = json!({"cancel": "01REQ"});
+    later(&e, json!([cancel]));
+    ui.wait_for("Next seen.").await;
+    until_acked(&b, "01N1").await;
+    ui.wait_idle().await;
+    ui.quit_reading().await;
+    assert!(!ui.screen.contains("/bus resume"), "it held what waited");
+}
+
 /// tailbus 1.0 removed `msg_send`'s `options` and a run's `result` status
 /// (D101). A request from an older tailbus that still carries them is
 /// served like any other: the session's own model answers it, with no

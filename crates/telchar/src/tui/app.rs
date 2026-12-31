@@ -2308,6 +2308,8 @@ impl App {
             | Ev::Done { .. }
             | Ev::Stopped
             | Ev::TailbusCalledOff(_)
+            | Ev::BusCalledOff(_)
+            | Ev::BusMoved { .. }
             | Ev::Background
             | Ev::Login(..)
             | Ev::Tab(..)
@@ -2317,6 +2319,7 @@ impl App {
             | Ev::TailbusRefused(_)
             | Ev::RelayedRoom
             | Ev::RelayedNext
+            | Ev::TabTornDown(_)
             | Ev::BusStatus(_)
             | Ev::Context(_) => {}
         }

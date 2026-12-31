@@ -623,6 +623,10 @@ pub struct Session {
     bus: Option<crate::bus::Bus>,
     /// The bus tools the agent may use, offered once on the bus.
     bus_tools: Vec<Tool>,
+    /// The bus member speaks for this session only while it's on it
+    /// ([`Session::bus_only_as_self`]): a front end whose one member moves
+    /// between its sessions (the UI's tabs, #512).
+    bus_as_self: bool,
     /// The bus requests this session sent, whose replies alone its
     /// model's reads take, and the replies a read took that the model
     /// doesn't have yet: committed once the step's results are saved,
@@ -1404,6 +1408,7 @@ impl Session {
             media_tools: [tool::image_generate::offered(config), false],
             bus: None,
             bus_tools,
+            bus_as_self: false,
             bus_reads: Default::default(),
             relayed_turn: None,
             answered: Default::default(),
@@ -1455,6 +1460,15 @@ impl Session {
 
     pub fn bus(&self) -> Option<&crate::bus::Bus> {
         self.bus.as_ref()
+    }
+
+    /// Its bus tools act only while the bus member is on this session: in
+    /// the UI, one member follows the tab shown, and is held by a tab whose
+    /// turn runs (#512), so a turn in another tab meanwhile would send, wait
+    /// or acknowledge as that tab's session. Such a call is refused,
+    /// saying why; `bus_peers` still answers.
+    pub fn bus_only_as_self(&mut self) {
+        self.bus_as_self = true;
     }
 
     /// The line Telchar writes first in the frame of each request this
@@ -1922,6 +1936,9 @@ impl Session {
         let Some(bus) = self.bus.clone() else {
             return ("This session isn't on the bus.".into(), true);
         };
+        if self.bus_as_self && tool != Tool::BusPeers && bus.session() != self.id {
+            return (crate::bus::NOT_ON_BUS_NOW.into(), true);
+        }
         match tool {
             Tool::BusPeers => match bus.peers().await {
                 Ok(p) => (tb::describe_peers(&bus.session(), &p), false),

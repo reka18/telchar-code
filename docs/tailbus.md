@@ -151,7 +151,8 @@ the tab that sent the request was closed since (#512). A permission offers
 allow once, allow for the rest of that agent's session, or reject;
 nothing is saved as a rule on your side. If you cancel a request (with
 `tailbus_msg_cancel`), a Telchar session serving it stops its turn
-without answering, in whichever tab runs it.
+without answering, in whichever tab runs it; unlike a stop of your own,
+that holds none of the messages waiting behind it (#512).
 
 This needs a tailbus that sends structured messages to clients other
 than Claude Code; with an older one Telchar says so, once, and the

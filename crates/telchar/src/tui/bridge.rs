@@ -218,6 +218,14 @@ pub enum Ev {
     /// The sender of tailbus request (id) cancelled it: sent to the tab
     /// whose turn serves it, which stops that turn (#510).
     TailbusCalledOff(String),
+    /// The sender of local bus request (id) cancelled it: sent to the tab
+    /// whose turn serves it, which stops that turn (#512).
+    BusCalledOff(String),
+    /// A move of the bus member to session `target` ended (#512).
+    BusMoved {
+        target: String,
+        result: Result<(), String>,
+    },
     /// A background command of the idle session finished (or none runs any more).
     Background,
     /// An event of the session in this tab (see `tabs_host`).
@@ -235,6 +243,8 @@ pub enum Ev {
     /// own channel from a tab not shown, since such a turn starts only in
     /// the tab shown (D125, #512).
     RelayedNext,
+    /// The turn of the closed tab of this session has stopped (#512).
+    TabTornDown(String),
     /// A paired device's command for one of this UI's sessions (remote
     /// access).
     Remote(Box<super::remote_host::Request>),

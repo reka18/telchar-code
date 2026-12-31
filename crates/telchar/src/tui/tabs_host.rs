@@ -281,8 +281,9 @@ pub(super) fn attention(app: &App) -> Option<Attention> {
 /// How long a closed tab's turn gets to stop.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
-/// Stop a closed tab's turn and background commands.
-fn teardown(mut s: Box<Slot>) {
+/// Stop a closed tab's turn and background commands; `done` is told when
+/// the turn has stopped (or the wait for it ran out), with its session.
+fn teardown(mut s: Box<Slot>, done: UnboundedSender<Ev>) {
     // The phones see its session closed.
     s.tap_slot.get().release();
     if let Some(p) = &s.prompter {
@@ -296,11 +297,15 @@ fn teardown(mut s: Box<Slot>) {
     }
     let task = s.task.take();
     let jobs = std::mem::take(&mut s.jobs);
+    let session = std::mem::take(&mut s.session_id);
     drop(s);
+    if let Some(t) = &task {
+        t.abort();
+    }
     tokio::spawn(async move {
         if let Some(mut t) = task {
-            t.abort();
             let _ = tokio::time::timeout(CLOSE_WAIT, &mut t).await;
+            let _ = done.send(Ev::TabTornDown(session));
         }
         jobs.stop_all().await;
     });
@@ -675,8 +680,10 @@ impl Runner {
                 }
             }
         }
-        // Messages from other agents start in the session shown when it's
+        // The local bus follows the session shown, once nothing holds it
+        // elsewhere, and messages from other agents start there when it's
         // idle (D125, #512).
+        self.bus_settle();
         self.relayed_next();
     }
 
@@ -691,11 +698,17 @@ impl Runner {
         }
         if let State::Live(s) = e.state {
             let session = s.session_id.clone();
-            teardown(s);
+            // The bus member stays on its session until its turn has
+            // stopped: that turn could still send as it (#512).
+            if s.task.is_some() && !session.is_empty() {
+                self.bus_closing.insert(session.clone());
+            }
+            teardown(s, self.tabs.main());
             // No `Done` or `Stopped` comes for a torn-down tab: a turn it
             // ran for another agent's message ends here, or both queues
             // would wait on it for good.
             self.relayed_tab_closed(&session);
+            self.bus_settle();
         }
     }
 
@@ -971,6 +984,20 @@ impl Runner {
             self.tabs.shown += 1;
         }
         self.select(at, true);
+    }
+
+    /// Whether a tab is open on `session` (#512).
+    pub(super) fn tab_open(&self, session: &str) -> bool {
+        self.tabs.index_of(session).is_some()
+    }
+
+    /// The title of the tab open on `session`, if it has one.
+    pub(super) fn tab_title(&self, session: &str) -> Option<String> {
+        let e = &self.tabs.entries[self.tabs.index_of(session)?];
+        match &e.state {
+            State::Live(s) => s.app.header.title.clone().or_else(|| e.tab.title.clone()),
+            _ => e.tab.title.clone(),
+        }
     }
 
     /// A note for the session picker: the session is open in a tab.

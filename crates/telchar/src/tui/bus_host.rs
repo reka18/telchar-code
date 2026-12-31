@@ -3,6 +3,10 @@
 //! another session starts a turn when the session is idle and waits its
 //! turn otherwise; a progress note is shown. `/bus` looks and changes
 //! what peers see.
+//!
+//! What the bus hands the UI comes on the UI's own channel, not a tab's,
+//! so it's handled in the tab shown, whose session the member is,
+//! whichever tabs were closed since Telchar started (#512).
 
 use super::app::Entry;
 use super::bridge::Ev;
@@ -48,8 +52,10 @@ impl Runner {
             },
         );
         let b = bus::Bus::join(member, client::Options::default());
+        // The UI's own channel, handled in the tab shown: a tab's would end
+        // with the tab, and every message after it with it (#512).
         if let Some(mut rx) = b.incoming() {
-            let tx = self.tx.clone();
+            let tx = self.tabs.main();
             tokio::spawn(async move {
                 while let Some(m) = rx.recv().await {
                     if tx.send(Ev::Bus(Box::new(m))).is_err() {
@@ -60,7 +66,7 @@ impl Runner {
         }
         {
             let mut w = b.watch();
-            let tx = self.tx.clone();
+            let tx = self.tabs.main();
             tokio::spawn(async move {
                 loop {
                     let st = w.borrow_and_update().clone();
@@ -73,63 +79,243 @@ impl Runner {
                 }
             });
         }
+        // The UI's calls for its member, one after another (#512).
+        let (q, jobs) = tokio::sync::mpsc::unbounded_channel::<BusJob>();
+        tokio::spawn(run_jobs(jobs));
+        self.bus_ops = Some(q);
         self.bus = Some(b.clone());
         if let Some(s) = self.session.as_mut() {
             s.set_bus(Some(b));
+            s.bus_only_as_self();
         }
     }
 
     /// Give a session being installed the bus, and tell the bus when the
-    /// session shown, its title, agent or model changed.
+    /// session shown, its title, agent or model changed
+    /// ([`Runner::bus_move`]). Its bus tools act only while the member is
+    /// on it (#512).
     pub(super) fn bus_follow(&mut self, s: &mut Session) {
         let Some(b) = &self.bus else { return };
         s.set_bus(Some(b.clone()));
-        let key = (
-            s.id.clone(),
-            s.title.clone(),
-            s.agent.id.clone(),
-            s.model_spec.clone(),
-        );
-        if self.bus_seen.as_ref() == Some(&key) {
+        s.bus_only_as_self();
+        // A tab not shown (its turn ended, say) moves nothing: the tab
+        // shown settles where the member is (#512).
+        if self.background {
             return;
         }
-        let first = self.bus_seen.is_none();
-        let switched = self.bus_seen.as_ref().is_some_and(|k| k.0 != key.0);
-        self.bus_seen = Some(key);
-        if first && b.session() == s.id {
-            // It joined as this session, with these.
+        let details = Details::of(s);
+        self.bus_move(s.id.clone(), Some(details));
+    }
+
+    /// Put the member on the session shown, if nothing holds it where it
+    /// is ([`Runner::bus_move`]). From a tab not shown, nothing: the tab
+    /// shown does it when told (`Ev::RelayedNext`).
+    pub(super) fn bus_settle(&mut self) {
+        if self.background || self.session_id.is_empty() {
             return;
         }
-        if switched {
-            // Requests waiting for the last session stay for it.
-            self.bus_queue.clear();
-            self.app.bus_waiting = 0;
+        let details = self.session.as_ref().map(Details::of);
+        self.bus_move(self.session_id.clone(), details);
+    }
+
+    /// The session the member is on, or was last asked to move to: the
+    /// moves go in order ([`Runner::bus_spawn`]).
+    fn bus_on(&self) -> Option<String> {
+        let b = self.bus.as_ref()?;
+        Some(
+            self.bus_seen
+                .as_ref()
+                .map_or_else(|| b.session(), |k| k.0.clone()),
+        )
+    }
+
+    /// Whether the member must stay on `session` (#512). The broker takes
+    /// a request's answer, progress note or ask, an ask's answer and an
+    /// acknowledgement only from the session the message was sent to, and
+    /// a turn's own sends and waits go as the member's session. So it
+    /// stays while the tab of that session runs a turn (or is stopping
+    /// one), while a closed tab's turn is still being stopped, and while
+    /// an ask from an agent is shown or its answer is on its way.
+    fn bus_held(&self, session: &str) -> bool {
+        self.bus_closing.contains(session)
+            || self.bus_asked.open() > 0
+            || self
+                .tab_states()
+                .iter()
+                .any(|(id, _, busy)| id == session && *busy)
+    }
+
+    /// Move the member to `target`, the session shown, unless what it's on
+    /// holds it ([`Runner::bus_held`]): then the move waits, and messages to
+    /// `target` wait in the bus's mailbox, delivered once it's made. A
+    /// turn's end, a stop, a closed tab's turn stopped and a switch of tab
+    /// try again. Moves and every other call the UI makes for the member
+    /// go in order, so an answer sent for one session never goes after a
+    /// move to the next.
+    fn bus_move(&mut self, target: String, details: Option<Details>) {
+        let Some(b) = self.bus.clone() else { return };
+        let Some(current) = self.bus_on() else { return };
+        // A refused move waits only while it's still the move wanted.
+        if self.bus_failed.as_ref().is_some_and(|(t, _)| *t != target) {
+            self.bus_failed = None;
         }
-        let change = client::Change {
-            session: switched.then(|| s.id.clone()),
-            title: s.title.clone(),
-            project: Some(s.cwd.display().to_string()),
-            agent: Some(s.agent.id.clone()),
-            model: Some(s.model_spec.clone()),
-            ..Default::default()
+        if current == target {
+            self.bus_pending = false;
+            self.bus_adopt();
+            let Some(d) = details else { return };
+            let key = d.key(&target);
+            if self.bus_seen.as_ref() == Some(&key) {
+                return;
+            }
+            let first = self.bus_seen.is_none();
+            self.bus_seen = Some(key);
+            if first {
+                // It joined as this session, with these.
+                return;
+            }
+            let change = d.change(None);
+            self.bus_spawn(async move {
+                let _ = b.update(change).await;
+            });
+            return;
+        }
+        if self.bus_held(&current) {
+            self.bus_pending = true;
+            return;
+        }
+        // A move to `target` the bus just refused waits a while before the
+        // next try (a reconnect tries at once): never a loop (#512).
+        match &self.bus_failed {
+            Some((t, at)) if *t == target && at.elapsed() < MOVE_RETRY => {
+                self.bus_pending = true;
+                return;
+            }
+            _ => {}
+        }
+        self.bus_pending = false;
+        // What waits for the last session goes back to the bus's mailbox,
+        // and comes again when the member is on that session again.
+        self.bus_hand_back_all();
+        let change = match details {
+            Some(d) => {
+                self.bus_seen = Some(d.key(&target));
+                d.change(Some(target.clone()))
+            }
+            None => {
+                // Not the whole key: the turn's end sends the rest.
+                self.bus_seen = Some((target.clone(), None, String::new(), String::new()));
+                client::Change {
+                    session: Some(target.clone()),
+                    ..Default::default()
+                }
+            }
         };
-        let b = b.clone();
-        tokio::spawn(async move {
-            let _ = b.update(change).await;
+        // How it went comes back (`Ev::BusMoved`); either way the member
+        // takes again what waits for the session it's on, so nothing it
+        // handed back meanwhile is left behind (#512).
+        let tx = self.tabs.main();
+        self.bus_spawn(async move {
+            let result = b.update(change).await.map(|_| ());
+            // Said first, so the UI knows where the member is before what
+            // comes again arrives.
+            let _ = tx.send(Ev::BusMoved { target, result });
+            b.redeliver().await;
         });
     }
 
+    /// A move of the member to `target` ended (#512). One the bus refused,
+    /// or that never reached it (the connection dropped), leaves the member
+    /// where the client still has it: the UI says so too, and tries again
+    /// at a settle after [`MOVE_RETRY`], or at once after a reconnect. A
+    /// refusal is said once per session.
+    pub(super) fn bus_moved(&mut self, target: String, result: Result<(), String>) {
+        let Some(b) = self.bus.clone() else { return };
+        let Err(why) = result else {
+            if self.bus_failed.as_ref().is_some_and(|(t, _)| *t == target) {
+                self.bus_failed = None;
+            }
+            return;
+        };
+        let actual = b.session();
+        if self.bus_seen.as_ref().is_some_and(|k| k.0 == target) && actual != target {
+            self.bus_seen = Some((actual, None, String::new(), String::new()));
+        }
+        self.bus_failed = Some((target.clone(), std::time::Instant::now()));
+        self.bus_pending = true;
+        let connection = why.starts_with("not on the bus")
+            || why.starts_with("the bus connection")
+            || why.starts_with("the bus didn't answer");
+        if !connection && self.bus_refused_said.insert(target) {
+            self.app.notice(format!(
+                "⇄ This tab couldn't take Telchar's place on the bus: {}. Its messages wait in the mailbox; Telchar tries again.",
+                super::display_safe(&why)
+            ));
+        }
+    }
+
+    /// When a move the bus refused may be tried again (`bus_failed`), for
+    /// the main loop's wake.
+    pub(super) fn bus_retry_in(&self) -> Option<std::time::Duration> {
+        let (_, at) = self.bus_failed.as_ref()?;
+        Some(MOVE_RETRY.saturating_sub(at.elapsed()))
+    }
+
+    /// The UI closes: wait a moment for the calls still queued for its
+    /// member (answers, acknowledgements) to go (#512).
+    pub(super) async fn bus_drain(&self) {
+        let Some(q) = &self.bus_ops else { return };
+        let (done, gone) = tokio::sync::oneshot::channel();
+        if q.send(Box::pin(async move {
+            let _ = done.send(());
+        }))
+        .is_ok()
+        {
+            let _ = tokio::time::timeout(JOB_DRAIN, gone).await;
+        }
+    }
+
+    /// Run `f`, a call the UI makes for its member, after every one before
+    /// it: moves, answers and acknowledgements arrive in the order made
+    /// (#512).
+    pub(super) fn bus_spawn(&self, f: impl std::future::Future<Output = ()> + Send + 'static) {
+        match &self.bus_ops {
+            Some(q) => {
+                let _ = q.send(Box::pin(f));
+            }
+            None => {
+                tokio::spawn(f);
+            }
+        }
+    }
+
     pub(super) fn on_bus_status(&mut self, st: Joined) {
+        let on = matches!(st, Joined::On(_));
         self.app.bus_name = match st {
             Joined::On(n) => Some(n),
             _ => None,
         };
+        // Back on the bus (a new broker, say): a move that failed meanwhile
+        // is tried again now (#512).
+        if on && self.bus_failed.take().is_some() {
+            self.bus_settle();
+        }
     }
 
     /// A message from another session.
+    ///
+    /// The member is on one session at a time, the tab shown's or one a
+    /// background tab's turn holds (#512). One for the session it's on is
+    /// taken: for the tab shown, as ever; for a background tab, kept for
+    /// it until it's shown, except what can't wait (a cancel stops the
+    /// turn serving its request, an ask is shown now, a progress note
+    /// said). One for any other session (the member moved since, or its
+    /// tab closed) is handed back to the bus, which delivers it again
+    /// when the member is on that session again.
     pub(super) fn on_bus(&mut self, m: Message) {
-        if m.to != self.session_id {
-            // For a session no longer shown: it comes back when that one is.
+        let on = self.bus_on();
+        let left = m.to != self.session_id;
+        if on.as_deref() != Some(m.to.as_str()) || (left && !self.tab_open(&m.to)) {
+            self.bus_hand_back(&m.id);
             return;
         }
         // Copies of replies the model read don't count toward the cap.
@@ -140,30 +326,46 @@ impl Runner {
         match m.kind {
             Kind::Progress => {
                 let first = m.body.lines().next().unwrap_or("").to_string();
+                let tab = self.bus_tab_label(&m.to, left);
                 self.app
-                    .notice(format!("⇄ {} (progress): {first}", m.from_name));
+                    .notice(format!("⇄ {} (progress{tab}): {first}", m.from_name));
                 if let Some(b) = self.bus.clone() {
                     let id = m.id.clone();
-                    tokio::spawn(async move {
+                    self.bus_spawn(async move {
                         let _ = b.ack(&id).await;
                     });
                 }
             }
-            Kind::Ask => self.show_bus_ask(m),
+            Kind::Ask => self.show_bus_ask(m, left),
             Kind::Cancel => {
                 // A request its sender called off: dropped if it's still
-                // waiting here. (A turn already serving it goes on.)
+                // waiting here; a turn serving it stops, in whichever tab
+                // runs it, as tailbus's does (#510, #512). Not answered:
+                // the cancel answered it.
                 let id = m.reply_to.clone().unwrap_or_default();
-                let before = self.bus_queue.len();
+                let before = self.bus_queue.len() + self.bus_kept.len();
                 self.bus_queue.retain(|(_, q)| q.id != id);
+                self.bus_kept.retain(|(_, q)| q.id != id);
                 self.app.bus_waiting = self.bus_queue.len();
-                if self.bus_queue.len() != before {
+                if self.bus_queue.len() + self.bus_kept.len() != before {
                     self.app
                         .notice(format!("⇄ {} called off its request", m.from_name));
                 }
+                if let Some((session, _)) = self.bus_running.as_ref().filter(|(_, r)| r.id == id) {
+                    self.tailbus_answered.insert(&bus::Transport, &id);
+                    self.app.notice(format!(
+                        "⇄ {} called off its request; stopping its turn",
+                        m.from_name
+                    ));
+                    if *session == self.session_id {
+                        let _ = self.tx.send(Ev::BusCalledOff(id.clone()));
+                    } else if let Some(tx) = &self.bus_running_tx {
+                        let _ = tx.send(Ev::BusCalledOff(id.clone()));
+                    }
+                }
                 if let Some(b) = self.bus.clone() {
                     let ids = [m.id.clone(), id];
-                    tokio::spawn(async move {
+                    self.bus_spawn(async move {
                         for i in ids {
                             let _ = b.ack(&i).await;
                         }
@@ -184,13 +386,14 @@ impl Runner {
                 }
                 if let Some(b) = self.bus.clone() {
                     let id = m.id.clone();
-                    tokio::spawn(async move {
+                    self.bus_spawn(async move {
                         let _ = b.ack(&id).await;
                     });
                 }
             }
             Kind::Request | Kind::Response => {
                 if self.bus_queue.iter().any(|(_, q)| q.id == m.id)
+                    || self.bus_kept.iter().any(|(_, q)| q.id == m.id)
                     || self.bus_running.as_ref().is_some_and(|(_, r)| r.id == m.id)
                 {
                     return;
@@ -217,7 +420,7 @@ impl Runner {
                         _ => format!("{line}\n⇄ {} ({}): {first}", m.from_name, m.kind.as_str()),
                     });
                     if let Some(b) = self.bus.clone() {
-                        tokio::spawn(async move {
+                        self.bus_spawn(async move {
                             if m.kind == Kind::Request {
                                 // Below the chain's limit, so the asking
                                 // session takes it.
@@ -237,10 +440,86 @@ impl Runner {
                     return;
                 }
                 let n = self.relayed_arrived();
+                if left {
+                    // For the background tab whose turn holds the member:
+                    // it waits for that tab (#512).
+                    let tab = self.bus_tab_label(&m.to, true);
+                    self.app.notice(format!(
+                        "⇄ {} ({}) waits{tab}",
+                        m.from_name,
+                        m.kind.as_str()
+                    ));
+                    self.bus_kept.push_back((n, m));
+                    return;
+                }
                 self.bus_queue.push_back((n, m));
                 self.app.bus_waiting = self.bus_queue.len();
                 self.relayed_next();
             }
+        }
+    }
+
+    /// Hand message `id` back to the bus (#512): not acknowledged, and
+    /// forgotten as seen, so the broker's next delivery of it, once the
+    /// member is on its session again, is taken.
+    fn bus_hand_back(&self, id: &str) {
+        if let Some(b) = &self.bus {
+            b.forget(id);
+        }
+    }
+
+    /// The member leaves its session (#512): every message waiting for it
+    /// here goes back to the bus.
+    fn bus_hand_back_all(&mut self) {
+        let queue = std::mem::take(&mut self.bus_queue);
+        let kept = std::mem::take(&mut self.bus_kept);
+        for (_, m) in queue.iter().chain(kept.iter()) {
+            self.bus_hand_back(&m.id);
+        }
+        self.app.bus_waiting = 0;
+    }
+
+    /// The tab of the session the member is on is shown (#512): what was
+    /// kept for it while it was in the background waits in its queue now,
+    /// in the order it came.
+    fn bus_adopt(&mut self) {
+        if self.bus_kept.is_empty() {
+            return;
+        }
+        let mut all: Vec<_> = std::mem::take(&mut self.bus_queue).into();
+        all.extend(std::mem::take(&mut self.bus_kept));
+        all.sort_by_key(|(n, _)| *n);
+        self.bus_queue = all.into();
+        self.app.bus_waiting = self.bus_queue.len();
+    }
+
+    /// ` for tab "TITLE"`, when `left` (the message is for a background
+    /// tab's session), else nothing.
+    fn bus_tab_label(&self, session: &str, left: bool) -> String {
+        if !left {
+            return String::new();
+        }
+        let title = self
+            .tab_title(session)
+            .unwrap_or_else(|| super::tabs::NEW_SESSION_TITLE.to_string());
+        format!(", for tab \"{}\"", super::display_safe(&title))
+    }
+
+    /// The sender of bus request `id`, served by the shown tab's turn,
+    /// cancelled it: that turn stops (#512). Not answered.
+    pub(super) async fn bus_called_off(&mut self, id: &str) {
+        if self
+            .bus_running
+            .as_ref()
+            .is_some_and(|(s, r)| r.id == id && *s == self.session_id)
+        {
+            self.bus_running = None;
+            self.bus_running_tx = None;
+            self.app.relayed_from = None;
+            self.bus_busy(false);
+            // Its sender stopped it, not the user: what waits isn't held.
+            self.stop_by_cancel = Some(self.session_id.clone());
+            self.interrupt().await;
         }
     }
 
@@ -270,14 +549,35 @@ impl Runner {
     /// questioner (on a phone with control of it too), whatever this
     /// session is doing, and the answer sent back. Nothing is saved as a
     /// rule here.
-    fn show_bus_ask(&mut self, m: Message) {
+    /// One about a background tab's request (`left`) is shown now, in the
+    /// tab shown, saying which tab's request it's about (#512).
+    fn show_bus_ask(&mut self, m: Message, left: bool) {
         let Some(b) = self.bus.clone() else { return };
+        let about = if left {
+            let tab = self.bus_tab_label(&m.to, true);
+            format!("the request{tab}")
+        } else {
+            "your request".to_string()
+        };
         self.app.notice(format!(
-            "⇄ {} asks you something about your request",
+            "⇄ {} asks you something about {about}",
             m.from_name
         ));
-        self.bus_asked
-            .show(b, m, self.asker.clone(), self.questioner.clone());
+        // The prompt itself names the tab, so an answer from the terminal or
+        // a phone is about the right work (#512).
+        let tab = left.then(|| {
+            let title = self
+                .tab_title(&m.to)
+                .unwrap_or_else(|| super::tabs::NEW_SESSION_TITLE.to_string());
+            format!("tab \"{}\"", super::display_safe(&title))
+        });
+        self.bus_asked.show_for(
+            b,
+            m,
+            self.asker.clone(),
+            self.questioner.clone(),
+            tab.as_deref(),
+        );
     }
 
     /// Start the next waiting message's turn, if the session is free.
@@ -335,7 +635,7 @@ impl Runner {
                 if let Some(b) = self.bus.clone() {
                     let id = m.id.clone();
                     let hop = m.hop;
-                    tokio::spawn(async move {
+                    self.bus_spawn(async move {
                         let _ = b
                             .send(
                                 "",
@@ -356,6 +656,7 @@ impl Runner {
         self.app.start_turn();
         self.app.relayed_from = Some(m.from_name.clone());
         self.bus_running = Some((self.session_id.clone(), m.clone()));
+        self.bus_running_tx = Some(self.tx.clone());
         self.bus_busy(true);
         let tap = self.remote_start(bus::relayed(&m).origin(), Some(&m.body));
         s.set_typed(&m.body);
@@ -388,7 +689,7 @@ impl Runner {
         if let Some(m) = self.bus_take_running() {
             self.app.relayed_from = None;
             if let Some(b) = self.bus.clone() {
-                tokio::spawn(async move {
+                self.bus_spawn(async move {
                     let _ = b.ack(&m.id).await;
                 });
             }
@@ -404,15 +705,25 @@ impl Runner {
             .as_ref()
             .is_some_and(|(s, _)| *s == self.session_id)
         {
+            self.bus_running_tx = None;
             return self.bus_running.take().map(|(_, m)| m);
         }
         None
     }
 
-    /// Tell request `m` its turn was stopped, and mark it handled.
+    /// Tell request `m` its turn was stopped, unless a session here
+    /// answered it already (its model did, with `bus_send`, #516), and
+    /// mark it handled.
     fn bus_answer_stopped(&self, m: telchar_core::bus::Message) {
+        let owed = self.tailbus_answered.insert(&bus::Transport, &m.id);
         if let Some(b) = self.bus.clone() {
-            tokio::spawn(async move {
+            if !owed {
+                self.bus_spawn(async move {
+                    let _ = b.ack(&m.id).await;
+                });
+                return;
+            }
+            self.bus_spawn(async move {
                 let _ = b
                     .send(
                         "",
@@ -434,6 +745,7 @@ impl Runner {
         if !self.bus_running.as_ref().is_some_and(|(s, _)| s == session) {
             return false;
         }
+        self.bus_running_tx = None;
         if let Some((_, m)) = self.bus_running.take() {
             if m.kind == Kind::Request {
                 self.bus_answer_stopped(m);
@@ -445,14 +757,15 @@ impl Runner {
 
     /// The user stopped a turn. One answering a request answers it so;
     /// waiting messages hold until `/bus resume`, so the user has the
-    /// session back.
-    pub(super) fn bus_interrupted(&mut self) {
+    /// session back, unless `pause` is false: a peer's cancel stopped it,
+    /// not the user (#512).
+    pub(super) fn bus_interrupted(&mut self, pause: bool) {
         if let Some(m) = self.bus_take_running() {
             self.app.relayed_from = None;
             if m.kind == Kind::Request {
                 self.bus_answer_stopped(m);
             } else if let Some(b) = self.bus.clone() {
-                tokio::spawn(async move {
+                self.bus_spawn(async move {
                     let _ = b.ack(&m.id).await;
                 });
             }
@@ -461,7 +774,7 @@ impl Runner {
         // Replies the model read before the stop are handled: they hold
         // nothing up (#410).
         self.bus_purge_taken();
-        if !self.bus_queue.is_empty() {
+        if pause && !self.bus_queue.is_empty() {
             self.bus_paused = true;
             self.app.notice(format!(
                 "⇄ {} bus message(s) wait; /bus resume to take them.",
@@ -473,7 +786,7 @@ impl Runner {
     /// Tell peers whether this session is busy.
     pub(super) fn bus_busy(&self, busy: bool) {
         if let Some(b) = self.bus.clone() {
-            tokio::spawn(async move {
+            self.bus_spawn(async move {
                 let _ = b
                     .update(client::Change {
                         busy: Some(busy),
@@ -522,8 +835,11 @@ impl Runner {
                     say(out);
                 });
             }
+            "name" if !arg.is_empty() && self.bus_on().as_deref() != Some(&self.session_id) => {
+                self.app.notice(NOT_ON_BUS_TAB);
+            }
             "name" if !arg.is_empty() => {
-                tokio::spawn(async move {
+                self.bus_spawn(async move {
                     match b
                         .update(client::Change {
                             name: Some(arg),
@@ -539,7 +855,7 @@ impl Runner {
             "pause" | "resume" => {
                 let on = verb == "pause";
                 self.bus_paused = on;
-                tokio::spawn(async move {
+                self.bus_spawn(async move {
                     match b.pause(on).await {
                         Ok(()) if on => say(
                             "⇄ Taking no new requests; they wait. /bus resume to take them.".into(),
@@ -558,6 +874,79 @@ impl Runner {
     }
 }
 
+/// A call the UI makes for its member ([`Runner::bus_spawn`]).
+pub(super) type BusJob = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// How long one of the UI's calls for its member may take: two of the
+/// client's calls (an answer and its acknowledgement), each given up after
+/// 10 seconds.
+const JOB_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// How long a move the bus refused waits before it's tried again (#512).
+const MOVE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long closing waits for the calls still queued.
+const JOB_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Run the UI's calls for its member one after another (#512). Each runs on
+/// a task of its own, so one that panics ends only itself, and one that
+/// runs past [`JOB_WAIT`] is stopped. (Each of the client's calls gives up
+/// after 10 seconds, so a broker that stopped answering costs that much a
+/// call.)
+async fn run_jobs(mut jobs: tokio::sync::mpsc::UnboundedReceiver<BusJob>) {
+    while let Some(job) = jobs.recv().await {
+        let mut task = tokio::spawn(job);
+        if tokio::time::timeout(JOB_WAIT, &mut task).await.is_err() {
+            task.abort();
+        }
+    }
+}
+
+/// What `/bus name` says in a tab that isn't on the bus now (#512).
+const NOT_ON_BUS_TAB: &str =
+    "⇄ This tab isn't on the bus right now: another tab's turn holds Telchar's place on it. Its messages wait until that turn ends.";
+
+/// What peers are told about a session: its title, folder, agent and model.
+pub(super) struct Details {
+    title: Option<String>,
+    project: String,
+    agent: String,
+    model: String,
+}
+
+impl Details {
+    fn of(s: &Session) -> Details {
+        Details {
+            title: s.title.clone(),
+            project: s.cwd.display().to_string(),
+            agent: s.agent.id.clone(),
+            model: s.model_spec.clone(),
+        }
+    }
+
+    /// What the UI keeps of what the bus last heard (`bus_seen`).
+    fn key(&self, session: &str) -> (String, Option<String>, String, String) {
+        (
+            session.to_string(),
+            self.title.clone(),
+            self.agent.clone(),
+            self.model.clone(),
+        )
+    }
+
+    /// The member's change to these, moving to `session` when given.
+    fn change(self, session: Option<String>) -> client::Change {
+        client::Change {
+            session,
+            title: self.title,
+            project: Some(self.project),
+            agent: Some(self.agent),
+            model: Some(self.model),
+            ..Default::default()
+        }
+    }
+}
+
 /// What `/bus VERB` says for a verb it doesn't have (`share` and
 /// `unshare` went with tailbus's bridges, D101).
 fn unknown(verb: &str) -> String {
@@ -565,6 +954,43 @@ fn unknown(verb: &str) -> String {
         "⇄ /bus has no {:?} command.\n{HELP}",
         super::view::display_safe(verb)
     )
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::{run_jobs, BusJob, JOB_WAIT};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn job(f: impl std::future::Future<Output = ()> + Send + 'static) -> BusJob {
+        Box::pin(f)
+    }
+
+    /// #512: a call that panics ends only itself, and one that never
+    /// returns is stopped: those after it still run, in order.
+    #[tokio::test(start_paused = true)]
+    async fn the_queue_outlives_a_panic_and_a_wedged_broker() {
+        let (q, jobs) = tokio::sync::mpsc::unbounded_channel::<BusJob>();
+        let worker = tokio::spawn(run_jobs(jobs));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let start = tokio::time::Instant::now();
+        q.send(job(async { panic!("a job that panics") })).unwrap();
+        for _ in 0..3 {
+            q.send(job(std::future::pending())).unwrap();
+        }
+        let (done, gone) = tokio::sync::oneshot::channel();
+        let r = ran.clone();
+        q.send(job(async move {
+            r.fetch_add(1, Ordering::SeqCst);
+            let _ = done.send(());
+        }))
+        .unwrap();
+        gone.await.unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(start.elapsed(), JOB_WAIT * 3);
+        drop(q);
+        worker.await.unwrap();
+    }
 }
 
 #[cfg(test)]
