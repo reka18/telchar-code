@@ -1,1 +1,0 @@
-- **A headless agent frees each request's asks when the request ends.** Every request's asks, on the local bus and on tailbus, stayed in memory for as long as the agent ran, with the session they asked for, so a long-running agent grew a little with each request. They are now freed with the request's session ([#473](https://github.com/reka18/telchar-code/issues/473)).
