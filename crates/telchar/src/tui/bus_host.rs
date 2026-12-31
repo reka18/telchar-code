@@ -879,7 +879,8 @@ pub(super) type BusJob = std::pin::Pin<Box<dyn std::future::Future<Output = ()> 
 
 /// How long one of the UI's calls for its member may take: two of the
 /// client's calls (an answer and its acknowledgement), each given up after
-/// 10 seconds.
+/// 10 seconds. (Once one is, those after it fail at once until the broker
+/// answers again, #518.)
 const JOB_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// How long a move the bus refused waits before it's tried again (#512).
@@ -891,8 +892,9 @@ const JOB_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 /// Run the UI's calls for its member one after another (#512). Each runs on
 /// a task of its own, so one that panics ends only itself, and one that
 /// runs past [`JOB_WAIT`] is stopped. (Each of the client's calls gives up
-/// after 10 seconds, so a broker that stopped answering costs that much a
-/// call.)
+/// after 10 seconds, and once one has, the calls after it fail at once
+/// until the broker answers again: a broker that stopped answering costs
+/// that much once, not once a call, #518.)
 async fn run_jobs(mut jobs: tokio::sync::mpsc::UnboundedReceiver<BusJob>) {
     while let Some(job) = jobs.recv().await {
         let mut task = tokio::spawn(job);

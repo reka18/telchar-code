@@ -31,7 +31,7 @@ pub mod mailbox;
 pub mod protocol;
 
 #[cfg(test)]
-mod bus_tests;
+pub(crate) mod bus_tests;
 
 use std::io;
 use std::path::{Component, PathBuf};

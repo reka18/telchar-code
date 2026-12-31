@@ -1466,7 +1466,8 @@ impl Session {
     /// the UI, one member follows the tab shown, and is held by a tab whose
     /// turn runs (#512), so a turn in another tab meanwhile would send, wait
     /// or acknowledge as that tab's session. Such a call is refused,
-    /// saying why; `bus_peers` still answers.
+    /// saying why, as is one while the member is moving between sessions
+    /// (#518); `bus_peers` still answers.
     pub fn bus_only_as_self(&mut self) {
         self.bus_as_self = true;
     }
@@ -1933,12 +1934,20 @@ impl Session {
     async fn run_bus(&mut self, tool: Tool, input: &serde_json::Value) -> (String, bool) {
         use crate::bus::Kind;
         use tool::bus as tb;
-        let Some(bus) = self.bus.clone() else {
+        let Some(member) = self.bus.clone() else {
             return ("This session isn't on the bus.".into(), true);
         };
-        if self.bus_as_self && tool != Tool::BusPeers && bus.session() != self.id {
+        if self.bus_as_self && tool != Tool::BusPeers && !member.speaks_as(&self.id) {
             return (crate::bus::NOT_ON_BUS_NOW.into(), true);
         }
+        // Its calls go only as this session: one the member moved away
+        // from meanwhile, or is moving away from, is refused as it's
+        // queued, so nothing goes out as another tab's session (#518).
+        let bus = if self.bus_as_self {
+            member.as_session(&self.id)
+        } else {
+            member.clone()
+        };
         match tool {
             Tool::BusPeers => match bus.peers().await {
                 Ok(p) => (tb::describe_peers(&bus.session(), &p), false),
@@ -1958,10 +1967,11 @@ impl Session {
                 {
                     Ok(read) => {
                         for id in &read.taken {
-                            self.bus_reads.hold(&bus, &self.id, id);
+                            self.bus_reads.hold(&member, &self.id, id);
                         }
                         (tb::describe_read_inbox(&read), false)
                     }
+                    Err(e) if e == crate::bus::NOT_ON_BUS_NOW => (e, true),
                     Err(e) => (format!("The bus didn't answer: {e}"), true),
                 },
             },
@@ -1976,7 +1986,7 @@ impl Session {
                 let mine = self.bus_reads.mine();
                 match bus.wait_mine(Duration::from_secs(secs), re, &mine).await {
                     Some(m) => {
-                        self.bus_reads.hold(&bus, &self.id, &m.id);
+                        self.bus_reads.hold(&member, &self.id, &m.id);
                         (tb::describe_message(&m), false)
                     }
                     None => (format!("No reply arrived in {secs} seconds."), false),
@@ -2127,7 +2137,7 @@ impl Session {
                         if s.kind == Kind::Request {
                             for v in &sent {
                                 if let Some(id) = v["id"].as_str() {
-                                    self.bus_reads.sent(&bus, &self.id, id);
+                                    self.bus_reads.sent(&member, &self.id, id);
                                 }
                             }
                         }
@@ -8847,6 +8857,84 @@ mod tests {
         assert!(s.gate.allows("external_directory", &output("ses_hosted")));
         assert!(!s.gate.allows("external_directory", &output(&generated)));
         assert!(!s.gate.allows("external_directory", &output("ses_other")));
+    }
+
+    /// #518: in a UI tab (`bus_only_as_self`), a model's `bus_send` is
+    /// refused while the bus member is moving between sessions, even away
+    /// from another one, and nothing is sent; once the move is taken, it
+    /// goes from the tab the member is on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tabs_bus_send_is_refused_while_the_member_moves() {
+        use crate::bus::bus_tests::Fake;
+        let dir = tempfile::tempdir().unwrap();
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "model": "fake/m", "snapshots": false,
+            "providers": {"fake": {"protocol": "openai-chat",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "x"}}}
+        }))
+        .unwrap();
+        let loaded = Loaded {
+            config,
+            files: vec![],
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let mut s = Session::new(
+            &loaded,
+            dir.path().to_path_buf(),
+            Options {
+                agent: None,
+                model: None,
+                resume: None,
+                title: Some("t".into()),
+                parent: None,
+                id: None,
+                questioner: None,
+                mcp: None,
+            },
+            Arc::new(crate::permission::Fixed(crate::permission::Reply::Once(
+                None,
+            ))),
+            None,
+        )
+        .unwrap();
+        s.set_id("ses_a");
+        let mut f = Fake::start().await;
+        let b = f.member("ses_a").await;
+        s.set_bus(Some(b.clone()));
+        s.bus_only_as_self();
+        let send = serde_json::json!({"to": "worker", "body": "the numbers"});
+        let mover = b.clone();
+        let moving = tokio::spawn(async move {
+            mover
+                .update(crate::bus::client::Change {
+                    session: Some("ses_b".into()),
+                    ..Default::default()
+                })
+                .await
+        });
+        let update = f.line().await;
+        assert_eq!(update["op"], "update", "{update}");
+        // The move is on its way: the member here is still on this tab's
+        // session, which is all the check used to look at.
+        assert_eq!(b.session(), "ses_a");
+        let (out, failed) = s.run_bus(Tool::BusSend, &send).await;
+        assert!(failed, "{out}");
+        assert_eq!(out, crate::bus::NOT_ON_BUS_NOW);
+        assert!(f.quiet(Duration::from_millis(300)).await, "a call was sent");
+        // The move is refused: this tab's session speaks again.
+        f.reply(&update["rid"], false).await;
+        assert!(moving.await.unwrap().is_err());
+        let sending = tokio::spawn(async move { s.run_bus(Tool::BusSend, &send).await });
+        let sent = f.line().await;
+        assert_eq!(
+            (sent["op"].as_str(), sent["body"].as_str()),
+            (Some("send"), Some("the numbers")),
+            "{sent}"
+        );
+        f.reply(&sent["rid"], true).await;
+        let (out, failed) = sending.await.unwrap();
+        assert!(!failed, "{out}");
     }
 
     /// Who each permission prompt was asked for, answered with its reply.

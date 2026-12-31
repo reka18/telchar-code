@@ -593,18 +593,29 @@ fn leave(state: &Shared, id: u64) {
 /// ([`protocol::sound`], #327), such as a request an older Telchar's
 /// tailbus relay left (D101). With `set_aside` (delivering, not listing),
 /// each of those is handled (acknowledged) unread, and the broker's log
-/// says so: its id and why, never its text.
+/// says so: its id and why, never its text. Nor any request answered
+/// already, which delivering marks handled (#518).
 fn pending(
     st: &State,
     session: &str,
     requests: bool,
     set_aside: bool,
 ) -> anyhow::Result<Vec<Message>> {
-    let (keep, drop): (Vec<_>, Vec<_>) = st
+    // A request answered already (by the session asked, or called off by
+    // its sender) is done: one whose acknowledgement was lost, as Telchar
+    // closed, say, isn't run again (#518). One never answered still comes,
+    // however often.
+    let (done, waiting): (Vec<_>, Vec<_>) = st
         .mailbox
         .pending(session, requests)?
         .into_iter()
-        .partition(protocol::sound);
+        .partition(|m| m.kind == Kind::Request && st.mailbox.answered(&m.id).unwrap_or(false));
+    if set_aside {
+        for m in done {
+            let _ = st.mailbox.set_state(&m.id, MsgState::Acked);
+        }
+    }
+    let (keep, drop): (Vec<_>, Vec<_>) = waiting.into_iter().partition(protocol::sound);
     if set_aside {
         for m in drop {
             let why = protocol::not_plain(&m).unwrap_or_default();
