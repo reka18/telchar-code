@@ -1468,6 +1468,8 @@ pub fn ack_failed(m: &Incoming, why: &str) -> String {
 pub struct Acker {
     tx: tokio::sync::mpsc::UnboundedSender<Incoming>,
     task: tokio::task::JoinHandle<()>,
+    /// Given and not yet marked (or given up on).
+    pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Acker {
@@ -1479,18 +1481,22 @@ impl Acker {
         failed: impl Fn(String) + Send + 'static,
     ) -> Acker {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Incoming>();
+        let pending = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let left = pending.clone();
         let task = tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
-                let Some(c) = mcp.client(&server) else {
-                    failed(ack_failed(&m, "tailbus's MCP server isn't running"));
-                    continue;
-                };
-                if let Err(line) = ack(&c, &m).await {
-                    failed(line);
+                match mcp.client(&server) {
+                    None => failed(ack_failed(&m, "tailbus's MCP server isn't running")),
+                    Some(c) => {
+                        if let Err(line) = ack(&c, &m).await {
+                            failed(line);
+                        }
+                    }
                 }
+                left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
-        Acker { tx, task }
+        Acker { tx, task, pending }
     }
 
     /// Mark `m` handled, after what was given before it, when it's a kind
@@ -1498,8 +1504,18 @@ impl Acker {
     /// alone. Returns at once.
     pub fn ack(&self, m: &Incoming) {
         if acked_by_runtime(&m.kind) {
-            let _ = self.tx.send(m.clone());
+            self.pending
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.tx.send(m.clone()).is_err() {
+                self.pending
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
         }
+    }
+
+    /// How many given acks aren't marked (or given up on) yet.
+    pub fn pending(&self) -> usize {
+        self.pending.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Take nothing more, and wait at most `most` for what was given to be

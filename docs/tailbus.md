@@ -99,8 +99,11 @@ with its model and who pays for it, and can message it as
   (`tailbus_msg_ack`) or answers it, Telchar's own mark changes nothing:
   tailbus takes a second one as done. Marking runs on its own, so a slow
   tailbus never holds the terminal up: each is given up after 10 seconds,
-  one that fails is shown as a notice, and closing waits at most 10
-  seconds for what's left. A message set aside unread (above) is never
+  one that fails is shown as a notice in the tab you're looking at, and
+  closing waits at most 10 seconds for what's left, while it answers
+  the requests still waiting. Closing the tab whose turn serves a
+  message ends that turn: a request is told it was stopped, a notice or
+  response stays open, and the next message starts in the tab shown. A message set aside unread (above) is never
   marked: nobody read it, and marking it would tell its sender it was
   handled. It stays open until tailbus lets it lapse.
 - **Who may send requests:** the `tailbus_receive` permission, by the
@@ -139,7 +142,7 @@ saying which agent asks, and sends your answer back. A permission offers
 allow once, allow for the rest of that agent's session, or reject;
 nothing is saved as a rule on your side. If you cancel a request (with
 `tailbus_msg_cancel`), a Telchar session serving it stops its turn
-without answering.
+without answering, in whichever tab runs it.
 
 This needs a tailbus that sends structured messages to clients other
 than Claude Code; with an older one Telchar says so, and the session

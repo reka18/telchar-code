@@ -42,6 +42,29 @@ pub(super) fn shown(m: &Incoming) -> String {
     peer::relayed(m).shown()
 }
 
+/// The tailbus message a turn runs for (#507).
+pub(super) struct Running {
+    /// The session the turn runs in.
+    session: String,
+    /// Its tab's channel: what's for the turn goes there, shown or not.
+    tx: tokio::sync::mpsc::UnboundedSender<Ev>,
+    m: Incoming,
+}
+
+/// The line shown while the UI, closing, answers `owed` waiting tailbus
+/// requests and finishes marking `marking` messages handled (#397, #507);
+/// `None` when there's neither.
+pub(super) fn closing_line(owed: usize, marking: usize) -> Option<String> {
+    match (owed, marking) {
+        (0, 0) => None,
+        (n, 0) => Some(format!("Answering {n} waiting tailbus request(s)…")),
+        (0, k) => Some(format!("Marking {k} tailbus message(s) handled…")),
+        (n, k) => Some(format!(
+            "Answering {n} waiting tailbus request(s) and marking {k} message(s) handled…"
+        )),
+    }
+}
+
 impl Runner {
     /// Join tailbus under `TAILBUS_AGENT`, unless it's unset or turned
     /// off: start tailbus's MCP server (unless the user's config already
@@ -81,8 +104,9 @@ impl Runner {
             "On tailbus as {name}: other agents can reach this session."
         ));
         self.tailbus_server = Some(server.clone());
-        // A failed ack is said, never waited on: the acker runs on its own.
-        let failed = self.tx.clone();
+        // A failed ack is said in the tab shown, never waited on: the acker
+        // runs on its own.
+        let failed = self.tabs.main();
         self.tailbus_acker = Some(peer::Acker::start(
             self.mcp.clone(),
             server.clone(),
@@ -217,20 +241,11 @@ impl Runner {
         if self
             .tailbus_running
             .as_ref()
-            .is_some_and(|(s, _)| *s == self.session_id)
+            .is_some_and(|r| r.session == self.session_id)
         {
-            return self.tailbus_running.take().map(|(_, m)| m);
+            return self.tailbus_running.take().map(|r| r.m);
         }
         None
-    }
-
-    /// Wait at most [`peer::ACK_WAIT`] for what was handed to the acker to
-    /// be marked handled (#507), as the UI ends: past that, the rest stay
-    /// open on tailbus and come again to the next session.
-    pub(super) async fn tailbus_drain_acks(&mut self) {
-        if let Some(a) = self.tailbus_acker.take() {
-            a.drain(peer::ACK_WAIT).await;
-        }
     }
 
     /// An agent working on a request this session sent asks this
@@ -295,20 +310,35 @@ impl Runner {
             ));
             return;
         }
+        let Some(r) = self.tailbus_running.as_ref().filter(|r| r.m.id == id) else {
+            return;
+        };
+        // The turn may still finish before it's stopped: it won't answer.
+        if let Some(c) = &self.tailbus_cancels {
+            c.lock().unwrap().insert(id.clone());
+        }
+        self.app.notice(format!(
+            "⇄ {} cancelled its request; stopping its turn",
+            m.from
+        ));
+        // The turn stopped is the request's own, in whichever tab runs it
+        // (#510): that tab is told, and stops it as it handles that.
+        if r.session != self.session_id {
+            let _ = r.tx.send(Ev::TailbusCalledOff(id));
+            return;
+        }
+        self.tailbus_called_off(&id).await;
+    }
+
+    /// Stop the shown session's turn serving tailbus request `id`, which
+    /// its sender cancelled. Not told it was stopped: the sender cancelled
+    /// it.
+    pub(super) async fn tailbus_called_off(&mut self, id: &str) {
         if self
             .tailbus_running
             .as_ref()
-            .is_some_and(|(_, r)| r.id == id)
+            .is_some_and(|r| r.m.id == id && r.session == self.session_id)
         {
-            // The turn may still finish before it's stopped: it won't answer.
-            if let Some(c) = &self.tailbus_cancels {
-                c.lock().unwrap().insert(id.clone());
-            }
-            self.app.notice(format!(
-                "⇄ {} cancelled its request; stopping its turn",
-                m.from
-            ));
-            // Not told it was stopped: the sender cancelled it.
             self.tailbus_running = None;
             self.interrupt().await;
         }
@@ -351,7 +381,11 @@ impl Runner {
         self.app.entries.push(Entry::User(shown(&m)));
         self.app.start_turn();
         self.app.relayed_from = Some(m.from.clone());
-        self.tailbus_running = Some((self.session_id.clone(), m.clone()));
+        self.tailbus_running = Some(Running {
+            session: self.session_id.clone(),
+            tx: self.tx.clone(),
+            m: m.clone(),
+        });
         self.tailbus_cancels = Some(s.tailbus_cancelled());
         let tap = self.remote_start(peer::relayed(&m).origin(), Some(&m.body));
         s.set_typed(&m.body);
@@ -380,15 +414,15 @@ impl Runner {
     }
 
     /// A turn ended, whether it went well or failed: the tailbus message
-    /// it was for is dealt with, and marked handled (#507), and the next
-    /// one may go.
+    /// it was for is dealt with, and marked handled (#507). The caller
+    /// starts the next message, once every transport has seen the turn
+    /// end ([`Runner::bus_turn_done`]).
     pub(super) fn tailbus_turn_done(&mut self) {
         if let Some(m) = self.tailbus_take_running() {
             self.app.relayed_from = None;
             self.tailbus_handled(&m);
         }
         self.tailbus_follow();
-        self.relayed_next();
     }
 
     /// The tailbus requests waiting for their turn that nothing answered
@@ -424,6 +458,44 @@ impl Runner {
         peer::answer_closed(client.as_deref(), waiting, &self.tailbus_answered).await;
     }
 
+    /// The turn for request `m` was aborted, so it can't answer: its
+    /// sender is told here, unless a session here answered it already.
+    /// Anything else gets nothing.
+    fn tailbus_answer_stopped(&self, m: Incoming) {
+        if m.kind != Kind::Request || !self.tailbus_answered.insert(&peer::Transport, &m.id) {
+            return;
+        }
+        if let Some(c) = self
+            .tailbus_server
+            .as_deref()
+            .and_then(|n| self.mcp.client(n))
+        {
+            tokio::spawn(async move {
+                let _ = c
+                    .call_raw("msg_send", peer::answer_args(&m, peer::STOPPED))
+                    .await;
+            });
+        }
+    }
+
+    /// The tab of `session` was closed (#507): a tailbus message's turn
+    /// running there is over. A request is told it was stopped; a notice
+    /// or a response stays open, so tailbus hands it out again later.
+    /// `true` when one was.
+    pub(super) fn tailbus_tab_closed(&mut self, session: &str) -> bool {
+        if !self
+            .tailbus_running
+            .as_ref()
+            .is_some_and(|r| r.session == session)
+        {
+            return false;
+        }
+        if let Some(r) = self.tailbus_running.take() {
+            self.tailbus_answer_stopped(r.m);
+        }
+        true
+    }
+
     /// The user stopped a turn. The request it answered is told so, and
     /// any other message it was for is marked handled (#507): the user
     /// chose to stop it, so it isn't handed out again. Waiting messages
@@ -433,20 +505,7 @@ impl Runner {
         if let Some(m) = self.tailbus_take_running() {
             self.app.relayed_from = None;
             self.tailbus_handled(&m);
-            // The turn was aborted, so it can't answer: the sender is told
-            // here. (If the model had answered already, tailbus refuses
-            // this second answer.)
-            let client = self
-                .tailbus_server
-                .as_deref()
-                .and_then(|n| self.mcp.client(n));
-            if let (Kind::Request, Some(c)) = (&m.kind, client) {
-                tokio::spawn(async move {
-                    let _ = c
-                        .call_raw("msg_send", peer::answer_args(&m, peer::STOPPED))
-                        .await;
-                });
-            }
+            self.tailbus_answer_stopped(m);
         }
         if !self.tailbus_queue.is_empty() {
             self.bus_paused = true;

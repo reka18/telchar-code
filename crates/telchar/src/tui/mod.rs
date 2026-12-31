@@ -279,8 +279,9 @@ struct Runner {
     /// Asks shown for headless agents serving this session's requests
     /// (D101), so a withdrawn one closes.
     bus_asked: Arc<telchar_core::bus::ask::Asked>,
-    /// The message the running turn answers.
-    bus_running: Option<telchar_core::bus::Message>,
+    /// The message the running turn answers, and the id of the session it
+    /// runs in (see `tailbus_running`).
+    bus_running: Option<(String, telchar_core::bus::Message)>,
     /// `/bus pause`.
     bus_paused: bool,
     /// The name this UI holds on tailbus (D91, see `tailbus_host`), when
@@ -295,10 +296,10 @@ struct Runner {
     /// tailbus messages waiting for a turn.
     /// Each with its place in the arrival order across transports.
     tailbus_queue: std::collections::VecDeque<(u64, telchar_core::tailbus_peer::Incoming)>,
-    /// The tailbus message the running turn answers, and the id of the
-    /// session it runs in: only that session's turn ending, or being
-    /// stopped, ends it (another tab's turn may end first).
-    tailbus_running: Option<(String, telchar_core::tailbus_peer::Incoming)>,
+    /// The tailbus message the running turn answers, with the session and
+    /// tab it runs in: only that session's turn ending, or being stopped,
+    /// ends it (another tab's turn may end first).
+    tailbus_running: Option<tailbus_host::Running>,
     /// Marks the tailbus messages this UI has dealt with handled (#507).
     tailbus_acker: Option<telchar_core::tailbus_peer::Acker>,
     /// The requests every session shown here sent over tailbus whose
@@ -898,6 +899,18 @@ impl Runner {
         self.resume_held = self.session.as_ref().map(|s| s.background_finished());
         self.bus_interrupted();
         self.tailbus_interrupted();
+    }
+
+    /// The tab of `session` was closed: a turn it ran for another agent's
+    /// message, over either transport, is over (a request is told it was
+    /// stopped; anything else stays open, to come again), and the next
+    /// message may start in the tab shown now.
+    fn relayed_tab_closed(&mut self, session: &str) {
+        let bus = self.bus_tab_closed(session);
+        let tailbus = self.tailbus_tab_closed(session);
+        if bus || tailbus {
+            self.relayed_next();
+        }
     }
 
     /// Whether a turn a message from another agent started runs, over any
@@ -3094,6 +3107,7 @@ impl Runner {
                 self.app.drop_forming();
             }
             Ev::Stopped => self.stopped(),
+            Ev::TailbusCalledOff(id) => self.tailbus_called_off(&id).await,
             // Acted on by `watch_background` before the next redraw.
             Ev::Background => {}
             Ev::Done { result, session } => {
@@ -3135,6 +3149,9 @@ impl Runner {
                 self.apply_remote_pending();
                 self.bus_turn_done();
                 self.tailbus_turn_done();
+                // Only now: a message started by either would be taken by
+                // the other as the turn that just ended.
+                self.relayed_next();
                 if self.task.is_none() {
                     tap.idle();
                 }
@@ -4097,18 +4114,27 @@ async fn run_in(
     // an error, or `/upgrade`, which closes the UI and starts the new
     // Telchar in this one's place. Starting again in another folder in
     // this process ends nothing: what waits goes on there, as on a switch.
-    if r.relaunch.as_ref().is_none_or(|n| n.upgrade.is_some()) {
-        let n = r.tailbus_owed();
-        if n > 0 {
-            r.app
-                .notice(format!("Answering {n} waiting tailbus request(s)…"));
-            let _ = terminal.draw(|f| view::draw(f, &r.app));
-        }
-        r.tailbus_closing().await;
-    }
     // What this UI dealt with is marked handled on tailbus before it goes
-    // (#507); what waits, and a turn still running, stay open.
-    r.tailbus_drain_acks().await;
+    // (#507), alongside the answers, so the wait is the longer of the two,
+    // not both; what waits, and a turn still running, stay open.
+    let closing = r.relaunch.as_ref().is_none_or(|n| n.upgrade.is_some());
+    let acker = r.tailbus_acker.take();
+    let owed = if closing { r.tailbus_owed() } else { 0 };
+    let marking = acker.as_ref().map_or(0, |a| a.pending());
+    if let Some(line) = tailbus_host::closing_line(owed, marking) {
+        r.app.notice(line);
+        let _ = terminal.draw(|f| view::draw(f, &r.app));
+    }
+    let drain = async {
+        if let Some(a) = acker {
+            a.drain(telchar_core::tailbus_peer::ACK_WAIT).await;
+        }
+    };
+    if closing {
+        tokio::join!(r.tailbus_closing(), drain);
+    } else {
+        drain.await;
+    }
     kept.queue = std::mem::take(&mut r.tailbus_queue);
     kept.seen = std::mem::take(&mut r.tailbus_seen);
     kept.seq = r.relayed_seq;
