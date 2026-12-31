@@ -5,6 +5,11 @@
 //! it's idle, and waits its turn otherwise, as local bus messages do; a
 //! progress note is shown. A request always gets an answer.
 //!
+//! What tailbus hands the UI comes on the UI's own channel, not a tab's,
+//! so it's handled in the tab shown whichever tabs were closed since
+//! Telchar started (#512); so do the asks of agents serving this UI's
+//! requests. Only what's for one turn goes to its tab's channel.
+//!
 //! What the UI deals with that asks nothing back is marked handled on
 //! tailbus (`msg_ack`, #507), as a headless agent's is (#505): tailbus
 //! marks those itself only at the end of a turn it sees, and it sees none
@@ -48,7 +53,32 @@ pub(super) struct Running {
     session: String,
     /// Its tab's channel: what's for the turn goes there, shown or not.
     tx: tokio::sync::mpsc::UnboundedSender<Ev>,
+    /// Its place in the order messages came, should it wait again (#512).
+    n: u64,
     m: Incoming,
+}
+
+/// What becomes of a tailbus message whose turn a start in another folder
+/// cut off (#512).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CutOff {
+    /// A request nothing answered yet: told it was stopped.
+    Stopped,
+    /// A notice or a response: still open, it waits again, first, in the
+    /// UI started again.
+    Again,
+    /// A request answered already: nothing more.
+    Nothing,
+}
+
+/// [`CutOff`] for a message of `kind`; `answered` says whether a session
+/// here answered it already.
+pub(super) fn cut_off(kind: &Kind, answered: bool) -> CutOff {
+    match kind {
+        Kind::Request if answered => CutOff::Nothing,
+        Kind::Request => CutOff::Stopped,
+        _ => CutOff::Again,
+    }
 }
 
 /// The line shown while the UI, closing, answers `owed` waiting tailbus
@@ -118,7 +148,9 @@ impl Runner {
         tokio::spawn(peer::wait_loop(self.mcp.clone(), server, wtx));
         // Messages carried from before a start in another folder (#397).
         self.relayed_next();
-        let tx = self.tx.clone();
+        // The UI's own channel, handled in the tab shown: a tab's would end
+        // with the tab, and every message after it with it (#512).
+        let tx = self.tabs.main();
         tokio::spawn(async move {
             while let Some(e) = rx.recv().await {
                 let ev = match e {
@@ -274,7 +306,10 @@ impl Runner {
             "⇄ {} asks you something about your request",
             m.from
         ));
-        let tx = self.tx.clone();
+        // Shown in the tab shown when it comes in, never a tab that may
+        // close first: the request may have come from a tab closed since
+        // (#512).
+        let tx = self.tabs.main();
         tokio::spawn(async move {
             let args = match r {
                 asks::Received::Permission { request, offer } => {
@@ -387,6 +422,7 @@ impl Runner {
         self.tailbus_running = Some(Running {
             session: self.session_id.clone(),
             tx: self.tx.clone(),
+            n,
             m: m.clone(),
         });
         self.tailbus_cancels = Some(s.tailbus_cancelled());
@@ -461,6 +497,39 @@ impl Runner {
         peer::answer_closed(client.as_deref(), waiting, &self.tailbus_answered).await;
     }
 
+    /// The UI starts again in another folder (#512), which stops every
+    /// turn: a tailbus message's turn still running is cut off. Its
+    /// request is told it was stopped, unless a session here answered it
+    /// already, and Telchar waits at most [`peer::CLOSING_WAIT`] for that;
+    /// a notice or response isn't marked handled, and waits again, first,
+    /// in the UI started there. (Nothing starts once the UI is leaving,
+    /// so this only meets a turn that started in its last moments.)
+    pub(super) async fn tailbus_cut_off(&mut self) {
+        let Some(r) = self.tailbus_running.take() else {
+            return;
+        };
+        self.app.relayed_from = None;
+        let answered =
+            r.m.kind == Kind::Request && !self.tailbus_answered.insert(&peer::Transport, &r.m.id);
+        match cut_off(&r.m.kind, answered) {
+            CutOff::Nothing => {}
+            CutOff::Again => self.tailbus_queue.push_front((r.n, r.m)),
+            CutOff::Stopped => {
+                let client = self
+                    .tailbus_server
+                    .as_deref()
+                    .and_then(|n| self.mcp.client(n));
+                if let Some(c) = client {
+                    let _ = tokio::time::timeout(
+                        peer::CLOSING_WAIT,
+                        c.call_raw("msg_send", peer::answer_args(&r.m, peer::STOPPED)),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
     /// The turn for request `m` was aborted, so it can't answer: its
     /// sender is told here, unless a session here answered it already.
     /// Anything else gets nothing.
@@ -516,6 +585,24 @@ impl Runner {
                 "⇄ {} tailbus message(s) wait; /bus resume to take them.",
                 self.tailbus_queue.len()
             ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod cut_off_tests {
+    use super::{cut_off, CutOff};
+    use telchar_core::tailbus_peer::Kind;
+
+    /// #512: a start in another folder stops the turn: its request is
+    /// told so once, and a notice or response waits again, unmarked.
+    #[test]
+    fn a_request_is_told_once_and_the_rest_wait_again() {
+        assert_eq!(cut_off(&Kind::Request, false), CutOff::Stopped);
+        assert_eq!(cut_off(&Kind::Request, true), CutOff::Nothing);
+        for k in [Kind::Notice, Kind::Response] {
+            assert_eq!(cut_off(&k, false), CutOff::Again, "{k:?}");
+            assert_eq!(cut_off(&k, true), CutOff::Again, "{k:?}");
         }
     }
 }

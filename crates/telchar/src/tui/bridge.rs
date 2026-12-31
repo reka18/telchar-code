@@ -231,6 +231,10 @@ pub enum Ev {
     /// The limit on turns from other agents (D125) has room again: the
     /// messages waiting for it may start.
     RelayedRoom,
+    /// The next message from another agent may start: sent on the UI's
+    /// own channel from a tab not shown, since such a turn starts only in
+    /// the tab shown (D125, #512).
+    RelayedNext,
     /// A paired device's command for one of this UI's sessions (remote
     /// access).
     Remote(Box<super::remote_host::Request>),

@@ -234,6 +234,10 @@ struct Runner {
     /// The open session tabs; the fields above from `app` to `jobs` are
     /// the shown tab's (see `tabs_host`).
     tabs: tabs_host::Host,
+    /// A tab not shown has its state swapped in, to act on one of its
+    /// own events: no message from another agent starts its turn there,
+    /// and the local bus doesn't follow its session (#512).
+    background: bool,
     /// The window title, notifications and program status.
     outside: outside::Outside,
     /// The prompt history file.
@@ -359,6 +363,26 @@ struct Runner {
     /// The devices following the shown tab (#448): whatever session it
     /// shows next is shown on them too. Kept per tab, in memory.
     followers: Vec<follow::Follower>,
+}
+
+/// Whether the UI is on its way out, quitting (`quit`) or starting again
+/// in another folder (`relaunching`): no message from another agent starts
+/// a turn then (#512). What waits is answered on quitting, or carried to
+/// the folder opened.
+fn leaving(quit: bool, relaunching: bool) -> bool {
+    quit || relaunching
+}
+
+#[cfg(test)]
+mod leaving_tests {
+    /// #512: once the UI quits or starts again elsewhere, nothing starts.
+    #[test]
+    fn nothing_starts_on_the_way_out() {
+        assert!(!super::leaving(false, false));
+        assert!(super::leaving(true, false));
+        assert!(super::leaving(false, true));
+        assert!(super::leaving(true, true));
+    }
 }
 
 /// How long an interrupt waits for the turn's task to stop. A tool parked
@@ -934,15 +958,31 @@ impl Runner {
     /// Which queue's front came first (D125: they start in order).
     fn relayed_first(&self) -> Option<First> {
         first(
-            self.bus_queue.front().map(|(n, _)| *n),
+            // A bus message waiting for another session's tab holds up
+            // nothing here (#512).
+            self.bus_queue
+                .front()
+                .filter(|(_, m)| m.to == self.session_id)
+                .map(|(n, _)| *n),
             self.tailbus_queue.front().map(|(n, _)| *n),
         )
     }
 
     /// Start the next message from another agent that waits, whichever
-    /// transport carried it, the oldest first. Called wherever the session
-    /// comes back or room opens, so no queue is left waiting.
+    /// transport carried it, the oldest first, in the tab shown (D125):
+    /// called from a tab not shown, it asks the tab shown to look, on the
+    /// UI's own channel (#512). Called wherever the session comes back or
+    /// room opens, so no queue is left waiting. Nothing starts once the
+    /// UI is closing or starting again elsewhere: what waits is answered,
+    /// or carried there.
     fn relayed_next(&mut self) {
+        if self.background {
+            let _ = self.tabs.main().send(Ev::RelayedNext);
+            return;
+        }
+        if leaving(self.app.quit, self.relaunch.is_some()) {
+            return;
+        }
         self.bus_next();
         self.tailbus_next();
     }
@@ -965,7 +1005,9 @@ impl Runner {
         }
         if !self.relayed_timer {
             self.relayed_timer = true;
-            let tx = self.tx.clone();
+            // The UI's own channel: a tab closed meanwhile can't lose the
+            // wake (#512).
+            let tx = self.tabs.main();
             tokio::spawn(async move {
                 tokio::time::sleep(wait).await;
                 let _ = tx.send(Ev::RelayedRoom);
@@ -3173,13 +3215,14 @@ impl Runner {
                     && self.task.is_none()
                 {
                     self.relayed_timer = true;
-                    let tx = self.tx.clone();
+                    let tx = self.tabs.main();
                     tokio::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         let _ = tx.send(Ev::RelayedRoom);
                     });
                 }
             }
+            Ev::RelayedNext => self.relayed_next(),
             Ev::Context(l) => self.on_context(*l),
             Ev::BusStatus(st) => self.on_bus_status(st),
             Ev::Diff(r) => self.app.diff_answer(*r),
@@ -3787,6 +3830,7 @@ async fn run_in(
         held_pastes: Vec::new(),
         diffs: settings::Diffs::default(),
         tabs,
+        background: false,
         history: history::Store::default(),
         models: models::Repository::new(models::Repository::default_file()),
         selections: Default::default(),
@@ -4116,7 +4160,9 @@ async fn run_in(
     // this process ends nothing: what waits goes on there, as on a switch.
     // What this UI dealt with is marked handled on tailbus before it goes
     // (#507), alongside the answers, so the wait is the longer of the two,
-    // not both; what waits, and a turn still running, stay open.
+    // not both; what waits, and a turn still running, stay open. Starting
+    // again elsewhere stops a tailbus message's turn still running: its
+    // request is told so, and anything else waits again there (#512).
     let closing = r.relaunch.as_ref().is_none_or(|n| n.upgrade.is_some());
     let acker = r.tailbus_acker.take();
     let owed = if closing { r.tailbus_owed() } else { 0 };
@@ -4133,7 +4179,7 @@ async fn run_in(
     if closing {
         tokio::join!(r.tailbus_closing(), drain);
     } else {
-        drain.await;
+        tokio::join!(r.tailbus_cut_off(), drain);
     }
     kept.queue = std::mem::take(&mut r.tailbus_queue);
     kept.seen = std::mem::take(&mut r.tailbus_seen);
