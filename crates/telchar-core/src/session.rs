@@ -1466,7 +1466,8 @@ impl Session {
     /// the UI, one member follows the tab shown, and is held by a tab whose
     /// turn runs (#512), so a turn in another tab meanwhile would send, wait
     /// or acknowledge as that tab's session. Such a call is refused,
-    /// saying why; `bus_peers` still answers.
+    /// saying why, as is one while the member is moving between sessions
+    /// (#518); `bus_peers` still answers.
     pub fn bus_only_as_self(&mut self) {
         self.bus_as_self = true;
     }
@@ -1933,12 +1934,20 @@ impl Session {
     async fn run_bus(&mut self, tool: Tool, input: &serde_json::Value) -> (String, bool) {
         use crate::bus::Kind;
         use tool::bus as tb;
-        let Some(bus) = self.bus.clone() else {
+        let Some(member) = self.bus.clone() else {
             return ("This session isn't on the bus.".into(), true);
         };
-        if self.bus_as_self && tool != Tool::BusPeers && bus.session() != self.id {
+        if self.bus_as_self && tool != Tool::BusPeers && !member.speaks_as(&self.id) {
             return (crate::bus::NOT_ON_BUS_NOW.into(), true);
         }
+        // Its calls go only as this session: one the member moved away
+        // from meanwhile, or is moving away from, is refused as it's
+        // queued, so nothing goes out as another tab's session (#518).
+        let bus = if self.bus_as_self {
+            member.as_session(&self.id)
+        } else {
+            member.clone()
+        };
         match tool {
             Tool::BusPeers => match bus.peers().await {
                 Ok(p) => (tb::describe_peers(&bus.session(), &p), false),
@@ -1958,10 +1967,11 @@ impl Session {
                 {
                     Ok(read) => {
                         for id in &read.taken {
-                            self.bus_reads.hold(&bus, &self.id, id);
+                            self.bus_reads.hold(&member, &self.id, id);
                         }
                         (tb::describe_read_inbox(&read), false)
                     }
+                    Err(e) if e == crate::bus::NOT_ON_BUS_NOW => (e, true),
                     Err(e) => (format!("The bus didn't answer: {e}"), true),
                 },
             },
@@ -1976,7 +1986,7 @@ impl Session {
                 let mine = self.bus_reads.mine();
                 match bus.wait_mine(Duration::from_secs(secs), re, &mine).await {
                     Some(m) => {
-                        self.bus_reads.hold(&bus, &self.id, &m.id);
+                        self.bus_reads.hold(&member, &self.id, &m.id);
                         (tb::describe_message(&m), false)
                     }
                     None => (format!("No reply arrived in {secs} seconds."), false),
@@ -2127,7 +2137,7 @@ impl Session {
                         if s.kind == Kind::Request {
                             for v in &sent {
                                 if let Some(id) = v["id"].as_str() {
-                                    self.bus_reads.sent(&bus, &self.id, id);
+                                    self.bus_reads.sent(&member, &self.id, id);
                                 }
                             }
                         }

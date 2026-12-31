@@ -25,6 +25,9 @@ is the same program, so nothing extra is installed. The broker exits a
 minute after the last session leaves, and the next session to join starts it
 again. If it crashes, nothing it accepted is lost: messages are kept in a
 SQLite mailbox until they are handled or a week has passed.
+A broker that is running but stops answering costs a session one wait of
+10 seconds: from then on, what the session asks of it fails at once, until
+the broker answers again (#518).
 
 When Telchar is upgraded, the first session of the new version asks the
 older broker to step down and starts its own. A session older than the
@@ -43,7 +46,8 @@ Who joins:
   agent's question shown to you, until you answer it. Meanwhile the tab
   on screen isn't on the bus: messages to it wait in the mailbox and
   come once the turn ends, however long it runs, and a turn there that
-  uses the bus is told so and sends nothing. Messages that come for the
+  uses the bus is told so and sends nothing. So is a turn in either tab
+  while Telchar's place is moving between them (#518). Messages that come for the
   tab in the background meanwhile are kept for it, and start when you
   switch back to it: an agent's question about one of its requests is
   shown at once, in the tab on screen, saying which tab's request it's
@@ -372,9 +376,11 @@ machines reach it through a session that is.
 - The broker keeps at most 10,000 unhandled messages and 128 connections.
 - Messages expire after 7 days, handled or not.
 
-Delivery is at least once: a session that crashes before it finishes a
-request gets it again. A session acts on each message once, however often
-it arrives.
+Delivery is at least once: a session that crashes, or closes, before it
+answers a request gets it again. One that answered it doesn't, even if it
+closed before it could mark the request handled, and neither does one whose
+sender called it off (#518). A session acts on each message once, however
+often it arrives.
 
 ## Security
 
