@@ -17,7 +17,10 @@
 //! or `~/.claude`. Tests that need `git`, `python3` (the MCP fixtures) or
 //! `script(1)` (the UI) pass with a "skipped" note when those are missing.
 //!
-//! - `harness`: the isolated world and the binary runner.
+//! - `harness`: the isolated world and the binary runner. A test that
+//!   fails while its world is alive prints the world's report: the
+//!   requests its model servers received and when, and its sessions'
+//!   last records (#498); `report` tests it.
 //! - `model`: the scripted OpenAI-compatible model (matchers → replies,
 //!   every request recorded).
 //! - `run_cli`: `run` (a read → edit → test fix, permission rules, piped
@@ -122,6 +125,7 @@ mod pty;
 mod remote;
 mod rename;
 mod repo_config;
+mod report;
 mod run_bridge;
 mod run_cli;
 mod run_withdrawn;
