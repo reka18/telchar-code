@@ -102,6 +102,10 @@ fn the_server_runs_tailbus_mcp_with_the_name_billing_and_model() {
     assert_eq!(environment["TAILBUS_AGENT"], "api");
     assert_eq!(environment["TAILBUS_BILLING"], "third_party:bifrost");
     assert_eq!(environment["TAILBUS_MODEL"], "bifrost/glm");
+    // One tailbus session for every server this process starts (#511),
+    // so one started again takes its name back.
+    assert_eq!(environment["TAILBUS_SESSION"], session_id());
+    assert!(session_id().starts_with("telchar-"));
     assert_eq!(
         codemode,
         Some(false),

@@ -33,9 +33,21 @@ too. Messages wait until the file is gone.
 
 While the file $FAKE_TAILBUS_DOWN_FILE exists, msg_wait and msg_recv
 fail as tailbus's do while its daemon is away (#511): isError, text
-only, nothing handed out. While $FAKE_TAILBUS_OLD_FILE exists, they send
-text only, as an older tailbus does ($FAKE_TAILBUS_TEXT_ONLY, but
-for a while); messages wait meanwhile.
+only, nothing handed out.
+
+When $FAKE_TAILBUS_OLD_FILE exists as the fake starts, it's an older
+tailbus for its whole life, as with $FAKE_TAILBUS_TEXT_ONLY: msg_wait and
+msg_recv list no outputSchema and hand messages out as text only, once.
+An update shows only in a fake started after the file is gone, as an
+updated tailbus does only in a new `tailbus mcp`.
+
+Once the file $FAKE_TAILBUS_REFUSE_FILE has been seen by a call, the
+fake's hold on its name was refused, as when another live session holds
+it: every call fails, for the rest of its life, as tailbus's does (its
+hold loop gives up). A fake started after the file is gone holds it.
+
+While $FAKE_TAILBUS_EXIT_FILE exists, a fake that starts exits at once,
+as a server that can't be started.
 
 msg_ack answers "ok msg_ack", as any other call does; the test reads the
 log for it.
@@ -66,6 +78,16 @@ NEED_DAEMON = bool(os.environ.get("FAKE_TAILBUS_NEED_DAEMON"))
 PAUSE_FILE = os.environ.get("FAKE_TAILBUS_PAUSE_FILE")
 DOWN_FILE = os.environ.get("FAKE_TAILBUS_DOWN_FILE")
 OLD_FILE = os.environ.get("FAKE_TAILBUS_OLD_FILE")
+if OLD_FILE and os.path.exists(OLD_FILE):
+    TEXT_ONLY = True
+REFUSE_FILE = os.environ.get("FAKE_TAILBUS_REFUSE_FILE")
+# A server that can't start: gone at once while this file exists.
+EXIT_FILE = os.environ.get("FAKE_TAILBUS_EXIT_FILE")
+if EXIT_FILE and os.path.exists(EXIT_FILE):
+    sys.exit(1)
+refused = False
+REFUSED = ("another live session already holds agent api (telchar, process 1). "
+           "Set ACRBUS_AGENT to give this session a name of its own.")
 # tailbus's own words for a paused agent (bus.rs `paused`, 1.1.0).
 PAUSED = ("tailbus has paused your messages. Other agents' messages have reached you 6 times "
           "in a row without your user typing in this session, so new ones wait until your user "
@@ -139,7 +161,13 @@ for line in sys.stdin:
             if HOP and t == "msg_send":
                 return {"type": "object", "properties": {"hop": {"type": "integer"}}}
             return {"type": "object"}
-        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": t, "description": t, "inputSchema": schema(t)} for t in TOOLS]}})
+        def tool(t):
+            out = {"name": t, "description": t, "inputSchema": schema(t)}
+            # tailbus declares these with structured results (0.3.0).
+            if t in ("msg_wait", "msg_recv") and not TEXT_ONLY:
+                out["outputSchema"] = {"type": "object", "required": ["messages"]}
+            return out
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [tool(t) for t in TOOLS]}})
     elif method == "tools/call":
         name, args = m["params"]["name"], m["params"].get("arguments", {})
         log({"call": name, "args": args})
@@ -150,7 +178,11 @@ for line in sys.stdin:
                 if os.getppid() != parent:
                     sys.exit(0)
                 time.sleep(0.1)
-        if NEED_DAEMON and not os.path.exists(SOCK):
+        if REFUSE_FILE and os.path.exists(REFUSE_FILE):
+            refused = True
+        if refused:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": REFUSED}]}})
+        elif NEED_DAEMON and not os.path.exists(SOCK):
             text = "the tailbus daemon isn't running (No such file or directory (os error 2) at %s). Start it with `tailbus service install`, or run `tailbus daemon`." % SOCK
             send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": text}]}})
         elif name in FAIL:
@@ -158,10 +190,6 @@ for line in sys.stdin:
         elif name in ("msg_wait", "msg_recv") and DOWN_FILE and os.path.exists(DOWN_FILE):
             text = "the tailbus daemon isn't running (Connection refused (os error 61)). Start it with `tailbus service install`, or run `tailbus daemon`."
             send({"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": text}]}})
-        elif name in ("msg_wait", "msg_recv") and OLD_FILE and os.path.exists(OLD_FILE):
-            if name == "msg_wait":
-                time.sleep(0.2)
-            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "No new messages."}]}})
         elif name in ("msg_wait", "msg_recv") and PAUSE_FILE and os.path.exists(PAUSE_FILE):
             result = {"content": [{"type": "text", "text": PAUSED}]}
             if not TEXT_ONLY:

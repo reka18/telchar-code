@@ -1283,6 +1283,11 @@ impl Client {
             .is_some_and(|i| !i["capabilities"]["extensions"][events::EXTENSION].is_null())
     }
 
+    /// The tools this server listed when it started.
+    pub fn tools(&self) -> Vec<McpTool> {
+        self.tools.read().unwrap().clone()
+    }
+
     pub async fn list_tools(&self) -> Result<Vec<McpTool>> {
         Ok(self
             .paged("tools/list", "tools")

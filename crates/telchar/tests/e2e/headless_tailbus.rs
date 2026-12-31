@@ -1563,8 +1563,9 @@ async fn a_failing_wait_is_said_and_the_agent_takes_messages_again() {
 }
 
 /// #511: a tailbus that sends no message data is said to be too old
-/// once, and the dashboard says the agent isn't on tailbus; asked again
-/// later, once it sends messages the agent is on again and serves them.
+/// once, and the dashboard says the agent isn't on tailbus; nothing is
+/// taken from it. Its server is started again at each check, so once
+/// tailbus is updated the agent is on again and serves what waited.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_old_tailbus_is_said_once_and_the_agent_comes_back_on() {
     let Some(py) = python() else {
@@ -1602,13 +1603,24 @@ async fn an_old_tailbus_is_said_once_and_the_agent_comes_back_on() {
         matches!(s, Some(agents::TailbusStatus::Off { reason }) if reason.contains("update tailbus"))
     })
     .await;
-    // Asked again, saying nothing more.
-    let waits = f.calls("msg_wait").len();
+    // Asked again, each time in a new server, saying nothing more and
+    // taking nothing: its tool list tells it's too old.
+    let starts = || {
+        f.entries()
+            .iter()
+            .filter(|e| e.get("started").is_some())
+            .count()
+    };
+    let before = starts();
     let start = Instant::now();
-    while f.calls("msg_wait").len() < waits + 3 {
+    while starts() < before + 3 {
         assert!(start.elapsed() < T, "not asked again:\n{}", agent.said());
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(
+        f.calls("msg_wait").is_empty(),
+        "nothing taken while too old"
+    );
     std::fs::remove_file(&old).unwrap();
     assert_eq!(f.answer(&agent, "01R1").await, "Looked.");
     status_until(&e, &agent, "on", |s| *s == Some(agents::TailbusStatus::On)).await;

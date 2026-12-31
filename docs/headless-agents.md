@@ -927,9 +927,10 @@ you choose it, per agent.
   serves the local bus only. Once on, if waiting for messages keeps
   failing (tailbus's daemon restarting, say) or tailbus turns out too old
   to send messages Telchar can act on, its log says so once and its row
-  says `not on tailbus` with why; it keeps trying (a tailbus too old is
-  asked again every 5 minutes) and is back `on tailbus` as soon as
-  messages come, without a restart (#511).
+  says `not on tailbus` with why; it keeps trying (starting tailbus's MCP
+  server again after a minute of failures, and every 5 minutes while
+  tailbus is too old) and is back `on tailbus` as soon as messages come,
+  without a restart (#511).
 - **Your tailbus, not one in its home:** the agent's `HOME` is its own,
   so tailbus would look for its daemon's socket inside it. Its service
   names your tailbus folder instead, found as tailbus finds it when the
