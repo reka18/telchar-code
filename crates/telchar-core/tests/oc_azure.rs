@@ -448,6 +448,7 @@ fn key_provider(key: &str) -> telchar_ai::Provider {
         compat: Default::default(),
         hooks: None,
         bifrost_route: None,
+        limits: Default::default(),
     }
 }
 

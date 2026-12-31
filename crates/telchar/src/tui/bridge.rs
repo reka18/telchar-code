@@ -128,6 +128,9 @@ pub enum Ev {
     /// What the provider is busy with apart from the answer (D119), or
     /// `None` once it's over.
     Status(Option<String>),
+    /// A request waiting for the provider (D130), or `None` once anything
+    /// comes: passing, beside the reply, never an entry of its own.
+    Waiting(Option<String>),
     /// The context's size after Claude Code compacted it (D119): the
     /// gauge only, as the history didn't change.
     ContextSize(u64),
@@ -417,6 +420,9 @@ impl Sink for ChanSink {
     }
     fn status(&mut self, status: Option<&str>) {
         let _ = self.tx.send(Ev::Status(status.map(str::to_string)));
+    }
+    fn waiting(&mut self, note: Option<&str>) {
+        let _ = self.tx.send(Ev::Waiting(note.map(str::to_string)));
     }
     fn context(&mut self, tokens: u64) {
         let _ = self.tx.send(Ev::ContextSize(tokens));

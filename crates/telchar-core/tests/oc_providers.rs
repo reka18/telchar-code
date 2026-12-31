@@ -2067,6 +2067,7 @@ fn utility_provider(url: &str) -> telchar_ai::Provider {
         compat: Default::default(),
         hooks: None,
         bifrost_route: None,
+        limits: Default::default(),
     }
 }
 

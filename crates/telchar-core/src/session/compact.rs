@@ -723,7 +723,10 @@ impl Session {
                     ));
                 }
                 Err(e) => match policy.next(&e, Instant::now()) {
-                    Some(wait) => tokio::time::sleep(wait.mul_f64(self.turn.retry_scale)).await,
+                    Some(wait) => {
+                        req.headers_retry |= retry::no_headers(&e);
+                        tokio::time::sleep(wait.mul_f64(self.turn.retry_scale)).await
+                    }
                     None => return Err(anyhow!("{e}")),
                 },
             }
@@ -1044,6 +1047,9 @@ async fn deliver(
     let mut as_text = plan.as_text;
     let mut target = plan.target;
     let mut fit = plan.fit;
+    // Sent again after no headers came, it waits the whole header limit
+    // (D130).
+    let mut headers_retry = false;
     loop {
         let measured = if rejections == 0 { plan.measured } else { None };
         // Which request goes out, and whether it is one of the unchanged ones.
@@ -1064,7 +1070,7 @@ async fn deliver(
         } else {
             (Some(plan.history.clone()), true)
         };
-        let Some(req) = req else {
+        let Some(mut req) = req else {
             return (
                 Err(anyhow!("compaction failed: the compaction request cannot be reduced further without losing the latest exchange or checkpoint")),
                 usages,
@@ -1073,6 +1079,7 @@ async fn deliver(
         let size = (unchanged && req.messages.len() == plan.request.messages.len())
             .then_some(measured)
             .flatten();
+        req.headers_retry = headers_retry;
         match send(client, model, &plan, req.clone(), size, delta, &mut usages).await {
             Ok(summary) => return (Ok(summary), usages),
             Err(Failure::Unusable(e)) => return (Err(e), usages),
@@ -1101,7 +1108,10 @@ async fn deliver(
                     continue;
                 }
                 match policy.next(&e, std::time::Instant::now()) {
-                    Some(wait) => tokio::time::sleep(wait.mul_f64(plan.retry_scale)).await,
+                    Some(wait) => {
+                        headers_retry |= retry::no_headers(&e);
+                        tokio::time::sleep(wait.mul_f64(plan.retry_scale)).await
+                    }
                     None => return (Err(anyhow!("{e}")), usages),
                 }
             }

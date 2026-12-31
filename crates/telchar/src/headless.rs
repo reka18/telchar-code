@@ -265,10 +265,26 @@ pub(crate) fn auto_mode_refused(why: &str) -> String {
 
 /// A turn's output: nothing is shown, but auto mode's blocks and pauses
 /// go to the log (D113).
-struct Quiet;
+#[derive(Default)]
+struct Quiet {
+    /// This request's wait was logged (D130): one line per request.
+    waited: bool,
+}
 
 impl Sink for Quiet {
     fn text(&mut self, _delta: &str) {}
+    fn waiting(&mut self, note: Option<&str>) {
+        if let Some(n) = note.filter(|_| !self.waited) {
+            self.waited = true;
+            log(n);
+        }
+    }
+    fn step_end(&mut self, _: &telchar_ai::FinishReason, _: &telchar_ai::Usage) {
+        self.waited = false;
+    }
+    fn retry(&mut self, _: u32, _: &str, _: std::time::Duration) {
+        self.waited = false;
+    }
     fn auto_notice(&mut self, n: &telchar_core::auto_mode::Notice) {
         for line in log_lines(n) {
             log(line);
@@ -2015,7 +2031,7 @@ async fn run_turn(
         return Ended::Done(());
     }
     let started = std::time::SystemTime::now();
-    let mut sink = Quiet;
+    let mut sink = Quiet::default();
     asks.begin(m);
     let cancels = asks.cancels();
     let called_off = async {

@@ -2527,6 +2527,17 @@ impl Config {
             .as_ref()
             .and_then(|c| c.freeform.clone())
             .or_else(|| cm.and_then(|cm| cm.capabilities.freeform.clone()));
+        // Claude Code keeps its own limits; every other provider waits as
+        // Claude Code does (D130), or as its settings say.
+        let limits = match protocol {
+            Protocol::ClaudeAgent => telchar_ai::wait::Limits::default(),
+            _ => telchar_ai::wait::Limits::for_model(
+                reach(pid, &base_url, local),
+                &wire_model,
+                p.settings.plugin.header_timeout,
+                p.settings.plugin.chunk_timeout,
+            ),
+        };
         Ok(ModelRef {
             provider_id: pid.to_string(),
             model_id: wire_model,
@@ -2542,6 +2553,7 @@ impl Config {
                 compat,
                 hooks: None,
                 bifrost_route,
+                limits,
             },
             body,
             options,
@@ -2598,6 +2610,30 @@ pub fn is_loopback_url(url: &str) -> bool {
             ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
         None => false,
+    }
+}
+
+/// Where `pid`'s requests to `base_url` go, for its default limits on
+/// waiting (D130): a server of the user's own (`local`, or an oMLX
+/// cluster's head, found when a turn starts), the Anthropic API, the
+/// provider's own host, or anywhere else (a gateway).
+pub fn reach(pid: &str, base_url: &str, local: bool) -> telchar_ai::wait::Reach {
+    use telchar_ai::wait::Reach;
+    if local || pid == crate::providers::omlx_cluster::ID {
+        return Reach::Local;
+    }
+    let host = |u: &str| {
+        url::Url::parse(u)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    };
+    let at = host(base_url);
+    if at.as_deref() == Some("api.anthropic.com") {
+        return Reach::AnthropicApi;
+    }
+    match BUILTIN.iter().find(|b| b.0 == pid) {
+        Some(b) if host(b.3) == at => Reach::Hosted,
+        _ => Reach::Gateway,
     }
 }
 
@@ -3147,6 +3183,80 @@ mod tests {
             c.resolve_model("p/fast").unwrap().model_id,
             "real-model-name"
         );
+    }
+
+    /// D130: every provider but Claude Code's waits as Claude Code does,
+    /// a local server longer and without a re-send, and `headerTimeout`
+    /// and `chunkTimeout` change it, `0` for no limit.
+    #[test]
+    fn providers_get_limits_on_waiting_by_where_they_are() {
+        use std::time::Duration;
+        use telchar_ai::wait::Reach;
+        assert_eq!(
+            reach("anthropic", "https://api.anthropic.com/v1", false),
+            Reach::AnthropicApi
+        );
+        assert_eq!(
+            reach("openai", "https://api.openai.com/v1", false),
+            Reach::Hosted
+        );
+        assert_eq!(
+            reach("openai", "https://gateway.example.com/v1", false),
+            Reach::Gateway
+        );
+        assert_eq!(
+            reach("mine", "https://llm.example.com/v1", false),
+            Reach::Gateway
+        );
+        assert_eq!(
+            reach("mine", "http://127.0.0.1:8000/v1", true),
+            Reach::Local
+        );
+        // Its head is found when a turn starts; it's on the user's network.
+        assert_eq!(
+            reach(crate::providers::omlx_cluster::ID, "", false),
+            Reach::Local
+        );
+        let c: Config = serde_json::from_value(json!({"providers": {
+            "far": {"protocol": "openai-chat", "local": false,
+                    "settings": {"baseURL": "https://llm.example.com/v1"}, "models": {"m": {}}},
+            "near": {"protocol": "openai-chat",
+                     "settings": {"baseURL": "http://127.0.0.1:9/v1"}, "models": {"m": {}}},
+            "set": {"protocol": "openai-chat", "local": false,
+                    "settings": {"baseURL": "https://llm.example.com/v1",
+                                 "headerTimeout": 90000, "chunkTimeout": 0},
+                    "models": {"m": {}}},
+        }}))
+        .unwrap();
+        let far = c.resolve_model("far/m").unwrap().provider.limits;
+        assert_eq!(far.first_headers, Some(Duration::from_secs(300)));
+        assert_eq!(far.headers, Some(Duration::from_secs(600)));
+        // Not a Claude model: ten minutes of silence.
+        assert_eq!(far.silence, Some(Duration::from_secs(600)));
+        assert_eq!(far.note, Duration::from_secs(45));
+        assert!(far.retry);
+        let near = c.resolve_model("near/m").unwrap().provider.limits;
+        assert_eq!(near.silence, Some(Duration::from_secs(600)));
+        assert!(!near.retry);
+        let set = c.resolve_model("set/m").unwrap().provider.limits;
+        assert_eq!(set.first_headers, Some(Duration::from_secs(90)));
+        assert_eq!(set.headers, Some(Duration::from_secs(90)));
+        assert_eq!(set.silence, None);
+        // The built-in providers at their own address.
+        let a = Config::default()
+            .resolve_model("anthropic/claude-x")
+            .unwrap()
+            .provider
+            .limits;
+        assert_eq!(a.first_headers, Some(Duration::from_secs(180)));
+        assert_eq!(a.note, Duration::from_secs(20));
+        assert_eq!(a.silence, Some(Duration::from_secs(300)));
+        let o = Config::default()
+            .resolve_model("openai/gpt-x")
+            .unwrap()
+            .provider
+            .limits;
+        assert_eq!(o.silence, Some(Duration::from_secs(600)));
     }
 
     #[test]

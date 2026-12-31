@@ -16,6 +16,8 @@ pub struct Printer {
     /// `--output final`: hold each step's text and print only the final
     /// answer when the run ends.
     final_only: Option<FinalText>,
+    /// This request's wait was said (D130): one line per request.
+    waited: bool,
 }
 
 /// The text `--output final` holds: the current step's, and the last
@@ -236,6 +238,7 @@ impl Printer {
             at_line_start: true,
             usage_log: None,
             final_only: None,
+            waited: false,
         }
     }
 
@@ -471,6 +474,7 @@ impl Sink for Printer {
     }
 
     fn step_end(&mut self, reason: &FinishReason, usage: &Usage) {
+        self.waited = false;
         if let Some(log) = &mut self.usage_log {
             log.step(reason, usage);
         }
@@ -483,6 +487,7 @@ impl Sink for Printer {
     }
 
     fn retry(&mut self, attempt: u32, error: &str, wait: Duration) {
+        self.waited = false;
         // A retried step starts again: what it said so far is dropped.
         if let Some(f) = &mut self.final_only {
             f.step.clear();
@@ -520,6 +525,21 @@ impl Sink for Printer {
             self.emit(json!({"type": "notice", "message": message}));
         } else {
             eprintln!("\x1b[33m{}\x1b[0m", safe(message));
+        }
+    }
+
+    /// A request waiting for the provider (D130): one line per request, on
+    /// stderr (a `notice` in JSON); the answer on stdout isn't touched.
+    fn waiting(&mut self, note: Option<&str>) {
+        let Some(n) = note.filter(|_| !self.waited) else {
+            return;
+        };
+        self.waited = true;
+        if self.json {
+            self.emit(json!({"type": "notice", "message": n}));
+        } else {
+            let lead = if self.at_line_start { "" } else { "\n" };
+            eprintln!("{lead}\x1b[2m{}\x1b[0m", safe(n));
         }
     }
 

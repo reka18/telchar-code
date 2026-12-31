@@ -139,6 +139,9 @@ pub struct Connection {
     /// Bounded (see [`INBOUND_FRAMES`]): a reader ahead of the consumer
     /// waits instead of queueing frames of up to 16 MiB without end.
     pub inbound: mpsc::Receiver<Result<Frame, WsError>>,
+    /// When its reader last heard a frame, pings and pongs included: the
+    /// watchdog's activity (D130).
+    pub heard: crate::wait::Heard,
 }
 
 /// How many inbound frames a connection holds before its reader waits.
@@ -594,10 +597,16 @@ impl Connector for Tungstenite {
             let (sink, mut stream) = socket.split();
             let (tx, inbound) = mpsc::channel(INBOUND_FRAMES);
             let reader_url = url.clone();
+            let heard = crate::wait::Heard::default();
+            let hears = heard.clone();
             let reader = tokio::spawn(async move {
                 use tokio_tungstenite::tungstenite::Message as M;
                 loop {
-                    let next = match stream.next().await {
+                    let frame = stream.next().await;
+                    if matches!(frame, Some(Ok(_))) {
+                        hears.now();
+                    }
+                    let next = match frame {
                         None => Err(WsError::new("WebSocket closed", Phase::Close)
                             .code("closed")
                             .at(&reader_url)),
@@ -627,6 +636,7 @@ impl Connector for Tungstenite {
             Ok(Connection {
                 outbound: Box::new(TungsteniteOut { sink, reader, url }),
                 inbound,
+                heard,
             })
         })
     }

@@ -236,6 +236,7 @@ impl Connector for Socket {
             Ok(Connection {
                 outbound: Box::new(out),
                 inbound,
+                heard: Default::default(),
             })
         })
     }

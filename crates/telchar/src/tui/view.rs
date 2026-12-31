@@ -2166,7 +2166,15 @@ fn input_hint(app: &App, p: &theme::Palette) -> Line<'static> {
         let look = ForgeLook::from_palette(p);
         // Claude Code compacting its context (D119) says so.
         let verb = app.provider_status.as_deref().map(status_verb);
-        return Line::from(forge_title_with(elapsed, &key, look, verb.as_deref()));
+        let mut title = forge_title_with(elapsed, &key, look, verb.as_deref());
+        // A request waiting for the provider (D130), beside the title.
+        if let Some(w) = &app.waiting {
+            title.push(Span::styled(
+                format!(" {} ", display_safe(w)),
+                fg(p.warning),
+            ));
+        }
+        return Line::from(title);
     }
     let mut parts = vec![app.header.agent.clone()];
     let cycle = k.hint("agent.cycle");
@@ -4804,6 +4812,49 @@ mod tests {
     /// D119: while Claude Code compacts its context, the busy title says
     /// `Compacting` instead of a forge verb, and goes back to the verbs
     /// when it's done; a turn's end clears it.
+    /// D130: a request waiting for the provider in the middle of a reply
+    /// is said on the busy line, never as an entry: the reply stays one
+    /// entry, its code fence whole, and the status is gone afterwards.
+    #[test]
+    fn a_wait_in_the_middle_of_a_reply_leaves_the_reply_whole() {
+        use crate::tui::app::Entry;
+        use crate::tui::bridge::Ev;
+        let p = theme::current();
+        let mut a = App::new();
+        a.start_turn();
+        a.busy = true;
+        let title = |a: &App| -> String {
+            input_hint(a, &p)
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect()
+        };
+        a.on_event(Ev::Text("```rust\nfn a".into()));
+        a.on_event(Ev::Waiting(Some(
+            "Waiting for fake · nothing for 20s · stops after 10m · check your network".into(),
+        )));
+        assert!(title(&a).contains("Waiting for fake"), "{}", title(&a));
+        a.on_event(Ev::Waiting(None));
+        a.on_event(Ev::Text("() {}\n```".into()));
+        assert!(!title(&a).contains("Waiting"), "{}", title(&a));
+        let replies: Vec<&Entry> = a
+            .entries
+            .iter()
+            .filter(|e| matches!(e, Entry::Assistant(_) | Entry::Notice(_)))
+            .collect();
+        assert_eq!(
+            replies,
+            [&Entry::Assistant("```rust\nfn a() {}\n```".into())]
+        );
+        // A turn stopped while it waits takes the status with it.
+        a.on_event(Ev::Waiting(Some(
+            "Waiting for fake · nothing for 20s".into(),
+        )));
+        a.end_turn(true);
+        assert_eq!(a.waiting, None);
+    }
+
     #[test]
     fn claude_codes_compaction_names_the_busy_title() {
         use crate::tui::bridge::Ev;

@@ -193,6 +193,8 @@ pub struct Seen {
     pub lifecycle: Vec<String>,
     /// `tool_progress` and `tool_output` reports: (call id, what).
     pub progress: Vec<(String, String)>,
+    /// The waits' passing status, in order (D130).
+    pub waits: Vec<Option<String>>,
 }
 
 pub struct Rec(pub Arc<Mutex<Seen>>);
@@ -205,6 +207,9 @@ impl Sink for Rec {
     }
     fn notice(&mut self, m: &str) {
         self.0.lock().unwrap().notices.push(m.into());
+    }
+    fn waiting(&mut self, note: Option<&str>) {
+        self.0.lock().unwrap().waits.push(note.map(str::to_string));
     }
     fn tool_input(&mut self, id: &str, name: &str) {
         let mut s = self.0.lock().unwrap();

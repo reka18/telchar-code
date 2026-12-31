@@ -924,6 +924,7 @@ fn info(provider: &str, id: &str, input: &[&str], released: i64) -> generate::Me
             compat: Default::default(),
             hooks: None,
             bifrost_route: None,
+            limits: Default::default(),
         },
         media_input: None,
     }

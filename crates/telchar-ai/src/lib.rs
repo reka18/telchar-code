@@ -35,6 +35,7 @@ mod schema;
 mod shape;
 pub mod sigv4;
 mod sse;
+pub mod wait;
 pub mod ws;
 
 pub use cache::{Cache, Messages as CacheMessages, Placement as CachePlacement};
@@ -873,6 +874,10 @@ pub struct Request {
     /// header of the same name wins), such as a session's correlation
     /// headers.
     pub headers: Vec<(String, String)>,
+    /// A re-send of a request whose response headers never came: it waits
+    /// the provider's whole header limit, not a first attempt's
+    /// ([`wait::Limits::header_wait`]).
+    pub headers_retry: bool,
 }
 
 /// What kind of step a request is.
@@ -1132,6 +1137,13 @@ pub enum Event {
     /// (Claude Code on its own tools, D119): shown, never kept in the
     /// message.
     ContextCompaction(ContextCompaction),
+    /// Nothing has arrived for `quiet`; the stream fails once it has been
+    /// silent for `limit` (`None`: it waits on). Shown, never kept
+    /// ([`wait::Limits::watch`], D130).
+    Waiting {
+        quiet: std::time::Duration,
+        limit: Option<std::time::Duration>,
+    },
 }
 
 /// Where a provider's own compaction of its context is (D119).
@@ -1223,6 +1235,9 @@ pub enum Error {
     /// found before anything is sent.
     #[error("{0}")]
     Invalid(String),
+    /// No response headers, or a stream silent for too long (D130).
+    #[error("{0}")]
+    Timeout(wait::Timeout),
 }
 
 impl Error {
@@ -1237,6 +1252,7 @@ impl Error {
             Error::Transport(_) => true,
             Error::Decode(_) | Error::Invalid(_) => false,
             Error::Provider { retryable, .. } => *retryable,
+            Error::Timeout(t) => t.retryable(),
         }
     }
 }
@@ -1352,6 +1368,9 @@ pub struct Provider {
     /// On a Bifrost gateway: the setting that chose `base_url`, and the
     /// change to try when the gateway doesn't serve that route.
     pub bifrost_route: Option<bifrost::RouteOrigin>,
+    /// How long its requests wait for headers and through silences (D130);
+    /// the default has no limits.
+    pub limits: wait::Limits,
 }
 
 impl std::fmt::Debug for Provider {
@@ -1371,6 +1390,7 @@ impl std::fmt::Debug for Provider {
             .field("compat", &self.compat)
             .field("hooks", &self.hooks)
             .field("bifrost_route", &self.bifrost_route)
+            .field("limits", &self.limits)
             .finish()
     }
 }
@@ -1404,14 +1424,24 @@ impl Provider {
         self.check_compat()?;
         let p = self.for_request(req);
         let p = p.as_ref();
-        match p.protocol {
-            Protocol::OpenaiChat => openai::stream(p, client, req).await,
-            Protocol::AnthropicMessages => anthropic::stream(p, client, req).await,
-            Protocol::OpenaiResponses => responses::stream(p, client, req).await,
-            Protocol::GoogleGemini => gemini::stream(p, client, req).await,
-            Protocol::BedrockConverse => bedrock::stream(p, client, req).await,
-            Protocol::ClaudeAgent => claude_agent::stream(p, req).await,
+        // Claude Code keeps its own watchdogs.
+        if p.protocol == Protocol::ClaudeAgent {
+            return claude_agent::stream(p, req).await;
         }
+        // Boxed: the limits' wait wraps it, and a turn's future is deep.
+        let send = Box::pin(async {
+            match p.protocol {
+                Protocol::OpenaiChat => openai::stream(p, client, req).await,
+                Protocol::AnthropicMessages => anthropic::stream(p, client, req).await,
+                Protocol::OpenaiResponses => responses::stream(p, client, req).await,
+                Protocol::GoogleGemini => gemini::stream(p, client, req).await,
+                Protocol::BedrockConverse => bedrock::stream(p, client, req).await,
+                Protocol::ClaudeAgent => unreachable!("handled above"),
+            }
+        });
+        let heard = wait::Heard::default();
+        let stream = self.limits.headers(req, heard.clone().scope(send)).await?;
+        Ok(self.limits.watch_heard(stream, Some(heard)))
     }
 
     /// Start the Claude Code process a Claude Agent request's session will
@@ -1478,7 +1508,12 @@ impl Provider {
         let p = self.for_request(&req);
         match mechanism {
             CompactMechanism::Trigger => responses::compact_trigger(&p, client, &req).await,
-            CompactMechanism::Endpoint => responses::compact_endpoint(&p, client, &req).await,
+            // Not streamed: the whole answer waits at most the header limit.
+            CompactMechanism::Endpoint => {
+                self.limits
+                    .whole(responses::compact_endpoint(&p, client, &req))
+                    .await
+            }
         }
     }
 
@@ -2214,6 +2249,9 @@ pub(crate) fn drive_resuming<D: Decoder>(
     mut reopen: Option<Reopen>,
 ) -> EventStream {
     use futures_util::StreamExt;
+    // Bytes, keep-alives included, count as activity for the watchdog
+    // (D130).
+    let heard = wait::Heard::current();
     async_stream::stream! {
         let mut resp = resp;
         loop {
@@ -2223,7 +2261,10 @@ pub(crate) fn drive_resuming<D: Decoder>(
             let mut dropped = None;
             'read: while let Some(chunk) = bytes.next().await {
                 let chunk = match chunk {
-                    Ok(c) => c,
+                    Ok(c) => {
+                        if let Some(h) = &heard { h.now(); }
+                        c
+                    }
                     Err(e) => {
                         // A connection failure may resume; a timeout ends
                         // the response.

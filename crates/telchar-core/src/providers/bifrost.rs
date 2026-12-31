@@ -645,6 +645,7 @@ fn get_error(
                     retryable,
                 },
                 telchar_ai::Error::Invalid(s) => telchar_ai::Error::Invalid(r(&s)),
+                telchar_ai::Error::Timeout(t) => telchar_ai::Error::Timeout(t),
             })
         }
     }

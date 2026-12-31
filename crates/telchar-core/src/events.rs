@@ -38,11 +38,17 @@ pub type SharedChildren = Arc<Mutex<Children>>;
 pub struct JsonEvents<F: FnMut(Value) + Send> {
     children: SharedChildren,
     out: F,
+    /// The request's wait was said (D130): once per request.
+    waited: bool,
 }
 
 impl<F: FnMut(Value) + Send> JsonEvents<F> {
     pub fn new(children: SharedChildren, out: F) -> Self {
-        JsonEvents { children, out }
+        JsonEvents {
+            children,
+            out,
+            waited: false,
+        }
     }
 
     fn child(&self) -> Option<String> {
@@ -131,9 +137,11 @@ impl<F: FnMut(Value) + Send> Sink for JsonEvents<F> {
         self.send(json!({"type": "child_reasoning", "session": child, "delta": delta}));
     }
     fn step_end(&mut self, reason: &FinishReason, usage: &Usage) {
+        self.waited = false;
         self.send(json!({"type": "step_end", "reason": reason.normalized, "finish": reason, "usage": usage}));
     }
     fn retry(&mut self, attempt: u32, error: &str, wait: Duration) {
+        self.waited = false;
         self.send(json!({"type": "retry", "attempt": attempt, "error": error, "wait_ms": wait.as_millis() as u64}));
     }
     fn compacted(&mut self, before: u64, after: u64) {
@@ -149,6 +157,14 @@ impl<F: FnMut(Value) + Send> Sink for JsonEvents<F> {
     }
     fn notice(&mut self, message: &str) {
         self.send(json!({"type": "notice", "message": message}));
+    }
+    /// No passing status in these events: one `notice` per request that
+    /// waits (D130).
+    fn waiting(&mut self, note: Option<&str>) {
+        if let Some(n) = note.filter(|_| !self.waited) {
+            self.waited = true;
+            self.notice(n);
+        }
     }
     /// Auto mode's notice (D113): a block is `kind` `auto_blocked`, with
     /// the tool, the rule (`null` when the check had no verdict) and the
@@ -280,6 +296,10 @@ impl<A: Sink, B: Sink> Sink for Tee<A, B> {
         self.first.status(s);
         self.second.status(s);
     }
+    fn waiting(&mut self, note: Option<&str>) {
+        self.first.waiting(note);
+        self.second.waiting(note);
+    }
     fn context(&mut self, tokens: u64) {
         self.first.context(tokens);
         self.second.context(tokens);
@@ -383,6 +403,9 @@ impl Sink for Borrowed<'_> {
     }
     fn status(&mut self, s: Option<&str>) {
         self.0.status(s);
+    }
+    fn waiting(&mut self, note: Option<&str>) {
+        self.0.waiting(note);
     }
     fn context(&mut self, tokens: u64) {
         self.0.context(tokens);
