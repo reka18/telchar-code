@@ -976,7 +976,12 @@ impl Runner {
     /// Which queue's front came first (D125: they start in order).
     fn relayed_first(&self) -> Option<First> {
         first(
-            self.bus_queue.front().map(|(n, _)| *n),
+            // A bus message waiting for another session's tab holds up
+            // nothing here (#512).
+            self.bus_queue
+                .front()
+                .filter(|(_, m)| m.to == self.session_id)
+                .map(|(n, _)| *n),
             self.tailbus_queue.front().map(|(n, _)| *n),
         )
     }

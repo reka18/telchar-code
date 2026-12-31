@@ -394,6 +394,15 @@ impl Runner {
         {
             return;
         }
+        // A bus message is for one session: it starts only in that
+        // session's tab, shown (#512).
+        if self
+            .bus_queue
+            .front()
+            .is_some_and(|(_, m)| m.to != self.session_id)
+        {
+            return;
+        }
         let Some((n, m)) = self.bus_queue.pop_front() else {
             return;
         };
