@@ -3207,7 +3207,7 @@ async fn an_answered_request_isnt_delivered_again() {
 /// A stand-in broker in a directory of its own, for what a real one won't
 /// do on cue: it welcomes each member that joins and passes on every line
 /// it's sent, but answers only when told ([`Fake::reply`]).
-struct Fake {
+pub(crate) struct Fake {
     _tmp: tempfile::TempDir,
     dir: PathBuf,
     /// Each line a member sent, the hello first.
@@ -3218,7 +3218,7 @@ struct Fake {
 }
 
 impl Fake {
-    async fn start() -> Fake {
+    pub(crate) async fn start() -> Fake {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let tmp = short_tmp();
         let dir = tmp.path().join("bus");
@@ -3273,7 +3273,7 @@ impl Fake {
     }
 
     /// The next line a member sent.
-    async fn line(&mut self) -> serde_json::Value {
+    pub(crate) async fn line(&mut self) -> serde_json::Value {
         tokio::time::timeout(Duration::from_secs(15), self.lines.recv())
             .await
             .expect("a line")
@@ -3281,12 +3281,12 @@ impl Fake {
     }
 
     /// Whether a member sent nothing more within `d`.
-    async fn quiet(&mut self, d: Duration) -> bool {
+    pub(crate) async fn quiet(&mut self, d: Duration) -> bool {
         tokio::time::timeout(d, self.lines.recv()).await.is_err()
     }
 
     /// Answer call `rid`, `ok`.
-    async fn reply(&self, rid: &serde_json::Value, ok: bool) {
+    pub(crate) async fn reply(&self, rid: &serde_json::Value, ok: bool) {
         use tokio::io::AsyncWriteExt;
         let r = if ok {
             serde_json::json!({"t": "reply", "rid": rid, "ok": true, "data": {"name": "fake"}})
@@ -3301,8 +3301,13 @@ impl Fake {
             .unwrap();
     }
 
+    /// Close the latest connection, as a broker that went would.
+    async fn hang_up(&self) {
+        self.out.lock().await.take();
+    }
+
     /// A member of session `id` on it, its hello read.
-    async fn member(&mut self, id: &str) -> Bus {
+    pub(crate) async fn member(&mut self, id: &str) -> Bus {
         let b = Bus::join(
             session_member(id, Some("T"), "/p", "build", "fake/m", true),
             World::opts_in(self.dir.clone()),
@@ -3406,24 +3411,48 @@ async fn a_call_for_a_session_being_left_is_refused_while_the_move_is_on_its_way
 }
 
 /// #518: a move whose caller gives up (dropped, as the UI's queue stops a
-/// call past its limit) is over here at once: it holds no handle off.
+/// call past its limit) is still on its way while the broker owes its
+/// answer: calls as the old session are refused until the answer comes
+/// (and the member, its caller gone, joins again as the session it has),
+/// or the connection is lost and it joins again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_move_given_up_holds_nothing() {
+async fn a_move_given_up_is_on_its_way_until_answered_or_the_connection_goes() {
     let mut f = Fake::start().await;
     let b = f.member("ses_a").await;
-    let mover = b.clone();
-    let moving = tokio::spawn(async move {
-        mover
-            .update(Change {
-                session: Some("ses_b".into()),
-                ..Default::default()
-            })
-            .await
-    });
-    f.line().await;
-    assert!(!b.speaks_as("ses_a"));
+    let as_a = b.as_session("ses_a");
+    let give_up = |b: &Bus| {
+        let mover = b.clone();
+        tokio::spawn(async move {
+            mover
+                .update(Change {
+                    session: Some("ses_b".into()),
+                    ..Default::default()
+                })
+                .await
+        })
+    };
+    // Answered after its caller went.
+    let moving = give_up(&b);
+    let update = f.line().await;
     moving.abort();
     let _ = moving.await;
+    assert!(!b.speaks_as("ses_a"));
+    assert_eq!(as_a.ack("01X").await.unwrap_err(), super::NOT_ON_BUS_NOW);
+    assert!(f.quiet(Duration::from_millis(300)).await, "a call was sent");
+    f.reply(&update["rid"], true).await;
+    let hello = f.line().await;
+    assert_eq!(hello["member"]["session"], "ses_a", "{hello}");
+    assert!(matches!(b.ready(T).await, Joined::On(_)));
+    assert!(b.speaks_as("ses_a"));
+    // Never answered: the connection goes.
+    let moving = give_up(&b);
+    f.line().await;
+    moving.abort();
+    let _ = moving.await;
+    assert!(!b.speaks_as("ses_a"));
+    f.hang_up().await;
+    let hello = f.line().await;
+    assert_eq!(hello["member"]["session"], "ses_a", "{hello}");
     assert!(b.speaks_as("ses_a"));
 }
 

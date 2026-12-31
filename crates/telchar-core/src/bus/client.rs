@@ -85,10 +85,14 @@ struct Inner {
     member: Mutex<Member>,
     opts: Options,
     calls: mpsc::UnboundedSender<Call>,
-    /// Changes of session sent and not yet taken here ([`Bus::update`]):
+    /// Changes of session queued and not yet answered ([`Bus::update`]):
     /// while one is on its way, the broker may already have this member on
     /// the new session, so a call made for the old one is refused
-    /// ([`Bus::as_session`], #518). Raised under `member`'s lock.
+    /// ([`Bus::as_session`], #518). Raised under `member`'s lock as the
+    /// change is queued; lowered by the connection ([`run`]) once the
+    /// answer is in (after a success has changed the session here), or the
+    /// change failed unsent, or the connection was lost, whatever became of
+    /// its caller.
     moving: std::sync::atomic::AtomicUsize,
     status: watch::Sender<Joined>,
     waiters: Mutex<Vec<Waiter>>,
@@ -114,12 +118,13 @@ struct Inner {
     turn: std::sync::atomic::AtomicU64,
 }
 
-/// A call for the connection: the request, where its reply goes, and when
-/// it was made.
+/// A call for the connection: the request, where its reply goes, when it
+/// was made, and, for a change of session, its count on [`Inner::moving`].
 type Call = (
     Request,
     oneshot::Sender<Result<Value, String>>,
     tokio::time::Instant,
+    Option<Moving>,
 );
 
 /// Where a queued call's reply comes.
@@ -138,14 +143,18 @@ async fn reply(rx: Answer) -> Result<Value, String> {
 /// earlier call is still unanswered past that ([`run`], #518).
 pub(super) const DIDNT_ANSWER: &str = "the bus didn't answer in time";
 
-/// A change of session on its way ([`Inner::moving`]) until dropped.
-struct Moving(Arc<Inner>);
+/// A change of session on its way ([`Inner::moving`]) until dropped. It
+/// goes with the call to the connection, never stays with the caller, so a
+/// caller that stops waiting can't end it early (#518).
+struct Moving(std::sync::Weak<Inner>);
 
 impl Drop for Moving {
     fn drop(&mut self) {
-        self.0
-            .moving
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(inner) = self.0.upgrade() {
+            inner
+                .moving
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -194,11 +203,14 @@ impl Bus {
     }
 
     /// This member, for calls that may go only as `session` (#518): each
-    /// call but a look at the peers is refused with
+    /// call made through it but a look at the peers is refused with
     /// [`super::NOT_ON_BUS_NOW`] unless the member is on `session` and no
     /// change of session is on its way, checked as the call is queued, so
     /// none goes out after a move away from it. For a front end whose one
-    /// member moves between its sessions (the UI's tabs, #512).
+    /// member moves between its sessions (the UI's tabs, #512). Calls made
+    /// on the member itself aren't checked here: the acknowledgements of
+    /// replies a model read ([`Reads`]), say, which the broker refuses for
+    /// a message not sent to the session the member is on.
     pub fn as_session(&self, session: &str) -> Bus {
         Bus {
             inner: self.inner.clone(),
@@ -264,16 +276,15 @@ impl Bus {
     }
 
     async fn call(&self, req: Request) -> Result<Value, String> {
-        let (rx, _) = self.queue(req, false)?;
-        reply(rx).await
+        reply(self.queue(req)?).await
     }
 
-    /// Queue `req` for the connection. With `moves` (it changes the
-    /// member's session), it counts as on its way ([`Inner::moving`]) until
-    /// the [`Moving`] returned is dropped. Queued under `member`'s lock, so
-    /// a call checked for one session and a move away from it are queued,
-    /// and sent, in the order checked (#518).
-    fn queue(&self, req: Request, moves: bool) -> Result<(Answer, Option<Moving>), String> {
+    /// Queue `req` for the connection. A change of session counts as on
+    /// its way ([`Inner::moving`]) from now until the connection is done
+    /// with it. Queued under `member`'s lock, so a call checked for one
+    /// session and a move away from it are queued, and sent, in the order
+    /// checked (#518).
+    fn queue(&self, req: Request) -> Result<Answer, String> {
         let (tx, rx) = oneshot::channel();
         let m = self.inner.member.lock().unwrap();
         if let Some(only) = &self.only_as {
@@ -282,18 +293,26 @@ impl Bus {
                 return Err(super::NOT_ON_BUS_NOW.into());
             }
         }
-        self.inner
-            .calls
-            .send((req, tx, tokio::time::Instant::now()))
-            .map_err(|_| "the bus connection has stopped".to_string())?;
-        let moving = moves.then(|| {
+        let moving = matches!(
+            req,
+            Request::Update {
+                session: Some(_),
+                ..
+            }
+        )
+        .then(|| {
             self.inner
                 .moving
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Moving(self.inner.clone())
+            Moving(Arc::downgrade(&self.inner))
         });
+        // Not sent, the call and its count are dropped here.
+        self.inner
+            .calls
+            .send((req, tx, tokio::time::Instant::now(), moving))
+            .map_err(|_| "the bus connection has stopped".to_string())?;
         drop(m);
-        Ok((rx, moving))
+        Ok(rx)
     }
 
     pub async fn peers(&self) -> Result<Vec<Peer>, String> {
@@ -583,30 +602,23 @@ impl Bus {
     #[allow(clippy::too_many_arguments)]
     pub async fn update(&self, change: Change) -> Result<String, String> {
         // What this member is here changes only once the broker took it, so
-        // a refused change leaves the two agreeing (#512). A change of
-        // session is on its way until then, however it ends (#518).
-        let (answer, _moving) = self.queue(
-            Request::Update {
-                session: change.session.clone(),
-                name: change.name.clone(),
-                title: change.title.clone(),
-                project: change.project.clone(),
-                agent: change.agent.clone(),
-                model: change.model.clone(),
-                busy: change.busy,
-                running: change.running,
-                queued: change.queued,
-            },
-            change.session.is_some(),
-        )?;
+        // a refused change leaves the two agreeing (#512). The session
+        // itself is changed by the connection as the answer comes, before
+        // the change stops counting as on its way (#518).
+        let answer = self.queue(Request::Update {
+            session: change.session.clone(),
+            name: change.name.clone(),
+            title: change.title.clone(),
+            project: change.project.clone(),
+            agent: change.agent.clone(),
+            model: change.model.clone(),
+            busy: change.busy,
+            running: change.running,
+            queued: change.queued,
+        })?;
         let v = reply(answer).await?;
         {
             let mut m = self.inner.member.lock().unwrap();
-            if let Some(s) = &change.session {
-                m.session = s.clone();
-                // A new session starts from its own name.
-                m.name = None;
-            }
             if let Some(t) = &change.title {
                 m.title = Some(t.clone());
             }
@@ -1021,8 +1033,10 @@ async fn start(
 struct Pending {
     tx: oneshot::Sender<Result<Value, String>>,
     made: tokio::time::Instant,
-    /// It changes the member's session.
-    moves: bool,
+    /// The session it moves the member to, for a change of session.
+    to: Option<String>,
+    /// That change's count on [`Inner::moving`], dropped with this.
+    _moving: Option<Moving>,
 }
 
 /// One connection, from finding the broker to a welcome.
@@ -1102,7 +1116,7 @@ async fn run(inner: std::sync::Weak<Inner>, mut calls: mpsc::UnboundedReceiver<C
                 loop {
                     tokio::select! {
                         c = calls.recv() => match c {
-                            Some((_, tx, _)) => { let _ = tx.send(Err(format!("not on the bus: {why}"))); }
+                            Some((_, tx, _, _)) => { let _ = tx.send(Err(format!("not on the bus: {why}"))); }
                             None => return,
                         },
                         _ = tokio::time::sleep_until(until) => break,
@@ -1110,7 +1124,7 @@ async fn run(inner: std::sync::Weak<Inner>, mut calls: mpsc::UnboundedReceiver<C
                 }
                 if !reconnect {
                     // One try only: keep failing calls until dropped.
-                    while let Some((_, tx, _)) = calls.recv().await {
+                    while let Some((_, tx, _, _)) = calls.recv().await {
                         let _ = tx.send(Err(format!("not on the bus: {why}")));
                     }
                     return;
@@ -1129,7 +1143,7 @@ async fn run(inner: std::sync::Weak<Inner>, mut calls: mpsc::UnboundedReceiver<C
         let lost = loop {
             tokio::select! {
                 c = calls.recv() => {
-                    let Some((req, tx, made)) = c else { return };
+                    let Some((req, tx, made, moving)) = c else { return };
                     // A broker that owes an answer past a call's time limit
                     // isn't answering: a call made meanwhile fails at once,
                     // unsent, rather than waiting its own full limit behind
@@ -1138,7 +1152,10 @@ async fn run(inner: std::sync::Weak<Inner>, mut calls: mpsc::UnboundedReceiver<C
                         let _ = tx.send(Err(DIDNT_ANSWER.into()));
                         continue;
                     }
-                    let moves = matches!(&req, Request::Update { session: Some(_), .. });
+                    let to = match &req {
+                        Request::Update { session: Some(s), .. } => Some(s.clone()),
+                        _ => None,
+                    };
                     let rid = next;
                     next += 1;
                     let mut l = match serde_json::to_string(&Envelope { rid, request: req }) {
@@ -1150,7 +1167,7 @@ async fn run(inner: std::sync::Weak<Inner>, mut calls: mpsc::UnboundedReceiver<C
                         let _ = tx.send(Err("the bus connection was lost".into()));
                         break "the bus connection was lost".to_string();
                     }
-                    pending.insert(rid, Pending { tx, made, moves });
+                    pending.insert(rid, Pending { tx, made, to, _moving: moving });
                 }
                 l = read_line(&mut r) => {
                     let l = match l {
@@ -1160,16 +1177,24 @@ async fn run(inner: std::sync::Weak<Inner>, mut calls: mpsc::UnboundedReceiver<C
                     match serde_json::from_str::<Frame>(&l) {
                         Ok(Frame::Reply(rep)) => {
                             if let Some(p) = pending.remove(&rep.rid) {
-                                let ok = rep.ok;
-                                let gone = p.tx.send(if ok { Ok(rep.data) } else { Err(rep.error.unwrap_or_default()) }).is_err();
-                                // A change of session the broker made after
-                                // its caller gave up on it: the member here
-                                // still has the old one. Joining again, as
-                                // the session it has, puts the two back in
-                                // step (#518).
-                                if gone && ok && p.moves {
-                                    break "the bus answered a change of session too late".to_string();
+                                if let (true, Some(to)) = (rep.ok, &p.to) {
+                                    // A change of session the broker made
+                                    // after its caller gave up on it: joining
+                                    // again, as the session the member has
+                                    // here, puts the two back in step (#518).
+                                    if p.tx.is_closed() {
+                                        break "the bus answered a change of session too late".to_string();
+                                    }
+                                    // Made here before it stops counting as
+                                    // on its way, so no call checked in
+                                    // between goes as the old session.
+                                    let Some(me) = inner.upgrade() else { return };
+                                    let mut m = me.member.lock().unwrap();
+                                    m.session = to.clone();
+                                    // A new session starts from its own name.
+                                    m.name = None;
                                 }
+                                let _ = p.tx.send(if rep.ok { Ok(rep.data) } else { Err(rep.error.unwrap_or_default()) });
                             }
                         }
                         Ok(Frame::Deliver { message }) => {
@@ -1189,7 +1214,7 @@ async fn run(inner: std::sync::Weak<Inner>, mut calls: mpsc::UnboundedReceiver<C
         me.status.send_replace(Joined::Off(lost));
         if !me.opts.reconnect {
             drop(me);
-            while let Some((_, tx, _)) = calls.recv().await {
+            while let Some((_, tx, _, _)) = calls.recv().await {
                 let _ = tx.send(Err("not on the bus".into()));
             }
             return;

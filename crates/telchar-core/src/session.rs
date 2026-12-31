@@ -8859,6 +8859,84 @@ mod tests {
         assert!(!s.gate.allows("external_directory", &output("ses_other")));
     }
 
+    /// #518: in a UI tab (`bus_only_as_self`), a model's `bus_send` is
+    /// refused while the bus member is moving between sessions, even away
+    /// from another one, and nothing is sent; once the move is taken, it
+    /// goes from the tab the member is on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tabs_bus_send_is_refused_while_the_member_moves() {
+        use crate::bus::bus_tests::Fake;
+        let dir = tempfile::tempdir().unwrap();
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "model": "fake/m", "snapshots": false,
+            "providers": {"fake": {"protocol": "openai-chat",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "x"}}}
+        }))
+        .unwrap();
+        let loaded = Loaded {
+            config,
+            files: vec![],
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let mut s = Session::new(
+            &loaded,
+            dir.path().to_path_buf(),
+            Options {
+                agent: None,
+                model: None,
+                resume: None,
+                title: Some("t".into()),
+                parent: None,
+                id: None,
+                questioner: None,
+                mcp: None,
+            },
+            Arc::new(crate::permission::Fixed(crate::permission::Reply::Once(
+                None,
+            ))),
+            None,
+        )
+        .unwrap();
+        s.set_id("ses_a");
+        let mut f = Fake::start().await;
+        let b = f.member("ses_a").await;
+        s.set_bus(Some(b.clone()));
+        s.bus_only_as_self();
+        let send = serde_json::json!({"to": "worker", "body": "the numbers"});
+        let mover = b.clone();
+        let moving = tokio::spawn(async move {
+            mover
+                .update(crate::bus::client::Change {
+                    session: Some("ses_b".into()),
+                    ..Default::default()
+                })
+                .await
+        });
+        let update = f.line().await;
+        assert_eq!(update["op"], "update", "{update}");
+        // The move is on its way: the member here is still on this tab's
+        // session, which is all the check used to look at.
+        assert_eq!(b.session(), "ses_a");
+        let (out, failed) = s.run_bus(Tool::BusSend, &send).await;
+        assert!(failed, "{out}");
+        assert_eq!(out, crate::bus::NOT_ON_BUS_NOW);
+        assert!(f.quiet(Duration::from_millis(300)).await, "a call was sent");
+        // The move is refused: this tab's session speaks again.
+        f.reply(&update["rid"], false).await;
+        assert!(moving.await.unwrap().is_err());
+        let sending = tokio::spawn(async move { s.run_bus(Tool::BusSend, &send).await });
+        let sent = f.line().await;
+        assert_eq!(
+            (sent["op"].as_str(), sent["body"].as_str()),
+            (Some("send"), Some("the numbers")),
+            "{sent}"
+        );
+        f.reply(&sent["rid"], true).await;
+        let (out, failed) = sending.await.unwrap();
+        assert!(!failed, "{out}");
+    }
+
     /// Who each permission prompt was asked for, answered with its reply.
     struct AskedFor(
         std::sync::Mutex<Vec<Option<String>>>,
