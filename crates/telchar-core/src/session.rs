@@ -3481,6 +3481,7 @@ impl Session {
                 None => telchar_ai::Interaction::Agent,
             },
             headers: self.tag().headers,
+            headers_retry: false,
         }
     }
 
@@ -7727,6 +7728,7 @@ impl Session {
                         self.hold_for_claude_agents(sink).await;
                     }
                     Err(telchar_ai::Failure { error: e, partial }) => {
+                        let no_headers = retry::no_headers(&e);
                         // A ChatGPT sign-in's failures that retrying cannot fix.
                         let chatgpt = self.model.provider_id == crate::providers::chatgpt::ID
                             && self.loaded.config.chatgpt();
@@ -7789,6 +7791,9 @@ impl Session {
                             return Err(e);
                         };
                         attempt += 1;
+                        // Sent again after no headers came, it waits the
+                        // whole header limit (D130).
+                        req.headers_retry |= no_headers;
                         let wait = wait.mul_f64(self.turn.retry_scale);
                         sink.retry(attempt, &e.to_string(), wait);
                         tokio::time::sleep(wait).await;
@@ -7830,14 +7835,19 @@ impl Session {
         sink: &mut dyn Sink,
     ) -> Result<(Vec<Part>, FinishReason, Usage), telchar_ai::Failure> {
         let model = self.model_for(crate::plugin::RequestKind::Primary);
-        let stream = match model.websocket {
-            Some(route) => {
-                self.ws
-                    .stream(&model.provider, &self.client, req, route)
-                    .await
+        // Boxed: a turn's future is deep enough already.
+        let send = Box::pin(async {
+            match model.websocket {
+                Some(route) => {
+                    self.ws
+                        .stream(&model.provider, &self.client, req, route)
+                        .await
+                }
+                None => model.provider.stream(&self.client, req).await,
             }
-            None => model.provider.stream(&self.client, req).await,
-        };
+        });
+        let name = retry::provider_name(&model.provider_id, Some(&self.loaded.config));
+        let stream = noting(send, &model.provider, req, &name, sink).await;
         let stream = stream.map_err(|error| telchar_ai::Failure {
             error,
             partial: None,
@@ -7870,6 +7880,10 @@ impl Session {
                 Event::ContextCompaction(c) => {
                     compacting = *c == telchar_ai::ContextCompaction::Started;
                     show_context_compaction(&mut *sink, c);
+                }
+                // The stream has been silent a while (D130).
+                Event::Waiting { quiet, limit } => {
+                    sink.notice(&retry::waiting_note(&name, *quiet, *limit))
                 }
                 _ => {}
             }
@@ -8283,6 +8297,31 @@ pub fn prompt_cache_key(id: &str) -> String {
     }
 }
 
+/// `send`, a request on its way to its response headers, with a note
+/// once it has had nothing back for a while (D130). A stream's own
+/// silences are noted as they come ([`telchar_ai::Event::Waiting`]).
+async fn noting(
+    send: impl std::future::Future<Output = Result<telchar_ai::EventStream, telchar_ai::Error>>,
+    provider: &telchar_ai::Provider,
+    req: &Request,
+    name: &str,
+    sink: &mut dyn Sink,
+) -> Result<telchar_ai::EventStream, telchar_ai::Error> {
+    let limits = provider.limits;
+    if limits.note.is_zero() {
+        return send.await;
+    }
+    let limit = limits.header_wait(req);
+    let after = limits.note_after(limit);
+    tokio::pin!(send);
+    tokio::select! {
+        r = &mut send => return r,
+        _ = tokio::time::sleep(after) => {}
+    }
+    sink.notice(&retry::waiting_note(name, after, limit));
+    send.await
+}
+
 async fn complete_with(
     client: &reqwest::Client,
     model: &ModelRef,
@@ -8357,6 +8396,9 @@ pub(crate) async fn stream_text(
     delta: &mut (dyn FnMut(&str) + Send),
 ) -> Result<(String, Usage, Option<FinishReason>)> {
     let mut policy = policy.for_protocol(model.provider.protocol);
+    // Sent again after no headers came, it waits the whole header limit
+    // (D130).
+    let mut req = std::borrow::Cow::Borrowed(req);
     loop {
         let mut out = String::new();
         let mut usage = Usage::default();
@@ -8366,7 +8408,7 @@ pub(crate) async fn stream_text(
         // phase is known, at the block's end.
         let mut block = 0;
         let res: Result<(), telchar_ai::Error> = async {
-            let mut s = model.provider.stream(client, req).await?;
+            let mut s = model.provider.stream(client, &req).await?;
             while let Some(ev) = s.next().await {
                 match ev? {
                     Event::TextStart(_) => block = out.len(),
@@ -8396,7 +8438,12 @@ pub(crate) async fn stream_text(
         match res {
             Ok(()) => return Ok((out, usage, reason)),
             Err(e) => match policy.next(&e, std::time::Instant::now()) {
-                Some(wait) => tokio::time::sleep(wait).await,
+                Some(wait) => {
+                    if retry::no_headers(&e) && !req.headers_retry {
+                        req.to_mut().headers_retry = true;
+                    }
+                    tokio::time::sleep(wait).await
+                }
                 None => {
                     let text = match retry::advice(&e, &retry::Target::of(model, None)) {
                         Some(a) => format!("{a}\n{e}"),

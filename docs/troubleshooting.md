@@ -43,6 +43,17 @@ step. If a server always ends its streams that way, set
 Malformed stream events (fields of the wrong type, a tool call without an id)
 fail the step as invalid provider output, without a retry.
 
+**`No response from the provider` or `The response stalled`.** The
+provider took longer than Telchar waits for a request's first byte, or
+for the next part of its response, and the request was sent again once
+already. A slow network or a gateway that holds the response until it's
+complete can do that; so can a local server reading a long prompt. Raise
+`settings.headerTimeout` or `settings.chunkTimeout` on the provider (in
+milliseconds, `0` for no limit; see
+[Waiting for a response](configuration.md#waiting-for-a-response-headertimeout-and-chunktimeout)).
+After `The response stopped arriving … may be incomplete`, what came is
+kept and no tool from it ran: send `continue`.
+
 **Responses requests fail over the WebSocket.** The built-in `openai`
 provider, `azure` on its v1 API and `xai` set to `openai-responses` carry
 session steps over the Responses WebSocket. A proxy or gateway that can't take it usually falls back to HTTP

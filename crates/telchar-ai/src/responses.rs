@@ -1486,8 +1486,13 @@ pub(crate) async fn compact_trigger(
     client: &reqwest::Client,
     req: &Request,
 ) -> Result<crate::Compacted, Error> {
-    let stream = stream_trigger(p, client, req).await?;
-    let r = crate::assemble(stream, |_| {}).await.map_err(|f| f.error)?;
+    let stream = p
+        .limits
+        .headers(req, stream_trigger(p, client, req))
+        .await?;
+    let r = crate::assemble(p.limits.watch(stream), |_| {})
+        .await
+        .map_err(|f| f.error)?;
     trigger_window(r)
 }
 

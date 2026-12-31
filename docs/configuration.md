@@ -786,6 +786,14 @@ prompt (prefill). Telchar is built to keep that cost down:
 - **No cache fields it doesn't need.** Local servers cache by prefix on
   their own; they get no `prompt_cache_key`, no cache lifetime and no
   breakpoints unless you ask for them.
+- **Time to read a long prompt.** A request to a local server waits up to
+  10 minutes for its first byte and through any silence, and one that
+  runs out isn't sent again, which would only make the server start
+  reading the prompt anew (see
+  [Waiting for a response](#waiting-for-a-response-headertimeout-and-chunktimeout)).
+  If your server needs longer on a long prompt, raise
+  `settings.headerTimeout` and `settings.chunkTimeout`, or set them to
+  `0`.
 
 Recommended settings:
 
@@ -1844,8 +1852,8 @@ A provider's config reaches Claude Code as its environment:
 | Telchar | Claude Code |
 |---|---|
 | `settings.baseURL` | `ANTHROPIC_BASE_URL` |
-| `settings.headerTimeout` (ms) | `API_TIMEOUT_MS` |
-| `settings.chunkTimeout` (ms) | `CLAUDE_STREAM_IDLE_TIMEOUT_MS` |
+| `settings.headerTimeout` (ms) | `API_TIMEOUT_MS` (on other providers, Telchar's own [limit](#waiting-for-a-response-headertimeout-and-chunktimeout)) |
+| `settings.chunkTimeout` (ms) | `CLAUDE_STREAM_IDLE_TIMEOUT_MS` (likewise) |
 | `headers` | `ANTHROPIC_CUSTOM_HEADERS` |
 | `body` | `CLAUDE_CODE_EXTRA_BODY` |
 | a model's `limit.output` | `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (else Claude Code picks) |
@@ -2045,6 +2053,71 @@ a plain invalid request against an incremental send, or a connection limit),
 the step is resent in full on a new socket. xAI continues only stored
 responses, so with `store: false` its steps are always sent in full over the
 reused socket.
+
+### Waiting for a response: `headerTimeout` and `chunkTimeout`
+
+A request that is never answered, or a response that stops arriving,
+doesn't wait forever: Telchar gives each request a limit on waiting for
+its response headers, and on silence within the response, as Claude Code
+does ([D130](decisions/d130.md)). This holds for every provider but
+Claude Agent, where Claude Code applies its own and the two settings are
+passed to it (see [Claude Agent](#claude-agent-your-claude-code-login)).
+
+| Where the provider is | First attempt's wait for headers | A re-send's | Silence in the response | Note after |
+|---|---|---|---|---|
+| The Anthropic API (`api.anthropic.com`) | 3 minutes | 10 minutes | 5 minutes | 20 seconds |
+| Another hosted provider at its own address | 5 minutes | 10 minutes | 5 minutes | 20 seconds |
+| A hosted provider through a gateway or another address | 5 minutes | 10 minutes | 5 minutes | 45 seconds |
+| A local server ([`local`](#using-a-local-server-omlx-lm-studio-llamacpp-ollama), an oMLX cluster) | 10 minutes | none: not sent again | 10 minutes | 45 seconds |
+
+- **A first attempt** waits a second longer per 32KB of request, up to
+  the re-send's wait.
+- **Silence** is time without an event of the response: text, thinking,
+  a tool call's arguments. A keep-alive ping doesn't count.
+- **The note.** Once a request has had nothing back for 20 seconds (45
+  through a gateway or to a local server), the session says `Waiting for
+  <provider>: nothing for 20s. Telchar stops waiting after 5m; …`, in the
+  terminal UI, `telchar run`, a headless agent's log and on the phone (a
+  `notice`). For a limit under 40 seconds it comes halfway there.
+- **Sent again once.** A request that got no headers is sent once more,
+  waiting the longer limit, and so is a response that went silent before
+  any of the answer arrived (thinking alone isn't the answer), within a
+  step's usual retries (up to 10, of them 3 after a timeout). A second
+  time ends the turn with the error. A local server's requests are never
+  sent again.
+- **Never run twice.** A response that goes silent after its text or a
+  tool call started isn't sent again: the text kept so far stays in the
+  session, the tool calls in it never run, and the turn ends with `The
+  response stopped arriving (no data for 5m). The response above may be
+  incomplete.` Send `continue` to go on.
+- **Silence after the response finished** isn't an error: the response
+  is complete.
+- **Stopping.** Esc, Ctrl-C and the phone's stop end the wait at once. A
+  computer that sleeps doesn't count the time asleep, so waking it doesn't
+  make every waiting request fail at once.
+- **Titles and auto mode's check** are never sent again after a timeout
+  (the provider may already have run them); the check keeps its own
+  30-second limit. Compaction's requests are sent again as a turn's are.
+
+Change the limits on the provider, in milliseconds; `0` means no limit:
+
+```jsonc
+{
+  "providers": {
+    "box": {
+      "settings": {
+        "baseURL": "http://192.168.1.20:8000/v1",
+        "headerTimeout": 1800000,   // wait up to 30 minutes for the first byte
+        "chunkTimeout": 0           // and through any silence, however long
+      }
+    }
+  }
+}
+```
+
+`headerTimeout` is the longest wait for headers: a re-send waits that
+long, and a first attempt the lower of it and its own limit (on a local
+server, all of it). `chunkTimeout` is the longest silence.
 
 ### Compatibility overrides
 

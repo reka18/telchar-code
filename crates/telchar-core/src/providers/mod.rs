@@ -89,12 +89,13 @@ pub struct Settings {
     /// then `default`).
     #[serde(alias = "resourceGroup")]
     pub resource_group: Option<String>,
-    /// Claude Agent: Claude Code's wait for response headers, in
-    /// milliseconds (`API_TIMEOUT_MS`).
+    /// The longest wait for response headers, in milliseconds, `0` for no
+    /// limit (D130); on Claude Agent, Claude Code's (`API_TIMEOUT_MS`).
     #[serde(alias = "headerTimeout")]
     pub header_timeout: Option<u64>,
-    /// Claude Agent: Claude Code's wait between stream chunks, in
-    /// milliseconds (`CLAUDE_STREAM_IDLE_TIMEOUT_MS`).
+    /// The longest silence within a response stream, in milliseconds, `0`
+    /// for no limit (D130); on Claude Agent, Claude Code's
+    /// (`CLAUDE_STREAM_IDLE_TIMEOUT_MS`).
     #[serde(alias = "chunkTimeout")]
     pub chunk_timeout: Option<u64>,
     /// Claude Agent: whose tools Claude Code runs (D96), `claude` (its

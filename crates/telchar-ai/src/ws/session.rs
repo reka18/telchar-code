@@ -133,7 +133,15 @@ impl SessionTransport {
         req: &Request,
         route: Route,
     ) -> Result<EventStream, Error> {
-        self.stream_with(provider, client, req, route, false).await
+        // The provider's limits on waiting (D130), as over HTTP.
+        let limits = provider.limits;
+        let stream = limits
+            .headers(
+                req,
+                Box::pin(self.stream_with(provider, client, req, route, false)),
+            )
+            .await?;
+        Ok(limits.watch(stream))
     }
 
     /// Trigger compaction over the conversation's socket (OpenCode's
@@ -151,8 +159,13 @@ impl SessionTransport {
         req: &Request,
         route: Route,
     ) -> Result<crate::Compacted, Error> {
-        let stream = self.stream_with(provider, client, req, route, true).await?;
-        let r = crate::assemble(stream, |_| {}).await.map_err(|f| f.error)?;
+        let limits = provider.limits;
+        let stream = limits
+            .headers(req, self.stream_with(provider, client, req, route, true))
+            .await?;
+        let r = crate::assemble(limits.watch(stream), |_| {})
+            .await
+            .map_err(|f| f.error)?;
         crate::responses::trigger_window(r)
     }
 

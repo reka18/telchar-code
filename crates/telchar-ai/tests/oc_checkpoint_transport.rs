@@ -172,6 +172,7 @@ fn provider(base: &str) -> Provider {
         compat: Default::default(),
         hooks: None,
         bifrost_route: None,
+        limits: Default::default(),
     }
 }
 

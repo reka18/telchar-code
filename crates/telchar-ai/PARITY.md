@@ -594,7 +594,8 @@ Declared reasoning fields, signed text and tool namespaces (`lib.rs`,
   execution" is the session's socket, dropped when a response is abandoned.
   Not ported: OpenCode's interceptor hooks (`experimental.ws.*`), metrics,
   and the connect and idle timeouts' configuration (fixed at 15 seconds and
-  30 minutes).
+  30 minutes; the provider's `headerTimeout` and `chunkTimeout`, D130,
+  apply on top, as over HTTP).
 
 - `gemini` "does not resume a response cut off by its own timeout": a reqwest
   read timeout stands for OpenCode's request timeout.

@@ -218,6 +218,7 @@ fn media_provider(
         compat: Default::default(),
         hooks: None,
         bifrost_route: None,
+        limits: Default::default(),
     })
 }
 

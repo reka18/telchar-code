@@ -243,6 +243,8 @@ pub fn classify(e: &Error) -> Class {
         Error::Decode(_) => Class::InvalidOutput,
         // Rejected before sending (e.g. media the protocol cannot carry).
         Error::Invalid(_) => Class::InvalidRequest,
+        // No headers, or a silent stream (D130): the connection's fault.
+        Error::Timeout(_) => Class::Transport,
         // An error a provider reported inside its stream, already judged
         // retryable or not by the protocol; its text refines the class.
         Error::Provider { message, retryable } => match classify_failure(None, message) {
@@ -257,7 +259,29 @@ pub fn classify(e: &Error) -> Class {
 
 /// A transport failure that timed out (it already waited a long time).
 pub fn is_timeout(e: &Error) -> bool {
-    matches!(e, Error::Transport(m) if { let m = m.to_lowercase(); m.contains("timed out") || m.contains("timeout") })
+    matches!(e, Error::Timeout(_))
+        || matches!(e, Error::Transport(m) if { let m = m.to_lowercase(); m.contains("timed out") || m.contains("timeout") })
+}
+
+/// A request that got no response headers in time (D130): sent again, it
+/// waits the provider's whole header limit
+/// ([`telchar_ai::Request::headers_retry`]).
+pub fn no_headers(e: &Error) -> bool {
+    matches!(e, Error::Timeout(t) if t.stage == telchar_ai::wait::Stage::Headers)
+}
+
+/// The note shown once a request to `name` has had nothing back for
+/// `quiet` (D130); `limit` is when the wait ends, if it does.
+pub fn waiting_note(name: &str, quiet: Duration, limit: Option<Duration>) -> String {
+    use telchar_ai::wait::words;
+    match limit {
+        Some(l) => format!(
+            "Waiting for {name}: nothing for {}. Telchar stops waiting after {}; if this keeps happening, check the network.",
+            words(quiet),
+            words(l)
+        ),
+        None => format!("Waiting for {name}: nothing for {}.", words(quiet)),
+    }
 }
 
 /// A transport failure meaning this machine has no network path to the
@@ -353,12 +377,7 @@ impl Target {
     /// says whether Claude Code is signed in.
     pub fn of(model: &crate::config::ModelRef, config: Option<&crate::config::Config>) -> Target {
         let pid = model.provider_id.clone();
-        let provider_name = config
-            .and_then(|c| c.provider(&pid))
-            .and_then(|p| p.name)
-            // "LM Studio (local)": the sentence says it is a server.
-            .map(|n| n.trim_end_matches(" (local)").to_string())
-            .unwrap_or_else(|| pid.clone());
+        let provider_name = provider_name(&pid, config);
         let claude_code = config.filter(|_| pid == "anthropic").and_then(|c| {
             let access = crate::model_spec::Access::current(c);
             crate::model_spec::claude_code_for(c, &model.model_id, &access)
@@ -376,6 +395,16 @@ impl Target {
             claude_code,
         }
     }
+}
+
+/// The name of provider `pid` for a sentence (`LM Studio`), else its id.
+pub fn provider_name(pid: &str, config: Option<&crate::config::Config>) -> String {
+    config
+        .and_then(|c| c.provider(pid))
+        .and_then(|p| p.name)
+        // "LM Studio (local)": the sentence says it is a server.
+        .map(|n| n.trim_end_matches(" (local)").to_string())
+        .unwrap_or_else(|| pid.to_string())
 }
 
 /// Why a run can't start: `model`'s provider is one signed in to with a
@@ -460,6 +489,21 @@ pub fn advice(e: &Error, t: &Target) -> Option<String> {
     };
     let pid = t.provider_id.as_str();
     let switch = "switch models with ctrl+x m";
+    // A limit on waiting ran out (D130): the setting that changes it.
+    if let Error::Timeout(w) = e {
+        let (what, setting) = match w.stage {
+            telchar_ai::wait::Stage::Headers => ("didn't answer", "headerTimeout"),
+            telchar_ai::wait::Stage::Silence => ("went quiet", "chunkTimeout"),
+        };
+        let local = if t.local {
+            " A local server can take many minutes to read a long prompt."
+        } else {
+            ""
+        };
+        return Some(format!(
+            "{name} {what}.{local} If it needs longer, raise settings.{setting} on the provider (milliseconds; 0 for no limit)."
+        ));
+    }
     if let Error::Transport(m) = e {
         // A hosted provider refusing is reported in its own words
         // (OpenCode's `toSessionError`); a local server is most likely
@@ -560,6 +604,10 @@ pub struct Policy {
     leave_throttles: bool,
     general: u32,
     timeouts: u32,
+    /// Attempts that got no response headers, and streams that stalled,
+    /// each sent again at most once (D130, as Claude Code).
+    no_headers: u32,
+    stalls: u32,
     unreachable: u32,
     unreachable_since: Option<Instant>,
 }
@@ -642,6 +690,21 @@ impl Policy {
                 return None;
             }
             *left -= 1;
+        }
+        // A wait that ran out (D130): sent again only while nothing of the
+        // answer had arrived, never to a local server, and once per kind.
+        if let Error::Timeout(t) = e {
+            if !t.retryable() {
+                return None;
+            }
+            let seen = match t.stage {
+                telchar_ai::wait::Stage::Headers => &mut self.no_headers,
+                telchar_ai::wait::Stage::Silence => &mut self.stalls,
+            };
+            if *seen >= 1 {
+                return None;
+            }
+            *seen += 1;
         }
         if !classify(e).retryable() {
             return None;
@@ -1207,5 +1270,123 @@ mod advice_tests {
         assert_eq!(p.next(&auth, Instant::now()), None);
         let refused = Error::Transport(REFUSED.into());
         assert!(Policy::default().next(&refused, Instant::now()).is_some());
+    }
+}
+
+/// A wait that ran out (D130): sent again at most once per kind, only
+/// while nothing of the answer had arrived, never to a local server, and
+/// within the usual budget.
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use telchar_ai::wait::{Stage, Timeout};
+
+    fn timeout(stage: Stage, answered: bool, retry: bool) -> Error {
+        Error::Timeout(Timeout {
+            stage,
+            waited: Duration::from_secs(300),
+            answered,
+            retry,
+        })
+    }
+
+    #[test]
+    fn no_headers_and_a_stall_are_each_sent_again_once() {
+        let now = Instant::now();
+        let headers = timeout(Stage::Headers, false, true);
+        let stall = timeout(Stage::Silence, false, true);
+        let mut p = Policy::default();
+        assert!(p.next(&headers, now).is_some());
+        assert_eq!(p.next(&headers, now), None, "a second time ends the step");
+        // A stall is counted apart: a re-send that got its headers and
+        // then stalled is sent once more.
+        let mut p = Policy::default();
+        assert!(p.next(&headers, now).is_some());
+        assert!(p.next(&stall, now).is_some());
+        assert_eq!(p.next(&stall, now), None);
+        assert_eq!(classify(&stall), Class::Transport);
+        assert!(is_timeout(&stall));
+        assert!(no_headers(&headers));
+        assert!(!no_headers(&stall));
+    }
+
+    #[test]
+    fn an_answer_under_way_or_a_local_server_is_never_sent_again() {
+        let now = Instant::now();
+        for e in [
+            timeout(Stage::Silence, true, true),
+            timeout(Stage::Headers, false, false),
+            timeout(Stage::Silence, false, false),
+        ] {
+            assert_eq!(Policy::default().next(&e, now), None, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn one_shot_calls_and_claude_code_never_send_a_timed_out_request_again() {
+        let now = Instant::now();
+        let e = timeout(Stage::Headers, false, true);
+        // A title or a check may have been run by the provider already.
+        assert_eq!(Policy::one_shot().next(&e, now), None);
+        assert_eq!(
+            Policy::default()
+                .for_protocol(telchar_ai::Protocol::ClaudeAgent)
+                .next(&e, now),
+            None
+        );
+    }
+
+    #[test]
+    fn the_timeout_budget_still_applies() {
+        // Three earlier timeouts used the budget: no fourth, even the
+        // first of its kind.
+        let now = Instant::now();
+        let mut p = Policy::default();
+        let slow = Error::Transport("operation timed out".into());
+        for _ in 0..MAX_TIMEOUT_RETRIES {
+            assert!(p.next(&slow, now).is_some());
+        }
+        assert_eq!(p.next(&timeout(Stage::Silence, false, true), now), None);
+    }
+
+    #[test]
+    fn the_error_names_the_setting_that_changes_the_wait() {
+        let hosted = Target {
+            provider_id: "openai".into(),
+            provider_name: "OpenAI".into(),
+            ..Default::default()
+        };
+        let x = explain(&timeout(Stage::Headers, false, true), &hosted);
+        assert_eq!(
+            x,
+            "OpenAI didn't answer. If it needs longer, raise settings.headerTimeout on the provider (milliseconds; 0 for no limit).\nNo response from the provider (waited 5m)."
+        );
+        let x = explain(&timeout(Stage::Silence, true, true), &hosted);
+        assert!(x.starts_with("OpenAI went quiet."), "{x}");
+        assert!(x.contains("settings.chunkTimeout"), "{x}");
+        assert!(x.ends_with("The response above may be incomplete."), "{x}");
+        let local = Target {
+            provider_id: "omlx".into(),
+            provider_name: "oMLX".into(),
+            local: true,
+            ..Default::default()
+        };
+        let x = explain(&timeout(Stage::Silence, false, false), &local);
+        assert!(
+            x.contains("A local server can take many minutes to read a long prompt."),
+            "{x}"
+        );
+    }
+
+    #[test]
+    fn the_note_says_how_long_and_until_when() {
+        assert_eq!(
+            waiting_note("OpenAI", Duration::from_secs(20), Some(Duration::from_secs(300))),
+            "Waiting for OpenAI: nothing for 20s. Telchar stops waiting after 5m; if this keeps happening, check the network."
+        );
+        assert_eq!(
+            waiting_note("oMLX", Duration::from_secs(45), None),
+            "Waiting for oMLX: nothing for 45s."
+        );
     }
 }
