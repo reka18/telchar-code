@@ -215,6 +215,9 @@ pub enum Ev {
     },
     /// An interrupted turn that outlasted the wait for it has now stopped.
     Stopped,
+    /// The sender of tailbus request (id) cancelled it: sent to the tab
+    /// whose turn serves it, which stops that turn (#510).
+    TailbusCalledOff(String),
     /// A background command of the idle session finished (or none runs any more).
     Background,
     /// An event of the session in this tab (see `tabs_host`).

@@ -191,7 +191,7 @@ impl Runner {
             }
             Kind::Request | Kind::Response => {
                 if self.bus_queue.iter().any(|(_, q)| q.id == m.id)
-                    || self.bus_running.as_ref().is_some_and(|r| r.id == m.id)
+                    || self.bus_running.as_ref().is_some_and(|(_, r)| r.id == m.id)
                 {
                     return;
                 }
@@ -346,7 +346,7 @@ impl Runner {
         self.app.entries.push(Entry::User(shown(&m)));
         self.app.start_turn();
         self.app.relayed_from = Some(m.from_name.clone());
-        self.bus_running = Some(m.clone());
+        self.bus_running = Some((self.session_id.clone(), m.clone()));
         self.bus_busy(true);
         let tap = self.remote_start(bus::relayed(&m).origin(), Some(&m.body));
         s.set_typed(&m.body);
@@ -370,44 +370,85 @@ impl Runner {
         }));
     }
 
-    /// A turn ended: the message it answered is handled; the next may go.
+    /// A turn ended: the message it answered is handled. Only the turn of
+    /// the session it runs in counts: another tab's turn ending leaves it
+    /// running. The caller starts the next message, once every transport
+    /// has seen the turn end: started before, one would be taken as the
+    /// turn that ended.
     pub(super) fn bus_turn_done(&mut self) {
-        self.app.relayed_from = None;
-        if let Some(m) = self.bus_running.take() {
+        if let Some(m) = self.bus_take_running() {
+            self.app.relayed_from = None;
             if let Some(b) = self.bus.clone() {
                 tokio::spawn(async move {
                     let _ = b.ack(&m.id).await;
                 });
             }
+            self.bus_busy(false);
+        }
+    }
+
+    /// The bus message the running turn answers, taken, when that turn is
+    /// the shown session's.
+    fn bus_take_running(&mut self) -> Option<telchar_core::bus::Message> {
+        if self
+            .bus_running
+            .as_ref()
+            .is_some_and(|(s, _)| *s == self.session_id)
+        {
+            return self.bus_running.take().map(|(_, m)| m);
+        }
+        None
+    }
+
+    /// Tell request `m` its turn was stopped, and mark it handled.
+    fn bus_answer_stopped(&self, m: telchar_core::bus::Message) {
+        if let Some(b) = self.bus.clone() {
+            tokio::spawn(async move {
+                let _ = b
+                    .send(
+                        "",
+                        Kind::Response,
+                        "The session's user stopped this request before it finished.",
+                        Some(&m.id),
+                        m.hop,
+                    )
+                    .await;
+                let _ = b.ack(&m.id).await;
+            });
+        }
+    }
+
+    /// The tab of `session` was closed: a bus message's turn running there
+    /// is over. A request is told it was stopped; anything else is left in
+    /// the bus's mailbox. `true` when one was.
+    pub(super) fn bus_tab_closed(&mut self, session: &str) -> bool {
+        if !self.bus_running.as_ref().is_some_and(|(s, _)| s == session) {
+            return false;
+        }
+        if let Some((_, m)) = self.bus_running.take() {
+            if m.kind == Kind::Request {
+                self.bus_answer_stopped(m);
+            }
         }
         self.bus_busy(false);
-        self.relayed_next();
+        true
     }
 
     /// The user stopped a turn. One answering a request answers it so;
     /// waiting messages hold until `/bus resume`, so the user has the
     /// session back.
     pub(super) fn bus_interrupted(&mut self) {
-        self.app.relayed_from = None;
-        if let Some(m) = self.bus_running.take() {
-            if let Some(b) = self.bus.clone() {
+        if let Some(m) = self.bus_take_running() {
+            self.app.relayed_from = None;
+            if m.kind == Kind::Request {
+                self.bus_answer_stopped(m);
+            } else if let Some(b) = self.bus.clone() {
                 tokio::spawn(async move {
-                    if m.kind == Kind::Request {
-                        let _ = b
-                            .send(
-                                "",
-                                Kind::Response,
-                                "The session's user stopped this request before it finished.",
-                                Some(&m.id),
-                                m.hop,
-                            )
-                            .await;
-                    }
                     let _ = b.ack(&m.id).await;
                 });
             }
+            self.bus_busy(false);
         }
-        self.bus_busy(false);
         // Replies the model read before the stop are handled: they hold
         // nothing up (#410).
         self.bus_purge_taken();

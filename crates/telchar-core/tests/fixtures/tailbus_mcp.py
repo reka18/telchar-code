@@ -13,8 +13,9 @@ that request out (else helper@m), or from $FAKE_TAILBUS_ANSWER_FROM;
 from that request's sender;
 unset, nothing comes back.
 
-$FAKE_TAILBUS_LATER (a JSON list) is handed out once, on a wait at least
-two seconds after the inbox was.
+$FAKE_TAILBUS_LATER (a JSON list) is handed out on a wait at least two
+seconds after the inbox was, then deleted: written again (whole, then
+renamed into place), it's handed out again.
 
 A tool named in $FAKE_TAILBUS_FAIL (comma-separated) fails: its call is
 logged, and answered with isError.
@@ -37,13 +38,15 @@ log for it.
 A tool named in $FAKE_TAILBUS_STALL (comma-separated) is logged, then
 answered only after 30 seconds, as a stalled tailbus would; nothing else
 is answered meanwhile, and it exits if the program that started it does.
+With $FAKE_TAILBUS_STALL_ALONE set, other calls are answered meanwhile,
+as tailbus's own server, which serves each call on a thread, does.
 
 With $FAKE_TAILBUS_NEED_DAEMON set, it looks for the daemon as tailbus
 does (#426): `bus.sock` in $TAILBUS_HOME (or $ACRBUS_HOME), else
 $XDG_STATE_HOME/tailbus, else ~/.local/state/tailbus, by its own
 environment. With none there, every call fails as tailbus's does when its
 daemon isn't running."""
-import json, os, sys, time
+import json, os, sys, threading, time
 
 LOG = os.environ.get("FAKE_TAILBUS_LOG")
 INBOX = os.environ.get("FAKE_TAILBUS_INBOX")
@@ -54,6 +57,8 @@ ASK_DELAY = float(os.environ.get("FAKE_TAILBUS_ASK_DELAY", "0"))
 LATER = os.environ.get("FAKE_TAILBUS_LATER")
 FAIL = set(filter(None, os.environ.get("FAKE_TAILBUS_FAIL", "").split(",")))
 STALL = set(filter(None, os.environ.get("FAKE_TAILBUS_STALL", "").split(",")))
+STALL_ALONE = bool(os.environ.get("FAKE_TAILBUS_STALL_ALONE"))
+OUT = threading.Lock()
 HOP = bool(os.environ.get("FAKE_TAILBUS_HOP"))
 ANSWER_FROM = os.environ.get("FAKE_TAILBUS_ANSWER_FROM")
 NEED_DAEMON = bool(os.environ.get("FAKE_TAILBUS_NEED_DAEMON"))
@@ -90,7 +95,18 @@ def log(entry):
             f.write(json.dumps(entry) + "\n")
 
 def send(m):
-    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+    with OUT:
+        sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+
+def answer_later(mid, name):
+    """Answer call `mid` after 30 seconds, unless the program that
+    started the fake has gone (then the fake goes too)."""
+    parent = os.getppid()
+    for _ in range(300):
+        if os.getppid() != parent:
+            os._exit(0)
+        time.sleep(0.1)
+    send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "ok " + name}]}})
 
 log({"started": {k: os.environ.get(k) for k in ("TAILBUS_AGENT", "TAILBUS_BILLING", "TAILBUS_MODEL")}, "argv": sys.argv[1:],
      "home": {k: os.environ.get(k) for k in ("TAILBUS_HOME", "HOME")}})
@@ -109,10 +125,12 @@ def take():
 def take_all():
     global taken, queued, taken_at, later_taken
     out, queued = queued, []
-    if taken and LATER and not later_taken and time.time() - taken_at >= 2 and os.path.exists(LATER):
+    if taken and LATER and time.time() - taken_at >= 2 and os.path.exists(LATER):
         later_taken = True
         with open(LATER) as f:
-            return json.load(f) + out
+            batch = json.load(f)
+        os.remove(LATER)
+        return batch + out
     if taken or not INBOX or not os.path.exists(INBOX):
         return out
     taken = True
@@ -135,6 +153,9 @@ for line in sys.stdin:
     elif method == "tools/call":
         name, args = m["params"]["name"], m["params"].get("arguments", {})
         log({"call": name, "args": args})
+        if name in STALL and STALL_ALONE:
+            threading.Thread(target=answer_later, args=(mid, name), daemon=True).start()
+            continue
         if name in STALL:
             # Gone with the program that started it, not left behind.
             parent = os.getppid()

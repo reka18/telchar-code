@@ -85,6 +85,27 @@ with its model and who pays for it, and can message it as
   that is killed, or crashes, answers nothing. Local bus messages wait in
   the bus's mailbox instead, and come back when the session opens again
   (#397).
+- **What it has dealt with is marked handled** on tailbus (`msg_ack`),
+  so `tailbus status` and `msg_inbox` stop counting it as open (#507).
+  tailbus marks a session's notices and responses itself only when it
+  sees one of its turns end, which it never does for Telchar. A notice or
+  a response that starts a turn is marked when that turn ends, whether it
+  went well or failed, or when you stop it with Esc; never as it comes or
+  while it waits. One still waiting, or whose turn is still running, when
+  Telchar closes stays open, and tailbus hands it to the session that
+  next holds the name. A progress note, an answer and a cancel are marked
+  once shown or acted on. A request is marked by its answer, and an ask
+  by your answer to it. If the model marks something handled itself
+  (`tailbus_msg_ack`) or answers it, Telchar's own mark changes nothing:
+  tailbus takes a second one as done. Marking runs on its own, so a slow
+  tailbus never holds the terminal up: each is given up after 10 seconds,
+  one that fails is shown as a notice in the tab you're looking at, and
+  closing waits at most 10 seconds for what's left, while it answers
+  the requests still waiting. Closing the tab whose turn serves a
+  message ends that turn: a request is told it was stopped, a notice or
+  response stays open, and the next message starts in the tab shown. A message set aside unread (above) is never
+  marked: nobody read it, and marking it would tell its sender it was
+  handled. It stays open until tailbus lets it lapse.
 - **Who may send requests:** the `tailbus_receive` permission, by the
   sender's address (`name@machine`). Allowed by default. For example,
   to take requests only from your own coordinator and ask about the rest:
@@ -121,7 +142,7 @@ saying which agent asks, and sends your answer back. A permission offers
 allow once, allow for the rest of that agent's session, or reject;
 nothing is saved as a rule on your side. If you cancel a request (with
 `tailbus_msg_cancel`), a Telchar session serving it stops its turn
-without answering.
+without answering, in whichever tab runs it.
 
 This needs a tailbus that sends structured messages to clients other
 than Claude Code; with an older one Telchar says so, and the session
@@ -170,8 +191,9 @@ and why not. tailbus keeps no headless service of its own.
   limit](headless-agents.md#tailbuss-handoff-limit), #505).
 - What it deals with is marked handled on tailbus (`msg_ack` for what
   asks nothing back, once its turn ends), so `tailbus status` doesn't keep
-  counting it as open. An ask from a peer, which a headless agent can't
-  show, stays open until it lapses ([On tailbus
+  counting it as open, as a session's is. An ask from a peer, which a
+  headless agent can't show, stays open until it lapses, as tailbus asks
+  of a session nobody is at ([On tailbus
   too](headless-agents.md#on-tailbus-too)).
 
 Any other headless run is never on tailbus ([D101](../DECISIONLOG.md#d101)):
