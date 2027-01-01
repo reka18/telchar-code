@@ -1312,6 +1312,12 @@ impl From<reqwest::Error> for Error {
     }
 }
 
+/// How a stream error begins when the provider's safety filter refused
+/// the request's prompt before answering (Gemini's `promptFeedback`
+/// `blockReason`): `prompt blocked: SAFETY`. Classified as a refusal of
+/// the content, not as a malformed stream (#487).
+pub const PROMPT_BLOCKED: &str = "prompt blocked: ";
+
 /// The largest generated image or file (decoded) a response may carry, as
 /// for attachments; a larger one is dropped with a note.
 pub const GENERATED_MEDIA_MAX: usize = 20 * 1024 * 1024;

@@ -221,7 +221,13 @@ pub fn redact(text: &str, secrets: &[String], counts: &mut Redactions) -> String
 /// - the value of `password=`, `secret=`, `token=`, `api_key=` and the
 ///   like (URL queries and env lines, no spaces around the `=`), and of
 ///   JSON fields so named. Empty values, `$VAR` references, `<…>` and
-///   placeholders (`your…`, `example`, `changeme`, `xxx`, `***`) stay.
+///   placeholders (`your…`, `example`, `changeme`, `xxx`, `***`) stay;
+/// - credentials in commands (#532): the password in a URL's
+///   `user:password@`, the value of an `x-api-key`, `api-key`,
+///   `x-auth-token` or `private-token` header (8 characters or more), the
+///   password in curl's `-u`/`--user user:password`, and the value after a
+///   `--password`, `--token`, `--secret` or `--api-key` style flag (the
+///   flag's name ends so), with the same exceptions.
 ///
 /// Patterns miss secrets that look like ordinary text: redaction lowers the
 /// risk of sharing a transcript; it doesn't remove it.
@@ -342,7 +348,57 @@ pub fn redact_patterns(text: &str, counts: &mut Redactions) -> String {
     }
     out.push_str(&text[last..]);
     counts.assignment += n;
-    out
+    redact_command_credentials(&out, counts)
+}
+
+/// The credentials in commands [`redact_patterns`] lists last, counted as
+/// assignments.
+fn redact_command_credentials(text: &str, counts: &mut Redactions) -> String {
+    use regex::{Captures, Regex};
+    use std::sync::LazyLock;
+    // `https://user:password@host`: the user stays.
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(\b[a-z][a-z0-9+.\-]*://[^\s:/@'\x22]+:)([^\s@/'\x22]+)(@)").unwrap()
+    });
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(\b(?:x-api-key|api-key|x-auth-token|private-token)\s*:\s*)([^\s'\x22,;]+)",
+        )
+        .unwrap()
+    });
+    // `curl -u user:password`, `--user=user:password`; only on a line that
+    // runs curl, as `-u` means something else elsewhere.
+    static CURL_USER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"((?:^|\s)(?:-u|--user)(?:\s+|=)['\x22]?[^\s:'\x22]+:)([^\s'\x22]+)").unwrap()
+    });
+    static FLAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)((?:^|\s)--[a-z0-9\-]*(?:password|passwd|passphrase|token|secret|api-?key)(?:\s+|=)['\x22]?)([^\s'\x22]+)")
+            .unwrap()
+    });
+    let mut n = 0;
+    let mut swap = |re: &Regex, text: &str, ok: &dyn Fn(&str, &Captures) -> bool| -> String {
+        re.replace_all(text, |c: &Captures| {
+            let tail = c.get(3).map_or("", |m| m.as_str());
+            if ok(text, c) && secret_value(&c[2]) && !c[2].starts_with('-') {
+                n += 1;
+                format!("{}{SECRET}{tail}", &c[1])
+            } else {
+                c[0].to_string()
+            }
+        })
+        .into_owned()
+    };
+    let t = swap(&URL, text, &|_, _| true);
+    let t = swap(&HEADER, &t, &|_, c| c[2].len() >= 8);
+    let t = swap(&CURL_USER, &t, &|all, c| {
+        let at = c.get(0).unwrap().start();
+        let line = all[..at].rsplit('\n').next().unwrap_or("");
+        line.split(|ch: char| ch.is_whitespace() || ch == '/')
+            .any(|w| w == "curl")
+    });
+    let t = swap(&FLAG, &t, &|_, _| true);
+    counts.assignment += n;
+    t
 }
 
 /// What a field or variable holding a secret is called: the name ends in

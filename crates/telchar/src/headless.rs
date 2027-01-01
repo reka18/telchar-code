@@ -285,21 +285,17 @@ impl Sink for Quiet {
     fn retry(&mut self, _: u32, _: &str, _: std::time::Duration) {
         self.waited = false;
     }
-    fn auto_notice(&mut self, n: &telchar_core::auto_mode::Notice) {
-        for line in log_lines(n) {
-            log(line);
-        }
-    }
+    /// Auto mode's notices were logged as they happened
+    /// ([`log_auto_mode`]): nothing more here.
+    fn auto_notice(&mut self, _: &telchar_core::auto_mode::Notice) {}
 }
 
-/// The log's lines for auto mode's notice `n`: its text, then why a
-/// check had no usable answer, when it had none (#457).
-fn log_lines(n: &telchar_core::auto_mode::Notice) -> Vec<String> {
-    let mut out = vec![n.text.clone()];
-    if let Some(why) = &n.why {
-        out.push(telchar_core::auto_mode::why_line(why));
-    }
-    out
+/// Auto mode's lines for session `id` go to the log as they happen
+/// (D113): each block or pause and why a check had no usable answer
+/// (#457), and each check that allowed a call, before the call runs
+/// (#471). Its subagents share its state, so theirs come too.
+fn log_auto_mode(id: &str) {
+    telchar_core::auto_mode::state(id).log_to(Some(Arc::new(|line: &str| log(line))));
 }
 
 pub(crate) fn log(line: impl AsRef<str>) {
@@ -372,6 +368,7 @@ impl Opener {
             }
             None => s.set_tailbus_server(None),
         }
+        log_auto_mode(&s.id);
         // Nobody attends it: a missing Claude Code says where to set it up.
         s.set_unattended(true);
         // A grant for the session that a secret's guard covers is kept
@@ -2605,32 +2602,6 @@ mod tests {
 
     fn args(a: &[&str]) -> bool {
         headless_args(a.iter().map(std::ffi::OsString::from))
-    }
-
-    /// #457: the agent's log says why a check had no usable answer, on
-    /// the line after the block; other notices are one line.
-    #[test]
-    fn a_check_with_no_answer_logs_why() {
-        use telchar_core::auto_mode::{Notice, NO_VERDICT};
-        let n = Notice {
-            text: NO_VERDICT.into(),
-            blocked: None,
-            why: Some("no answer within 30 seconds".into()),
-        };
-        assert_eq!(
-            super::log_lines(&n),
-            vec![
-                NO_VERDICT.to_string(),
-                "Why auto mode's check had no usable answer: no answer within 30 seconds"
-                    .to_string()
-            ]
-        );
-        let n = Notice {
-            text: "Auto mode paused".into(),
-            blocked: None,
-            why: None,
-        };
-        assert_eq!(super::log_lines(&n), vec!["Auto mode paused".to_string()]);
     }
 
     #[test]

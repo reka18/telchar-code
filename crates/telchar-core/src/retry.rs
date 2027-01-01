@@ -240,6 +240,10 @@ pub fn classify(e: &Error) -> Class {
         // Providers report a stream's error frame as its JSON; anything else
         // here is a frame that could not be parsed.
         Error::Decode(body) if body.trim_start().starts_with('{') => classify_failure(None, body),
+        // The provider's safety filter refused the prompt (Gemini's
+        // `blockReason`): a refusal of the content, as a status error
+        // saying so is (#487).
+        Error::Decode(body) if body.starts_with(telchar_ai::PROMPT_BLOCKED) => Class::ContentPolicy,
         Error::Decode(_) => Class::InvalidOutput,
         // Rejected before sending (e.g. media the protocol cannot carry).
         Error::Invalid(_) => Class::InvalidRequest,
@@ -1461,5 +1465,48 @@ mod timeout_tests {
             waiting_note("oMLX", Duration::from_secs(45), None),
             "Waiting for oMLX · nothing for 45s"
         );
+    }
+
+    /// #487: a provider's refusal of the content is told apart on every
+    /// protocol: a status error saying so (Azure's and OpenAI's codes), a
+    /// stream error frame saying so, and Gemini's blocked prompt; a
+    /// malformed frame or a rejected request for another reason isn't.
+    #[test]
+    fn a_content_refusal_is_told_apart_on_every_protocol() {
+        let status = |s: u16, body: &str| Error::Status {
+            status: s,
+            body: body.into(),
+            retry_after: None,
+        };
+        let refusals = [
+            status(
+                400,
+                r#"{"error":{"message":"filtered","code":"content_filter","status":400}}"#,
+            ),
+            status(
+                400,
+                r#"{"error":{"message":"Your request was rejected as a result of our safety system.","code":"content_policy_violation"}}"#,
+            ),
+            Error::Decode(r#"{"error":{"code":"content_filter","message":"filtered"}}"#.into()),
+            Error::Decode(format!("{}SAFETY", telchar_ai::PROMPT_BLOCKED)),
+            Error::Decode(format!("{}PROHIBITED_CONTENT", telchar_ai::PROMPT_BLOCKED)),
+        ];
+        for e in &refusals {
+            assert_eq!(classify(e), Class::ContentPolicy, "{e:?}");
+            assert!(!classify(e).retryable(), "{e:?}");
+        }
+        let others = [
+            Error::Decode("expected value at line 1 column 1: not json".into()),
+            Error::Decode("bad frame: prompt blocked: SAFETY".into()),
+            status(
+                400,
+                r#"{"error":{"message":"bad request","type":"invalid_request_error"}}"#,
+            ),
+            status(401, r#"{"error":{"message":"auth"}}"#),
+            status(500, "internal"),
+        ];
+        for e in &others {
+            assert_ne!(classify(e), Class::ContentPolicy, "{e:?}");
+        }
     }
 }

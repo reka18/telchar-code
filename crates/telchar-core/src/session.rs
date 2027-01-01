@@ -127,8 +127,8 @@ pub trait Sink: Send {
     /// own, so a terminal's transcript says it.
     fn auto_notice(&mut self, n: &crate::auto_mode::Notice) {
         self.notice(&n.text);
-        if let Some(why) = &n.why {
-            self.notice(&crate::auto_mode::why_line(why));
+        if let Some(line) = crate::auto_mode::why_line_of(n) {
+            self.notice(&line);
         }
     }
     /// A background task's report Telchar records in the history (D109):

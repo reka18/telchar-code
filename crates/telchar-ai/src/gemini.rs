@@ -799,7 +799,7 @@ pub fn resume(state: &mut State, dropped: bool) -> Result<Option<String>, Error>
 pub fn finish(state: &mut State) -> Result<Vec<Event>, Error> {
     if state.finish.is_none() {
         if let Some(r) = state.blocked.take() {
-            return Err(Error::Decode(format!("prompt blocked: {r}")));
+            return Err(Error::Decode(format!("{}{r}", crate::PROMPT_BLOCKED)));
         }
     }
     let mut out = Vec::new();

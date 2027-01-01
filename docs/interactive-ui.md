@@ -671,8 +671,11 @@ values, MCP headers and environment) replaced with `[redacted:credential]`,
 and secret-shaped text replaced with `[redacted:secret]`: private key
 blocks, keys with a well-known prefix (`sk-`, `ghp_`, `glpat-`, `xoxb-`,
 `AKIA`, `AIza` and others), `Authorization: Bearer` and `Basic` values,
-JSON web tokens, and the values of `password=`, `token=`, `api_key=` and
-the like (in URLs, env lines and JSON). Media bytes and provider state are
+JSON web tokens, the values of `password=`, `token=`, `api_key=` and
+the like (in URLs, env lines and JSON), and credentials written into
+commands (a URL's `user:password@`, an `x-api-key` or `api-key` header's
+value, curl's `-u user:password`, the value after a `--password` or
+`--token` style flag). Media bytes and provider state are
 left alone. A secret that looks like ordinary text is not recognized: the
 patterns lower the risk, they don't remove it. Use sanitized JSON, or
 leave tools out, for a transcript you share. An

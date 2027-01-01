@@ -347,3 +347,82 @@ fn existing_exports_change_only_by_redaction() {
         3
     );
 }
+
+/// #532: credentials written into commands: a URL's password, an API key
+/// header's value, curl's `-u user:password` and a `--password`-style
+/// flag's value. The user name and the rest of the command stay.
+#[test]
+fn credentials_in_commands_are_redacted() {
+    let pw = k("Pw", "9x7Qz2Lm4");
+    let key = k("kq", "81Zr5tYw3Vn");
+    let cases = [
+        (
+            format!("git clone https://deploy:{pw}@git.example.invalid/r.git"),
+            format!("git clone https://deploy:{SECRET}@git.example.invalid/r.git"),
+        ),
+        (
+            format!("curl -H 'x-api-key: {key}' https://api.example.invalid"),
+            format!("curl -H 'x-api-key: {SECRET}' https://api.example.invalid"),
+        ),
+        (
+            format!("curl -H \"Api-Key: {key}\" -d @f"),
+            format!("curl -H \"Api-Key: {SECRET}\" -d @f"),
+        ),
+        (
+            format!("curl -s -u admin:{pw} https://h.example.invalid"),
+            format!("curl -s -u admin:{SECRET} https://h.example.invalid"),
+        ),
+        (
+            format!("/usr/bin/curl --user=admin:{pw} x"),
+            format!("/usr/bin/curl --user=admin:{SECRET} x"),
+        ),
+        (
+            format!("tool login --password {pw} --user me"),
+            format!("tool login --password {SECRET} --user me"),
+        ),
+        (
+            format!("gh auth --api-token='{key}' status"),
+            format!("gh auth --api-token='{SECRET}' status"),
+        ),
+        (
+            format!("psql postgres://app:{pw}@db.example.invalid/x"),
+            format!("psql postgres://app:{SECRET}@db.example.invalid/x"),
+        ),
+    ];
+    for (input, want) in &cases {
+        let (out, c) = red(input);
+        assert_eq!(&out, want, "{input}");
+        assert_eq!(c.assignment, 1, "{input}");
+    }
+}
+
+/// #532: ordinary commands are left alone: `-u` outside curl, a user and
+/// group, flags naming a file, references, placeholders, URLs without a
+/// password, scp-style and ssh URLs.
+#[test]
+fn ordinary_commands_keep_their_words() {
+    for text in [
+        "git push -u origin main",
+        "sort -u names.txt",
+        "docker run -u app:staff image",
+        "docker run -u 1000:1000 image",
+        "curl https://example.invalid/a:b@c",
+        "git clone https://github.com/o/r.git",
+        "git clone git@github.com:o/r.git",
+        "git clone ssh://git@host.example.invalid/r.git",
+        "curl -u \"$USER:$PASS\" https://h.example.invalid",
+        "curl https://user:$TOKEN@h.example.invalid",
+        "tool --token-file ./t --password-stdin",
+        "tool --password $PASSWORD",
+        "tool --password --verbose",
+        "tool --token <your-token>",
+        "curl -H 'x-api-key: short' x",
+        "curl -H 'x-api-key: $API_KEY' x",
+        "echo 'token: none today'",
+        "cargo test -- --test-threads 4",
+    ] {
+        let (out, c) = red(text);
+        assert_eq!(out, text);
+        assert_eq!(c.assignment, 0, "{text}");
+    }
+}
