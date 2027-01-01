@@ -1144,6 +1144,11 @@ pub enum Event {
         quiet: std::time::Duration,
         limit: Option<std::time::Duration>,
     },
+    /// The usage the provider had reported when the stream broke, before
+    /// its final count (Anthropic's input tokens at `message_start`): sent
+    /// just before the error, so what was billed isn't shown as nothing
+    /// (#525).
+    Usage(Usage),
 }
 
 /// Where a provider's own compaction of its context is (D119).
@@ -1238,9 +1243,31 @@ pub enum Error {
     /// No response headers, or a stream silent for too long (D130).
     #[error("{0}")]
     Timeout(wait::Timeout),
+    /// The response reached its end and failed there (#525): its finish
+    /// reason says so (Gemini's `MALFORMED_FUNCTION_CALL`, Bedrock's
+    /// `malformed_tool_use`, Chat's `error`), or data came after its finish
+    /// reason that contradicts it. Never a break in the stream: its tool
+    /// calls don't run.
+    #[error("{message}")]
+    Finished { message: String, retryable: bool },
 }
 
 impl Error {
+    /// Whether this error, inside a response's stream, broke the response
+    /// off (#525): the connection dropped or ended early, the stream
+    /// stalled or came malformed, or the provider reported a server error
+    /// (overloaded, a 5xx) in it. A response that failed at its end
+    /// ([`Error::Finished`]) is not a break: the calls before it don't
+    /// count.
+    pub fn breaks_stream(&self) -> bool {
+        match self {
+            Error::Transport(_) | Error::Decode(_) => true,
+            Error::Timeout(t) => t.stage == wait::Stage::Silence,
+            Error::Provider { retryable, .. } => *retryable,
+            Error::Finished { .. } | Error::Status { .. } | Error::Invalid(_) => false,
+        }
+    }
+
     /// Whether retrying the same request may succeed.
     pub fn retryable(&self) -> bool {
         match self {
@@ -1251,9 +1278,17 @@ impl Error {
             }
             Error::Transport(_) => true,
             Error::Decode(_) | Error::Invalid(_) => false,
-            Error::Provider { retryable, .. } => *retryable,
+            Error::Provider { retryable, .. } | Error::Finished { retryable, .. } => *retryable,
             Error::Timeout(t) => t.retryable(),
         }
+    }
+}
+
+/// A failing finish reason: `<route> stopped with <reason>`.
+pub(crate) fn stopped_with(route: &str, reason: &str, retryable: bool) -> Error {
+    Error::Finished {
+        message: format!("{route} stopped with {reason}"),
+        retryable,
     }
 }
 
@@ -1722,6 +1757,12 @@ impl Collector {
         }
     }
 
+    /// Whether a reasoning block is still streaming (it hasn't ended, and
+    /// nothing else has come after it).
+    pub fn reasoning_open(&self) -> bool {
+        matches!(self.open, Some(Open::Reasoning(_)))
+    }
+
     /// Tool calls whose arguments are still streaming, with the input
     /// parsed so far: `(id, name, input)`.
     pub fn forming(&self) -> Vec<(&str, &str, Value)> {
@@ -1808,6 +1849,79 @@ pub struct Failure {
     /// Tool calls whose arguments were still streaming are left out. Boxed
     /// to keep the error small.
     pub partial: Option<Box<Response>>,
+    /// How far the response got before it failed (#525).
+    pub progress: Progress,
+}
+
+/// How far a response got before its stream broke, as Claude Code tells
+/// the cases apart (#525): whether a block of the answer completed, or
+/// started once thinking had completed. Past that point the request is
+/// never sent again, since that could run the same tool calls twice: what
+/// completed is kept and its finished tool calls run.
+///
+/// Only what the provider's stream marked complete counts: a tool call is
+/// complete at its [`Event::ToolCall`], which each protocol emits only once
+/// the call is closed (Anthropic's and Bedrock's block stop, a Responses
+/// `output_item.done`, a Gemini `functionCall` part, which comes whole,
+/// and Chat Completions' finish reason). A call whose arguments are still
+/// streaming never counts, even if what came so far parses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// A block of the answer completed: text that ended, a complete tool
+    /// call, a provider-run tool, media.
+    pub completed: bool,
+    /// A thinking block completed.
+    pub thought: bool,
+    /// Text or a tool call started after a thinking block completed.
+    pub started_after_thought: bool,
+    /// A thinking block was still streaming when the stream broke: its
+    /// part (the last) has no signature to replay it with.
+    pub reasoning_cut: bool,
+    /// The open text block has text.
+    text: bool,
+}
+
+impl Progress {
+    /// Follow `ev`.
+    pub fn push(&mut self, ev: &Event) {
+        match ev {
+            Event::TextStart(_) => self.text = false,
+            Event::TextDelta(d) if !d.is_empty() => {
+                self.text = true;
+                self.started_after_thought |= self.thought;
+            }
+            Event::TextEnd(_) => {
+                self.completed |= self.text;
+                self.text = false;
+            }
+            Event::ReasoningEnd(_) => self.thought = true,
+            Event::ToolInputStart { .. } => self.started_after_thought |= self.thought,
+            Event::ToolCall { .. }
+            | Event::HostedCall(_)
+            | Event::HostedResult(_)
+            | Event::Media(_) => self.completed = true,
+            _ => {}
+        }
+    }
+
+    /// Whether what came is kept and the request never sent again: a block
+    /// of the answer completed, or one started after thinking completed.
+    pub fn kept(&self) -> bool {
+        self.completed || self.started_after_thought
+    }
+}
+
+/// What a response that broke after [`Progress::kept`] keeps for the
+/// history (#525): its parts as streamed, with their provider state, less
+/// a thinking block that was cut off (it has no signature, and the next
+/// request would be refused with it).
+pub fn cut_off(mut parts: Vec<Part>, progress: &Progress) -> Vec<Part> {
+    if progress.reasoning_cut
+        && matches!(parts.last(), Some(Part::Reasoning(r)) if r.meta.is_none())
+    {
+        parts.pop();
+    }
+    parts
 }
 
 impl std::fmt::Display for Failure {
@@ -1837,29 +1951,45 @@ pub async fn assemble(
 ) -> Result<Response, Failure> {
     use futures_util::StreamExt;
     let mut parts = Collector::default();
+    let mut progress = Progress::default();
     let mut finish: Option<(FinishReason, Usage, Option<Value>)> = None;
-    let fail =
-        |error: Error, parts: Collector, finish: Option<(FinishReason, Usage, Option<Value>)>| {
-            let parts = parts.finish();
-            let (usage, raw_usage) = finish.map(|f| (f.1, f.2)).unwrap_or_default();
-            Failure {
-                error,
-                partial: (!parts.is_empty()).then(|| {
-                    Box::new(Response {
-                        parts,
-                        reason: Reason::Error.into(),
-                        usage,
-                        raw_usage,
-                    })
-                }),
-            }
+    // What the provider had reported of the usage when the stream broke.
+    let mut so_far: Option<Usage> = None;
+    let fail = |error: Error,
+                parts: Collector,
+                mut progress: Progress,
+                finish: Option<(FinishReason, Usage, Option<Value>)>,
+                so_far: Option<Usage>| {
+        progress.reasoning_cut = parts.reasoning_open();
+        let parts = parts.finish();
+        let (usage, raw_usage) = match finish {
+            Some(f) => (f.1, f.2),
+            None => (so_far.unwrap_or_default(), None),
         };
+        Failure {
+            error,
+            partial: (!parts.is_empty()).then(|| {
+                Box::new(Response {
+                    parts,
+                    reason: Reason::Error.into(),
+                    usage,
+                    raw_usage,
+                })
+            }),
+            progress,
+        }
+    };
     while let Some(ev) = stream.next().await {
         let ev = match ev {
             Ok(ev) => ev,
-            Err(e) => return Err(fail(e, parts, finish)),
+            Err(e) => return Err(fail(e, parts, progress, finish, so_far)),
         };
+        if let Event::Usage(u) = &ev {
+            so_far = Some(*u);
+            continue;
+        }
         each(&ev);
+        progress.push(&ev);
         if let Event::Finish {
             reason,
             usage,
@@ -1880,7 +2010,9 @@ pub async fn assemble(
         None => Err(fail(
             Error::Transport("the response stream ended before the model finished".into()),
             parts,
+            progress,
             None,
+            so_far,
         )),
     }
 }
@@ -2191,6 +2323,17 @@ pub(crate) trait Decoder: Send + 'static {
     fn resume(&mut self, _dropped: bool) -> Result<Option<String>, Error> {
         Ok(None)
     }
+    /// Whether the response's stop reason came, and only its closing (usage,
+    /// the stream's end) is left: a lost connection from here ends it as
+    /// finished, with [`Decoder::end`], and data that contradicts the stop
+    /// reason fails it as [`Error::Finished`] (#525).
+    fn stopped(&self) -> bool {
+        false
+    }
+    /// The usage reported so far, before the final count.
+    fn usage(&self) -> Option<Usage> {
+        None
+    }
 }
 
 /// Decode a complete SSE body; used by tests to run the real decoders.
@@ -2253,37 +2396,69 @@ pub(crate) fn drive_resuming<D: Decoder>(
     // (D130).
     let heard = wait::Heard::current();
     async_stream::stream! {
+        let given_up = heard.as_ref().map(wait::Heard::given_up);
         let mut resp = resp;
         loop {
             let mut bytes = resp.bytes_stream();
             let mut parser = sse::Parser::default();
             let mut utf8 = openai::Utf8::default();
             let mut dropped = None;
-            'read: while let Some(chunk) = bytes.next().await {
+            // Past its stop reason, the response was cut off before its end.
+            let mut cut = false;
+            'read: loop {
+                let next = match &given_up {
+                    Some(g) if d.stopped() => tokio::select! {
+                        c = bytes.next() => c,
+                        _ = g.notified() => { cut = true; break 'read; }
+                    },
+                    _ => bytes.next().await,
+                };
+                let Some(chunk) = next else { break 'read };
                 let chunk = match chunk {
                     Ok(c) => {
                         if let Some(h) = &heard { h.now(); }
                         c
                     }
+                    // After the stop reason, a lost connection ends a
+                    // finished response (#525).
+                    Err(_) if d.stopped() => { cut = true; break 'read; }
                     Err(e) => {
                         // A connection failure may resume; a timeout ends
                         // the response.
                         let timeout = e.is_timeout();
                         let e = Error::from(e);
-                        if timeout || reopen.is_none() { yield Err(e); return; }
+                        if timeout || reopen.is_none() {
+                            if let Some(u) = d.usage() { yield Ok(Event::Usage(u)); }
+                            yield Err(e);
+                            return;
+                        }
                         dropped = Some(e);
                         break 'read;
                     }
                 };
                 for frame in parser.push(&utf8.push(&chunk)) {
+                    let stopped = d.stopped();
                     match d.frame(&frame) {
                         Ok(evs) => for ev in evs { yield Ok(ev); },
-                        Err(e) => { yield Err(e); return; }
+                        // Data that contradicts the stop reason: the
+                        // response can't be trusted (#525).
+                        Err(Error::Decode(m)) if stopped => {
+                            yield Err(Error::Finished { message: m, retryable: false });
+                            return;
+                        }
+                        // A server error after it: the response finished.
+                        Err(_) if stopped => { cut = true; break 'read; }
+                        Err(e) => {
+                            if let Some(u) = d.usage() { yield Ok(Event::Usage(u)); }
+                            yield Err(e);
+                            return;
+                        }
                     }
+                    if let Some(h) = heard.as_ref().filter(|_| d.stopped()) { h.stop(); }
                     if d.done() { break 'read; }
                 }
             }
-            if dropped.is_none() && !d.done() {
+            if dropped.is_none() && !cut && !d.done() {
                 // A last frame without its blank line; a torn one is dropped.
                 if let Some(frame) = parser.finish() {
                     match d.frame(&frame) {
@@ -2303,7 +2478,11 @@ pub(crate) fn drive_resuming<D: Decoder>(
                     Err(e) => { yield Err(e); return; }
                 },
                 _ => {
-                    if let Some(e) = dropped { yield Err(e); return; }
+                    if let Some(e) = dropped {
+                        if let Some(u) = d.usage() { yield Ok(Event::Usage(u)); }
+                        yield Err(e);
+                        return;
+                    }
                     break;
                 }
             }

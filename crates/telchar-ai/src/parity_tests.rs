@@ -325,7 +325,10 @@ fn out(events: Result<Vec<Event>, Error>) -> Out {
 
 fn provider_err(r: Result<Vec<Event>, Error>) -> (String, bool) {
     match r {
-        Err(Error::Provider { message, retryable }) => (message, retryable),
+        // A failing finish reason is its own variant (#525).
+        Err(Error::Provider { message, retryable } | Error::Finished { message, retryable }) => {
+            (message, retryable)
+        }
         other => panic!("expected a provider error, got {other:?}"),
     }
 }
@@ -1832,12 +1835,25 @@ fn anthropic_messages_streams() {
             );
         }),
         ("anthropic-messages :: requires message_stop before completing a streamed message", || {
+            // Changed (#525): once `message_delta` gave the stop reason, a
+            // stream that ends without `message_stop` is a finished
+            // message, as Claude Code treats it; before it, it's cut off.
             let r = anth(&sse(&[
                 start(5),
                 block_start(0, json!({"type": "text", "text": ""})),
                 block_delta(0, json!({"type": "text_delta", "text": "Hello"})),
                 block_stop(0),
                 message_delta("end_turn", 1),
+            ]));
+            assert!(
+                matches!(r.as_deref(), Ok([.., Event::Finish { reason, .. }]) if reason.normalized == Reason::Stop),
+                "{r:?}"
+            );
+            let r = anth(&sse(&[
+                start(5),
+                block_start(0, json!({"type": "text", "text": ""})),
+                block_delta(0, json!({"type": "text_delta", "text": "Hello"})),
+                block_stop(0),
             ]));
             assert!(matches!(r, Err(Error::Transport(_))), "{r:?}");
         }),

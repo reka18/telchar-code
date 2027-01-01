@@ -415,7 +415,19 @@ Streams (`lib.rs`, all protocols)
   calls that arrived first (OpenCode's `AIError.partial`). The session keeps
   that partial text and reasoning in the history when the failure ends the
   turn (OpenCode's "durably closes partial text/reasoning when the provider
-  stream fails"); a retried attempt still drops its partial output.
+  stream fails"); a retried attempt still drops its partial output. The
+  `Failure` also says how far the response got (`Progress`, #525): once a
+  block finished, or an answer started after thinking finished, the
+  session follows Claude Code instead of OpenCode, never retrying and
+  running the finished calls (`telchar-core/tests/broken_stream.rs`).
+- Chat Completions: a response's calls, and the end of its text and
+  reasoning, go out as its finish reason arrives, before the usage chunk
+  and `[DONE]` (#525); `Finish` still comes at the end with the usage.
+- A stream that breaks or ends after its stop reason is a finished
+  response (#525, as Claude Code): Anthropic's `message_delta`, Bedrock's
+  `messageStop`, Gemini's finish chunk and Chat's finish reason. OpenCode's
+  "requires message_stop before completing a streamed message" holds only
+  before `message_delta`. A failing finish reason is `Error::Finished`.
 - Responses: text for a message item that a later item concluded is dropped,
   and a repeated `output_item.added` for a known reasoning or call item is
   ignored.

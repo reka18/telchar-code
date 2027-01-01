@@ -5525,6 +5525,9 @@ async fn run_one(cwd: PathBuf, args: RunArgs) -> Result<()> {
     // A step limit only when one is set (D120): this flag, else the
     // agent's `steps`. A run never asks to go on at it: it stops.
     session.set_max_steps(args.max_steps);
+    // Nobody reads the turn as it streams: a response cut off with text is
+    // continued, as in Claude Code's `-p` (#525).
+    session.set_non_interactive(true);
     // Auto mode (D113): a block isn't run and the run carries on; once it
     // pauses, what would ask is asked as without it. Not available (no
     // classifier model), the run goes on in Build, saying why.

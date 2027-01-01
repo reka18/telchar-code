@@ -51,8 +51,10 @@ complete can do that; so can a local server reading a long prompt. Raise
 `settings.headerTimeout` or `settings.chunkTimeout` on the provider (in
 milliseconds, `0` for no limit; see
 [Waiting for a response](configuration.md#waiting-for-a-response-headertimeout-and-chunktimeout)).
-After `The response stopped arriving … may be incomplete`, what came is
-kept and no tool from it ran: send `continue`.
+After `… The response above may be incomplete.`, the response broke part
+way: what finished of it was kept and its finished tool calls ran (see
+[A response that breaks part way](configuration.md#a-response-that-breaks-part-way)).
+If the turn ended there, send `continue`.
 
 **Responses requests fail over the WebSocket.** The built-in `openai`
 provider, `azure` on its v1 API and `xai` set to `openai-responses` carry

@@ -223,6 +223,50 @@ async fn a_dropped_stream_is_retried_and_only_the_full_answer_is_kept() {
     m.assert_done();
 }
 
+/// A stream that drops after its finish reason, before its usage and
+/// `[DONE]`, is a finished response (#525, as Claude Code): its calls run,
+/// a text answer stands, and there's no error, retry or continuation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_drops_after_its_finish_reason_is_a_finished_response() {
+    let e = Env::new();
+    e.write("a.txt", "alpha");
+    let ask = M::tools().and(M::prompt("read a"));
+    let m = Model::start(
+        Script::new()
+            .titled("Read")
+            .then(
+                "calls",
+                ask.clone().and(M::step(0)),
+                Reply::empty()
+                    .and_call("read", json!({"path": "a.txt"}))
+                    .finish_then_drop("tool_calls"),
+            )
+            .then(
+                "answer",
+                ask.and(M::step(1)).and(M::last("alpha")),
+                Reply::text("a says alpha").finish_then_drop("stop"),
+            ),
+    )
+    .await;
+    e.config(&m.url, json!({}));
+    let out = e.run(&["run", "--format", "json", "read a"]).await;
+    out.ok();
+    let ev = out.events();
+    assert!(events_of(&ev, "retry").is_empty(), "{}", out.both());
+    assert!(
+        events_of(&ev, "notice").iter().all(|n| !n["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("may be incomplete")),
+        "{}",
+        out.both()
+    );
+    assert_eq!(out.text(), "a says alpha");
+    let sid = out.done()["session"].as_str().unwrap().to_string();
+    assert_eq!(user_texts(&e.history(&sid)), ["read a"], "never continued");
+    m.assert_done();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quota_429_is_not_retried() {
     let e = Env::new();

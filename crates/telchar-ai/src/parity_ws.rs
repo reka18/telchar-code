@@ -1561,3 +1561,39 @@ async fn sse_pings_on_an_http_fallback_mid_stream_still_count() {
         "the fallback's pings were missed: {took:?}"
     );
 }
+
+/// A Responses stream over the WebSocket that breaks after a function call
+/// item is done (#525): the call is kept, one whose arguments were done but
+/// not its item isn't, and nothing is sent again on the socket.
+#[tokio::test]
+async fn a_websocket_that_closes_after_a_done_call_keeps_only_that_call() {
+    let call = |item: &str, call: &str, done: bool| {
+        let mut v = vec![
+            Ok(Frame::Text(json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "id": item, "call_id": call, "name": "read", "arguments": ""}}).to_string())),
+            Ok(Frame::Text(json!({"type": "response.function_call_arguments.done", "item_id": item, "arguments": "{\"path\":\"a\"}"}).to_string())),
+        ];
+        if done {
+            v.push(Ok(Frame::Text(json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "id": item, "call_id": call, "name": "read", "arguments": "{\"path\":\"a\"}"}}).to_string())));
+        }
+        v
+    };
+    let mut frames = vec![Ok(Frame::Text(created("resp_ws").to_string()))];
+    frames.extend(call("fc_1", "c1", true));
+    frames.extend(call("fc_2", "c2", false));
+    frames.push(Err(WsError::new("socket closed", Phase::Close)));
+    let script = Scripted::new(vec![Reply { frames, end: true }]);
+    let t = script.transport();
+    let p = provider("https://api.openai.test/v1/");
+    let client = reqwest::Client::new();
+    let s = t
+        .stream(&p, &client, &request("read a"), Route::OpenAI)
+        .await
+        .unwrap();
+    let f = assemble(s, |_| {}).await.unwrap_err();
+    assert!(f.error.breaks_stream(), "{:?}", f.error);
+    assert!(f.progress.kept());
+    let partial = f.partial.unwrap();
+    let calls: Vec<_> = partial.tool_calls().into_iter().map(|c| c.0).collect();
+    assert_eq!(calls, ["c1"]);
+    assert_eq!(script.sent().len(), 1, "never sent again on the socket");
+}

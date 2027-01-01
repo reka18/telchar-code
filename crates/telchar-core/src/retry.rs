@@ -247,13 +247,17 @@ pub fn classify(e: &Error) -> Class {
         Error::Timeout(_) => Class::Transport,
         // An error a provider reported inside its stream, already judged
         // retryable or not by the protocol; its text refines the class.
-        Error::Provider { message, retryable } => match classify_failure(None, message) {
-            // The text did not decide it: trust the protocol's judgement,
-            // and never retry what it marked non-retryable.
-            Class::Unknown if *retryable => Class::ProviderInternal,
-            Class::Unknown => Class::InvalidRequest,
-            c => c,
-        },
+        // A response that failed at its end is judged as the same words in
+        // the stream would be (#525).
+        Error::Provider { message, retryable } | Error::Finished { message, retryable } => {
+            match classify_failure(None, message) {
+                // The text did not decide it: trust the protocol's judgement,
+                // and never retry what it marked non-retryable.
+                Class::Unknown if *retryable => Class::ProviderInternal,
+                Class::Unknown => Class::InvalidRequest,
+                c => c,
+            }
+        }
     }
 }
 
@@ -529,7 +533,9 @@ pub fn advice(e: &Error, t: &Target) -> Option<String> {
     }
     let (status, body) = match e {
         Error::Status { status, body, .. } => (Some(*status), body.as_str()),
-        Error::Provider { message, .. } => (None, message.as_str()),
+        Error::Provider { message, .. } | Error::Finished { message, .. } => {
+            (None, message.as_str())
+        }
         Error::Decode(body) => (None, body.as_str()),
         _ => return None,
     };
@@ -582,6 +588,30 @@ pub fn explain(e: &Error, t: &Target) -> String {
         Some(a) => format!("{a}\n{raw}"),
         None => raw,
     }
+}
+
+/// The error for a response that broke after part of it was kept (#525),
+/// in Claude Code's words: what broke it, then that the response above
+/// may be incomplete. A stall names the setting that changes the wait.
+pub fn cut_off(e: &Error, t: &Target) -> String {
+    use telchar_ai::wait::INCOMPLETE;
+    let what = match e {
+        Error::Timeout(w) => {
+            let line = format!(
+                "The response stopped arriving (nothing new for {}). {INCOMPLETE}",
+                telchar_ai::wait::words(w.waited)
+            );
+            return match advice(e, t) {
+                Some(a) => format!("{a}\n{line}"),
+                None => line,
+            };
+        }
+        Error::Decode(m) => format!("The response stream was malformed ({m})"),
+        Error::Provider { message, .. } => format!("Server error mid-response ({message})"),
+        Error::Transport(m) => format!("Connection lost mid-response ({m})"),
+        e => format!("Connection lost mid-response ({e})"),
+    };
+    format!("{what}. {INCOMPLETE}")
 }
 
 /// Retries within one model step.
@@ -1376,6 +1406,43 @@ mod timeout_tests {
         let x = explain(&timeout(Stage::Silence, false, false), &local);
         assert!(
             x.contains("A local server can take many minutes to read a long prompt."),
+            "{x}"
+        );
+    }
+
+    #[test]
+    fn a_cut_off_response_says_what_broke_it_and_that_it_may_be_incomplete() {
+        let t = Target {
+            provider_id: "openai".into(),
+            provider_name: "OpenAI".into(),
+            ..Default::default()
+        };
+        let cases = [
+            (
+                Error::Transport("connection reset".into()),
+                "Connection lost mid-response (connection reset). The response above may be incomplete.",
+            ),
+            (
+                Error::Provider {
+                    message: "Overloaded".into(),
+                    retryable: true,
+                },
+                "Server error mid-response (Overloaded). The response above may be incomplete.",
+            ),
+            (
+                Error::Decode("bad event".into()),
+                "The response stream was malformed (bad event). The response above may be incomplete.",
+            ),
+        ];
+        for (e, want) in cases {
+            assert_eq!(cut_off(&e, &t), want);
+        }
+        // A stall names the setting, whatever the answered flag says.
+        let x = cut_off(&timeout(Stage::Silence, false, true), &t);
+        assert!(x.starts_with("OpenAI went quiet."), "{x}");
+        assert!(x.contains("settings.chunkTimeout"), "{x}");
+        assert!(
+            x.ends_with("The response stopped arriving (nothing new for 5m). The response above may be incomplete."),
             "{x}"
         );
     }

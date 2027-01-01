@@ -1097,10 +1097,7 @@ pub fn handle_event(state: &mut State, event: &str, v: &Value) -> Result<Vec<Eve
         "messageStop" => {
             let raw = v["stopReason"].as_str().unwrap_or("");
             if raw == "malformed_model_output" || raw == "malformed_tool_use" {
-                return Err(Error::Provider {
-                    message: format!("{ROUTE} stopped with {raw}"),
-                    retryable: false,
-                });
+                return Err(crate::stopped_with(ROUTE, raw, false));
             }
             state.reason = Some(finish_reason(raw));
         }
@@ -1177,16 +1174,29 @@ fn drive(resp: reqwest::Response) -> EventStream {
     use futures_util::StreamExt;
     // Bytes count as activity for the watchdog (D130).
     let heard = crate::wait::Heard::current();
+    let given_up = heard.as_ref().map(crate::wait::Heard::given_up);
     async_stream::stream! {
         let mut bytes = resp.bytes_stream();
         let mut framer = Framer::default();
         let mut state = State::default();
-        while let Some(chunk) = bytes.next().await {
+        // Past `messageStop`, the response was cut off before its end: it
+        // is finished, with what came (#525).
+        let mut cut = false;
+        'read: loop {
+            let next = match &given_up {
+                Some(g) if state.reason.is_some() => tokio::select! {
+                    c = bytes.next() => c,
+                    _ = g.notified() => { cut = true; break 'read; }
+                },
+                _ => bytes.next().await,
+            };
+            let Some(chunk) = next else { break 'read };
             let chunk = match chunk {
                 Ok(c) => {
                     if let Some(h) = &heard { h.now(); }
                     c
                 }
+                Err(_) if state.reason.is_some() => { cut = true; break 'read; }
                 Err(e) => { yield Err(Error::from(e)); return; }
             };
             let messages = match framer.push(&chunk) {
@@ -1194,13 +1204,24 @@ fn drive(resp: reqwest::Response) -> EventStream {
                 Err(e) => { yield Err(e); return; }
             };
             for m in messages {
+                let stopped = state.reason.is_some();
                 match handle(&mut state, &m) {
                     Ok(evs) => for ev in evs { yield Ok(ev); },
+                    // Data that contradicts the stop reason (#525).
+                    Err(Error::Decode(m)) if stopped => {
+                        yield Err(Error::Finished { message: m, retryable: false });
+                        return;
+                    }
+                    // A server error after it: the response finished.
+                    Err(_) if stopped => { cut = true; break 'read; }
                     Err(e) => { yield Err(e); return; }
                 }
+                if let Some(h) = heard.as_ref().filter(|_| state.reason.is_some()) { h.stop(); }
             }
         }
-        if let Err(e) = framer.finish() { yield Err(e); return; }
+        if !cut {
+            if let Err(e) = framer.finish() { yield Err(e); return; }
+        }
         match finish(&mut state) {
             Ok(evs) => for ev in evs { yield Ok(ev); },
             Err(e) => yield Err(e),

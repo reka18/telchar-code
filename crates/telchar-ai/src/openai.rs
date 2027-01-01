@@ -1093,6 +1093,10 @@ pub fn handle(state: &mut State, v: &Value) -> Result<Vec<Event>, Error> {
                     "OpenAI Chat tool call delta is missing id or name: {v}"
                 )));
             }
+            // A failing finish is raised at the end, as before.
+            if reason.normalized != Reason::Error {
+                out.extend(settle(state, &reason));
+            }
             state.finish = Some(reason);
         }
     }
@@ -1178,21 +1182,36 @@ pub fn finish(state: &mut State) -> Result<Vec<Event>, Error> {
     let failed = reason.normalized == Reason::Error;
     match reason.raw.as_deref().filter(|_| failed).unwrap_or("") {
         "network_error" => {
-            return Err(Error::Provider {
+            return Err(Error::Finished {
                 message: "provider reported a network error (finish_reason: network_error)".into(),
                 retryable: true,
             })
         }
         "error" => {
-            return Err(Error::Provider {
+            return Err(Error::Finished {
                 message: "provider reported an error (finish_reason: error)".into(),
                 retryable: false,
             })
         }
         _ => {}
     }
+    let mut out = settle(state, &reason);
+    out.push(Event::Finish {
+        reason,
+        usage: state.usage,
+        raw_usage: state.raw_usage.take(),
+    });
+    Ok(out)
+}
+
+/// The response's blocks closed, once its finish reason came: its text and
+/// reasoning end, and its tool calls are complete (a call is never changed
+/// after the finish reason). Sent as the finish reason arrives, before the
+/// usage and `[DONE]` that may follow it, so a stream that breaks after it
+/// keeps its finished calls (#525); whatever else comes closes at the end.
+fn settle(state: &mut State, reason: &FinishReason) -> Vec<Event> {
     let mut out = Vec::new();
-    if state.text {
+    if std::mem::take(&mut state.text) {
         out.push(Event::TextEnd("text-0".into()));
     }
     let named = state
@@ -1203,7 +1222,7 @@ pub fn finish(state: &mut State) -> Result<Vec<Event>, Error> {
         let mut meta = ReasoningMeta::of(Protocol::OpenaiChat);
         // `reasoning_content` is where reasoning goes back by default.
         meta.field = state.field.take().filter(|f| f != "reasoning_content");
-        if state.details_seen {
+        if std::mem::take(&mut state.details_seen) {
             meta.details = Some(std::mem::take(&mut state.details));
         }
         meta.opaque = state.opaque.take();
@@ -1245,12 +1264,7 @@ pub fn finish(state: &mut State) -> Result<Vec<Event>, Error> {
             });
         }
     }
-    out.push(Event::Finish {
-        reason,
-        usage: state.usage,
-        raw_usage: state.raw_usage.take(),
-    });
-    Ok(out)
+    out
 }
 
 /// An `error` object inside a stream chunk.
@@ -1323,6 +1337,12 @@ impl Decoder for Decode {
     }
     fn end(&mut self) -> Result<Vec<Event>, Error> {
         finish(&mut self.state)
+    }
+    fn stopped(&self) -> bool {
+        self.state.finish.is_some()
+    }
+    fn usage(&self) -> Option<Usage> {
+        self.state.raw_usage.is_some().then_some(self.state.usage)
     }
 }
 
@@ -1597,11 +1617,13 @@ mod tests {
             &mut s,
             &json!({"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "b", "function": {"name": "glob", "arguments": "{}"}}]}}]}),
         );
-        handle(
+        // The calls are complete, and sent, with the finish reason (#525).
+        let mut ev = handle(
             &mut s,
             &json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "th\":\"x\"}"}}]}, "finish_reason": "tool_calls"}]}),
         );
-        let ev = crate::content(finish(&mut s).unwrap());
+        ev.extend(finish(&mut s).unwrap());
+        let ev = crate::content(ev);
         assert_eq!(
             ev[0],
             Event::ToolCall {
@@ -1621,15 +1643,64 @@ mod tests {
         assert!(matches!(&ev[2], Event::Finish { reason, .. } if reason.as_str() == "tool_calls"));
     }
 
+    /// The finish reason settles the response's blocks as it arrives, so a
+    /// stream that breaks before its usage or `[DONE]` keeps its finished
+    /// calls (#525); `Finish` comes at the end, with the usage.
+    #[test]
+    fn the_finish_reason_settles_the_calls_before_the_usage() {
+        let mut s = State::default();
+        handle(
+            &mut s,
+            &json!({"choices": [{"delta": {"content": "Reading."}}]}),
+        );
+        let at_finish = handle(
+            &mut s,
+            &json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "read", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}]}),
+        );
+        assert!(
+            matches!(
+                at_finish[..],
+                [
+                    Event::ToolInputStart { .. },
+                    Event::ToolInputDelta { .. },
+                    Event::TextEnd(_),
+                    Event::ToolInputEnd { .. },
+                    Event::ToolCall { .. }
+                ]
+            ),
+            "{at_finish:?}"
+        );
+        let usage = handle(
+            &mut s,
+            &json!({"choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 2}}),
+        );
+        assert!(usage.is_empty());
+        let end = finish(&mut s).unwrap();
+        assert!(
+            matches!(&end[..], [Event::Finish { usage, .. }] if usage.output == 2),
+            "{end:?}"
+        );
+        // A failing finish settles nothing: it fails at the end, as before.
+        let mut s = State::default();
+        let at_finish = handle(
+            &mut s,
+            &json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "read", "arguments": "{}"}}]}, "finish_reason": "error"}]}),
+        );
+        assert!(!at_finish
+            .iter()
+            .any(|e| matches!(e, Event::ToolCall { .. })));
+        assert!(finish(&mut s).is_err());
+    }
+
     #[test]
     fn invalid_tool_arguments_are_kept_for_repair() {
         let mut s = State::default();
-        handle(
+        let ev = handle(
             &mut s,
             &json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "read", "arguments": "{oops"}}]}, "finish_reason": "tool_calls"}]}),
         );
         assert_eq!(
-            crate::content(finish(&mut s).unwrap())[0],
+            crate::content(ev)[0],
             Event::ToolCall {
                 id: "a".into(),
                 name: "read".into(),
@@ -1641,12 +1712,12 @@ mod tests {
     #[test]
     fn missing_call_id_gets_one() {
         let mut s = State::default();
-        handle(
+        let ev = handle(
             &mut s,
             &json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "glob", "arguments": ""}}]}, "finish_reason": "tool_calls"}]}),
         );
         assert!(matches!(
-            &crate::content(finish(&mut s).unwrap())[0],
+            &crate::content(ev)[0],
             Event::ToolCall { id, name, input } if id.starts_with("tool_") && name == "glob" && *input == json!({})
         ));
     }

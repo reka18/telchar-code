@@ -644,6 +644,10 @@ fn get_error(
                     message: r(&message),
                     retryable,
                 },
+                telchar_ai::Error::Finished { message, retryable } => telchar_ai::Error::Finished {
+                    message: r(&message),
+                    retryable,
+                },
                 telchar_ai::Error::Invalid(s) => telchar_ai::Error::Invalid(r(&s)),
                 telchar_ai::Error::Timeout(t) => telchar_ai::Error::Timeout(t),
             })

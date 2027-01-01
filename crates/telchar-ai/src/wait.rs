@@ -7,6 +7,10 @@
 use crate::{Error, Event, EventStream, Request};
 use std::time::Duration;
 
+/// How a response that broke part way, and was kept, is marked (Claude
+/// Code's words, #525).
+pub const INCOMPLETE: &str = "The response above may be incomplete.";
+
 /// A note is due once this long passes without data, or halfway to the
 /// limit when that comes sooner.
 pub const NOTE_AFTER: Duration = Duration::from_secs(20);
@@ -107,7 +111,7 @@ impl std::fmt::Display for Timeout {
             ),
             (Stage::Silence, true) => write!(
                 f,
-                "The response stopped arriving (nothing new for {w}). The response above may be incomplete."
+                "The response stopped arriving (nothing new for {w}). {INCOMPLETE}"
             ),
         }
     }
@@ -275,8 +279,23 @@ impl Limits {
                         let now = tokio::time::Instant::now();
                         let due = self.due(event_at, heard.last(), note, noted, finished);
                         if let Some(end) = due.end.filter(|e| *e <= now) {
+                            let waited = end - event_at;
+                            if !finished && heard.stopped() {
+                                // Its stop reason came: the transport ends
+                                // it as finished, with what it has (#525).
+                                heard.give_up();
+                                loop {
+                                    match tokio::time::timeout(GIVE_UP, stream.next()).await {
+                                        Ok(Some(ev)) => yield ev,
+                                        Ok(None) => return,
+                                        Err(_) => {
+                                            yield Err(self.timeout(Stage::Silence, waited, answered));
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
                             if !finished {
-                                let waited = end - event_at;
                                 yield Err(self.timeout(Stage::Silence, waited, answered));
                             }
                             return;
@@ -329,6 +348,9 @@ impl Limits {
     }
 }
 
+/// How long a transport asked to end a stopped response has to do it.
+const GIVE_UP: Duration = Duration::from_secs(5);
+
 /// How much longer than the silence limit bytes without an event can keep
 /// a stream going (Claude Code's: about five minutes).
 pub const PINGS_EXTRA: Duration = Duration::from_secs(300);
@@ -344,9 +366,35 @@ pub struct Heard(std::sync::Arc<std::sync::Mutex<HeardState>>);
 struct HeardState {
     last: Option<tokio::time::Instant>,
     follow: Option<Heard>,
+    /// The response's stop reason came ([`Heard::stop`]).
+    stopped: bool,
+    /// Asks the transport to end a stopped response as finished.
+    give_up: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Heard {
+    /// The response's stop reason came: what's left (usage, the stream's
+    /// end) only closes it, so a silence from here ends it as finished
+    /// rather than failing it (#525). Set by the transport.
+    pub fn stop(&self) {
+        self.0.lock().unwrap().stopped = true;
+    }
+
+    /// Whether the response's stop reason came.
+    pub fn stopped(&self) -> bool {
+        self.0.lock().unwrap().stopped
+    }
+
+    /// Ask the transport reading a stopped response to end it as finished,
+    /// with what it has ([`Heard::given_up`]).
+    pub fn give_up(&self) {
+        self.0.lock().unwrap().give_up.notify_one();
+    }
+
+    /// What [`Heard::give_up`] signals, for the transport to wait on.
+    pub fn given_up(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.0.lock().unwrap().give_up.clone()
+    }
     /// Bytes arrived just now.
     pub fn now(&self) {
         self.0.lock().unwrap().last = Some(tokio::time::Instant::now());

@@ -67,6 +67,7 @@ pub fn no_reply(parts: &[Part]) -> bool {
 pub fn is_engine_message(text: &str) -> bool {
     let t = text.trim();
     t == CONTINUE_AFTER_OUTPUT_LIMIT
+        || t == CONTINUE_AFTER_CUT_OFF
         || t == NO_REPLY_NUDGE
         || t == MAX_STEPS_PROMPT.trim()
         || t == crate::fork::NOTICE
@@ -124,6 +125,21 @@ pub const OUTPUT_LIMIT_EXHAUSTED: &str =
 
 /// Continuations allowed after a truncated response, per user prompt.
 pub const OUTPUT_LIMIT_CONTINUATIONS: u32 = 2;
+
+/// The finish reason of a response that broke part way and was kept
+/// (#525).
+pub const CUT_OFF: &str = "cut_off";
+
+/// Responses in a row that may break part way and be carried on from
+/// (#525): their finished calls run, or, where nobody reads the turn as it
+/// streams, the model is asked to continue. One more ends the turn with
+/// the error, so a provider that breaks the same way every time can't loop.
+pub const CUT_OFF_CONTINUATIONS: u32 = 3;
+
+/// Sent after a response with text that broke part way, where nobody reads
+/// the turn as it streams and in a subagent (#525), as Claude Code
+/// continues such a response.
+pub const CONTINUE_AFTER_CUT_OFF: &str = "Your last response was cut off before it finished: the connection to the model broke. Continue exactly where it stopped. Do not apologize, recap, or repeat what you already said.";
 
 /// The turn's error when the provider's filter stopped the response.
 pub const CONTENT_FILTERED: &str = "Provider blocked the response";
@@ -587,6 +603,7 @@ mod tests {
     fn engine_messages_are_system_updates_or_engine_text() {
         assert!(is_engine(&Message::system("Continue.")));
         assert!(is_engine(&Message::user(CONTINUE_AFTER_OUTPUT_LIMIT)));
+        assert!(is_engine(&Message::user(CONTINUE_AFTER_CUT_OFF)));
         // Older builds stored the final-step instruction as user text.
         assert!(is_engine(&Message::user(MAX_STEPS_PROMPT)));
         assert!(!is_engine(&Message::user("fix it")));
