@@ -20,7 +20,7 @@ pub const MAX_WAIT: u64 = 600;
 pub fn spec(name: &str) -> (String, Value) {
     match name {
         PEERS => (
-            "List the other Telchar sessions on this machine's local bus: each one's name (its address), project folder, agent, model, and whether it's busy, and for a headless agent the repositories a request may name. Use it to find a session to ask for help or to coordinate with.".into(),
+            "Say this session's own name on this machine's local bus (the address other sessions send to it by), then list the other Telchar sessions on it: each one's name (its address), project folder, agent, model, and whether it's busy, and for a headless agent the repositories a request may name. Use it to find a session to ask for help or to coordinate with, or to tell someone how to reach this session.".into(),
             json!({"type": "object", "properties": {}, "required": []}),
         ),
         SEND => (
@@ -265,6 +265,52 @@ pub fn wait_secs(input: &Value) -> u64 {
         .and_then(Value::as_u64)
         .unwrap_or(300)
         .clamp(1, MAX_WAIT)
+}
+
+/// Where the session calling `bus_peers` stands on the bus (#406).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnBus<'a> {
+    /// The bus member is on this session now; `fallback` is the member's
+    /// own idea of its name, for when the broker's list doesn't have its
+    /// entry (only where the member never moves between sessions).
+    Yes { fallback: Option<&'a str> },
+    /// The member is on another session now (another tab in the UI), or
+    /// moving between sessions: this one has no name on the bus for now.
+    NotNow,
+}
+
+/// `bus_peers`' result: first this session's own name on the bus, as
+/// tailbus's `msg_inbox` says "You are NAME" (#406), then the other
+/// sessions ([`describe_peers`]). `me` is this session's id on the bus.
+/// Its own entry is never listed as a peer, so a model doesn't send
+/// itself a request by mistake (the broker refuses one anyway). A
+/// session that isn't on the bus now is told so and given no name, even
+/// when an entry with its id is listed (another Telchar holding it).
+pub fn describe_peers_for(me: &str, on: OnBus<'_>, peers: &[Peer]) -> String {
+    describe_peers_for_from(me, on, peers, dirs::home_dir().as_deref())
+}
+
+/// [`describe_peers_for`], with `home` shown as `~`.
+pub fn describe_peers_for_from(
+    me: &str,
+    on: OnBus<'_>,
+    peers: &[Peer],
+    home: Option<&std::path::Path>,
+) -> String {
+    let own = peers
+        .iter()
+        .find(|p| p.session == me)
+        .map(|p| p.name.as_str());
+    let head = match on {
+        OnBus::Yes { fallback } => match own.or(fallback).filter(|n| !n.is_empty()) {
+            Some(n) => format!(
+                "You are {n} on the bus: other sessions send to this session by that name. It isn't listed below: don't send to it, since the bus refuses a request from a session to itself."
+            ),
+            None => "This session is on the bus, but its name there isn't known yet: call bus_peers again in a moment.".into(),
+        },
+        OnBus::NotNow => "This session isn't on the bus now (in the interactive UI, another tab has Telchar's place on it), so it has no name there for the moment, and can't send or take messages until it's back on.".into(),
+    };
+    format!("{head}\n{}", describe_peers_from(me, peers, home))
 }
 
 pub fn describe_peers(me: &str, peers: &[Peer]) -> String {
@@ -642,6 +688,51 @@ mod tests {
         assert!(
             describe_message(&m).starts_with("[01A] request from ui (for repo-b, worktree fix):")
         );
+    }
+
+    /// #406: the session's own name first, from its entry (before the
+    /// member's own idea of it), never listed as a peer; none when it isn't
+    /// on the bus now, whatever is listed under its id; an empty name is
+    /// no name.
+    #[test]
+    fn peers_say_the_sessions_own_name_first() {
+        let mut own = agent_peer(&[]);
+        own.session = "me".into();
+        own.name = "front".into();
+        let other = agent_peer(&[]);
+        let both = [own.clone(), other.clone()];
+        let yes = |fallback| OnBus::Yes { fallback };
+        let t = describe_peers_for_from("me", yes(Some("stale")), &both, None);
+        let mut lines = t.lines();
+        assert_eq!(
+            lines.next(),
+            Some("You are front on the bus: other sessions send to this session by that name. It isn't listed below: don't send to it, since the bus refuses a request from a session to itself.")
+        );
+        assert!(lines.next().unwrap().starts_with("- sk-work — /p"), "{t}");
+        assert!(!t.contains("- front"), "{t}");
+        assert!(!t.contains("stale"), "{t}");
+        // Its entry not there: the fallback, then nothing.
+        let t = describe_peers_for_from(
+            "me",
+            yes(Some("joined-as")),
+            std::slice::from_ref(&other),
+            None,
+        );
+        assert!(t.starts_with("You are joined-as on the bus"), "{t}");
+        for f in [None, Some("")] {
+            let t = describe_peers_for_from("me", yes(f), std::slice::from_ref(&other), None);
+            assert!(
+                t.starts_with("This session is on the bus, but its name there isn't known yet"),
+                "{t}"
+            );
+        }
+        // Not on the bus now: no name, not even its entry's.
+        let t = describe_peers_for_from("me", OnBus::NotNow, &both, None);
+        assert!(t.starts_with("This session isn't on the bus now"), "{t}");
+        assert!(!t.contains("You are") && !t.contains("front"), "{t}");
+        // Alone on the bus.
+        let t = describe_peers_for_from("me", yes(None), &[own], None);
+        assert_eq!(t.lines().nth(1), Some("No other session is on the bus."));
     }
 
     #[test]

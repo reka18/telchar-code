@@ -1929,12 +1929,11 @@
               "type": "string"
             },
             "status": {
-              "description": "completed, failed, killed or stopped.",
+              "description": "completed, failed or stopped. Telchar 1.2.6 and earlier could also send killed for an agent someone stopped: show it as stopped.",
               "type": "string",
               "examples": [
                 "completed",
                 "failed",
-                "killed",
                 "stopped"
               ]
             },

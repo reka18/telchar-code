@@ -2016,8 +2016,30 @@ impl Session {
             member.clone()
         };
         match tool {
+            // With this session's own name first (#406). In the UI the
+            // one member follows the tab shown, so a tab it isn't on now
+            // is told it has no name, never the shown tab's: the member is
+            // checked after the list came, and the name is the entry with
+            // this session's id. A headless agent's request sessions and a
+            // run never move: their name is the member's.
             Tool::BusPeers => match bus.peers().await {
-                Ok(p) => (tb::describe_peers(&bus.session(), &p), false),
+                Ok(p) => {
+                    let text = if self.bus_as_self {
+                        let on = if member.speaks_as(&self.id) {
+                            tb::OnBus::Yes { fallback: None }
+                        } else {
+                            tb::OnBus::NotNow
+                        };
+                        tb::describe_peers_for(&self.id, on, &p)
+                    } else {
+                        let name = bus.name();
+                        let on = tb::OnBus::Yes {
+                            fallback: name.as_deref(),
+                        };
+                        tb::describe_peers_for(&bus.session(), on, &p)
+                    };
+                    (text, false)
+                }
                 Err(e) => (format!("The bus didn't answer: {e}"), true),
             },
             // Read here, a response or progress note is handled: it
@@ -9205,6 +9227,189 @@ mod tests {
         f.reply(&sent["rid"], true).await;
         let (out, failed) = sending.await.unwrap();
         assert!(!failed, "{out}");
+    }
+
+    /// A session on a fake model, with id `id`, for the bus tool tests.
+    fn bus_test_session(dir: &std::path::Path, id: &str) -> Session {
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "model": "fake/m", "snapshots": false,
+            "providers": {"fake": {"protocol": "openai-chat",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "x"}}}
+        }))
+        .unwrap();
+        let loaded = Loaded {
+            config,
+            files: vec![],
+            root: dir.to_path_buf(),
+            ..Default::default()
+        };
+        let mut s = Session::new(
+            &loaded,
+            dir.to_path_buf(),
+            Options {
+                agent: None,
+                model: None,
+                resume: None,
+                title: Some("t".into()),
+                parent: None,
+                id: None,
+                questioner: None,
+                mcp: None,
+            },
+            Arc::new(crate::permission::Fixed(crate::permission::Reply::Once(
+                None,
+            ))),
+            None,
+        )
+        .unwrap();
+        s.set_id(id);
+        s
+    }
+
+    /// A peer entry as the broker lists it.
+    fn peer_entry(session: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name, "session": session, "project": "/p", "agent": "build",
+            "model": "fake/m", "busy": false, "accepts": true, "paused": false,
+            "joined": 0,
+        })
+    }
+
+    /// `s`'s `bus_peers`, the fake broker answering with `peers`.
+    async fn peers_seen(
+        s: &mut Session,
+        f: &mut crate::bus::bus_tests::Fake,
+        peers: serde_json::Value,
+    ) -> String {
+        let input = serde_json::json!({});
+        let call = s.run_bus(Tool::BusPeers, &input);
+        tokio::pin!(call);
+        let line = tokio::select! {
+            l = f.line() => l,
+            r = &mut call => panic!("answered before asking the bus: {r:?}"),
+        };
+        assert_eq!(line["op"], "peers", "{line}");
+        f.reply_with(&line["rid"], peers).await;
+        let (out, failed) = call.await;
+        assert!(!failed, "{out}");
+        out
+    }
+
+    /// #406: `bus_peers` tells a tab the bus member is on its own name,
+    /// taken from its own entry, first, and doesn't list it as a peer; it
+    /// tells a tab the member isn't on (another tab is shown) that it has
+    /// no name for now, never the shown tab's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bus_peers_names_a_tab_only_while_the_member_is_on_it() {
+        use crate::bus::bus_tests::Fake;
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = Fake::start().await;
+        let b = f.member("ses_a").await;
+        let list =
+            serde_json::json!([peer_entry("ses_a", "tab-a"), peer_entry("ses_w", "worker"),]);
+
+        // The tab on the bus: its name first, the other session listed,
+        // itself not.
+        let mut a = bus_test_session(dir.path(), "ses_a");
+        a.set_bus(Some(b.clone()));
+        a.bus_only_as_self();
+        let out = peers_seen(&mut a, &mut f, list.clone()).await;
+        assert!(
+            out.starts_with(
+                "You are tab-a on the bus: other sessions send to this session by that name."
+            ),
+            "{out}"
+        );
+        assert!(out.contains("\n- worker — /p"), "{out}");
+        assert!(!out.contains("- tab-a"), "{out}");
+
+        // Another tab, not on the bus now: no name, and not tab-a's, which
+        // it lists as the other session it is.
+        let mut c = bus_test_session(dir.path(), "ses_c");
+        c.set_bus(Some(b.clone()));
+        c.bus_only_as_self();
+        let out = peers_seen(&mut c, &mut f, list.clone()).await;
+        assert!(
+            out.starts_with("This session isn't on the bus now"),
+            "{out}"
+        );
+        assert!(!out.contains("You are"), "{out}");
+        assert!(out.contains("\n- tab-a — /p"), "{out}");
+
+        // Even when the broker lists an entry with its id (another
+        // Telchar holding that session): not this member's name to give.
+        let held = serde_json::json!([peer_entry("ses_c", "held-elsewhere")]);
+        let out = peers_seen(&mut c, &mut f, held).await;
+        assert!(!out.contains("You are"), "{out}");
+        assert!(!out.contains("- held-elsewhere"), "{out}");
+
+        // The member on this tab, but the list taken before its entry
+        // was there: the name isn't known yet, and no other name (the
+        // member's own idea of it could be the last tab's) is given.
+        let out = peers_seen(
+            &mut a,
+            &mut f,
+            serde_json::json!([peer_entry("ses_w", "worker")]),
+        )
+        .await;
+        assert!(
+            out.starts_with("This session is on the bus, but its name there isn't known yet"),
+            "{out}"
+        );
+        assert!(!out.contains("You are"), "{out}");
+    }
+
+    /// #406: a session whose member never moves (a headless agent's
+    /// request session, whose id isn't the member's, and a `telchar run`)
+    /// is told the member's name: its entry's, else the one it joined
+    /// under. It still isn't listed as a peer of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bus_peers_names_a_headless_agent_or_run_by_its_member() {
+        use crate::bus::bus_tests::Fake;
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = Fake::start().await;
+        let b = f.member("ses_agent").await;
+        let mut req = bus_test_session(dir.path(), "ses_request_1");
+        req.set_bus(Some(b.clone()));
+        let out = peers_seen(
+            &mut req,
+            &mut f,
+            serde_json::json!([
+                peer_entry("ses_agent", "sk-work"),
+                peer_entry("ses_ui", "ui")
+            ]),
+        )
+        .await;
+        assert!(out.starts_with("You are sk-work on the bus"), "{out}");
+        assert!(out.contains("\n- ui — /p"), "{out}");
+        assert!(!out.contains("- sk-work"), "{out}");
+        // Only itself on the bus.
+        let out = peers_seen(
+            &mut req,
+            &mut f,
+            serde_json::json!([peer_entry("ses_agent", "sk-work")]),
+        )
+        .await;
+        assert_eq!(
+            out.lines().nth(1),
+            Some("No other session is on the bus."),
+            "{out}"
+        );
+        // Its entry not listed (yet): the name it joined under (the fake
+        // broker welcomes every member as `fake`).
+        let out = peers_seen(&mut req, &mut f, serde_json::json!([])).await;
+        assert!(out.starts_with("You are fake on the bus"), "{out}");
+    }
+
+    /// #406: a session off the bus is told so, and `bus_peers` asks
+    /// nothing.
+    #[tokio::test]
+    async fn bus_peers_off_the_bus_names_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = bus_test_session(dir.path(), "ses_off");
+        let (out, failed) = s.run_bus(Tool::BusPeers, &serde_json::json!({})).await;
+        assert!(failed);
+        assert_eq!(out, "This session isn't on the bus.");
     }
 
     /// Who each permission prompt was asked for, answered with its reply.

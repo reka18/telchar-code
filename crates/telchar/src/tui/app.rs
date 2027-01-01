@@ -87,7 +87,7 @@ pub struct Tool {
 pub struct BgCard {
     pub description: String,
     pub running: bool,
-    /// How it ended: `completed`, `failed`, `stopped`, `killed`.
+    /// How it ended: `completed`, `failed`, `stopped`.
     pub status: Option<String>,
     pub summary: Option<String>,
     /// Why Telchar stopped it, when it did.

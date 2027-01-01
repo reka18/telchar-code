@@ -366,7 +366,10 @@ async fn agent_events_reach_the_phone_and_low_data_skips_progress() {
     let e = until(&mut full, "agent_ended").await;
     matches("events.agent_ended", &e);
     assert_eq!(e["id"], "a1");
-    assert_eq!(e["status"], "killed");
+    // Claude Code's `killed` patch, with no notification after it (its
+    // process gone first), reaches the phone as `stopped`, as the
+    // terminal shows it (#497).
+    assert_eq!(e["status"], "stopped");
     assert_eq!(e["summary"], STOPPED_REMOTE);
     // The low stream: started and ended, never progress, never the shell.
     let mut types = Vec::new();
