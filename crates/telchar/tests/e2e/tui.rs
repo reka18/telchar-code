@@ -3690,6 +3690,21 @@ async fn refused_move(kill_broker: bool) {
         );
         ui.wait_idle().await;
         drop(other);
+        // Once the broker has seen it go: a switch before that is refused
+        // again, and the next try is 30 seconds later.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while sender
+                .peers()
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.session == second_session)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the other session left the bus");
         // Back to the second tab: the move is made.
         ui.send(b"\x182").await;
         ui.wait_on_screen("Yo there.").await;
