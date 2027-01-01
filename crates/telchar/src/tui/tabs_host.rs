@@ -705,7 +705,12 @@ impl Runner {
                 // Nobody is left to read what its turn asked headless
                 // agents for: called off as Esc does, as its session,
                 // queued before the member can move away (#527).
-                self.bus_call_off_turn(session.clone(), self.tabs.main(), "the closed tab's");
+                self.bus_call_off_turn(
+                    session.clone(),
+                    self.tabs.main(),
+                    "the closed tab's",
+                    false,
+                );
             }
             teardown(s, self.tabs.main());
             // No `Done` or `Stopped` comes for a torn-down tab: a turn it

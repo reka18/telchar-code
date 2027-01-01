@@ -884,7 +884,12 @@ impl Runner {
         // as this tab's session, in the UI's queue for its member: ahead of
         // the move to the tab shown that the stop may let go (#520).
         if self.task.is_some() {
-            self.bus_call_off_turn(self.session_id.clone(), self.tx.clone(), "this turn's");
+            self.bus_call_off_turn(
+                self.session_id.clone(),
+                self.tx.clone(),
+                "this turn's",
+                true,
+            );
         }
         if let Some(mut t) = self.task.take() {
             t.abort();
