@@ -1098,7 +1098,7 @@ pub fn handle_event(state: &mut State, event: &str, v: &Value) -> Result<Vec<Eve
             let raw = v["stopReason"].as_str().unwrap_or("");
             if raw == "malformed_model_output" || raw == "malformed_tool_use" {
                 return Err(Error::Provider {
-                    message: format!("{ROUTE} stopped with {raw}"),
+                    message: crate::stopped_with(ROUTE, raw),
                     retryable: false,
                 });
             }

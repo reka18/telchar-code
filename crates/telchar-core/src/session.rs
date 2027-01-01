@@ -695,6 +695,13 @@ pub struct Session {
     /// missing Claude Code says where to set it up, not "at its terminal"
     /// (D114).
     unattended: bool,
+    /// Nobody reads this session's turns as they stream (`telchar run`, an
+    /// automation; a headless agent's and a subagent's too): a response
+    /// cut off with text and no tool calls is continued (#525).
+    non_interactive: bool,
+    /// The error of the step that just broke after part of it was kept
+    /// (#525): set by [`Session::step`], taken by the step loop.
+    cut_off: Option<String>,
     /// The worktree (`task`) a headless agent's request runs in (D110),
     /// and its repository when it isn't the agent's default: named in the
     /// answer of a turn stopped at the step limit, to carry on with a
@@ -1458,6 +1465,8 @@ impl Session {
             relayed_awaited: Default::default(),
             bus_place: None,
             unattended: false,
+            non_interactive: false,
+            cut_off: None,
             bus_task: None,
             bus_repo: None,
             tailbus_cancelled: Default::default(),
@@ -1539,6 +1548,22 @@ impl Session {
     /// (D117).
     pub fn set_unattended(&mut self, unattended: bool) {
         self.unattended = unattended;
+    }
+
+    /// Mark the session as one whose turns nobody reads as they stream
+    /// (`telchar run`, an automation's run), as Claude Code's
+    /// non-interactive sessions: a response cut off with text and no tool
+    /// calls is continued from where it stopped, a few times, before the
+    /// turn ends with the error (#525).
+    pub fn set_non_interactive(&mut self, non_interactive: bool) {
+        self.non_interactive = non_interactive;
+    }
+
+    /// Whether a response cut off with text and no tool calls is continued
+    /// (#525): where nobody reads the turn as it streams, and in a subagent
+    /// whatever its session, as Claude Code.
+    fn continues_cut_off(&self) -> bool {
+        self.non_interactive || self.unattended || self.parent.is_some()
     }
 
     /// The worktree (`task`) the requests this session takes from the bus
@@ -4479,6 +4504,8 @@ impl Session {
         let mut idle_continued = 0u32;
         // Responses in a row cut off by the output token limit.
         let mut truncated = 0u32;
+        // Responses in a row that broke part way and were kept (#525).
+        let mut cut_offs = 0u32;
         // The no-reply nudge was sent this turn: at most once ([D90]).
         let mut nudged = false;
         self.claude_history_urgent = false;
@@ -4666,6 +4693,9 @@ impl Session {
                 })
                 .filter(|(_, p)| !p.is_empty())
                 .collect();
+            let said = parts
+                .iter()
+                .any(|p| matches!(p, Part::Text(t) if !t.trim().is_empty()));
             self.push(Message {
                 role: Role::Assistant,
                 parts,
@@ -4678,6 +4708,43 @@ impl Session {
                 for c in self.note_files(&paths, &call) {
                     sink.artifact(&c);
                 }
+            }
+            // The response broke after part of it completed (#525), as
+            // Claude Code: its finished calls run and the turn carries on
+            // from their results, with the error shown. With text and no
+            // calls, the turn ends with the error where a person reads it,
+            // and is continued where nobody does (and in a subagent). A
+            // provider that keeps breaking ends the turn after a few in a
+            // row, its calls never run.
+            match self.cut_off.take() {
+                Some(notice) => {
+                    cut_offs += 1;
+                    let more = cut_offs <= runner::CUT_OFF_CONTINUATIONS;
+                    if more && !calls.is_empty() {
+                        sink.notice(&notice);
+                    } else if more && said && self.continues_cut_off() {
+                        self.push(Message::user(runner::CONTINUE_AFTER_CUT_OFF))?;
+                        continue;
+                    } else {
+                        if !calls.is_empty() {
+                            self.push(Message {
+                                role: Role::User,
+                                parts: calls
+                                    .iter()
+                                    .map(|(id, name, _)| Part::ToolResult {
+                                        id: id.clone(),
+                                        name: name.clone(),
+                                        content: runner::TOOLS_INTERRUPTED.into(),
+                                        is_error: true,
+                                        media: Vec::new(),
+                                    })
+                                    .collect(),
+                            })?;
+                        }
+                        return Err(anyhow!(notice));
+                    }
+                }
+                None => cut_offs = 0,
             }
             if truncated > runner::OUTPUT_LIMIT_CONTINUATIONS {
                 if !calls.is_empty() {
@@ -7270,6 +7337,19 @@ impl Session {
                 &body(&format!("{}\n\n{answer}", tool::subagent::STEP_LIMIT_LINE)),
             )),
             Ok(()) => Ok(report(&child.id, State::Completed, &label, &body(&answer))),
+            // A response that broke part way (#525): what the subagent
+            // said before it, marked incomplete, as Claude Code gives it.
+            Err(e)
+                if !answer.is_empty()
+                    && format!("{e:#}").contains(telchar_ai::wait::INCOMPLETE) =>
+            {
+                Err(report(
+                    &child.id,
+                    State::Error,
+                    &label,
+                    &body(&format!("{answer}\n\n{e:#}")),
+                ))
+            }
             Err(e) => Err(report(
                 &child.id,
                 State::Error,
@@ -7717,8 +7797,12 @@ impl Session {
     }
 
     /// One model call with retries (OpenCode's schedule, see `retry`). A
-    /// response that fails part way is retried from the prompt: its partial
-    /// output is dropped, and no tool from it has run yet. A failure that
+    /// response that fails part way, before any block of it finished, is
+    /// retried from the prompt: its partial output is dropped, and no tool
+    /// from it has run yet. One that breaks later is never sent again, as
+    /// Claude Code (#525): what finished of it is returned as the step's
+    /// response, its finish reason [`runner::CUT_OFF`] and the error in
+    /// `cut_off`, for the step loop to run its finished calls. A failure that
     /// ends the turn keeps the text and reasoning that streamed before it in
     /// the history, as OpenCode does; its tool calls never ran and are left
     /// out. On the final step the model is told to answer in text and tool
@@ -7807,7 +7891,40 @@ impl Session {
                     {
                         self.hold_for_claude_agents(sink).await;
                     }
-                    Err(telchar_ai::Failure { error: e, partial }) => {
+                    Err(telchar_ai::Failure {
+                        error: e,
+                        partial,
+                        progress,
+                    }) => {
+                        // Broken after a block of the answer completed, or
+                        // started after thinking did (#525): never sent
+                        // again, which could run the same calls twice. What
+                        // completed is kept, and the loop runs its finished
+                        // calls. Not Claude Code's own turn or provider,
+                        // which keep their own handling (D109).
+                        let kept = partial
+                            .as_ref()
+                            .filter(|_| {
+                                progress.kept()
+                                    && e.breaks_stream()
+                                    && !self.claude_adopt
+                                    && self
+                                        .model_for(crate::plugin::RequestKind::Primary)
+                                        .provider
+                                        .protocol
+                                        != telchar_ai::Protocol::ClaudeAgent
+                            })
+                            .map(|p| (telchar_ai::cut_off(p.parts.clone(), &progress), p.usage))
+                            .filter(|(parts, _)| !parts.is_empty());
+                        if let Some((parts, usage)) = kept {
+                            self.cut_off = Some(retry::cut_off(
+                                &e,
+                                &retry::Target::of(&self.model, Some(&self.loaded.config)),
+                            ));
+                            let reason =
+                                FinishReason::new(telchar_ai::Reason::Error, runner::CUT_OFF);
+                            return Ok((parts, reason, usage));
+                        }
                         let no_headers = retry::no_headers(&e);
                         // A ChatGPT sign-in's failures that retrying cannot fix.
                         let chatgpt = self.model.provider_id == crate::providers::chatgpt::ID
@@ -7940,6 +8057,7 @@ impl Session {
                 return Err(telchar_ai::Failure {
                     error,
                     partial: None,
+                    progress: Default::default(),
                 });
             }
         };
@@ -8231,6 +8349,8 @@ fn unknown_finish(
             usage,
             ..Default::default()
         })),
+        // A finished response: retried as before, never kept as cut off.
+        progress: Default::default(),
     })
 }
 

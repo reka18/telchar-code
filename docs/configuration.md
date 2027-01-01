@@ -2103,10 +2103,13 @@ passed to it (see [Claude Agent](#claude-agent-your-claude-code-login)).
   time ends the turn with the error. A local server's requests are never
   sent again.
 - **Never run twice.** A response that goes silent after its text or a
-  tool call started isn't sent again: the text kept so far stays in the
-  session, the tool calls in it never run, and the turn ends with `The
-  response stopped arriving (nothing new for 5m). The response above may
-  be incomplete.` Send `continue` to go on.
+  tool call started isn't sent again. What happens to what came is the
+  same as for a dropped connection (see
+  [A response that breaks part way](#a-response-that-breaks-part-way)):
+  once a block of it finished, its finished tool calls run and the turn
+  carries on; text that was still arriving with nothing finished is kept,
+  and the turn ends with `The response stopped arriving (nothing new for
+  5m). The response above may be incomplete.` Send `continue` to go on.
 - **Silence after the response finished** isn't an error: the response
   is complete.
 - **Stopping.** Esc, Ctrl-C and the phone's stop end the wait at once. A
@@ -2137,6 +2140,58 @@ long, and a first attempt the lower of it and its own limit (on a local
 server, all of it). It also limits a request that isn't streamed (a
 native compaction through the provider's compaction endpoint) as a
 whole. `chunkTimeout` is the longest silence, for every model.
+
+### A response that breaks part way
+
+A response can break before it finishes: the connection drops, the
+stream goes silent past `chunkTimeout`, the provider sends a server error
+(overloaded, a 5xx) in it, or an event comes malformed. Telchar then does
+what Claude Code does ([#525](https://github.com/reka18/telchar-code/issues/525),
+[D130](decisions/d130.md)), on every provider but Claude Agent, where
+Claude Code handles it itself:
+
+- **Before any of the response finished** (nothing yet, thinking still
+  under way, or the first text or tool call still arriving), the request
+  is sent again within the step's usual retries, and what had arrived is
+  dropped. A silence is sent again only once, and only before any of the
+  answer arrived (above).
+- **Once a block of it finished** (text that ended, a tool call the
+  provider marked complete, a tool the provider ran, an image), or text or
+  a call started after thinking finished, the request is never sent
+  again, since that could run the same tool calls twice. What finished is
+  kept in the session, and:
+  - **Its finished tool calls run,** with their permission prompts, hooks
+    and auto mode's check as always, and the turn carries on from their
+    results. The error is shown, ending `The response above may be
+    incomplete.` A call whose arguments were still arriving never runs,
+    even if what came of them reads as complete, and isn't kept: the
+    next request has every kept call with its result.
+  - **With text and no finished calls,** the turn ends with the error
+    where you read it as it streams (the terminal UI, the phone, an
+    editor): send `continue` to go on. Where nobody does (`telchar run`,
+    a headless agent, an automation's run) and in a subagent, the model is
+    asked to continue where it stopped, up to 3 times, before the turn ends
+    with the error. A subagent that still breaks reports what it said,
+    marked incomplete.
+  - Thinking that was cut off is shown but left out of the session (it
+    has no signature to send it back with); thinking that finished stays.
+  - A response that keeps breaking ends the turn after 3 in a row: the
+    fourth one's calls never run.
+- **After the response finished,** a failure changes nothing.
+
+Which calls count as complete depends on the protocol: on Anthropic
+Messages and Bedrock Converse a call's block stopped; on OpenAI Responses
+(over HTTP or the WebSocket) its output item is done; on Google Gemini a
+function call arrives whole. OpenAI Chat Completions marks no call
+complete before the response's finish reason, so a Chat response that
+breaks earlier keeps no call and is sent again; one that breaks after its
+finish reason (before its usage or `[DONE]`) runs its calls. A failing
+finish reason, such as Gemini's `MALFORMED_FUNCTION_CALL` or Bedrock's
+`malformed_tool_use`, is not a break: the calls before it never run.
+
+A response cut off this way reports no usage when its final usage event
+never came: the step counts no tokens or cost, and the context size is
+estimated until the next response reports one.
 
 ### Compatibility overrides
 

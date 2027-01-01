@@ -7,6 +7,10 @@
 use crate::{Error, Event, EventStream, Request};
 use std::time::Duration;
 
+/// How a response that broke part way, and was kept, is marked (Claude
+/// Code's words, #525).
+pub const INCOMPLETE: &str = "The response above may be incomplete.";
+
 /// A note is due once this long passes without data, or halfway to the
 /// limit when that comes sooner.
 pub const NOTE_AFTER: Duration = Duration::from_secs(20);
@@ -107,7 +111,7 @@ impl std::fmt::Display for Timeout {
             ),
             (Stage::Silence, true) => write!(
                 f,
-                "The response stopped arriving (nothing new for {w}). The response above may be incomplete."
+                "The response stopped arriving (nothing new for {w}). {INCOMPLETE}"
             ),
         }
     }

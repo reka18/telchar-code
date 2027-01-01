@@ -1241,6 +1241,22 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether this error, inside a response's stream, broke the response
+    /// off (#525): the connection dropped or ended early, the stream
+    /// stalled or came malformed, or the provider reported a server error
+    /// (overloaded, a 5xx) in it. A failing finish reason is not a break:
+    /// the provider ended the response and judged it, as Gemini's
+    /// `MALFORMED_FUNCTION_CALL` or Bedrock's `malformed_tool_use` do, so
+    /// the calls before it don't count.
+    pub fn breaks_stream(&self) -> bool {
+        match self {
+            Error::Transport(_) | Error::Decode(_) => true,
+            Error::Timeout(t) => t.stage == wait::Stage::Silence,
+            Error::Provider { message, retryable } => *retryable && !failed_finish(message),
+            Error::Status { .. } | Error::Invalid(_) => false,
+        }
+    }
+
     /// Whether retrying the same request may succeed.
     pub fn retryable(&self) -> bool {
         match self {
@@ -1255,6 +1271,18 @@ impl Error {
             Error::Timeout(t) => t.retryable(),
         }
     }
+}
+
+/// How a failing finish reason reads: `<route> stopped with <reason>`.
+pub(crate) fn stopped_with(route: &str, reason: &str) -> String {
+    format!("{route} stopped with {reason}")
+}
+
+/// Whether `message` is a failing finish reason's ([`stopped_with`]). A
+/// provider's own message that happens to read so is taken as one too,
+/// which only means its calls don't run.
+fn failed_finish(message: &str) -> bool {
+    message.contains(" stopped with ")
 }
 
 impl From<reqwest::Error> for Error {
@@ -1722,6 +1750,12 @@ impl Collector {
         }
     }
 
+    /// Whether a reasoning block is still streaming (it hasn't ended, and
+    /// nothing else has come after it).
+    pub fn reasoning_open(&self) -> bool {
+        matches!(self.open, Some(Open::Reasoning(_)))
+    }
+
     /// Tool calls whose arguments are still streaming, with the input
     /// parsed so far: `(id, name, input)`.
     pub fn forming(&self) -> Vec<(&str, &str, Value)> {
@@ -1808,6 +1842,79 @@ pub struct Failure {
     /// Tool calls whose arguments were still streaming are left out. Boxed
     /// to keep the error small.
     pub partial: Option<Box<Response>>,
+    /// How far the response got before it failed (#525).
+    pub progress: Progress,
+}
+
+/// How far a response got before its stream broke, as Claude Code tells
+/// the cases apart (#525): whether a block of the answer completed, or
+/// started once thinking had completed. Past that point the request is
+/// never sent again, since that could run the same tool calls twice: what
+/// completed is kept and its finished tool calls run.
+///
+/// Only what the provider's stream marked complete counts: a tool call is
+/// complete at its [`Event::ToolCall`], which each protocol emits only once
+/// the call is closed (Anthropic's and Bedrock's block stop, a Responses
+/// `output_item.done`, a Gemini `functionCall` part, which comes whole,
+/// and Chat Completions' finish reason). A call whose arguments are still
+/// streaming never counts, even if what came so far parses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// A block of the answer completed: text that ended, a complete tool
+    /// call, a provider-run tool, media.
+    pub completed: bool,
+    /// A thinking block completed.
+    pub thought: bool,
+    /// Text or a tool call started after a thinking block completed.
+    pub started_after_thought: bool,
+    /// A thinking block was still streaming when the stream broke: its
+    /// part (the last) has no signature to replay it with.
+    pub reasoning_cut: bool,
+    /// The open text block has text.
+    text: bool,
+}
+
+impl Progress {
+    /// Follow `ev`.
+    pub fn push(&mut self, ev: &Event) {
+        match ev {
+            Event::TextStart(_) => self.text = false,
+            Event::TextDelta(d) if !d.is_empty() => {
+                self.text = true;
+                self.started_after_thought |= self.thought;
+            }
+            Event::TextEnd(_) => {
+                self.completed |= self.text;
+                self.text = false;
+            }
+            Event::ReasoningEnd(_) => self.thought = true,
+            Event::ToolInputStart { .. } => self.started_after_thought |= self.thought,
+            Event::ToolCall { .. }
+            | Event::HostedCall(_)
+            | Event::HostedResult(_)
+            | Event::Media(_) => self.completed = true,
+            _ => {}
+        }
+    }
+
+    /// Whether what came is kept and the request never sent again: a block
+    /// of the answer completed, or one started after thinking completed.
+    pub fn kept(&self) -> bool {
+        self.completed || self.started_after_thought
+    }
+}
+
+/// What a response that broke after [`Progress::kept`] keeps for the
+/// history (#525): its parts as streamed, with their provider state, less
+/// a thinking block that was cut off (it has no signature, and the next
+/// request would be refused with it).
+pub fn cut_off(mut parts: Vec<Part>, progress: &Progress) -> Vec<Part> {
+    if progress.reasoning_cut
+        && matches!(parts.last(), Some(Part::Reasoning(r)) if r.meta.is_none())
+    {
+        parts.pop();
+    }
+    parts
 }
 
 impl std::fmt::Display for Failure {
@@ -1837,29 +1944,35 @@ pub async fn assemble(
 ) -> Result<Response, Failure> {
     use futures_util::StreamExt;
     let mut parts = Collector::default();
+    let mut progress = Progress::default();
     let mut finish: Option<(FinishReason, Usage, Option<Value>)> = None;
-    let fail =
-        |error: Error, parts: Collector, finish: Option<(FinishReason, Usage, Option<Value>)>| {
-            let parts = parts.finish();
-            let (usage, raw_usage) = finish.map(|f| (f.1, f.2)).unwrap_or_default();
-            Failure {
-                error,
-                partial: (!parts.is_empty()).then(|| {
-                    Box::new(Response {
-                        parts,
-                        reason: Reason::Error.into(),
-                        usage,
-                        raw_usage,
-                    })
-                }),
-            }
-        };
+    let fail = |error: Error,
+                parts: Collector,
+                mut progress: Progress,
+                finish: Option<(FinishReason, Usage, Option<Value>)>| {
+        progress.reasoning_cut = parts.reasoning_open();
+        let parts = parts.finish();
+        let (usage, raw_usage) = finish.map(|f| (f.1, f.2)).unwrap_or_default();
+        Failure {
+            error,
+            partial: (!parts.is_empty()).then(|| {
+                Box::new(Response {
+                    parts,
+                    reason: Reason::Error.into(),
+                    usage,
+                    raw_usage,
+                })
+            }),
+            progress,
+        }
+    };
     while let Some(ev) = stream.next().await {
         let ev = match ev {
             Ok(ev) => ev,
-            Err(e) => return Err(fail(e, parts, finish)),
+            Err(e) => return Err(fail(e, parts, progress, finish)),
         };
         each(&ev);
+        progress.push(&ev);
         if let Event::Finish {
             reason,
             usage,
@@ -1880,6 +1993,7 @@ pub async fn assemble(
         None => Err(fail(
             Error::Transport("the response stream ended before the model finished".into()),
             parts,
+            progress,
             None,
         )),
     }

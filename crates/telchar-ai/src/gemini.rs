@@ -751,7 +751,7 @@ pub fn handle(state: &mut State, v: &Value) -> Result<Vec<Event>, Error> {
     if let Some(f) = finish.filter(|f| *f != CONTINUATION) {
         if FAILED.contains(&f) {
             return Err(Error::Provider {
-                message: format!("Gemini stopped with {f}"),
+                message: crate::stopped_with("Gemini", f),
                 retryable: FAILED[..3].contains(&f),
             });
         }

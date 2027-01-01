@@ -149,6 +149,9 @@ pub enum End {
     Finish(String),
     /// Close the connection mid-body, without a finish or `[DONE]`.
     Drop,
+    /// Send the finish reason, then close the connection before the usage
+    /// and `[DONE]` (#525).
+    FinishThenDrop(String),
     /// Keep the connection open and send nothing more.
     Stall,
 }
@@ -228,6 +231,14 @@ impl Reply {
         }
         self
     }
+    /// Send the finish reason `reason`, then drop the connection before
+    /// the usage and `[DONE]`.
+    pub fn finish_then_drop(mut self, reason: &str) -> Reply {
+        if let Reply::Stream { end, .. } = &mut self {
+            *end = End::FinishThenDrop(reason.into());
+        }
+        self
+    }
     /// Stall after the chunks so far.
     pub fn then_stall(mut self) -> Reply {
         if let Reply::Stream { end, .. } = &mut self {
@@ -258,6 +269,12 @@ impl Reply {
                     ));
                     frames.push("data: [DONE]\n\n".into());
                 }
+                if let End::FinishThenDrop(reason) = end {
+                    frames.push(format!(
+                        "data: {}\n\n",
+                        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]})
+                    ));
+                }
                 let end = end.clone();
                 let stream = async_stream::stream! {
                     for f in frames {
@@ -265,7 +282,7 @@ impl Reply {
                     }
                     match end {
                         End::Finish(_) => {}
-                        End::Drop => {
+                        End::Drop | End::FinishThenDrop(_) => {
                             // Give the client the frames, then cut the body short.
                             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                             yield Err(std::io::Error::other("dropped"));

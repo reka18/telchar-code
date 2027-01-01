@@ -2722,6 +2722,8 @@ impl Runner {
             Some(db),
         )
         .map_err(|e| Invalid(format!("{e:#}")))?;
+        // Nobody reads the run as it streams (#525).
+        s.set_non_interactive(true);
         // A session the run starts is held to the recorded rules too. (A
         // session the run continues keeps its own: they are the creator's.)
         if !matches!(to, Target::Session { .. }) {
