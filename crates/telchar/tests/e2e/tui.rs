@@ -3311,6 +3311,112 @@ async fn a_stop_then_a_switch_calls_off_all_the_turns_requests() {
     assert!(m.by("held").is_empty(), "the turn went on");
 }
 
+/// #527: closing a tab whose turn is running calls off the requests that
+/// turn sent headless agents, as Esc does, as that tab's session, before
+/// the bus moves to the tab shown; an earlier turn's request goes on.
+/// Before, the turn stopped and the agent kept working for nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_tab_calls_off_its_running_turns_requests() {
+    use telchar::core::bus::{client, Kind, SessionKind};
+    let script = Script::new()
+        .always(
+            "early-send",
+            M::tools().and(M::prompt("send early")).and(M::step(0)),
+            Reply::call("bus_send", json!({"to": "worker", "body": "early job"})),
+        )
+        .always(
+            "early-sent",
+            M::tools().and(M::prompt("send early")).and(M::step(1)),
+            Reply::text("Early sent."),
+        )
+        .always(
+            "send",
+            M::tools().and(M::prompt("run the job")).and(M::step(0)),
+            Reply::call("bus_send", json!({"to": "worker", "body": "job now"})),
+        )
+        .always(
+            "hold",
+            M::tools().and(M::prompt("run the job")).and(M::step(1)),
+            Reply::call(
+                "shell",
+                json!({"command": "cat gate.fifo", "description": "Hold"}),
+            ),
+        )
+        .always(
+            "held",
+            M::tools().and(M::prompt("run the job")).and(M::step(2)),
+            Reply::text("Job ran."),
+        );
+    let e = Env::new();
+    let m = Model::start(two_bus_tabs_script(script)).await;
+    shell_allowed(&e, &m);
+    let gate = gate(&e);
+    let Some(mut ui) = two_bus_tabs(&e).await else {
+        return;
+    };
+    let worker = crate::headless::member(&e, "ses_worker", Some(SessionKind::Headless)).await;
+    worker
+        .update(client::Change {
+            name: Some("worker".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut rx = worker.incoming().unwrap();
+    async fn request(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<telchar::core::bus::Message>,
+    ) -> telchar::core::bus::Message {
+        loop {
+            let r = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+                .await
+                .expect("the request in time")
+                .expect("open");
+            if r.kind == Kind::Request {
+                return r;
+            }
+        }
+    }
+    ui.send(b"send early\r").await;
+    let early = request(&mut rx).await;
+    assert_eq!(early.body, "early job");
+    ui.wait_for("Early sent.").await;
+    ui.wait_idle().await;
+    ui.send(b"run the job\r").await;
+    let now = request(&mut rx).await;
+    assert_eq!(now.body, "job now");
+    ui.wait_for("running a command").await;
+    // Close it (Ctrl+X w): the first tab is shown at once.
+    ui.send(b"\x18w").await;
+    ui.wait_on_screen("Hi there.").await;
+    let mut called = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    // Every cancel that comes, until a second after the first.
+    while let Ok(Some(c)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        if c.kind == Kind::Cancel {
+            called.extend(c.reply_to);
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                while let Some(c) = rx.recv().await {
+                    if c.kind == Kind::Cancel {
+                        called.extend(c.reply_to.clone());
+                    }
+                }
+            })
+            .await;
+            break;
+        }
+    }
+    assert_eq!(
+        called,
+        std::slice::from_ref(&now.id),
+        "the running turn's request alone"
+    );
+    ui.wait_for("cancelled the closed tab's request to headless agents")
+        .await;
+    release_gate(&gate);
+    ui.quit().await;
+    assert!(m.by("held").is_empty(), "the turn went on");
+}
+
 /// #512: a bus turn its request's sender cancelled stops without holding
 /// what waits behind it: the next request starts at once, with no `/bus
 /// resume`, as only a stop of your own holds them.

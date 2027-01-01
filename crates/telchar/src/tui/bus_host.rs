@@ -274,6 +274,39 @@ impl Runner {
         }
     }
 
+    /// Call off the requests to headless agents that `session`'s running
+    /// turn sent, still unanswered, as its turn stops: an agent serving one
+    /// stops, and one still waiting is dropped. Earlier turns' go on
+    /// (D101), and other tabs', but for those whose cancel the bus didn't
+    /// take at an earlier stop (#527). The broker takes a cancel only from
+    /// the request's sender, so they go as `session`, in the UI's queue for
+    /// its member: ahead of any move away from it that the stop lets go
+    /// (#520). What was called off is said on `tx`, as `whose` requests.
+    pub(super) fn bus_call_off_turn(
+        &self,
+        session: String,
+        tx: tokio::sync::mpsc::UnboundedSender<Ev>,
+        whose: &'static str,
+    ) {
+        let Some(b) = self.bus.clone() else { return };
+        if session.is_empty() {
+            return;
+        }
+        // The turn stopped now: another may begin before the queue gets
+        // to these, and its requests aren't this one's.
+        let turn = b.turn_of(&session);
+        self.bus_spawn(async move {
+            let done = b.cancel_turn(&session, turn).await;
+            if !done.is_empty() {
+                let _ = tx.send(Ev::Notice(format!(
+                    "⇄ cancelled {whose} request{} to headless agents: {}",
+                    if done.len() == 1 { "" } else { "s" },
+                    done.join(", ")
+                )));
+            }
+        });
+    }
+
     /// Run `f`, a call the UI makes for its member, after every one before
     /// it: moves, answers and acknowledgements arrive in the order made
     /// (#512).

@@ -702,6 +702,10 @@ impl Runner {
             // stopped: that turn could still send as it (#512).
             if s.task.is_some() && !session.is_empty() {
                 self.bus_closing.insert(session.clone());
+                // Nobody is left to read what its turn asked headless
+                // agents for: called off as Esc does, as its session,
+                // queued before the member can move away (#527).
+                self.bus_call_off_turn(session.clone(), self.tabs.main(), "the closed tab's");
             }
             teardown(s, self.tabs.main());
             // No `Done` or `Stopped` comes for a torn-down tab: a turn it
