@@ -1309,21 +1309,23 @@ async fn oc_stops_a_timed_out_command_with_sigterm_then_sigkill_after_the_grace_
     let p = Project::new();
     let jobs = p.jobs(&d.client);
     let started = std::time::Instant::now();
+    // The timeout leaves a slow machine's shell time to start ignoring TERM
+    // first: one stopped before its trap ends at once, without the grace.
     let (out, err) = p
         .shell(
             &jobs,
-            json!({"command": "trap '' TERM; sleep 6", "background": true, "timeout": 100}),
+            json!({"command": "trap '' TERM; sleep 9", "background": true, "timeout": 1500}),
         )
         .await;
     assert!(!err, "{out}");
     settle(&jobs, 10).await;
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_secs(3),
+        elapsed >= Duration::from_millis(1500 + 3000),
         "SIGKILL only after the grace period"
     );
     assert!(
-        elapsed < Duration::from_secs(6),
+        elapsed < Duration::from_secs(9),
         "but well before it ends by itself"
     );
     // The daemon knows why it was stopped, for a server taking it back.
